@@ -4840,6 +4840,18 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
         .filter(col("r.a").eq(out_ref_col(DataType::Int32, "t.a")))?
         .limit(0, Some(2))?
         .build()?;
+    let outer_derived_limit = || out_ref_col(DataType::Int32, "derived_limit.a");
+    let nested_outer_derived_limit = table_scan(Some("e"), &schema, None)?
+        .filter(col("e.a").eq(outer_derived_limit()))?
+        .build()?;
+    let bound_derived_limit = table_scan(Some("t"), &schema, None)?
+        .alias("derived_limit")?
+        .filter(exists(Arc::new(
+            table_scan(Some("e"), &schema, None)?
+                .filter(col("e.a").eq(outer_derived_limit()))?
+                .build()?,
+        )))?
+        .build()?;
     let sibling_rebinding = table_scan(Some("t"), &schema, None)?
         .filter(exists(Arc::new(correlated()?.build()?)))?
         .union(
@@ -4881,6 +4893,30 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
                 Arc::new(correlated()?.project(vec![col("r.b")])?.build()?),
             ))?
             .limit(0, Some(2))?,
+        // The body of a subquery correlated with an outer `t AS derived_limit`.
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()).and(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            ))))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(nested_outer_derived_limit)))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(bound_derived_limit)))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .project(vec![lit(1)])?
+            .limit(0, Some(2))?,
     ];
     let unparsers = [
         Unparser::default(),
@@ -4916,6 +4952,16 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
         This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
         SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE derived_limit.b IN (SELECT r.b FROM r WHERE (r.a = derived_limit.a)) LIMIT 2
         SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE "derived_limit"."b" IN (SELECT "r"."b" FROM "r" WHERE ("r"."a" = "derived_limit"."a")) LIMIT 2
+        SELECT * FROM (SELECT * FROM r LIMIT 3) WHERE (a = derived_limit.a) LIMIT 2
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        SELECT * FROM (SELECT * FROM r LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t AS derived_limit WHERE EXISTS (SELECT * FROM e WHERE (e.a = derived_limit.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "r" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" AS "derived_limit" WHERE EXISTS (SELECT * FROM "e" WHERE ("e"."a" = "derived_limit"."a"))) LIMIT 2
+        SELECT 1 FROM (SELECT * FROM r LIMIT 3) WHERE (a = derived_limit.a) LIMIT 2
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
     "#);
     Ok(())
 }
@@ -5019,6 +5065,31 @@ fn test_unparse_limit_over_scan_fetch() -> Result<()> {
     assert_snapshot!(sqls.join("\n"), @r"
     SELECT * FROM t LIMIT 2 OFFSET 1
     SELECT * FROM (SELECT * FROM t LIMIT 2) LIMIT 2 OFFSET 1
+    ");
+    Ok(())
+}
+
+/// For sources that support skip pushdown, `PushDownLimit` moves the skip of a
+/// Limit into the scan; the scan skip folds back into the Limit rather than
+/// becoming an inner `OFFSET` without `LIMIT`.
+#[test]
+fn test_unparse_limit_over_scan_skip() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let mut sqls = vec![];
+    for (limit_skip, scan_fetch) in [(0, 10), (1, 10), (0, 3)] {
+        let scan = TableScanBuilder::new("t", table_source(&schema))
+            .with_skip(Some(5))
+            .with_fetch(Some(scan_fetch))
+            .build()?;
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+            .limit(limit_skip, Some(9))?
+            .build()?;
+        sqls.push(plan_to_sql(&plan)?.to_string());
+    }
+    assert_snapshot!(sqls.join("\n"), @r"
+    SELECT * FROM t LIMIT 9 OFFSET 5
+    SELECT * FROM t LIMIT 9 OFFSET 6
+    SELECT * FROM (SELECT * FROM t LIMIT 3 OFFSET 5) LIMIT 9
     ");
     Ok(())
 }

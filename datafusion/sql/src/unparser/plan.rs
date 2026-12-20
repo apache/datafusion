@@ -43,6 +43,7 @@ use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
     Limit, LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort,
     SortExpr, Subquery, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    lit,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -256,7 +257,8 @@ impl Unparser<'_> {
         not_impl_err!("Unsupported extension node: {node:?}")
     }
 
-    /// `PushDownLimit` copies `skip + fetch` of a Limit into the scan below it.
+    /// `PushDownLimit` copies `skip + fetch` of a Limit into the scan below it,
+    /// or moves the skip into the scan for sources that support skip pushdown.
     /// A Limit that starts a query already implies that copy, so the scan needs
     /// no derived table of its own.
     fn without_implied_scan_fetch(plan: &LogicalPlan) -> Option<LogicalPlan> {
@@ -271,16 +273,27 @@ impl Unparser<'_> {
         else {
             return None;
         };
-        let implied = scan.fetch.is_some_and(|n| skip.saturating_add(fetch) <= n);
-        implied.then(|| {
-            LogicalPlan::Limit(Limit {
-                input: Arc::new(LogicalPlan::TableScan(TableScan {
-                    fetch: None,
-                    ..scan.clone()
-                })),
-                ..limit.clone()
-            })
-        })
+        if scan.fetch.is_none_or(|n| skip.saturating_add(fetch) > n) {
+            return None;
+        }
+        // A scan skip left on its own would be unparsed as an inner `OFFSET`
+        // without `LIMIT`, which some dialects reject.
+        let skip = match scan.skip {
+            Some(scan_skip) => Some(Box::new(lit(i64::try_from(
+                skip.checked_add(scan_skip)?,
+            )
+            .ok()?))),
+            None => limit.skip.clone(),
+        };
+        Some(LogicalPlan::Limit(Limit {
+            skip,
+            input: Arc::new(LogicalPlan::TableScan(TableScan {
+                fetch: None,
+                skip: None,
+                ..scan.clone()
+            })),
+            ..limit.clone()
+        }))
     }
 
     fn select_to_sql_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
@@ -830,6 +843,50 @@ impl Unparser<'_> {
         .map(|_| ())
     }
 
+    /// An outer reference to an enclosing relation that has the same name as
+    /// the derived input's alias would resolve to the derived input instead.
+    /// `bound` is as in [`Self::rebase_subqueries`].
+    fn check_no_captured_outer_reference(
+        expr: &Expr,
+        scope: DerivedInputScope<'_>,
+        bound: &HashSet<TableReference>,
+    ) -> Result<()> {
+        expr.apply(|e| {
+            match e {
+                Expr::OuterReferenceColumn(_, column)
+                    if column.relation.as_ref().is_some_and(|q| {
+                        q.table() == scope.alias && !bound.contains(q)
+                    }) && !scope.schema.has_column(column) =>
+                {
+                    return not_impl_err!(
+                        "Unsupported outer reference {column}: derived relation {} would capture it",
+                        scope.alias
+                    );
+                }
+                Expr::Exists(Exists { subquery, .. })
+                | Expr::InSubquery(InSubquery { subquery, .. })
+                | Expr::SetComparison(SetComparison { subquery, .. })
+                | Expr::ScalarSubquery(subquery) => {
+                    subquery.subquery.apply(|plan| {
+                        let mut inner_bound = bound.clone();
+                        for input in plan.inputs() {
+                            inner_bound.extend(
+                                input.schema().iter().filter_map(|(q, _)| q.cloned()),
+                            );
+                        }
+                        plan.apply_expressions(|e| {
+                            Self::check_no_captured_outer_reference(e, scope, &inner_bound)
+                                .map(|_| TreeNodeRecursion::Continue)
+                        })
+                    })?;
+                }
+                _ => {}
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .map(|_| ())
+    }
+
     fn rebase_derived_input_expr(
         &self,
         expr: Expr,
@@ -841,6 +898,9 @@ impl Unparser<'_> {
         let aliased = scope.always_aliased
             || self.dialect.requires_derived_table_alias()
             || (scope.aliased_for_subqueries && Self::has_subquery(&expr));
+        if aliased {
+            Self::check_no_captured_outer_reference(&expr, scope, &HashSet::new())?;
+        }
         let duplicates = if scope.skip_duplicate_names {
             Self::duplicate_names(scope.schema)
         } else {
