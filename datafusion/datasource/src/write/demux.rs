@@ -805,7 +805,9 @@ mod tests {
 
     #[test]
     fn partition_keys_error_on_out_of_range_date64() {
-        for v in [i64::MIN, i64::MAX] {
+        // 371_085_174_374_400_000 is 2^32 days in milliseconds; narrowing the day
+        // count to i32 would wrap it to 0 and silently produce 1970-01-01.
+        for v in [i64::MIN, i64::MAX, 371_085_174_374_400_000] {
             let column = Date64Array::from(vec![v]);
             let batch = partition_batch(Arc::new(column));
             let partition_by = vec![("p".to_string(), DataType::Date64)];
@@ -861,8 +863,9 @@ mod tests {
     }
 
     #[test]
-    fn partition_keys_date32_negative_day_uses_previous_day() {
-        let column = Date32Array::from(vec![-1, -2]);
+    fn partition_keys_date32_uses_calendar_day_of_days() {
+        // Days on both sides of the epoch, in order.
+        let column = Date32Array::from(vec![-2, -1, 0, 1]);
         let batch = partition_batch(Arc::new(column));
         let partition_by = vec![("p".to_string(), DataType::Date32)];
         let keys = compute_partition_keys_by_row(
@@ -874,26 +877,8 @@ mod tests {
         assert_eq!(
             keys,
             vec![vec![
+                Cow::Borrowed("1969-12-30"),
                 Cow::Borrowed("1969-12-31"),
-                Cow::Borrowed("1969-12-30")
-            ]]
-        );
-    }
-
-    #[test]
-    fn partition_keys_date32_epoch_and_next_day() {
-        let column = Date32Array::from(vec![0, 1]);
-        let batch = partition_batch(Arc::new(column));
-        let partition_by = vec![("p".to_string(), DataType::Date32)];
-        let keys = compute_partition_keys_by_row(
-            &batch,
-            &partition_by,
-            HIVE_DEFAULT_PARTITION_NAME,
-        )
-        .unwrap();
-        assert_eq!(
-            keys,
-            vec![vec![
                 Cow::Borrowed("1970-01-01"),
                 Cow::Borrowed("1970-01-02")
             ]]

@@ -37,11 +37,17 @@ statement error DataFusion error: Execution error: NULL values are not supported
 COPY nullable_partition_source TO 'test_files/scratch/copy/null_partition/' STORED AS PARQUET PARTITIONED BY (p);
 
 # Reject date partition values that cannot be rendered as a date instead of panicking.
-statement error Partition column 'column1' value 2147483647 \(Date32 days since epoch\) cannot be rendered as a date: out of range
+statement error
 COPY (VALUES (arrow_cast(2147483647, 'Date32'))) TO 'test_files/scratch/copy/date32_out_of_range/' STORED AS PARQUET PARTITIONED BY (column1);
+----
+DataFusion error: Execution error: Partition column 'column1' value 2147483647 (Date32 days since epoch) cannot be rendered as a date: out of range
 
-statement error Partition column 'column1' value 9223372036854775807 \(Date64 milliseconds since epoch\) cannot be rendered as a date: out of range
+
+statement error
 COPY (VALUES (arrow_cast(9223372036854775807, 'Date64'))) TO 'test_files/scratch/copy/date64_out_of_range/' STORED AS PARQUET PARTITIONED BY (column1);
+----
+DataFusion error: Execution error: Partition column 'column1' value 9223372036854775807 (Date64 milliseconds since epoch) cannot be rendered as a date: out of range
+
 
 # Date64 values before the epoch are written to the previous day's partition.
 query I
