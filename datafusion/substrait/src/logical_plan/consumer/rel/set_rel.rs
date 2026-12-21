@@ -9,8 +9,9 @@ use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext}
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{JoinType, NullEquality, not_impl_err, substrait_err};
 use datafusion::logical_expr::{
-    Aggregate, Cast, Distinct, Expr, Limit, LogicalPlan, LogicalPlanBuilder, Projection,
-    Sort, SubqueryAlias, Union, requalify_sides_if_needed,
+    Aggregate, AggregateUDF, Cast, Distinct, Expr, Limit, LogicalPlan,
+    LogicalPlanBuilder, Projection, ScalarUDF, Sort, SubqueryAlias, Union,
+    requalify_sides_if_needed,
 };
 use std::sync::Arc;
 use substrait::proto::SetRel;
@@ -35,12 +36,12 @@ pub async fn from_set_rel(
         SetOp::UnionDistinct => union_plans(inputs, false),
         SetOp::IntersectionPrimary => {
             let secondary = inputs.split_off(1);
-            intersect_rel(inputs.remove(0), union_plans(secondary, true)?, false)
+            intersect_rel(inputs.remove(0), union_plans(secondary, true)?)
         }
-        SetOp::IntersectionMultiset => intersect_plans(inputs, false),
-        SetOp::IntersectionMultisetAll => intersect_plans(inputs, true),
-        SetOp::MinusPrimary => except_plans(inputs, false),
-        SetOp::MinusPrimaryAll => except_plans(inputs, true),
+        SetOp::IntersectionMultiset => intersect_plans(consumer, inputs, false),
+        SetOp::IntersectionMultisetAll => intersect_plans(consumer, inputs, true),
+        SetOp::MinusPrimary => except_plans(consumer, inputs, false),
+        SetOp::MinusPrimaryAll => except_plans(consumer, inputs, true),
         set_op => not_impl_err!("Unsupported set operator: {set_op:?}"),
     }
 }
@@ -206,6 +207,7 @@ fn union_plans(
 }
 
 fn intersect_plans(
+    consumer: &impl SubstraitConsumer,
     inputs: Vec<LogicalPlan>,
     is_all: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
@@ -213,10 +215,33 @@ fn intersect_plans(
     let Some(mut rel) = inputs.next() else {
         return substrait_err!("Set operation requires at least two inputs");
     };
+    let functions = if is_all {
+        Some(set_operation_functions(consumer)?)
+    } else {
+        None
+    };
     for input in inputs {
-        rel = intersect_rel(rel, input, is_all)?;
+        rel = match &functions {
+            Some((count, range)) => {
+                LogicalPlanBuilder::intersect_all(rel, input, count, range)?
+            }
+            None => intersect_rel(rel, input)?,
+        };
     }
     Ok(rel)
+}
+
+fn set_operation_functions(
+    consumer: &impl SubstraitConsumer,
+) -> datafusion::common::Result<(Arc<AggregateUDF>, Arc<ScalarUDF>)> {
+    consumer.get_set_operation_functions().map_or_else(
+        || {
+            substrait_err!(
+                "Multiset set operations require the built-in count and range functions to be available"
+            )
+        },
+        Ok,
+    )
 }
 
 /// Intersects two relations, giving the result the nullability the Substrait
@@ -265,7 +290,6 @@ fn intersect_plans(
 fn intersect_rel(
     left: LogicalPlan,
     right: LogicalPlan,
-    is_all: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
     let left_fields = left.schema().fields();
     let right_fields = right.schema().fields();
@@ -284,14 +308,14 @@ fn intersect_rel(
 
     // `intersect` also reports inputs of different widths.
     if left_fields.len() != right_fields.len() || !from_right.contains(&true) {
-        return LogicalPlanBuilder::intersect(left, right, is_all);
+        return LogicalPlanBuilder::intersect(left, right, false);
     }
 
     let (left, right, _) = requalify_sides_if_needed(
         LogicalPlanBuilder::from(left),
         LogicalPlanBuilder::from(right),
     )?;
-    let left = if is_all { left } else { left.distinct()? };
+    let left = left.distinct()?;
     let right = right.distinct()?.build()?;
 
     let left_columns = left.schema().columns();
@@ -345,6 +369,7 @@ fn intersect_rel(
 }
 
 fn except_plans(
+    consumer: &impl SubstraitConsumer,
     inputs: Vec<LogicalPlan>,
     is_all: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
@@ -352,8 +377,18 @@ fn except_plans(
     let Some(mut rel) = inputs.next() else {
         return substrait_err!("Set operation requires at least two inputs");
     };
+    let functions = if is_all {
+        Some(set_operation_functions(consumer)?)
+    } else {
+        None
+    };
     for input in inputs {
-        rel = LogicalPlanBuilder::except(rel, input, is_all)?;
+        rel = match &functions {
+            Some((count, range)) => {
+                LogicalPlanBuilder::except_all(rel, input, count, range)?
+            }
+            None => LogicalPlanBuilder::except(rel, input, false)?,
+        };
     }
     Ok(rel)
 }
