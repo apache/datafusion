@@ -5,20 +5,19 @@
 //! CI steps that can be inspected or run through `cargo xtask`.
 
 use crate::Result;
-use std::env;
-use std::ffi::OsStr;
+use crate::command::{CommandError, CommandSpec, EnvReader, system_env};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 type StepResult<T> = std::result::Result<T, StepError>;
-type StepRunner = fn(&StepContext, &[String]) -> StepResult<CiCommand>;
+type StepRunner = fn(&StepContext, &[String]) -> StepResult<CommandSpec>;
 
 const CI_COMMAND: &str = "cargo xtask ci step";
 const CI_SHORTCUT: &str = "cargo ci-step";
 const TPCH_DATA_DIR: &str = "datafusion/sqllogictest/test_files/tpch/data";
-/// The `datafusion-physical-plan` unit test that the `spill-pool-fuzz` step runs.
-const SPILL_POOL_FUZZ_TEST: &str = "spill::spill_pool::tests::spill_pool_scenario_fuzz";
+/// Physical-plan fuzzers awaiting migration to the centralized driver.
+const LEGACY_FUZZ_TESTS: &[&str] =
+    &["joins::hash_join::partitioned_hash_eval::tests::routed_lookup_fuzz"];
 
 /// Metadata and implementation for one CI step.
 ///
@@ -29,7 +28,6 @@ struct StepInfo {
     help_usage: &'static str,
     help_examples: &'static [&'static str],
     help_description: &'static str,
-    error_message: &'static str,
     runner: StepRunner,
 }
 
@@ -39,15 +37,13 @@ static CI_STEPS: &[StepInfo] = &[
         help_usage: "check <workspace|package> [default|no-default|feature] [--explain]",
         help_examples: &["check workspace", "check datafusion default"],
         help_description: "Check workspace or package compilation",
-        error_message: "Cargo check step failed",
         runner: StepContext::run_check,
     },
     StepInfo {
         command: "test",
-        help_usage: "test <workspace|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|extended|spill-pool-fuzz|hash-collisions|sqlite> [--explain]",
-        help_examples: &["test cli", "test workspace"],
-        help_description: "Run a CI test suite",
-        error_message: "Cargo test step failed",
+        help_usage: "test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]",
+        help_examples: &["test cli", "test workspace", "test slt --coverage"],
+        help_description: "Run a CI test suite (--coverage is supported for workspace and slt)",
         runner: StepContext::run_test,
     },
 ];
@@ -111,24 +107,33 @@ pub(crate) fn is_help_arg(arg: &str) -> bool {
     matches!(arg, "help" | "-h" | "--help")
 }
 
-pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
+pub(crate) fn run(root: &Path, args: &[String]) -> std::result::Result<(), CommandError> {
     StepContext::new(root).run(args)
 }
 
 struct StepContext {
     root: PathBuf,
-    env_reader: fn(&str) -> Result<String>,
+    env_reader: EnvReader,
 }
 
 impl StepContext {
     fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
-            env_reader: required_env,
+            env_reader: system_env,
         }
     }
 
-    fn run(&self, args: &[String]) -> Result<()> {
+    /// Appends a `/`-separated path to the workspace root. Unlike [`Path::join`],
+    /// this never inserts `\`, so `--explain` output is the same on Windows.
+    fn root_path(&self, relative: &str) -> PathBuf {
+        let mut path = self.root.clone().into_os_string();
+        path.push("/");
+        path.push(relative);
+        PathBuf::from(path)
+    }
+
+    fn run(&self, args: &[String]) -> std::result::Result<(), CommandError> {
         match args {
             [] => {
                 print!("{}", help());
@@ -139,13 +144,15 @@ impl StepContext {
                 Ok(())
             }
             [step_name, help_arg] if is_help_arg(help_arg) => {
-                print!("{}", step_help(find_step(step_name)?));
+                let step = find_step(step_name).map_err(CommandError::Failed)?;
+                print!("{}", step_help(step));
                 Ok(())
             }
             step_args => {
-                let (action, step, command) = self.ci_step(step_args)?;
+                let (action, command) =
+                    self.ci_step(step_args).map_err(CommandError::Failed)?;
                 match action {
-                    StepAction::Execute => command.execute(step.error_message),
+                    StepAction::Execute => command.execute(),
                     StepAction::Explain => {
                         command.explain();
                         Ok(())
@@ -156,10 +163,7 @@ impl StepContext {
     }
 
     /// Parses a CI step into an action and its complete command description.
-    fn ci_step(
-        &self,
-        args: &[String],
-    ) -> Result<(StepAction, &'static StepInfo, CiCommand)> {
+    fn ci_step(&self, args: &[String]) -> Result<(StepAction, CommandSpec)> {
         let (action, args) = match args.split_last() {
             Some((arg, args)) if arg == "--explain" => (StepAction::Explain, args),
             _ => (StepAction::Execute, args),
@@ -170,18 +174,23 @@ impl StepContext {
 
         let step = find_step(step)?;
         let command = (step.runner)(self, args).map_err(|error| error.render(step))?;
-        Ok((action, step, command))
+        Ok((action, command))
     }
 
     /// Implementation for `cargo xtask ci step check [args]`
-    fn run_check(&self, args: &[String]) -> StepResult<CiCommand> {
+    fn run_check(&self, args: &[String]) -> StepResult<CommandSpec> {
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut command = self.cargo();
-        command.args(["check", "--profile", "ci"]);
+        let mut builder = CommandSpec::builder(self.env_reader);
+        builder
+            .current_dir(&self.root)
+            .failure_message("CI check step failed");
 
         match args.as_slice() {
             ["workspace"] => {
-                command.args([
+                builder.program("cargo").args([
+                    "check",
+                    "--profile",
+                    "ci",
                     "--workspace",
                     "--all-targets",
                     "--features",
@@ -190,37 +199,94 @@ impl StepContext {
                 ]);
             }
             [package, "default"] => {
-                command.args(["--all-targets", "-p", package]);
+                builder.program("cargo").args([
+                    "check",
+                    "--profile",
+                    "ci",
+                    "--all-targets",
+                    "-p",
+                    package,
+                ]);
             }
             [package, "no-default"] => {
-                command.args(["--no-default-features", "-p", package]);
+                builder.program("cargo").args([
+                    "check",
+                    "--profile",
+                    "ci",
+                    "--no-default-features",
+                    "-p",
+                    package,
+                ]);
             }
             [package, feature] => {
-                command.args([
+                builder.program("cargo").args([
+                    "check",
+                    "--profile",
+                    "ci",
                     "--no-default-features",
                     "-p",
                     package,
                     "--features",
                     feature,
                 ]);
+                if package == &"datafusion-substrait" && feature == &"protoc" {
+                    builder.requires_executable("cmake", "install CMake to build protoc");
+                }
             }
             _ => return Err(StepError::Usage),
         }
 
-        Ok(command)
+        builder.build().map_err(StepError::InvalidCommand)
     }
 
     /// Implementation for `cargo xtask ci step test [args]`
-    fn run_test(&self, args: &[String]) -> StepResult<CiCommand> {
-        let [variant] = args else {
-            return Err(StepError::Usage);
+    fn run_test(&self, args: &[String]) -> StepResult<CommandSpec> {
+        let (variant, coverage) = match args {
+            [variant] => (variant.as_str(), false),
+            [variant, flag]
+                if matches!(variant.as_str(), "workspace" | "slt")
+                    && flag == "--coverage" =>
+            {
+                (variant.as_str(), true)
+            }
+            _ => return Err(StepError::Usage),
         };
 
-        let mut command = self.cargo();
-        match variant.as_str() {
-            "workspace" => {
-                command.args([
-                    "llvm-cov",
+        let mut cmd_builder = CommandSpec::builder(self.env_reader);
+        cmd_builder
+            .program("cargo")
+            .current_dir(&self.root)
+            .failure_message("CI test step failed");
+
+        for (name, default_path) in [
+            ("ARROW_TEST_DATA", "testing/data"),
+            ("PARQUET_TEST_DATA", "parquet-testing/data"),
+        ] {
+            let path = (self.env_reader)(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| self.root.join(value.trim()));
+            if let Some(path) = path {
+                // Cargo changes the working directory for each test crate.
+                cmd_builder.env(name, &path).requires_path(
+                    path,
+                    format!("check the directory configured by `{name}`"),
+                );
+            } else {
+                cmd_builder.requires_path(
+                    self.root_path(default_path),
+                    "initialize test data with `git submodule update --init --recursive`",
+                );
+            }
+        }
+        if variant != "sqlite" {
+            cmd_builder.env("RUST_BACKTRACE", "1");
+        }
+
+        match variant {
+            "workspace" | "slt" => {
+                cmd_builder.args([
+                    if coverage { "llvm-cov" } else { "test" },
                     "--profile",
                     "ci",
                     "--exclude",
@@ -230,32 +296,66 @@ impl StepContext {
                     "--exclude",
                     "datafusion-cli",
                     "--workspace",
-                    "--lib",
-                    "--tests",
-                    "--bins",
+                ]);
+                let output_path = if variant == "slt" {
+                    cmd_builder.args(["--test", "sqllogictests"]);
+                    "target/codecov-slt.json"
+                } else {
+                    cmd_builder.args(["--lib", "--tests", "--bins"]);
+                    "target/codecov.json"
+                };
+                cmd_builder.args([
                     "--features",
                     "serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait",
-                    "--codecov",
-                    "--output-path",
-                    "target/codecov.json",
                 ]);
+                if coverage {
+                    cmd_builder
+                        .args(["--codecov", "--output-path", output_path])
+                        .requires_executable(
+                            "cargo-llvm-cov",
+                            "install it with `cargo install cargo-llvm-cov --locked`",
+                        )
+                        .requires_rust_tool(
+                            "llvm-cov",
+                            "install it with `rustup component add llvm-tools-preview`",
+                        )
+                        .requires_rust_tool(
+                            "llvm-profdata",
+                            "install it with `rustup component add llvm-tools-preview`",
+                        );
+                }
             }
             "cli" => {
-                command.args([
-                    "test",
-                    "--features",
-                    "backtrace",
-                    "--profile",
-                    "ci",
-                    "-p",
-                    "datafusion-cli",
-                    "--lib",
-                    "--tests",
-                    "--bins",
-                ]);
+                cmd_builder.doc(
+                    "Run CLI tests with storage integration enabled. The AWS credentials\n\
+                     shown below are fixed test values, not secrets.",
+                );
+                cmd_builder
+                    .args([
+                        "test",
+                        "--features",
+                        "backtrace",
+                        "--profile",
+                        "ci",
+                        "-p",
+                        "datafusion-cli",
+                        "--lib",
+                        "--tests",
+                        "--bins",
+                    ])
+                    .env("AWS_ENDPOINT", "http://127.0.0.1:9000")
+                    .env("AWS_ACCESS_KEY_ID", "TEST-DataFusionLogin")
+                    .env("AWS_SECRET_ACCESS_KEY", "TEST-DataFusionPassword")
+                    .env("TEST_STORAGE_INTEGRATION", "1")
+                    .env("AWS_ALLOW_HTTP", "true")
+                    .requires_command(
+                        "docker",
+                        &["info", "--format", "{{.ServerVersion}}"],
+                        "install Docker and start its daemon for the RustFS storage tests",
+                    );
             }
             "doctest" => {
-                command.args([
+                cmd_builder.args([
                     "test",
                     "--profile",
                     "ci",
@@ -265,7 +365,7 @@ impl StepContext {
                 ]);
             }
             "ffi" => {
-                command.args([
+                cmd_builder.args([
                     "test",
                     "--profile",
                     "ci",
@@ -280,18 +380,22 @@ impl StepContext {
                 ]);
             }
             "microbenchmarks" => {
-                // The SQL benchmark harness needs separately generated datasets
-                // and is covered by the benchmark result verification job.
-                // Select only bench targets (not lib/bin unit tests), and tell
-                // Criterion to execute each benchmark once instead of timing it.
-                // Keep debug assertions and overflow checks enabled without the
-                // cost of unoptimized execution on the larger benchmark datasets.
-                command.env(
-                    "CLICKBENCH_DATA_PATH",
-                    self.root
-                        .join("datafusion/core/tests/data/clickbench_hits_10.parquet"),
+                cmd_builder.doc(
+                    "Run each Criterion benchmark once without timing it, selecting only\n\
+                     bench targets (not lib/bin unit tests). Keep debug assertions and\n\
+                     overflow checks enabled while optimizing execution for larger datasets.\n\
+                     The SQL benchmark harness needs separately generated datasets and\n\
+                     is covered by the benchmark result verification job.",
                 );
-                command.args([
+                // Keep the i64 key payload above 1 MiB in the smoke run.
+                cmd_builder.env("SORT_AXIS_ROWS", "200000");
+                cmd_builder.env(
+                    "CLICKBENCH_DATA_PATH",
+                    self.root_path(
+                        "datafusion/core/tests/data/clickbench_hits_10.parquet",
+                    ),
+                );
+                cmd_builder.args([
                     "test",
                     "--profile",
                     "ci-bench",
@@ -312,7 +416,8 @@ impl StepContext {
                 ]);
             }
             "benchmark-plan" => {
-                command
+                let tpch_data = self.root_path(TPCH_DATA_DIR);
+                cmd_builder
                     .args([
                         "test",
                         "plan_q",
@@ -325,10 +430,15 @@ impl StepContext {
                         "--test-threads=1",
                     ])
                     .env("RUST_MIN_STACK", "20971520")
-                    .env("TPCH_DATA", self.root.join(TPCH_DATA_DIR));
+                    .env("TPCH_DATA", tpch_data.as_os_str())
+                    .requires_path(
+                        tpch_data,
+                        "generate the TPC-H fixture data before running this step",
+                    );
             }
             "benchmark-sqllogic" => {
-                command
+                let tpch_data = self.root_path(TPCH_DATA_DIR);
+                cmd_builder
                     .args([
                         "test",
                         "--features",
@@ -341,18 +451,15 @@ impl StepContext {
                         "sqllogictests",
                     ])
                     .env("RUST_MIN_STACK", "20971520")
-                    .env("TPCH_DATA", self.root.join(TPCH_DATA_DIR))
-                    .env("INCLUDE_TPCH", "true");
+                    .env("TPCH_DATA", tpch_data.as_os_str())
+                    .env("INCLUDE_TPCH", "true")
+                    .requires_path(
+                        tpch_data,
+                        "generate the TPC-H fixture data before running this step",
+                    );
             }
             "postgres" => {
-                let host = self
-                    .required_env("POSTGRES_HOST")
-                    .map_err(StepError::Message)?;
-                let port = self
-                    .required_env("POSTGRES_PORT")
-                    .map_err(StepError::Message)?;
-                let uri = format!("postgresql://postgres:postgres@{host}:{port}/db_test");
-                command
+                cmd_builder
                     .args([
                         "test",
                         "--features",
@@ -363,12 +470,15 @@ impl StepContext {
                         "--test",
                         "sqllogictests",
                     ])
-                    .current_dir(self.root.join("datafusion/sqllogictest"))
+                    .current_dir(self.root_path("datafusion/sqllogictest"))
                     .env("PG_COMPAT", "true")
-                    .env("PG_URI", uri);
+                    .env_template(
+                        "PG_URI",
+                        "postgresql://postgres:postgres@{POSTGRES_HOST}:{POSTGRES_PORT}/db_test",
+                    );
             }
             "substrait" | "substrait-optimized" => {
-                command.args([
+                cmd_builder.args([
                     "test",
                     "-p",
                     "datafusion-sqllogictest",
@@ -380,32 +490,69 @@ impl StepContext {
                     "--substrait-round-trip",
                 ]);
                 if variant == "substrait-optimized" {
-                    command.args(["--substrait-optimize", "joins_conditionless.slt"]);
+                    cmd_builder.args(["--substrait-optimize", "joins_conditionless.slt"]);
                 } else {
-                    command.args(["limit.slt"]);
+                    cmd_builder.args(["limit.slt"]);
                 }
             }
-            "extended" => {
-                // Tests behind the `extended_tests` feature. The `workspace`
-                // step runs everything else.
-                command
-                    .args([
-                        "test",
-                        "--profile",
-                        "ci",
-                        "-p",
-                        "datafusion",
-                        "--test",
-                        "extended_tests",
-                        "--features",
-                        "avro,backtrace,extended_tests,parquet_encryption",
-                    ])
-                    .env("RUST_BACKTRACE", "1");
+            "unparser" => {
+                // Same features as the Substrait steps, which run in the same
+                // CI job, so the job builds the test binary once.
+                cmd_builder.args([
+                    "test",
+                    "-p",
+                    "datafusion-sqllogictest",
+                    "--test",
+                    "sqllogictests",
+                    "--features",
+                    "substrait",
+                    "--",
+                    "--unparser-round-trip",
+                    "--unparser-known-failures",
+                    "unparser_known_failures.txt",
+                ]);
             }
-            "spill-pool-fuzz" => {
-                // Run more random scenarios of the spill pool fuzzer than the
-                // `workspace` step does (about a minute).
-                command
+            "extended" => {
+                cmd_builder.doc("Run the core extended tests.");
+                cmd_builder.args([
+                    "test",
+                    "--profile",
+                    "ci",
+                    "-p",
+                    "datafusion",
+                    "-p",
+                    "datafusion-fuzz",
+                    "--test",
+                    "extended_tests",
+                    "--features",
+                    "avro,backtrace,extended_tests,parquet_encryption",
+                ]);
+            }
+            "fuzz" => {
+                cmd_builder.doc("Run the centralized fuzz tests.");
+                // Use `cargo-nextest` to show each test's elapsed time.
+                cmd_builder.args([
+                    "nextest",
+                    "run",
+                    "--cargo-profile",
+                    "ci",
+                    "-p",
+                    "datafusion",
+                    "-p",
+                    "datafusion-fuzz",
+                    "--test",
+                    "fuzz",
+                    "--features",
+                    "avro,backtrace,extended_tests,parquet_encryption",
+                    "--no-fail-fast",
+                    "--status-level",
+                    "pass",
+                ]);
+            }
+            "fuzz-legacy" => {
+                cmd_builder
+                    .doc("Run unmigrated physical-plan fuzz tests with more iterations.");
+                cmd_builder
                     .args([
                         "test",
                         "--profile",
@@ -415,16 +562,16 @@ impl StepContext {
                         "--lib",
                         "--",
                         "--exact",
-                        SPILL_POOL_FUZZ_TEST,
                     ])
-                    .env("RUST_BACKTRACE", "1")
-                    .env("DATAFUSION_SPILL_POOL_FUZZ_ITERATIONS", "1000");
+                    .args(LEGACY_FUZZ_TESTS)
+                    .env("DATAFUSION_ROUTED_LOOKUP_FUZZ_ITERATIONS", "10000");
             }
             "hash-collisions" => {
-                // Check answers are correct when hash values collide. The CI job
-                // runs from the `datafusion` directory with the builder setup,
-                // which sets `RUST_BACKTRACE=1`.
-                command
+                cmd_builder.doc(
+                    "Check that results stay correct when hash values collide.\n\
+                     Run from the `datafusion` directory with `RUST_BACKTRACE=1`.",
+                );
+                cmd_builder
                     .args([
                         "test",
                         "--profile",
@@ -442,13 +589,14 @@ impl StepContext {
                         "--tests",
                         "--features=force_hash_collisions,avro",
                     ])
-                    .current_dir(self.root.join("datafusion"))
-                    .env("RUST_BACKTRACE", "1");
+                    .current_dir(self.root_path("datafusion"));
             }
             "sqlite" => {
-                // The CI job skips the builder setup because backtraces make this
-                // suite expensive, so `RUST_BACKTRACE` is deliberately not set.
-                command.args([
+                cmd_builder.doc(
+                    "Run SQL logic tests including the SQLite suite. This step does not\n\
+                     set `RUST_BACKTRACE` because backtraces make the suite expensive.",
+                );
+                cmd_builder.args([
                     "test",
                     "--features",
                     "backtrace,parquet_encryption",
@@ -463,15 +611,7 @@ impl StepContext {
             _ => return Err(StepError::Usage),
         }
 
-        Ok(command)
-    }
-
-    fn cargo(&self) -> CiCommand {
-        CiCommand::new("cargo", &self.root)
-    }
-
-    fn required_env(&self, name: &str) -> Result<String> {
-        (self.env_reader)(name)
+        cmd_builder.build().map_err(StepError::InvalidCommand)
     }
 }
 
@@ -484,171 +624,26 @@ enum StepAction {
 #[derive(Debug)]
 enum StepError {
     Usage,
-    Message(String),
+    InvalidCommand(String),
 }
 
 impl StepError {
     fn render(self, step: &StepInfo) -> String {
         match self {
             Self::Usage => format!("usage: {CI_COMMAND} {}", step.help_usage),
-            Self::Message(message) => message,
-        }
-    }
-}
-
-/// Command shared by invocation and `--explain`
-struct CiCommand {
-    command: Command,
-}
-
-impl CiCommand {
-    fn new(program: impl AsRef<OsStr>, current_dir: impl AsRef<Path>) -> Self {
-        let mut command = Command::new(program);
-        command.current_dir(current_dir);
-        Self { command }
-    }
-
-    fn args<I, S>(&mut self, args: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.command.args(args);
-        self
-    }
-
-    fn env<K, V>(&mut self, key: K, value: V) -> &mut Self
-    where
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.command.env(key, value);
-        self
-    }
-
-    fn current_dir(&mut self, directory: impl AsRef<Path>) -> &mut Self {
-        self.command.current_dir(directory);
-        self
-    }
-
-    fn explain(&self) {
-        println!("{}", self.full_command());
-    }
-
-    fn execute(mut self, error_message: &str) -> Result<()> {
-        println!("+ {}", self.full_command());
-        let status = self
-            .command
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|error| format!("{error_message}: {error}"))?;
-
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{error_message}: {status}"))
-        }
-    }
-
-    fn full_command(&self) -> String {
-        let mut lines = Vec::new();
-
-        if let Some(current_dir) = self.command.get_current_dir() {
-            lines.push(format!("cd {} &&", shell_quote(current_dir.as_os_str())));
-        }
-
-        for (key, value) in self.command.get_envs() {
-            let Some(value) = value else {
-                continue;
-            };
-            lines.push(format!("{}={}", shell_quote(key), shell_quote(value)));
-        }
-
-        lines.extend(shell_command_lines(
-            self.command.get_program(),
-            self.command.get_args(),
-        ));
-        lines.join(" \\\n")
-    }
-}
-
-/// Groups option-value pairs so the result reads like a hand-written command.
-fn shell_command_lines<'a>(
-    program: &OsStr,
-    args: impl Iterator<Item = &'a OsStr>,
-) -> Vec<String> {
-    let args = args.collect::<Vec<_>>();
-    let mut lines = vec![shell_quote(program)];
-    let mut index = 0;
-
-    // Keep command names and leading positional arguments together, such as
-    // `cargo check` and `cargo test plan_q`.
-    while index < args.len() && !is_option(args[index]) {
-        lines[0].push(' ');
-        lines[0].push_str(&shell_quote(args[index]));
-        index += 1;
-    }
-
-    while index < args.len() {
-        let arg = args[index];
-        let mut line = shell_quote(arg);
-        index += 1;
-
-        if arg == "--" {
-            while index < args.len() {
-                line.push(' ');
-                line.push_str(&shell_quote(args[index]));
-                index += 1;
+            Self::InvalidCommand(message) => {
+                format!("invalid CI command definition: {message}")
             }
-        } else if !arg.to_string_lossy().contains('=')
-            && index < args.len()
-            && !is_option(args[index])
-        {
-            line.push(' ');
-            line.push_str(&shell_quote(args[index]));
-            index += 1;
         }
-
-        lines.push(line);
     }
-
-    lines
-}
-
-fn is_option(value: &OsStr) -> bool {
-    value.to_string_lossy().starts_with('-')
-}
-
-/// Quotes one shell word when it contains characters that need protection.
-fn shell_quote(value: &OsStr) -> String {
-    let value = value.to_string_lossy();
-    if !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
-                )
-        })
-    {
-        value.into_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
-    }
-}
-
-fn required_env(name: &str) -> Result<String> {
-    env::var(name)
-        .map_err(|_| format!("required environment variable `{name}` is not set"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
-    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|extended|spill-pool-fuzz|hash-collisions|sqlite> [--explain]";
+    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]";
 
     fn args(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_string()).collect()
@@ -670,12 +665,76 @@ mod tests {
     }
 
     #[test]
+    fn test_data_overrides_are_resolved_and_passed_to_tests() {
+        let cases: [(EnvReader, &str, &str); 2] = [
+            (
+                |name| match name {
+                    "ARROW_TEST_DATA" => Ok(" /missing/test-data ".into()),
+                    _ => Ok(env!("CARGO_MANIFEST_DIR").into()),
+                },
+                "ARROW_TEST_DATA",
+                "/missing/test-data",
+            ),
+            (
+                |name| match name {
+                    "PARQUET_TEST_DATA" => Ok(" missing/test-data ".into()),
+                    _ => Ok(env!("CARGO_MANIFEST_DIR").into()),
+                },
+                "PARQUET_TEST_DATA",
+                "/workspace/missing/test-data",
+            ),
+        ];
+        for (env_reader, name, path) in cases {
+            let context = StepContext {
+                env_reader,
+                ..context()
+            };
+            let (_, command) = context
+                .ci_step(&args(&["test", "ffi", "--explain"]))
+                .unwrap();
+            let explanation = command.explanation();
+            assert!(explanation.contains(&format!("Requires path `{path}`")));
+            assert!(explanation.contains(&format!("{name}={path}")));
+            assert!(matches!(
+                command.execute(),
+                Err(CommandError::MissingPrerequisite { reason, .. })
+                    if reason.contains(&format!("required path `{path}` does not exist"))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_data_defaults_when_overrides_are_unset_or_empty() {
+        for env_reader in [
+            test_env as EnvReader,
+            |_| Ok(String::new()),
+            |_| Ok(" \t\n".into()),
+        ] {
+            let context = StepContext {
+                env_reader,
+                ..context()
+            };
+            let (_, command) = context
+                .ci_step(&args(&["test", "ffi", "--explain"]))
+                .unwrap();
+            let explanation = command.explanation();
+            for (name, path) in [
+                ("ARROW_TEST_DATA", "/workspace/testing/data"),
+                ("PARQUET_TEST_DATA", "/workspace/parquet-testing/data"),
+            ] {
+                assert!(explanation.contains(&format!("Requires path `{path}`")));
+                assert!(!command.full_command().contains(&format!("{name}=")));
+            }
+        }
+    }
+
+    #[test]
     fn explain_builds_the_same_command_as_execute() {
         let context = context();
-        let (execute_action, _, execute_command) = context
+        let (execute_action, execute_command) = context
             .ci_step(&args(&["check", "datafusion", "default"]))
             .unwrap();
-        let (explain_action, _, explain_command) = context
+        let (explain_action, explain_command) = context
             .ci_step(&args(&["check", "datafusion", "default", "--explain"]))
             .unwrap();
 
@@ -698,27 +757,29 @@ mod tests {
     }
 
     /// A filter that matches no test passes without running anything, so a
-    /// renamed or moved spill pool fuzzer would silently stop running in CI.
+    /// renamed or moved fuzzer would silently stop running in CI.
     #[test]
-    fn spill_pool_fuzz_test_exists() {
-        let (module, test) = SPILL_POOL_FUZZ_TEST
-            .rsplit_once("::tests::")
-            .expect("test path has a `tests` module");
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../datafusion/physical-plan/src")
-            .join(format!("{}.rs", module.replace("::", "/")));
-        let source = std::fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
-        assert!(
-            source.contains("mod tests {") && source.contains(&format!("fn {test}(")),
-            "{} has no test `{test}` in `mod tests`; update SPILL_POOL_FUZZ_TEST",
-            file.display()
-        );
+    fn legacy_fuzz_tests_exist() {
+        for path in LEGACY_FUZZ_TESTS {
+            let (module, test) = path
+                .rsplit_once("::tests::")
+                .expect("test path has a `tests` module");
+            let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../datafusion/physical-plan/src")
+                .join(format!("{}.rs", module.replace("::", "/")));
+            let source = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+            assert!(
+                source.contains("mod tests {") && source.contains(&format!("fn {test}(")),
+                "{} has no test `{test}` in `mod tests`; update LEGACY_FUZZ_TESTS",
+                file.display()
+            );
+        }
     }
 
-    /// The `extended` step runs only the `extended_tests` test target, which
-    /// requires the `extended_tests` feature. A test gated on the feature with a
-    /// `cfg` in any other target would never run in CI.
+    /// Extended workflows explicitly select targets gated by Cargo's
+    /// `required-features`. A test hidden behind a `cfg` in another target
+    /// would never run in those workflows.
     #[test]
     fn extended_tests_feature_only_gates_whole_targets() {
         fn visit(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -742,8 +803,9 @@ mod tests {
         );
         assert!(
             found.is_empty(),
-            "put tests behind `extended_tests` in the `extended_tests` test target \
-             (see datafusion/core/Cargo.toml), not behind a `cfg` in {found:?}"
+            "gate complete test targets with `required-features = [\"extended_tests\"]` \
+             (see datafusion/core/Cargo.toml and datafusion/fuzz/Cargo.toml), \
+             not with a `cfg` in {found:?}"
         );
     }
 
@@ -820,10 +882,16 @@ cargo check \
                 },
             },
             Cmd {
-                command: &["test", "workspace"],
+                command: &["test", "workspace", "--coverage"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires executable `cargo-llvm-cov` (install it with `cargo install cargo-llvm-cov --locked`)
+# Requires Rust tool `llvm-cov` in the active toolchain (install it with `rustup component add llvm-tools-preview`)
+# Requires Rust tool `llvm-profdata` in the active toolchain (install it with `rustup component add llvm-tools-preview`)
 cd /workspace && \
+RUST_BACKTRACE=1 \
 cargo llvm-cov \
 --profile ci \
 --exclude datafusion-examples \
@@ -840,10 +908,46 @@ cargo llvm-cov \
                 },
             },
             Cmd {
+                command: &["test", "slt", "--coverage"],
+                expected: |actual| {
+                    insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires executable `cargo-llvm-cov` (install it with `cargo install cargo-llvm-cov --locked`)
+# Requires Rust tool `llvm-cov` in the active toolchain (install it with `rustup component add llvm-tools-preview`)
+# Requires Rust tool `llvm-profdata` in the active toolchain (install it with `rustup component add llvm-tools-preview`)
+cd /workspace && \
+RUST_BACKTRACE=1 \
+cargo llvm-cov \
+--profile ci \
+--exclude datafusion-examples \
+--exclude ffi_example_table_provider \
+--exclude datafusion-cli \
+--workspace \
+--test sqllogictests \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
+--codecov \
+--output-path target/codecov-slt.json
+")
+                },
+            },
+            Cmd {
                 command: &["test", "cli"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Run CLI tests with storage integration enabled. The AWS credentials
+# shown below are fixed test values, not secrets.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires successful `docker info --format {{.ServerVersion}}` (install Docker and start its daemon for the RustFS storage tests)
 cd /workspace && \
+AWS_ACCESS_KEY_ID=TEST-DataFusionLogin \
+AWS_ALLOW_HTTP=true \
+AWS_ENDPOINT=http://127.0.0.1:9000 \
+AWS_SECRET_ACCESS_KEY=TEST-DataFusionPassword \
+RUST_BACKTRACE=1 \
+TEST_STORAGE_INTEGRATION=1 \
 cargo test \
 --features backtrace \
 --profile ci \
@@ -858,7 +962,10 @@ cargo test \
                 command: &["test", "doctest"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
+RUST_BACKTRACE=1 \
 cargo test \
 --profile ci \
 --doc \
@@ -870,7 +977,10 @@ cargo test \
                 command: &["test", "ffi"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
+RUST_BACKTRACE=1 \
 cargo test \
 --profile ci \
 -p datafusion-ffi \
@@ -885,8 +995,18 @@ cargo test \
                 command: &["test", "microbenchmarks"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Run each Criterion benchmark once without timing it, selecting only
+# bench targets (not lib/bin unit tests). Keep debug assertions and
+# overflow checks enabled while optimizing execution for larger datasets.
+# The SQL benchmark harness needs separately generated datasets and
+# is covered by the benchmark result verification job.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
 CLICKBENCH_DATA_PATH=/workspace/datafusion/core/tests/data/clickbench_hits_10.parquet \
+RUST_BACKTRACE=1 \
+SORT_AXIS_ROWS=200000 \
 cargo test \
 --profile ci-bench \
 --no-fail-fast \
@@ -904,7 +1024,11 @@ cargo test \
                 command: &["test", "benchmark-plan"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/datafusion/sqllogictest/test_files/tpch/data` (generate the TPC-H fixture data before running this step)
 cd /workspace && \
+RUST_BACKTRACE=1 \
 RUST_MIN_STACK=20971520 \
 TPCH_DATA=/workspace/datafusion/sqllogictest/test_files/tpch/data \
 cargo test plan_q \
@@ -919,8 +1043,12 @@ cargo test plan_q \
                 command: &["test", "benchmark-sqllogic"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/datafusion/sqllogictest/test_files/tpch/data` (generate the TPC-H fixture data before running this step)
 cd /workspace && \
 INCLUDE_TPCH=true \
+RUST_BACKTRACE=1 \
 RUST_MIN_STACK=20971520 \
 TPCH_DATA=/workspace/datafusion/sqllogictest/test_files/tpch/data \
 cargo test \
@@ -935,9 +1063,14 @@ cargo test \
                 command: &["test", "postgres"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires environment variable `POSTGRES_HOST`
+# Requires environment variable `POSTGRES_PORT`
 cd /workspace/datafusion/sqllogictest && \
 PG_COMPAT=true \
 PG_URI=postgresql://postgres:postgres@postgres.example:15432/db_test \
+RUST_BACKTRACE=1 \
 cargo test \
 --features backtrace \
 --profile ci \
@@ -950,7 +1083,10 @@ cargo test \
                 command: &["test", "substrait"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
+RUST_BACKTRACE=1 \
 cargo test \
 -p datafusion-sqllogictest \
 --test sqllogictests \
@@ -963,7 +1099,10 @@ cargo test \
                 command: &["test", "substrait-optimized"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
+RUST_BACKTRACE=1 \
 cargo test \
 -p datafusion-sqllogictest \
 --test sqllogictests \
@@ -973,31 +1112,77 @@ cargo test \
                 },
             },
             Cmd {
+                command: &["test", "unparser"],
+                expected: |actual| {
+                    insta::assert_snapshot!(actual, @r"
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+cd /workspace && \
+RUST_BACKTRACE=1 \
+cargo test \
+-p datafusion-sqllogictest \
+--test sqllogictests \
+--features substrait \
+-- --unparser-round-trip --unparser-known-failures unparser_known_failures.txt
+")
+                },
+            },
+            Cmd {
                 command: &["test", "extended"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Run the core extended tests.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
 RUST_BACKTRACE=1 \
 cargo test \
 --profile ci \
 -p datafusion \
+-p datafusion-fuzz \
 --test extended_tests \
 --features avro,backtrace,extended_tests,parquet_encryption
 ")
                 },
             },
             Cmd {
-                command: &["test", "spill-pool-fuzz"],
+                command: &["test", "fuzz"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Run the centralized fuzz tests.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
-DATAFUSION_SPILL_POOL_FUZZ_ITERATIONS=1000 \
+RUST_BACKTRACE=1 \
+cargo nextest run \
+--cargo-profile ci \
+-p datafusion \
+-p datafusion-fuzz \
+--test fuzz \
+--features avro,backtrace,extended_tests,parquet_encryption \
+--no-fail-fast \
+--status-level pass
+")
+                },
+            },
+            Cmd {
+                command: &["test", "fuzz-legacy"],
+                expected: |actual| {
+                    insta::assert_snapshot!(actual, @r"
+# Run unmigrated physical-plan fuzz tests with more iterations.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
+cd /workspace && \
+DATAFUSION_ROUTED_LOOKUP_FUZZ_ITERATIONS=10000 \
 RUST_BACKTRACE=1 \
 cargo test \
 --profile ci \
 -p datafusion-physical-plan \
 --lib \
--- --exact spill::spill_pool::tests::spill_pool_scenario_fuzz
+-- --exact joins::hash_join::partitioned_hash_eval::tests::routed_lookup_fuzz
 ")
                 },
             },
@@ -1005,6 +1190,11 @@ cargo test \
                 command: &["test", "hash-collisions"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Check that results stay correct when hash values collide.
+# Run from the `datafusion` directory with `RUST_BACKTRACE=1`.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace/datafusion && \
 RUST_BACKTRACE=1 \
 cargo test \
@@ -1024,6 +1214,11 @@ cargo test \
                 command: &["test", "sqlite"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
+# Run SQL logic tests including the SQLite suite. This step does not
+# set `RUST_BACKTRACE` because backtraces make the suite expensive.
+
+# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
+# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 cd /workspace && \
 cargo test \
 --features backtrace,parquet_encryption \
@@ -1042,10 +1237,10 @@ cargo test \
                 .copied()
                 .chain(std::iter::once("--explain"))
                 .collect::<Vec<_>>();
-            let (action, _, actual) = context.ci_step(&args(&explain_args)).unwrap();
+            let (action, actual) = context.ci_step(&args(&explain_args)).unwrap();
 
             assert_eq!(action, StepAction::Explain);
-            expected(&actual.full_command());
+            expected(&actual.explanation());
         }
     }
 }

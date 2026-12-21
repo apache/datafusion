@@ -15,8 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::{
-    ArrayAccessor, RecordBatch, StringArray, StructArray, builder::UInt64Builder,
-    cast::AsArray, downcast_dictionary_array,
+    ArrayAccessor, RecordBatch, StringArray, StructArray,
+    builder::UInt64Builder,
+    cast::AsArray,
+    downcast_dictionary_array,
+    temporal_conversions::{date32_to_datetime, date64_to_datetime},
 };
 use arrow::datatypes::{DataType, Schema};
 use datafusion_common::cast::{
@@ -30,7 +33,6 @@ use datafusion_common::{
 };
 use datafusion_common_runtime::SpawnedTask;
 
-use chrono::NaiveDate;
 use datafusion_execution::TaskContext;
 use futures::StreamExt;
 use object_store::path::Path;
@@ -326,7 +328,11 @@ async fn hive_style_partitions_demuxer(
 
     while let Some(rb) = input.next().await.transpose()? {
         // First compute partition key for each row of batch, e.g. (col1=val1, col2=val2, ...)
-        let all_partition_values = compute_partition_keys_by_row(&rb, &partition_by)?;
+        let all_partition_values = compute_partition_keys_by_row(
+            &rb,
+            &partition_by,
+            &exec_options.listing_table_hive_default_partition_name,
+        )?;
 
         // Next compute how the batch should be split up to take each distinct key to its own batch
         let take_map = compute_take_arrays(&rb, &all_partition_values);
@@ -394,10 +400,9 @@ pub struct FileMetadata {
 fn compute_partition_keys_by_row<'a>(
     rb: &'a RecordBatch,
     partition_by: &'a [(String, DataType)],
+    null_partition_name: &str,
 ) -> Result<Vec<Vec<Cow<'a, str>>>> {
     let mut all_partition_values = Vec::with_capacity(partition_by.len());
-
-    const EPOCH_DAYS_FROM_CE: i32 = 719_163;
 
     // For the purposes of writing partitioned data, we can rely on schema inference
     // to determine the type of the partition cols in order to provide a more ergonomic
@@ -447,13 +452,11 @@ fn compute_partition_keys_by_row<'a>(
             DataType::Date32 => {
                 let array = as_date32_array(col_array)?;
                 // ISO-8601/RFC3339 format - yyyy-mm-dd
-                let format = "%Y-%m-%d";
                 for i in 0..rb.num_rows() {
-                    let date = NaiveDate::from_num_days_from_ce_opt(
-                        EPOCH_DAYS_FROM_CE + array.value(i),
-                    )
-                    .unwrap()
-                    .format(format)
+                    let v = array.value(i);
+                    let date = date32_to_datetime(v).ok_or_else(|| exec_datafusion_err!(
+                        "Partition column '{col}' value {v} (Date32 days since epoch) cannot be rendered as a date: out of range"))?
+                    .format("%Y-%m-%d")
                     .to_string();
                     partition_values.push(Cow::from(date));
                 }
@@ -461,13 +464,11 @@ fn compute_partition_keys_by_row<'a>(
             DataType::Date64 => {
                 let array = as_date64_array(col_array)?;
                 // ISO-8601/RFC3339 format - yyyy-mm-dd
-                let format = "%Y-%m-%d";
                 for i in 0..rb.num_rows() {
-                    let date = NaiveDate::from_num_days_from_ce_opt(
-                        EPOCH_DAYS_FROM_CE + (array.value(i) / 86_400_000) as i32,
-                    )
-                    .unwrap()
-                    .format(format)
+                    let v = array.value(i);
+                    let date = date64_to_datetime(v).ok_or_else(|| exec_datafusion_err!(
+                        "Partition column '{col}' value {v} (Date64 milliseconds since epoch) cannot be rendered as a date: out of range"))?
+                    .format("%Y-%m-%d")
                     .to_string();
                     partition_values.push(Cow::from(date));
                 }
@@ -560,6 +561,15 @@ fn compute_partition_keys_by_row<'a>(
             }
         }
 
+        if !null_partition_name.is_empty()
+            && partition_values.iter().any(|v| v == null_partition_name)
+        {
+            return exec_err!(
+                "Cannot write value '{null_partition_name}' for partition column '{col}': \
+                 it is the null partition name and would be read back as NULL"
+            );
+        }
+
         all_partition_values.push(partition_values);
     }
 
@@ -629,8 +639,11 @@ fn compute_hive_style_file_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array};
+    use arrow::array::{
+        Array, ArrayRef, Date32Array, Date64Array, DictionaryArray, Int32Array,
+    };
     use arrow::datatypes::Int32Type;
+    use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 
     fn partition_batch(column: ArrayRef) -> RecordBatch {
         RecordBatch::try_from_iter_with_nullable([("p", column, true)]).unwrap()
@@ -641,11 +654,18 @@ mod tests {
         let columns: Vec<ArrayRef> = vec![
             Arc::new(Int32Array::from(vec![Some(0), None])),
             Arc::new(StringArray::from(vec![Some(""), None])),
+            Arc::new(Date32Array::from(vec![Some(0), None])),
+            Arc::new(Date64Array::from(vec![Some(0), None])),
         ];
         for column in columns {
             let partition_by = vec![("p".to_string(), column.data_type().clone())];
             let batch = partition_batch(column);
-            let err = compute_partition_keys_by_row(&batch, &partition_by).unwrap_err();
+            let err = compute_partition_keys_by_row(
+                &batch,
+                &partition_by,
+                HIVE_DEFAULT_PARTITION_NAME,
+            )
+            .unwrap_err();
             assert_eq!(
                 err.strip_backtrace(),
                 "Execution error: NULL values are not supported for partition column 'p'"
@@ -658,7 +678,12 @@ mod tests {
         let column = Int32Array::from(vec![None, Some(0), Some(1)]).slice(1, 2);
         let batch = partition_batch(Arc::new(column));
         let partition_by = vec![("p".to_string(), DataType::Int32)];
-        let keys = compute_partition_keys_by_row(&batch, &partition_by).unwrap();
+        let keys = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert_eq!(keys, vec![vec![Cow::Borrowed("0"), Cow::Borrowed("1")]]);
     }
 
@@ -675,7 +700,12 @@ mod tests {
         let column = dictionary_with_null_value();
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let err = compute_partition_keys_by_row(&batch, &partition_by).unwrap_err();
+        let err = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap_err();
         assert_eq!(
             err.strip_backtrace(),
             "Execution error: NULL values are not supported for partition column 'p'"
@@ -691,7 +721,12 @@ mod tests {
         .unwrap();
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let err = compute_partition_keys_by_row(&batch, &partition_by).unwrap_err();
+        let err = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap_err();
         assert_eq!(
             err.strip_backtrace(),
             "Execution error: NULL values are not supported for partition column 'p'"
@@ -703,7 +738,176 @@ mod tests {
         let column = dictionary_with_null_value().slice(0, 1);
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let keys = compute_partition_keys_by_row(&batch, &partition_by).unwrap();
+        let keys = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
         assert_eq!(keys, vec![vec![Cow::Borrowed("a")]]);
+    }
+
+    #[test]
+    fn partition_keys_reject_null_partition_name() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["a", HIVE_DEFAULT_PARTITION_NAME])),
+            Arc::new(DictionaryArray::<Int32Type>::new(
+                Int32Array::from(vec![0, 1]),
+                Arc::new(StringArray::from(vec!["a", HIVE_DEFAULT_PARTITION_NAME])),
+            )),
+        ];
+        for column in columns {
+            let partition_by = vec![("p".to_string(), column.data_type().clone())];
+            let batch = partition_batch(column);
+            let err = compute_partition_keys_by_row(
+                &batch,
+                &partition_by,
+                HIVE_DEFAULT_PARTITION_NAME,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.strip_backtrace(),
+                "Execution error: Cannot write value '__HIVE_DEFAULT_PARTITION__' for partition column 'p': it is the null partition name and would be read back as NULL"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_keys_accept_null_partition_name_when_disabled() {
+        let column = StringArray::from(vec![HIVE_DEFAULT_PARTITION_NAME]);
+        let batch = partition_batch(Arc::new(column));
+        let partition_by = vec![("p".to_string(), DataType::Utf8)];
+        let keys = compute_partition_keys_by_row(&batch, &partition_by, "").unwrap();
+        assert_eq!(keys, vec![vec![Cow::Borrowed(HIVE_DEFAULT_PARTITION_NAME)]]);
+    }
+
+    #[test]
+    fn partition_keys_error_on_out_of_range_date32() {
+        for v in [i32::MIN, i32::MAX] {
+            let column = Date32Array::from(vec![v]);
+            let batch = partition_batch(Arc::new(column));
+            let partition_by = vec![("p".to_string(), DataType::Date32)];
+            let err = compute_partition_keys_by_row(
+                &batch,
+                &partition_by,
+                HIVE_DEFAULT_PARTITION_NAME,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.strip_backtrace(),
+                format!(
+                    "Execution error: Partition column 'p' value {v} (Date32 days since epoch) \
+                     cannot be rendered as a date: out of range"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn partition_keys_error_on_out_of_range_date64() {
+        // 371_085_174_374_400_000 is 2^32 days in milliseconds; narrowing the day
+        // count to i32 would wrap it to 0 and silently produce 1970-01-01.
+        for v in [i64::MIN, i64::MAX, 371_085_174_374_400_000] {
+            let column = Date64Array::from(vec![v]);
+            let batch = partition_batch(Arc::new(column));
+            let partition_by = vec![("p".to_string(), DataType::Date64)];
+            let err = compute_partition_keys_by_row(
+                &batch,
+                &partition_by,
+                HIVE_DEFAULT_PARTITION_NAME,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.strip_backtrace(),
+                format!(
+                    "Execution error: Partition column 'p' value {v} (Date64 milliseconds since epoch) \
+                     cannot be rendered as a date: out of range"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn partition_keys_date64_uses_calendar_day_of_millis() {
+        // Day boundaries on both sides of the epoch. Truncating division would put
+        // -1ms and -86_400_001ms on 1970-01-01 and 1969-12-31 respectively.
+        let column = Date64Array::from(vec![
+            -86_400_001,
+            -86_400_000,
+            -1,
+            0,
+            86_399_999,
+            86_400_000,
+            86_400_001,
+        ]);
+        let batch = partition_batch(Arc::new(column));
+        let partition_by = vec![("p".to_string(), DataType::Date64)];
+        let keys = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
+        assert_eq!(
+            keys,
+            vec![vec![
+                Cow::Borrowed("1969-12-30"),
+                Cow::Borrowed("1969-12-31"),
+                Cow::Borrowed("1969-12-31"),
+                Cow::Borrowed("1970-01-01"),
+                Cow::Borrowed("1970-01-01"),
+                Cow::Borrowed("1970-01-02"),
+                Cow::Borrowed("1970-01-02"),
+            ]]
+        );
+    }
+
+    #[test]
+    fn partition_keys_date32_uses_calendar_day_of_days() {
+        // Days on both sides of the epoch, in order.
+        let column = Date32Array::from(vec![-2, -1, 0, 1]);
+        let batch = partition_batch(Arc::new(column));
+        let partition_by = vec![("p".to_string(), DataType::Date32)];
+        let keys = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
+        assert_eq!(
+            keys,
+            vec![vec![
+                Cow::Borrowed("1969-12-30"),
+                Cow::Borrowed("1969-12-31"),
+                Cow::Borrowed("1970-01-01"),
+                Cow::Borrowed("1970-01-02")
+            ]]
+        );
+    }
+
+    #[test]
+    fn partition_keys_far_future_dates() {
+        // Large values that are still representable must not be rejected.
+        let column = Date32Array::from(vec![2_932_896]);
+        let batch = partition_batch(Arc::new(column));
+        let partition_by = vec![("p".to_string(), DataType::Date32)];
+        let keys = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
+        assert_eq!(keys, vec![vec![Cow::Borrowed("9999-12-31")]]);
+
+        let column = Date64Array::from(vec![253_402_214_400_000]);
+        let batch = partition_batch(Arc::new(column));
+        let partition_by = vec![("p".to_string(), DataType::Date64)];
+        let keys = compute_partition_keys_by_row(
+            &batch,
+            &partition_by,
+            HIVE_DEFAULT_PARTITION_NAME,
+        )
+        .unwrap();
+        assert_eq!(keys, vec![vec![Cow::Borrowed("9999-12-31")]]);
     }
 }

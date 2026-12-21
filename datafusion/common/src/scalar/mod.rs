@@ -6,6 +6,7 @@
 
 mod cache;
 mod consts;
+mod null_struct;
 mod struct_builder;
 
 use std::borrow::Borrow;
@@ -39,12 +40,13 @@ use crate::cast::{
     as_uint16_array, as_uint32_array, as_uint64_array, as_union_array,
 };
 use crate::error::{_exec_err, _internal_err, _not_impl_err, DataFusionError, Result};
+use crate::float_semantics::{self, normalize_float};
 use crate::format::DEFAULT_CAST_OPTIONS;
 use crate::hash_utils::create_hashes;
 use crate::scalar::consts::{
     DECIMAL32_ONES, DECIMAL64_ONES, DECIMAL128_ONES, DECIMAL256_ONES,
 };
-use crate::utils::SingleRowListArrayBuilder;
+use crate::utils::{SingleRowListArrayBuilder, compact_view_buffers};
 use crate::{_internal_datafusion_err, arrow_datafusion_err};
 use arrow::array::timezone::Tz;
 use arrow::array::{
@@ -62,7 +64,7 @@ use arrow::array::{
     Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
-    downcast_run_array, make_comparator, new_empty_array, new_null_array,
+    downcast_array, downcast_run_array, make_comparator, new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
 use arrow::compute::kernels::cast::{CastOptions, cast_with_options};
@@ -1267,6 +1269,17 @@ macro_rules! eq_array_float {
     }};
 }
 
+/// Applies [`float_semantics::normalize`] to a typed array, keeping the
+/// original `Arc` when nothing needed to change
+fn normalize_array<A: Array + From<ArrayData> + 'static>(array: Arc<A>) -> Arc<A> {
+    let normalized = float_semantics::normalize(Arc::clone(&array) as ArrayRef);
+    if std::ptr::addr_eq(Arc::as_ptr(&array), Arc::as_ptr(&normalized)) {
+        array
+    } else {
+        Arc::new(downcast_array(normalized.as_ref()))
+    }
+}
+
 impl ScalarValue {
     /// Create a [`Result<ScalarValue>`] with the provided value and datatype
     ///
@@ -1411,12 +1424,9 @@ impl ScalarValue {
             DataType::LargeListView(field_ref) => ScalarValue::LargeListView(Arc::new(
                 GenericListViewArray::new_null(Arc::clone(field_ref), 1),
             )),
-            DataType::Struct(fields) => ScalarValue::Struct(
-                new_null_array(&DataType::Struct(fields.to_owned()), 1)
-                    .as_struct()
-                    .to_owned()
-                    .into(),
-            ),
+            DataType::Struct(fields) => {
+                ScalarValue::Struct(Arc::new(null_struct::new_null_struct(fields)?))
+            }
             DataType::Map(fields, sorted) => ScalarValue::Map(
                 new_null_array(&DataType::Map(fields.to_owned(), sorted.to_owned()), 1)
                     .as_map()
@@ -1892,9 +1902,10 @@ impl ScalarValue {
 
             // List types
             DataType::List(field) => {
-                let list =
-                    ScalarValue::new_list(&[], field.data_type(), field.is_nullable());
-                Ok(ScalarValue::List(list))
+                let empty_arr = new_empty_array(field.data_type());
+                Ok(SingleRowListArrayBuilder::new(empty_arr)
+                    .with_field(field)
+                    .build_list_scalar())
             }
             DataType::FixedSizeList(field, _size) => {
                 let empty_arr = new_empty_array(field.data_type());
@@ -1906,8 +1917,10 @@ impl ScalarValue {
                 Ok(ScalarValue::FixedSizeList(values))
             }
             DataType::LargeList(field) => {
-                let list = ScalarValue::new_large_list(&[], field.data_type());
-                Ok(ScalarValue::LargeList(list))
+                let empty_arr = new_empty_array(field.data_type());
+                Ok(SingleRowListArrayBuilder::new(empty_arr)
+                    .with_field(field)
+                    .build_large_list_scalar())
             }
             DataType::ListView(field) => {
                 let empty_arr = new_empty_array(field.data_type());
@@ -2760,6 +2773,92 @@ impl ScalarValue {
                 | ScalarValue::UInt32(_)
                 | ScalarValue::UInt64(_)
         )
+    }
+
+    /// Applies DataFusion's [floating-point equality semantics] to this value
+    ///
+    /// [floating-point equality semantics]: crate::float_semantics
+    pub fn normalize(self) -> Self {
+        match self {
+            ScalarValue::Float16(Some(v)) => {
+                ScalarValue::Float16(Some(normalize_float(v)))
+            }
+            ScalarValue::Float32(Some(v)) => {
+                ScalarValue::Float32(Some(normalize_float(v)))
+            }
+            ScalarValue::Float64(Some(v)) => {
+                ScalarValue::Float64(Some(normalize_float(v)))
+            }
+            ScalarValue::FixedSizeList(array) => {
+                ScalarValue::FixedSizeList(normalize_array(array))
+            }
+            ScalarValue::List(array) => ScalarValue::List(normalize_array(array)),
+            ScalarValue::LargeList(array) => {
+                ScalarValue::LargeList(normalize_array(array))
+            }
+            ScalarValue::ListView(array) => ScalarValue::ListView(normalize_array(array)),
+            ScalarValue::LargeListView(array) => {
+                ScalarValue::LargeListView(normalize_array(array))
+            }
+            ScalarValue::Struct(array) => ScalarValue::Struct(normalize_array(array)),
+            ScalarValue::Map(array) => ScalarValue::Map(normalize_array(array)),
+            ScalarValue::Union(Some((type_id, value)), fields, mode) => {
+                ScalarValue::Union(
+                    Some((type_id, Box::new(value.normalize()))),
+                    fields,
+                    mode,
+                )
+            }
+            ScalarValue::Dictionary(key_type, value) => {
+                ScalarValue::Dictionary(key_type, Box::new(value.normalize()))
+            }
+            ScalarValue::RunEndEncoded(run_ends, values, value) => {
+                ScalarValue::RunEndEncoded(run_ends, values, Box::new(value.normalize()))
+            }
+            // Everything else holds no float, or is a null float
+            other @ (ScalarValue::Null
+            | ScalarValue::Boolean(_)
+            | ScalarValue::Float16(None)
+            | ScalarValue::Float32(None)
+            | ScalarValue::Float64(None)
+            | ScalarValue::Decimal32(..)
+            | ScalarValue::Decimal64(..)
+            | ScalarValue::Decimal128(..)
+            | ScalarValue::Decimal256(..)
+            | ScalarValue::Int8(_)
+            | ScalarValue::Int16(_)
+            | ScalarValue::Int32(_)
+            | ScalarValue::Int64(_)
+            | ScalarValue::UInt8(_)
+            | ScalarValue::UInt16(_)
+            | ScalarValue::UInt32(_)
+            | ScalarValue::UInt64(_)
+            | ScalarValue::Utf8(_)
+            | ScalarValue::Utf8View(_)
+            | ScalarValue::LargeUtf8(_)
+            | ScalarValue::Binary(_)
+            | ScalarValue::BinaryView(_)
+            | ScalarValue::FixedSizeBinary(..)
+            | ScalarValue::LargeBinary(_)
+            | ScalarValue::Date32(_)
+            | ScalarValue::Date64(_)
+            | ScalarValue::Time32Second(_)
+            | ScalarValue::Time32Millisecond(_)
+            | ScalarValue::Time64Microsecond(_)
+            | ScalarValue::Time64Nanosecond(_)
+            | ScalarValue::TimestampSecond(..)
+            | ScalarValue::TimestampMillisecond(..)
+            | ScalarValue::TimestampMicrosecond(..)
+            | ScalarValue::TimestampNanosecond(..)
+            | ScalarValue::IntervalYearMonth(_)
+            | ScalarValue::IntervalDayTime(_)
+            | ScalarValue::IntervalMonthDayNano(_)
+            | ScalarValue::DurationSecond(_)
+            | ScalarValue::DurationMillisecond(_)
+            | ScalarValue::DurationMicrosecond(_)
+            | ScalarValue::DurationNanosecond(_)
+            | ScalarValue::Union(None, ..)) => other,
+        }
     }
 
     /// whether this value is null or not.
@@ -3641,6 +3740,7 @@ impl ScalarValue {
     ///
     /// Errors if `self` is
     /// - a decimal that fails be converted to a decimal array of size
+    /// - a `Utf8`, `LargeUtf8`, `Binary`, or `LargeBinary` whose repeated byte length overflows the array offsets or cannot be allocated
     /// - a `FixedSizeList` that fails to be concatenated into an array of size
     /// - a `List` that fails to be concatenated into an array of size
     /// - a `Dictionary` that fails be converted to a dictionary array of size
@@ -3747,7 +3847,7 @@ impl ScalarValue {
                 )
             }
             ScalarValue::Utf8(e) => match e {
-                Some(value) => Arc::new(StringArray::new_repeated(value, size)),
+                Some(value) => Arc::new(StringArray::try_new_repeated(value, size)?),
                 None => new_null_array(&DataType::Utf8, size),
             },
             ScalarValue::Utf8View(e) => match e {
@@ -3760,12 +3860,12 @@ impl ScalarValue {
                 None => new_null_array(&DataType::Utf8View, size),
             },
             ScalarValue::LargeUtf8(e) => match e {
-                Some(value) => Arc::new(LargeStringArray::new_repeated(value, size)),
+                Some(value) => Arc::new(LargeStringArray::try_new_repeated(value, size)?),
                 None => new_null_array(&DataType::LargeUtf8, size),
             },
             ScalarValue::Binary(e) => match e {
                 Some(value) => {
-                    Arc::new(BinaryArray::new_repeated(value.as_slice(), size))
+                    Arc::new(BinaryArray::try_new_repeated(value.as_slice(), size)?)
                 }
                 None => new_null_array(&DataType::Binary, size),
             },
@@ -3790,7 +3890,7 @@ impl ScalarValue {
             },
             ScalarValue::LargeBinary(e) => match e {
                 Some(value) => {
-                    Arc::new(LargeBinaryArray::new_repeated(value.as_slice(), size))
+                    Arc::new(LargeBinaryArray::try_new_repeated(value.as_slice(), size)?)
                 }
                 None => new_null_array(&DataType::LargeBinary, size),
             },
@@ -5076,7 +5176,6 @@ impl ScalarValue {
     /// Estimates [size](Self::size) of [`HashSet`] in bytes.
     ///
     /// Includes the size of the [`HashSet`] container itself.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     pub fn size_of_hashset<S>(set: &HashSet<Self, S>) -> usize {
         size_of_val(set)
             + (size_of::<ScalarValue>() * set.capacity())
@@ -5091,7 +5190,6 @@ impl ScalarValue {
     /// Includes the size of the [`HashMap`] container itself. Heap payload of
     /// `V` is not accounted for; callers storing heap-backed values should
     /// supplement this estimate.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     pub fn size_of_hashmap<V, S>(map: &HashMap<Self, V, S>) -> usize {
         size_of_val(map)
             + ((size_of::<ScalarValue>() + size_of::<V>()) * map.capacity())
@@ -5107,7 +5205,7 @@ impl ScalarValue {
         // copy_array_data + compact_view_buffers + downcast back, all in one step.
         macro_rules! compact_array {
             ($arr:expr, $from_type:ty, $($as_method:tt)+) => {
-                *Arc::make_mut($arr) = ScalarValue::compact_view_buffers(
+                *Arc::make_mut($arr) = compact_view_buffers(
                     Arc::new(<$from_type>::from(copy_array_data(&$arr.to_data()))) as ArrayRef,
                 ).$($as_method)+.clone()
             };
@@ -5187,101 +5285,6 @@ impl ScalarValue {
     pub fn compacted(mut self) -> Self {
         self.compact();
         self
-    }
-
-    /// Recursively compacts the backing buffers of any [`StringViewArray`] or
-    /// [`BinaryViewArray`] nested within `array`.
-    ///
-    /// View-typed arrays keep an `Arc` reference to their original backing
-    /// buffers, so a single scalar extracted from a large batch still retains
-    /// the entire buffer.  Calling [`.gc()`][StringViewArray::gc] copies only
-    /// the bytes that are actually referenced by the surviving views, releasing
-    /// the rest.
-    ///
-    /// Container types (`List`, `LargeList`, `FixedSizeList`, `ListView`,
-    /// `LargeListView`, `Struct`, `Map`) are handled by recursing into their
-    /// child / values arrays and reconstructing the parent with the compacted
-    /// children.  All other types are returned unchanged.
-    fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
-        // Macro for the i32/i64-offset list pair (List / LargeList).
-        macro_rules! gc_list {
-            ($field:expr, $offset_type:ty, $array_type:ty) => {{
-                let list = array.as_list::<$offset_type>();
-                Arc::new(<$array_type>::new(
-                    Arc::clone($field),
-                    list.offsets().clone(),
-                    ScalarValue::compact_view_buffers(Arc::clone(list.values())),
-                    list.nulls().cloned(),
-                )) as ArrayRef
-            }};
-        }
-        // Macro for the i32/i64-offset list-view pair (ListView / LargeListView).
-        macro_rules! gc_list_view {
-            ($field:expr, $offset_type:ty, $array_type:ty) => {{
-                let list = array.as_list_view::<$offset_type>();
-                Arc::new(<$array_type>::new(
-                    Arc::clone($field),
-                    list.offsets().clone(),
-                    list.sizes().clone(),
-                    ScalarValue::compact_view_buffers(Arc::clone(list.values())),
-                    list.nulls().cloned(),
-                )) as ArrayRef
-            }};
-        }
-
-        match array.data_type() {
-            DataType::Utf8View => Arc::new(array.as_string_view().gc()),
-            DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
-            DataType::Struct(_) => {
-                let s = array.as_struct();
-                if s.fields().is_empty() {
-                    // Zero-field structs carry no child buffers to compact, so
-                    // return the input array unchanged.
-                    array
-                } else {
-                    let columns = s
-                        .columns()
-                        .iter()
-                        .map(|c| ScalarValue::compact_view_buffers(Arc::clone(c)))
-                        .collect();
-                    Arc::new(StructArray::new(
-                        s.fields().clone(),
-                        columns,
-                        s.nulls().cloned(),
-                    ))
-                }
-            }
-            DataType::List(field) => gc_list!(field, i32, ListArray),
-            DataType::LargeList(field) => gc_list!(field, i64, LargeListArray),
-            DataType::FixedSizeList(field, size) => {
-                let list = array.as_fixed_size_list();
-                Arc::new(FixedSizeListArray::new(
-                    Arc::clone(field),
-                    *size,
-                    ScalarValue::compact_view_buffers(Arc::clone(list.values())),
-                    list.nulls().cloned(),
-                ))
-            }
-            DataType::ListView(field) => gc_list_view!(field, i32, ListViewArray),
-            DataType::LargeListView(field) => {
-                gc_list_view!(field, i64, LargeListViewArray)
-            }
-            DataType::Map(field, ordered) => {
-                let map = array.as_map();
-                let entries = ScalarValue::compact_view_buffers(Arc::new(
-                    map.entries().clone(),
-                )
-                    as ArrayRef);
-                Arc::new(MapArray::new(
-                    Arc::clone(field),
-                    map.offsets().clone(),
-                    entries.as_struct().clone(),
-                    map.nulls().cloned(),
-                    *ordered,
-                ))
-            }
-            _ => array,
-        }
     }
 
     /// Returns the minimum value for the given numeric `DataType`.
@@ -6221,7 +6224,6 @@ mod tests {
     use arrow::error::ArrowError;
     use arrow::util::pretty::pretty_format_columns;
     use insta::assert_snapshot;
-    use rand::Rng;
 
     #[test]
     fn try_from_date_timestamp_dst_at_midnight() {
@@ -6571,6 +6573,101 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result.null_count(), 2);
         assert_eq!(result.as_fixed_size_binary().values().len(), 10);
+    }
+
+    #[test]
+    fn test_to_array_of_size_byte_offset_overflow() {
+        let one_mb_str = "a".repeat(1 << 20);
+        let one_mb_bytes = vec![b'a'; 1 << 20];
+
+        // 2^20 * 2^11 = 2^31 > i32::MAX
+        for sv in [
+            ScalarValue::Utf8(Some(one_mb_str.clone())),
+            ScalarValue::Binary(Some(one_mb_bytes.clone())),
+        ] {
+            let err = sv.to_array_of_size(1 << 11).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::ArrowError(ref inner, _)
+                        if matches!(
+                            inner.as_ref(),
+                            ArrowError::OffsetOverflowError(2_147_483_648)
+                        )
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Multiplication overflowing usize returns an error instead of panicking
+        let overflow_size = (usize::MAX / 2) + 1;
+        for sv in [
+            ScalarValue::Utf8(Some("ab".to_string())),
+            ScalarValue::Binary(Some(vec![1, 2])),
+            ScalarValue::LargeUtf8(Some("ab".to_string())),
+            ScalarValue::LargeBinary(Some(vec![1, 2])),
+        ] {
+            let err = sv.to_array_of_size(overflow_size).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::ArrowError(ref inner, _)
+                        if matches!(
+                            inner.as_ref(),
+                            ArrowError::OffsetOverflowError(usize::MAX)
+                        )
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // LargeUtf8 / LargeBinary overflowing i64::MAX on 64-bit platforms
+        #[cfg(target_pointer_width = "64")]
+        {
+            let expected_large_overflow = (i64::MAX as usize) + 1;
+            for sv in [
+                ScalarValue::LargeUtf8(Some(one_mb_str)),
+                ScalarValue::LargeBinary(Some(one_mb_bytes)),
+            ] {
+                let err = sv.to_array_of_size(1 << 43).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        DataFusionError::ArrowError(ref inner, _)
+                            if matches!(
+                                inner.as_ref(),
+                                ArrowError::OffsetOverflowError(n) if *n == expected_large_overflow
+                            )
+                    ),
+                    "unexpected error: {err:?}"
+                );
+            }
+        }
+
+        // Empty values and size = 0 continue to succeed
+        assert_eq!(
+            ScalarValue::Utf8(Some(String::new()))
+                .to_array_of_size(10)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(
+            ScalarValue::Utf8(Some("abc".to_string()))
+                .to_array_of_size(0)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            ScalarValue::Binary(Some(vec![1, 2, 3]))
+                .to_array_of_size(3)
+                .unwrap()
+                .as_binary::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(&[1, 2, 3][..]); 3]
+        );
     }
 
     #[test]
@@ -8168,7 +8265,6 @@ mod tests {
             size_of::<Vec<ScalarValue>>() + (9 * size_of::<ScalarValue>()) + sv_size,
         );
 
-        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
         // ScalarValue has interior mutability but is intentionally used as hash key
         let mut s = HashSet::new();
         // do NOT clone `sv` here because this may shrink the vector capacity
@@ -10133,29 +10229,6 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_op_random_tests() {
-        // timestamp1 + (or -) interval = timestamp2
-        // timestamp2 - timestamp1 (or timestamp1 - timestamp2) = interval ?
-        let sample_size = 1000;
-        let timestamps1 = get_random_timestamps(sample_size);
-        let intervals = get_random_intervals(sample_size);
-        // ts(sec) + interval(ns) = ts(sec); however,
-        // ts(sec) - ts(sec) cannot be = interval(ns). Therefore,
-        // timestamps are more precise than intervals in tests.
-        for (idx, ts1) in timestamps1.iter().enumerate() {
-            if idx % 2 == 0 {
-                let timestamp2 = ts1.add(intervals[idx].clone()).unwrap();
-                let back = timestamp2.sub(intervals[idx].clone()).unwrap();
-                assert_eq!(ts1, &back);
-            } else {
-                let timestamp2 = ts1.sub(intervals[idx].clone()).unwrap();
-                let back = timestamp2.add(intervals[idx].clone()).unwrap();
-                assert_eq!(ts1, &back);
-            }
-        }
-    }
-
-    #[test]
     fn test_nested_scalar_eq() {
         let struct_type = |name: &str| {
             DataType::Struct(Fields::from(vec![
@@ -10617,104 +10690,6 @@ mod tests {
         );
     }
 
-    fn get_random_timestamps(sample_size: u64) -> Vec<ScalarValue> {
-        let vector_size = sample_size;
-        let mut timestamp = vec![];
-        let mut rng = rand::rng();
-        for i in 0..vector_size {
-            let year = rng.random_range(1995..=2050);
-            let month = rng.random_range(1..=12);
-            let day = rng.random_range(1..=28); // to exclude invalid dates
-            let hour = rng.random_range(0..=23);
-            let minute = rng.random_range(0..=59);
-            let second = rng.random_range(0..=59);
-            if i % 4 == 0 {
-                timestamp.push(ScalarValue::TimestampSecond(
-                    Some(
-                        NaiveDate::from_ymd_opt(year, month, day)
-                            .unwrap()
-                            .and_hms_opt(hour, minute, second)
-                            .unwrap()
-                            .and_utc()
-                            .timestamp(),
-                    ),
-                    None,
-                ))
-            } else if i % 4 == 1 {
-                let millisec = rng.random_range(0..=999);
-                timestamp.push(ScalarValue::TimestampMillisecond(
-                    Some(
-                        NaiveDate::from_ymd_opt(year, month, day)
-                            .unwrap()
-                            .and_hms_milli_opt(hour, minute, second, millisec)
-                            .unwrap()
-                            .and_utc()
-                            .timestamp_millis(),
-                    ),
-                    None,
-                ))
-            } else if i % 4 == 2 {
-                let microsec = rng.random_range(0..=999_999);
-                timestamp.push(ScalarValue::TimestampMicrosecond(
-                    Some(
-                        NaiveDate::from_ymd_opt(year, month, day)
-                            .unwrap()
-                            .and_hms_micro_opt(hour, minute, second, microsec)
-                            .unwrap()
-                            .and_utc()
-                            .timestamp_micros(),
-                    ),
-                    None,
-                ))
-            } else if i % 4 == 3 {
-                let nanosec = rng.random_range(0..=999_999_999);
-                timestamp.push(ScalarValue::TimestampNanosecond(
-                    Some(
-                        NaiveDate::from_ymd_opt(year, month, day)
-                            .unwrap()
-                            .and_hms_nano_opt(hour, minute, second, nanosec)
-                            .unwrap()
-                            .and_utc()
-                            .timestamp_nanos_opt()
-                            .unwrap(),
-                    ),
-                    None,
-                ))
-            }
-        }
-        timestamp
-    }
-
-    fn get_random_intervals(sample_size: u64) -> Vec<ScalarValue> {
-        const MILLISECS_IN_ONE_DAY: i64 = 86_400_000;
-        const NANOSECS_IN_ONE_DAY: i64 = 86_400_000_000_000;
-
-        let vector_size = sample_size;
-        let mut intervals = vec![];
-        let mut rng = rand::rng();
-        const SECS_IN_ONE_DAY: i32 = 86_400;
-        const MICROSECS_IN_ONE_DAY: i64 = 86_400_000_000;
-        for i in 0..vector_size {
-            let days = rng.random_range(0..5000);
-            if i % 4 == 0 {
-                // to not break second precision
-                let millis = rng.random_range(0..SECS_IN_ONE_DAY) * 1000;
-                intervals.push(ScalarValue::new_interval_dt(days, millis));
-            } else if i % 4 == 1 {
-                let millisec = rng.random_range(0..(MILLISECS_IN_ONE_DAY as i32));
-                intervals.push(ScalarValue::new_interval_dt(days, millisec));
-            } else if i % 4 == 2 {
-                // to not break microsec precision
-                let nanosec = rng.random_range(0..MICROSECS_IN_ONE_DAY) * 1000;
-                intervals.push(ScalarValue::new_interval_mdn(0, days, nanosec));
-            } else {
-                let nanosec = rng.random_range(0..NANOSECS_IN_ONE_DAY);
-                intervals.push(ScalarValue::new_interval_mdn(0, days, nanosec));
-            }
-        }
-        intervals
-    }
-
     fn union_fields() -> UnionFields {
         [
             (0, Arc::new(Field::new("A", DataType::Int32, true))),
@@ -10914,6 +10889,24 @@ mod tests {
             actual.starts_with(expected_prefix),
             "Expected '{actual}' to start with '{expected_prefix}'"
         );
+    }
+
+    #[test]
+    fn test_new_default_list_preserves_field() {
+        for nullable in [false, true] {
+            let field = Arc::new(
+                Field::new("element", DataType::Int64, nullable)
+                    .with_metadata(HashMap::from([("k".to_string(), "v".to_string())])),
+            );
+            for data_type in [
+                DataType::List(Arc::clone(&field)),
+                DataType::LargeList(field),
+            ] {
+                let value = ScalarValue::new_default(&data_type).unwrap();
+                assert_eq!(value.data_type(), data_type);
+                assert!(!value.is_null());
+            }
+        }
     }
 
     #[test]
@@ -12055,5 +12048,29 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr.null_count(), 0);
         assert_eq!(arr.num_columns(), 0);
+    }
+
+    #[test]
+    fn normalize_folds_negative_zero() {
+        assert_eq!(
+            ScalarValue::Float64(Some(-0.0)).normalize(),
+            ScalarValue::Float64(Some(0.0))
+        );
+        assert_eq!(
+            ScalarValue::Float32(Some(-0.0)).normalize(),
+            ScalarValue::Float32(Some(0.0))
+        );
+        assert_eq!(
+            ScalarValue::Float16(Some(f16::NEG_ZERO)).normalize(),
+            ScalarValue::Float16(Some(f16::ZERO))
+        );
+        assert_eq!(
+            ScalarValue::Float64(None).normalize(),
+            ScalarValue::Float64(None)
+        );
+        assert_eq!(
+            ScalarValue::Int32(Some(0)).normalize(),
+            ScalarValue::Int32(Some(0))
+        );
     }
 }

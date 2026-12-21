@@ -27,10 +27,14 @@ use datafusion_expr_common::operator::Operator;
 use datafusion_expr::{JoinType, SortExpr};
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_expr_common::sort_expr::{
-    LexOrdering, PhysicalSortExpr, PhysicalSortRequirement, OrderingRequirements
+    LexOrdering, LexRequirement, PhysicalSortExpr, PhysicalSortRequirement, OrderingRequirements
 };
 use datafusion_physical_expr::{Distribution, Partitioning, PhysicalExpr};
+use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+use datafusion_functions_aggregate::sum::sum_udaf;
+use datafusion_physical_plan::test::TestMemoryExec;
 use datafusion_physical_expr::expressions::{col, is_not_null, BinaryExpr, Column, NotExpr};
+use datafusion_physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -40,13 +44,13 @@ use datafusion_physical_plan::{displayable, get_plan_string, ExecutionPlan, Exec
 use datafusion::datasource::physical_plan::CsvSource;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion_physical_optimizer::enforce_sorting::{PlanWithCorrespondingCoalescePartitions, PlanWithCorrespondingSort, parallelize_sorts, ensure_sorting};
-use datafusion_physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion_physical_optimizer::enforce_sorting::replace_with_order_preserving_variants::{replace_with_order_preserving_variants, OrderPreservationContext};
 use datafusion_physical_optimizer::enforce_sorting::sort_pushdown::{SortPushDown, assign_initial_requirements, pushdown_sorts};
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion_physical_optimizer::projection_pushdown::ProjectionPushdown;
-use datafusion_physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion_physical_optimizer::output_requirements::{OutputRequirementExec, OutputRequirements};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion::prelude::*;
 use arrow::array::{record_batch, Array, ArrayRef, Int32Array, RecordBatch};
@@ -293,7 +297,7 @@ async fn test_hash_join_interleaved_projection_preserves_parent_sort() -> Result
     config.execution.target_partitions = 10;
     let optimized_plan =
         EnsureRequirements::new().optimize(Arc::clone(&physical_plan), &config)?;
-    let optimized_plan = SanityCheckPlan::new().optimize(optimized_plan, &config)?;
+    check_plan_tree_sanity(&optimized_plan, &config.optimizer)?;
 
     assert_snapshot!(displayable(optimized_plan.as_ref()).indent(true), @r"
     SortPreservingMergeExec: [nullable_col@1 ASC]
@@ -374,7 +378,7 @@ fn test_do_not_remove_sort_with_limit_after_projection() -> Result<()> {
         ] {
             let optimized =
                 EnsureRequirements::new().optimize(Arc::clone(&plan), &config)?;
-            let optimized = SanityCheckPlan::new().optimize(optimized, &config)?;
+            check_plan_tree_sanity(&optimized, &config.optimizer)?;
             assert_eq!(get_plan_string(&optimized), get_plan_string(&plan));
         }
     }
@@ -409,7 +413,7 @@ fn test_required_sort_after_projection() -> Result<()> {
             input,
         );
         let optimized = EnsureRequirements::new().optimize(window, &config)?;
-        let optimized = SanityCheckPlan::new().optimize(optimized, &config)?;
+        check_plan_tree_sanity(&optimized, &config.optimizer)?;
         let twice =
             EnsureRequirements::new().optimize(Arc::clone(&optimized), &config)?;
         assert_eq!(get_plan_string(&twice), get_plan_string(&optimized));
@@ -467,7 +471,7 @@ async fn test_do_not_remove_sort_below_fetch_after_projection() -> Result<()> {
     let mut config = ConfigOptions::new();
     config.execution.target_partitions = 1;
     let optimized = EnsureRequirements::new().optimize(window, &config)?;
-    let optimized = SanityCheckPlan::new().optimize(optimized, &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
     let twice = EnsureRequirements::new().optimize(Arc::clone(&optimized), &config)?;
     assert_eq!(get_plan_string(&twice), get_plan_string(&optimized));
 
@@ -3285,8 +3289,7 @@ async fn test_parallelize_sorts_remaps_index_through_reordering_projection() -> 
     // but kept the key `score@1` (valid only in the projection output), while its
     // child schema `[a, b, score]` has `score` at index 2 — so `SanityCheckPlan`
     // reports `does not satisfy order requirements: [...]. Child-0 order: []`.
-    SanityCheckPlan::new()
-        .optimize(Arc::clone(&optimized), &ConfigOptions::default())
+    check_plan_tree_sanity(&optimized, &ConfigOptions::default().optimizer)
         .unwrap_or_else(|e| {
             panic!(
                 "Sort enforcement produced a plan that fails SanityCheckPlan \
@@ -3681,6 +3684,69 @@ async fn test_passthrough_wrapper_projection_keeps_ordering() -> Result<()> {
         sort_satisfied,
         "sort should be satisfied, ordering: {ordering}\nplan:\n{plan_str}"
     );
+
+    Ok(())
+}
+
+/// A parent needs `Hash(k)` and `[k, sum]` within each partition, above a
+/// Partial aggregate over input sorted on `k`. With `prefer_existing_sort`, the
+/// optimizer replaces the sort with an order-preserving repartition only when
+/// the repartitioned output satisfies `[k, sum]`. Partial aggregate output is
+/// not unique on `k` across input partitions, so the sort must stay.
+#[tokio::test]
+async fn test_keep_sort_above_repartitioned_partial_aggregate() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // Both partitions are sorted on `k` and contain keys 1 and 2.
+    let partitions = [
+        vec![record_batch!(("k", Int32, [1, 2]), ("v", Int64, [9, 5]))?],
+        vec![record_batch!(("k", Int32, [1, 2]), ("v", Int64, [1, 7]))?],
+    ];
+    let input = TestMemoryExec::try_new(&partitions, Arc::clone(&schema), None)?
+        .try_with_sort_information(vec![[sort_expr("k", &schema)].into()])?;
+    let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+    let partial: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]),
+        vec![Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum_v")
+                .build()?,
+        )],
+        vec![None],
+        input,
+        Arc::clone(&schema),
+    )?);
+
+    let k: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+    let sum: Arc<dyn PhysicalExpr> =
+        Arc::new(Column::new(partial.schema().field(1).name(), 1));
+    let requirement = LexRequirement::new([
+        PhysicalSortRequirement::new(Arc::clone(&k), Some(SortOptions::default())),
+        PhysicalSortRequirement::new(sum, Some(SortOptions::default())),
+    ])
+    .unwrap();
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(OutputRequirementExec::new(
+        partial,
+        Some(OrderingRequirements::new(requirement)),
+        Distribution::KeyPartitioned(vec![k]),
+        None,
+    ));
+
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 2;
+    config.optimizer.prefer_existing_sort = true;
+    let optimized = EnsureRequirements::new().optimize(plan, &config)?;
+    let optimized = OutputRequirements::new_remove_mode().optimize(optimized, &config)?;
+    assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
+    SortExec: expr=[k@0 ASC, sum_v[sum]@1 ASC], preserve_partitioning=[true]
+      RepartitionExec: partitioning=Hash([k@0], 2), input_partitions=2
+        AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum_v], group_clustering_mode=Full
+          DataSourceExec: partitions=2, partition_sizes=[1, 1], output_ordering=k@0 ASC
+    ");
 
     Ok(())
 }

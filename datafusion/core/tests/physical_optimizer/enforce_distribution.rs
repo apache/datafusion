@@ -55,7 +55,7 @@ use datafusion_physical_optimizer::enforce_distribution::*;
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::join_selection::JoinSelection;
 use datafusion_physical_optimizer::output_requirements::OutputRequirements;
-use datafusion_physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
@@ -380,6 +380,22 @@ fn parquet_exec_multiple_sorted(
 fn parquet_exec_with_output_partitioning(
     output_partitioning: Partitioning,
 ) -> Arc<DataSourceExec> {
+    parquet_exec_with_partitioning_and_size(
+        output_partitioning,
+        Precision::Absent,
+        Precision::Absent,
+    )
+}
+
+fn parquet_exec_with_partitioning_and_size(
+    output_partitioning: Partitioning,
+    num_rows: Precision<usize>,
+    total_byte_size: Precision<usize>,
+) -> Arc<DataSourceExec> {
+    let mut statistics = Statistics::new_unknown(&schema());
+    statistics.num_rows = num_rows;
+    statistics.total_byte_size = total_byte_size;
+
     let file_groups = (0..output_partitioning.partition_count())
         .map(|partition| {
             FileGroup::new(vec![PartitionedFile::new(format!("p{partition}"), 100)])
@@ -392,6 +408,7 @@ fn parquet_exec_with_output_partitioning(
     )
     .with_file_groups(file_groups)
     .with_output_partitioning(Some(output_partitioning))
+    .with_statistics(statistics)
     .build();
 
     DataSourceExec::from_data_source(config)
@@ -1053,7 +1070,7 @@ async fn aligned_hour_groups_avoid_shuffle_through_partial_aggregate() -> Result
         .with_query_execution_partitions(2)
         .config;
     let optimized = EnsureRequirements::new().optimize(aggregate, &config)?;
-    SanityCheckPlan::new().optimize(Arc::clone(&optimized), &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
 
     assert_plan!(
         optimized,
@@ -1089,7 +1106,7 @@ async fn crossing_day_groups_keep_shuffle_through_partial_aggregate() -> Result<
         .with_query_execution_partitions(2)
         .config;
     let optimized = EnsureRequirements::new().optimize(aggregate, &config)?;
-    SanityCheckPlan::new().optimize(Arc::clone(&optimized), &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
 
     assert_plan!(
         optimized,
@@ -1126,10 +1143,10 @@ fn range_transform_aggregate_optimization_is_idempotent() -> Result<()> {
         let input = timestamp_range_input(hour)?;
         let aggregate = partial_final_date_trunc_count(input, precision)?;
         let optimized = EnsureRequirements::new().optimize(aggregate, &config)?;
-        SanityCheckPlan::new().optimize(Arc::clone(&optimized), &config)?;
+        check_plan_tree_sanity(&optimized, &config.optimizer)?;
         let reoptimized =
             EnsureRequirements::new().optimize(Arc::clone(&optimized), &config)?;
-        SanityCheckPlan::new().optimize(Arc::clone(&reoptimized), &config)?;
+        check_plan_tree_sanity(&reoptimized, &config.optimizer)?;
         assert_plan!(optimized, reoptimized);
     }
     Ok(())
@@ -1155,7 +1172,7 @@ async fn range_transform_locality_does_not_satisfy_join_distribution() -> Result
         .with_query_execution_partitions(2)
         .config;
     let optimized = EnsureRequirements::new().optimize(join, &config)?;
-    SanityCheckPlan::new().optimize(Arc::clone(&optimized), &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
     assert_plan!(
         optimized,
         @r"
@@ -1275,7 +1292,7 @@ fn range_inner_hash_join_rehashes_incompatible_range_partitioning() -> Result<()
 
 /// Optimizes `plan` under both `top_down_join_key_reordering` settings with
 /// round-robin and file-scan repartitioning disabled. Checks the expected plan,
-/// validates it with [`SanityCheckPlan`], and verifies that a second
+/// validates it with [`check_plan_tree_sanity`], and verifies that a second
 /// [`EnsureRequirements`] pass leaves it unchanged.
 fn check_range_join_key_alignment(
     plan: Arc<dyn ExecutionPlan>,
@@ -1299,7 +1316,7 @@ fn check_range_join_key_alignment_with_partitions(
 
         let optimized = config.try_to_plan(Arc::clone(&plan), &[Run::Distribution])?;
         check(&optimized);
-        SanityCheckPlan::new().optimize(Arc::clone(&optimized), &config.config)?;
+        check_plan_tree_sanity(&optimized, &config.config.optimizer)?;
 
         let second = config.try_to_plan(Arc::clone(&optimized), &[Run::Distribution])?;
         assert_eq!(
@@ -1307,7 +1324,7 @@ fn check_range_join_key_alignment_with_partitions(
             displayable(second.as_ref()).indent(true).to_string(),
             "plan changed on the second pass; top_down={top_down}"
         );
-        SanityCheckPlan::new().optimize(second, &config.config)?;
+        check_plan_tree_sanity(&second, &config.config.optimizer)?;
     }
     Ok(())
 }
@@ -1972,6 +1989,157 @@ fn range_hash_join_repartitions_unpartitioned_side_to_match_range() -> Result<()
       DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=Range([a@0 ASC], [(10), (20), (30)], 4), file_type=parquet
     "
     );
+
+    Ok(())
+}
+
+#[test]
+fn range_join_reference_size_gate() -> Result<()> {
+    let optimizer = TestConfig::default().config.optimizer;
+    let bytes = optimizer.hash_join_single_partition_threshold;
+    let rows = optimizer.hash_join_single_partition_threshold_rows;
+    let known = |n: usize| Precision::Inexact(n);
+    let absent = Precision::Absent;
+
+    // (name, other (rows, bytes), reference (rows, bytes), expect hash fallback)
+    let cases = [
+        (
+            "bytes: straddle",
+            (absent, known(bytes)),
+            (absent, known(bytes - 1)),
+            true,
+        ),
+        (
+            "bytes: both at or above",
+            (absent, known(bytes + 1)),
+            (absent, known(bytes)),
+            false,
+        ),
+        (
+            "bytes: both below",
+            (absent, known(100)),
+            (absent, known(100)),
+            false,
+        ),
+        (
+            "rows: straddle",
+            (known(rows), absent),
+            (known(rows - 1), absent),
+            true,
+        ),
+        (
+            "rows: both at or above",
+            (known(rows + 1), absent),
+            (known(rows), absent),
+            false,
+        ),
+        (
+            "bytes win over rows",
+            (known(rows * 10), known(100)),
+            (known(1), known(100)),
+            false,
+        ),
+        (
+            "other unknown",
+            (absent, absent),
+            (known(1), known(100)),
+            false,
+        ),
+        (
+            "reference unknown",
+            (known(rows * 10), known(bytes * 10)),
+            (absent, absent),
+            false,
+        ),
+    ];
+
+    type MakeJoin = fn(
+        Arc<dyn ExecutionPlan>,
+        Arc<dyn ExecutionPlan>,
+        &JoinOn,
+        &JoinType,
+    ) -> Arc<dyn ExecutionPlan>;
+    let joins: [(&str, MakeJoin); 2] = [
+        ("hash", hash_join_exec),
+        ("sort-merge", sort_merge_join_exec),
+    ];
+
+    for (join_name, make_join) in joins {
+        for (name, other, reference, expect_hash) in cases {
+            let left = parquet_exec_with_partitioning_and_size(
+                Partitioning::UnknownPartitioning(4),
+                other.0,
+                other.1,
+            );
+            let right = parquet_exec_with_partitioning_and_size(
+                range_partitioning("a", [10, 20, 30], SortOptions::default())?,
+                reference.0,
+                reference.1,
+            );
+            let join_on = vec![(
+                Arc::new(Column::new_with_schema("a", &left.schema())?) as _,
+                Arc::new(Column::new_with_schema("a", &right.schema())?) as _,
+            )];
+            let join = make_join(left, right, &join_on, &JoinType::Inner);
+
+            let plan = TestConfig::default()
+                .with_query_execution_partitions(4)
+                .to_plan(join, &DISTRIB_DISTRIB_SORT);
+
+            for child in plan.children() {
+                let is_hash =
+                    matches!(child.output_partitioning(), Partitioning::Hash(_, 4));
+                let is_range =
+                    matches!(child.output_partitioning(), Partitioning::Range(_));
+                assert!(
+                    if expect_hash { is_hash } else { is_range },
+                    "{join_name}, {name}: got {:?}",
+                    child.output_partitioning(),
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn hash_join_reference_kept_below_thresholds() -> Result<()> {
+    let bytes = TestConfig::default()
+        .config
+        .optimizer
+        .hash_join_single_partition_threshold;
+    let left = parquet_exec_with_partitioning_and_size(
+        Partitioning::UnknownPartitioning(4),
+        Precision::Absent,
+        Precision::Inexact(bytes * 10),
+    );
+    // More partitions than `target_partitions`, so keeping the reference and
+    // falling back to hash partitioning give different plans.
+    let right = parquet_exec_with_partitioning_and_size(
+        Partitioning::Hash(vec![col("a", &schema())?], 8),
+        Precision::Absent,
+        Precision::Inexact(100),
+    );
+    let join_on = vec![(
+        Arc::new(Column::new_with_schema("a", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a", &right.schema())?) as _,
+    )];
+    let join = hash_join_exec(left, right, &join_on, &JoinType::Inner);
+
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(4)
+        .to_plan(join, &DISTRIB_DISTRIB_SORT);
+
+    // The small hash reference is not repartitioned; the large input adopts it.
+    assert!(plan.children()[1].is::<DataSourceExec>());
+    for child in plan.children() {
+        assert!(
+            matches!(child.output_partitioning(), Partitioning::Hash(_, 8)),
+            "got {:?}",
+            child.output_partitioning(),
+        );
+    }
 
     Ok(())
 }
@@ -4255,15 +4423,11 @@ fn interleave_broken_by_later_rewrite_is_repaired_on_next_pass() -> Result<()> {
         Partitioning::UnknownPartitioning(10)
     ));
     // Without a repair, the plan is rejected rather than executed.
-    assert!(
-        SanityCheckPlan::new()
-            .optimize(Arc::clone(&rewritten), &config)
-            .is_err()
-    );
+    assert!(check_plan_tree_sanity(&rewritten, &config.optimizer).is_err());
 
     // The next distribution pass restores a valid interleave.
     let pass2 = EnsureRequirements::new().optimize(rewritten, &config)?;
-    SanityCheckPlan::new().optimize(Arc::clone(&pass2), &config)?;
+    check_plan_tree_sanity(&pass2, &config.optimizer)?;
     assert_plan!(pass2,
         @r"
     InterleaveExec
@@ -4333,16 +4497,12 @@ fn issue_21826_join_selection_after_distribution_pass() -> Result<()> {
         Partitioning::UnknownPartitioning(10)
     ));
     // Without a repair, the plan is rejected rather than executed.
-    assert!(
-        SanityCheckPlan::new()
-            .optimize(Arc::clone(&reordered), &config)
-            .is_err()
-    );
+    assert!(check_plan_tree_sanity(&reordered, &config.optimizer).is_err());
 
     // The second distribution pass repairs it. The two joins no longer share
     // a partitioning, so the result is a plain union.
     let pass2 = EnsureRequirements::new().optimize(reordered, &config)?;
-    SanityCheckPlan::new().optimize(Arc::clone(&pass2), &config)?;
+    check_plan_tree_sanity(&pass2, &config.optimizer)?;
     assert_plan!(pass2,
         @r"
     UnionExec
@@ -6794,20 +6954,15 @@ impl ExecutionPlan for CountingStatsExec {
 /// recurse to the leaf. With one `StatisticsContext` shared across the pass the
 /// leaf is computed once; with a fresh context per node it is recomputed once
 /// per ancestor. This directly detects a regression where the cache is not
-/// actually shared (e.g. reset on every node), which no plan-output assertion
-/// can catch because the optimized plan is identical either way.
+/// actually shared (for example, by allocating a context per node), which no
+/// plan-output assertion can catch because the optimized plan is identical either
+/// way.
 #[test]
 fn ensure_distribution_shares_statistics_cache() -> Result<()> {
     // Count how many times a leaf's statistics are computed over a stack of
     // `depth` pass-through operators sitting on top of it. Each ancestor's
     // distribution enforcement inspects its child's statistics, which recurse to
     // the leaf.
-    //
-    // The measured arm drives the real `EnsureRequirements` rule, so the sharing
-    // and the cache-reset condition under test are the ones the rule actually
-    // uses — reimplementing them here would keep passing even if the rule
-    // stopped sharing. The baseline arm allocates a fresh `StatisticsContext`
-    // per node, reproducing the behavior before this change.
     fn deep_plan(depth: usize, calls: &Arc<AtomicUsize>) -> Arc<dyn ExecutionPlan> {
         let mut plan: Arc<dyn ExecutionPlan> =
             Arc::new(CountingStatsExec::new(parquet_exec(), Arc::clone(calls)));
@@ -6820,8 +6975,8 @@ fn ensure_distribution_shares_statistics_cache() -> Result<()> {
     fn config() -> ConfigOptions {
         let mut config = ConfigOptions::new();
         config.execution.target_partitions = 10;
-        // Keep the plan a fixpoint so no node is rebuilt and the shared cache is
-        // never reset; statistics are still computed for the round-robin decision.
+        // Keep the plan a fixpoint; statistics are still computed for the
+        // round-robin decision.
         config.optimizer.enable_round_robin_repartition = false;
         config
     }
@@ -6852,8 +7007,8 @@ fn ensure_distribution_shares_statistics_cache() -> Result<()> {
     let (shared_shallow, fresh_shallow) = (via_rule(4)?, per_node_context(4)?);
     let (shared_deep, fresh_deep) = (via_rule(12)?, per_node_context(12)?);
 
-    // Sharing strictly reduces statistics recomputation at any depth. A rule that
-    // stopped sharing (or reset the cache on every node) would make these equal.
+    // Sharing strictly reduces statistics recomputation at any depth. A rule
+    // that stopped sharing would make these equal.
     assert!(
         shared_shallow < fresh_shallow && shared_deep < fresh_deep,
         "shared cache must recompute less: shallow {shared_shallow} vs {fresh_shallow}, \

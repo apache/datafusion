@@ -1016,3 +1016,131 @@ FROM (VALUES ('abc')) t(s);
 
 statement ok
 DROP VIEW guarded_cast;
+
+# Struct field accesses in CASE branches are evaluated ahead of the branches,
+# while fallible branch expressions over them are still guarded.
+statement ok
+CREATE TABLE struct_case AS VALUES
+    (1, named_struct('a', 0, 'b', 'zero', 'l', [named_struct('x', 1)])),
+    (2, named_struct('a', 2, 'b', 'two', 'l', [named_struct('x', 2)])),
+    (3, named_struct('a', NULL, 'b', 'null', 'l', NULL)),
+    (4, named_struct('a', 5, 'b', 'five', 'l', [])),
+    (5, NULL);
+
+query IT?I
+SELECT column1,
+       CASE WHEN column2['a'] = 0 THEN column2['b']
+            WHEN column2['a'] > 1 THEN upper(column2['b'])
+            ELSE 'other' END,
+       CASE column2['a'] WHEN 2 THEN column2['l'] WHEN 5 THEN [named_struct('x', 5)] END,
+       CASE WHEN column2['a'] <> 0 THEN 10 / column2['a'] ELSE column1 END
+FROM struct_case
+ORDER BY column1;
+----
+1 zero NULL 1
+2 TWO [{x: 2}] 5
+3 other NULL 3
+4 FIVE [{x: 5}] 2
+5 other NULL 5
+
+# A struct used as a whole alongside its fields
+query I?
+SELECT column1,
+       CASE WHEN column2['a'] = 2 THEN column2 WHEN column2['a'] = 5 THEN NULL END
+FROM struct_case
+ORDER BY column1;
+----
+1 NULL
+2 {a: 2, b: two, l: [{x: 2}]}
+3 NULL
+4 NULL
+5 NULL
+
+statement ok
+DROP TABLE struct_case;
+
+# Map lookups are not evaluated ahead of the branches: they may fail for rows
+# that no branch selects
+statement ok
+create table mt as values (1, map(['a', 'b'], [10, 20])), (2, map(['c'], [30]));
+
+query I
+SELECT CASE WHEN column1 < 0 THEN column2[7] WHEN column1 > 100 THEN column2[8] ELSE 0 END FROM mt
+----
+0
+0
+
+query I
+SELECT CASE WHEN column1 = 1 THEN column2['a'] WHEN column1 = 2 THEN column2['c'] ELSE 0 END FROM mt
+----
+10
+30
+
+statement ok
+drop table mt;
+
+statement ok
+CREATE TABLE case_eq (s string) AS VALUES ('a'), ('b'), (NULL), ('c');
+
+# Immutable `CASE WHEN` arms get pulled up even where CSE can't reach.
+query T
+SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN lower(s) = 'b' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+x
+y
+none
+z
+
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN lower(s) = 'b' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE lower(case_eq.s) WHEN Utf8View("a") THEN Utf8("x") WHEN Utf8View("b") THEN Utf8("y") WHEN Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN lower(case_eq.s) = Utf8("b") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE lower(s@0) WHEN a THEN x WHEN b THEN y WHEN c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN lower(case_eq.s) = Utf8("b") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT rowsort
+SELECT s, CASE WHEN 'a' = lower(s) THEN 'first'
+               WHEN lower(s) = 'b' THEN 'second'
+               ELSE 'other' END
+FROM (VALUES ('A'), ('B'), ('C')) AS t(s);
+----
+A first
+B second
+C other
+
+
+## When function is volitale, it can't be pulled up
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN random()::STRING = 'a' THEN 'x' WHEN random()::STRING = 'b' THEN 'y' WHEN random()::STRING = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN CAST(random() AS Utf8View) = Utf8View("a") THEN Utf8("x") WHEN CAST(random() AS Utf8View) = Utf8View("b") THEN Utf8("y") WHEN CAST(random() AS Utf8View) = Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN random() = Utf8("a") THEN Utf8("x") WHEN random() = Utf8("b") THEN Utf8("y") WHEN random() = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE WHEN CAST(random() AS Utf8View) = a THEN x WHEN CAST(random() AS Utf8View) = b THEN y WHEN CAST(random() AS Utf8View) = c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN random() = Utf8("a") THEN Utf8("x") WHEN random() = Utf8("b") THEN Utf8("y") WHEN random() = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+## When the branches are different are different, they can't be optimized
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN upper(s) = 'B' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8View("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8View("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE WHEN lower(s@0) = a THEN x WHEN upper(s@0) = B THEN y WHEN lower(s@0) = c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE case_eq;

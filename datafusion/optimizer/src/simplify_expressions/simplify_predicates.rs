@@ -15,7 +15,6 @@
 //! `false` so that later rules can prune the plan they filter.
 
 use super::utils::{is_false, is_null};
-use datafusion_common::float_semantics::normalize_float_scalar;
 use datafusion_common::{Column, DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_expr::utils::{
     conjunction, disjunction, split_binary_owned, split_conjunction_owned,
@@ -161,9 +160,11 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
         return Ok(predicates);
     }
 
-    // Group predicates by their column reference
-    let mut column_predicates: BTreeMap<Column, Vec<Expr>> = BTreeMap::new();
-    let mut other_predicates = Vec::with_capacity(predicates.len());
+    // A column's simplified comparisons take the place of its first comparison. Only
+    // its later comparisons move ahead of other conjuncts, and the simplified ones are
+    // at least as strict as those they replace, so no conjunct runs on more rows.
+    let mut groups: Vec<Vec<Expr>> = Vec::with_capacity(predicates.len());
+    let mut column_groups: BTreeMap<Column, usize> = BTreeMap::new();
 
     for pred in predicates {
         match pred {
@@ -188,10 +189,12 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
                 {
                     let mut right = right;
                     normalize_literal(right.as_mut());
-                    column_predicates
-                        .entry(col)
-                        .or_default()
-                        .push(Expr::BinaryExpr(BinaryExpr { left, op, right }));
+                    push_column_predicate(
+                        &mut column_groups,
+                        &mut groups,
+                        col,
+                        Expr::BinaryExpr(BinaryExpr { left, op, right }),
+                    );
                 } else if let (Some(_), Some(col), Some(swapped_op)) = (
                     left.as_literal(),
                     extract_column_from_expr(&right),
@@ -201,29 +204,27 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
                     // operand order compare equal below
                     let mut left = left;
                     normalize_literal(left.as_mut());
-                    column_predicates
-                        .entry(col)
-                        .or_default()
-                        .push(Expr::BinaryExpr(BinaryExpr {
+                    push_column_predicate(
+                        &mut column_groups,
+                        &mut groups,
+                        col,
+                        Expr::BinaryExpr(BinaryExpr {
                             left: right,
                             op: swapped_op,
                             right: left,
-                        }));
+                        }),
+                    );
                 } else {
-                    other_predicates.push(Expr::BinaryExpr(BinaryExpr {
-                        left,
-                        op,
-                        right,
-                    }));
+                    groups.push(vec![Expr::BinaryExpr(BinaryExpr { left, op, right })]);
                 }
             }
-            _ => other_predicates.push(pred),
+            _ => groups.push(vec![pred]),
         }
     }
 
     // Process each column's predicates to remove redundancies
-    let mut result = other_predicates;
-    for (_, preds) in column_predicates {
+    for i in column_groups.into_values() {
+        let preds = std::mem::take(&mut groups[i]);
         // Literals of one column that cannot be ordered against each other carry no
         // information we can use, so keep the predicates as they were written
         let simplified = match simplify_column_predicates(preds.clone()) {
@@ -233,10 +234,23 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
         if simplified.iter().any(is_false) {
             return Ok(always_false());
         }
-        result.extend(simplified);
+        groups[i] = simplified;
     }
 
-    Ok(result)
+    Ok(groups.into_iter().flatten().collect())
+}
+
+fn push_column_predicate(
+    column_groups: &mut BTreeMap<Column, usize>,
+    groups: &mut Vec<Vec<Expr>>,
+    col: Column,
+    predicate: Expr,
+) {
+    let i = *column_groups.entry(col).or_insert_with(|| {
+        groups.push(vec![]);
+        groups.len() - 1
+    });
+    groups[i].push(predicate);
 }
 
 /// Simplifies predicates related to a single column.
@@ -409,7 +423,7 @@ fn op_and_literal(predicate: &Expr) -> Result<(Operator, &ScalarValue)> {
 fn normalize_literal(expr: &mut Expr) {
     if let Expr::Literal(value, _) = expr {
         let original = std::mem::replace(value, ScalarValue::Null);
-        *value = normalize_float_scalar(original);
+        *value = original.normalize();
     }
 }
 

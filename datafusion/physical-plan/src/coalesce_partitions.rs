@@ -15,6 +15,7 @@ use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
     Statistics,
 };
+use crate::execution_plan::LimitBehavior;
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use crate::projection::{ProjectionExec, make_with_child};
@@ -288,6 +289,10 @@ impl ExecutionPlan for CoalescePartitionsExec {
         true
     }
 
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::Merge
+    }
+
     fn cardinality_effect(&self) -> CardinalityEffect {
         if self.fetch.is_none() {
             CardinalityEffect::Equal
@@ -345,36 +350,34 @@ impl ExecutionPlan for CoalescePartitionsExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // CoalescePartitionsExec merges multiple partitions into one, which loses
-        // global ordering. However, we can still push the sort requirement down
-        // to optimize individual partitions - the Sort operator above will handle
-        // the global ordering.
-        //
-        // Note: The result will always be at most Inexact (never Exact) when there
-        // are multiple partitions, because merging destroys global ordering.
         let result = self.input.try_pushdown_sort(order)?;
 
-        // If we have multiple partitions, we can't return Exact even if the
-        // underlying source claims Exact - merging destroys global ordering
-        let has_multiple_partitions =
-            self.input.output_partitioning().partition_count() > 1;
+        // Count partitions on the answer: an `Exact` input may have split into
+        // more partitions than it had.
+        if let SortOrderPushdownResult::Exact { inner } = &result
+            && inner.output_partitioning().partition_count() > 1
+        {
+            // Every partition is in order, so a merge can replace this coalesce:
+            // return the input itself, with more partitions than this node, and
+            // let the caller merge them (see `PushdownSort`).
+            if self.fetch.is_none() {
+                return Ok(result);
+            }
+            // This node's fetch keeps whichever rows arrive first, before the
+            // sort above. Replacing the coalesce with a merge would change which
+            // rows it keeps, so the coalesce and the sort stay. An exact rewrite
+            // then does not pay off: it may buffer a row group to read it back to
+            // front (see `FileScanConfig::try_pushdown_sort`). Keep the input as
+            // it was.
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
 
-        result
-            .try_map(|new_input| {
-                Ok(
-                    Arc::new(
-                        CoalescePartitionsExec::new(new_input).with_fetch(self.fetch),
-                    ) as Arc<dyn ExecutionPlan>,
-                )
-            })
-            .map(|r| {
-                if has_multiple_partitions {
-                    // Downgrade Exact to Inexact when merging multiple partitions
-                    r.into_inexact()
-                } else {
-                    r
-                }
-            })
+        result.try_map(|new_input| {
+            Ok(
+                Arc::new(CoalescePartitionsExec::new(new_input).with_fetch(self.fetch))
+                    as Arc<dyn ExecutionPlan>,
+            )
+        })
     }
 
     #[cfg(feature = "proto")]
@@ -463,8 +466,31 @@ mod tests {
 
     use arrow::array::RecordBatch;
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_physical_expr::expressions::col;
 
     use futures::FutureExt;
+
+    #[rstest::rstest]
+    #[case::single_partition(1)]
+    #[case::multiple_partitions(2)]
+    fn coalesce_clears_explicit_grouping(#[case] partitions: usize) -> Result<()> {
+        let input = test::mem_exec(partitions);
+        let grouping = col("i", &input.schema())?;
+        let input = Arc::new(
+            input.try_with_grouping_information(vec![vec![Arc::clone(&grouping)]])?,
+        );
+        assert!(
+            input
+                .properties()
+                .equivalence_properties()
+                .grouping_satisfy([Arc::clone(&grouping)])?
+        );
+        let merge = CoalescePartitionsExec::new(input);
+        let properties = merge.properties().equivalence_properties();
+        assert!(properties.geq_class().is_empty());
+        assert!(!properties.grouping_satisfy([grouping])?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn merge() -> Result<()> {

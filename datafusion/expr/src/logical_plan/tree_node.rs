@@ -373,14 +373,12 @@ impl TreeNode for LogicalPlan {
                 (cte, continuation)
                     .map_elements(f)?
                     .update_data(|(cte, continuation)| {
-                        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                            MaterializedCte {
-                                id,
-                                name,
-                                cte,
-                                continuation,
-                            },
-                        ))
+                        LogicalPlan::from(MaterializedCte {
+                            id,
+                            name,
+                            cte,
+                            continuation,
+                        })
                     })
             }
             LogicalPlan::Statement(stmt) => match stmt {
@@ -396,7 +394,7 @@ impl TreeNode for LogicalPlan {
             | LogicalPlan::EmptyRelation { .. }
             | LogicalPlan::Values { .. }
             | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
-            | LogicalPlan::DescribeTable(_) => Transformed::no(self),
+            | LogicalPlan::Show(_) => Transformed::no(self),
         })
     }
 }
@@ -533,7 +531,7 @@ impl LogicalPlan {
             | LogicalPlan::Dml(_)
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
-            | LogicalPlan::DescribeTable(_) => Ok(TreeNodeRecursion::Continue),
+            | LogicalPlan::Show(_) => Ok(TreeNodeRecursion::Continue),
         }
     }
 
@@ -544,6 +542,9 @@ impl LogicalPlan {
     /// # Notes
     /// * Similar to [`TreeNode::map_children`] but for this node's expressions.
     /// * Visits only the top level expressions (Does not recurse into each expression)
+    /// * A `Projection` whose expressions were rewritten gets its schema derived
+    ///   again from the new expressions, so the new expressions must resolve
+    ///   against the current input.
     pub fn map_expressions<F: FnMut(Expr) -> Result<Transformed<Expr>>>(
         self,
         mut f: F,
@@ -553,13 +554,25 @@ impl LogicalPlan {
                 expr,
                 input,
                 schema,
-            }) => expr.map_elements(f)?.update_data(|expr| {
-                LogicalPlan::Projection(Projection {
-                    expr,
-                    input,
-                    schema,
-                })
-            }),
+            }) => {
+                let expr = expr.map_elements(f)?;
+                if expr.transformed {
+                    // A projection's output fields are derived from its
+                    // expressions, so rewritten expressions need a freshly
+                    // derived schema.
+                    expr.map_data(|expr| {
+                        Projection::try_new(expr, input).map(LogicalPlan::Projection)
+                    })?
+                } else {
+                    expr.update_data(|expr| {
+                        LogicalPlan::Projection(Projection {
+                            expr,
+                            input,
+                            schema,
+                        })
+                    })
+                }
+            }
             LogicalPlan::Values(Values { schema, values }) => values
                 .map_elements(f)?
                 .update_data(|values| LogicalPlan::Values(Values { schema, values })),
@@ -821,7 +834,7 @@ impl LogicalPlan {
             | LogicalPlan::Dml(_)
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
-            | LogicalPlan::DescribeTable(_) => Transformed::no(self),
+            | LogicalPlan::Show(_) => Transformed::no(self),
         })
     }
 

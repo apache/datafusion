@@ -13,11 +13,17 @@ use crate::file_groups::FileGroupPartitioner;
 use crate::file_scan_config::FileScanConfig;
 use crate::file_stream::FileOpener;
 use crate::morsel::{FileOpenerMorselizer, Morselizer};
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionFileSourceFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_file_source;
 #[expect(deprecated)]
 use crate::schema_adapter::SchemaAdapterFactory;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, not_impl_err};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion_physical_plan::DisplayFormatType;
@@ -93,6 +99,18 @@ pub trait FileSource: Any + Send + Sync {
 
     /// Initialize new type with batch size configuration
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource>;
+
+    /// Returns a copy of this source that charges the memory it buffers
+    /// while scanning to `pool`, or `None` (the default) when the source
+    /// keeps nothing worth accounting for between the batches it emits.
+    ///
+    /// Called with the task's memory pool before the scan is opened.
+    fn with_memory_pool(
+        &self,
+        _memory_pool: &Arc<dyn MemoryPool>,
+    ) -> Option<Arc<dyn FileSource>> {
+        None
+    }
 
     /// Returns the filter expression that will be applied *during* the file scan.
     ///
@@ -327,10 +345,12 @@ pub trait FileSource: Any + Send + Sync {
     /// Deprecated: Set optional schema adapter factory.
     ///
     /// `SchemaAdapterFactory` has been removed. Use `PhysicalExprAdapterFactory` instead.
-    /// See `upgrading.md` for more details.
+    /// See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     #[deprecated(
         since = "53.0.0",
-        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     fn with_schema_adapter_factory(
@@ -338,17 +358,19 @@ pub trait FileSource: Any + Send + Sync {
         _factory: Arc<dyn SchemaAdapterFactory>,
     ) -> Result<Arc<dyn FileSource>> {
         not_impl_err!(
-            "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+            "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
         )
     }
 
     /// Deprecated: Returns the current schema adapter factory if set.
     ///
     /// `SchemaAdapterFactory` has been removed. Use `PhysicalExprAdapterFactory` instead.
-    /// See `upgrading.md` for more details.
+    /// See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     #[deprecated(
         since = "53.0.0",
-        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     fn schema_adapter_factory(&self) -> Option<Arc<dyn SchemaAdapterFactory>> {
@@ -372,28 +394,24 @@ pub trait FileSource: Any + Send + Sync {
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion>;
 
-    /// Serialize this file source into a full [`PhysicalPlanNode`] (a
-    /// `DataSourceExec` wrapping the `FileScanConfig`), if it knows how.
+    /// Serialize the format-specific part of this file source into a
+    /// [`FileSourceNode`], if it knows how. The shared [`FileScanConfig`]
+    /// encodes the format-agnostic base alongside it.
     ///
-    /// `base` is the shared [`FileScanConfig`] this source is wrapped in; the
-    /// format-agnostic parts (file groups, schema, statistics, ordering,
-    /// projection, …) are encoded via
-    /// [`FileScanConfig::try_to_proto`](crate::file_scan_config::FileScanConfig::try_to_proto),
-    /// and the concrete source appends its format-specific fields (e.g. CSV
-    /// delimiter/quote) around it.
+    /// A file source defined outside DataFusion returns the `extension` arm, which
+    /// carries a name and an opaque payload.
+    /// Implement [`ExtensionFileSourceFromProto`] and register it so that the
+    /// decoding session can rebuild the file source from that payload.
     ///
-    /// * `Ok(None)` (the default) — this source has no proto hook yet; the
-    ///   caller falls back to the central downcast chain in `datafusion-proto`.
-    /// * `Ok(Some(node))` — fully serialized; the caller must not fall back.
+    /// The default returns `Ok(None)`. The caller then encodes the whole
+    /// [`DataSourceExec`](crate::source::DataSourceExec) with its extension codec.
     ///
-    /// [`PhysicalPlanNode`]: datafusion_proto_models::protobuf::PhysicalPlanNode
-    /// [`FileScanConfig`]: crate::file_scan_config::FileScanConfig
+    /// [`FileSourceNode`]: datafusion_proto_models::protobuf::FileSourceNode
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_file_source(
         &self,
-        _base: &FileScanConfig,
         _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileSourceNode>> {
         Ok(None)
     }
 }

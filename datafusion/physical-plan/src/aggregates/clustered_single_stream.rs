@@ -20,7 +20,7 @@ use super::order::GroupClusteringMode;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::aggregates::AggregateMode;
-use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
+use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::stream::EmptyRecordBatchStream;
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 
@@ -249,6 +249,10 @@ impl ClusteredSingleAggregateStream {
         next_state: ClusteredSingleAggregateState,
     ) -> ClusteredSingleAggregateStateTransition {
         let batch_memory = batch.get_array_memory_size();
+        // The slices emitted from `Outputting` share this batch's buffers:
+        // record rows and bytes once here, and count each emitted slice in
+        // `output_batches`.
+        self.baseline_metrics.record_output_bytes(&batch);
         match self.reservation.try_resize(table_memory + batch_memory) {
             Ok(()) => ControlFlow::Continue(ClusteredSingleAggregateState::Outputting {
                 batch,
@@ -260,10 +264,8 @@ impl ClusteredSingleAggregateStream {
                 if let Err(e) = self.reservation.try_resize(table_memory) {
                     return Self::break_with_err(e);
                 }
-                ControlFlow::Break((
-                    Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
-                    next_state,
-                ))
+                self.baseline_metrics.record_output_batch();
+                ControlFlow::Break((Poll::Ready(Some(Ok(batch))), next_state))
             }
             Err(e) => Self::break_with_err(e),
         }
@@ -364,7 +366,12 @@ impl ClusteredSingleAggregateStream {
                 match (result, oom) {
                     // Some finalized groups can be emitted. Yield them in
                     // slices, then continue aggregating input.
-                    (Ok(Some(batch)), _) => {
+                    (Ok(Some(batch)), oom) => {
+                        if oom.is_some() {
+                            // Release the capacity the table grew for this batch
+                            // so that reserving the remaining groups can succeed.
+                            table.shrink_to_fit();
+                        }
                         let table_memory = Self::reservation_size_for_table(
                             &table,
                             spill_context.as_deref(),
@@ -590,8 +597,9 @@ impl ClusteredSingleAggregateStream {
         if batch.num_rows() > self.batch_size {
             let output = batch.slice(0, self.batch_size);
             let batch = batch.slice(self.batch_size, batch.num_rows() - self.batch_size);
+            self.baseline_metrics.record_output_batch();
             return ControlFlow::Break((
-                Poll::Ready(Some(Ok(output.record_output(&self.baseline_metrics)))),
+                Poll::Ready(Some(Ok(output))),
                 ClusteredSingleAggregateState::Outputting {
                     batch,
                     batch_memory,
@@ -604,10 +612,8 @@ impl ClusteredSingleAggregateStream {
         if let Err(e) = self.reservation.try_shrink(batch_memory) {
             return Self::break_with_err(e);
         }
-        ControlFlow::Break((
-            Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
-            *next_state,
-        ))
+        self.baseline_metrics.record_output_batch();
+        ControlFlow::Break((Poll::Ready(Some(Ok(batch))), *next_state))
     }
 }
 
@@ -757,9 +763,9 @@ mod tests {
     use super::*;
     use crate::aggregates::PhysicalGroupBy;
     use crate::aggregates::clustered_test_util::{
-        assert_completed_groups_emitted_under_limit,
-        assert_resources_exhausted_under_limit, full_batches, held_memory,
-        single_key_batches, sum_over_sorted_input,
+        assert_completed_groups_emitted_under_limit, assert_output_unchanged_under_limit,
+        assert_resources_exhausted_under_limit, distinct_key_batches, full_batches,
+        held_memory, single_key_batches, sum_over_sorted_input,
     };
     use crate::collect;
     use crate::test::TestMemoryExec;
@@ -820,11 +826,7 @@ mod tests {
             Arc::clone(&schema),
         )?;
         let context = TaskContext::default()
-            .with_session_config(
-                SessionConfig::new()
-                    .with_batch_size(4)
-                    .set_bool("datafusion.execution.enable_migration_aggregate", true),
-            )
+            .with_session_config(SessionConfig::new().with_batch_size(4))
             .with_runtime(
                 RuntimeEnvBuilder::new()
                     .with_memory_pool(pool)
@@ -856,6 +858,17 @@ mod tests {
         let plan = sum_over_sorted_input(AggregateMode::Single, &["k"], full_batches())?;
         assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
         assert_completed_groups_emitted_under_limit(&plan).await
+    }
+
+    /// The limit fits the active group, but not the capacity the table grows
+    /// for one batch, so the table must release it after the completed groups
+    /// are emitted.
+    #[tokio::test]
+    async fn completed_groups_release_batch_capacity() -> Result<()> {
+        let plan =
+            sum_over_sorted_input(AggregateMode::Single, &["k"], distinct_key_batches())?;
+        assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
+        assert_output_unchanged_under_limit(&plan, 100 * 1024).await
     }
 
     /// A single key never completes a group before the input ends. The limit

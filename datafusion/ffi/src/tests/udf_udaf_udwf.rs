@@ -8,7 +8,7 @@ use arrow_schema::DataType;
 use datafusion_catalog::TableFunctionImpl;
 use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
-use datafusion_expr::sort_properties::ExprProperties;
+use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     AggregateUDF, ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility, WindowUDF,
@@ -161,6 +161,44 @@ impl ScalarUDFImpl for PlacementUDF {
         inputs: &[ExprProperties],
     ) -> datafusion_common::Result<bool> {
         Ok(inputs.iter().all(|input| input.preserves_lex_ordering))
+    }
+
+    fn output_ordering(
+        &self,
+        inputs: &[ExprProperties],
+    ) -> datafusion_common::Result<SortProperties> {
+        // Reverse the input ordering, which the default derived from
+        // `preserves_lex_ordering` would keep unchanged.
+        match inputs {
+            [input] => Ok(-input.sort_properties),
+            _ => datafusion_common::internal_err!(
+                "output_ordering requires exactly one input"
+            ),
+        }
+    }
+
+    fn strictly_order_preserving(
+        &self,
+        inputs: &[ExprProperties],
+    ) -> datafusion_common::Result<bool> {
+        // Follow the input, which differs from the default of `false`.
+        match inputs {
+            [input] => Ok(input.strictly_order_preserving),
+            _ => datafusion_common::internal_err!(
+                "strictly_order_preserving requires exactly one input"
+            ),
+        }
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        // Unlike the default which always folds, fold only a single small
+        // non-null literal or an ascending pair, so the test catches
+        // dropped, reordered, or truncated arguments.
+        match args {
+            [ScalarValue::Int64(Some(v))] => *v < 100,
+            [ScalarValue::Int64(Some(a)), ScalarValue::Int64(Some(b))] => a < b,
+            _ => false,
+        }
     }
 }
 
