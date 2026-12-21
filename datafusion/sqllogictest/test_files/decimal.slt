@@ -1503,12 +1503,26 @@ no match
 match
 no match
 
-# More fractional digits than the column's scale: the cast stays on the column
-query R
-SELECT price FROM prices WHERE price < 1234567.891 ORDER BY price;
+query B
+SELECT 1234567.89 IN (SELECT price FROM prices);
 ----
-123456.78
-1234567.89
+true
+
+query B
+SELECT 1234567.89 = ANY (SELECT price FROM prices);
+----
+true
+
+query B
+SELECT (1234567.89, 1) IN (SELECT price, 1 FROM prices);
+----
+true
+
+# The shortest representation of 2^60 is `1152921504606847000`
+query B
+SELECT arrow_cast(1152921504606846976, 'Decimal128(38, 0)') = 1152921504606846976.0;
+----
+true
 
 statement ok
 set datafusion.explain.logical_plan_only = true;
@@ -1520,8 +1534,51 @@ logical_plan
 01)Filter: prices.price = Decimal128(1234567.89,10,2)
 02)--TableScan: prices projection=[price]
 
+# More fractional digits than the scale of the common type `Decimal128(30, 15)`:
+# the literal is cast
+query TT
+EXPLAIN SELECT price FROM prices WHERE price > 0.1234567890123456;
+----
+logical_plan
+01)Filter: CAST(prices.price AS Decimal128(30, 15)) > Decimal128(0.123456789012346,30,15)
+02)--TableScan: prices projection=[price]
+
 statement ok
 RESET datafusion.explain.logical_plan_only;
 
 statement ok
 DROP TABLE prices;
+
+# A float column cast to the common decimal type is compared with the float
+# literals cast the same way
+statement ok
+CREATE TABLE mixed(f DOUBLE, d DECIMAL(10, 2)) AS VALUES (1234567.89, 1234567.89);
+
+query R
+SELECT f FROM mixed WHERE f IN (1234567.89, d);
+----
+1234567.89
+
+query R
+SELECT f FROM mixed WHERE f BETWEEN 1234567.89 AND d + 1;
+----
+1234567.89
+
+query T
+SELECT CASE f WHEN 1234567.89 THEN 'match' WHEN d THEN 'd' ELSE 'no match' END FROM mixed;
+----
+match
+
+query B
+SELECT 1234567.89 IN (f, 1234567.89) FROM mixed;
+----
+true
+
+# The list elements are compared only with `d`, not with `f`
+query R
+SELECT d FROM mixed WHERE d IN (1234567.89, f);
+----
+1234567.89
+
+statement ok
+DROP TABLE mixed;

@@ -5,6 +5,7 @@
 //! Optimizer rule for type validation and coercion
 
 use arrow::compute::can_cast_types;
+use arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion_expr::binary::BinaryTypeCoercer;
 use itertools::Itertools as _;
 use std::sync::{Arc, LazyLock};
@@ -12,7 +13,10 @@ use std::sync::{Arc, LazyLock};
 use crate::analyzer::AnalyzerRule;
 use crate::utils::{NamePreserver, merge_into_schema};
 
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field,
+    FieldRef, IntervalUnit, Schema, TimeUnit,
+};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
@@ -903,7 +907,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
                         Ok(boolean(Expr::InSubquery(InSubquery::new(
-                            Box::new(cast_to_with_type(
+                            Box::new(cast_comparison_operand(
                                 expr.data,
                                 &expr_type,
                                 &common_type,
@@ -939,7 +943,11 @@ impl<'a> TypeCoercionRewriter<'a> {
                     "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
                 ))?;
                 Ok(boolean(Expr::SetComparison(SetComparison::new(
-                    Box::new(cast_to_with_type(expr.data, &expr_type, &common_type)?),
+                    Box::new(cast_comparison_operand(
+                        expr.data,
+                        &expr_type,
+                        &common_type,
+                    )?),
                     cast_subquery(subquery, &common_type)?,
                     op,
                     quantifier,
@@ -1062,23 +1070,15 @@ impl<'a> TypeCoercionRewriter<'a> {
                         "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
                     )
                 })?;
+                let (expr_cast, bound_cast) = comparison_operands_casts(
+                    (&expr.data, &expr_type),
+                    [(&low.data, &low_type), (&high.data, &high_type)],
+                );
                 Ok(boolean(Expr::Between(Between::new(
-                    Box::new(cast_comparison_operand(
-                        expr.data,
-                        &expr_type,
-                        &coercion_type,
-                    )?),
+                    Box::new(expr_cast(expr.data, &expr_type, &coercion_type)?),
                     negated,
-                    Box::new(cast_comparison_operand(
-                        low.data,
-                        &low_type,
-                        &coercion_type,
-                    )?),
-                    Box::new(cast_comparison_operand(
-                        high.data,
-                        &high_type,
-                        &coercion_type,
-                    )?),
+                    Box::new(bound_cast(low.data, &low_type, &coercion_type)?),
+                    Box::new(bound_cast(high.data, &high_type, &coercion_type)?),
                 ))))
             }
             Expr::InList(InList {
@@ -1110,16 +1110,17 @@ impl<'a> TypeCoercionRewriter<'a> {
                         list_data_types.iter().join(", ")
                     ),
                     Some(coerced_type) => {
-                        let cast_expr = cast_comparison_operand(
-                            expr.data,
-                            &expr_data_type,
-                            &coerced_type,
-                        )?;
+                        let (expr_cast, list_cast) = comparison_operands_casts(
+                            (&expr.data, &expr_data_type),
+                            coerced_list.iter().zip(&list_data_types),
+                        );
+                        let cast_expr =
+                            expr_cast(expr.data, &expr_data_type, &coerced_type)?;
                         let cast_list_expr = coerced_list
                             .into_iter()
                             .zip(list_data_types.iter())
                             .map(|(list_expr, list_dt)| {
-                                cast_comparison_operand(list_expr, list_dt, &coerced_type)
+                                list_cast(list_expr, list_dt, &coerced_type)
                             })
                             .collect::<Result<Vec<_>>>()?;
                         Ok(boolean(Expr::InList(InList::new(
@@ -1643,8 +1644,9 @@ fn coerced_argument_fields<F: UDFCoercionExt>(
 /// Casts an operand of a comparison to `target_type`.
 ///
 /// A `Float64` literal compared with a decimal becomes the decimal written by its
-/// shortest round-trip representation, if that decimal fits `target_type`
-/// exactly. A `CAST` instead scales the binary value of the float, which turns
+/// shortest round-trip representation (its exact value if it is an integer), if
+/// that decimal fits `target_type` exactly. A `CAST` instead scales the binary
+/// value of the float, which turns
 /// `1234567.89` into `1234567.889999999795200` at scale 15, so the literal no
 /// longer equals a decimal column value `1234567.89`.
 fn cast_comparison_operand(
@@ -1658,6 +1660,39 @@ fn cast_comparison_operand(
         return Ok(Expr::Literal(decimal, metadata.clone()));
     }
     cast_to_with_type(expr, this_type, target_type)
+}
+
+type CastFn = fn(Expr, &DataType, &DataType) -> Result<Expr>;
+
+/// Returns the casts for the subject and for the other operands of a BETWEEN,
+/// IN list or simple CASE, where the subject is `x` in `x IN (a, b)`,
+/// `x BETWEEN a AND b` and `CASE x WHEN a ...`. Each other operand is compared
+/// only with the subject.
+///
+/// A float literal keeps a `CAST` if an operand compared with it is a float that
+/// is not a literal, as that operand is cast from its binary value: in
+/// `f IN (1234567.89, d)`, with `f` a `DOUBLE` column and `d` a decimal column,
+/// a row with `f = 1234567.89` matches only if the literal is cast the same way.
+/// If the subject is a literal that keeps a `CAST`, the other literals keep it
+/// too, so that `1234567.89 IN (f, 1234567.89)` stays true.
+fn comparison_operands_casts<'a>(
+    subject: (&Expr, &DataType),
+    others: impl IntoIterator<Item = (&'a Expr, &'a DataType)>,
+) -> (CastFn, CastFn) {
+    let is_float_column = |(expr, data_type): (&Expr, &DataType)| {
+        data_type.is_floating() && !matches!(expr, Expr::Literal(..))
+    };
+    let subject_keeps_cast = others.into_iter().any(is_float_column);
+    let others_keep_cast = is_float_column(subject)
+        || (matches!(subject.0, Expr::Literal(..)) && subject_keeps_cast);
+    let cast = |keep_cast: bool| -> CastFn {
+        if keep_cast {
+            cast_to_with_type
+        } else {
+            cast_comparison_operand
+        }
+    };
+    (cast(subject_keeps_cast), cast(others_keep_cast))
 }
 
 fn float_to_exact_decimal(
@@ -1677,15 +1712,46 @@ fn float_to_exact_decimal(
     if !v.is_finite() {
         return None;
     }
-    // `Display` writes the shortest representation that parses back to the
-    // same float, without an exponent
-    let text = v.to_string();
+    let text = if v.fract() != 0.0 {
+        // `Display` writes the shortest representation that parses back to the
+        // same float, without an exponent
+        v.to_string()
+    } else if v.abs() < i128::MAX as f64 {
+        // From 2^53, the shortest representation can replace the last digits
+        // with zeros: 2^60 is `1152921504606846976`, written
+        // `1152921504606847000`
+        (*v as i128).to_string()
+    } else {
+        return None;
+    };
     let fraction_digits = text.split_once('.').map_or(0, |(_, digits)| digits.len());
     if fraction_digits > usize::try_from(*scale).ok()? {
         return None;
     }
-    // Fails if the integer digits exceed the precision
-    ScalarValue::Utf8(Some(text)).cast_to(target_type).ok()
+    // `parse_decimal` fails if the integer digits exceed the precision
+    match *target_type {
+        DataType::Decimal32(precision, scale) => {
+            parse_decimal::<Decimal32Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal32(Some(value), precision, scale))
+        }
+        DataType::Decimal64(precision, scale) => {
+            parse_decimal::<Decimal64Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal64(Some(value), precision, scale))
+        }
+        DataType::Decimal128(precision, scale) => {
+            parse_decimal::<Decimal128Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal128(Some(value), precision, scale))
+        }
+        DataType::Decimal256(precision, scale) => {
+            parse_decimal::<Decimal256Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal256(Some(value), precision, scale))
+        }
+        _ => None,
+    }
 }
 
 fn coerce_scalar_function_argument(
@@ -1843,11 +1909,21 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
         )?;
 
     // do cast if found common coercible types
+    let (case_expr_cast, when_cast) = match (&case_expr, &case_type) {
+        (Some(case_expr), Some(case_type)) => comparison_operands_casts(
+            (case_expr, case_type),
+            when_then_exprs
+                .iter()
+                .map(|(when, _)| when)
+                .zip(&when_types),
+        ),
+        _ => (cast_to_with_type as CastFn, cast_to_with_type as CastFn),
+    };
     let case_expr = case_expr
         .zip(case_when_coerce_type.as_ref())
         .zip(case_type.as_ref())
         .map(|((case_expr, coercible_type), orig_type)| {
-            cast_comparison_operand(case_expr, orig_type, coercible_type)
+            case_expr_cast(case_expr, orig_type, coercible_type)
         })
         .transpose()?
         .map(Box::new);
@@ -1856,17 +1932,15 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
         .zip(when_types.iter().zip(then_types.iter()))
         .map(|((when, then), (orig_when_type, orig_then_type))| {
             let when_type = case_when_coerce_type.as_ref().unwrap_or(&DataType::Boolean);
-            let when = cast_comparison_operand(when, orig_when_type, when_type).map_err(
-                |e| {
-                    DataFusionError::Context(
-                        format!(
-                            "WHEN expressions in CASE couldn't be \
+            let when = when_cast(when, orig_when_type, when_type).map_err(|e| {
+                DataFusionError::Context(
+                    format!(
+                        "WHEN expressions in CASE couldn't be \
                          converted to common type ({when_type})"
-                        ),
-                        Box::new(e),
-                    )
-                },
-            )?;
+                    ),
+                    Box::new(e),
+                )
+            })?;
             let then = cast_to_with_type(then, orig_then_type, &then_else_coerce_type)?;
             Ok((Box::new(when), Box::new(then)))
         })
@@ -2054,7 +2128,7 @@ fn coerce_multi_column_in_subquery(
         .ok_or(plan_datafusion_err!(
             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
         ))?;
-        args.push(cast_to_with_type(arg, &expr_type, &common_type)?);
+        args.push(cast_comparison_operand(arg, &expr_type, &common_type)?);
         common_types.push(common_type);
     }
     Ok((
