@@ -8077,22 +8077,24 @@ async fn test_with_array_column_rejects_aggregate_without_sort() -> Result<()> {
 
 #[tokio::test]
 async fn test_with_array_column_plan_display_below_root() -> Result<()> {
+    // Pin the partition count: it appears in the plan above `AddColumnExec`.
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
     let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
     // The filter puts other operators above `AddColumnExec`.
-    let df = dataframe!("id" => [1, 2, 3])?
+    let df = ctx
+        .read_batches(id_batches(3, 3)?)?
         .with_array_column("tag", tag)?
         .filter(col("tag").gt(lit(10)))?;
 
-    let plan = df.create_physical_plan().await?;
-    let displayed = displayable(plan.as_ref()).indent(true).to_string();
-
     // The input is not a child of `AddColumnExec`, so the plan printer cannot
-    // indent it. It has to be shown on the operator's own line.
-    let line = displayed
-        .lines()
-        .find(|line| line.contains("AddColumnExec"))
-        .unwrap();
-    assert_contains!(line, "DataSourceExec");
+    // indent it. It is shown on the operator's own line.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, tag@1 as tag]
+      FilterExec: tag@1 > 10
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          AddColumnExec: tag, input_partitions=1, input=[DataSourceExec: partitions=1, partition_sizes=[1]]
+    ");
     Ok(())
 }
 
@@ -8124,10 +8126,12 @@ async fn test_with_array_column_keeps_input_ordering() -> Result<()> {
         .sort(vec![col("id").sort(true, true)])?;
 
     // Rows leave `AddColumnExec` in the order of the first sort, so the
-    // second sort is not needed.
-    let plan = df.clone().create_physical_plan().await?;
-    let displayed = displayable(plan.as_ref()).indent(true).to_string();
-    assert_eq!(displayed.matches("SortExec").count(), 1, "{displayed}");
+    // second sort is not needed: the only `SortExec` is in the input.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, tag@1 as tag]
+      CooperativeExec
+        AddColumnExec: tag, input_partitions=1, input=[SortExec: expr=[id@0 ASC], preserve_partitioning=[false] [DataSourceExec: partitions=1, partition_sizes=[1]]]
+    ");
 
     assert_batches_eq!(
         &[
@@ -8154,17 +8158,13 @@ async fn test_with_array_column_physical_plan() -> Result<()> {
         .filter(col("id").gt_eq(lit(0)))?
         .with_array_column("tag", tag)?;
 
-    let plan = df.create_physical_plan().await?;
-    let displayed = displayable(plan.as_ref()).indent(true).to_string();
-    // The subtree feeding the positional pairing is planned single-partition...
-    assert!(
-        displayed.contains("AddColumnExec: tag, input_partitions=1"),
-        "{displayed}"
-    );
-    assert!(displayed.contains("partitions=1"), "{displayed}");
-    // ...and the merge is not smuggled in at execute() time.
-    assert!(!displayed.contains("RepartitionExec"), "{displayed}");
-    assert!(!displayed.contains("CoalescePartitionsExec"), "{displayed}");
+    // The session asks for 8 partitions, but the input of `AddColumnExec` is
+    // planned on one: no repartitioning or coalescing below it.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, tag@1 as tag]
+      CooperativeExec
+        AddColumnExec: tag, input_partitions=1, input=[FilterExec: id@0 >= 0 [DataSourceExec: partitions=1, partition_sizes=[10]]]
+    ");
     Ok(())
 }
 
@@ -8180,13 +8180,10 @@ async fn test_with_array_column_consecutive_calls_collapse() -> Result<()> {
         .with_array_column("id", c)?; // replaces an input column
 
     // One operator for all three columns, not one per call.
-    let plan = df.clone().create_physical_plan().await?;
-    let displayed = displayable(plan.as_ref()).indent(true).to_string();
-    assert_eq!(displayed.matches("AddColumnExec").count(), 1, "{displayed}");
-    assert_contains!(
-        &displayed,
-        "AddColumnExec: id (replace), a, b, input_partitions=1"
-    );
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    CooperativeExec
+      AddColumnExec: id (replace), a, b, input_partitions=1, input=[DataSourceExec: partitions=1, partition_sizes=[1]]
+    ");
 
     assert_batches_eq!(
         &[
@@ -8214,9 +8211,12 @@ async fn test_with_array_column_does_not_collapse_across_filter() -> Result<()> 
         .filter(col("id").gt(lit(1)))?
         .with_array_column("b", b)?;
 
-    let plan = df.clone().create_physical_plan().await?;
-    let displayed = displayable(plan.as_ref()).indent(true).to_string();
-    assert_eq!(displayed.matches("AddColumnExec").count(), 2, "{displayed}");
+    // Two operators: the second one has the filter and the first in its input.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, a@1 as a, b@2 as b]
+      CooperativeExec
+        AddColumnExec: b, input_partitions=1, input=[ProjectionExec: expr=[?table?.id@0 as id, a@1 as a] [FilterExec: ?table?.id@0 > 1 [CooperativeExec [AddColumnExec: a, input_partitions=1, input=[DataSourceExec: partitions=1, partition_sizes=[1]]]]]]
+    ");
 
     assert_batches_eq!(
         &[
