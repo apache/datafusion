@@ -353,6 +353,13 @@ pub(crate) fn build_sort_fields(
 }
 
 impl TopK {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.metrics = self.metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     /// Create a new [`TopK`] that stores the top `k` values, as
     /// defined by the sort expressions in `expr`.
     // TODO: make a builder or some other nicer API
@@ -902,6 +909,13 @@ struct TopKMetrics {
 }
 
 impl TopKMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline = self.baseline.with_cpu_time(cpu_time);
+        self
+    }
+
     fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             baseline: BaselineMetrics::new(metrics, partition),
@@ -1839,6 +1853,13 @@ struct PartitionedTopKCore<S> {
 }
 
 impl<S: StoreSlots> PartitionedTopKCore<S> {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub(crate) fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.metrics = self.metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     /// `name` labels the memory consumer, as `name[partition_id]`.
     /// `ranked_schema` is the exec's output schema when it emits the ranking
     /// column, which makes `emit` append it, and `None` to emit `schema` as is.
@@ -2033,6 +2054,13 @@ pub(crate) struct PartitionedTopK {
 }
 
 impl PartitionedTopK {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub(crate) fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.core = self.core.with_cpu_time(cpu_time);
+        self
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         partition_id: usize,
@@ -2426,6 +2454,13 @@ pub(crate) struct PartitionedTopKRank {
 }
 
 impl PartitionedTopKRank {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub(crate) fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.core = self.core.with_cpu_time(cpu_time);
+        self
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         partition_id: usize,
@@ -2816,6 +2851,13 @@ pub(crate) struct PartitionedTopKDenseRank {
 }
 
 impl PartitionedTopKDenseRank {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub(crate) fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.metrics = self.metrics.with_cpu_time(cpu_time);
+        self
+    }
+
     /// `ranked_schema` is as for [`PartitionedTopKCore::try_new`].
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn try_new(

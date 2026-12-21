@@ -369,7 +369,8 @@ impl ExecutionPlan for UnionExec {
             context.session_id(),
             context.task_id()
         );
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         // record the tiny amount of work done in this function so
         // elapsed_compute is reported as non zero
         let elapsed_compute = baseline_metrics.elapsed_compute().clone();
@@ -900,7 +901,8 @@ impl ExecutionPlan for InterleaveExec {
             context.session_id(),
             context.task_id()
         );
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         // record the tiny amount of work done in this function so
         // elapsed_compute is reported as non zero
         let elapsed_compute = baseline_metrics.elapsed_compute().clone();
