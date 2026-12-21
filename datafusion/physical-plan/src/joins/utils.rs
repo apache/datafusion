@@ -194,12 +194,12 @@ pub fn calculate_join_output_ordering(
     }
 }
 
-/// Information about the index and placement (left or right) of the columns
+/// Identifies the source of a join column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnIndex {
-    /// Index of the column
+    /// Index within the input, unused for [`JoinSide::None`].
     pub index: usize,
-    /// Whether the column is at the left or right side
+    /// The input side, or [`JoinSide::None`] for a column produced by the join.
     pub side: JoinSide,
 }
 
@@ -226,8 +226,10 @@ fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> 
     }
 }
 
-/// Creates a schema for a join operation.
-/// The fields from the left side are first
+/// Builds the [join output schema](JoinType#output-schema)
+/// and returns a [`ColumnIndex`] for each output field.
+///
+/// The generated `mark` field has [`JoinSide::None`].
 pub fn build_join_schema(
     left: &Schema,
     right: &Schema,
@@ -2396,12 +2398,8 @@ impl BatchTransformer for BatchSplitter {
     }
 }
 
-/// When the order of the join inputs are changed, the output order of columns
-/// must remain the same.
-///
-/// Joins output columns from their left input followed by their right input.
-/// Thus if the inputs are reordered, the output columns must be reordered to
-/// match the original order.
+/// After swapping inputs, restores the column order defined by the original
+/// [join output schema](JoinType#output-schema).
 pub fn reorder_output_after_swap(
     plan: Arc<dyn ExecutionPlan>,
     left_schema: &Schema,
@@ -2455,8 +2453,7 @@ pub fn swap_join_projection(
     join_type: &JoinType,
 ) -> Option<Vec<usize>> {
     match join_type {
-        // For Anti/Semi join types, projection should remain unmodified,
-        // since these joins output schema remains the same after swap
+        // Swapping inputs preserves the output column order for these joins.
         JoinType::LeftAnti
         | JoinType::LeftSemi
         | JoinType::RightAnti
