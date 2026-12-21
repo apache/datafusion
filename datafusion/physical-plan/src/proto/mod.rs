@@ -444,6 +444,12 @@ impl PhysicalExprDecode for ExecutionPlanDecodeCtx<'_> {
         self.decode_expr(node, schema)
     }
 
+    fn proto_registry(&self) -> Option<Arc<ProtoDecoderRegistry>> {
+        self.task_ctx()
+            .session_config()
+            .get_extension::<ProtoDecoderRegistry>()
+    }
+
     fn session(&self) -> Option<&dyn std::any::Any> {
         Some(self.task_ctx())
     }

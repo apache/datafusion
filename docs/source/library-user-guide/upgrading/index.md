@@ -60,6 +60,14 @@ construct the `ParquetSink` yourself instead and don't call
 
 [#27027]: https://github.com/apache/datafusion/pull/27027
 
+### Custom physical partitioning
+
+Exhaustive matches on `datafusion_physical_expr::Partitioning` need a
+`Custom(layout)` arm. If your integration cannot preserve the provider's
+layout, use `Partitioning::UnknownPartitioning(layout.partition_count())`.
+Treating the layout as native hash partitioning can send matching keys to
+different partitions.
+
 ### Range partitioning accepts equal split points
 
 `datafusion_common::validate_range_split_points` and `RangePartitioning`

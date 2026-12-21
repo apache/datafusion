@@ -2499,3 +2499,60 @@ async fn join_selection_after_enforcement_keeps_output_key_for_partitioned_paren
     ");
     Ok(())
 }
+
+#[tokio::test]
+async fn join_selection_after_enforcement_keeps_custom_layout_for_partitioned_parent()
+-> Result<()> {
+    use super::test_utils::Shards;
+    use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_common::tree_node::TreeNode;
+    use datafusion_datasource::memory::MemorySourceConfig;
+    use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
+
+    let scan = |batches: [RecordBatch; 2]| {
+        let schema = batches[0].schema();
+        MemorySourceConfig::try_new_exec(&batches.map(|batch| vec![batch]), schema, None)
+    };
+    let big = scan([
+        record_batch!(("a", Int32, [0, 1]))?,
+        record_batch!(("a", Int32, [2, 3]))?,
+    ])?;
+    let probe = scan([
+        record_batch!(("k", Int32, [0]))?,
+        record_batch!(("k", Int32, [1]))?,
+    ])?;
+    let key = col("k", &probe.schema())?;
+    let layout = Partitioning::Custom(Arc::new(Shards {
+        keys: vec![Arc::clone(&key)],
+        seed: 0,
+    }));
+    let probe: Arc<dyn ExecutionPlan> =
+        Arc::new(Arc::unwrap_or_clone(probe).with_partitioning(layout));
+    let cross = enforced_cross_join(big, Arc::clone(&probe));
+    let on = vec![(key, col("k", &cross.schema())?)];
+    let parent: Arc<dyn ExecutionPlan> = Arc::new(
+        HashJoinExecBuilder::new(probe, cross, on, JoinType::Inner)
+            .with_partition_mode(PartitionMode::Partitioned)
+            .build()?,
+    );
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 2;
+    check_plan_tree_sanity(&parent, &config.optimizer)?;
+
+    let optimized = JoinSelection::new().optimize(Arc::clone(&parent), &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
+    assert!(optimized.exists(|node| {
+        Ok(node.is::<CrossJoinExec>()
+            && matches!(node.output_partitioning(), Partitioning::Custom(_)))
+    })?);
+
+    let ctx = SessionContext::new();
+    let expected = collect(parent, ctx.task_ctx()).await?;
+    assert_eq!(expected.iter().map(RecordBatch::num_rows).sum::<usize>(), 8);
+    let actual = collect(optimized, ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+    Ok(())
+}

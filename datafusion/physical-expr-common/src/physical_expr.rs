@@ -721,6 +721,13 @@ pub mod proto_decode {
             self.decoder.session()?.downcast_ref()
         }
 
+        /// The session registry for decoding named extensions such as custom layouts.
+        pub fn proto_registry(
+            &self,
+        ) -> Option<Arc<datafusion_proto_models::ProtoDecoderRegistry>> {
+            self.decoder.proto_registry()
+        }
+
         /// Decode an expression node, recursing into child sub-expressions.
         ///
         /// Routes built-in `ExprType` variants through `datafusion-proto`'s
@@ -810,6 +817,13 @@ pub mod proto_decode {
             node: &PhysicalExprNode,
             schema: &Schema,
         ) -> Result<Arc<dyn PhysicalExpr>>;
+
+        /// Session registry, if the decoder has one.
+        fn proto_registry(
+            &self,
+        ) -> Option<Arc<datafusion_proto_models::ProtoDecoderRegistry>> {
+            None
+        }
 
         /// The session the decode runs under, read through
         /// [`PhysicalExprDecodeCtx::session`]. Defaults to `None`.

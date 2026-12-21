@@ -1330,6 +1330,35 @@ fn check_range_join_key_alignment_with_partitions(
 }
 
 #[test]
+fn custom_layout_controls_join_reuse() -> Result<()> {
+    use super::test_utils::Shards;
+
+    let a = col("a", &schema())?;
+    let b = col("b", &schema())?;
+    let scan = |seed| {
+        parquet_exec_with_output_partitioning(Partitioning::Custom(Arc::new(Shards {
+            keys: vec![Arc::clone(&a), Arc::clone(&b)],
+            seed,
+        })))
+    };
+    let on = vec![
+        (Arc::clone(&b), Arc::clone(&b)),
+        (Arc::clone(&a), Arc::clone(&a)),
+    ];
+    let config = TestConfig::default().with_query_execution_partitions(4);
+    for (seed, needs_shuffle) in [(0, false), (1, true)] {
+        let join = hash_join_exec(scan(0), scan(seed), &on, &JoinType::Inner);
+        let plan = config.try_to_plan(join, &[Run::Distribution])?;
+        check_plan_tree_sanity(&plan, &config.config.optimizer)?;
+        assert_eq!(
+            plan.exists(|node| Ok(node.is::<RepartitionExec>()))?,
+            needs_shuffle
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn range_join_key_alignment_reversed_keys() -> Result<()> {
     let partitioning = range_partitioning_multi(
         &[("a", SortOptions::default()), ("b", SortOptions::default())],
