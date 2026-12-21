@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use crate::catalog::DynamicObjectStoreCatalog;
+use crate::cli_context::CliSessionContext;
 use crate::exec;
 use crate::functions::{
     ListFilesCacheFunc, MetadataCacheFunc, ParquetFileMetadataFunc, ParquetMetadataFunc,
@@ -110,111 +111,116 @@ impl CliSession {
 
     /// Refreshes catalogs and dispatches SQL from files, commands, or the terminal.
     pub async fn run(self) -> Result<()> {
-        let _reservation = self
-            .options
-            .reads_sql_from_stdin()
-            .then(StdinReservation::try_acquire)
-            .transpose()?;
-        let Self { ctx, options } = self;
-        let mut state = ctx.state();
-        if let Some(catalog) = state
-            .catalog_list()
-            .downcast_ref::<DynamicObjectStoreCatalog>()
-        {
-            // Refresh the underlying catalog without changing the shared context.
-            state.register_catalog_list(Arc::clone(catalog.inner()));
-        }
-        SessionContext::new_with_state(state)
-            .refresh_catalogs()
-            .await?;
-        {
-            let state_ref = ctx.state_ref();
-            let mut state = state_ref.write();
-            if !state.catalog_list().is::<DynamicObjectStoreCatalog>() {
-                let catalog = DynamicObjectStoreCatalog::new(
-                    Arc::clone(state.catalog_list()),
-                    ctx.state_weak_ref(),
-                );
-                state.register_catalog_list(Arc::new(catalog));
-            }
-        }
-        // register `parquet_metadata` table function to get metadata from parquet files
-        ctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
+        run_cli_session_context(&self.ctx, self.options).await
 
-        // register `parquet_file_metadata` table function to get file level metadata from parquet files
-        ctx.register_udtf(
-            "parquet_file_metadata",
-            Arc::new(ParquetFileMetadataFunc {}),
-        );
-
-        // register `parquet_page_index` table function to get the page index of parquet files
-        ctx.register_udtf("parquet_page_index", Arc::new(ParquetPageIndexFunc {}));
-
-        // register `metadata_cache` table function to get the contents of the file metadata cache
-        ctx.register_udtf(
-            "metadata_cache",
-            Arc::new(MetadataCacheFunc::new(
-                ctx.task_ctx().runtime_env().cache_manager.clone(),
-            )),
-        );
-
-        // register `statistics_cache` table function to get the contents of the file statistics cache
-        ctx.register_udtf(
-            "statistics_cache",
-            Arc::new(StatisticsCacheFunc::new(
-                ctx.task_ctx().runtime_env().cache_manager.clone(),
-            )),
-        );
-
-        ctx.register_udtf(
-            "list_files_cache",
-            Arc::new(ListFilesCacheFunc::new(
-                ctx.task_ctx().runtime_env().cache_manager.clone(),
-            )),
-        );
-
-        let repl_mode = options.repl_mode();
-        let CliSessionOptions {
-            commands,
-            files,
-            rc,
-            mut print_options,
-        } = options;
-        let rc = match rc {
-            Some(file) => file,
-            None => {
-                let mut files = Vec::new();
-                let home = dirs::home_dir();
-                if let Some(p) = home {
-                    let home_rc = p.join(".datafusionrc");
-                    if home_rc.exists() {
-                        files.push(home_rc.into_os_string().into_string().unwrap());
-                    }
-                }
-                files
-            }
-        };
-
-        if repl_mode {
-            if !rc.is_empty() {
-                exec::exec_from_files(&ctx, rc, &print_options).await?;
-            }
-            // TODO maybe we can have thiserror for cli but for now let's keep it simple
-            return exec::exec_from_repl(&ctx, &mut print_options)
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)));
-        }
-
-        if !files.is_empty() {
-            exec::exec_from_files(&ctx, files, &print_options).await?;
-        }
-
-        if !commands.is_empty() {
-            exec::exec_from_commands(&ctx, commands, &print_options).await?;
-        }
-
-        Ok(())
     }
+}
+
+pub async fn run_cli_session_context(ctx: &dyn CliSessionContext, options: CliSessionOptions) -> Result<()> {
+    let _reservation = options
+        .reads_sql_from_stdin()
+        .then(StdinReservation::try_acquire)
+        .transpose()?;
+    let mut state = ctx.session_state();
+    let sctx = ctx.session_ctx();
+    if let Some(catalog) = state
+        .catalog_list()
+        .downcast_ref::<DynamicObjectStoreCatalog>()
+    {
+        // Refresh the underlying catalog without changing the shared context.
+        state.register_catalog_list(Arc::clone(catalog.inner()));
+    }
+    SessionContext::new_with_state(state)
+        .refresh_catalogs()
+        .await?;
+
+    {
+        let state_ref = sctx.state_ref();
+        let mut state = state_ref.write();
+        if !state.catalog_list().is::<DynamicObjectStoreCatalog>() {
+            let catalog = DynamicObjectStoreCatalog::new(
+                Arc::clone(state.catalog_list()),
+                sctx.state_weak_ref(),
+            );
+            state.register_catalog_list(Arc::new(catalog));
+        }
+    }
+    // register `parquet_metadata` table function to get metadata from parquet files
+    sctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
+
+    // register `parquet_file_metadata` table function to get file level metadata from parquet files
+    sctx.register_udtf(
+        "parquet_file_metadata",
+        Arc::new(ParquetFileMetadataFunc {}),
+    );
+
+    // register `parquet_page_index` table function to get the page index of parquet files
+    sctx.register_udtf("parquet_page_index", Arc::new(ParquetPageIndexFunc {}));
+
+    // register `metadata_cache` table function to get the contents of the file metadata cache
+    sctx.register_udtf(
+        "metadata_cache",
+        Arc::new(MetadataCacheFunc::new(
+            sctx.task_ctx().runtime_env().cache_manager.clone(),
+        )),
+    );
+
+    // register `statistics_cache` table function to get the contents of the file statistics cache
+    sctx.register_udtf(
+        "statistics_cache",
+        Arc::new(StatisticsCacheFunc::new(
+            ctx.task_ctx().runtime_env().cache_manager.clone(),
+        )),
+    );
+
+    sctx.register_udtf(
+        "list_files_cache",
+        Arc::new(ListFilesCacheFunc::new(
+            ctx.task_ctx().runtime_env().cache_manager.clone(),
+        )),
+    );
+
+    let repl_mode = options.repl_mode();
+    let CliSessionOptions {
+        commands,
+        files,
+        rc,
+        mut print_options,
+    } = options;
+    let rc = match rc {
+        Some(file) => file,
+        None => {
+            let mut files = Vec::new();
+            let home = dirs::home_dir();
+            if let Some(p) = home {
+                let home_rc = p.join(".datafusionrc");
+                if home_rc.exists() {
+                    files.push(home_rc.into_os_string().into_string().unwrap());
+                }
+            }
+            files
+        }
+    };
+
+    if repl_mode {
+        if !rc.is_empty() {
+            exec::exec_from_files(ctx, rc, &print_options).await?;
+        }
+        // TODO maybe we can have thiserror for cli but for now let's keep it simple
+        return exec::exec_from_repl(ctx, &mut print_options)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)));
+    }
+
+    if !files.is_empty() {
+        exec::exec_from_files(ctx, files, &print_options).await?;
+    }
+
+    if !commands.is_empty() {
+        exec::exec_from_commands(ctx, commands, &print_options).await?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

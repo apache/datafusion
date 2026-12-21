@@ -12,7 +12,6 @@ use crate::{
     helper::CliHelper,
     object_storage::{register_object_store, stdin::StdinUtils},
     print_options::{MaxRows, PrintOptions, TargetWidth},
-    runner::CliSessionOptions,
 };
 use datafusion::common::instant::Instant;
 use datafusion::common::{plan_datafusion_err, plan_err};
@@ -36,37 +35,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::io::prelude::*;
-use thiserror::Error;
 use tokio::signal;
-
-#[derive(Error, Debug)]
-pub enum ExecError {
-    #[error("Readline error: {0}")]
-    ReplError(#[from] ReadlineError),
-    #[error("DataFushion error: {0}")]
-    DataFusionError(#[from] DataFusionError),
-}
-
-/// run and execute SQL statements from commands, files, or the repl in the order given by [CliSessionOptions].
-pub async fn exec_from_cli_options(
-    ctx: &dyn CliSessionContext,
-    options: CliSessionOptions,
-) -> std::result::Result<(), ExecError> {
-    let CliSessionOptions {
-        commands,
-        files,
-        mut print_options,
-        ..
-    } = options;
-    if !commands.is_empty() {
-        exec_from_commands(ctx, commands, &print_options).await?;
-    } else if !files.is_empty() {
-        exec_from_files(ctx, files, &print_options).await?;
-    } else {
-        exec_from_repl(ctx, &mut print_options).await?;
-    }
-    Ok(())
-}
 
 /// run and execute SQL statements and commands, against a context with the given print options
 pub async fn exec_from_commands(
@@ -871,6 +840,10 @@ mod tests {
         impl CliSessionContext for RecordingContext {
             fn task_ctx(&self) -> Arc<TaskContext> {
                 self.inner.task_ctx()
+            }
+
+            fn session_ctx(&self) -> &SessionContext {
+                &self.inner
             }
 
             fn session_state(&self) -> SessionState {

@@ -16,7 +16,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use datafusion_cli::{
-    CliArgs, CliSession, cli_context::CliSessionContext, exec::exec_from_cli_options,
+    CliArgs, CliSession, cli_context::CliSessionContext, run_cli_session_context,
 };
 use object_store::ObjectStore;
 
@@ -29,6 +29,10 @@ struct MyUnionerContext {
 impl CliSessionContext for MyUnionerContext {
     fn task_ctx(&self) -> Arc<TaskContext> {
         self.ctx.task_ctx()
+    }
+
+    fn session_ctx(&self) -> &SessionContext {
+        &self.ctx
     }
 
     fn session_state(&self) -> SessionState {
@@ -65,5 +69,5 @@ pub async fn main() {
     let CliSession { ctx, options, .. } = CliArgs::parse().into_session().unwrap();
     let my_ctx = MyUnionerContext { ctx };
 
-    exec_from_cli_options(&my_ctx, options).await.unwrap();
+    run_cli_session_context(&my_ctx, options).await.unwrap();
 }
