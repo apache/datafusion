@@ -527,6 +527,14 @@ strictly ordered ones. Equal adjacent split points describe empty partitions
 <p>If your code relied on these functions returning an error for duplicate split
 points, check for duplicates yourself before calling them.</p>
 </section>
+<section id="parquet-write-buffer-capacity-must-be-nonzero">
+<h3>Parquet write buffer capacity must be nonzero<a class="headerlink" href="#parquet-write-buffer-capacity-must-be-nonzero" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">ParquetOptions::maximum_buffered_record_batches_per_stream</span></code> now has type
+<code class="docutils literal notranslate"><span class="pre">ConfigNonZeroUsize</span></code> instead of <code class="docutils literal notranslate"><span class="pre">usize</span></code>. Even for nonzero capacities, Rust
+callers must replace direct assignments of <code class="docutils literal notranslate"><span class="pre">n</span></code> with
+<code class="docutils literal notranslate"><span class="pre">ConfigNonZeroUsize::try_new(n)?</span></code> and use <code class="docutils literal notranslate"><span class="pre">.get()</span></code> to read the value as a <code class="docutils literal notranslate"><span class="pre">usize</span></code>.
+The default remains <code class="docutils literal notranslate"><span class="pre">2</span></code>.</p>
+</section>
 <section id="substrait-consumers-use-explicit-scope-context">
 <h3>Substrait consumers use explicit scope context<a class="headerlink" href="#substrait-consumers-use-explicit-scope-context" title="Link to this heading">#</a></h3>
 <p>Custom relation and expression callbacks on <code class="docutils literal notranslate"><span class="pre">SubstraitConsumer</span></code> take a final
@@ -1095,6 +1103,7 @@ builder. Read the existing functions from the <code class="docutils literal notr
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata"><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#range-partitioning-accepts-equal-split-points">Range partitioning accepts equal split points</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquet-write-buffer-capacity-must-be-nonzero">Parquet write buffer capacity must be nonzero</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#substrait-consumers-use-explicit-scope-context">Substrait consumers use explicit scope context</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#null-results-of-set-monotonic-aggregate-udfs">NULL results of set-monotonic aggregate UDFs</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-spark-moved-to-its-own-repository"><code class="docutils literal notranslate"><span class="pre">datafusion-spark</span></code> moved to its own repository</a></li>
