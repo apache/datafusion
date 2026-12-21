@@ -63,7 +63,8 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// row (`10 / r.b` with a zero `b`) would then fail a query the join completes,
 /// so the filter and the plan of `r` may only use expressions that cannot fail
 /// (columns, literals, comparisons, `IN` lists, `AND`/`OR`/`NOT`, `IS` tests
-/// and widening casts), and `r` only scans, filters, projections and aliases. This covers the expressions the rewrite evaluates, not reading `r`
+/// and widening casts), and `r` only scans, filters, projections and aliases.
+/// This covers the expressions the rewrite evaluates, not reading `r`
 /// itself: a scan that fails on a row the join never reached, such as a
 /// malformed line in a file, still fails the rewritten query. Nor may `r` read
 /// the work table of a recursive CTE, which changes on every iteration while
