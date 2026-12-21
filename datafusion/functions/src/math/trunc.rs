@@ -643,6 +643,14 @@ mod test {
     }
 
     #[test]
+    fn test_truncate_non_finite_extreme_precision() {
+        assert_eq!(
+            compute_truncate64(f64::NEG_INFINITY, -400),
+            f64::NEG_INFINITY
+        );
+    }
+
+    #[test]
     fn test_truncate_i64_precision_beyond_i32_range() {
         assert_eq!(compute_truncate64(42.5, 2_147_483_648), 42.5);
         assert_eq!(compute_truncate32(42.5, i64::MAX), 42.5);
@@ -653,7 +661,7 @@ mod test {
     #[test]
     fn test_truncate_float_array_extreme_scalar_precision() {
         let values: ArrayRef = Arc::new(Float64Array::from(vec![42.5, -42.5]));
-        let result = truncate_float_array::<Float64Type>(&values, 400);
+        let result = truncate_float_array::<Float64Type>(&values, 2_147_483_648);
         let floats = as_float64_array(&result).expect("failed to read f64 result");
         assert_eq!(floats.value(0), 42.5);
         assert_eq!(floats.value(1), -42.5);

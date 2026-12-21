@@ -1197,6 +1197,13 @@ mod test {
     }
 
     #[test]
+    fn test_round_non_finite_extreme_precision() {
+        let result = super::round_float::<f64>(f64::NAN, -400)
+            .expect("failed to round f64 NaN at extreme precision");
+        assert!(result.is_nan());
+    }
+
+    #[test]
     fn test_round_extreme_decimal_places_array() {
         let result = round_arrays(
             Arc::new(Float64Array::from(vec![1.5, -1.5])),
