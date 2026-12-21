@@ -1030,7 +1030,7 @@ mod test {
     }
 
     #[test]
-    fn limit_offset_should_not_push_down_with_offset_join() -> Result<()> {
+    fn limit_with_offset_should_not_push_down_through_inner_join() -> Result<()> {
         let table_scan_1 = test_table_scan()?;
         let table_scan_2 = test_table_scan_with_name("test2")?;
 
@@ -1057,66 +1057,7 @@ mod test {
     }
 
     #[test]
-    fn offset_limit_should_not_push_down_with_offset_join() -> Result<()> {
-        let table_scan_1 = test_table_scan()?;
-        let table_scan_2 = test_table_scan_with_name("test2")?;
-
-        let plan = LogicalPlanBuilder::from(table_scan_1)
-            .join(
-                LogicalPlanBuilder::from(table_scan_2).build()?,
-                JoinType::Inner,
-                (vec!["a"], vec!["a"]),
-                None,
-            )?
-            .limit(10, Some(1000))?
-            .build()?;
-
-        // Limit pushdown Not supported in Join
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Limit: skip=10, fetch=1000
-          Inner Join: test.a = test2.a
-            TableScan: test
-            TableScan: test2
-        "
-        )
-    }
-
-    #[test]
-    fn limit_offset_should_not_push_down_with_offset_sub_query() -> Result<()> {
-        let table_scan_1 = test_table_scan_with_name("test1")?;
-        let table_scan_2 = test_table_scan_with_name("test2")?;
-
-        let subquery = LogicalPlanBuilder::from(table_scan_1)
-            .project(vec![col("a")])?
-            .filter(col("a").eq(col("test1.a")))?
-            .build()?;
-
-        let outer_query = LogicalPlanBuilder::from(table_scan_2)
-            .project(vec![col("a")])?
-            .filter(exists(Arc::new(subquery)))?
-            .limit(10, Some(100))?
-            .build()?;
-
-        // Limit pushdown Not supported in sub_query
-        assert_optimized_plan_equal!(
-            outer_query,
-            @r"
-        Limit: skip=10, fetch=100
-          Filter: EXISTS (<subquery>)
-            Subquery:
-              Filter: test1.a = test1.a
-                Projection: test1.a
-                  TableScan: test1
-            Projection: test2.a
-              TableScan: test2
-        "
-        )
-    }
-
-    #[test]
-    fn offset_limit_should_not_push_down_with_offset_sub_query() -> Result<()> {
+    fn limit_with_offset_should_not_push_down_through_exists_filter() -> Result<()> {
         let table_scan_1 = test_table_scan_with_name("test1")?;
         let table_scan_2 = test_table_scan_with_name("test2")?;
 
