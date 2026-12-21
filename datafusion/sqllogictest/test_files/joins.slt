@@ -4762,7 +4762,7 @@ logical_plan
 04)--SubqueryAlias: b
 05)----TableScan: lineitem projection=[c1]
 physical_plan
-01)CrossJoinExec
+01)NestedLoopJoinExec: join_type=Inner
 02)--DataSourceExec: partitions=1, partition_sizes=[0]
 03)--DataSourceExec: partitions=1, partition_sizes=[0]
 
@@ -4848,7 +4848,7 @@ logical_plan
 06)------SubqueryAlias: j2
 07)--------TableScan: j2 projection=[j2_string, j2_id]
 physical_plan
-01)CrossJoinExec
+01)NestedLoopJoinExec: join_type=Inner
 02)--DataSourceExec: partitions=1, partition_sizes=[0]
 03)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(j1_id@1, j2_id@1)]
 04)----DataSourceExec: partitions=1, partition_sizes=[0]

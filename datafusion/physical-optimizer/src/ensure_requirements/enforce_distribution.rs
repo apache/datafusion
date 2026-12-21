@@ -44,7 +44,7 @@ use datafusion_physical_plan::execution_plan::{
     EmissionType, replace_children_if_necessary,
 };
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, PartitionMode, SortMergeJoinExec,
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
 };
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -175,7 +175,18 @@ pub fn adjust_input_keys_ordering(
                 requirements.data.clear();
             }
         }
-    } else if let Some(CrossJoinExec { left, .. }) = plan.downcast_ref::<CrossJoinExec>()
+    } else if let Some(left) = plan
+        .downcast_ref::<CrossJoinExec>()
+        .map(|join| &join.left)
+        .or_else(|| {
+            // An inner nested loop join outputs the left columns, then the right ones,
+            // like a cross join.
+            plan.downcast_ref::<NestedLoopJoinExec>()
+                .filter(|join| {
+                    *join.join_type() == JoinType::Inner && join.projection().is_none()
+                })
+                .map(|join| join.left())
+        })
     {
         let left_columns_len = left.schema().fields().len();
         // Push down requirements to the right side

@@ -24,7 +24,7 @@ use crate::joins::probe_completion::{Completion, ProbeCompletion};
 use crate::joins::utils::{
     BuildProbeJoinMetrics, ColumnIndex, JoinFilter, OnceAsync, OnceFut,
     boolean_mask_from_filter, build_join_schema, check_join_is_valid,
-    estimate_join_statistics, need_produce_right_in_final,
+    estimate_join_statistics, need_produce_right_in_final, stats_cartesian_product,
 };
 use crate::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet, RatioMetrics,
@@ -804,6 +804,12 @@ impl ExecutionPlan for NestedLoopJoinExec {
 
         let left_stats = input_stats[0].as_ref().clone();
         let right_stats = input_stats[1].as_ref().clone();
+
+        // An inner join without a filter is a cross join: every pair of rows.
+        if self.filter.is_none() && self.join_type == JoinType::Inner {
+            let stats = stats_cartesian_product(left_stats, right_stats);
+            return Ok(Arc::new(stats.project(self.projection.as_ref())));
+        }
 
         let stats = estimate_join_statistics(
             left_stats,
@@ -2661,7 +2667,15 @@ impl NestedLoopJoinStream {
                             Some(Arc::clone(probe_completion));
                         self.buffered_left_data = Some(Arc::clone(left_data));
                         self.left_exhausted = true;
-                        self.state = NLJState::FetchingRight;
+                        // An empty left side joins no right row, so the right side is
+                        // read only by join types that output right rows on their own.
+                        self.state = if left_data.batch().num_rows() == 0
+                            && !need_produce_right_in_final(self.join_type)
+                        {
+                            NLJState::ProbeEnd
+                        } else {
+                            NLJState::FetchingRight
+                        };
                         ControlFlow::Continue(())
                     }
                     LeftLoad::Spilled(left_spill) => {

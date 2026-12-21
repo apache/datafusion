@@ -389,9 +389,10 @@ async fn test_hash_cross_join() -> Result<()> {
         source_types: (SourceType::Unbounded, SourceType::Unbounded),
         expect_fail: true,
     };
+    // The bounded left side is collected and the unbounded right side streams.
     let test3 = BinaryTestCase {
         source_types: (SourceType::Bounded, SourceType::Unbounded),
-        expect_fail: true,
+        expect_fail: false,
     };
     let test4 = BinaryTestCase {
         source_types: (SourceType::Bounded, SourceType::Bounded),
@@ -405,7 +406,7 @@ async fn test_hash_cross_join() -> Result<()> {
             Arc::new(test3),
             Arc::new(test4),
         ],
-        error_operator: "operator: CrossJoinExec".to_string(),
+        error_operator: "operator: NestedLoopJoinExec".to_string(),
     };
 
     case.run().await?;

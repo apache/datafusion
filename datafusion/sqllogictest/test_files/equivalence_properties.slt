@@ -106,7 +106,7 @@ EXPLAIN SELECT l.b, l.c, s.x FROM (SELECT b, c FROM t WHERE b = 1) l CROSS JOIN 
 ----
 physical_plan
 01)SortExec: expr=[c@1 ASC NULLS LAST], preserve_partitioning=[false]
-02)--CrossJoinExec
+02)--NestedLoopJoinExec: join_type=Inner
 03)----CoalescePartitionsExec
 04)------FilterExec: b@0 = 1
 05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
@@ -121,7 +121,7 @@ EXPLAIN SELECT l.c, s.x FROM (SELECT c FROM t) l CROSS JOIN (SELECT x FROM small
 physical_plan
 01)SortPreservingMergeExec: [c@0 ASC NULLS LAST, x@1 ASC NULLS LAST]
 02)--SortExec: expr=[c@0 ASC NULLS LAST], preserve_partitioning=[true]
-03)----CrossJoinExec
+03)----NestedLoopJoinExec: join_type=Inner
 04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/window_2.csv]]}, projection=[c], output_ordering=[c@0 ASC NULLS LAST], file_type=csv, has_header=true
 05)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 06)--------FilterExec: x@0 = 1
