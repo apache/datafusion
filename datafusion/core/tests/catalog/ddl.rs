@@ -99,8 +99,8 @@ impl CatalogProvider for RemoteCatalog {
 type Entries = Arc<Mutex<HashMap<String, Arc<dyn TableProvider>>>>;
 
 /// A schema that creates and drops tables itself. It also holds views, which
-/// only DataFusion can define, so they are added with `register_table`. It
-/// does not support `deregister_table`.
+/// only DataFusion can define, so it supports `register_table` and
+/// `deregister_table` for them.
 #[derive(Debug)]
 struct RemoteSchema {
     entries: Entries,
@@ -143,6 +143,11 @@ impl SchemaProvider for RemoteSchema {
         Ok(self.entries.lock().insert(name, table))
     }
 
+    fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        self.calls.record(format!("deregister_table {name}"));
+        Ok(self.entries.lock().remove(name))
+    }
+
     async fn create_table(
         &self,
         _state: &dyn Session,
@@ -170,6 +175,39 @@ impl SchemaProvider for RemoteSchema {
 
     fn table_exist(&self, name: &str) -> Result<bool> {
         Ok(self.entries.lock().contains_key(name))
+    }
+}
+
+/// A [`RemoteSchema`] that holds only the tables it creates itself: it does not
+/// support `register_table` or `deregister_table`.
+#[derive(Debug)]
+struct TablesOnlySchema(RemoteSchema);
+
+#[async_trait]
+impl SchemaProvider for TablesOnlySchema {
+    fn table_names(&self) -> Result<Vec<String>> {
+        self.0.table_names()
+    }
+
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        self.0.table(name).await
+    }
+
+    async fn create_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        definition: &TableDefinition,
+    ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
+        self.0.create_table(state, name, definition).await
+    }
+
+    async fn drop_table(&self, state: &dyn Session, name: &str) -> Result<bool> {
+        self.0.drop_table(state, name).await
+    }
+
+    fn table_exist(&self, name: &str) -> Result<bool> {
+        self.0.table_exist(name)
     }
 }
 
@@ -484,7 +522,7 @@ async fn failed_create_table_as_drops_the_new_table() -> Result<()> {
 }
 
 #[tokio::test]
-async fn create_or_replace_view_drops_the_table_it_replaces() -> Result<()> {
+async fn create_or_replace_view_deregisters_the_table_it_replaces() -> Result<()> {
     let (ctx, calls) = remote_catalog_context();
     run(&ctx, "CREATE SCHEMA remote.s").await?;
     run(&ctx, "CREATE TABLE remote.s.t (a INT)").await?;
@@ -497,7 +535,7 @@ async fn create_or_replace_view_drops_the_table_it_replaces() -> Result<()> {
 
     assert_eq!(
         calls.take(),
-        ["drop_table t", "register_table t", "drop_table t"]
+        ["deregister_table t", "register_table t", "drop_table t"]
     );
     assert_snapshot!(rows, @r"
     +---+
@@ -515,9 +553,10 @@ async fn create_or_replace_view_drops_the_table_it_replaces() -> Result<()> {
 }
 
 /// `CREATE EXTERNAL TABLE` adds the table with `register_table`, and
-/// `OR REPLACE` drops the old one with `drop_table`.
+/// `OR REPLACE` removes the old one with `deregister_table`.
 #[tokio::test]
-async fn create_or_replace_external_table_drops_the_table_it_replaces() -> Result<()> {
+async fn create_or_replace_external_table_deregisters_the_table_it_replaces() -> Result<()>
+{
     let (ctx, calls) = remote_catalog_context();
     run(&ctx, "CREATE SCHEMA remote.s").await?;
     let sql = "CREATE EXTERNAL TABLE remote.s.t STORED AS CSV \
@@ -530,7 +569,7 @@ async fn create_or_replace_external_table_drops_the_table_it_replaces() -> Resul
                OPTIONS ('format.has_header' 'true')";
     run(&ctx, sql).await?;
 
-    assert_eq!(calls.take(), ["drop_table t", "register_table t"]);
+    assert_eq!(calls.take(), ["deregister_table t", "register_table t"]);
     assert_snapshot!(run(&ctx, "SELECT * FROM remote.s.t ORDER BY 1, 2").await?, @"
     +---+----+---+
     | A | b  | c |
@@ -540,6 +579,46 @@ async fn create_or_replace_external_table_drops_the_table_it_replaces() -> Resul
     | 2 | 1  | 4 |
     | 2 | 5  | 6 |
     +---+----+---+
+    ");
+    Ok(())
+}
+
+/// A schema that can't hold the view or external table that would replace a
+/// table keeps the table.
+#[tokio::test]
+async fn failed_create_or_replace_view_or_external_table_keeps_the_old_table()
+-> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+    let schema = TablesOnlySchema(RemoteSchema {
+        entries: Entries::default(),
+        calls: calls.clone(),
+    });
+    ctx.catalog("datafusion")
+        .unwrap()
+        .register_schema("s", Arc::new(schema))?;
+    run(&ctx, "CREATE TABLE s.t AS SELECT a FROM src").await?;
+    calls.take();
+
+    let sql = "CREATE OR REPLACE VIEW s.t AS SELECT 1 AS a";
+    let view_err = run(&ctx, sql).await.unwrap_err();
+    let sql = "CREATE OR REPLACE EXTERNAL TABLE s.t STORED AS CSV \
+               LOCATION 'tests/data/example.csv' OPTIONS ('format.has_header' 'true')";
+    let external_err = run(&ctx, sql).await.unwrap_err();
+
+    assert_snapshot!(view_err.strip_backtrace(), @"Execution error: schema provider does not support deregistering tables");
+    assert_snapshot!(external_err.strip_backtrace(), @"Execution error: Errored while deregistering external table: Execution error: schema provider does not support deregistering tables");
+    assert_eq!(calls.take(), Vec::<String>::new());
+    assert_snapshot!(run(&ctx, "SELECT a FROM s.t ORDER BY a").await?, @"
+    +---+
+    | a |
+    +---+
+    | 1 |
+    | 2 |
+    | 3 |
+    | 4 |
+    | 5 |
+    | 6 |
+    +---+
     ");
     Ok(())
 }

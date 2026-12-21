@@ -69,14 +69,17 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     ///
     /// For `CREATE TABLE ... AS`, DataFusion then writes the query's rows to
     /// the returned table with [`TableProvider::insert_into`], in the schema of
-    /// `definition`. If that fails, DataFusion drops the table again.
+    /// `definition`. If that fails, DataFusion drops the table again. If the
+    /// statement is cancelled instead, for example by a timeout, the table stays
+    /// with whatever rows its `insert_into` has committed.
     ///
     /// The default returns [`CreateOutcome::NotHandled`]: DataFusion then
     /// creates an in-memory table and adds it with [`Self::register_table`].
     ///
     /// `CREATE VIEW` and `CREATE EXTERNAL TABLE` don't call this method: they
-    /// add the view or table with [`Self::register_table`], so a schema that
-    /// holds views or external tables must support it.
+    /// add the view or table with [`Self::register_table`], after removing the
+    /// old one with [`Self::deregister_table`] for `OR REPLACE`. A schema that
+    /// holds views or external tables must support both.
     async fn create_table(
         &self,
         state: &dyn Session,
@@ -88,7 +91,7 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     }
 
     /// Drops the `name` table or view, for `DROP TABLE`, `DROP VIEW` and
-    /// `CREATE OR REPLACE`. Returns `Ok(false)` if it does not exist.
+    /// `CREATE OR REPLACE TABLE`. Returns `Ok(false)` if it does not exist.
     ///
     /// `CREATE OR REPLACE TABLE ... AS` plans its query before it calls this
     /// method and runs the query afterwards, so the query can read the table

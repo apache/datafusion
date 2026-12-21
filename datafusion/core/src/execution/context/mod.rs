@@ -845,7 +845,9 @@ impl SessionContext {
         match (cmd.if_not_exists, cmd.or_replace, exist) {
             (true, false, true) => self.return_empty_dataframe(),
             (false, true, true) => {
-                let result = self.find_and_drop(cmd.name.clone(), TableType::Base).await;
+                let result = self
+                    .find_and_deregister(cmd.name.clone(), TableType::Base)
+                    .await;
 
                 match result {
                     Ok(true) => {
@@ -1020,22 +1022,20 @@ impl SessionContext {
             return not_impl_err!("Temporary views not supported");
         }
 
-        let state = self.state();
-        let schema = state.schema_for_ref(name.clone())?;
-        let replaced = match (or_replace, schema.table_type(name.table()).await?) {
-            (false, Some(_)) => return exec_err!("Table '{name}' already exists"),
-            (true, Some(table_type)) => Some(table_type),
-            (_, None) => None,
-        };
+        let schema = self.state().schema_for_ref(name.clone())?;
+        let exists = schema.table_type(name.table()).await?.is_some();
+        if exists && !or_replace {
+            return exec_err!("Table '{name}' already exists");
+        }
 
         let input = Self::apply_type_coercion(Arc::unwrap_or_clone(input))?;
         Self::ensure_unique_column_names(input.schema())?;
-        if let Some(table_type) = replaced {
-            self.drop_from_schema(&state, &schema, &name, table_type)
-                .await?;
+        if exists {
+            // Not `drop_table`, for the reason given in `find_and_deregister`.
+            self.deregister_table(name.clone())?;
         }
         let table = Arc::new(ViewTable::new(input, definition));
-        schema.register_table(name.table().to_owned(), table)?;
+        self.register_table(name, table)?;
         self.return_empty_dataframe()
     }
 
@@ -1591,13 +1591,13 @@ impl SessionContext {
         Ok(table)
     }
 
-    async fn find_and_drop(
+    /// Returns the schema that holds `table_ref`, if it exists and is of type
+    /// `table_type`.
+    async fn find_schema_of(
         &self,
-        table_ref: impl Into<TableReference>,
+        table_ref: &TableReference,
         table_type: TableType,
-    ) -> Result<bool> {
-        let table_ref = table_ref.into();
-        let table = table_ref.table().to_owned();
+    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
         let maybe_schema = {
             let state = self.state.read();
             let resolved = state.resolve_table_ref(table_ref.clone());
@@ -1608,13 +1608,41 @@ impl SessionContext {
         };
 
         if let Some(schema) = maybe_schema
-            && schema.table_type(&table).await? == Some(table_type)
+            && schema.table_type(table_ref.table()).await? == Some(table_type)
         {
-            return self
-                .drop_from_schema(&self.state(), &schema, &table_ref, table_type)
-                .await;
+            return Ok(Some(schema));
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Removes a table that `register_table` is about to replace, with its
+    /// counterpart `deregister_table`. A schema can support `drop_table` but not
+    /// `register_table`, and would then lose the table.
+    async fn find_and_deregister(
+        &self,
+        table_ref: impl Into<TableReference>,
+        table_type: TableType,
+    ) -> Result<bool> {
+        let table_ref = table_ref.into();
+        let Some(schema) = self.find_schema_of(&table_ref, table_type).await? else {
+            return Ok(false);
+        };
+        schema.deregister_table(table_ref.table())?;
+        self.invalidate_caches(&table_ref, table_type)?;
+        Ok(true)
+    }
+
+    async fn find_and_drop(
+        &self,
+        table_ref: impl Into<TableReference>,
+        table_type: TableType,
+    ) -> Result<bool> {
+        let table_ref = table_ref.into();
+        let Some(schema) = self.find_schema_of(&table_ref, table_type).await? else {
+            return Ok(false);
+        };
+        self.drop_from_schema(&self.state(), &schema, &table_ref, table_type)
+            .await
     }
 
     /// Drops `table_ref` from `schema`, and clears the file caches of a dropped
