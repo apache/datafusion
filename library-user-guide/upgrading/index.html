@@ -1004,6 +1004,24 @@ on truncation. Only the last digit of an inexact average changes.</p>
 </pre></div>
 </div>
 </section>
+<section id="sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries">
+<span id="sessionstatebuildernew_from_existing-keeps-the-existing-function-registries"></span><h3><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> keeps the existing function registries<a class="headerlink" href="#sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> now keeps every function registered under the
+same names as in the existing <code class="docutils literal notranslate"><span class="pre">SessionState</span></code>. Previously it registered the functions again
+in a random order, so a built-in function could replace one that had overridden it.</p>
+<p>The builder’s <code class="docutils literal notranslate"><span class="pre">scalar_functions()</span></code>, <code class="docutils literal notranslate"><span class="pre">higher_order_functions()</span></code>, <code class="docutils literal notranslate"><span class="pre">aggregate_functions()</span></code> and
+<code class="docutils literal notranslate"><span class="pre">window_functions()</span></code> no longer return the existing functions, only those added to the
+builder. Read the existing functions from the <code class="docutils literal notranslate"><span class="pre">SessionState</span></code> instead:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
+<span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">builder</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SessionStateBuilder</span><span class="p">::</span><span class="n">new_from_existing</span><span class="p">(</span><span class="n">state</span><span class="p">);</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">functions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">builder</span><span class="p">.</span><span class="n">scalar_functions</span><span class="p">().</span><span class="n">clone</span><span class="p">().</span><span class="n">unwrap_or_default</span><span class="p">();</span>
+
+<span class="c1">// After</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">functions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">state</span><span class="p">.</span><span class="n">scalar_functions</span><span class="p">().</span><span class="n">clone</span><span class="p">();</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">builder</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SessionStateBuilder</span><span class="p">::</span><span class="n">new_from_existing</span><span class="p">(</span><span class="n">state</span><span class="p">);</span>
+</pre></div>
+</div>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1099,6 +1117,7 @@ on truncation. Only the last digit of an inexact average changes.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#typecoercionrewriter-no-longer-implements-treenoderewriter"><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> no longer implements <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#array-constructors-reject-conflicting-arrow-extension-types">Array constructors reject conflicting Arrow extension types</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#decimal-avg-rounds-instead-of-truncating">Decimal <code class="docutils literal notranslate"><span class="pre">avg</span></code> rounds instead of truncating</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries"><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> keeps the existing function registries</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
