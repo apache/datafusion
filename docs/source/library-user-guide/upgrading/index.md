@@ -658,6 +658,26 @@ SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2
 
 [#27786]: https://github.com/apache/datafusion/pull/27786
 
+### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+
+`SessionStateBuilder::new_from_existing` now keeps every function registered under the
+same names as in the existing `SessionState`. Previously it registered the functions again
+in a random order, so a built-in function could replace one that had overridden it.
+
+The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
+`window_functions()` no longer return the existing functions, only those added to the
+builder. Read the existing functions from the `SessionState` instead:
+
+```rust,ignore
+// Before
+let mut builder = SessionStateBuilder::new_from_existing(state);
+let functions = builder.scalar_functions().clone().unwrap_or_default();
+
+// After
+let functions = state.scalar_functions().clone();
+let builder = SessionStateBuilder::new_from_existing(state);
+```
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
