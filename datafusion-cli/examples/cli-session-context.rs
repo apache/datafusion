@@ -66,6 +66,7 @@ impl CliSessionContext for MyUnionerContext {
 #[tokio::main]
 /// Runs the example.
 pub async fn main() {
+    env_logger::init();
     let CliSession { ctx, options, .. } = CliArgs::parse().into_session().unwrap();
     let my_ctx = MyUnionerContext { ctx };
 
