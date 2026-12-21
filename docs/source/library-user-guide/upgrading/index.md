@@ -658,6 +658,40 @@ SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2
 
 [#27786]: https://github.com/apache/datafusion/pull/27786
 
+### `EquivalenceProperties::add_equal_conditions` skips floating-point equalities
+
+`add_equal_conditions` now records `left = right` only when the two sides also
+tie in the sort comparator. SQL equality does not guarantee this for
+floating-point values: `-0.0 = 0.0`, but `-0.0` sorts first. A floating-point
+pair is therefore skipped unless one side is already a known nonzero constant.
+The method also returns an error when the type of either side cannot be
+resolved against the schema.
+
+Code that registers expressions known to be exact aliases, including
+floating-point ones, should use `add_equivalence_group` instead:
+
+```rust
+# use datafusion::arrow::datatypes::{DataType, Field, Schema};
+# use datafusion::physical_expr::equivalence::{
+#     EquivalenceClass, EquivalenceGroup, EquivalenceProperties,
+# };
+# use datafusion::physical_expr::expressions::col;
+# use std::sync::Arc;
+# fn main() -> datafusion::error::Result<()> {
+#     let schema = Arc::new(Schema::new(vec![
+#         Field::new("a", DataType::Float64, false),
+#         Field::new("f", DataType::Float64, false),
+#     ]));
+#     let (a, f) = (col("a", &schema)?, col("f", &schema)?);
+#     let (col_a, col_f) = (&a, &f);
+#     let mut eq_properties = EquivalenceProperties::new(schema);
+eq_properties.add_equivalence_group(EquivalenceGroup::new([
+    EquivalenceClass::new([Arc::clone(col_a), Arc::clone(col_f)]),
+]))?;
+#     Ok(())
+# }
+```
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

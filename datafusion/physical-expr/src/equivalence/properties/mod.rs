@@ -35,9 +35,11 @@ use crate::{
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
+use datafusion_common::float_semantics::equality_implies_sort_tie;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
-    ColumnStatistics, Constraint, Constraints, HashMap, HashSet, Result, plan_err,
+    ColumnStatistics, Constraint, Constraints, HashMap, HashSet, Result, ScalarValue,
+    plan_err,
 };
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
@@ -829,14 +831,24 @@ impl EquivalenceProperties {
         self.geq_cache.clone()
     }
 
-    /// Adds a new equality condition into the existing equivalence group.
-    /// If the given equality defines a new equivalence class, adds this new
-    /// equivalence class to the equivalence group.
+    /// Adds the equality `left = right`, e.g. from a predicate that holds for
+    /// every row, into the existing equivalence group. If the given equality
+    /// defines a new equivalence class, adds this new equivalence class to the
+    /// equivalence group.
+    ///
+    /// Equivalent expressions are interchangeable in orderings, so the
+    /// equality is skipped unless both sides then tie in the sort comparator.
+    /// SQL equality on floats does not guarantee this: `-0.0 = 0.0`, but
+    /// `-0.0` sorts first. A float equality is kept only when one side is a
+    /// known nonzero value.
     pub fn add_equal_conditions(
         &mut self,
         left: Arc<dyn PhysicalExpr>,
         right: Arc<dyn PhysicalExpr>,
     ) -> Result<()> {
+        if !self.equality_implies_sort_tie(&left, &right)? {
+            return Ok(());
+        }
         // Add equal expressions to the state:
         if self.eq_group.add_equal_conditions(left, right) {
             self.update_oeq_cache()?;
@@ -846,7 +858,37 @@ impl EquivalenceProperties {
         Ok(())
     }
 
+    /// Whether `left = right` implies that both sides tie in the sort
+    /// comparator. See [`Self::add_equal_conditions`].
+    fn equality_implies_sort_tie(
+        &self,
+        left: &Arc<dyn PhysicalExpr>,
+        right: &Arc<dyn PhysicalExpr>,
+    ) -> Result<bool> {
+        let left_type = left.data_type(&self.schema)?;
+        let right_type = right.data_type(&self.schema)?;
+        let ties_with = |value: Option<&ScalarValue>| {
+            equality_implies_sort_tie(&left_type, value)
+                && equality_implies_sort_tie(&right_type, value)
+        };
+        if ties_with(None) {
+            return Ok(true);
+        }
+        let known_value = [left, right].into_iter().find_map(|expr| {
+            match self.is_expr_constant(expr) {
+                Some(AcrossPartitions::Uniform(Some(value))) => Some(value),
+                _ => None,
+            }
+        });
+        Ok(known_value.is_some_and(|value| ties_with(Some(&value))))
+    }
+
     /// Track/register physical expressions with constant values.
+    ///
+    /// Unlike [`Self::add_equal_conditions`], this does not check its input:
+    /// each constant must have a single value in the sort comparator, which
+    /// SQL equality alone does not guarantee for floats (see
+    /// [`ConstExpr::collect_predicate_constants`]).
     pub fn add_constants(
         &mut self,
         constants: impl IntoIterator<Item = ConstExpr>,
@@ -2309,6 +2351,72 @@ mod tests {
                 expected,
                 "{case}"
             );
+        }
+        Ok(())
+    }
+
+    /// SQL equality matches `-0.0` and `0.0`, which sort differently, so a
+    /// float equality is recorded only when one side is a known nonzero value.
+    #[test]
+    fn test_add_equal_conditions_requires_a_sort_tie() -> Result<()> {
+        let float_dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+        for data_type in [
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            float_dictionary,
+            DataType::Int32,
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", data_type.clone(), true),
+                Field::new("b", data_type.clone(), true),
+            ]));
+            let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+            let ties = data_type == DataType::Int32;
+
+            let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
+            properties.add_equal_conditions(Arc::clone(&a), Arc::clone(&b))?;
+            assert_eq!(!properties.eq_group().is_empty(), ties, "{data_type}");
+
+            for zero in ["0", "-0"] {
+                let zero = ScalarValue::try_from_string(zero.into(), &data_type)?;
+                let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
+                properties.add_equal_conditions(Arc::clone(&a), lit(zero))?;
+                assert_eq!(
+                    properties.is_expr_constant(&a).is_some(),
+                    ties,
+                    "{data_type}"
+                );
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+        for (value, ties) in [
+            (Some(1.5), true),
+            (Some(f64::NAN), true),
+            (Some(f64::INFINITY), true),
+            (Some(f64::NEG_INFINITY), true),
+            (Some(-0.0), false),
+            (None, false),
+        ] {
+            let value = ScalarValue::Float64(value);
+            let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
+            properties.add_equal_conditions(Arc::clone(&a), lit(value.clone()))?;
+            assert_eq!(properties.is_expr_constant(&a).is_some(), ties, "{value:?}");
+
+            // A side that is already a known constant counts as a known value:
+            let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
+            properties.add_constants([ConstExpr::new(
+                Arc::clone(&b),
+                AcrossPartitions::Uniform(Some(value.clone())),
+            )])?;
+            properties.add_equal_conditions(Arc::clone(&a), Arc::clone(&b))?;
+            assert_eq!(properties.is_expr_constant(&a).is_some(), ties, "{value:?}");
         }
         Ok(())
     }

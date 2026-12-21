@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# Write the zeros as strings so the fixtures retain both signs.
+query I
+COPY (SELECT * FROM (VALUES ('0.0', '0.0', 1), ('-0.0', '0.0', 2)) AS t(f, peer, day))
+TO 'test_files/scratch/signed_zero_ordering/filter.csv' STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+2
+
+query I
+COPY (SELECT * FROM (VALUES ('-0.0', 1), ('0.0', 2)) AS t(f, day))
+TO 'test_files/scratch/signed_zero_ordering/probe.csv' STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+2
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1), (1, 2)) AS t(f, day))
+TO 'test_files/scratch/signed_zero_ordering/control.csv' STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_zeros (f DOUBLE NOT NULL, peer DOUBLE NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day) WITH ORDER (peer, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE probe_zeros (f DOUBLE NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (f, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/probe.csv'
+OPTIONS ('format.has_header' 'true');
+
+# Reciprocals expose the sign because the test runner renders both zeros as 0.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros WHERE f = 0.0 ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query TT
+EXPLAIN SELECT f, day FROM filter_zeros WHERE f = 0.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+
+# Column-to-column equality cannot transfer the (peer, day) ordering to f.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros WHERE f = peer ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+# Match a zero literal of either sign, including through a Float16 expression.
+# Project the sort key so the SQL unparser can keep ORDER BY at the top level.
+query RIR
+SELECT 1.0 / f, day, arrow_cast(f, 'Float16') AS sort_key
+FROM filter_zeros
+WHERE arrow_cast(f, 'Float16') = arrow_cast('-0.0', 'Float16')
+ORDER BY sort_key, day;
+----
+-Infinity 2 0
+Infinity 1 0
+
+statement ok
+CREATE EXTERNAL TABLE filter_zeros_f32 (f REAL NOT NULL, peer REAL NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.csv'
+OPTIONS ('format.has_header' 'true');
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_f32 WHERE f = CAST(-0.0 AS REAL) ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query RI
+SELECT 1.0 / d.f, p.day FROM filter_zeros d JOIN probe_zeros p ON p.f = d.f
+ORDER BY d.f, p.day;
+----
+-Infinity 1
+-Infinity 2
+Infinity 1
+Infinity 2
+
+query TT
+EXPLAIN SELECT d.f AS dim_f, p.day FROM filter_zeros d JOIN probe_zeros p ON p.f = d.f
+ORDER BY dim_f, p.day;
+----
+<slt:ignore>physical_plan
+<slt:ignore>SortExec:<slt:ignore>HashJoinExec:<slt:ignore>
+
+statement ok
+CREATE EXTERNAL TABLE filter_int (f INT NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/control.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE probe_int (f INT NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (f, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/control.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE filter_nonzero (f DOUBLE NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/control.csv'
+OPTIONS ('format.has_header' 'true');
+
+query TT
+EXPLAIN SELECT f, day FROM filter_int WHERE f = 1 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)FilterExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>
+
+query TT
+EXPLAIN SELECT f, day FROM filter_nonzero WHERE f = 1.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)FilterExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>
+
+query TT
+EXPLAIN SELECT d.f AS dim_f, p.day FROM filter_int d JOIN probe_int p ON p.f = d.f
+ORDER BY dim_f, p.day;
+----
+<slt:ignore>physical_plan
+01)ProjectionExec:<slt:ignore>
+02)--HashJoinExec:<slt:ignore>
+03)----DataSourceExec:<slt:ignore>
+04)----DataSourceExec:<slt:ignore>
+
+# Descending order reverses the order of the two zeros.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros WHERE f = 0.0 ORDER BY f DESC, day;
+----
+Infinity 1
+-Infinity 2
+
+query II
+SELECT f, day FROM filter_int WHERE f = 1 ORDER BY f, day;
+----
+1 1
+1 2
+
+query RI
+SELECT f, day FROM filter_nonzero WHERE f = 1.0 ORDER BY f, day;
+----
+1 1
+1 2
+
+query II
+SELECT d.f AS dim_f, p.day FROM filter_int d JOIN probe_int p ON p.f = d.f
+ORDER BY dim_f, p.day;
+----
+1 1
+1 1
+1 2
+1 2
+
+# With filter pushdown the Parquet scan applies the predicate itself, so no
+# FilterExec is left in the plan.
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+query I
+COPY (SELECT f, peer, day FROM filter_zeros ORDER BY day)
+TO 'test_files/scratch/signed_zero_ordering/filter.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_zeros_parquet STORED AS PARQUET
+WITH ORDER (day) WITH ORDER (peer, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.parquet';
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_parquet WHERE f = 0.0 ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query TT
+EXPLAIN SELECT f, day FROM filter_zeros_parquet WHERE f = 0.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>predicate=f@0 = 0<slt:ignore>
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_parquet WHERE f = peer ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+# A cast on the other side of the predicate can also match both zero signs.
+query I
+COPY (SELECT f, 0 AS day, day AS seq FROM filter_zeros ORDER BY seq)
+TO 'test_files/scratch/signed_zero_ordering/cast.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_cast_zeros_parquet STORED AS PARQUET WITH ORDER (day, seq)
+LOCATION 'test_files/scratch/signed_zero_ordering/cast.parquet';
+
+query RII
+SELECT 1.0 / f, day, seq FROM filter_cast_zeros_parquet
+WHERE f = CAST(day AS DOUBLE) ORDER BY f, day, seq;
+----
+-Infinity 0 2
+Infinity 0 1
+
+query TT
+EXPLAIN SELECT f, day, seq FROM filter_cast_zeros_parquet
+WHERE f = CAST(day AS DOUBLE) ORDER BY f, day, seq;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>predicate=f@0 = CAST(day@1 AS Float64)<slt:ignore>
+
+query I
+COPY (SELECT f, day FROM filter_nonzero ORDER BY day)
+TO 'test_files/scratch/signed_zero_ordering/nonzero.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_nonzero_parquet STORED AS PARQUET WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/nonzero.parquet';
+
+# A known nonzero value still proves a constant, so the scan's order is used.
+query TT
+EXPLAIN SELECT f, day FROM filter_nonzero_parquet WHERE f = 1.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan DataSourceExec:<slt:ignore>predicate=f@0 = 1<slt:ignore>
+
+query RI
+SELECT f, day FROM filter_nonzero_parquet WHERE f = 1.0 ORDER BY f, day;
+----
+1 1
+1 2
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+# A table created without pushdown keeps a FilterExec.
+statement ok
+CREATE EXTERNAL TABLE filter_zeros_parquet_no_pushdown STORED AS PARQUET
+WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.parquet';
+
+query TT
+EXPLAIN SELECT f, day FROM filter_zeros_parquet_no_pushdown WHERE f = 0.0
+ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+02)--FilterExec: f@0 = 0
+03)----DataSourceExec:<slt:ignore>
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_parquet_no_pushdown WHERE f = 0.0
+ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
