@@ -19,6 +19,7 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::hint::black_box;
+use std::ops::Range;
 use std::sync::Arc;
 
 const NUM_ROWS: usize = 10000;
@@ -1151,50 +1152,61 @@ fn create_string_scalar_list(size: usize, prefix: &str) -> ScalarValue {
 }
 
 /// `List(List(Int64))` or `List(List(Float64))` haystacks with a `List` needle
-/// per row. Values come from `0..3` so that some rows match.
+/// per row. Values come from `0..3` so that some rows match. `not_found` draws
+/// the needle from `3..6`, so every row scans all of its elements.
 fn bench_array_has_array_nested(c: &mut Criterion) {
     let mut group = c.benchmark_group("array_has_array_nested");
     let rows = 8192;
     for float in [false, true] {
         for array_size in [8, 50] {
             for null_density in [0.0, NULL_DENSITY] {
-                let mut rng = StdRng::seed_from_u64(SEED);
-                let mut inner = |n: usize, null_density: f64| -> ArrayRef {
-                    let values: Vec<i64> = (0..n * NEEDLE_SIZE)
-                        .map(|_| rng.random_range(0..3))
-                        .collect();
-                    let values: ArrayRef = if float {
-                        Arc::new(Float64Array::from_iter_values(
-                            values.iter().map(|&v| v as f64),
-                        ))
-                    } else {
-                        Arc::new(Int64Array::from(values))
-                    };
-                    let nulls = (null_density > 0.0).then(|| {
-                        NullBuffer::from_iter(
-                            (0..n).map(|_| rng.random::<f64>() >= null_density),
-                        )
-                    });
-                    Arc::new(ListArray::new(
-                        Arc::new(Field::new_list_field(values.data_type().clone(), true)),
-                        OffsetBuffer::from_lengths(vec![NEEDLE_SIZE; n]),
-                        values,
-                        nulls,
-                    ))
-                };
-                let elements = inner(rows * array_size, null_density);
-                let needle = inner(rows, 0.0);
-                let haystack: ArrayRef = Arc::new(ListArray::new(
-                    Arc::new(Field::new_list_field(elements.data_type().clone(), true)),
-                    OffsetBuffer::from_lengths(vec![array_size; rows]),
-                    elements,
-                    None,
-                ));
-                let id = format!(
-                    "{}/size={array_size}/nulls={null_density}",
-                    if float { "f64" } else { "i64" }
-                );
-                run_array_needle_case(&mut group, id, haystack, needle, rows);
+                for not_found in [false, true] {
+                    let mut rng = StdRng::seed_from_u64(SEED);
+                    let mut inner =
+                        |n: usize, null_density: f64, range: Range<i64>| -> ArrayRef {
+                            let values: Vec<i64> = (0..n * NEEDLE_SIZE)
+                                .map(|_| rng.random_range(range.clone()))
+                                .collect();
+                            let values: ArrayRef = if float {
+                                Arc::new(Float64Array::from_iter_values(
+                                    values.iter().map(|&v| v as f64),
+                                ))
+                            } else {
+                                Arc::new(Int64Array::from(values))
+                            };
+                            let nulls = (null_density > 0.0).then(|| {
+                                NullBuffer::from_iter(
+                                    (0..n).map(|_| rng.random::<f64>() >= null_density),
+                                )
+                            });
+                            Arc::new(ListArray::new(
+                                Arc::new(Field::new_list_field(
+                                    values.data_type().clone(),
+                                    true,
+                                )),
+                                OffsetBuffer::from_lengths(vec![NEEDLE_SIZE; n]),
+                                values,
+                                nulls,
+                            ))
+                        };
+                    let elements = inner(rows * array_size, null_density, 0..3);
+                    let needle = inner(rows, 0.0, if not_found { 3..6 } else { 0..3 });
+                    let haystack: ArrayRef = Arc::new(ListArray::new(
+                        Arc::new(Field::new_list_field(
+                            elements.data_type().clone(),
+                            true,
+                        )),
+                        OffsetBuffer::from_lengths(vec![array_size; rows]),
+                        elements,
+                        None,
+                    ));
+                    let id = format!(
+                        "{}/size={array_size}/nulls={null_density}{}",
+                        if float { "f64" } else { "i64" },
+                        if not_found { "/not_found" } else { "" }
+                    );
+                    run_array_needle_case(&mut group, id, haystack, needle, rows);
+                }
             }
         }
     }

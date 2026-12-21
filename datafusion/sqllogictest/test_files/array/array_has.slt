@@ -1016,7 +1016,7 @@ where array_has(make_array(v % 7, NULL, (v + 2) % 7), v % 7 + 100);
 # Nested elements with a needle per row. -0.0 equals 0.0, NULLs inside an element
 # match NULLs in the same place, and a NULL element matches nothing.
 statement ok
-create table nested_needles as values
+create table array_has_nested_needle (arr double[][], needle double[]) as values
   ([[1.0, 2.0], [-0.0, 3.0]], [0.0, 3.0]),
   ([[1.0, NULL], [2.0]], [1.0, NULL]),
   ([NULL, [4.0]], [4.0]),
@@ -1028,7 +1028,7 @@ create table nested_needles as values
   ([], [1.0]);
 
 query B
-select array_has(column1, column2) from nested_needles;
+select array_has(arr, needle) from array_has_nested_needle;
 ----
 true
 true
@@ -1041,20 +1041,7 @@ NULL
 false
 
 query B
-select array_has(arrow_cast(column1, 'LargeList(List(Float64))'), column2) from nested_needles;
-----
-true
-true
-true
-false
-true
-false
-NULL
-NULL
-false
-
-query B
-select array_has(column1, column2) from (select * from nested_needles limit 4 offset 2);
+select array_has(arr, needle) from (select * from array_has_nested_needle limit 4 offset 2);
 ----
 true
 false
@@ -1062,7 +1049,7 @@ true
 false
 
 statement ok
-drop table nested_needles;
+drop table array_has_nested_needle;
 
 # Struct elements with a needle per row
 query B

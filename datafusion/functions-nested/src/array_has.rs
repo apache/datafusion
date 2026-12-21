@@ -6,7 +6,7 @@
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, BooleanBufferBuilder,
-    Datum, MAX_INLINE_VIEW_LEN, Scalar, StringArrayType, StringViewArray, make_array,
+    Datum, MAX_INLINE_VIEW_LEN, Scalar, StringArrayType, StringViewArray,
     make_comparator,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
@@ -15,7 +15,7 @@ use arrow::datatypes::DataType;
 use arrow::downcast_primitive_array;
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::cast::{as_fixed_size_list_array, as_generic_list_array};
-use datafusion_common::float_semantics::{self, has_float_leaf};
+use datafusion_common::float_semantics;
 use datafusion_common::utils::string_utils::string_array_to_vec;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
@@ -339,15 +339,14 @@ impl<'a> ArrayWrapper<'a> {
 
 /// Evaluate `array_has` with an array (per-row) needle.
 ///
-/// Primitive and string element types take a per-type fast path; nested (and any
-/// other) element types fall back to the per-row `eq` kernel, which allocates a
-/// `BooleanArray` per row.
+/// Nested element types compare every row with one comparator, and primitive and
+/// string element types take a per-type fast path. Other element types fall back
+/// to the per-row `eq` kernel, which allocates a `BooleanArray` per row.
 fn array_has_dispatch_for_array(
     haystack: ArrayWrapper<'_>,
     needle: &ArrayRef,
 ) -> Result<ArrayRef> {
     let combined_nulls = NullBuffer::union(haystack.nulls(), needle.nulls());
-    let needle = needle.as_ref();
 
     // Rebase offsets to 0 with `OffsetBuffer::subtract` so `offsets[i]` indexes
     // `visible_values` directly (the haystack may be a sliced list).
@@ -362,14 +361,22 @@ fn array_has_dispatch_for_array(
     let visible_values = haystack
         .values()
         .slice(first as usize, (raw[raw.len() - 1] - first) as usize);
-    let visible_values = visible_values.as_ref();
     let offsets: Vec<usize> = raw.subtract(first).iter().map(|&o| o as usize).collect();
 
-    // Fast path for primitive/string elements whose (coerced) type matches the
-    // needle; a type mismatch or a nested type falls through to the per-row kernel.
-    let fast_path = if visible_values.data_type() != needle.data_type() {
+    // Nested elements use one comparator for the batch. Primitive and string
+    // elements take a fast path when their (coerced) type matches the needle.
+    // Anything else falls through to the per-row kernel.
+    let fast_path = if visible_values.data_type().is_nested() {
+        Some(array_has_array_nested(
+            Arc::clone(&visible_values),
+            Arc::clone(needle),
+            &offsets,
+            combined_nulls.as_ref(),
+        )?)
+    } else if visible_values.data_type() != needle.data_type() {
         None
     } else {
+        let (visible_values, needle) = (visible_values.as_ref(), needle.as_ref());
         downcast_primitive_array! {
             visible_values, needle => {
                 // The element-null path makes several passes over the values, so
@@ -418,20 +425,8 @@ fn array_has_dispatch_for_array(
         return Ok(Arc::new(BooleanArray::new(values, combined_nulls)));
     }
 
-    if visible_values.data_type().is_nested()
-        && visible_values.data_type() == needle.data_type()
-    {
-        let values = array_has_array_nested(
-            visible_values,
-            needle,
-            &offsets,
-            combined_nulls.as_ref(),
-        )?;
-        return Ok(Arc::new(BooleanArray::new(values, combined_nulls)));
-    }
-
-    // Fallback: per-row `eq` kernel (a type mismatch, or element types without a
-    // fast path).
+    // Fallback: per-row `eq` kernel, for a type mismatch, element types without a
+    // fast path, and primitive elements with nulls in long lists.
     let mut result = BooleanBufferBuilder::new(haystack.len());
     for (i, arr) in haystack.iter().enumerate() {
         if combined_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
@@ -439,37 +434,29 @@ fn array_has_dispatch_for_array(
             continue;
         }
         let arr = arr.unwrap();
-        let is_nested = arr.data_type().is_nested();
         let needle_row = Scalar::new(needle.slice(i, 1));
-        let eq_array = compare_with_eq(&arr, &needle_row, is_nested)?;
+        let eq_array = compare_with_eq(&arr, &needle_row, false)?;
         result.append(eq_array.has_true());
     }
 
     Ok(Arc::new(BooleanArray::new(result.finish(), combined_nulls)))
 }
 
-/// Nested elements whose type matches the needle.
+/// Nested elements.
 ///
-/// Normalizes once for the whole batch, because normalizing a one-row slice of
-/// a list rewrites its whole child array.
+/// Normalizes and builds the comparator once for the whole batch, because
+/// normalizing a one-row slice of a list scans its whole child array.
 fn array_has_array_nested(
-    values: &dyn Array,
-    needle: &dyn Array,
+    values: ArrayRef,
+    needle: ArrayRef,
     offsets: &[usize],
-    nulls: Option<&NullBuffer>,
+    combined_nulls: Option<&NullBuffer>,
 ) -> Result<BooleanBuffer> {
-    let normalize = |array: &dyn Array| {
-        let array = make_array(array.to_data());
-        if has_float_leaf(array.data_type()) {
-            float_semantics::normalize(array)
-        } else {
-            array
-        }
-    };
-    let (values, needle) = (normalize(values), normalize(needle));
+    let values = float_semantics::normalize(values);
+    let needle = float_semantics::normalize(needle);
     let cmp = make_comparator(&values, &needle, SortOptions::default())?;
     Ok(BooleanBuffer::collect_bool(offsets.len() - 1, |row| {
-        !nulls.is_some_and(|n| n.is_null(row))
+        !combined_nulls.is_some_and(|n| n.is_null(row))
             && (offsets[row]..offsets[row + 1]).any(|i| cmp(i, row).is_eq())
     }))
 }
