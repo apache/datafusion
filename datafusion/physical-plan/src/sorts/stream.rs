@@ -262,8 +262,11 @@ pub struct FieldCursorStream<T: CursorArray> {
     sort: PhysicalSortExpr,
     /// Input streams
     streams: FusedStreams,
-    /// Create new reservations for each array
+    /// Creates the reservations of the keys and the cursors
     reservation: MemoryReservation,
+    /// The computed sort key of each partition's current batch, see
+    /// [`Self::convert_batch`]
+    keys: Vec<MemoryReservation>,
     phantom: PhantomData<fn(T) -> T>,
 }
 
@@ -281,16 +284,22 @@ impl<T: CursorArray> FieldCursorStream<T> {
         streams: Vec<SendableRecordBatchStream>,
         reservation: MemoryReservation,
     ) -> Self {
-        let streams = streams.into_iter().map(|s| s.fuse()).collect();
+        let streams: Vec<_> = streams.into_iter().map(|s| s.fuse()).collect();
+        let keys = streams.iter().map(|_| reservation.new_empty()).collect();
         Self {
             sort,
             streams: FusedStreams(streams),
             reservation,
+            keys,
             phantom: Default::default(),
         }
     }
 
-    fn convert_batch(&mut self, batch: &RecordBatch) -> Result<ArrayValues<T::Values>> {
+    fn convert_batch(
+        &mut self,
+        batch: &RecordBatch,
+        stream_idx: usize,
+    ) -> Result<ArrayValues<T::Values>> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
         // A column key is part of `batch`, so only a computed key needs memory
@@ -298,18 +307,17 @@ impl<T: CursorArray> FieldCursorStream<T> {
         // its last row. When that row fills the output batch, the merge emits
         // it before dropping this cursor, so one column key is unreserved
         // during that emit.
-        let size_in_mem = if self.sort.expr.downcast_ref::<Column>().is_some() {
-            0
-        } else {
-            array.get_buffer_memory_size()
-        };
+        // A computed key stays reserved for its partition until the next
+        // batch's key replaces it, as `RowCursorStream` keeps its `Rows`, so
+        // the merge does not free the key and reserve it again for every batch.
+        if self.sort.expr.downcast_ref::<Column>().is_none() {
+            self.keys[stream_idx].try_resize(array.get_buffer_memory_size())?;
+        }
         let array = array.as_any().downcast_ref::<T>().expect("field values");
-        let array_reservation = self.reservation.new_empty();
-        array_reservation.try_grow(size_in_mem)?;
         Ok(ArrayValues::new(
             self.sort.options,
             array,
-            array_reservation,
+            self.reservation.new_empty(),
         ))
     }
 }
@@ -326,9 +334,14 @@ impl<T: CursorArray> PartitionedStream for FieldCursorStream<T> {
         cx: &mut Context<'_>,
         stream_idx: usize,
     ) -> Poll<Option<Self::Output>> {
-        Poll::Ready(ready!(self.streams.poll_next(cx, stream_idx)).map(|r| {
+        let polled = ready!(self.streams.poll_next(cx, stream_idx));
+        if polled.is_none() {
+            // The partition is finished, so it computes no more keys
+            self.keys[stream_idx].free();
+        }
+        Poll::Ready(polled.map(|r| {
             r.and_then(|batch| {
-                let cursor = self.convert_batch(&batch)?;
+                let cursor = self.convert_batch(&batch, stream_idx)?;
                 Ok((cursor, batch))
             })
         }))
@@ -1106,8 +1119,10 @@ mod tests {
         Ok(())
     }
 
-    /// A column key is part of its batch, which the merge reserves, so its cursor
-    /// reserves nothing. A computed key is a new array, which its cursor reserves.
+    /// A column key is part of its batch, which the merge reserves, so it needs
+    /// no reservation. A computed key is a new array, which stays reserved for
+    /// its partition after the merge drops its cursor, until the next batch's
+    /// key replaces it or the partition is finished.
     #[test]
     fn field_cursor_reserves_only_computed_keys() -> Result<()> {
         use arrow::array::PrimitiveArray;
@@ -1115,21 +1130,26 @@ mod tests {
         use datafusion_physical_expr::expressions::{BinaryExpr, lit};
 
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from_iter_values(0..1024))],
-        )?;
+        let batches = [1024, 2048]
+            .into_iter()
+            .map(|rows| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from_iter_values(0..rows))],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let column = col("a", &schema)?;
         let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::clone(&column),
             Operator::Plus,
             lit(1i32),
         ));
-        for (expr, expected) in [(column, 0), (computed, 1024 * size_of::<i32>())] {
+        for (expr, key_bytes_per_row) in [(column, 0), (computed, size_of::<i32>())] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
             let reservation = MemoryConsumer::new("cursor").register(&pool);
             let stream =
-                MemoryStream::try_new(vec![batch.clone()], Arc::clone(&schema), None)?;
+                MemoryStream::try_new(batches.clone(), Arc::clone(&schema), None)?;
             let mut cursors = FieldCursorStream::<PrimitiveArray<Int32Type>>::new(
                 PhysicalSortExpr::new_default(Arc::clone(&expr)),
                 vec![Box::pin(stream)],
@@ -1137,11 +1157,17 @@ mod tests {
             );
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);
-            let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
-                panic!("expected a cursor");
-            };
-            let (_cursor, _batch) = polled?;
-            assert_eq!(pool.reserved(), expected, "sort key {expr}");
+            for batch in &batches {
+                let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
+                    panic!("expected a cursor");
+                };
+                // The merge drops a finished cursor before it polls the next batch
+                drop(polled?);
+                let expected = batch.num_rows() * key_bytes_per_row;
+                assert_eq!(pool.reserved(), expected, "sort key {expr}");
+            }
+            assert!(matches!(cursors.poll_next(&mut cx, 0), Poll::Ready(None)));
+            assert_eq!(pool.reserved(), 0, "sort key {expr}");
         }
         Ok(())
     }

@@ -589,8 +589,8 @@ pub struct ArrayValues<T: CursorValues> {
     /// (sort keys are usually null-free, so this branch is common).
     has_nulls: bool,
 
-    /// Tracks the memory used by the values array,
-    /// freed on drop.
+    /// Tracks the memory used by the values array, freed on drop. Empty when
+    /// the caller accounts for the array elsewhere for as long as it lives.
     _reservation: MemoryReservation,
 }
 
