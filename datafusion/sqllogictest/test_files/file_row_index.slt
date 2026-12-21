@@ -582,6 +582,22 @@ SELECT s['v'] AS v FROM (SELECT * FROM offset_sorted_files ORDER BY c LIMIT 3)
 40
 60
 
+# The outer projection reads the merge's sort column too, so the scan passes
+# `c` through once.
+query TT
+EXPLAIN SELECT file_row_index() AS r, c FROM (SELECT * FROM offset_sorted_files ORDER BY c OFFSET 1 LIMIT 3)
+----
+logical_plan
+01)Projection: file_row_index() AS r, offset_sorted_files.c
+02)--Limit: skip=1, fetch=3
+03)----Sort: offset_sorted_files.c ASC NULLS LAST, fetch=4
+04)------TableScan: offset_sorted_files projection=[c]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_leaf_0@1 as r, c@0 as c]
+02)--GlobalLimitExec: skip=1, fetch=3
+03)----SortPreservingMergeExec: [c@0 ASC NULLS LAST], fetch=4
+04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/offset_sorted_files/a.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/offset_sorted_files/b.parquet]]}, projection=[c, CAST(__datafusion_file_row_index@2 AS Int64;N) as __datafusion_leaf_0], limit=4, output_ordering=[c@0 ASC NULLS LAST], file_type=parquet
+
 statement ok
 RESET datafusion.optimizer.enable_leaf_expression_pushdown;
 
