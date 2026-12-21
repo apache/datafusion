@@ -3453,8 +3453,8 @@ fn concat_sharing_view_buffers(
 /// When `should_compute_dynamic_filters` is true, this function computes the min/max bounds
 /// for each join key column but does NOT update the dynamic filter. Instead, the
 /// bounds are stored in the returned build data and later coordinated by
-/// `SharedBuildAccumulator` to ensure all partitions contribute their bounds
-/// before updating the filter exactly once.
+/// `SharedBuildAccumulator`, which updates the filter exactly once, when the
+/// build side is complete.
 ///
 /// # Returns
 /// `CollectedBuild` containing the physical index, consolidated batch, join key values,
@@ -10287,6 +10287,120 @@ mod tests {
             ],
             &batches
         );
+
+        Ok(())
+    }
+
+    /// A parent operator can drop a `CollectLeft` probe partition's stream
+    /// before it reports, as in
+    /// `test_partitioned_dynamic_filter_reports_empty_canceled_partitions`.
+    #[tokio::test]
+    async fn test_collect_left_dynamic_filter_ignores_dropped_partition() -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![1, 2]),
+            ("b1", &vec![10, 20]),
+            ("c1", &vec![100, 200]),
+        );
+        let right_p0 = build_table_i32(
+            ("a2", &vec![3, 4]),
+            ("b2", &vec![10, 30]),
+            ("c2", &vec![300, 400]),
+        );
+        let right_p1 =
+            build_table_i32(("a2", &vec![5]), ("b2", &vec![20]), ("c2", &vec![500]));
+        let right_schema = right_p0.schema();
+        let right: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![right_p0], vec![right_p1]],
+            right_schema,
+            None,
+        )?;
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+
+        // Inner joins report through `HashJoinBuild` with the migration flag on,
+        // and through `HashJoinStream` with it off.
+        for enable_migration_hash_join in [true, false] {
+            let mut session_config = SessionConfig::default();
+            session_config
+                .options_mut()
+                .execution
+                .enable_migration_hash_join = enable_migration_hash_join;
+            let task_ctx =
+                Arc::new(TaskContext::default().with_session_config(session_config));
+            let (join, dynamic_filter) = hash_join_with_dynamic_filter(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+            )?;
+            let generation = dynamic_filter.snapshot_generation();
+
+            drop(join.execute(1, Arc::clone(&task_ctx))?);
+            let batches = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                common::collect(join.execute(0, task_ctx)?),
+            )
+            .await
+            .expect("collect-left partition should not wait for a dropped sibling")?;
+
+            assert_batches_sorted_eq!(
+                [
+                    "+----+----+-----+----+----+-----+",
+                    "| a1 | b1 | c1  | a2 | b2 | c2  |",
+                    "+----+----+-----+----+----+-----+",
+                    "| 1  | 10 | 100 | 3  | 10 | 300 |",
+                    "+----+----+-----+----+----+-----+",
+                ],
+                &batches
+            );
+            // The rows above match the initial `true` filter too.
+            assert!(dynamic_filter.is_complete());
+            assert_eq!(dynamic_filter.snapshot_generation(), generation + 1);
+        }
+
+        Ok(())
+    }
+
+    /// A recursive query resets the dynamic filter in place for its next step,
+    /// while a stream of the previous step can still report its build side.
+    #[tokio::test]
+    async fn test_dynamic_filter_ignores_build_report_from_before_reset() -> Result<()> {
+        let left = build_table(("a1", &vec![1]), ("b1", &vec![10]), ("c1", &vec![100]));
+        let right = build_table(("a2", &vec![2]), ("b2", &vec![10]), ("c2", &vec![200]));
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            let task_ctx = Arc::new(TaskContext::default());
+            let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+                mode,
+            )?;
+            let join = Arc::new(join);
+
+            let previous_step = join.execute(0, Arc::clone(&task_ctx))?;
+            let next_step = Arc::clone(&join).reset_state()?;
+            let generation = dynamic_filter.snapshot_generation();
+
+            common::collect(previous_step).await?;
+            assert!(!dynamic_filter.is_complete(), "{mode:?}");
+            assert_eq!(dynamic_filter.snapshot_generation(), generation, "{mode:?}");
+
+            common::collect(next_step.execute(0, task_ctx)?).await?;
+            assert!(dynamic_filter.is_complete(), "{mode:?}");
+            assert_eq!(
+                dynamic_filter.snapshot_generation(),
+                generation + 1,
+                "{mode:?}"
+            );
+        }
 
         Ok(())
     }

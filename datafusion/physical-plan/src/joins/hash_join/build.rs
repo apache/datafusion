@@ -121,9 +121,10 @@ impl HashJoinBuild {
     ///
     /// It handles coordination for build-side data preparation and dynamic filters.
     ///
-    /// Example of coordination for build-side data (coordination for the dynamic
-    /// filter is similar; after all partitions are done, it can publish the dynamic
-    /// filter to pre-filter the probe side):
+    /// Example of coordination for build-side data. The dynamic filter that
+    /// pre-filters the probe side is published once the build side is complete:
+    /// on the first report when the build side is shared (`CollectLeft`), and
+    /// once every partition has reported or been canceled otherwise:
     ///
     /// ```text
     /// With shared build-side configuration:
