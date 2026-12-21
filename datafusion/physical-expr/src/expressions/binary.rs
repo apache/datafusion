@@ -24,7 +24,9 @@ use datafusion_common::cast::as_boolean_array;
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 
 use datafusion_expr::binary::BinaryTypeCoercer;
-use datafusion_expr::interval_arithmetic::{Interval, apply_operator};
+use datafusion_expr::interval_arithmetic::{
+    Interval, apply_operator, is_monotonic_temporal_interval_arithmetic,
+};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 #[expect(deprecated)]
 use datafusion_expr::statistics::Distribution::{Bernoulli, Gaussian};
@@ -176,9 +178,11 @@ impl BinaryExpr {
 
     /// Wrapping on overflow breaks monotonicity (e.g. the sum of two
     /// ascending `UInt8` columns can wrap back to small values), so the
-    /// derived ordering is kept only when overflow is impossible. `time ±
-    /// interval` wraps around the 24-hour clock even in checked mode, so it
-    /// never preserves ordering.
+    /// derived ordering is kept only when overflow is impossible. For
+    /// `temporal ± interval`, only provably monotonic combinations preserve
+    /// ordering even in checked mode (`Time` wraps around 24 hours, non-zero
+    /// month intervals clamp month-end dates, and multi-field `Interval`
+    /// columns are ordered lexicographically rather than by duration).
     fn arithmetic_sort_properties(
         &self,
         sort_properties: SortProperties,
@@ -189,18 +193,15 @@ impl BinaryExpr {
         if sort_properties == SortProperties::Singleton {
             return sort_properties;
         }
-        let wraps_in_domain = match self.op {
-            Operator::Plus => {
-                is_time_plus_interval(&l_range.data_type(), &r_range.data_type())
+        let monotonic_op = match self.op {
+            Operator::Plus | Operator::Minus => {
+                is_monotonic_temporal_interval_arithmetic(l_range, r_range)
             }
-            Operator::Minus => {
-                is_time_minus_interval(&l_range.data_type(), &r_range.data_type())
-            }
-            _ => false,
+            _ => true,
         };
         let cannot_overflow = !range.is_unbounded()
             && !unsigned_subtraction_may_underflow(self.op, l_range, r_range, range);
-        if !wraps_in_domain && (self.fail_on_overflow || cannot_overflow) {
+        if monotonic_op && (self.fail_on_overflow || cannot_overflow) {
             sort_properties
         } else {
             SortProperties::Unordered
@@ -8445,5 +8446,100 @@ mod tests {
                 std::ptr::hash(self, state)
             }
         }
+    }
+
+    #[test]
+    fn test_timestamp_month_interval_ordering() -> Result<()> {
+        let asc = SortProperties::Ordered(SortOptions::new(false, false));
+        let ts_props =
+            ExprProperties::new_unknown()
+                .with_order(asc)
+                .with_range(Interval::try_new(
+                    ScalarValue::TimestampSecond(Some(1_675_119_600), None),
+                    ScalarValue::TimestampSecond(Some(1_675_126_800), None),
+                )?);
+        let one_month = ExprProperties::new_unknown()
+            .with_order(SortProperties::Singleton)
+            .with_range(
+                ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+                    1, 0, 0,
+                )))
+                .into(),
+            );
+        let one_second = ExprProperties::new_unknown()
+            .with_order(SortProperties::Singleton)
+            .with_range(
+                ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+                    0,
+                    0,
+                    1_000_000_000,
+                )))
+                .into(),
+            );
+
+        let col = Arc::new(Column::new("ts", 0)) as Arc<dyn PhysicalExpr>;
+        let lit = Arc::new(Literal::new(ScalarValue::IntervalMonthDayNano(Some(
+            IntervalMonthDayNano::new(1, 0, 0),
+        )))) as Arc<dyn PhysicalExpr>;
+
+        // Non-zero month interval must not preserve ordering, even with fail_on_overflow = true.
+        for op in [Operator::Plus, Operator::Minus] {
+            for fail_on_overflow in [false, true] {
+                let expr = BinaryExpr::new(Arc::clone(&col), op, Arc::clone(&lit))
+                    .with_fail_on_overflow(fail_on_overflow);
+                let props =
+                    expr.get_properties(&[ts_props.clone(), one_month.clone()])?;
+                assert_eq!(props.sort_properties, SortProperties::Unordered);
+                assert!(props.range.is_unbounded());
+            }
+        }
+
+        // Commuted `interval + timestamp` must also drop ordering.
+        let commuted =
+            BinaryExpr::new(Arc::clone(&lit), Operator::Plus, Arc::clone(&col))
+                .with_fail_on_overflow(true);
+        let commuted_props =
+            commuted.get_properties(&[one_month.clone(), ts_props.clone()])?;
+        assert_eq!(commuted_props.sort_properties, SortProperties::Unordered);
+
+        // Zero-month singleton interval (e.g. 1 second) still preserves ordering when bounded.
+        let sec_expr =
+            BinaryExpr::new(Arc::clone(&col), Operator::Plus, Arc::clone(&lit));
+        let sec_props = sec_expr.get_properties(&[ts_props.clone(), one_second])?;
+        assert_eq!(sec_props.sort_properties, asc);
+        assert!(!sec_props.range.is_unbounded());
+
+        // Non-singleton multi-field Interval column (e.g. (0 days, 25h) .. (1 day, 0h))
+        // must drop ordering because Arrow orders intervals lexicographically, not by duration.
+        let varying_day_time =
+            ExprProperties::new_unknown()
+                .with_order(asc)
+                .with_range(Interval::try_new(
+                    ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(
+                        0, 90_000_000,
+                    ))),
+                    ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0))),
+                )?);
+        let varying_expr =
+            BinaryExpr::new(Arc::clone(&col), Operator::Plus, Arc::clone(&lit))
+                .with_fail_on_overflow(true);
+        let varying_props = varying_expr.get_properties(&[ts_props, varying_day_time])?;
+        assert_eq!(varying_props.sort_properties, SortProperties::Unordered);
+        assert!(varying_props.range.is_unbounded());
+
+        // Date32 + 1 month is weakly monotonic (no time-of-day), so ordering is preserved.
+        let date32_props =
+            ExprProperties::new_unknown()
+                .with_order(asc)
+                .with_range(Interval::try_new(
+                    ScalarValue::Date32(Some(19_387)),
+                    ScalarValue::Date32(Some(19_388)),
+                )?);
+        let date32_expr = BinaryExpr::new(col, Operator::Plus, lit);
+        let date32_out = date32_expr.get_properties(&[date32_props, one_month])?;
+        assert_eq!(date32_out.sort_properties, asc);
+        assert!(!date32_out.range.is_unbounded());
+
+        Ok(())
     }
 }

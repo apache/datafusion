@@ -818,6 +818,9 @@ impl Interval {
         let dt =
             BinaryTypeCoercer::new(&self.data_type(), &Operator::Plus, &rhs.data_type())
                 .get_result_type()?;
+        if !is_monotonic_temporal_interval_arithmetic(self, rhs) {
+            return Self::make_unbounded(&dt);
+        }
 
         Ok(Self::new(
             add_bounds::<false>(&dt, &self.lower, &rhs.lower),
@@ -835,6 +838,9 @@ impl Interval {
         let dt =
             BinaryTypeCoercer::new(&self.data_type(), &Operator::Minus, &rhs.data_type())
                 .get_result_type()?;
+        if !is_monotonic_temporal_interval_arithmetic(self, rhs) {
+            return Self::make_unbounded(&dt);
+        }
 
         Ok(Self::new(
             sub_bounds::<false>(&dt, &self.lower, &rhs.upper),
@@ -1095,6 +1101,59 @@ pub fn apply_operator(op: &Operator, lhs: &Interval, rhs: &Interval) -> Result<I
         Operator::Multiply => lhs.mul(rhs),
         Operator::Divide => lhs.div(rhs),
         _ => internal_err!("Interval arithmetic does not support the operator {op}"),
+    }
+}
+
+/// Returns `true` unless `(lhs, rhs)` is a `temporal ± interval` pair whose
+/// ordering or endpoint monotonicity is not guaranteed.
+///
+/// Non-interval arithmetic is linear (monotonic modulo overflow). For
+/// `temporal ± interval`, calendar month-end clamping, 24-hour `Time`
+/// wrapping, and multi-field `Interval` lexicographical ordering can all
+/// break monotonicity, so only provably monotonic combinations are allowed:
+/// - `Timestamp` / `Date64` with a fixed (singleton) zero-month `Interval`
+/// - `Date32` with a fixed (singleton) `Interval` or an `Interval(YearMonth)`
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn is_monotonic_temporal_interval_arithmetic(lhs: &Interval, rhs: &Interval) -> bool {
+    let (temporal, interval) = match (lhs.data_type(), rhs.data_type()) {
+        (DataType::Interval(_), DataType::Interval(_)) => return true,
+        (_, DataType::Interval(_)) => (lhs, rhs),
+        (DataType::Interval(_), _) => (rhs, lhs),
+        _ => return true,
+    };
+
+    let is_singleton = |i: &Interval| !i.lower.is_null() && i.lower == i.upper;
+    let interval_is_singleton = is_singleton(interval);
+    if interval_is_singleton && is_singleton(temporal) {
+        return true;
+    }
+
+    match temporal.data_type() {
+        DataType::Timestamp(_, _) | DataType::Date64 => {
+            interval_is_singleton
+                && matches!(
+                    &interval.lower,
+                    ScalarValue::IntervalDayTime(Some(_))
+                        | ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano {
+                            months: 0,
+                            ..
+                        }))
+                )
+        }
+        DataType::Date32 => {
+            interval_is_singleton
+                || matches!(
+                    interval.data_type(),
+                    DataType::Interval(IntervalUnit::YearMonth)
+                )
+        }
+        _ => false,
     }
 }
 

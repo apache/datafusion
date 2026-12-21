@@ -6635,3 +6635,64 @@ DROP TABLE server;
 
 statement ok
 DROP TABLE client;
+
+# SymmetricHashJoinExec with month-based interval filter must not prune matching
+# rows due to month-end clamping (Jan 30 23:00 + 1 month > Jan 31 01:00 + 1 month).
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-01-30 23:00:00'),
+        (1, TIMESTAMP '2023-01-31 01:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts
+)
+TO 'test_files/scratch/joins/shj_month_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-02-28 01:00:00'),
+        (1, TIMESTAMP '2023-03-05 00:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts
+)
+TO 'test_files/scratch/joins/shj_month_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_month_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_rhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_month_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_month_lhs l
+JOIN shj_month_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 month' <= r.ts;
+----
+2023-01-30T23:00:00 2023-03-05T00:00:00
+2023-01-31T01:00:00 2023-02-28T01:00:00
+2023-01-31T01:00:00 2023-03-05T00:00:00
+
+statement ok
+DROP TABLE shj_month_lhs;
+
+statement ok
+DROP TABLE shj_month_rhs;
+
+statement ok
+RESET datafusion.execution.batch_size;
