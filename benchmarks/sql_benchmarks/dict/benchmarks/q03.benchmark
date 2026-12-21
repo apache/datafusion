@@ -1,0 +1,4 @@
+template sql_benchmarks/dict/dict_one_col.benchmark.template
+NAME=q03_group_by_utf8_card25_no_nulls
+DISTINCT=250000
+NULLS=false
