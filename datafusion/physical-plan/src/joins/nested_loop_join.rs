@@ -2520,6 +2520,11 @@ impl NestedLoopJoinStream {
         batch_size: usize,
         spill_state: SpillState,
     ) -> Self {
+        // Large output batches pass through the coalescer uncopied. Without a filter
+        // every output batch is a whole right batch (or a range of left rows against
+        // a small one) that the coalescer would only copy, so all of them pass.
+        let biggest_coalesce_batch_size =
+            if filter.is_none() { 0 } else { batch_size / 2 };
         Self {
             output_schema: Arc::clone(&schema),
             join_filter: filter,
@@ -2530,7 +2535,10 @@ impl NestedLoopJoinStream {
             metrics,
             in_memory_probe_completion: None,
             buffered_left_data: None,
-            output_buffer: Box::new(BatchCoalescer::new(schema, batch_size)),
+            output_buffer: Box::new(
+                BatchCoalescer::new(schema, batch_size)
+                    .with_biggest_coalesce_batch_size(Some(biggest_coalesce_batch_size)),
+            ),
             batch_size,
             current_right_batch: None,
             current_right_batch_matched: None,
@@ -2925,8 +2933,13 @@ impl NestedLoopJoinStream {
         match self.process_probe_batch() {
             // State unchanged (ProbeRight)
             // Continue probing until we have done joining the
-            // current right batch with all buffered left rows.
-            Ok(true) => ControlFlow::Continue(()),
+            // current right batch with all buffered left rows. Return a batch
+            // this step completed now, not on the next pass through the state
+            // machine, which would restart the join timer for every batch.
+            Ok(true) => match self.maybe_flush_ready_batch() {
+                Some(poll) => ControlFlow::Break(poll),
+                None => ControlFlow::Continue(()),
+            },
             // To next FetchRightState
             // We have finished joining
             // (cur_right_batch x buffered_left_batches)
@@ -3003,7 +3016,11 @@ impl NestedLoopJoinStream {
             "This state is yielding output for unmatched rows in the current right batch, so both the right batch and the bitmap must be present"
         );
         match self.process_right_unmatched() {
-            Ok(Some(batch)) => match self.output_buffer.push_batch(batch) {
+            Ok(Some(batch)) => match push_within_batch_size(
+                &mut self.output_buffer,
+                batch,
+                self.batch_size,
+            ) {
                 Ok(()) => {
                     debug_assert!(self.current_right_batch.is_none());
                     self.state = NLJState::FetchingRight;
@@ -3169,7 +3186,11 @@ impl NestedLoopJoinStream {
                     self.join_type,
                     JoinSide::Left,
                 ) {
-                    Ok(Some(batch)) => match self.output_buffer.push_batch(batch) {
+                    Ok(Some(batch)) => match push_within_batch_size(
+                        &mut self.output_buffer,
+                        batch,
+                        self.batch_size,
+                    ) {
                         Ok(()) => ControlFlow::Continue(()),
                         Err(e) => ControlFlow::Break(Poll::Ready(Some(arrow_err!(e)))),
                     },
@@ -3268,7 +3289,11 @@ impl NestedLoopJoinStream {
                     self.join_type,
                     JoinSide::Right,
                 ) {
-                    Ok(Some(batch)) => match self.output_buffer.push_batch(batch) {
+                    Ok(Some(batch)) => match push_within_batch_size(
+                        &mut self.output_buffer,
+                        batch,
+                        self.batch_size,
+                    ) {
                         Ok(()) => ControlFlow::Continue(()),
                         Err(e) => ControlFlow::Break(Poll::Ready(Some(arrow_err!(e)))),
                     },
@@ -3341,12 +3366,25 @@ impl NestedLoopJoinStream {
                 probe.probe(left_data.batch(), self.left_probe_idx, self.batch_size)?;
             return Ok(true);
         }
+        // Moved out rather than cloned (a clone allocates per left row); the probe
+        // below doesn't read `current_right_batch`.
         let right_batch = self
             .current_right_batch
-            .as_ref()
-            .ok_or_else(|| internal_datafusion_err!("Right batch should be available"))?
-            .clone();
+            .take()
+            .ok_or_else(|| internal_datafusion_err!("Right batch should be available"))?;
+        let result = self.probe_right_batch(&left_data, &right_batch, left_rows);
+        self.current_right_batch = Some(right_batch);
+        result
+    }
 
+    /// Joins the next left rows of `left_data` with `right_batch`; see
+    /// [`Self::process_probe_batch`].
+    fn probe_right_batch(
+        &mut self,
+        left_data: &Arc<JoinLeftData>,
+        right_batch: &RecordBatch,
+        left_rows: usize,
+    ) -> Result<bool> {
         if self.is_left_existence_join() && self.left_probe_idx >= self.left_unmatched_end
         {
             let bitmap = left_data.bitmap().lock();
@@ -3386,7 +3424,9 @@ impl NestedLoopJoinStream {
         );
 
         let l_row_cnt_ratio = self.batch_size / right_batch.num_rows();
-        if l_row_cnt_ratio > 10 {
+        // Without a filter, joining several left rows at once only copies both sides into
+        // a bigger batch; one left row at a time passes the right batch through instead.
+        if self.join_filter.is_some() && l_row_cnt_ratio > 10 {
             // Calculate max left rows to handle at once. This operator tries to handle
             // up to `datafusion.execution.batch_size` rows at once in the intermediate
             // batch.
@@ -3400,14 +3440,14 @@ impl NestedLoopJoinStream {
                 "This function should only be entered when there are remaining left rows to process"
             );
             let joined_batch = self.process_left_range_join(
-                &left_data,
-                &right_batch,
+                left_data,
+                right_batch,
                 self.left_probe_idx,
                 l_row_count,
             )?;
 
             if let Some(batch) = joined_batch {
-                self.output_buffer.push_batch(batch)?;
+                push_within_batch_size(&mut self.output_buffer, batch, self.batch_size)?;
             }
 
             self.left_probe_idx += l_row_count;
@@ -3417,10 +3457,10 @@ impl NestedLoopJoinStream {
 
         let l_idx = self.left_probe_idx;
         let joined_batch =
-            self.process_single_left_row_join(&left_data, &right_batch, l_idx)?;
+            self.process_single_left_row_join(left_data, right_batch, l_idx)?;
 
         if let Some(batch) = joined_batch {
-            self.output_buffer.push_batch(batch)?;
+            push_within_batch_size(&mut self.output_buffer, batch, self.batch_size)?;
         }
 
         // ==== Prepare for the next iteration ====
@@ -3609,13 +3649,28 @@ impl NestedLoopJoinStream {
         }
 
         let left_row = left_data.batch().row(l_index)?;
-        let cur_right_bitmap = if let Some(filter) = &self.join_filter {
-            apply_filter_to_row_join_batch(left_row, right_batch, filter)?
-        } else {
-            BooleanArray::new(BooleanBuffer::new_set(right_row_count), None)
+        let cur_right_bitmap = match &self.join_filter {
+            Some(filter) => Some(apply_filter_to_row_join_batch(
+                left_row,
+                right_batch,
+                filter,
+            )?),
+            // No filter: every pair matches, so the all-true bitmap is only needed to
+            // update the matched bitmaps of the join types that track them.
+            None if need_produce_result_in_final(self.join_type)
+                || self.should_track_unmatched_right =>
+            {
+                Some(BooleanArray::new(
+                    BooleanBuffer::new_set(right_row_count),
+                    None,
+                ))
+            }
+            None => None,
         };
 
-        self.update_matched_bitmap(l_index, &cur_right_bitmap)?;
+        if let Some(bitmap) = &cur_right_bitmap {
+            self.update_matched_bitmap(l_index, bitmap)?;
+        }
 
         // For the following join types: here we only have to set the left/right
         // bitmap, and no need to output result
@@ -3631,7 +3686,10 @@ impl NestedLoopJoinStream {
             return Ok(None);
         }
 
-        if !cur_right_bitmap.has_true() {
+        if cur_right_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| !bitmap.has_true())
+        {
             // If none of the pairs has passed the join predicate/filter
             Ok(None)
         } else {
@@ -3640,7 +3698,8 @@ impl NestedLoopJoinStream {
                 &self.output_schema,
                 left_row,
                 right_batch,
-                Some(cur_right_bitmap),
+                // Without a filter every right row is kept: pass the batch through uncopied.
+                cur_right_bitmap.filter(|_| self.join_filter.is_some()),
                 &self.column_indices,
                 JoinSide::Left,
             )?;
@@ -3682,7 +3741,7 @@ impl NestedLoopJoinStream {
         if let Some(batch) =
             self.process_left_unmatched_range(left_data, start_idx, end_idx)?
         {
-            self.output_buffer.push_batch(batch)?;
+            push_within_batch_size(&mut self.output_buffer, batch, self.batch_size)?;
         }
 
         // ==== Prepare for the next iteration ====
@@ -3854,6 +3913,26 @@ impl NestedLoopJoinStream {
 }
 
 // ==== Utilities ====
+
+/// Push `batch` into `output_buffer` in slices of at most `batch_size` rows. Slices are
+/// zero-copy, and keep output batches within `batch_size` when the coalescer passes a
+/// large batch through uncopied.
+fn push_within_batch_size(
+    output_buffer: &mut BatchCoalescer,
+    batch: RecordBatch,
+    batch_size: usize,
+) -> std::result::Result<(), arrow::error::ArrowError> {
+    if batch.num_rows() <= batch_size {
+        return output_buffer.push_batch(batch);
+    }
+    let mut offset = 0;
+    while offset < batch.num_rows() {
+        let len = (batch.num_rows() - offset).min(batch_size);
+        output_buffer.push_batch(batch.slice(offset, len))?;
+        offset += len;
+    }
+    Ok(())
+}
 
 /// Evaluate a Cartesian product using only the columns referenced by the filter.
 fn apply_filter_to_indices(
