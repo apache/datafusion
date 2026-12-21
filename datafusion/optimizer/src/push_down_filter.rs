@@ -342,13 +342,8 @@ fn extract_or_clauses_for_join<'a>(
             let right_expr = extract_or_clause(right.as_ref(), schema_cols);
 
             // If nothing can be extracted from any sub clauses, do nothing for this OR clause.
-            // A volatile derived clause is not pushed: the original OR stays in the join
-            // and evaluates the volatile expression again.
             if let (Some(left_expr), Some(right_expr)) = (left_expr, right_expr) {
-                let derived = or(left_expr, right_expr);
-                if !derived.is_volatile() {
-                    return Some(derived);
-                }
+                return Some(or(left_expr, right_expr));
             }
         }
         None
@@ -409,7 +404,9 @@ fn extract_or_clause(
             }
         }
         _ => {
-            if has_all_column_refs(expr, schema_columns) {
+            // A volatile predicate is not extracted: the original OR stays in the join and
+            // evaluates it again.
+            if !expr.is_volatile() && has_all_column_refs(expr, schema_columns) {
                 predicate = Some(expr.clone());
             }
         }

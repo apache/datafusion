@@ -93,14 +93,14 @@ SELECT evaluations();
 ----
 10
 
-# An OR in a join condition: the filter derived from it for one join input
+# An OR in a join condition: the filters derived from it for the join inputs
 # must not copy the volatile call below the join.
 
 query I
 SELECT count(*) FROM t x JOIN t y ON x.a = y.a
-  AND (counted_volatile(x.b) > 5 OR (x.a < 0 AND y.a < 0));
+  AND (counted_volatile(1) > 0 OR (x.a < 0 AND y.a < 0));
 ----
-6
+10
 
 query I
 SELECT evaluations();
