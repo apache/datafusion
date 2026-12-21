@@ -112,11 +112,13 @@ impl CliSession {
     /// Refreshes catalogs and dispatches SQL from files, commands, or the terminal.
     pub async fn run(self) -> Result<()> {
         run_cli_session_context(&self.ctx, self.options).await
-
     }
 }
 
-pub async fn run_cli_session_context(ctx: &dyn CliSessionContext, options: CliSessionOptions) -> Result<()> {
+pub async fn run_cli_session_context(
+    ctx: &dyn CliSessionContext,
+    options: CliSessionOptions,
+) -> Result<()> {
     let _reservation = options
         .reads_sql_from_stdin()
         .then(StdinReservation::try_acquire)
