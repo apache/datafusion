@@ -1911,7 +1911,6 @@ dependencies = [
  "terminal_size",
  "testcontainers-modules",
  "textwrap",
- "thiserror",
  "tokio",
  "url",
 ]
