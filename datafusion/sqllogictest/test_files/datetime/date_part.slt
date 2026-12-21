@@ -2589,3 +2589,5 @@ query error
 SELECT date_part('timezone_minute', INTERVAL '1' DAY)
 ----
 DataFusion error: Execution error: Date part 'timezone_minute' is only supported for timestamps with a timezone, got Interval(MonthDayNano)
+
+
