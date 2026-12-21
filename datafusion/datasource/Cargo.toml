@@ -27,6 +27,7 @@ default = ["compression"]
 # on `datafusion-physical-plan`.
 proto = [
     "dep:datafusion-proto-models",
+    "datafusion-physical-expr-adapter/proto",
     "datafusion-physical-plan/proto",
 ]
 
