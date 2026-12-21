@@ -14,6 +14,24 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Locking, `FOR`, `SETTINGS` and `FORMAT` query clauses are now rejected
+
+Queries with a locking clause (`FOR UPDATE`, `FOR SHARE`), a `FOR JSON`,
+`FOR XML` or `FOR BROWSE` clause, a ClickHouse `SETTINGS` clause or a
+`FORMAT` clause used to plan and run with the clause silently dropped: no
+locks were taken, and the result did not have the requested shape or
+settings. These queries now fail at planning time with a not-implemented
+error instead. Remove the clause to keep the previous results; note that
+the previous results never had the clause's effect.
+
+```sql
+-- Before: ran as a plain SELECT, taking no locks
+SELECT * FROM t FOR UPDATE;
+
+-- After: planning error; remove the clause
+SELECT * FROM t;
+```
+
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
 `MemoryPool` has a new provided method, `transfer`, that moves bytes between
