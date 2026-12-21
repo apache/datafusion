@@ -2,13 +2,28 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+# Use table scans so the same cases also run through SQL round-trip tests.
+statement ok
+CREATE TABLE string_count_input (
+  txt VARCHAR,
+  delim VARCHAR,
+  n BIGINT,
+  arr BIGINT[],
+  wide VARCHAR
+)
+
+statement ok
+INSERT INTO string_count_input VALUES
+  ('a.b.c', '.', 2, [1, 2], '2'),
+  ('d-e-f', '-', 1, [1], '18446744073709551615'),
+  ('g+h+i', NULL, 1, [1], '9223372036854775807')
+
 # Slicing functions accept UInt64 counts from cardinality() without explicit casts.
-query TTT
+query TTT rowsort
 SELECT left('abcd', cardinality(arr)),
        right('abcd', cardinality(arr)),
        substr_index('a.b.c', '.', cardinality(arr))
-FROM (VALUES ([1, 2]), ([1])) AS t(arr)
-ORDER BY cardinality(arr)
+FROM string_count_input WHERE delim IS NOT NULL
 ----
 a d a
 ab cd a.b
@@ -40,7 +55,8 @@ SELECT left(1234, 2), right(1234, 2), substr_index(10203, 0, 2)
 # The inclusive Int64 boundary succeeds; overflow must not wrap or yield NULL.
 query TTT
 SELECT left('abcd', n), right('abcd', n), substr_index('a.b.c', '.', n)
-FROM (VALUES (arrow_cast(9223372036854775807, 'UInt64'))) AS t(n)
+FROM (SELECT arrow_cast(wide, 'UInt64') AS n
+      FROM string_count_input WHERE delim IS NULL) AS t
 ----
 abcd abcd a.b.c
 
@@ -58,9 +74,7 @@ query TTT
 SELECT substring_index(arrow_cast(txt, 'LargeUtf8'), arrow_cast(delim, 'Utf8'), n),
        substr_index(arrow_cast(txt, 'Utf8View'), arrow_cast(delim, 'LargeUtf8'), n),
        substr_index(arrow_cast(txt, 'Utf8'), arrow_cast(delim, 'Utf8View'), n)
-FROM (VALUES ('a.b.c', '.', arrow_cast(2, 'UInt64')),
-             ('d-e-f', '-', arrow_cast(1, 'UInt64')),
-             ('g+h+i', NULL, arrow_cast(1, 'UInt64'))) AS t(txt, delim, n)
+FROM (SELECT txt, delim, arrow_cast(n, 'UInt64') AS n FROM string_count_input) AS t
 ORDER BY txt
 ----
 a.b a.b a.b
@@ -68,6 +82,8 @@ d d d
 NULL NULL NULL
 
 query error Can't cast value 18446744073709551615 to type Int64
-SELECT left('abcd', n)
-FROM (VALUES (arrow_cast(2, 'UInt64')),
-             (arrow_cast(18446744073709551615, 'UInt64'))) AS t(n)
+SELECT left('abcd', arrow_cast(wide, 'UInt64'))
+FROM string_count_input WHERE delim IS NOT NULL
+
+statement ok
+DROP TABLE string_count_input
