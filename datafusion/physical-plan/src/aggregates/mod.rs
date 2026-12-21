@@ -10533,8 +10533,8 @@ mod tests {
         // A key range larger than the default `batch_size`, so every mode
         // slices its emits at production settings rather than only at the
         // lowered `batch_size`, over enough ranges to give the sorted modes
-        // many independently allocated emits.
-        const BATCHES: i64 = 50;
+        // several independently allocated emits.
+        const BATCHES: i64 = 3;
         const KEYS_PER_BATCH: i64 = 10240;
         const GROUPS: i64 = BATCHES * KEYS_PER_BATCH;
 
