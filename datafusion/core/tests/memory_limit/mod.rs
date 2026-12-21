@@ -475,6 +475,199 @@ async fn sort_after_group_by_reserves_shared_output_once() {
     }
 }
 
+async fn run_window_with_memory_limit(
+    table: impl TableProvider + 'static,
+    sql: &str,
+    memory_limit: usize,
+) -> Result<usize> {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(memory_limit, 1.0)
+        .build_arc()?;
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        // Keep the scan from splitting input batches.
+        .with_batch_size(100_000);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    ctx.register_table("t", Arc::new(table))?;
+
+    let batches = ctx.sql(sql).await?.collect().await?;
+    Ok(batches.iter().map(|b| b.num_rows()).sum())
+}
+
+#[tokio::test]
+async fn oom_window_agg_exec() {
+    TestCase::new()
+        .with_query("select sum(request_bytes) over () from t")
+        .with_expected_errors(vec![
+            "Resources exhausted: Additional allocation failed",
+            "WindowAggStream",
+        ])
+        .with_memory_limit(20_000)
+        .run()
+        .await
+}
+
+#[tokio::test]
+async fn window_agg_exec_reserves_shared_buffers_once() -> Result<()> {
+    // Many slices of one batch
+    let num_rows = 2_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..num_rows as i64)),
+            Arc::new(StringArray::from_iter_values(
+                (0..num_rows).map(|i| format!("{i:0>100}")),
+            )),
+        ],
+    )?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let slices = (0..num_rows).map(|i| batch.slice(i, 1)).collect();
+    let table = MemTable::try_new(schema, vec![slices])?;
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT k, v, sum(k) OVER () FROM t",
+        input_bytes * 10,
+    )
+    .await?;
+    assert_eq!(rows, num_rows);
+
+    // Single batch (zero-copy concat)
+    let num_rows = 100_000;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..num_rows as i64))],
+    )?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let table = MemTable::try_new(schema, vec![vec![batch]])?;
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT k, sum(k) OVER () FROM t",
+        input_bytes * 5 / 2,
+    )
+    .await?;
+    assert_eq!(rows, num_rows);
+
+    // Utf8View concat and lag(v, 1) share the string data buffers
+    let num_rows = 20_000;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Utf8View,
+        false,
+    )]));
+    let batches = (0..2)
+        .map(|i| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringViewArray::from_iter_values(
+                    (i * (num_rows / 2)..(i + 1) * (num_rows / 2))
+                        .map(|row| format!("{row:0>100}")),
+                ))],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let table = MemTable::try_new(schema, vec![batches])?;
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT v, lag(v, 1) OVER () FROM t",
+        input_bytes * 3 / 2,
+    )
+    .await?;
+    assert_eq!(rows, num_rows);
+
+    // Many slices sharing one dictionary values array
+    let num_rows = 1_000;
+    let dict = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from_iter_values(0..num_rows as i32),
+        Arc::new(StringArray::from_iter_values(
+            (0..num_rows).map(|i| format!("{i:0>1000}")),
+        )),
+    )?;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict)])?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let slices = (0..num_rows).map(|i| batch.slice(i, 1)).collect();
+    let table = MemTable::try_new(schema, vec![slices])?;
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT d, count(*) OVER () FROM t",
+        input_bytes * 4,
+    )
+    .await?;
+    assert_eq!(rows, num_rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_agg_exec_reserves_input_concatenation() -> Result<()> {
+    // Wide column keeps the count(*) result small (~0.07x) so only concat exceeds 1.5x.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let rows_per_batch = 5_000;
+    let batches = (0..2)
+        .map(|i| {
+            let start = i * rows_per_batch;
+            let end = (i + 1) * rows_per_batch;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(start as i64..end as i64)),
+                    Arc::new(StringArray::from_iter_values(
+                        (start..end).map(|row| format!("{row:0>100}")),
+                    )),
+                ],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let table = MemTable::try_new(schema, vec![batches])?;
+
+    let err = run_window_with_memory_limit(
+        table,
+        "SELECT k, v, count(*) OVER () FROM t",
+        input_bytes * 3 / 2,
+    )
+    .await
+    .unwrap_err();
+    assert_contains!(err.to_string(), "Resources exhausted");
+    assert_contains!(err.to_string(), "WindowAggStream");
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_agg_exec_reserves_window_result_columns() -> Result<()> {
+    let num_rows = 100_000;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..num_rows as i64))],
+    )?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let make_table = || MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]);
+    let sql = "SELECT k, sum(k) OVER (), min(k) OVER (), max(k) OVER () FROM t";
+
+    let err = run_window_with_memory_limit(make_table()?, sql, input_bytes * 2)
+        .await
+        .unwrap_err();
+    assert_contains!(err.to_string(), "Resources exhausted");
+    assert_contains!(err.to_string(), "WindowAggStream");
+
+    let rows = run_window_with_memory_limit(make_table()?, sql, input_bytes * 5).await?;
+    assert_eq!(rows, num_rows);
+    Ok(())
+}
+
 #[tokio::test]
 async fn join_by_key_multiple_partitions() {
     let config = SessionConfig::new().with_target_partitions(2);

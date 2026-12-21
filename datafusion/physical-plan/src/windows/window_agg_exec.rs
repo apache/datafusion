@@ -30,7 +30,9 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{Result, assert_eq_or_internal_err, plan_err};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, async_try_stream};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
@@ -294,6 +296,8 @@ impl ExecutionPlan for WindowAggExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let batch_size = context.session_config().batch_size();
+        let reservation = MemoryConsumer::new(format!("WindowAggStream[{partition}]"))
+            .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let stream = WindowAggStream::new(
             Arc::clone(&self.schema),
@@ -303,6 +307,7 @@ impl ExecutionPlan for WindowAggExec {
             self.partition_by_sort_keys()?,
             self.ordered_partition_by_indices.clone(),
             batch_size,
+            reservation,
         )?
         .into_stream();
         Ok(stream)
@@ -488,10 +493,12 @@ pub struct WindowAggStream {
     /// Maximum number of rows in an output batch, and in one call that
     /// evaluates several partitions
     batch_size: usize,
+    reservation: MemoryReservation,
 }
 
 impl WindowAggStream {
     /// Create a new WindowAggStream
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         schema: SchemaRef,
         window_expr: Vec<Arc<dyn WindowExpr>>,
@@ -500,6 +507,7 @@ impl WindowAggStream {
         partition_by_sort_keys: Vec<PhysicalSortExpr>,
         ordered_partition_by_indices: Vec<usize>,
         batch_size: usize,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
         // In WindowAggExec all partition by columns should be ordered.
         assert_eq_or_internal_err!(
@@ -516,17 +524,32 @@ impl WindowAggStream {
             partition_by_sort_keys,
             ordered_partition_by_indices,
             batch_size,
+            reservation,
         })
     }
 
-    fn compute_aggregates(&self) -> Result<Option<RecordBatch>> {
+    fn compute_aggregates(
+        &mut self,
+        mut input_counter: RecordBatchMemoryCounter,
+    ) -> Result<Option<RecordBatch>> {
         // record compute time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
-
-        let batch = concat_batches(&self.input.schema(), &self.batches)?;
-        if batch.num_rows() == 0 {
+        if self.batches.is_empty() {
             return Ok(None);
         }
+
+        // Measure after concat rather than pre-estimating: `input_counter` already
+        // tracks the inputs so only new buffers are charged, avoiding type-specific
+        // over-estimates (e.g. shared dictionaries). `compute_window_aggregates`
+        // also allocates before reserving.
+        let batch = concat_batches(&self.input.schema(), &self.batches)?;
+        self.reservation
+            .try_grow(input_counter.count_batch(&batch))?;
+        self.batches.clear();
+
+        let mut output_counter = RecordBatchMemoryCounter::new();
+        self.reservation
+            .try_resize(output_counter.count_batch(&batch))?;
 
         let partition_by_sort_keys = self
             .ordered_partition_by_indices
@@ -542,6 +565,12 @@ impl WindowAggStream {
             self.batch_size,
         )?;
 
+        let output_delta: usize = columns
+            .iter()
+            .map(|col| output_counter.count_array(col.as_ref()))
+            .sum();
+        self.reservation.try_grow(output_delta)?;
+
         // combine with the original cols
         // note the setup of window aggregates is that they newly calculated window
         // expression results are always appended to the columns
@@ -556,26 +585,35 @@ impl WindowAggStream {
 }
 
 impl WindowAggStream {
+    async fn buffer_input(&mut self) -> Result<RecordBatchMemoryCounter> {
+        let mut counter = RecordBatchMemoryCounter::new();
+        while let Some(batch) = self.input.next().await.transpose()? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            self.reservation.try_grow(counter.count_batch(&batch))?;
+            self.batches.push(batch);
+        }
+        self.input = Box::pin(EmptyRecordBatchStream::new(self.input.schema()));
+        Ok(counter)
+    }
+
     fn into_stream(mut self) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
         let metrics = self.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
-            while let Some(batch) = self.input.next().await.transpose()? {
-                self.batches.push(batch);
-            }
-            let input_schema = self.input.schema();
-            drop(std::mem::replace(
-                &mut self.input,
-                Box::pin(EmptyRecordBatchStream::new(input_schema)),
-            ));
-            let output = self.compute_aggregates()?;
-            self.batches.clear();
-            if let Some(output) = output {
+            let input_counter = self.buffer_input().await?;
+            if let Some(mut output) = self.compute_aggregates(input_counter)? {
                 debug_assert!(output.num_rows() > 0);
-                for offset in (0..output.num_rows()).step_by(self.batch_size) {
-                    let len = self.batch_size.min(output.num_rows() - offset);
-                    emitter.emit(output.slice(offset, len)).await;
+                while output.num_rows() > self.batch_size {
+                    let slice = output.slice(0, self.batch_size);
+                    output = output
+                        .slice(self.batch_size, output.num_rows() - self.batch_size);
+                    emitter.emit(slice).await;
                 }
+                // The final slice transfers ownership of the buffers to the consumer.
+                self.reservation.free();
+                emitter.emit(output).await;
             }
             Ok(())
         });
@@ -587,29 +625,26 @@ impl WindowAggStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect;
     use crate::test::TestMemoryExec;
     use crate::windows::create_window_expr;
+    use arrow::array::{ArrayRef, AsArray, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::ScalarValue;
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::memory_pool::{
+        MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
+    };
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::{
         WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
     };
     use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_physical_expr_common::metrics::MetricValue;
 
-    #[tokio::test]
-    async fn output_respects_batch_size() -> Result<()> {
-        use crate::collect;
-        use arrow::array::{ArrayRef, AsArray, Int64Array};
-        use datafusion_execution::config::SessionConfig;
-        use datafusion_physical_expr_common::metrics::MetricValue;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
-        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
-        let input =
-            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
-        let args = vec![crate::expressions::col("a", &schema)?];
-        let window_expr = create_window_expr(
+    fn count_window_expr(schema: &SchemaRef) -> Result<Arc<dyn WindowExpr>> {
+        let args = vec![crate::expressions::col("a", schema)?];
+        create_window_expr(
             &WindowFunctionDefinition::AggregateUDF(count_udaf()),
             "count(a)".to_string(),
             &args,
@@ -620,11 +655,21 @@ mod tests {
                 WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
                 WindowFrameBound::CurrentRow,
             )),
-            Arc::clone(&schema),
+            Arc::clone(schema),
             false,
             false,
             None,
-        )?;
+        )
+    }
+
+    #[tokio::test]
+    async fn output_respects_batch_size() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
+        let input =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let window_expr = count_window_expr(&schema)?;
         let window = Arc::new(WindowAggExec::try_new(vec![window_expr], input, true)?);
         let context = Arc::new(
             TaskContext::default()
@@ -655,9 +700,6 @@ mod tests {
 
     #[tokio::test]
     async fn releases_input_batches_before_emitting_output() -> Result<()> {
-        use arrow::array::{ArrayRef, Int64Array};
-        use datafusion_execution::config::SessionConfig;
-
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let first: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5));
         let second: ArrayRef = Arc::new(Int64Array::from_iter_values(5..10));
@@ -668,23 +710,7 @@ mod tests {
             RecordBatch::try_new(Arc::clone(&schema), vec![second])?,
         ];
         let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
-        let args = vec![crate::expressions::col("a", &schema)?];
-        let window_expr = create_window_expr(
-            &WindowFunctionDefinition::AggregateUDF(count_udaf()),
-            "count(a)".to_string(),
-            &args,
-            &[],
-            &[],
-            Arc::new(WindowFrame::new_bounds(
-                WindowFrameUnits::Rows,
-                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-                WindowFrameBound::CurrentRow,
-            )),
-            Arc::clone(&schema),
-            false,
-            false,
-            None,
-        )?;
+        let window_expr = count_window_expr(&schema)?;
         let window = Arc::new(WindowAggExec::try_new(vec![window_expr], input, true)?);
         let context = Arc::new(
             TaskContext::default()
@@ -712,23 +738,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(TestMemoryExec::try_new(&[], Arc::clone(&schema), None)?);
-        let args = vec![crate::expressions::col("a", &schema)?];
-        let window_expr = create_window_expr(
-            &WindowFunctionDefinition::AggregateUDF(count_udaf()),
-            "count(a)".to_string(),
-            &args,
-            &[],
-            &[],
-            Arc::new(WindowFrame::new_bounds(
-                WindowFrameUnits::Rows,
-                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-                WindowFrameBound::CurrentRow,
-            )),
-            Arc::clone(&schema),
-            false,
-            false,
-            None,
-        )?;
+        let window_expr = count_window_expr(&schema)?;
 
         let window = WindowAggExec::try_new(vec![window_expr], input, true)?;
         assert!(matches!(
@@ -749,6 +759,104 @@ mod tests {
             err.strip_backtrace(),
             "Error during planning: WindowAggExec requires at least one window expression"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn holds_reservation_until_final_output_slice() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..10))],
+        )?;
+        let input =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let window =
+            WindowAggExec::try_new(vec![count_window_expr(&schema)?], input, true)?;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+
+        let single_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(16))
+                .with_runtime(Arc::clone(&runtime)),
+        );
+        let mut stream = window.execute(0, single_ctx)?;
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), 10);
+        assert_eq!(pool.reserved(), 0);
+        assert!(stream.next().await.is_none());
+
+        let sliced_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(4))
+                .with_runtime(runtime),
+        );
+        let mut stream = window.execute(0, Arc::clone(&sliced_ctx))?;
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), 4);
+        let held_while_emitting = pool.reserved();
+        assert!(held_while_emitting > 0);
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), 4);
+        assert_eq!(pool.reserved(), held_while_emitting);
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), 2);
+        assert_eq!(pool.reserved(), 0);
+        assert!(stream.next().await.is_none());
+
+        let mut stream = window.execute(0, sliced_ctx)?;
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), 4);
+        assert_eq!(pool.reserved(), held_while_emitting);
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peak_drops_input_batches_before_window_results() -> Result<()> {
+        // Two input columns (power-of-two rows for exact buffer capacities) so
+        // one result column is 0.5x input: peak is 1.5x without concat charge,
+        // 2.5x without dropping inputs first, and 2x with both.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let rows_per_batch = 16_384usize;
+        let batches = (0..2)
+            .map(|i| {
+                let start = (i * rows_per_batch) as i64;
+                let range = start..start + rows_per_batch as i64;
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(range.clone())),
+                        Arc::new(Int64Array::from_iter_values(range)),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input_bytes = rows_per_batch * 2 * 2 * size_of::<i64>();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let window =
+            WindowAggExec::try_new(vec![count_window_expr(&schema)?], input, true)?;
+
+        let peak_pool = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&peak_pool) as _)
+            .build_arc()?;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(100_000))
+                .with_runtime(runtime),
+        );
+        let mut stream = window.execute(0, task_ctx)?;
+        let output = stream.next().await.unwrap()?;
+        assert_eq!(output.num_rows(), rows_per_batch * 2);
+        assert_eq!(peak_pool.reserved(), 0);
+
+        assert_eq!(peak_pool.peak_reserved(), input_bytes * 2);
         Ok(())
     }
 }
