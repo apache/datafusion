@@ -8293,6 +8293,79 @@ async fn test_with_array_column_after_join_with_shared_names() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_with_array_column_prunes_unused_input_columns() -> Result<()> {
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![42]));
+    let df = ctx
+        .read_csv("tests/data/example.csv", CsvReadOptions::new())
+        .await?
+        .with_array_column("tag", tag)?
+        .select(vec![col("a"), col("tag")])?;
+
+    // The file has columns a, b and c; only `a` is needed.
+    let plan = df.clone().create_physical_plan().await?;
+    let displayed = displayable(plan.as_ref()).indent(true).to_string();
+    assert_contains!(&displayed, "projection=[a]");
+
+    assert_batches_eq!(
+        &[
+            "+---+-----+",
+            "| a | tag |",
+            "+---+-----+",
+            "| 1 | 42  |",
+            "+---+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_projections() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let data: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
+    let df = df
+        .with_array_column("tag", tag)?
+        .with_array_column("data", data)?; // replaces an input column
+
+    // Only the added column: no input column is needed.
+    let batches = df.clone().select(vec![col("tag")])?.collect().await?;
+    assert_snapshot!(
+        batches_to_string(&batches),
+        @r"
+    +-----+
+    | tag |
+    +-----+
+    | 10  |
+    | 20  |
+    | 30  |
+    +-----+
+    "
+    );
+
+    // Added, replaced and input columns, in a different order.
+    assert_batches_eq!(
+        &[
+            "+-----+------+----+",
+            "| tag | data | id |",
+            "+-----+------+----+",
+            "| 10  | 7    | 1  |",
+            "| 20  | 8    | 2  |",
+            "| 30  | 9    | 3  |",
+            "+-----+------+----+",
+        ],
+        &df.clone()
+            .select(vec![col("tag"), col("data"), col("id")])?
+            .collect()
+            .await?
+    );
+
+    assert_eq!(df.count().await?, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_copy_schema() -> Result<()> {
     let tmp_dir = TempDir::new()?;
 

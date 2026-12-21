@@ -19,7 +19,7 @@ use crate::physical_plan::{
     stream::RecordBatchStreamAdapter,
 };
 
-use arrow::array::{Array, ArrayRef, RecordBatch};
+use arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_catalog::Session;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -171,6 +171,17 @@ struct AddedColumn {
     /// Index of the column in the output: the index of the replaced input
     /// column, or a new index past the input's fields when appended.
     position: usize,
+    /// `true` when the array replaces an input column, `false` when appended.
+    replaces: bool,
+}
+
+/// Where a column of [`AddColumnExec`]'s output comes from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// Column index in the input batch.
+    Input(usize),
+    /// Index into the added columns.
+    Added(usize),
 }
 
 /// [`TableProvider`] that wraps a [`LogicalPlan`] and attaches one or more
@@ -208,6 +219,7 @@ impl AddColumnProvider {
             .iter()
             .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
             .collect();
+        let input_len = fields.len();
         let mut added: Vec<AddedColumn> = Vec::with_capacity(columns.len());
         let mut expected_len: Option<(String, usize)> = None;
 
@@ -262,6 +274,7 @@ impl AddColumnProvider {
                 name,
                 array,
                 position,
+                replaces: position < input_len,
             });
         }
         added.sort_by_key(|c| c.position);
@@ -328,15 +341,53 @@ impl TableProvider for AddColumnProvider {
             .options_mut()
             .execution
             .target_partitions = 1;
+
+        // Output columns the query asked for; all of them without a projection.
+        let requested: Vec<usize> = match projection {
+            Some(projection) => projection.to_vec(),
+            None => (0..self.schema.fields().len()).collect(),
+        };
+        // The added column that supplies output column `i`, if any.
+        let added_at = |i: usize| self.columns.iter().position(|c| c.position == i);
+
+        // Input columns the query needs: the requested ones no array supplies.
+        // Dropping the others changes neither the rows nor their order.
+        let mut needed: Vec<usize> = requested
+            .iter()
+            .copied()
+            .filter(|i| added_at(*i).is_none())
+            .collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let input_plan = if needed.len() == self.input.schema().fields().len() {
+            self.input.clone()
+        } else {
+            LogicalPlanBuilder::from(self.input.clone())
+                .select(needed.iter().copied())?
+                .build()?
+        };
         let input = single_partition_state
-            .create_physical_plan(&self.input)
+            .create_physical_plan(&input_plan)
             .await?;
+
+        let mut sources = Vec::with_capacity(requested.len());
+        for &i in &requested {
+            let source = match (added_at(i), needed.binary_search(&i)) {
+                (Some(added), _) => Source::Added(added),
+                (None, Ok(input_index)) => Source::Input(input_index),
+                (None, Err(_)) => {
+                    return internal_err!("Output column {i} has no source");
+                }
+            };
+            sources.push(source);
+        }
+
         Ok(Arc::new(AddColumnExec::new(
             input,
             self.columns.clone(),
-            Arc::clone(&self.schema),
-            projection,
-        )?))
+            sources,
+            project_schema(&self.schema, projection)?,
+        )))
     }
 }
 
@@ -353,11 +404,12 @@ impl TableProvider for AddColumnProvider {
 /// read one after another, in partition order.
 #[derive(Debug)]
 struct AddColumnExec {
+    /// Produces only the input columns the output needs.
     input: Arc<dyn ExecutionPlan>,
     /// Sorted by position; see [`AddColumnProvider`].
     columns: Arc<[AddedColumn]>,
-    full_schema: SchemaRef,
-    projection: Option<Vec<usize>>,
+    /// Where each output column comes from, in output order.
+    sources: Arc<[Source]>,
     cache: Arc<PlanProperties>,
 }
 
@@ -365,17 +417,15 @@ impl AddColumnExec {
     fn new(
         input: Arc<dyn ExecutionPlan>,
         columns: Vec<AddedColumn>,
-        full_schema: SchemaRef,
-        projection: Option<&[usize]>,
-    ) -> Result<Self> {
-        let projected_schema = project_schema(&full_schema, projection)?;
-        Ok(Self {
-            cache: Arc::new(Self::compute_properties(projected_schema, input.as_ref())),
+        sources: Vec<Source>,
+        schema: SchemaRef,
+    ) -> Self {
+        Self {
+            cache: Arc::new(Self::compute_properties(schema, input.as_ref())),
             input,
             columns: columns.into(),
-            full_schema,
-            projection: projection.map(|p| p.to_vec()),
-        })
+            sources: sources.into(),
+        }
     }
 
     fn compute_properties(
@@ -396,11 +446,10 @@ impl AddColumnExec {
 
     /// Column names for display, marking the ones that replace an input column.
     fn column_names(&self) -> String {
-        let input_fields = self.input.schema().fields().len();
         self.columns
             .iter()
             .map(|c| {
-                if c.position < input_fields {
+                if c.replaces {
                     format!("{} (replace)", c.name)
                 } else {
                     c.name.clone()
@@ -493,18 +542,17 @@ impl ExecutionPlan for AddColumnExec {
             .boxed();
 
         let columns = Arc::clone(&self.columns);
-        let full_schema = Arc::clone(&self.full_schema);
-        let projection = self.projection.clone();
+        let sources = Arc::clone(&self.sources);
         // All arrays have the same length; see `AddColumnProvider::try_new`.
         let expected_rows = columns[0].array.len();
-        let out_schema = self.schema();
+        let schema = self.schema();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            out_schema,
+            Arc::clone(&schema),
             futures::stream::try_unfold((stream, 0usize), move |(mut stream, offset)| {
                 let columns = Arc::clone(&columns);
-                let full_schema = Arc::clone(&full_schema);
-                let projection = projection.clone();
+                let sources = Arc::clone(&sources);
+                let schema = Arc::clone(&schema);
 
                 async move {
                     match stream.next().await {
@@ -517,22 +565,21 @@ impl ExecutionPlan for AddColumnExec {
                                     offset + n
                                 );
                             }
-                            let mut out = batch.columns().to_vec();
-                            // `columns` is sorted by position, so appended
-                            // columns are pushed in output order.
-                            for added in columns.iter() {
-                                let column = added.array.slice(offset, n);
-                                if added.position < out.len() {
-                                    out[added.position] = column;
-                                } else {
-                                    out.push(column);
-                                }
-                            }
-                            let full = RecordBatch::try_new(full_schema, out)?;
-                            let batch = match &projection {
-                                Some(indices) => full.project(indices)?,
-                                None => full,
-                            };
+                            let out: Vec<ArrayRef> = sources
+                                .iter()
+                                .map(|source| match source {
+                                    Source::Input(i) => Arc::clone(batch.column(*i)),
+                                    Source::Added(i) => {
+                                        columns[*i].array.slice(offset, n)
+                                    }
+                                })
+                                .collect();
+                            // Pass the row count, so that a batch without
+                            // columns, as `count()` asks for, keeps its rows.
+                            let options =
+                                RecordBatchOptions::new().with_row_count(Some(n));
+                            let batch =
+                                RecordBatch::try_new_with_options(schema, out, &options)?;
                             Ok(Some((batch, (stream, offset + n))))
                         }
                         Some(Err(e)) => Err(e),
