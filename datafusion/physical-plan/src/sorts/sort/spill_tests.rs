@@ -1797,33 +1797,40 @@ fn headroom_sort_exec(
     Ok((sort, context, total_rows))
 }
 
-/// A batch makes a sorter spill its buffered runs while another consumer
-/// takes all free memory and every byte the sorter releases. The merge of the
-/// runs reserves each batch with the memory its run hands over, and each
-/// written batch with what the merge releases, so the spill needs no memory
-/// from the pool. The sorter returns the rest as it writes, except what the
-/// incoming batch needs, and ends up holding that and its merge workspace.
+/// A batch makes a sorter spill its `buffered_batches` while another consumer
+/// takes all free memory and every byte the sorter releases. Each sorted run
+/// hands its batches over to the merge of the runs, or to the writer when the
+/// spill sorts one batch or their concatenation, and the writer reserves each
+/// batch with what was handed over, so the spill needs no memory from the pool.
+/// The sorter returns the rest as it writes, except what the incoming batch
+/// needs, and ends up holding that and its `workspace`.
 /// The incoming batch stays counted, so a later batch that shares its buffers
 /// reserves only its sorted copy.
-async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
+async fn check_spill_while_another_consumer_takes_freed_memory(
+    buffered_batches: usize,
+    sort_in_place_threshold_bytes: usize,
+    workspace: usize,
+) -> Result<()> {
     let fixture = fixture()?;
     let pool = AdjustablePool::new(fixture.capacity);
     let (mut sorter, runtime) = sorter(&fixture, Arc::clone(&pool))?;
-    for batch in &fixture.batches[..BUFFERED_BATCHES] {
+    sorter.sort_in_place_threshold_bytes = sort_in_place_threshold_bytes;
+    sorter.sort_spill_reservation_bytes = workspace;
+    for batch in &fixture.batches[..buffered_batches] {
         sorter.insert_batch(batch.clone()).await?;
     }
     assert!(!sorter.spilled_before());
 
     let buffered = sorter.reservation.size();
     pool.take_freed(true);
-    let shared = &fixture.batches[BUFFERED_BATCHES];
+    let shared = &fixture.batches[buffered_batches];
     let half = shared.num_rows() / 2;
     let incoming = shared.slice(0, half);
     sorter.insert_batch(incoming.clone()).await?;
     assert!(sorter.spilled_before());
     let incoming_bytes = get_reserved_bytes_for_record_batch(&incoming)?;
     assert_eq!(sorter.reservation.size(), incoming_bytes);
-    assert_eq!(pool.reserved(), MERGE_BYTES + incoming_bytes);
+    assert_eq!(pool.reserved(), workspace + incoming_bytes);
     let (denied, last_release) = {
         let state = pool.state.lock().unwrap();
         (state.denied, state.last_release)
@@ -1847,20 +1854,40 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     let actual = concat_batches(&fixture.parent.schema(), &batches)?;
     let input = concat_batches(
         &fixture.parent.schema(),
-        &fixture.batches[..=BUFFERED_BATCHES],
+        &fixture.batches[..=buffered_batches],
     )?;
     assert_eq!(actual, sort_batch(&input, &fixture.ordering, None)?);
     assert_released(&pool, &runtime).await;
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::merge(BUFFERED_BATCHES, 0, MERGE_BYTES)]
+#[case::one_batch(1, 0, MERGE_BYTES)]
+// Concatenating returns idle workspace to the pool, see
+// https://github.com/apache/datafusion/issues/25804
+#[case::concat(BUFFERED_BATCHES, usize::MAX, 0)]
 #[tokio::test]
-async fn test_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
-    check_spill_while_another_consumer_takes_freed_memory().await
+async fn test_spill_while_another_consumer_takes_freed_memory(
+    #[case] buffered_batches: usize,
+    #[case] sort_in_place_threshold_bytes: usize,
+    #[case] workspace: usize,
+) -> Result<()> {
+    check_spill_while_another_consumer_takes_freed_memory(
+        buffered_batches,
+        sort_in_place_threshold_bytes,
+        workspace,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_spill_while_another_consumer_takes_freed_memory_multithreaded() -> Result<()>
 {
-    check_spill_while_another_consumer_takes_freed_memory().await
+    check_spill_while_another_consumer_takes_freed_memory(
+        BUFFERED_BATCHES,
+        0,
+        MERGE_BYTES,
+    )
+    .await
 }
