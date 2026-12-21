@@ -392,8 +392,12 @@ fn clamp_precision_to_i32(precision: i64) -> i32 {
 /// loop when the precision is constant.
 ///
 /// An infinite factor means the requested precision is beyond what the float type can
-/// represent, so the value is already truncated. A zero factor means every finite
-/// value truncates to zero; the sign is kept so negative inputs produce negative zero.
+/// represent, so the input is returned unchanged as an approximation. It does not
+/// necessarily mean the value is already truncated: for example,
+/// `trunc(1.23456789012e-300, 309)` should be approximately `1.23456789e-300`, but
+/// `10^309` overflows to infinity in f64, so the original input is returned instead.
+/// A zero factor means every finite value truncates to zero; the sign is kept so
+/// negative inputs produce negative zero.
 fn truncate_with_factor<F: Float>(x: F, factor: F) -> F {
     if !x.is_finite() || factor.is_infinite() {
         return x;

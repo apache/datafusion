@@ -880,8 +880,12 @@ fn round_factor<T: num_traits::Float>(decimal_places: i32) -> Result<T, ArrowErr
 /// Rounds with a power-of-ten factor that may be non-finite after `powi`.
 ///
 /// An infinite factor means the requested precision is beyond what the float type can
-/// represent, so the value is already rounded. A zero factor means every finite value
-/// rounds to zero; the sign is kept so negative inputs produce negative zero.
+/// represent, so the input is returned unchanged as an approximation. It does not
+/// necessarily mean the value is already rounded: for example,
+/// `round(1.23456789012e-300, 309)` should be approximately `1.23456789e-300`, but
+/// `10^309` overflows to infinity in f64, so the original input is returned instead.
+/// A zero factor means every finite value rounds to zero; the sign is kept so
+/// negative inputs produce negative zero.
 fn round_with_factor<T: num_traits::Float>(value: T, factor: T) -> T {
     if !value.is_finite() || factor.is_infinite() {
         return value;
