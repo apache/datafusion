@@ -2175,6 +2175,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_byte_binary_view_and_dictionary_values_coalesce_to_one_buffer() {
+        use arrow::array::{DictionaryArray, Int32Array as Keys};
+        use arrow::datatypes::{FieldRef, Int32Type};
+
+        // Two batches that each repeat one long key share bytes, so `gc_array`
+        // keeps both buffers and only the merge leaves one.
+        let repeated = |s: &str| {
+            let one = concat_cast_utf8_views(&[vec![s]]);
+            arrow::compute::take(&one, &Int32Array::from(vec![0; 10]), None).unwrap()
+        };
+        let a = repeated("repeated-long-key-batch-zero");
+        let b = repeated("repeated-long-key-batch-one!");
+        let views = concat(&[a.as_ref(), b.as_ref()]).unwrap();
+        let binary = arrow::compute::cast(&views, &DataType::BinaryView).unwrap();
+        let dictionary = Arc::new(DictionaryArray::<Int32Type>::new(
+            Keys::from_iter_values(0..20),
+            Arc::clone(&views),
+        )) as ArrayRef;
+
+        let types = [binary.data_type().clone(), dictionary.data_type().clone()];
+        let fields = build_struct_fields(&types).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("b", types[0].clone(), true),
+            Field::new("d", types[1].clone(), true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("b", 0)), Arc::new(Column::new("d", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([binary, dictionary]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            assert_eq!(s.column(0).as_binary_view().data_buffers().len(), 1);
+            let values = s.column(1).as_any_dictionary().values();
+            assert_eq!(values.as_string_view().data_buffers().len(), 1);
+        }
+    }
+
+    #[test]
+    fn sliced_utf8view_inlist_entries_drop_unreferenced_bytes() {
+        use arrow::datatypes::FieldRef;
+
+        // Two rows of a 1000-row array, as a filtered build side holds: no
+        // entry may keep the 36 KB data buffer they were sliced from.
+        let owned: Vec<String> = (0..1000)
+            .map(|i| format!("long-unreferenced-build-key-{i:08}"))
+            .collect();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let views = concat_cast_utf8_views(&[keys]).slice(10, 2);
+        let ints = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([views, ints]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            let bytes: usize = s
+                .column(0)
+                .as_string_view()
+                .data_buffers()
+                .iter()
+                .map(|b| b.len())
+                .sum();
+            assert!(bytes < 1024, "entry keeps {bytes} bytes");
+        }
+    }
+
     /// Column indices under the `IS NULL` disjuncts of an `OR` chain.
     fn collect_is_null_columns(expr: &Arc<dyn PhysicalExpr>, out: &mut Vec<usize>) {
         if let Some(or) = expr.downcast_ref::<BinaryExpr>() {
