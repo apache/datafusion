@@ -10,19 +10,24 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::Transformed;
 use datafusion_common::{
-    DFSchemaRef, Result, ScalarValue, TableReference, ToDFSchema, plan_err,
+    DFSchema, DFSchemaRef, Result, ScalarValue, TableReference, ToDFSchema, plan_err,
 };
 use datafusion_expr::expr::Cast;
+use datafusion_expr::expr_rewriter::FunctionRewrite;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_expr::test::function_stub::sum_udaf;
 use datafusion_expr::{
-    AggregateUDF, Expr, Extension, LogicalPlan, ScalarUDF, SortExpr,
-    TableProviderFilterPushDown, TableSource, UserDefinedLogicalNodeCore, WindowUDF, col,
+    AggregateUDF, BinaryExpr, Expr, Extension, LogicalPlan, Operator, ScalarUDF,
+    SortExpr, TableProviderFilterPushDown, TableSource, UserDefinedLogicalNodeCore,
+    WindowUDF, col,
 };
+use datafusion_functions::expr_fn::nullif;
 use datafusion_functions_aggregate::average::avg_udaf;
 use datafusion_functions_aggregate::count::count_udaf;
+use datafusion_functions_aggregate::grouping::grouping_udaf;
 use datafusion_functions_aggregate::planner::AggregateFunctionPlanner;
 use datafusion_functions_window::planner::WindowFunctionPlanner;
 use datafusion_optimizer::analyzer::Analyzer;
@@ -723,6 +728,72 @@ fn limit_parameter_binding_with_inferred_type() -> Result<()> {
         ),
         "unexpected optimized LIMIT: {optimized}"
     );
+    Ok(())
+}
+
+/// Plans `a % b` as `nullif(a, b)`
+#[derive(Debug)]
+struct ModuloToNullif;
+
+impl FunctionRewrite for ModuloToNullif {
+    fn name(&self) -> &str {
+        "modulo_to_nullif"
+    }
+
+    fn rewrite(
+        &self,
+        expr: Expr,
+        _schema: &DFSchema,
+        _config: &ConfigOptions,
+    ) -> Result<Transformed<Expr>> {
+        Ok(match expr {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Modulo,
+                right,
+            }) => Transformed::yes(nullif(*left, *right)),
+            _ => Transformed::no(expr),
+        })
+    }
+}
+
+#[test]
+fn function_rewrite_in_group_by() -> Result<()> {
+    let context_provider = MyContextProvider::default()
+        .with_udaf(count_udaf())
+        .with_udaf(grouping_udaf())
+        .with_expr_planners(vec![Arc::new(AggregateFunctionPlanner)])
+        .with_schema(
+            "t",
+            Schema::new(vec![Field::new("a", DataType::Int32, true)]),
+        );
+    let mut analyzer = Analyzer::new();
+    analyzer.add_function_rewrite(Arc::new(ModuloToNullif));
+
+    let analyze = |sql: &str| {
+        let statement = Parser::parse_sql(&GenericDialect {}, sql)?.remove(0);
+        let plan = SqlToRel::new(&context_provider).sql_statement_to_plan(statement)?;
+        analyzer.execute_and_check(plan, &ConfigOptions::default(), |_, _| {})
+    };
+
+    let plan = analyze(
+        "SELECT a % 2 AS k, count(*) AS c, grouping(a % 2) AS g FROM t GROUP BY ROLLUP(a % 2)",
+    )?;
+    assert_snapshot!(plan, @"
+    Projection: t.a % Int64(2) AS k, count(Int64(1)) AS count(*) AS c, grouping(t.a % Int64(2)) AS g
+      Projection: t.a % Int64(2), count(Int64(1)), CAST(__grouping_id & UInt8(1) AS Int32) AS grouping(t.a % Int64(2))
+        Aggregate: groupBy=[[ROLLUP (nullif(CAST(t.a AS Int64), Int64(2)) AS t.a % Int64(2))]], aggr=[[count(Int64(1))]]
+          TableScan: t
+    ");
+
+    let plan = analyze("SELECT a % 2 AS k, grouping(a % 2) AS g FROM t GROUP BY a % 2")?;
+    assert_snapshot!(plan, @"
+    Projection: t.a % Int64(2) AS k, grouping(t.a % Int64(2)) AS g
+      Projection: t.a % Int64(2), Int32(0) AS grouping(t.a % Int64(2))
+        Aggregate: groupBy=[[nullif(CAST(t.a AS Int64), Int64(2)) AS t.a % Int64(2)]], aggr=[[]]
+          TableScan: t
+    ");
+
     Ok(())
 }
 
