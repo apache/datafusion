@@ -572,8 +572,8 @@ impl ExternalSorter {
     }
 
     /// Sorts the in-memory batches and merges them into a single sorted run, then writes
-    /// the result to spill files. Up to `keep` bytes of what a merge of the runs
-    /// releases stay in [`Self::reservation`], for the batch that made it spill.
+    /// the result to spill files. Up to `keep` bytes of what the sorted batches
+    /// release stay in [`Self::reservation`], for the batch that made it spill.
     async fn sort_and_spill_in_mem_batches(&mut self, keep: usize) -> Result<()> {
         let result = self.try_sort_and_spill_in_mem_batches(keep).await;
         if result.is_err() {
@@ -593,10 +593,9 @@ impl ExternalSorter {
         // make spilling fail if another task consumes it or our share shrinks.
         self.merge_reservation.free();
 
-        // A merge of the runs takes their batches over, and what it releases
-        // then covers the batch being written, see `MergeMemoryPool::hold_releases`
-        let merges = self.in_mem_sort_merges();
-        let hold = merges.then(|| self.merge_pool.hold_releases());
+        // The sorted batches are handed over to the merge pool, which then
+        // covers the batch being written, see `MergeMemoryPool::hold_releases`
+        let hold = self.merge_pool.hold_releases();
 
         let mut sorted_stream = self
             .in_mem_sort_stream(
@@ -618,32 +617,18 @@ impl ExternalSorter {
         while let Some(batch) = sorted_stream.next().await {
             let batch = batch?;
             // The output is already sorted, so no sorted-copy budget is needed.
-            let sorted_size = get_record_batch_memory_size(&batch);
-            let writing = if merges {
-                self.merge_reservation.new_empty()
-            } else {
-                self.reservation.new_empty()
-            };
-            let _workspace = match writing.try_grow(sorted_size) {
-                Ok(()) => None,
-                Err(_) => {
-                    let workspace = self.merge_pool.borrow(sorted_size);
-                    // The batch is already materialized, so account for it while
-                    // spilling, reusing available workspace before growing the
-                    // reservation even if this exceeds the pool limit.
-                    writing.grow(sorted_size - workspace.size());
-                    Some(workspace)
-                }
-            };
+            // The batch is already materialized, so reserve it even past the
+            // pool limit. The merge pool uses what was handed over and its
+            // workspace first.
+            let writing = self.merge_reservation.new_empty();
+            writing.grow(get_record_batch_memory_size(&batch));
             // Keep the credit the batch did not use, up to `keep`, so no other
             // consumer takes it first, and return the rest
-            if let Some(hold) = &hold {
-                hold.reclaim(
-                    &self.reservation,
-                    keep.saturating_sub(self.reservation.size()),
-                )?;
-                hold.release_credit();
-            }
+            hold.reclaim(
+                &self.reservation,
+                keep.saturating_sub(self.reservation.size()),
+            )?;
+            hold.release_credit();
             self.spill_append(&batch).await?;
         }
 
@@ -741,17 +726,20 @@ impl ExternalSorter {
         // Sorting can resize reservations and borrow spill workspace.
         // Prepared output stays reserved until each batch is read from its run stream.
         // The consumer of the merged stream reserves its final output.
+        // A spill writes the sorted batches with reservations from
+        // `merge_pool`, so it hands them over, see `Self::sort_run`.
+        let spill = !is_output_stream;
 
         if self.in_mem_batches.len() == 1 {
             let batch = self.in_mem_batches.swap_remove(0);
             let reservation = self.reservation.take();
             let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size, false)?;
+                self.sort_batch_stream(batch, reservation, None, self.batch_size, spill)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
         // If less than sort_in_place_threshold_bytes, concatenate and sort in place
-        if !self.in_mem_sort_merges() {
+        if self.reservation.size() < self.sort_in_place_threshold_bytes {
             // Concatenation can grow the ordinary sort reservation, which cannot
             // borrow merge workspace. Return idle workspace to the execution pool
             // so that growth can use it.
@@ -764,7 +752,7 @@ impl ExternalSorter {
                 .map_err(Self::err_with_oom_context)?;
             let reservation = self.reservation.take();
             let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size, false)?;
+                self.sort_batch_stream(batch, reservation, None, self.batch_size, spill)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
@@ -808,13 +796,6 @@ impl ExternalSorter {
             .with_fetch(None)
             .with_reservation(self.merge_reservation.new_empty())
             .build()
-    }
-
-    /// Whether [`Self::in_mem_sort_stream`] merges sorted runs of the buffered
-    /// batches, rather than sorting a single batch or their concatenation
-    fn in_mem_sort_merges(&self) -> bool {
-        self.in_mem_batches.len() > 1
-            && self.reservation.size() >= self.sort_in_place_threshold_bytes
     }
 
     /// Sort runs concurrently, returning their streams in input order.
@@ -1038,7 +1019,7 @@ impl ExternalSorter {
     /// cover the sorted output, releasing its memory as each batch is output.
     /// (This leads to the same behaviour, as futures are only evaluated when polled by the consumer.)
     /// The whole batch is sorted on the first poll.
-    /// With `hand_off`, the stream feeds a merge of this sorter's runs, see
+    /// With `hand_off`, the consumer reserves from [`Self::merge_pool`], see
     /// [`Self::sort_run`].
     fn sort_batch_stream(
         &self,
@@ -1060,10 +1041,10 @@ impl ExternalSorter {
     /// If present, `shared_input` covers the runs' shared buffers and is held
     /// until sorting finishes; `reservation` covers this run's sorting and output.
     ///
-    /// With `hand_off`, the consumer is a merge whose reservations are children
-    /// of [`Self::merge_pool`]. The stream holds the pool's releases and hands
-    /// each batch's memory over to it instead of releasing it, so the merge
-    /// needs no new memory for the batch.
+    /// With `hand_off`, the consumer's reservations are children of
+    /// [`Self::merge_pool`], as in a merge of this sorter's runs or a spill. The
+    /// stream holds the pool's releases and hands each batch's memory over to it
+    /// instead of releasing it, so the consumer needs no new memory for the batch.
     fn sort_run(
         &self,
         batch: RecordBatch,
@@ -4737,9 +4718,10 @@ mod tests {
             let _ = task.await;
             panic!("spill write did not start before the timeout");
         }
-        // An idle retained workspace must not mask an early release of the loan.
+        // The merge pool holds the batch being written, and returning idle
+        // workspace must not release it.
         merge_pool.release_unused();
-        assert_eq!(merge_pool.reserved(), workspace_bytes);
+        assert_eq!(merge_pool.reserved(), reserved_bytes);
         assert_eq!(
             pool.reserved(),
             reserved_bytes,
