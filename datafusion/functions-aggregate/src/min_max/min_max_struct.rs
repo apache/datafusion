@@ -12,7 +12,9 @@ use arrow::{
     datatypes::DataType,
 };
 use datafusion_common::{
-    Result, internal_err,
+    HashMap, Result,
+    hash_map::Entry,
+    internal_err,
     scalar::{copy_array_data, partial_cmp_struct},
 };
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
@@ -191,14 +193,6 @@ struct MinMaxStructState {
     total_data_bytes: usize,
 }
 
-#[derive(Debug, Clone)]
-enum MinMaxLocation {
-    /// the min/max value is stored in the existing `min_max` array
-    ExistingMinMax,
-    /// the min/max value is stored in the input array at the given index
-    Input(StructArray),
-}
-
 /// Implement the MinMaxStructState with a comparison function
 /// for comparing structs
 impl MinMaxStructState {
@@ -249,7 +243,9 @@ impl MinMaxStructState {
         // Minimize value copies by calculating the new min/maxes for each group
         // in this batch (either the existing min/max or the new input value)
         // and updating the owned values in `self.min_maxes` at most once
-        let mut locations = vec![MinMaxLocation::ExistingMinMax; total_num_groups];
+        let max_batch_groups = group_indices.len().min(total_num_groups);
+        let mut locations = HashMap::<usize, usize>::with_capacity(max_batch_groups);
+        let mut new_min_maxes: Vec<(usize, StructArray)> = vec![];
 
         // Figure out the new min value for each group
         for (index, group_index) in (0..array.len()).zip(group_indices.iter()) {
@@ -259,31 +255,28 @@ impl MinMaxStructState {
             }
             let new_val = array.slice(index, 1);
 
-            let existing_val = match &locations[group_index] {
-                // previous input value was the min/max, so compare it
-                MinMaxLocation::Input(existing_val) => existing_val,
-                MinMaxLocation::ExistingMinMax => {
-                    let Some(existing_val) = self.min_max[group_index].as_ref() else {
-                        // no existing min/max, so this is the new min/max
-                        locations[group_index] = MinMaxLocation::Input(new_val);
-                        continue;
-                    };
-                    existing_val
+            match locations.entry(group_index) {
+                Entry::Occupied(entry) => {
+                    let (_, existing_val) = &mut new_min_maxes[*entry.get()];
+                    if cmp(&new_val, existing_val) {
+                        *existing_val = new_val;
+                    }
                 }
-            };
-
-            // Compare the new value to the existing value, replacing if necessary
-            if cmp(&new_val, existing_val) {
-                locations[group_index] = MinMaxLocation::Input(new_val);
+                Entry::Vacant(entry) => {
+                    let is_new_min_max = self.min_max[group_index]
+                        .as_ref()
+                        .is_none_or(|existing_val| cmp(&new_val, existing_val));
+                    if is_new_min_max {
+                        entry.insert(new_min_maxes.len());
+                        new_min_maxes.push((group_index, new_val));
+                    }
+                }
             }
         }
 
         // Update self.min_max with any new min/max values we found in the input
-        for (group_index, location) in locations.iter().enumerate() {
-            match location {
-                MinMaxLocation::ExistingMinMax => {}
-                MinMaxLocation::Input(new_val) => self.set_value(group_index, new_val),
-            }
+        for (group_index, new_val) in &new_min_maxes {
+            self.set_value(*group_index, new_val);
         }
         Ok(())
     }
@@ -519,6 +512,91 @@ mod tests {
         assert_eq!(str_array.value(0), "c");
         assert_eq!(int_array.value(1), 4);
         assert_eq!(str_array.value(1), "d");
+    }
+
+    #[test]
+    fn test_min_max_multiple_batches() -> Result<()> {
+        let batches: [(StructArray, &[usize], usize); 3] = [
+            (
+                create_test_struct_array(
+                    vec![Some(5), Some(9), Some(5), Some(7)],
+                    vec![Some("b"), Some("x"), Some("a"), Some("m")],
+                ),
+                &[0, 1, 0, 1],
+                2,
+            ),
+            // Group 0 is absent, group 1 is unchanged, groups 2 and 3 are new
+            (
+                create_test_struct_array(
+                    vec![Some(8), Some(4), Some(1)],
+                    vec![Some("n"), Some("c"), Some("d")],
+                ),
+                &[1, 3, 3],
+                4,
+            ),
+            // Group 2 still has no value
+            (
+                create_test_struct_array(
+                    vec![Some(5), Some(6), Some(2), Some(0)],
+                    vec![Some("c"), Some("y"), Some("e"), Some("z")],
+                ),
+                &[0, 1, 3, 1],
+                4,
+            ),
+        ];
+        let data_type = batches[0].0.data_type().clone();
+
+        let mut min_accumulator = MinMaxStructAccumulator::new_min(data_type.clone());
+        let mut max_accumulator = MinMaxStructAccumulator::new_max(data_type);
+        for (array, group_indices, total_num_groups) in batches {
+            let values = [Arc::new(array) as ArrayRef];
+            min_accumulator.update_batch(
+                &values,
+                group_indices,
+                None,
+                total_num_groups,
+            )?;
+            max_accumulator.update_batch(
+                &values,
+                group_indices,
+                None,
+                total_num_groups,
+            )?;
+        }
+
+        for (mut accumulator, expected_ints, expected_strs) in [
+            (
+                min_accumulator,
+                vec![Some(5), Some(0), None, Some(1)],
+                vec![Some("a"), Some("z"), None, Some("d")],
+            ),
+            (
+                max_accumulator,
+                vec![Some(5), Some(9), None, Some(4)],
+                vec![Some("c"), Some("x"), None, Some("c")],
+            ),
+        ] {
+            let result = accumulator.evaluate(EmitTo::All)?;
+            let result = result.as_struct();
+            assert!(result.is_null(2));
+            assert_eq!(
+                result
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected_ints
+            );
+            assert_eq!(
+                result
+                    .column(1)
+                    .as_string::<i32>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected_strs
+            );
+        }
+        Ok(())
     }
 
     #[test]

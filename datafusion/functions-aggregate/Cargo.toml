@@ -66,6 +66,10 @@ harness = false
 name = "min_max_bytes"
 
 [[bench]]
+name = "min_max_struct"
+harness = false
+
+[[bench]]
 name = "approx_distinct"
 harness = false
 
