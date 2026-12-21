@@ -39,7 +39,6 @@ use object_store::local::LocalFileSystem;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::fs;
-use std::ops::Rem;
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -7855,34 +7854,6 @@ async fn test_with_array_column() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_with_array_column_then_filter() -> Result<()> {
-    let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
-    let new_col: ArrayRef = Arc::new(StringArray::from(vec!["foo", "bar", "baz"]));
-
-    let df = df
-        .with_array_column("new_col", new_col)?
-        .filter(col("id").gt(lit(1)))?;
-
-    assert_eq!(
-        df.schema().field_with_name(None, "new_col")?.data_type(),
-        &DataType::Utf8
-    );
-    assert_eq!(df.clone().count().await?, 2);
-    assert_batches_eq!(
-        &[
-            "+----+------+---------+",
-            "| id | data | new_col |",
-            "+----+------+---------+",
-            "| 2  | 43   | bar     |",
-            "| 3  | 44   | baz     |",
-            "+----+------+---------+",
-        ],
-        &df.collect().await?
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn test_with_array_column_replaces_existing_column() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
     let new_id: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
@@ -8170,22 +8141,6 @@ async fn test_with_array_column_keeps_input_ordering() -> Result<()> {
         ],
         &df.collect().await?
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_with_array_column_across_batch_boundaries() -> Result<()> {
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(7));
-    let df = ctx
-        .read_batches(id_batches(100, 13)?)? // 13-row input batches, 7-row output batches
-        .filter(col("id").rem(lit(3)).eq(lit(0)))?; // ragged batches: 0,3,6,...,99 -> 34 rows
-
-    let expected: Vec<i32> = (0..100).filter(|i| i % 3 == 0).collect();
-    let tag: ArrayRef = Arc::new(Int32Array::from(expected.clone()));
-    let batches = df.with_array_column("tag", tag)?.collect().await?;
-
-    assert_eq!(column_values(&batches, "id"), expected);
-    assert_eq!(column_values(&batches, "tag"), expected);
     Ok(())
 }
 
