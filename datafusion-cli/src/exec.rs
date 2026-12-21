@@ -10,7 +10,7 @@ use crate::print_format::{PrintFormat, TableOptions};
 use crate::{
     command::{Command, OutputFormat},
     helper::CliHelper,
-    object_storage::{get_object_store, stdin::StdinUtils},
+    object_storage::{register_object_store, stdin::StdinUtils},
     print_options::{MaxRows, PrintOptions, TargetWidth},
 };
 use datafusion::common::instant::Instant;
@@ -96,8 +96,13 @@ pub async fn exec_from_files(
 ) -> Result<()> {
     let files = files
         .into_iter()
-        .map(|file_path| File::open(file_path).unwrap())
-        .collect::<Vec<_>>();
+        .map(|file_path| {
+            File::open(&file_path).map_err(|err| {
+                DataFusionError::from(err)
+                    .context(format!("Failed to open SQL file '{file_path}'"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     for file in files {
         let mut reader = BufReader::new(file);
@@ -467,7 +472,7 @@ async fn create_plan(
         let format = config_file_type_from_str(&cmd.file_type);
 
         // Expose stdin (e.g. `cat data.csv | datafusion-cli`) as a `stdin://`
-        // object store, registered like any other scheme in `get_object_store`.
+        // object store, registered via `register_object_store`.
         for location in &mut cmd.locations {
             *location = StdinUtils::rewrite_location(location, format.as_ref());
             register_object_store_and_config_extensions(
@@ -549,20 +554,17 @@ pub(crate) async fn register_object_store_and_config_extensions(
     }
     table_options.alter_with_string_hash_map(options)?;
 
-    // Retrieve the appropriate object store based on the scheme, URL, and modified table options
-    let store = get_object_store(
+    register_object_store(
         &ctx.session_state(),
         scheme,
         url,
         &table_options,
         resolve_region,
+        |store| {
+            ctx.register_object_store(url, store);
+        },
     )
-    .await?;
-
-    // Register the retrieved object store in the session context's runtime environment
-    ctx.register_object_store(url, store);
-
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
@@ -938,6 +940,64 @@ mod tests {
             ]
         );
 
+        Ok(())
+    }
+
+    /// Runs a query on a local CSV file after registering its object store
+    /// `registrations` times, as the CLI does for every `CREATE EXTERNAL TABLE`,
+    /// and returns the object store requests recorded for the query.
+    async fn profiled_local_requests(registrations: usize) -> Result<usize> {
+        use crate::object_storage::instrumented::{
+            InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::{CsvReadOptions, SessionConfig};
+        use std::sync::Arc;
+
+        let registry = Arc::new(
+            InstrumentedObjectStoreRegistry::new()
+                .with_profile_mode(InstrumentedObjectStoreMode::Trace),
+        );
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(Arc::clone(&registry) as _)
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+
+        let location = format!(
+            "{}/../datafusion/core/tests/data/aggregate_simple.csv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        for _ in 0..registrations {
+            register_object_store_and_config_extensions(
+                &ctx,
+                &location,
+                &HashMap::new(),
+                Some(ConfigFileType::CSV),
+                false,
+            )
+            .await?;
+        }
+        for store in registry.stores() {
+            store.take_requests();
+        }
+
+        ctx.read_csv(&location, CsvReadOptions::new())
+            .await?
+            .count()
+            .await?;
+
+        Ok(registry
+            .stores()
+            .iter()
+            .map(|store| store.take_requests().len())
+            .sum())
+    }
+
+    #[tokio::test]
+    async fn object_store_profiling_records_each_request_once() -> Result<()> {
+        let once = profiled_local_requests(1).await?;
+        assert!(once > 0, "expected the query to be profiled");
+        assert_eq!(profiled_local_requests(3).await?, once);
         Ok(())
     }
 }

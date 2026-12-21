@@ -25,6 +25,7 @@ use crate::joins::sort_merge_join::filter::{
 use crate::joins::sort_merge_join::metrics::SortMergeJoinMetrics;
 use crate::joins::utils::{
     ColumnIndex, JoinFilter, JoinKeyComparator, boolean_mask_from_filter,
+    is_contiguous_range, spans_range,
 };
 use crate::metrics::Time;
 use crate::spill::spill_manager::SpillManager;
@@ -2378,36 +2379,6 @@ fn produce_buffered_null_batch(
         left_columns,
         buffered_indices.len(),
     )?))
-}
-
-/// Checks if a `UInt64Array` contains a contiguous ascending range (e.g. \[3,4,5,6\]).
-/// Returns `Some(start..start+len)` if so, `None` otherwise.
-/// This allows replacing an O(n) `take` with an O(1) `slice`.
-#[inline]
-fn is_contiguous_range(indices: &UInt64Array) -> Option<Range<usize>> {
-    if !spans_range(indices) {
-        return None;
-    }
-    let values = indices.values();
-    let start = values[0];
-    let len = values.len() as u64;
-    // Verify every element is sequential (handles duplicates and gaps)
-    for i in 1..values.len() {
-        if values[i] != start + i as u64 {
-            return None;
-        }
-    }
-    Some(start as usize..(start + len) as usize)
-}
-
-/// Whether `indices` may form a range, judging by their ends only. A freeze uses
-/// it to choose its path, and the path checks the range before it slices.
-fn spans_range(indices: &UInt64Array) -> bool {
-    let values = indices.values();
-    !values.is_empty()
-        && indices.null_count() == 0
-        && values[values.len() - 1].checked_sub(values[0])
-            == Some(values.len() as u64 - 1)
 }
 
 /// One side's emitted `columns` for the pairs that passed the filter. The

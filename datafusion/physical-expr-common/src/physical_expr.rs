@@ -477,10 +477,8 @@ pub trait PhysicalExpr: Any + Send + Sync + Display + Debug + DynEq + DynHash {
         false
     }
 
-    /// Returns placement information for this expression.
-    ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`].
     ///
     /// The default implementation returns [`ExpressionPlacement::KeepInPlace`].
     fn placement(&self) -> ExpressionPlacement {
