@@ -214,6 +214,33 @@ async fn test_unordered_row_groups_are_sorted() -> Result<()> {
     Ok(())
 }
 
+/// The statistics converter returns null counts but no min or max for Duration.
+#[tokio::test]
+async fn test_duration_row_groups_without_bounds_are_sorted() -> Result<()> {
+    let row_groups = [
+        record_batch!(("a", DurationSecond, [3, 4]))?,
+        record_batch!(("a", DurationSecond, [1, 2]))?,
+    ];
+
+    let output =
+        query_row_groups(&row_groups, ASC_NULLS_LAST, "SELECT a FROM t ORDER BY a")
+            .await?;
+
+    assert_snapshot!(output, @r"
+    SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+      DataSourceExec: file_groups={1 group: [[data.parquet]]}, projection=[a], file_type=parquet, sort_order_for_reorder=[a@0 ASC NULLS LAST]
+    +------------------------------+
+    | a                            |
+    +------------------------------+
+    | 0 days 0 hours 0 mins 1 secs |
+    | 0 days 0 hours 0 mins 2 secs |
+    | 0 days 0 hours 0 mins 3 secs |
+    | 0 days 0 hours 0 mins 4 secs |
+    +------------------------------+
+    ");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_ordered_row_groups_are_not_sorted() -> Result<()> {
     let row_groups = [

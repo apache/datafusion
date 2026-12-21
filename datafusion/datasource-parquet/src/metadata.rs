@@ -1868,6 +1868,47 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn test_ordering_across_row_groups_with_nulls_first() -> Result<()> {
+            let descriptor = create_schema_descr(1);
+            let schema = create_arrow_schema(1);
+            for (descending, first, second) in
+                [(false, (1, 2), (3, 4)), (true, (3, 4), (1, 2))]
+            {
+                let row_group = |(min, max), null_count| {
+                    let stats = ParquetStatistics::int32(
+                        Some(min),
+                        Some(max),
+                        None,
+                        Some(null_count),
+                        false,
+                    );
+                    create_row_group_with_stats(&descriptor, vec![Some(stats)], 3)
+                        .into_builder()
+                        .set_sorting_columns(Some(vec![SortingColumn {
+                            column_idx: 0,
+                            descending,
+                            nulls_first: true,
+                        }]))
+                        .build()
+                        .unwrap()
+                };
+                for (null_count, expected) in [(0, true), (1, false)] {
+                    let metadata = create_parquet_metadata(
+                        Arc::clone(&descriptor),
+                        vec![row_group(first, 0), row_group(second, null_count)],
+                    );
+                    let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+                    assert_eq!(
+                        ordering.is_some(),
+                        expected,
+                        "descending: {descending}, null_count: {null_count}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
         /// String bounds prove the order of rows only when the footer
         /// declares the unsigned byte order and the bounds use it.
         #[test]
