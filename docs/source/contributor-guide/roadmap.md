@@ -40,15 +40,15 @@ roadmap using GitHub issues, approximately quarterly, and invite you to join the
 discussion.
 
 The current roadmap discussion is
-[DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882).
+[DataFusion 2027 Q1 Roadmap](https://github.com/apache/datafusion/issues/28297).
 
 For more information:
 
 1. [Search for issues labeled `roadmap`](https://github.com/apache/datafusion/issues?q=is%3Aissue%20%20%20roadmap)
-2. [DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882)
-3. [DataFusion Road Map: Q1 2026](https://github.com/apache/datafusion/issues/18494)
-4. [DataFusion Road Map: Q3-Q4 2025](https://github.com/apache/datafusion/issues/15878)
-5. [2024 Q4 / 2025 Q1 Roadmap](https://github.com/apache/datafusion/issues/13274)
+2. [DataFusion 2027 Q1 Roadmap](https://github.com/apache/datafusion/issues/28297)
+3. [DataFusion 2026 Q4 Roadmap](https://github.com/apache/datafusion/issues/26684)
+4. [DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882)
+5. [DataFusion Road Map: Q1 2026](https://github.com/apache/datafusion/issues/18494)
 
 ## Improvement Proposals
 

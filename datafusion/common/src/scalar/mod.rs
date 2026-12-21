@@ -46,7 +46,7 @@ use crate::hash_utils::create_hashes;
 use crate::scalar::consts::{
     DECIMAL32_ONES, DECIMAL64_ONES, DECIMAL128_ONES, DECIMAL256_ONES,
 };
-use crate::utils::SingleRowListArrayBuilder;
+use crate::utils::{SingleRowListArrayBuilder, compact_view_buffers};
 use crate::{_internal_datafusion_err, arrow_datafusion_err};
 use arrow::array::timezone::Tz;
 use arrow::array::{
@@ -3740,6 +3740,7 @@ impl ScalarValue {
     ///
     /// Errors if `self` is
     /// - a decimal that fails be converted to a decimal array of size
+    /// - a `Utf8`, `LargeUtf8`, `Binary`, or `LargeBinary` whose repeated byte length overflows the array offsets or cannot be allocated
     /// - a `FixedSizeList` that fails to be concatenated into an array of size
     /// - a `List` that fails to be concatenated into an array of size
     /// - a `Dictionary` that fails be converted to a dictionary array of size
@@ -3846,7 +3847,7 @@ impl ScalarValue {
                 )
             }
             ScalarValue::Utf8(e) => match e {
-                Some(value) => Arc::new(StringArray::new_repeated(value, size)),
+                Some(value) => Arc::new(StringArray::try_new_repeated(value, size)?),
                 None => new_null_array(&DataType::Utf8, size),
             },
             ScalarValue::Utf8View(e) => match e {
@@ -3859,12 +3860,12 @@ impl ScalarValue {
                 None => new_null_array(&DataType::Utf8View, size),
             },
             ScalarValue::LargeUtf8(e) => match e {
-                Some(value) => Arc::new(LargeStringArray::new_repeated(value, size)),
+                Some(value) => Arc::new(LargeStringArray::try_new_repeated(value, size)?),
                 None => new_null_array(&DataType::LargeUtf8, size),
             },
             ScalarValue::Binary(e) => match e {
                 Some(value) => {
-                    Arc::new(BinaryArray::new_repeated(value.as_slice(), size))
+                    Arc::new(BinaryArray::try_new_repeated(value.as_slice(), size)?)
                 }
                 None => new_null_array(&DataType::Binary, size),
             },
@@ -3889,7 +3890,7 @@ impl ScalarValue {
             },
             ScalarValue::LargeBinary(e) => match e {
                 Some(value) => {
-                    Arc::new(LargeBinaryArray::new_repeated(value.as_slice(), size))
+                    Arc::new(LargeBinaryArray::try_new_repeated(value.as_slice(), size)?)
                 }
                 None => new_null_array(&DataType::LargeBinary, size),
             },
@@ -5175,7 +5176,6 @@ impl ScalarValue {
     /// Estimates [size](Self::size) of [`HashSet`] in bytes.
     ///
     /// Includes the size of the [`HashSet`] container itself.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     pub fn size_of_hashset<S>(set: &HashSet<Self, S>) -> usize {
         size_of_val(set)
             + (size_of::<ScalarValue>() * set.capacity())
@@ -5190,7 +5190,6 @@ impl ScalarValue {
     /// Includes the size of the [`HashMap`] container itself. Heap payload of
     /// `V` is not accounted for; callers storing heap-backed values should
     /// supplement this estimate.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     pub fn size_of_hashmap<V, S>(map: &HashMap<Self, V, S>) -> usize {
         size_of_val(map)
             + ((size_of::<ScalarValue>() + size_of::<V>()) * map.capacity())
@@ -5206,7 +5205,7 @@ impl ScalarValue {
         // copy_array_data + compact_view_buffers + downcast back, all in one step.
         macro_rules! compact_array {
             ($arr:expr, $from_type:ty, $($as_method:tt)+) => {
-                *Arc::make_mut($arr) = ScalarValue::compact_view_buffers(
+                *Arc::make_mut($arr) = compact_view_buffers(
                     Arc::new(<$from_type>::from(copy_array_data(&$arr.to_data()))) as ArrayRef,
                 ).$($as_method)+.clone()
             };
@@ -5286,101 +5285,6 @@ impl ScalarValue {
     pub fn compacted(mut self) -> Self {
         self.compact();
         self
-    }
-
-    /// Recursively compacts the backing buffers of any [`StringViewArray`] or
-    /// [`BinaryViewArray`] nested within `array`.
-    ///
-    /// View-typed arrays keep an `Arc` reference to their original backing
-    /// buffers, so a single scalar extracted from a large batch still retains
-    /// the entire buffer.  Calling [`.gc()`][StringViewArray::gc] copies only
-    /// the bytes that are actually referenced by the surviving views, releasing
-    /// the rest.
-    ///
-    /// Container types (`List`, `LargeList`, `FixedSizeList`, `ListView`,
-    /// `LargeListView`, `Struct`, `Map`) are handled by recursing into their
-    /// child / values arrays and reconstructing the parent with the compacted
-    /// children.  All other types are returned unchanged.
-    fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
-        // Macro for the i32/i64-offset list pair (List / LargeList).
-        macro_rules! gc_list {
-            ($field:expr, $offset_type:ty, $array_type:ty) => {{
-                let list = array.as_list::<$offset_type>();
-                Arc::new(<$array_type>::new(
-                    Arc::clone($field),
-                    list.offsets().clone(),
-                    ScalarValue::compact_view_buffers(Arc::clone(list.values())),
-                    list.nulls().cloned(),
-                )) as ArrayRef
-            }};
-        }
-        // Macro for the i32/i64-offset list-view pair (ListView / LargeListView).
-        macro_rules! gc_list_view {
-            ($field:expr, $offset_type:ty, $array_type:ty) => {{
-                let list = array.as_list_view::<$offset_type>();
-                Arc::new(<$array_type>::new(
-                    Arc::clone($field),
-                    list.offsets().clone(),
-                    list.sizes().clone(),
-                    ScalarValue::compact_view_buffers(Arc::clone(list.values())),
-                    list.nulls().cloned(),
-                )) as ArrayRef
-            }};
-        }
-
-        match array.data_type() {
-            DataType::Utf8View => Arc::new(array.as_string_view().gc()),
-            DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
-            DataType::Struct(_) => {
-                let s = array.as_struct();
-                if s.fields().is_empty() {
-                    // Zero-field structs carry no child buffers to compact, so
-                    // return the input array unchanged.
-                    array
-                } else {
-                    let columns = s
-                        .columns()
-                        .iter()
-                        .map(|c| ScalarValue::compact_view_buffers(Arc::clone(c)))
-                        .collect();
-                    Arc::new(StructArray::new(
-                        s.fields().clone(),
-                        columns,
-                        s.nulls().cloned(),
-                    ))
-                }
-            }
-            DataType::List(field) => gc_list!(field, i32, ListArray),
-            DataType::LargeList(field) => gc_list!(field, i64, LargeListArray),
-            DataType::FixedSizeList(field, size) => {
-                let list = array.as_fixed_size_list();
-                Arc::new(FixedSizeListArray::new(
-                    Arc::clone(field),
-                    *size,
-                    ScalarValue::compact_view_buffers(Arc::clone(list.values())),
-                    list.nulls().cloned(),
-                ))
-            }
-            DataType::ListView(field) => gc_list_view!(field, i32, ListViewArray),
-            DataType::LargeListView(field) => {
-                gc_list_view!(field, i64, LargeListViewArray)
-            }
-            DataType::Map(field, ordered) => {
-                let map = array.as_map();
-                let entries = ScalarValue::compact_view_buffers(Arc::new(
-                    map.entries().clone(),
-                )
-                    as ArrayRef);
-                Arc::new(MapArray::new(
-                    Arc::clone(field),
-                    map.offsets().clone(),
-                    entries.as_struct().clone(),
-                    map.nulls().cloned(),
-                    *ordered,
-                ))
-            }
-            _ => array,
-        }
     }
 
     /// Returns the minimum value for the given numeric `DataType`.
@@ -6669,6 +6573,101 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result.null_count(), 2);
         assert_eq!(result.as_fixed_size_binary().values().len(), 10);
+    }
+
+    #[test]
+    fn test_to_array_of_size_byte_offset_overflow() {
+        let one_mb_str = "a".repeat(1 << 20);
+        let one_mb_bytes = vec![b'a'; 1 << 20];
+
+        // 2^20 * 2^11 = 2^31 > i32::MAX
+        for sv in [
+            ScalarValue::Utf8(Some(one_mb_str.clone())),
+            ScalarValue::Binary(Some(one_mb_bytes.clone())),
+        ] {
+            let err = sv.to_array_of_size(1 << 11).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::ArrowError(ref inner, _)
+                        if matches!(
+                            inner.as_ref(),
+                            ArrowError::OffsetOverflowError(2_147_483_648)
+                        )
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Multiplication overflowing usize returns an error instead of panicking
+        let overflow_size = (usize::MAX / 2) + 1;
+        for sv in [
+            ScalarValue::Utf8(Some("ab".to_string())),
+            ScalarValue::Binary(Some(vec![1, 2])),
+            ScalarValue::LargeUtf8(Some("ab".to_string())),
+            ScalarValue::LargeBinary(Some(vec![1, 2])),
+        ] {
+            let err = sv.to_array_of_size(overflow_size).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::ArrowError(ref inner, _)
+                        if matches!(
+                            inner.as_ref(),
+                            ArrowError::OffsetOverflowError(usize::MAX)
+                        )
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // LargeUtf8 / LargeBinary overflowing i64::MAX on 64-bit platforms
+        #[cfg(target_pointer_width = "64")]
+        {
+            let expected_large_overflow = (i64::MAX as usize) + 1;
+            for sv in [
+                ScalarValue::LargeUtf8(Some(one_mb_str)),
+                ScalarValue::LargeBinary(Some(one_mb_bytes)),
+            ] {
+                let err = sv.to_array_of_size(1 << 43).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        DataFusionError::ArrowError(ref inner, _)
+                            if matches!(
+                                inner.as_ref(),
+                                ArrowError::OffsetOverflowError(n) if *n == expected_large_overflow
+                            )
+                    ),
+                    "unexpected error: {err:?}"
+                );
+            }
+        }
+
+        // Empty values and size = 0 continue to succeed
+        assert_eq!(
+            ScalarValue::Utf8(Some(String::new()))
+                .to_array_of_size(10)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(
+            ScalarValue::Utf8(Some("abc".to_string()))
+                .to_array_of_size(0)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            ScalarValue::Binary(Some(vec![1, 2, 3]))
+                .to_array_of_size(3)
+                .unwrap()
+                .as_binary::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(&[1, 2, 3][..]); 3]
+        );
     }
 
     #[test]
@@ -8266,7 +8265,6 @@ mod tests {
             size_of::<Vec<ScalarValue>>() + (9 * size_of::<ScalarValue>()) + sv_size,
         );
 
-        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
         // ScalarValue has interior mutability but is intentionally used as hash key
         let mut s = HashSet::new();
         // do NOT clone `sv` here because this may shrink the vector capacity

@@ -84,6 +84,8 @@ const HASHMAP_SHRINK_SCALE_FACTOR: usize = 4;
 /// making it more efficient and less likely to store stale data. This enables operating on unbounded streaming
 /// data without any memory issues.
 ///
+/// See the [join output schema](JoinType#output-schema).
+///
 /// For each input stream, create a hash table.
 ///   - For each new [RecordBatch] in build side, hash and insert into inputs hash table. Update offsets.
 ///   - Test if input is equal to a predefined set of other inputs.
@@ -2093,7 +2095,7 @@ impl<T: BatchTransformer> SymmetricHashJoinStream<T> {
     }
 }
 
-/// Represents the various states of an symmetric hash join stream operation.
+/// Represents the various states of a symmetric hash join stream operation.
 ///
 /// This enum is used to track the current state of streaming during a join
 /// operation. It provides indicators as to which side of the join needs to be
