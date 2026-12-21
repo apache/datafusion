@@ -1016,6 +1016,15 @@ Plan with Metrics
 statement ok
 reset datafusion.explain.analyze_categories;
 
+# Both build keys have the same low 32 bits. The pushed filter must hash
+# the full BIGINT key to keep the match for 2^32.
+query I
+SELECT b.k
+FROM (VALUES (0), (4294967296)) AS b(k)
+JOIN int_probe p ON b.k = p.id1 * 4294967296;
+----
+4294967296
+
 statement ok
 reset datafusion.optimizer.hash_join_inlist_pushdown_max_size;
 

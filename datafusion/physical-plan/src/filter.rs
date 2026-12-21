@@ -83,7 +83,7 @@ pub struct FilterExec {
     default_selectivity: u8,
     /// Properties equivalence properties, partitioning, etc.
     cache: Arc<PlanProperties>,
-    /// The projection indices of the columns in the output schema of join
+    /// Input column indices in output order.
     projection: Option<ProjectionRef>,
     /// Target batch size for output batches
     batch_size: usize,
