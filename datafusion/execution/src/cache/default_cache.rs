@@ -223,11 +223,12 @@ impl<K: CacheKey, V: CacheValue> Cache<K, V> for DefaultCache<K, V> {
         let Some(total_size) = key_size.checked_add(value_size) else {
             return false;
         };
+        // A custom clock may inspect this cache, so call it before locking.
+        let now = self.time_provider.now();
         let mut state = self.state.lock().unwrap();
         if value_size == 0 || total_size > state.memory_limit {
             return false;
         }
-        let now = self.time_provider.now();
         let Some(current) = state.lru_queue.peek(key) else {
             return false;
         };
@@ -1535,6 +1536,42 @@ mod tests {
             .collect();
         let value = CachedFileList::new(metas);
         (key, value)
+    }
+
+    #[test]
+    fn test_replace_if_samples_clock_outside_cache_lock() {
+        type FileCache = DefaultCache<Path, CachedFileMetadataEntry>;
+
+        struct InspectingClock {
+            cache: std::sync::Weak<FileCache>,
+            now: Instant,
+        }
+
+        impl TimeProvider for InspectingClock {
+            fn now(&self) -> Instant {
+                let cache = self.cache.upgrade().unwrap();
+                // Detect reentrant locking without letting the test deadlock.
+                assert!(
+                    cache.state.try_lock().is_ok(),
+                    "clock called with cache locked"
+                );
+                self.now
+            }
+        }
+
+        let now = Instant::now();
+        let cache = Arc::new_cyclic(|cache| {
+            DefaultCache::new_with_ttl(1024, Some(Duration::from_secs(10)))
+                .with_time_provider(Arc::new(InspectingClock {
+                    cache: std::sync::Weak::clone(cache),
+                    now,
+                }))
+        });
+        let key = Path::from("file.parquet");
+        let (meta, value) = generate_test_metadata_with_size(key.as_ref(), 32);
+        let entry = CachedFileMetadataEntry::new(meta, value);
+        cache.put(&key, entry.clone());
+        assert!(cache.replace_if(&key, entry, &|_| true));
     }
 
     #[test]
