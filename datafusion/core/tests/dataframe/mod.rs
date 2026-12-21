@@ -8237,6 +8237,62 @@ async fn test_with_array_column_keeps_registered_tables() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_with_array_column_keeps_qualifiers() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", id_batches(3, 3)?.remove(0))?;
+    let tags: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    // Input columns keep their qualifier, as with `with_column`.
+    let df = ctx
+        .table("t")
+        .await?
+        .with_array_column("tag", tags)?
+        .select(vec![col("t.id"), col("tag")])?;
+
+    assert_batches_eq!(
+        &[
+            "+----+-----+",
+            "| id | tag |",
+            "+----+-----+",
+            "| 0  | 10  |",
+            "| 1  | 20  |",
+            "| 2  | 30  |",
+            "+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_after_join_with_shared_names() -> Result<()> {
+    let left = dataframe!("id" => [1, 2, 3])?.alias("l")?;
+    let right = dataframe!("id" => [1, 2, 3])?.alias("r")?;
+    let tags: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    // `l.id` and `r.id` share a name; adding a new column must still work.
+    let df = left
+        .join(right, JoinType::Inner, &["id"], &["id"], None)?
+        .sort(vec![col("l.id").sort(true, true)])?
+        .with_array_column("tag", tags)?
+        .select(vec![col("l.id"), col("r.id"), col("tag")])?;
+
+    assert_batches_eq!(
+        &[
+            "+----+----+-----+",
+            "| id | id | tag |",
+            "+----+----+-----+",
+            "| 1  | 1  | 10  |",
+            "| 2  | 2  | 20  |",
+            "| 3  | 3  | 30  |",
+            "+----+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_copy_schema() -> Result<()> {
     let tmp_dir = TempDir::new()?;
 

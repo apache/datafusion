@@ -10,7 +10,7 @@ use super::DataFrame;
 use crate::datasource::{TableProvider, provider_as_source, source_as_provider};
 use crate::error::Result;
 use crate::execution::context::{SessionState, TaskContext};
-use crate::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableType};
+use crate::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Projection, TableType};
 use crate::physical_expr::EquivalenceProperties;
 use crate::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
@@ -24,7 +24,8 @@ use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_catalog::Session;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    exec_err, internal_datafusion_err, internal_err, plan_err, project_schema,
+    Column, DFSchema, TableReference, exec_err, internal_datafusion_err, internal_err,
+    plan_err, project_schema, qualified_name,
 };
 use datafusion_expr::UNNAMED_TABLE;
 
@@ -101,21 +102,51 @@ impl DataFrame {
             None => (plan, Vec::new()),
         };
         columns.push((name.to_string(), array));
-        let provider = Arc::new(AddColumnProvider::try_new(input, columns)?);
-        let plan =
-            LogicalPlanBuilder::scan(UNNAMED_TABLE, provider_as_source(provider), None)?
-                .build()?;
+        let provider = AddColumnProvider::try_new(input, columns)?;
+        let output_names = provider.output_names.clone();
+        let scan = LogicalPlanBuilder::scan(
+            UNNAMED_TABLE,
+            provider_as_source(Arc::new(provider)),
+            None,
+        )?
+        .build()?;
+        // A table scan can only describe unqualified names, so the provider
+        // names its columns by their flat `qualifier.name`. Restore each
+        // column's qualifier and name, so the result has the schema
+        // `with_column` would give.
+        let exprs = renaming_exprs(scan.schema(), &output_names);
+        let plan = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(scan))?);
         Ok(DataFrame::new(state, plan))
     }
 }
 
-/// When `plan` is a bare scan produced by [`DataFrame::with_array_column`],
-/// returns that provider's input plan and `(name, array)` columns so a further
-/// array column can be added to the same provider instead of nesting.
+/// The qualifier and name a column has in the DataFrame.
+type OutputName = (Option<TableReference>, String);
+
+/// One `<scan column> AS <qualifier>.<name>` expression per column of the
+/// provider's scan, restoring the names the DataFrame should have.
+fn renaming_exprs(scan_schema: &DFSchema, output_names: &[OutputName]) -> Vec<Expr> {
+    scan_schema
+        .iter()
+        .zip(output_names)
+        .map(|((qualifier, field), (output_qualifier, output_name))| {
+            Expr::Column(Column::from((qualifier, field)))
+                .alias_qualified(output_qualifier.clone(), output_name.clone())
+        })
+        .collect()
+}
+
+/// When `plan` is exactly what [`DataFrame::with_array_column`] produces (the
+/// renaming projection over a bare scan of the provider), returns the
+/// provider's input plan and `(name, array)` columns, so a further array
+/// column can be added to the same provider instead of nesting.
 fn add_column_provider(
     plan: &LogicalPlan,
 ) -> Option<(LogicalPlan, Vec<(String, ArrayRef)>)> {
-    let LogicalPlan::TableScan(scan) = plan else {
+    let LogicalPlan::Projection(projection) = plan else {
+        return None;
+    };
+    let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
         return None;
     };
     if scan.projection.is_some() || !scan.filters.is_empty() || scan.fetch.is_some() {
@@ -123,6 +154,11 @@ fn add_column_provider(
     }
     let provider = source_as_provider(&scan.source).ok()?;
     let provider = provider.downcast_ref::<AddColumnProvider>()?;
+    // Only collapse when the projection is exactly the renaming one that
+    // `with_array_column` adds; a user `select` over the scan must not match.
+    if projection.expr != renaming_exprs(&scan.projected_schema, &provider.output_names) {
+        return None;
+    }
     Some((provider.input.clone(), provider.added_columns()))
 }
 
@@ -144,7 +180,14 @@ struct AddColumnProvider {
     input: LogicalPlan,
     /// Sorted by `position`, so appended columns are in output order.
     columns: Vec<AddedColumn>,
+    /// The output columns, named by their flat `qualifier.name`. The provider
+    /// is scanned as one table, so its column names must be unique even when
+    /// the DataFrame has several columns of the same name under different
+    /// qualifiers.
     schema: SchemaRef,
+    /// The qualifier and name of each output column in the DataFrame: the
+    /// input's own for its columns, unqualified for added or replaced ones.
+    output_names: Vec<OutputName>,
 }
 
 impl AddColumnProvider {
@@ -159,6 +202,11 @@ impl AddColumnProvider {
             .fields()
             .iter()
             .map(|f| f.as_ref().clone())
+            .collect();
+        let mut output_names: Vec<OutputName> = input
+            .schema()
+            .iter()
+            .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
             .collect();
         let mut added: Vec<AddedColumn> = Vec::with_capacity(columns.len());
         let mut expected_len: Option<(String, usize)> = None;
@@ -185,19 +233,21 @@ impl AddColumnProvider {
             // Same contract as `with_column` with an expression: an existing
             // column is replaced in place, a new name is appended. A column
             // added earlier by this provider is replaced the same way.
-            let matches: Vec<usize> = fields
+            let matches: Vec<usize> = output_names
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.name() == &name)
+                .filter(|(_, (_, output_name))| output_name == &name)
                 .map(|(i, _)| i)
                 .collect();
             let position = match matches.as_slice() {
                 [] => {
                     fields.push(new_field);
+                    output_names.push((None, name.clone()));
                     fields.len() - 1
                 }
                 [i] => {
                     fields[*i] = new_field;
+                    output_names[*i] = (None, name.clone());
                     *i
                 }
                 _ => {
@@ -216,10 +266,19 @@ impl AddColumnProvider {
         }
         added.sort_by_key(|c| c.position);
 
+        let fields: Vec<Field> = fields
+            .into_iter()
+            .zip(&output_names)
+            .map(|(field, (qualifier, name))| {
+                field.with_name(qualified_name(qualifier.as_ref(), name))
+            })
+            .collect();
+
         Ok(Self {
             input,
             columns: added,
             schema: Arc::new(Schema::new(fields)),
+            output_names,
         })
     }
 
