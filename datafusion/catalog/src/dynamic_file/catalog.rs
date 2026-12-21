@@ -4,8 +4,11 @@
 
 //! [`DynamicFileCatalog`] that creates tables from file paths
 
-use crate::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
+use crate::{
+    CatalogProvider, CatalogProviderList, SchemaProvider, Session, TableProvider,
+};
 use async_trait::async_trait;
+use datafusion_expr::TableChange;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -170,6 +173,24 @@ impl SchemaProvider for DynamicFileSchemaProvider {
 
     fn table_exist(&self, name: &str) -> datafusion_common::Result<bool> {
         self.inner.table_exist(name)
+    }
+
+    async fn alter_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        changes: &[TableChange],
+    ) -> datafusion_common::Result<()> {
+        self.inner.alter_table(state, name, changes).await
+    }
+
+    async fn rename_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        new_name: &str,
+    ) -> datafusion_common::Result<()> {
+        self.inner.rename_table(state, name, new_name).await
     }
 }
 

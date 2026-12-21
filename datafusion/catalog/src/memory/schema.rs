@@ -6,8 +6,9 @@
 
 use crate::{SchemaProvider, TableProvider};
 use async_trait::async_trait;
-use dashmap::DashMap;
+use dashmap::{DashMap, Entry};
 use datafusion_common::{DataFusionError, exec_err};
+use datafusion_session::Session;
 use std::sync::Arc;
 
 /// Simple in-memory implementation of a schema.
@@ -53,10 +54,15 @@ impl SchemaProvider for MemorySchemaProvider {
         name: String,
         table: Arc<dyn TableProvider>,
     ) -> datafusion_common::Result<Option<Arc<dyn TableProvider>>> {
-        if self.table_exist(name.as_str())? {
-            return exec_err!("The table {name} already exists");
+        match self.tables.entry(name) {
+            Entry::Occupied(entry) => {
+                exec_err!("The table {} already exists", entry.key())
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(table);
+                Ok(None)
+            }
         }
-        Ok(self.tables.insert(name, table))
     }
 
     fn deregister_table(
@@ -68,5 +74,26 @@ impl SchemaProvider for MemorySchemaProvider {
 
     fn table_exist(&self, name: &str) -> datafusion_common::Result<bool> {
         Ok(self.tables.contains_key(name))
+    }
+
+    async fn rename_table(
+        &self,
+        _state: &dyn Session,
+        name: &str,
+        new_name: &str,
+    ) -> datafusion_common::Result<()> {
+        let Some(table) = self.tables.get(name).map(|t| Arc::clone(t.value())) else {
+            return exec_err!("The table {name} doesn't exist");
+        };
+        // Add the new name before removing the old one, so that concurrent
+        // queries always find the table under one of them.
+        self.register_table(new_name.to_string(), Arc::clone(&table))?;
+        let removed = self.tables.remove_if(name, |_, t| Arc::ptr_eq(t, &table));
+        if removed.is_none() {
+            // Another session dropped or renamed the table since the lookup
+            self.tables.remove(new_name);
+            return exec_err!("The table {name} doesn't exist");
+        }
+        Ok(())
     }
 }

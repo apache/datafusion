@@ -205,6 +205,19 @@ impl SchemaProvider for Schema {
 }
 ```
 
+### Supporting `ALTER TABLE`
+
+`ALTER TABLE` calls two `SchemaProvider` methods, which return a "not
+implemented" error by default:
+
+- `alter_table` receives the column and property changes, as a list of
+  `TableChange`s. DataFusion has checked them against the table's columns, so
+  a column it drops or renames exists, for example.
+- `rename_table` renames a table within the schema.
+
+`MemorySchemaProvider` implements `rename_table`. A provider that wraps
+another one should forward both methods to it.
+
 ## Implementing `MemoryCatalogProvider`
 
 As mentioned, the `CatalogProvider` can manage the schemas in a catalog, and the `MemoryCatalogProvider` is a simple implementation of the `CatalogProvider` trait. It stores schemas in a `DashMap`. With that the `CatalogProvider` trait can be implemented.

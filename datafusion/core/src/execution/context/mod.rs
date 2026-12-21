@@ -17,7 +17,7 @@ use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
         CatalogProvider, CatalogProviderFactory, CatalogProviderList,
-        DynamicFileSchemaProvider, TableProvider, TableProviderFactory,
+        DynamicFileSchemaProvider, SchemaProvider, TableProvider, TableProviderFactory,
     },
     dataframe::DataFrame,
     datasource::listing::{
@@ -33,10 +33,11 @@ use crate::{
     logical_expr::AggregateUDF,
     logical_expr::ScalarUDF,
     logical_expr::{
-        CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable,
-        CreateFunction, CreateMemoryTable, CreateView, DropCatalog, DropCatalogSchema,
-        DropFunction, DropTable, DropView, Execute, LogicalPlan, LogicalPlanBuilder,
-        Prepare, ResetVariable, SetVariable, TableType, UNNAMED_TABLE,
+        AlterTable, CreateCatalog, CreateCatalogSchema, CreateExternalCatalog,
+        CreateExternalTable, CreateFunction, CreateMemoryTable, CreateView, DropCatalog,
+        DropCatalogSchema, DropFunction, DropTable, DropView, Execute, LogicalPlan,
+        LogicalPlanBuilder, Prepare, RenameTable, ResetVariable, SetVariable, TableType,
+        UNNAMED_TABLE,
     },
     physical_expr::PhysicalExpr,
     physical_plan::ExecutionPlan,
@@ -729,6 +730,12 @@ impl SessionContext {
                         Box::pin(self.create_function(*cmd)).await
                     }
                     DdlStatement::DropFunction(cmd) => self.drop_function(&cmd),
+                    DdlStatement::AlterTable(cmd) => {
+                        Box::pin(self.alter_table(cmd)).await
+                    }
+                    DdlStatement::RenameTable(cmd) => {
+                        Box::pin(self.rename_table(cmd)).await
+                    }
                     ddl => Ok(DataFrame::new(self.state(), LogicalPlan::Ddl(ddl))),
                 }
             }
@@ -865,6 +872,9 @@ impl SessionContext {
                 exec_err!("'IF NOT EXISTS' cannot coexist with 'REPLACE'")
             }
             (_, _, false) => {
+                // Cached file lists are keyed by the name a table was created
+                // with, so a renamed table can have left some under this name
+                self.invalidate_caches(&cmd.name, TableType::Base)?;
                 let table_provider: Arc<dyn TableProvider> =
                     self.create_custom_table(cmd).await?;
                 self.register_table(cmd.name.clone(), table_provider)?;
@@ -1129,6 +1139,59 @@ impl SessionContext {
         } else {
             exec_err!("View '{name}' doesn't exist.")
         }
+    }
+
+    async fn alter_table(&self, cmd: AlterTable) -> Result<DataFrame> {
+        let name = &cmd.name;
+        if let Some(schema) = self.find_schema(name)?
+            && let Some(table) = schema.table(name.table()).await?
+        {
+            Self::ensure_alterable(name, table.table_type())?;
+            let changes = cmd.check_changes(&table.schema())?;
+            if !changes.is_empty() {
+                schema
+                    .alter_table(&self.state(), name.table(), &changes)
+                    .await?;
+            }
+        } else if !cmd.if_exists {
+            return exec_err!("Table '{name}' doesn't exist.");
+        }
+        self.return_empty_dataframe()
+    }
+
+    async fn rename_table(&self, cmd: RenameTable) -> Result<DataFrame> {
+        let RenameTable {
+            name,
+            new_name,
+            if_exists,
+            ..
+        } = cmd;
+        let from = self.state.read().resolve_table_ref(name.clone());
+        // A new name without a catalog or schema uses those of the table
+        let to = new_name.clone().resolve(&from.catalog, &from.schema);
+        if (&from.catalog, &from.schema) != (&to.catalog, &to.schema) {
+            return not_impl_err!(
+                "Renaming table '{name}' to '{new_name}' in another schema is not supported"
+            );
+        }
+        if let Some(schema) = self.find_schema(&name)?
+            && let Some(table_type) = schema.table_type(name.table()).await?
+        {
+            Self::ensure_alterable(&name, table_type)?;
+            schema
+                .rename_table(&self.state(), name.table(), &to.table)
+                .await?;
+        } else if !if_exists {
+            return exec_err!("Table '{name}' doesn't exist.");
+        }
+        self.return_empty_dataframe()
+    }
+
+    fn ensure_alterable(name: &TableReference, table_type: TableType) -> Result<()> {
+        if table_type == TableType::View {
+            return exec_err!("ALTER TABLE can't change view '{name}'");
+        }
+        Ok(())
     }
 
     fn drop_schema(&self, cmd: DropCatalogSchema) -> Result<DataFrame> {
@@ -1538,6 +1601,20 @@ impl SessionContext {
         Ok(table)
     }
 
+    /// Returns the schema that `table_ref` names, or `None` if the schema or its
+    /// catalog doesn't exist
+    fn find_schema(
+        &self,
+        table_ref: &TableReference,
+    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        let state = self.state.read();
+        let resolved = state.resolve_table_ref(table_ref.clone());
+        match state.catalog_list().catalog(&resolved.catalog) {
+            Some(catalog) => catalog.schema(&resolved.schema),
+            None => Ok(None),
+        }
+    }
+
     async fn find_and_deregister(
         &self,
         table_ref: impl Into<TableReference>,
@@ -1545,16 +1622,7 @@ impl SessionContext {
     ) -> Result<bool> {
         let table_ref = table_ref.into();
         let table = table_ref.table().to_owned();
-        let maybe_schema = {
-            let state = self.state.read();
-            let resolved = state.resolve_table_ref(table_ref.clone());
-            match state.catalog_list().catalog(&resolved.catalog) {
-                Some(catalog) => catalog.schema(&resolved.schema)?,
-                None => None,
-            }
-        };
-
-        if let Some(schema) = maybe_schema
+        if let Some(schema) = self.find_schema(&table_ref)?
             && let Some(table_provider) = schema.table(&table).await?
             && table_provider.table_type() == table_type
         {

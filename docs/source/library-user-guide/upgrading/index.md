@@ -658,6 +658,39 @@ SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2
 
 [#27786]: https://github.com/apache/datafusion/pull/27786
 
+### `ALTER TABLE` adds `DdlStatement` variants and `SchemaProvider` methods
+
+DataFusion now plans `ALTER TABLE` ([#28437]). `DdlStatement` has two new
+variants, `AlterTable` and `RenameTable`: code that matches every variant
+must handle them.
+
+`SchemaProvider` has two new methods, `alter_table` and `rename_table`. Their
+defaults return a "not implemented" error, so providers that don't support
+`ALTER TABLE` need no change. A provider that wraps another one should
+forward them, or `ALTER TABLE` won't reach the wrapped provider:
+
+```rust,ignore
+async fn alter_table(
+    &self,
+    state: &dyn Session,
+    name: &str,
+    changes: &[TableChange],
+) -> Result<()> {
+    self.inner.alter_table(state, name, changes).await
+}
+
+async fn rename_table(
+    &self,
+    state: &dyn Session,
+    name: &str,
+    new_name: &str,
+) -> Result<()> {
+    self.inner.rename_table(state, name, new_name).await
+}
+```
+
+[#28437]: https://github.com/apache/datafusion/issues/28437
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

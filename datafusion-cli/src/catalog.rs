@@ -6,7 +6,9 @@ use std::sync::{Arc, Weak};
 
 use crate::object_storage::{AwsOptions, GcpOptions, register_object_store};
 
-use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList, SchemaProvider, Session,
+};
 
 use datafusion::common::plan_datafusion_err;
 use datafusion::datasource::TableProvider;
@@ -14,6 +16,7 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::Result;
 use datafusion::execution::context::SessionState;
 use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::logical_expr::TableChange;
 
 use async_trait::async_trait;
 use dirs::home_dir;
@@ -204,6 +207,24 @@ impl SchemaProvider for DynamicObjectStoreSchemaProvider {
     fn table_exist(&self, name: &str) -> Result<bool> {
         self.inner.table_exist(name)
     }
+
+    async fn alter_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        changes: &[TableChange],
+    ) -> Result<()> {
+        self.inner.alter_table(state, name, changes).await
+    }
+
+    async fn rename_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        self.inner.rename_table(state, name, new_name).await
+    }
 }
 
 pub fn substitute_tilde(cur: String) -> String {
@@ -253,6 +274,85 @@ mod tests {
             .expect("schema lookup should succeed")
             .expect("default schema should be retrievable");
         (ctx, schema)
+    }
+
+    /// A schema whose `alter_table` records the changes it receives, and
+    /// whose tables are in memory
+    #[derive(Debug, Default)]
+    struct AlterRecordingSchema {
+        inner: datafusion::catalog::MemorySchemaProvider,
+        changes: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SchemaProvider for AlterRecordingSchema {
+        fn table_names(&self) -> Result<Vec<String>> {
+            self.inner.table_names()
+        }
+
+        async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+            self.inner.table(name).await
+        }
+
+        fn register_table(
+            &self,
+            name: String,
+            table: Arc<dyn TableProvider>,
+        ) -> Result<Option<Arc<dyn TableProvider>>> {
+            self.inner.register_table(name, table)
+        }
+
+        fn table_exist(&self, name: &str) -> Result<bool> {
+            self.inner.table_exist(name)
+        }
+
+        async fn alter_table(
+            &self,
+            _state: &dyn Session,
+            name: &str,
+            changes: &[TableChange],
+        ) -> Result<()> {
+            let mut recorded = self.changes.lock().unwrap();
+            recorded.extend(changes.iter().map(|change| format!("{name}: {change}")));
+            Ok(())
+        }
+
+        async fn rename_table(
+            &self,
+            state: &dyn Session,
+            name: &str,
+            new_name: &str,
+        ) -> Result<()> {
+            self.inner.rename_table(state, name, new_name).await
+        }
+    }
+
+    #[tokio::test]
+    async fn alter_table_through_wrapper() -> Result<()> {
+        let (ctx, _) = setup_context();
+        let schema = Arc::new(AlterRecordingSchema::default());
+        ctx.catalog("datafusion")
+            .expect("default catalog should exist")
+            .register_schema("remote", Arc::clone(&schema) as _)?;
+        ctx.sql("CREATE TABLE remote.t (a INT)")
+            .await?
+            .collect()
+            .await?;
+        ctx.sql("ALTER TABLE remote.t DROP COLUMN a")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            *schema.changes.lock().unwrap(),
+            vec!["t: DROP COLUMN a".to_string()]
+        );
+
+        ctx.sql("ALTER TABLE remote.t RENAME TO u")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(schema.inner.table_names()?, vec!["u".to_string()]);
+        Ok(())
     }
 
     #[tokio::test]
