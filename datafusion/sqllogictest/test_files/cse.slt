@@ -404,3 +404,92 @@ reset datafusion.explain.logical_plan_only;
 
 statement ok
 reset datafusion.sql_parser.dialect;
+
+# CSE extracts expressions that contain closed lambdas.
+# Regression test for https://github.com/apache/datafusion/issues/27631.
+# There is no EXPLAIN here, because the `__common_expr` numbers in this plan
+# depend on the number of optimizer passes. Unit tests in
+# `common_subexpr_eliminate.rs` check the plan shape.
+statement ok
+CREATE TABLE cse_lambda(s VARCHAR) AS VALUES ('a'), ('b'), ('c')
+
+statement ok
+set datafusion.sql_parser.dialect = databricks;
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+SELECT u, v FROM (
+  SELECT array_transform(make_array(s), x -> upper(x))[1] AS u,
+         array_transform(make_array(s), x -> lower(x))[1] AS v
+  FROM cse_lambda
+)
+WHERE (u = 'A' AND v = 'a')
+   OR (u = 'B' AND v = 'x')
+   OR (u = 'C' AND v = 'y')
+   OR (u = 'D' AND v = 'd')
+   OR (u = 'E' AND v = 'e')
+   OR (u = 'F' AND v = 'f')
+   OR (u = 'G' AND v = 'g')
+   OR (u = 'H' AND v = 'h')
+   OR (u = 'I' AND v = 'i')
+   OR (u = 'J' AND v = 'j');
+----
+A a
+
+statement ok
+DROP TABLE cse_lambda
+
+# A closed lambda call repeated inside an outer lambda body runs once per
+# element. CSE must not move it into a projection that runs for every row.
+statement ok
+CREATE TABLE cse_lambda_nested(arr ARRAY<INT>, b INT) AS VALUES ([1, 2], 1), ([], 0)
+
+query TT
+EXPLAIN SELECT array_transform(arr, x -> array_transform(make_array(1), y -> y / b)[1] + array_transform(make_array(1), y -> y / b)[1]) FROM cse_lambda_nested
+----
+logical_plan
+01)Projection: array_transform(cse_lambda_nested.arr, (x) -> array_element(array_transform(List([1]), (y) -> y / CAST(cse_lambda_nested.b AS Int64)), Int64(1)) + array_element(array_transform(List([1]), (y) -> y / CAST(cse_lambda_nested.b AS Int64)), Int64(1))) AS array_transform(cse_lambda_nested.arr,(x) -> array_transform(make_array(Int64(1)),(y) -> y / cse_lambda_nested.b)[Int64(1)] + array_transform(make_array(Int64(1)),(y) -> y / cse_lambda_nested.b)[Int64(1)])
+02)--TableScan: cse_lambda_nested projection=[arr, b]
+
+query ?
+SELECT array_transform(arr, x -> array_transform(make_array(1), y -> y / b)[1] + array_transform(make_array(1), y -> y / b)[1]) FROM cse_lambda_nested
+----
+[2, 2]
+[]
+
+# The inner lambda shadows `x`. The inner `x + 1` uses only the inner `x`.
+# The unparser does not support a nested lambda that uses an outer lambda
+# variable (https://github.com/apache/datafusion/issues/27485).
+skipif DatafusionUnparserRoundTrip
+query ?
+SELECT array_transform(arr, x -> array_transform(make_array(x, x), x -> x + 1)) FROM cse_lambda_nested
+----
+[[2, 2], [3, 3]]
+[]
+
+# A lambda parameter can have the name of a column. The parameter shadows the
+# column inside the lambda body.
+query TT
+EXPLAIN SELECT array_transform(arr, b -> b + 1)[1] AS u, array_transform(arr, b -> b + 1)[1] + b AS v FROM cse_lambda_nested
+----
+logical_plan
+01)Projection: __common_expr_1 AS u, __common_expr_1 + CAST(cse_lambda_nested.b AS Int64) AS v
+02)--Projection: array_element(array_transform(cse_lambda_nested.arr, (b) -> CAST(b AS Int64) + Int64(1)), Int64(1)) AS __common_expr_1, cse_lambda_nested.b
+03)----TableScan: cse_lambda_nested projection=[arr, b]
+
+query II rowsort
+SELECT array_transform(arr, b -> b + 1)[1] AS u, array_transform(arr, b -> b + 1)[1] + b AS v FROM cse_lambda_nested
+----
+2 3
+NULL NULL
+
+statement ok
+DROP TABLE cse_lambda_nested
+
+statement ok
+reset datafusion.explain.logical_plan_only;
+
+statement ok
+reset datafusion.sql_parser.dialect;
