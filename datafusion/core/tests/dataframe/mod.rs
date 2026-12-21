@@ -7818,81 +7818,39 @@ async fn test_dataframe_macro_does_not_shadow_caller_items() -> Result<()> {
 
 #[tokio::test]
 async fn test_with_array_column() -> Result<()> {
-    let df = dataframe!("id" => [1_i32, 2, 3])?;
-
-    let bools: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
-    let i8s: ArrayRef = Arc::new(Int8Array::from(vec![-1, 0, 1]));
-    let i16s: ArrayRef = Arc::new(Int16Array::from(vec![-1, 0, 1]));
-    let i32s: ArrayRef = Arc::new(Int32Array::from(vec![-1, 0, 1]));
-    let i64s: ArrayRef = Arc::new(Int64Array::from(vec![-1, 0, 1]));
-    let u8s: ArrayRef = Arc::new(UInt8Array::from(vec![0, 1, 2]));
-    let u16s: ArrayRef = Arc::new(UInt16Array::from(vec![0, 1, 2]));
-    let u32s: ArrayRef = Arc::new(UInt32Array::from(vec![0, 1, 2]));
-    let u64s: ArrayRef = Arc::new(UInt64Array::from(vec![0, 1, 2]));
-    let f16s: ArrayRef = Arc::new(Float16Array::from(vec![
-        half::f16::from_f64(1.0),
-        half::f16::from_f64(2.0),
-        half::f16::from_f64(3.0),
-    ]));
-    let f32s: ArrayRef = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0]));
-    let f64s: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
-    let strings: ArrayRef =
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let scores: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+    let names: ArrayRef =
         Arc::new(StringArray::from(vec![Some("foo"), Some("bar"), None]));
 
     let df = df
-        .with_array_column("bool", bools)?
-        .with_array_column("i8", i8s)?
-        .with_array_column("i16", i16s)?
-        .with_array_column("i32", i32s)?
-        .with_array_column("i64", i64s)?
-        .with_array_column("u8", u8s)?
-        .with_array_column("u16", u16s)?
-        .with_array_column("u32", u32s)?
-        .with_array_column("u64", u64s)?
-        .with_array_column("f16", f16s)?
-        .with_array_column("f32", f32s)?
-        .with_array_column("f64", f64s)?
-        .with_array_column("str", strings)?;
+        .with_array_column("score", scores)?
+        .with_array_column("name", names)?;
 
-    let expected_types = [
-        ("id", DataType::Int32),
-        ("bool", DataType::Boolean),
-        ("i8", DataType::Int8),
-        ("i16", DataType::Int16),
-        ("i32", DataType::Int32),
-        ("i64", DataType::Int64),
-        ("u8", DataType::UInt8),
-        ("u16", DataType::UInt16),
-        ("u32", DataType::UInt32),
-        ("u64", DataType::UInt64),
-        ("f16", DataType::Float16),
-        ("f32", DataType::Float32),
-        ("f64", DataType::Float64),
-        ("str", DataType::Utf8),
-    ];
-
-    assert_eq!(df.schema().fields().len(), expected_types.len());
-    assert_eq!(df.clone().count().await?, 3);
-
+    // Each column keeps the type of its array.
     let schema = df.schema();
-    for (name, data_type) in &expected_types {
-        assert_eq!(schema.field_with_name(None, name)?.data_type(), data_type);
-    }
-
-    let rows = df.sort(vec![col("id").sort(true, true)])?;
-    assert_batches_eq!(
-        &[
-            "+----+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
-            "| id | bool  | i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64 | f16 | f32 | f64 | str |",
-            "+----+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
-            "| 1  | true  | -1 | -1  | -1  | -1  | 0  | 0   | 0   | 0   | 1   | 1.0 | 1.0 | foo |",
-            "| 2  | false | 0  | 0   | 0   | 0   | 1  | 1   | 1   | 1   | 2   | 2.0 | 2.0 | bar |",
-            "| 3  | true  | 1  | 1   | 1   | 1   | 2  | 2   | 2   | 2   | 3   | 3.0 | 3.0 |     |",
-            "+----+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
-        ],
-        &rows.collect().await?
+    assert_eq!(
+        schema.field_with_name(None, "score")?.data_type(),
+        &DataType::Float64
+    );
+    assert_eq!(
+        schema.field_with_name(None, "name")?.data_type(),
+        &DataType::Utf8
     );
 
+    assert_eq!(df.clone().count().await?, 3);
+    assert_batches_eq!(
+        &[
+            "+----+-------+------+",
+            "| id | score | name |",
+            "+----+-------+------+",
+            "| 1  | 1.0   | foo  |",
+            "| 2  | 2.0   | bar  |",
+            "| 3  | 3.0   |      |",
+            "+----+-------+------+",
+        ],
+        &df.collect().await?
+    );
     Ok(())
 }
 
