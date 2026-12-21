@@ -176,6 +176,7 @@ provide integrations with other systems, some of which are described below:
 - [datafusion-bigtable](https://github.com/datafusion-contrib/datafusion-bigtable)
 - [datafusion-catalogprovider-glue](https://github.com/datafusion-contrib/datafusion-catalogprovider-glue)
 - [datafusion-federation](https://github.com/datafusion-contrib/datafusion-federation)
+- [datafusion-variant](https://github.com/datafusion-contrib/datafusion-variant) Semi-structured (e.g. JSON) via the [Parquet Variant](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md) type, including shredded Variant columns
 - [narwhals-datafusion](https://github.com/s5dsn-eqee/narwhals-datafusion) Plugin that runs the [Narwhals](https://github.com/narwhals-dev/narwhals) dataframe API on DataFusion
 
 ## Why DataFusion?
