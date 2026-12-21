@@ -1937,7 +1937,7 @@ ORDER BY a DESC;
 ----
 logical_plan
 01)Sort: a DESC NULLS FIRST
-02)--Projection: CASE WHEN name = Utf8("name1") THEN Float64(0) WHEN name = Utf8("name2") THEN Float64(0.5) END AS a
+02)--Projection: CASE name WHEN Utf8("name1") THEN Float64(0) WHEN Utf8("name2") THEN Float64(0.5) END AS a
 03)----Union
 04)------Projection: Utf8("name1") AS name
 05)--------EmptyRelation: rows=1
@@ -1945,7 +1945,7 @@ logical_plan
 07)--------EmptyRelation: rows=1
 physical_plan
 01)SortPreservingMergeExec: [a@0 DESC]
-02)--ProjectionExec: expr=[CASE WHEN name@0 = name1 THEN 0 WHEN name@0 = name2 THEN 0.5 END as a]
+02)--ProjectionExec: expr=[CASE name@0 WHEN name1 THEN 0 WHEN name2 THEN 0.5 END as a]
 03)----UnionExec
 04)------ProjectionExec: expr=[name1 as name]
 05)--------PlaceholderRowExec
