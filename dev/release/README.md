@@ -455,7 +455,9 @@ Caused by:
 `cargo publish` makes the publisher the only owner of a crate that is published
 for the first time. For each new crate identified before publishing, invite any
 missing owners from the roster above: the six standard owners and any additional
-PMC members already granted publishing access. Use each owner's GitHub username:
+PMC members approved for publishing access. Before inviting any additional PMC
+member, confirm their approval with the DataFusion PMC. Ownership of an existing
+crate alone does not establish approval. Use each owner's GitHub username:
 
 ```shell
 cargo owner --add <github-username> <new-crate-name>
