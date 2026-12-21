@@ -168,8 +168,8 @@ in test coverage.
 
 #### Review Comment Template
 
-Attach one `.patch` file containing only the mutation. Include the exact
-command that shows the existing tests still pass.
+Show only the mutation in the inline diff and attach it as a `.patch` file.
+Include the exact command that shows the existing tests still pass.
 
 ````markdown
 **Suggested test** — `<test-file>.slt`
@@ -179,6 +179,10 @@ command that shows the existing tests still pass.
 ```
 
 **Patch** — `mutant.patch` (attached)
+
+```diff
+<Paste the contents of mutant.patch here>
+```
 
 **Reproduction**
 
@@ -207,6 +211,16 @@ test uses an endpoint of `5`, which the mutant incorrectly omits.
 > ```
 >
 > **Patch** — `endpoint.patch` (attached)
+>
+> ```diff
+> --- a/datafusion/functions-table/src/generate_series.rs
+> +++ b/datafusion/functions-table/src/generate_series.rs
+> @@ -639,3 +639,3 @@
+>      if step > 0 {
+> -        if include_end { val > end } else { val >= end }
+> +        if include_end { val >= end } else { val >= end }
+>      } else if include_end {
+> ```
 >
 > **Reproduction**
 >
