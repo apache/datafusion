@@ -68,6 +68,58 @@ DataFusion error: Error during planning: Unsupported compound identifier 'way.to
 statement error FETCH clause is not supported yet
 SELECT 1 FETCH NEXT 1 ROW ONLY
 
+# Locking clauses must not be silently ignored: DataFusion takes no locks,
+# so accepting FOR UPDATE / FOR SHARE would change the query's meaning.
+statement error Locking clause is not supported yet
+SELECT * FROM aggregate_test_100 FOR UPDATE
+
+statement error Locking clause is not supported yet
+SELECT * FROM aggregate_test_100 FOR SHARE NOWAIT
+
+statement error Locking clause is not supported yet
+SELECT * FROM (SELECT * FROM aggregate_test_100 FOR UPDATE) AS t
+
+# The check also applies to nested queries, set operations, DML/DDL
+# sources and EXPLAIN, which all plan through the same path.
+statement error Locking clause is not supported yet
+WITH t AS (SELECT * FROM aggregate_test_100 FOR UPDATE) SELECT * FROM t
+
+statement error Locking clause is not supported yet
+SELECT c1 FROM aggregate_test_100 UNION ALL SELECT c1 FROM aggregate_test_100 FOR UPDATE
+
+statement error Locking clause is not supported yet
+INSERT INTO aggregate_test_100 SELECT * FROM aggregate_test_100 FOR UPDATE
+
+statement error Locking clause is not supported yet
+CREATE TABLE locking_clause_t AS SELECT * FROM aggregate_test_100 FOR UPDATE
+
+statement error Locking clause is not supported yet
+CREATE VIEW locking_clause_v AS SELECT * FROM aggregate_test_100 FOR UPDATE
+
+statement error Locking clause is not supported yet
+EXPLAIN SELECT * FROM aggregate_test_100 FOR UPDATE
+
+# FOR JSON / FOR XML / FOR BROWSE, SETTINGS and FORMAT clauses must not be
+# silently ignored either: the result would not have the requested shape
+# or settings.
+statement error FOR JSON clause is not supported yet
+SELECT * FROM aggregate_test_100 FOR JSON AUTO
+
+statement error FOR XML clause is not supported yet
+SELECT * FROM aggregate_test_100 FOR XML RAW
+
+statement error FOR BROWSE clause is not supported yet
+SELECT * FROM aggregate_test_100 FOR BROWSE
+
+statement error SETTINGS clause is not supported yet
+SELECT * FROM aggregate_test_100 SETTINGS max_threads = 1
+
+statement error SETTINGS clause is not supported yet
+SELECT * FROM (SELECT * FROM aggregate_test_100 SETTINGS max_threads = 1) AS t
+
+statement error FORMAT clause is not supported yet
+SELECT * FROM aggregate_test_100 FORMAT JSON
+
 
 
 #
