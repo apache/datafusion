@@ -59,6 +59,8 @@ use crate::{
 /// Examples:
 ///  - `col0` < `colb`, `col0` <= `colb`, `col0` > `colb`, `col0` >= `colb`
 ///
+/// See the [join output schema](JoinType#output-schema).
+///
 /// # Execution Plan Inputs
 /// For `PiecewiseMergeJoin` we label all right inputs as the `streamed' side and the left outputs as the
 /// 'buffered' side.
