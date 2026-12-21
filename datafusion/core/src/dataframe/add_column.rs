@@ -15,7 +15,9 @@ use crate::physical_expr::EquivalenceProperties;
 use crate::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     ExecutionPlanProperties, Partitioning, PhysicalExpr, PlanProperties,
-    ReplaceChildrenOptions, SendableRecordBatchStream, displayable,
+    ReplaceChildrenOptions, SendableRecordBatchStream,
+    execution_plan::reset_plan_states,
+    metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet},
     stream::RecordBatchStreamAdapter,
 };
 
@@ -66,7 +68,9 @@ impl DataFrame {
     ///   DataFrame returns an error. Sort on a key that is unique per row:
     ///   rows with equal keys come out in no particular order.
     /// * The input is executed with a single partition; operations after
-    ///   `with_array_column` are parallelized as usual.
+    ///   `with_array_column` are parallelized as usual. `EXPLAIN` shows the
+    ///   input on the `AddColumnExec` line, and `EXPLAIN ANALYZE` reports
+    ///   metrics for `AddColumnExec` but not for the operators of its input.
     ///
     /// # Example
     ///
@@ -440,6 +444,15 @@ fn check_row_order(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
 /// would no longer be in input order. Any partitions the input still has are
 /// inherent to its source (for example a multi-partition `MemTable`) and are
 /// read one after another, in partition order.
+///
+/// # Limitations
+///
+/// Because the input is not a child, nothing that walks a plan through
+/// [`ExecutionPlan::children`] reaches it. This operator covers what it can
+/// itself: it displays the input on its own line, and it resets the input in
+/// [`ExecutionPlan::reset_state`]. The operators of the input do not report
+/// their own metrics in `EXPLAIN ANALYZE`, and the tree renderer only names
+/// them.
 #[derive(Debug)]
 struct AddColumnExec {
     /// Produces only the input columns the output needs.
@@ -449,6 +462,7 @@ struct AddColumnExec {
     /// Where each output column comes from, in output order.
     sources: Arc<[Source]>,
     cache: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl AddColumnExec {
@@ -463,6 +477,7 @@ impl AddColumnExec {
             input,
             columns: columns.into(),
             sources: sources.into(),
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
@@ -498,28 +513,66 @@ impl AddColumnExec {
     }
 }
 
+/// Writes `plan` and the plans below it on one line, each operator followed
+/// by its inputs in brackets: `A: .. [B: .. [C: ..]]`.
+fn fmt_on_one_line(
+    plan: &dyn ExecutionPlan,
+    t: DisplayFormatType,
+    f: &mut Formatter,
+) -> fmt::Result {
+    plan.fmt_as(t, f)?;
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(());
+    }
+    write!(f, " [")?;
+    for (i, child) in children.into_iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        fmt_on_one_line(child.as_ref(), t, f)?;
+    }
+    write!(f, "]")
+}
+
+/// Like [`fmt_on_one_line`], with only the name of each operator.
+fn fmt_names_on_one_line(plan: &dyn ExecutionPlan, f: &mut Formatter) -> fmt::Result {
+    write!(f, "{}", plan.name())?;
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(());
+    }
+    write!(f, " [")?;
+    for (i, child) in children.into_iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        fmt_names_on_one_line(child.as_ref(), f)?;
+    }
+    write!(f, "]")
+}
+
 impl DisplayAs for AddColumnExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(
                     f,
-                    "AddColumnExec: {}, input_partitions={}",
+                    "AddColumnExec: {}, input_partitions={}, input=[",
                     self.column_names(),
                     self.input_partitions()
                 )?;
-                // The input is not a child, so the plan printer will not
-                // descend into it. Render it here so EXPLAIN shows what runs.
-                let verbose = matches!(t, DisplayFormatType::Verbose);
-                let input = displayable(self.input.as_ref()).indent(verbose).to_string();
-                for line in input.lines() {
-                    write!(f, "\n  {line}")?;
-                }
-                Ok(())
+                // The input is not a child, so the plan printer does not
+                // descend into it. It goes on this line: the printer indents
+                // an operator once, so further lines would be misaligned.
+                fmt_on_one_line(self.input.as_ref(), t, f)?;
+                write!(f, "]")
             }
             DisplayFormatType::TreeRender => {
                 writeln!(f, "columns={}", self.column_names())?;
-                write!(f, "input_partitions={}", self.input_partitions())
+                writeln!(f, "input_partitions={}", self.input_partitions())?;
+                write!(f, "input=")?;
+                fmt_names_on_one_line(self.input.as_ref(), f)
             }
         }
     }
@@ -560,6 +613,22 @@ impl ExecutionPlan for AddColumnExec {
         )
     }
 
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        // The input is not a child, so `reset_plan_states` does not reach it.
+        let input = reset_plan_states(Arc::clone(&self.input))?;
+        Ok(Arc::new(Self {
+            input,
+            columns: Arc::clone(&self.columns),
+            sources: Arc::clone(&self.sources),
+            cache: Arc::clone(&self.cache),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -584,6 +653,7 @@ impl ExecutionPlan for AddColumnExec {
         // All arrays have the same length; see `AddColumnProvider::try_new`.
         let expected_rows = columns[0].array.len();
         let schema = self.schema();
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
@@ -591,6 +661,7 @@ impl ExecutionPlan for AddColumnExec {
                 let columns = Arc::clone(&columns);
                 let sources = Arc::clone(&sources);
                 let schema = Arc::clone(&schema);
+                let baseline = baseline.clone();
 
                 async move {
                     match stream.next().await {
@@ -603,6 +674,7 @@ impl ExecutionPlan for AddColumnExec {
                                     offset + n
                                 );
                             }
+                            let timer = baseline.elapsed_compute().timer();
                             let out: Vec<ArrayRef> = sources
                                 .iter()
                                 .map(|source| match source {
@@ -618,6 +690,8 @@ impl ExecutionPlan for AddColumnExec {
                                 RecordBatchOptions::new().with_row_count(Some(n));
                             let batch =
                                 RecordBatch::try_new_with_options(schema, out, &options)?;
+                            timer.done();
+                            baseline.record_output(n);
                             Ok(Some((batch, (stream, offset + n))))
                         }
                         Some(Err(e)) => Err(e),
@@ -637,5 +711,39 @@ impl ExecutionPlan for AddColumnExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physical_plan::execution_plan::reset_plan_states;
+    use crate::prelude::*;
+    use arrow::array::Int32Array;
+
+    /// The first [`AddColumnExec`] found in `plan`.
+    fn find_add_column(plan: &Arc<dyn ExecutionPlan>) -> Option<&AddColumnExec> {
+        if let Some(exec) = plan.downcast_ref::<AddColumnExec>() {
+            return Some(exec);
+        }
+        plan.children().into_iter().find_map(find_add_column)
+    }
+
+    #[tokio::test]
+    async fn reset_state_resets_the_input_plan() -> Result<()> {
+        let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+        let df = crate::dataframe!("id" => [1, 2, 3])?
+            .filter(col("id").gt(lit(0)))?
+            .with_array_column("tag", tag)?;
+
+        let plan = df.create_physical_plan().await?;
+        let input = Arc::clone(&find_add_column(&plan).unwrap().input);
+
+        // The input is not a child, so resetting the plan does not reach it
+        // unless `AddColumnExec` resets it itself.
+        let reset = reset_plan_states(plan)?;
+        let reset_input = &find_add_column(&reset).unwrap().input;
+        assert!(!Arc::ptr_eq(&input, reset_input));
+        Ok(())
     }
 }

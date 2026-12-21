@@ -8150,6 +8150,46 @@ async fn test_with_array_column_rejects_aggregate_without_sort() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_with_array_column_plan_display_below_root() -> Result<()> {
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    // The filter puts other operators above `AddColumnExec`.
+    let df = dataframe!("id" => [1, 2, 3])?
+        .with_array_column("tag", tag)?
+        .filter(col("tag").gt(lit(10)))?;
+
+    let plan = df.create_physical_plan().await?;
+    let displayed = displayable(plan.as_ref()).indent(true).to_string();
+
+    // The input is not a child of `AddColumnExec`, so the plan printer cannot
+    // indent it. It has to be shown on the operator's own line.
+    let line = displayed
+        .lines()
+        .find(|line| line.contains("AddColumnExec"))
+        .unwrap();
+    assert_contains!(line, "DataSourceExec");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_explain_analyze_metrics() -> Result<()> {
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let df = dataframe!("id" => [1, 2, 3])?
+        .with_array_column("tag", tag)?
+        .filter(col("tag").gt(lit(10)))?;
+
+    let results = df.explain(false, true)?.collect().await?;
+    let formatted = pretty_format_batches(&results).unwrap().to_string();
+
+    // The operator's metrics are reported on the operator's own line.
+    let line = formatted
+        .lines()
+        .find(|line| line.contains("AddColumnExec"))
+        .unwrap();
+    assert_contains!(line, "output_rows=3");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_with_array_column_across_batch_boundaries() -> Result<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(7));
     let df = ctx
