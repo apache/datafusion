@@ -10221,6 +10221,74 @@ mod tests {
         Ok(())
     }
 
+    /// A parent operator can drop a `CollectLeft` probe partition's stream
+    /// before it reports, as in
+    /// `test_partitioned_dynamic_filter_reports_empty_canceled_partitions`.
+    #[tokio::test]
+    async fn test_collect_left_dynamic_filter_ignores_dropped_partition() -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![1, 2]),
+            ("b1", &vec![10, 20]),
+            ("c1", &vec![100, 200]),
+        );
+        let right_p0 = build_table_i32(
+            ("a2", &vec![3, 4]),
+            ("b2", &vec![10, 30]),
+            ("c2", &vec![300, 400]),
+        );
+        let right_p1 =
+            build_table_i32(("a2", &vec![5]), ("b2", &vec![20]), ("c2", &vec![500]));
+        let right_schema = right_p0.schema();
+        let right: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![right_p0], vec![right_p1]],
+            right_schema,
+            None,
+        )?;
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+
+        // Inner joins report through `HashJoinBuild` with the migration flag on,
+        // and through `HashJoinStream` with it off.
+        for enable_migration_hash_join in [true, false] {
+            let mut session_config = SessionConfig::default();
+            session_config
+                .options_mut()
+                .execution
+                .enable_migration_hash_join = enable_migration_hash_join;
+            let task_ctx =
+                Arc::new(TaskContext::default().with_session_config(session_config));
+            let (join, _dynamic_filter) = hash_join_with_dynamic_filter(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+            )?;
+
+            drop(join.execute(1, Arc::clone(&task_ctx))?);
+            let batches = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                common::collect(join.execute(0, task_ctx)?),
+            )
+            .await
+            .expect("collect-left partition should not wait for a dropped sibling")?;
+
+            assert_batches_sorted_eq!(
+                [
+                    "+----+----+-----+----+----+-----+",
+                    "| a1 | b1 | c1  | a2 | b2 | c2  |",
+                    "+----+----+-----+----+----+-----+",
+                    "| 1  | 10 | 100 | 3  | 10 | 300 |",
+                    "+----+----+-----+----+----+-----+",
+                ],
+                &batches
+            );
+        }
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_hash_join_skips_probe_on_empty_build_after_partition_bounds_report()
     -> Result<()> {
