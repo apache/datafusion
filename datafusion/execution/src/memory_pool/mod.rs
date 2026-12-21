@@ -214,7 +214,8 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// Unlike [`Self::grow`], returns an error if granting `additional` bytes
     /// would exceed what the pool allows this `reservation` to use.
     ///
-    /// On error `reservation` will not be increased in size
+    /// On error the pool must not record the `additional` bytes, and the
+    /// size of `reservation` is not increased
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
     /// Return the total amount of memory reserved
@@ -458,8 +459,8 @@ impl MemoryReservation {
     }
 
     /// Try to set the size of this reservation to `capacity`, returning an
-    /// error if this increases the size and there is insufficient capacity
-    /// left in the pool.
+    /// error if this increases the size by more than the pool allows this
+    /// reservation to use. See [`MemoryPool::try_grow`].
     pub fn try_resize(&self, capacity: usize) -> Result<()> {
         let size = self.size.load(atomic::Ordering::Relaxed);
         match capacity.cmp(&size) {
@@ -475,8 +476,8 @@ impl MemoryReservation {
     /// Increase the size of this reservation by `capacity` bytes
     ///
     /// This always succeeds, even if the pool has a limit and this call
-    /// exceeds it: the limit is only enforced by [`Self::try_grow`]. See
-    /// [`MemoryPool::grow`] for details.
+    /// exceeds it: the limit is only enforced by [`Self::try_grow`] and
+    /// [`Self::try_resize`]. See [`MemoryPool::grow`] for details.
     ///
     /// Use this method to account for memory that has already been allocated
     /// or that can not be avoided. Use [`Self::try_grow`] to respect the
