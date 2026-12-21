@@ -56,14 +56,17 @@ impl DataFrame {
     ///   `with_array_column` calls are planned as one operator, so their
     ///   arrays must also agree with each other, which is checked when the
     ///   column is added.
-    /// * Rows are paired in the order the input DataFrame produces them when
-    ///   executed as a single partition: in-memory sources (`from_arrays`,
-    ///   `read_batch`, `read_batches`) keep insertion order, and `filter`,
-    ///   `select`, `sort` and `limit` preserve it. A multi-partition
-    ///   `MemTable` is read partition by partition. Inputs without an
-    ///   inherent row order — joins, aggregations, multi-file scans — should
-    ///   be sorted first. The input is executed with a single partition;
-    ///   operations after `with_array_column` are parallelized as usual.
+    /// * Rows are paired in the order the input DataFrame produces them, so
+    ///   that order must be defined. It is defined for in-memory sources
+    ///   (`from_arrays`, `read_batch`, `read_batches`; a multi-partition
+    ///   `MemTable` is read partition by partition), through `filter` and
+    ///   `select`, and after a `sort`. An operation that does not keep row
+    ///   order, such as a join, an aggregation or a `limit` over several
+    ///   partitions, must be followed by a `sort`; otherwise executing the
+    ///   DataFrame returns an error. Sort on a key that is unique per row:
+    ///   rows with equal keys come out in no particular order.
+    /// * The input is executed with a single partition; operations after
+    ///   `with_array_column` are parallelized as usual.
     ///
     /// # Example
     ///
@@ -369,6 +372,7 @@ impl TableProvider for AddColumnProvider {
         let input = single_partition_state
             .create_physical_plan(&input_plan)
             .await?;
+        check_row_order(&input)?;
 
         let mut sources = Vec::with_capacity(requested.len());
         for &i in &requested {
@@ -388,6 +392,40 @@ impl TableProvider for AddColumnProvider {
             sources,
             project_schema(&self.schema, projection)?,
         )))
+    }
+}
+
+/// Errors unless the rows of `plan` come out in a defined order when its
+/// partitions are read one after another, as [`AddColumnExec`] reads them.
+///
+/// DataFusion only defines row order where it is asked for with a sort, so
+/// everything above the last sort has to keep the order of its input.
+fn check_row_order(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+    let partitions = plan.output_partitioning().partition_count();
+    // A single sorted stream: the order is defined here, whatever is below.
+    if partitions == 1 && plan.output_ordering().is_some() {
+        return Ok(());
+    }
+    match plan.children().as_slice() {
+        // A source: its partitions are read in order.
+        [] => Ok(()),
+        // One input, the same partitions, and the input's order is kept.
+        [child]
+            if plan
+                .maintains_input_order()
+                .first()
+                .copied()
+                .unwrap_or(false)
+                && child.output_partitioning().partition_count() == partitions =>
+        {
+            check_row_order(child)
+        }
+        // Joins, unions, repartitioning, coalescing, unordered aggregations.
+        _ => plan_err!(
+            "with_array_column pairs array values with rows by position, but {} \
+             does not keep row order. Sort the DataFrame before adding the column",
+            plan.name()
+        ),
     }
 }
 

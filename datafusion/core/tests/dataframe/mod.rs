@@ -8057,6 +8057,98 @@ async fn test_with_array_column_reads_partitions_in_order() -> Result<()> {
     Ok(())
 }
 
+/// A table of 4 partitions x 2 batches x 3 rows, with ids 0..24 laid out
+/// partition-major: partition 0 = [0,1,2],[3,4,5]; partition 1 = [6,7,8],...
+fn four_partition_id_table() -> Result<MemTable> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let partitions: Vec<Vec<RecordBatch>> = (0..4)
+        .map(|p| {
+            (0..2)
+                .map(|b| {
+                    let start = p * 6 + b * 3;
+                    let ids: ArrayRef =
+                        Arc::new(Int32Array::from_iter_values(start..start + 3));
+                    Ok(RecordBatch::try_new(Arc::clone(&schema), vec![ids])?)
+                })
+                .collect::<Result<_>>()
+        })
+        .collect::<Result<_>>()?;
+    MemTable::try_new(schema, partitions)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_with_array_column_rejects_limit_over_partitions() -> Result<()> {
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..12));
+
+    // The limit merges the partitions in arrival order, so the 12 rows it
+    // keeps have no defined order to pair the array with.
+    let df = ctx
+        .read_table(Arc::new(four_partition_id_table()?))?
+        .limit(0, Some(12))?
+        .with_array_column("tag", tag)?;
+
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Sort the DataFrame before adding the column"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_with_array_column_after_sort_and_limit_over_partitions() -> Result<()> {
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..12));
+
+    // With a sort, the rows the limit keeps and their order are defined.
+    let df = ctx
+        .read_table(Arc::new(four_partition_id_table()?))?
+        .sort(vec![col("id").sort(true, true)])?
+        .limit(0, Some(12))?
+        .with_array_column("tag", tag)?;
+
+    let batches = df.collect().await?;
+    assert_eq!(column_values(&batches, "id"), (0..12).collect::<Vec<_>>());
+    assert_eq!(column_values(&batches, "tag"), (0..12).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_rejects_join_without_sort() -> Result<()> {
+    let left = dataframe!("id" => [1, 2, 3])?.alias("l")?;
+    let right = dataframe!("id" => [1, 2, 3])?.alias("r")?;
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    let df = left
+        .join(right, JoinType::Inner, &["id"], &["id"], None)?
+        .with_array_column("tag", tag)?;
+
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Sort the DataFrame before adding the column"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_rejects_aggregate_without_sort() -> Result<()> {
+    let df = dataframe!("k" => [1, 1, 2], "v" => [10, 20, 30])?;
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![100, 200]));
+
+    let df = df
+        .aggregate(vec![col("k")], vec![sum(col("v"))])?
+        .with_array_column("tag", tag)?;
+
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Sort the DataFrame before adding the column"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_with_array_column_across_batch_boundaries() -> Result<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(7));
