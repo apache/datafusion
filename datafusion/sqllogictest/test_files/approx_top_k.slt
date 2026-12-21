@@ -63,6 +63,12 @@ SELECT approx_top_k(column1, CAST('1' AS TINYINT UNSIGNED) + 1) FROM (VALUES ('a
 ----
 [{value: a, count: 2}, {value: b, count: 1}]
 
+query ?
+SELECT approx_top_k(v, CAST(2 AS BIGINT UNSIGNED))
+FROM (VALUES ('a'), ('b'), ('a')) AS t(v);
+----
+[{value: a, count: 2}, {value: b, count: 1}]
+
 statement error .*approx_top_k does not support DISTINCT.*
 SELECT approx_top_k(DISTINCT column1, 2) FROM (VALUES ('a'), ('a')) AS t(column1);
 
