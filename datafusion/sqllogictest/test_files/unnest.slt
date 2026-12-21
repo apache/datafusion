@@ -1718,3 +1718,39 @@ set datafusion.execution.batch_size = 8192;
 
 statement ok
 DROP TABLE fanout;
+
+## Edge-case coverage for contiguous list fast paths, identity repeats, views, and IEEE-754 specials
+
+query I
+SELECT unnest(arrow_cast(l, 'LargeList(Int64)')) FROM (VALUES ([1, 2]), ([3, 4, 5])) AS t(l);
+----
+1
+2
+3
+4
+5
+
+query I
+SELECT unnest(arrow_cast(l, 'FixedSizeList(2, Int64)')) FROM (VALUES ([10, 20]), ([30, 40])) AS t(l);
+----
+10
+20
+30
+40
+
+query IT
+SELECT id, unnest(arrow_cast(l, 'List(Utf8View)'))
+FROM (VALUES (1, ['short']), (2, ['string_longer_than_twelve_bytes'])) AS t(id, l);
+----
+1 short
+2 string_longer_than_twelve_bytes
+
+query RR
+SELECT x, 1.0 / x
+FROM (
+  SELECT unnest([CAST('NaN' AS DOUBLE), CAST('-0.0' AS DOUBLE), CAST('0.0' AS DOUBLE)]) AS x
+);
+----
+NaN NaN
+0 -Infinity
+0 Infinity
