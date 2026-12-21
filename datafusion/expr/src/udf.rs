@@ -1084,18 +1084,28 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
-    /// Returns placement information for this function.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`]. `args` holds the placement of each argument.
     ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
-    ///
-    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`],
-    /// meaning the expression should be kept where it is in the plan.
-    ///
-    /// Override this method to indicate that the function can be pushed down
-    /// closer to the data source.
+    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`].
     fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
         ExpressionPlacement::KeepInPlace
+    }
+
+    /// Mask of argument positions whose element metadata contributes to the
+    /// output of an [`ArraySignature`](crate::TypeSignature::ArraySignature)
+    /// function, or `None` to use the default `ArraySignature` element type
+    /// resolution without metadata reconciliation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        None
     }
 }
 
@@ -1260,6 +1270,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
         self.inner.placement(args)
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        self.inner.array_value_arguments()
     }
 }
 

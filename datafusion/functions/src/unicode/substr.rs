@@ -15,9 +15,7 @@ use arrow::compute::take;
 use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, DataType};
 use arrow::downcast_dictionary_array;
 use datafusion_common::cast::as_int64_array;
-use datafusion_common::types::{
-    NativeType, logical_int32, logical_int64, logical_string,
-};
+use datafusion_common::types::{NativeType, logical_int64, logical_string};
 use datafusion_common::utils::map_dictionary_values;
 use datafusion_common::{Result, exec_err};
 use datafusion_expr::{
@@ -73,9 +71,10 @@ impl SubstrFunc {
     pub fn new() -> Self {
         let string = Coercion::new_exact(TypeSignatureClass::Native(logical_string()))
             .with_encoding_preservation(EncodingPreservation::dictionary());
+        // Accept all integer types but cast them to i64
         let int64 = Coercion::new_implicit(
             TypeSignatureClass::Native(logical_int64()),
-            vec![TypeSignatureClass::Native(logical_int32())],
+            vec![TypeSignatureClass::Integer],
             NativeType::Int64,
         );
         Self {

@@ -471,12 +471,16 @@ git fetch apache && git checkout -b sync_change_log apache/main
 ```
 
 - Cherry-pick or patch the changelog updates from step 6
-- Update the crate version in the user-facing examples (such as
-  `docs/source/download.md`) to the newly released version, for example `56.0.0`:
+- If the release is the newest DataFusion release, update the crate version in
+  the user-facing examples and the release links on the download page
+  (`docs/source/download.md`) to it, for example `56.0.0`:
 
   ```shell
   python3 dev/update_datafusion_versions.py --user-facing-docs-only 56.0.0
   ```
+
+  The download page also lists the latest release of each subproject without
+  its own download page. Each subproject's release guide updates its entry.
 
 - Commit changes, `git commit -a -m 'Sync changelog and docs for 56.0.0 to main'`
 - Push to `origin/sync_change_log`
