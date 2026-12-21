@@ -8190,6 +8190,35 @@ async fn test_with_array_column_explain_analyze_metrics() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_with_array_column_keeps_input_ordering() -> Result<()> {
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let df = dataframe!("id" => [3, 1, 2])?
+        .sort(vec![col("id").sort(true, true)])?
+        .with_array_column("tag", tag)?
+        .sort(vec![col("id").sort(true, true)])?;
+
+    // Rows leave `AddColumnExec` in the order of the first sort, so the
+    // second sort is not needed.
+    let plan = df.clone().create_physical_plan().await?;
+    let displayed = displayable(plan.as_ref()).indent(true).to_string();
+    assert_eq!(displayed.matches("SortExec").count(), 1, "{displayed}");
+
+    assert_batches_eq!(
+        &[
+            "+----+-----+",
+            "| id | tag |",
+            "+----+-----+",
+            "| 1  | 10  |",
+            "| 2  | 20  |",
+            "| 3  | 30  |",
+            "+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_with_array_column_across_batch_boundaries() -> Result<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(7));
     let df = ctx

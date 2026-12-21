@@ -11,7 +11,10 @@ use crate::datasource::{TableProvider, provider_as_source, source_as_provider};
 use crate::error::Result;
 use crate::execution::context::{SessionState, TaskContext};
 use crate::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Projection, TableType};
-use crate::physical_expr::EquivalenceProperties;
+use crate::physical_expr::{
+    EquivalenceProperties, equivalence::ProjectionMapping,
+    expressions::Column as PhysicalColumn, projection::ProjectionTargets,
+};
 use crate::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     ExecutionPlanProperties, Partitioning, PhysicalExpr, PlanProperties,
@@ -473,7 +476,7 @@ impl AddColumnExec {
         schema: SchemaRef,
     ) -> Self {
         Self {
-            cache: Arc::new(Self::compute_properties(schema, input.as_ref())),
+            cache: Arc::new(Self::compute_properties(schema, input.as_ref(), &sources)),
             input,
             columns: columns.into(),
             sources: sources.into(),
@@ -484,9 +487,38 @@ impl AddColumnExec {
     fn compute_properties(
         schema: SchemaRef,
         input: &dyn ExecutionPlan,
+        sources: &[Source],
     ) -> PlanProperties {
+        // A single input partition keeps its row order, so its ordering still
+        // holds for the output. Several partitions are read one after another,
+        // so their combined output has no known ordering.
+        let eq_properties = if input.output_partitioning().partition_count() == 1 {
+            let input_schema = input.schema();
+            let mapping: ProjectionMapping = sources
+                .iter()
+                .enumerate()
+                .filter_map(|(output_index, source)| {
+                    let Source::Input(input_index) = source else {
+                        return None;
+                    };
+                    let source: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(
+                        input_schema.field(*input_index).name(),
+                        *input_index,
+                    ));
+                    let target: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(
+                        schema.field(output_index).name(),
+                        output_index,
+                    ));
+                    let targets = ProjectionTargets::from(vec![(target, output_index)]);
+                    Some((source, targets))
+                })
+                .collect();
+            input.equivalence_properties().project(&mapping, schema)
+        } else {
+            EquivalenceProperties::new(schema)
+        };
         PlanProperties::new(
-            EquivalenceProperties::new(schema),
+            eq_properties,
             Partitioning::UnknownPartitioning(1),
             input.pipeline_behavior(),
             input.boundedness(),
