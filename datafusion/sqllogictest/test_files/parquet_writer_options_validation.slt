@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Parquet writer options that the parquet crate cannot accept are reported as
+# configuration errors when writing, instead of panicking or hanging.
+
+statement ok
+CREATE TABLE source_table(id INT, name VARCHAR) AS VALUES (1, 'one'), (2, 'two');
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: write_batch_size must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.write_batch_size' 0);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: max_row_group_size must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.max_row_group_size' 0);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: data_page_row_count_limit must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.data_page_row_count_limit' 0);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: column_index_truncate_length must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.column_index_truncate_length' 0);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: statistics_truncate_length must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.statistics_truncate_length' 0);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: bloom_filter_fpp must be between 0 and 1 \(exclusive\), got 1\.5
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.bloom_filter_fpp' 1.5);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: bloom_filter_fpp must be between 0 and 1 \(exclusive\), got 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.bloom_filter_fpp' 0);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: bloom_filter_fpp must be between 0 and 1 \(exclusive\), got NaN
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.bloom_filter_fpp' 'NaN');
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: bloom_filter_fpp for column name must be between 0 and 1 \(exclusive\), got 1
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS ('format.bloom_filter_fpp::name' 1);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: content_defined_chunking\.min_chunk_size must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS (
+  'format.content_defined_chunking.enabled' true,
+  'format.content_defined_chunking.min_chunk_size' 0
+);
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: content_defined_chunking\.max_chunk_size \(1024\) must be greater than content_defined_chunking\.min_chunk_size \(1024\)
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet'
+OPTIONS (
+  'format.content_defined_chunking.enabled' true,
+  'format.content_defined_chunking.min_chunk_size' 1024,
+  'format.content_defined_chunking.max_chunk_size' 1024
+);
+
+# Chunk sizes are not checked while content-defined chunking is disabled,
+# because they are not passed to the writer.
+query I
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/cdc_disabled.parquet'
+OPTIONS ('format.content_defined_chunking.min_chunk_size' 0);
+----
+2
+
+# Values set through the session config are checked the same way.
+statement ok
+SET datafusion.execution.parquet.max_row_group_size = 0;
+
+statement error DataFusion error: Invalid or Unsupported Configuration: Invalid parquet writer option: max_row_group_size must be greater than 0
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/out.parquet';
+
+statement ok
+RESET datafusion.execution.parquet.max_row_group_size;
+
+# A valid fpp still writes.
+query I
+COPY source_table TO 'test_files/scratch/parquet_writer_options_validation/valid_fpp.parquet'
+OPTIONS ('format.bloom_filter_on_write' true, 'format.bloom_filter_fpp' 0.01);
+----
+2
+
+statement ok
+DROP TABLE source_table;
