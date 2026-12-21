@@ -21,8 +21,8 @@ Queries with a locking clause (`FOR UPDATE`, `FOR SHARE`), a `FOR JSON`,
 `FORMAT` clause used to plan and run with the clause silently dropped: no
 locks were taken, and the result did not have the requested shape or
 settings. These queries now fail at planning time with a not-implemented
-error instead. Remove the clause to keep the previous results; note that
-the previous results never had the clause's effect.
+error instead ([#28569]). Remove the clause to keep the previous results;
+note that the previous results never had the clause's effect.
 
 ```sql
 -- Before: ran as a plain SELECT, taking no locks
@@ -31,6 +31,8 @@ SELECT * FROM t FOR UPDATE;
 -- After: planning error; remove the clause
 SELECT * FROM t;
 ```
+
+[#28569]: https://github.com/apache/datafusion/pull/28569
 
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
