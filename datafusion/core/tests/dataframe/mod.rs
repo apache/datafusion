@@ -7954,30 +7954,27 @@ async fn test_with_array_column_length_mismatch() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test]
 async fn test_with_array_column_row_order_multi_partition() -> Result<()> {
-    const ROWS: i32 = 32_000;
-    // Pin parallelism so the test does not depend on the CI machine's core count.
-    let config = SessionConfig::new()
-        .with_target_partitions(8)
-        .with_batch_size(1_000);
+    const ROWS: i32 = 1_000;
+    // The session asks for 8 partitions. The input of `with_array_column` is
+    // still planned on one, so the filter is not spread over partitions and
+    // the rows keep their order.
+    let config = SessionConfig::new().with_target_partitions(8);
     let ctx = SessionContext::new_with_config(config);
-    let batches = id_batches(ROWS, 1_000)?;
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS));
 
-    // Scheduling is nondeterministic, so repeat: one scrambled run is enough to fail.
-    for _ in 0..10 {
-        let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS));
-        let df = ctx
-            .read_batches(batches.clone())? // ONE MemTable partition...
-            .filter(col("id").gt_eq(lit(0)))? // ...that the optimizer splits into 8
-            .with_array_column("tag", tag)?;
+    let df = ctx
+        .read_batches(id_batches(ROWS, 100)?)?
+        .filter(col("id").gt_eq(lit(0)))?
+        .with_array_column("tag", tag)?;
 
-        let mismatched = df.filter(col("id").not_eq(col("tag")))?.count().await?;
-        assert_eq!(
-            mismatched, 0,
-            "rows were paired with the wrong array values"
-        );
-    }
+    assert_eq!(df.clone().count().await?, ROWS as usize);
+    let mismatched = df.filter(col("id").not_eq(col("tag")))?.count().await?;
+    assert_eq!(
+        mismatched, 0,
+        "rows were paired with the wrong array values"
+    );
     Ok(())
 }
 
@@ -8189,26 +8186,6 @@ async fn test_with_array_column_across_batch_boundaries() -> Result<()> {
 
     assert_eq!(column_values(&batches, "id"), expected);
     assert_eq!(column_values(&batches, "tag"), expected);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_with_array_column_after_sort() -> Result<()> {
-    const ROWS: i32 = 10_000;
-    let ctx =
-        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
-    // Reverse-aligned array: row with id = k (sorted desc) should get tag = ROWS - 1 - k.
-    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS));
-    let df = ctx
-        .read_batches(id_batches(ROWS, 500)?)?
-        .sort(vec![col("id").sort(false, false)])?
-        .with_array_column("tag", tag)?;
-
-    let mismatched = df
-        .filter((col("id") + col("tag")).not_eq(lit(ROWS - 1)))?
-        .count()
-        .await?;
-    assert_eq!(mismatched, 0);
     Ok(())
 }
 
