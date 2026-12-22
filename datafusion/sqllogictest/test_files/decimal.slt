@@ -1518,9 +1518,17 @@ SELECT (1234567.89, 1) IN (SELECT price, 1 FROM prices);
 ----
 true
 
-# The shortest representation of 2^60 is `1152921504606847000`
+# From 16 significant digits, the shortest representation can differ from the
+# number written in the query, and the literal is cast: the shortest
+# representation of 2^60 is `1152921504606847000`, and that of
+# `999999999999999.875` is `999999999999999.9`
 query B
 SELECT arrow_cast(1152921504606846976, 'Decimal128(38, 0)') = 1152921504606846976.0;
+----
+true
+
+query B
+SELECT arrow_cast('999999999999999.900', 'Decimal128(18, 3)') > 999999999999999.875;
 ----
 true
 
@@ -1549,8 +1557,8 @@ RESET datafusion.explain.logical_plan_only;
 statement ok
 DROP TABLE prices;
 
-# A float column cast to the common decimal type is compared with the float
-# literals cast the same way
+# A float cast to the common decimal type is compared with the float literals
+# cast the same way
 statement ok
 CREATE TABLE mixed(f DOUBLE, d DECIMAL(10, 2)) AS VALUES (1234567.89, 1234567.89);
 
@@ -1569,14 +1577,13 @@ SELECT CASE f WHEN 1234567.89 THEN 'match' WHEN d THEN 'd' ELSE 'no match' END F
 ----
 match
 
-query B
-SELECT 1234567.89 IN (f, 1234567.89) FROM mixed;
-----
-true
-
-# The list elements are compared only with `d`, not with `f`
 query R
-SELECT d FROM mixed WHERE d IN (1234567.89, f);
+SELECT f FROM mixed WHERE arrow_cast(f, 'Dictionary(Int32, Float64)') IN (1234567.89, d);
+----
+1234567.89
+
+query R
+SELECT f FROM mixed WHERE CASE WHEN f > 0 THEN f ELSE d END = 1234567.89;
 ----
 1234567.89
 
