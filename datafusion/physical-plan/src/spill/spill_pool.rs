@@ -227,23 +227,14 @@ impl SpillPoolSink {
         let mut file_shared = write_file.lock();
 
         // Append the batch
-        let mut wrote_batch = false;
-        let write_result = if let Some(ref mut writer) = file_shared.writer {
-            wrote_batch = true;
-            writer.append_batch(batch).and_then(|_| writer.flush())
-        } else {
-            Ok(())
-        };
-
-        if let Err(err) = write_result {
-            // Finalize the failed file immediately instead of returning it to
-            // `open_write_files`, otherwise `SpillPoolSink::drop` misses it and
-            // `SpillPoolReader` hangs forever waiting for `writer_finished`.
-            let _ = finish_active_file(&mut file_shared);
-            return Err(err);
-        }
-
-        if wrote_batch {
+        if let Some(writer) = &mut file_shared.writer {
+            if let Err(err) = writer.append_batch(batch).and_then(|_| writer.flush()) {
+                // Finalize the failed file immediately instead of returning it to
+                // `open_write_files`, otherwise `SpillPoolSink::drop` misses it and
+                // `SpillPoolReader` hangs forever waiting for `writer_finished`.
+                let _ = finish_active_file(&mut file_shared);
+                return Err(err);
+            }
             file_shared.batches_written += 1;
             file_shared.estimated_size += batch_size;
         }
@@ -2211,7 +2202,14 @@ mod tests {
         let first = reader.next().await.expect("expected first batch")?;
         assert_eq!(first.num_rows(), 10);
 
-        let waker = futures::task::noop_waker();
+        struct FlagWaker(AtomicBool);
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(matches!(
             reader.poll_next_unpin(&mut cx),
@@ -2222,6 +2220,7 @@ mod tests {
         // finished and wake the reader so a subsequent batch from `writer2` is read.
         should_fail.store(true, Ordering::Release);
         assert!(writer1.push_batch(&create_test_batch(10, 10)).is_err());
+        assert!(woken.0.load(Ordering::Acquire));
         drop(writer1);
 
         should_fail.store(false, Ordering::Release);
