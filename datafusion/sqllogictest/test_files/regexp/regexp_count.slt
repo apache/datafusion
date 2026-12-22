@@ -388,7 +388,7 @@ NULL
 NULL
 
 #
-# Invalid patterns and flags report the reason from the regex parser
+# Patterns and flags rejected by the regex parser report its diagnostic.
 #
 
 query error DataFusion error: Execution error: Regular expression did not compile: regex parse error:
@@ -400,6 +400,7 @@ SELECT regexp_count('abc', 'a(b');
 query error DataFusion error: Execution error: Regular expression did not compile: regex parse error:
 SELECT regexp_count('abc', 'a', 1, 'z');
 
+# An unsupported global flag is rejected before regex parsing.
 query error
 SELECT regexp_count('abc', 'a', 1, 'g');
 ----

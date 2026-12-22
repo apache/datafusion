@@ -101,6 +101,7 @@ Column names are case sensitive. You can use double quotes to refer to the test.
 Valid fields are test."Column1".
 
 
+# A quoted identifier must match the stored case.
 statement error
 SELECT "column1" from test
 ----
