@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+CREATE TABLE min_max_list_view AS SELECT
+  g,
+  arrow_cast(l, 'ListView(Int64)') AS lv,
+  arrow_cast(l, 'LargeListView(Int64)') AS llv
+FROM (VALUES
+  (1, [1, 2, 3]),
+  (1, [1, 2]),
+  (1, NULL),
+  (2, [NULL, 5]),
+  (2, [4]),
+  (3, NULL)
+) AS t(g, l);
+
+query ????
+SELECT MIN(lv), MAX(lv), MIN(llv), MAX(llv) FROM min_max_list_view;
+----
+[1, 2] [NULL, 5] [1, 2] [NULL, 5]
+
+query I????
+SELECT g, MIN(lv), MAX(lv), MIN(llv), MAX(llv) FROM min_max_list_view GROUP BY g ORDER BY g;
+----
+1 [1, 2] [1, 2, 3] [1, 2] [1, 2, 3]
+2 [4] [NULL, 5] [4] [NULL, 5]
+3 NULL NULL NULL NULL
+
+statement ok
+DROP TABLE min_max_list_view;
