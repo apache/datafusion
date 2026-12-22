@@ -765,8 +765,8 @@ async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
         ])
     })
     .await?;
-    // Each cursor reserves the computed key of its batch, and the runs hand
-    // over room for it only with their first batch
+    // The merge reserves the computed key of each run's current batch, and the
+    // runs hand over room for it only with their first batch
     let cast_a = Arc::new(CastExpr::new(
         Arc::new(Column::new("a", 0)),
         DataType::Float64,
