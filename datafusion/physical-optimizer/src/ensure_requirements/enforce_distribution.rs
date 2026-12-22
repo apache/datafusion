@@ -128,7 +128,6 @@ pub fn adjust_input_keys_ordering(
 
     if let Some(
         exec @ HashJoinExec {
-            left,
             on,
             join_type,
             mode,
@@ -158,15 +157,19 @@ pub fn adjust_input_keys_ordering(
             PartitionMode::CollectLeft => {
                 // Push down requirements to the right side
                 requirements.children[1].data = match join_type {
-                    JoinType::Inner | JoinType::Right => shift_right_required(
-                        &requirements.data,
-                        left.schema().fields().len(),
-                    )
-                    .unwrap_or_default(),
-                    JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-                        requirements.data.clone()
-                    }
+                    JoinType::Inner
+                    | JoinType::Right
+                    | JoinType::RightSingle
+                    | JoinType::RightSemi
+                    | JoinType::RightAnti
+                    | JoinType::RightMark => requirements
+                        .data
+                        .iter()
+                        .map(|expr| exec.map_expr_to_probe(Arc::clone(expr)))
+                        .collect::<Result<Option<Vec<_>>>>()?
+                        .unwrap_or_default(),
                     JoinType::Left
+                    | JoinType::LeftSingle
                     | JoinType::LeftSemi
                     | JoinType::LeftAnti
                     | JoinType::Full

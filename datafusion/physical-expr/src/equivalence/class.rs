@@ -997,7 +997,12 @@ impl EquivalenceGroup {
         on: &[(PhysicalExprRef, PhysicalExprRef)],
     ) -> Result<Self> {
         let group = match join_type {
-            JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
+            JoinType::Inner
+            | JoinType::Left
+            | JoinType::Full
+            | JoinType::Right
+            | JoinType::LeftSingle
+            | JoinType::RightSingle => {
                 let mut result = Self::new(
                     self.iter()
                         .cloned()
@@ -1005,7 +1010,10 @@ impl EquivalenceGroup {
                             // Rows without a match on the left side are
                             // padded with NULLs, so its constants and computed
                             // equalities no longer hold.
-                            if matches!(join_type, JoinType::Right | JoinType::Full) {
+                            if matches!(
+                                join_type,
+                                JoinType::Right | JoinType::RightSingle | JoinType::Full
+                            ) {
                                 cls.null_pad();
                             }
                             cls
@@ -1020,7 +1028,9 @@ impl EquivalenceGroup {
                                     // equalities no longer hold.
                                     if matches!(
                                         join_type,
-                                        JoinType::Left | JoinType::Full
+                                        JoinType::Left
+                                            | JoinType::LeftSingle
+                                            | JoinType::Full
                                     ) {
                                         cls.null_pad();
                                     }

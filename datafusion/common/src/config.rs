@@ -1003,7 +1003,7 @@ config_namespace! {
         /// disabled for left-emitting multi-partition joins, which instead fail
         /// with a resource-exhaustion error under memory pressure rather than
         /// deadlocking. Single-partition and non-left-emitting joins are
-        /// unaffected and always keep the fallback.
+        /// unaffected.
         pub enable_nlj_coordinated_fallback: bool, default = true
 
         /// Number of files to read in parallel when inferring schema and statistics

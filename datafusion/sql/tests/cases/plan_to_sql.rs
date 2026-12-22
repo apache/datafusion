@@ -3000,6 +3000,26 @@ fn test_unparse_left_semi_join() -> Result<()> {
 }
 
 #[test]
+fn test_unparse_single_join() -> Result<()> {
+    use datafusion_expr::JoinType;
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+        let plan = table_scan(Some("l"), &schema, None)?
+            .join(
+                table_scan(Some("r"), &schema, None)?.build()?,
+                join_type,
+                (vec!["id"], vec!["id"]),
+                None,
+            )?
+            .build()?;
+        let err = plan_to_sql(&plan).unwrap_err();
+        assert!(err.to_string().contains(&join_type.to_string()), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_unparse_left_mark_join() -> Result<()> {
     // select t1.d from t1 where t1.d < 0 OR exists (select 1 from t2 where t1.c = t2.c)
     let schema = Schema::new(vec![

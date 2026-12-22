@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! State machine implementation for the regular hash join execution path. (Inner/
-//! Left/Right/Full join types are regular joins.)
+//! State machine for [regular hash joins](super).
 //!
 //! HashJoinExec is getting incrementally migrated to separate streams; see the issue
 //! for details:
@@ -26,7 +25,7 @@ use crate::joins::utils::BuildProbeJoinMetrics;
 use crate::metrics::BaselineMetrics;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
-/// Implementation for regular (Inner/Left/Right/Full) hash joins.
+/// Implementation for regular hash joins.
 ///
 /// See the [`super`] documentation for the high-level architecture.
 /// [`Self::into_stream`] is the entry point for execution.

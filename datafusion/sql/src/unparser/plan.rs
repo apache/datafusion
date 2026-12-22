@@ -1627,6 +1627,8 @@ impl Unparser<'_> {
                     JoinType::Inner
                     | JoinType::Left
                     | JoinType::Right
+                    | JoinType::LeftSingle
+                    | JoinType::RightSingle
                     | JoinType::Full => {
                         let Ok(Some(relation)) = right_relation.build() else {
                             return internal_err!("Failed to build right relation");
@@ -2796,6 +2798,11 @@ impl Unparser<'_> {
             JoinType::Left => ast::JoinOperator::LeftOuter(constraint),
             JoinType::Right => ast::JoinOperator::RightOuter(constraint),
             JoinType::Full => ast::JoinOperator::FullOuter(constraint),
+            JoinType::LeftSingle | JoinType::RightSingle => {
+                return not_impl_err!(
+                    "Cannot express the {join_type} cardinality check in SQL"
+                );
+            }
             JoinType::LeftAnti => ast::JoinOperator::LeftAnti(constraint),
             JoinType::LeftSemi => ast::JoinOperator::LeftSemi(constraint),
             JoinType::RightAnti => ast::JoinOperator::RightAnti(constraint),

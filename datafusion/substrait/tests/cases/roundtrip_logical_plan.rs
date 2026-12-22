@@ -1007,6 +1007,136 @@ async fn roundtrip_cross_join() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_single_join() -> Result<()> {
+    use datafusion::common::{JoinType, NullEquality};
+
+    let ctx = create_context().await?;
+    for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+        let left = ctx.table("data").await?.into_unoptimized_plan();
+        let right = ctx.table("data2").await?.into_unoptimized_plan();
+        let plan = LogicalPlanBuilder::from(left)
+            .join_detailed(
+                right,
+                join_type,
+                (vec!["data.a"], vec!["data2.a"]),
+                Some(col("data.e").gt(col("data2.e"))),
+                NullEquality::NullEqualsNull,
+            )?
+            .build()?;
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        let restored = from_substrait_plan(&ctx.state(), &proto).await?;
+        assert_eq!(restored, plan);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_single_join_volatile_conditions() -> Result<()> {
+    use datafusion::arrow::array::{BooleanArray, record_batch};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().optimizer.filter_null_join_keys = true;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_batch(
+        "orders",
+        record_batch!(
+            ("item", Int32, [None, Some(2)]),
+            ("enabled", Boolean, [true, true])
+        )?,
+    )?;
+    ctx.register_batch("prices", record_batch!(("sku", Int32, [2]))?)?;
+    ctx.register_batch(
+        "old_prices",
+        record_batch!(("sku", Int32, [None, Some(2)]))?,
+    )?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let alternate = create_udf(
+        "alternate",
+        vec![DataType::Int32],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let len = ColumnarValue::values_to_arrays(args)?[0].len();
+            let start = counter.fetch_add(len, Ordering::Relaxed);
+            let result = BooleanArray::from_iter(
+                (start..start + len).map(|i| Some(i.is_multiple_of(2))),
+            );
+            Ok(ColumnarValue::Array(Arc::new(result)))
+        }),
+    );
+    ctx.register_udf(alternate.clone());
+    let orders = ctx.table("orders").await?.into_unoptimized_plan();
+    let prices = ctx.table("prices").await?.into_unoptimized_plan();
+    let old_prices = ctx.table("old_prices").await?.alias("prices")?;
+    let old_prices = old_prices.into_unoptimized_plan();
+    let same_item = col("item").eq(col("sku"));
+    let eligible = alternate.call(vec![col("prices.sku")]);
+    // The same expression can run on one price, one matching pair or both pairs.
+    for (keys, filter, expected) in [
+        ((vec![col("enabled")], vec![eligible.clone()]), None, (1, 0)),
+        (
+            (vec![col("enabled")], vec![eligible.clone()]),
+            Some(col("sku").eq(lit(1i32))),
+            (1, 2),
+        ),
+        // Dropping the NULL price first would skip a call.
+        (
+            (
+                vec![col("enabled"), col("item")],
+                vec![eligible.clone(), col("sku")],
+            ),
+            None,
+            (2, 2),
+        ),
+        (
+            (
+                vec![col("enabled").alias("k")],
+                vec![eligible.clone().alias("k")],
+            ),
+            None,
+            (1, 0),
+        ),
+        (
+            (vec![col("item")], vec![col("sku")]),
+            Some(eligible.clone()),
+            (1, 1),
+        ),
+        (
+            (vec![], vec![]),
+            Some(eligible.clone().and(same_item.clone())),
+            (2, 2),
+        ),
+        ((vec![], vec![]), Some(same_item.and(eligible)), (2, 2)),
+    ] {
+        let key_count = keys.0.len();
+        let prices = if key_count == 2 { &old_prices } else { &prices };
+        calls.store(0, Ordering::Relaxed);
+        let plan = LogicalPlanBuilder::from(orders.clone())
+            .join_with_expr_keys(prices.clone(), JoinType::LeftSingle, keys, filter)?
+            .build()?;
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        let restored = from_substrait_plan(&ctx.state(), &proto).await?;
+        let joined = match &restored {
+            LogicalPlan::Projection(p) => p.input.as_ref(),
+            other => other,
+        };
+        let LogicalPlan::Join(join) = joined else {
+            panic!("expected a single join, got {joined}");
+        };
+        assert_eq!(join.on.len(), key_count, "{}", restored.display_indent());
+        let result = DataFrame::new(ctx.state(), restored)
+            .select(vec![col("sku")])?
+            .collect()
+            .await?;
+        let misses: usize = result.iter().map(|b| b.column(0).null_count()).sum();
+        assert_eq!((calls.load(Ordering::Relaxed), misses), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_inner_join() -> Result<()> {
     roundtrip("SELECT data.a FROM data JOIN data2 ON data.a = data2.a").await
 }

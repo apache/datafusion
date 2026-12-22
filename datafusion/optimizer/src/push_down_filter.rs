@@ -67,7 +67,7 @@ use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
-    is_restrict_null_predicate, schema_columns,
+    is_restrict_null_predicate, schema_columns, single_join_has_non_repeatable_condition,
 };
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::ExpressionPlacement;
@@ -161,49 +161,6 @@ use datafusion_expr::ExpressionPlacement;
 /// filter's expression taking into account that projection.
 #[derive(Default, Debug)]
 pub struct PushDownFilter {}
-
-/// For a given JOIN type, determine whether each input of the join is preserved
-/// for post-join (`WHERE` clause) filters.
-///
-/// It is only correct to push filters below a join for preserved inputs.
-///
-/// # Return Value
-/// A tuple of booleans - (left_preserved, right_preserved).
-///
-/// # "Preserved" input definition
-///
-/// We say a join side is preserved if the join returns all or a subset of the rows from
-/// the relevant side, such that each row of the output table directly maps to a row of
-/// the preserved input table. If a table is not preserved, it can provide extra null rows.
-/// That is, there may be rows in the output table that don't directly map to a row in the
-/// input table.
-///
-/// For example:
-///   - In an inner join, both sides are preserved, because each row of the output
-///     maps directly to a row from each side.
-///
-///   - In a left join, the left side is preserved (we can push predicates) but
-///     the right is not, because there may be rows in the output that don't
-///     directly map to a row in the right input (due to nulls filling where there
-///     is no match on the right).
-pub(crate) fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
-    match join_type {
-        JoinType::Inner => (true, true),
-        JoinType::Left => (true, false),
-        JoinType::Right => (false, true),
-        JoinType::Full => (false, false),
-        // No columns from the right side of the join can be referenced in output
-        // predicates for semi/anti joins. The right side must stay `false`:
-        // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
-        // out of a side that the join does not output.
-        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (true, false),
-        // No columns from the left side of the join can be referenced in output
-        // predicates for semi/anti joins. The left side must stay `false`:
-        // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
-        // out of a side that the join does not output.
-        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => (false, true),
-    }
-}
 
 /// See [`JoinType::on_lr_is_preserved`] for details.
 pub(crate) fn on_lr_is_preserved(join_type: JoinType) -> (bool, bool) {
@@ -422,7 +379,8 @@ fn push_down_all_join(
 ) -> Result<Transformed<LogicalPlan>> {
     let is_inner_join = join.join_type == JoinType::Inner;
     // Get pushable predicates from current optimizer state
-    let (left_preserved, mut right_preserved) = lr_is_preserved(join.join_type);
+    let (push_post_join_left, mut push_post_join_right) =
+        join.join_type.post_join_filter_pushdown();
     let (on_left_preserved, mut on_right_preserved) = on_lr_is_preserved(join.join_type);
 
     // Null-aware joins (e.g. `NOT IN` with a nullable subquery) implement SQL
@@ -434,11 +392,11 @@ fn push_down_all_join(
     //
     // `on_right_preserved` is what actually matters here: it is what lets a
     // right-only join filter — the shape `<constant> NOT IN (<subquery>)`
-    // produces — reach the subquery. `right_preserved` is already false for
+    // produces — reach the subquery. `push_post_join_right` is already false for
     // every join type that can carry `null_aware` today, so clearing it is
     // defence in depth.
     if join.null_aware {
-        right_preserved = false;
+        push_post_join_right = false;
         on_right_preserved = false;
     }
 
@@ -458,9 +416,9 @@ fn push_down_all_join(
     let mut join_conditions = vec![];
     let mut checker = ColumnChecker::new(left_schema, right_schema);
     for predicate in predicates {
-        if left_preserved && checker.is_left_only(&predicate) {
+        if push_post_join_left && checker.is_left_only(&predicate) {
             left_push.push(predicate);
-        } else if right_preserved && checker.is_right_only(&predicate) {
+        } else if push_post_join_right && checker.is_right_only(&predicate) {
             right_push.push(predicate);
         } else if is_inner_join && can_evaluate_as_join_condition(&predicate)? {
             // Here we do not differ it is eq or non-eq predicate, ExtractEquijoinPredicate will extract the eq predicate
@@ -493,7 +451,7 @@ fn push_down_all_join(
 
     // Extract from OR clause, generate new predicates for both side of join if possible.
     // We only track the unpushable predicates above.
-    if left_preserved {
+    if push_post_join_left {
         left_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &left_schema_columns,
@@ -503,7 +461,7 @@ fn push_down_all_join(
             &left_schema_columns,
         ));
     }
-    if right_preserved {
+    if push_post_join_right {
         right_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &right_schema_columns,
@@ -561,6 +519,13 @@ fn push_down_join(
     mut join: Join,
     parent_predicate: Option<Expr>,
 ) -> Result<Transformed<LogicalPlan>> {
+    if single_join_has_non_repeatable_condition(&join) {
+        return Ok(Transformed::no(with_filters(
+            parent_predicate.into_iter().collect(),
+            LogicalPlan::Join(join),
+        )));
+    }
+
     // Split the parent predicate into individual conjunctive parts.
     let predicates = parent_predicate.map_or_else(Vec::new, split_conjunction_owned);
 
@@ -635,11 +600,13 @@ fn infer_join_predicates(
 
     let mut inferred_predicates = InferredPredicates::new(join_type);
 
-    infer_join_predicates_from_predicates(
-        &join_col_keys,
-        predicates,
-        &mut inferred_predicates,
-    )?;
+    if !join_type.is_single() {
+        infer_join_predicates_from_predicates(
+            &join_col_keys,
+            predicates,
+            &mut inferred_predicates,
+        )?;
+    }
 
     infer_join_predicates_from_on_filters(
         &join_col_keys,
@@ -737,20 +704,22 @@ fn infer_join_predicates_from_on_filters(
             on_filters,
             inferred_predicates,
         ),
-        JoinType::Left | JoinType::LeftSemi | JoinType::LeftMark => {
-            infer_join_predicates_impl::<true, false>(
-                join_col_keys,
-                on_filters,
-                inferred_predicates,
-            )
-        }
-        JoinType::Right | JoinType::RightSemi | JoinType::RightMark => {
-            infer_join_predicates_impl::<false, true>(
-                join_col_keys,
-                on_filters,
-                inferred_predicates,
-            )
-        }
+        JoinType::Left
+        | JoinType::LeftSingle
+        | JoinType::LeftSemi
+        | JoinType::LeftMark => infer_join_predicates_impl::<true, false>(
+            join_col_keys,
+            on_filters,
+            inferred_predicates,
+        ),
+        JoinType::Right
+        | JoinType::RightSingle
+        | JoinType::RightSemi
+        | JoinType::RightMark => infer_join_predicates_impl::<false, true>(
+            join_col_keys,
+            on_filters,
+            inferred_predicates,
+        ),
     }
 }
 
@@ -3063,6 +3032,23 @@ mod tests {
             TableScan: test2
         "
         )
+    }
+
+    #[test]
+    fn single_join_keeps_post_join_filters() -> Result<()> {
+        for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+            let plan = LogicalPlanBuilder::from(test_table_scan_with_name("l")?)
+                .join(
+                    test_table_scan_with_name("r")?,
+                    join_type,
+                    (vec!["l.a"], vec!["r.a"]),
+                    None,
+                )?
+                .filter(col("l.a").gt(lit(1u32)).and(col("r.b").gt(lit(0u32))))?
+                .build()?;
+            assert_plan_not_transformed!(plan);
+        }
+        Ok(())
     }
 
     /// post-join predicates with columns from one side of a join are pushed only to that side

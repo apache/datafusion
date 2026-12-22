@@ -23,9 +23,10 @@ use crate::{DataFusionError, Result};
 ///
 /// The output schema includes schema-level metadata from both inputs, even when
 /// only one input contributes fields. If a key appears in both schemas, the
-/// left input's value takes precedence except for when the right input's value
-/// takes precedence: [`Right`](Self::Right), [`RightSemi`](Self::RightSemi),
-/// [`RightAnti`](Self::RightAnti), and [`RightMark`](Self::RightMark)
+/// right input's value takes precedence for [`Right`](Self::Right),
+/// [`RightSemi`](Self::RightSemi), [`RightAnti`](Self::RightAnti),
+/// [`RightMark`](Self::RightMark), and [`RightSingle`](Self::RightSingle).
+/// All other joins use the left input's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum JoinType {
     /// Inner Join - Returns only rows where there is a matching value in both tables based on the join condition.
@@ -101,16 +102,54 @@ pub enum JoinType {
     /// Output schema: all right fields unchanged, followed by a
     /// nullable Boolean field named `mark`.
     RightMark,
+    /// Returns one row for each left row. If no right row satisfies the full
+    /// join condition, the right fields are NULL. A second match raises a
+    /// scalar subquery cardinality error, even if both matches are identical.
+    ///
+    /// Output fields have the same order and nullability as for [`Self::Left`].
+    /// Unique keys from the left input remain unique.
+    LeftSingle,
+    /// Like [`Self::LeftSingle`], but returns one row for each right row and
+    /// raises an error if more than one left row matches it.
+    ///
+    /// Output fields have the same order and nullability as for [`Self::Right`].
+    /// Unique keys from the right input remain unique.
+    RightSingle,
 }
 
 impl JoinType {
+    /// Returns true if the join pads unmatched rows with NULLs, including single joins.
     pub fn is_outer(self) -> bool {
-        self == JoinType::Left || self == JoinType::Right || self == JoinType::Full
+        matches!(self, Self::Left | Self::Right | Self::Full) || self.is_single()
     }
 
-    /// Returns the `JoinType` if the (2) inputs were swapped
+    /// Returns true if the join raises an error on a second match for a preserved row.
     ///
-    /// Panics if [`Self::supports_swap`] returns false
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_single(self) -> bool {
+        matches!(self, Self::LeftSingle | Self::RightSingle)
+    }
+
+    /// Whether the unprojected schema contains the left fields followed by
+    /// the right fields. Semi, anti and mark joins only expose one input.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn outputs_both_sides(self) -> bool {
+        self == Self::Inner || self.is_outer()
+    }
+
+    /// The equivalent join type with the inputs swapped. For instance,
+    /// a left single join becomes a right single join over the same rows.
     pub fn swap(&self) -> JoinType {
         match self {
             JoinType::Inner => JoinType::Inner,
@@ -123,29 +162,49 @@ impl JoinType {
             JoinType::RightAnti => JoinType::LeftAnti,
             JoinType::LeftMark => JoinType::RightMark,
             JoinType::RightMark => JoinType::LeftMark,
+            JoinType::LeftSingle => JoinType::RightSingle,
+            JoinType::RightSingle => JoinType::LeftSingle,
         }
     }
 
-    /// Whether each side of the join is preserved for ON-clause filter pushdown.
+    /// Whether the join type allows moving a filter on one input's columns
+    /// between that input and the join output, as `(left, right)`. The caller
+    /// must still check the predicate and any null-aware join semantics.
     ///
-    /// It is only correct to push ON-clause filters below a join for preserved
-    /// inputs.
+    /// Moving a filter across an outer join can change which rows get NULLs.
+    /// Semi, anti and mark joins expose columns from only one input. A single
+    /// join also has to check for a second match, even for a row the filter drops.
     ///
-    /// # "Preserved" input definition
+    /// # Public Only for Internal Use:
     ///
-    /// A join side is preserved if the join returns all or a subset of the rows
-    /// from that side, such that each output row directly maps to an input row.
-    /// If a side is not preserved, the join can produce extra null rows that
-    /// don't map to any input row.
+    /// This is not a public API and is for internal use only; see [API policy] for details.
     ///
-    /// # Return Value
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn post_join_filter_pushdown(self) -> (bool, bool) {
+        match self {
+            Self::Inner => (true, true),
+            Self::Left | Self::LeftSemi | Self::LeftAnti | Self::LeftMark => {
+                (true, false)
+            }
+            Self::Right | Self::RightSemi | Self::RightAnti | Self::RightMark => {
+                (false, true)
+            }
+            Self::Full | Self::LeftSingle | Self::RightSingle => (false, false),
+        }
+    }
+
+    /// Which inputs can accept a filter from the `ON` clause, as `(left, right)`.
+    /// The caller must still check the predicate and any null-aware join semantics.
     ///
-    /// A tuple of booleans - (left_preserved, right_preserved).
+    /// For example, a left single join must emit every left row. A condition on
+    /// the right input alone can filter candidates before the join checks for a
+    /// second match. A condition on the left alone must still allow unmatched rows.
     pub fn on_lr_is_preserved(&self) -> (bool, bool) {
         match self {
             JoinType::Inner => (true, true),
-            JoinType::Left => (false, true),
-            JoinType::Right => (true, false),
+            JoinType::Left | JoinType::LeftSingle => (false, true),
+            JoinType::Right | JoinType::RightSingle => (true, false),
             JoinType::Full => (false, false),
             JoinType::LeftSemi | JoinType::RightSemi => (true, true),
             JoinType::LeftAnti => (false, true),
@@ -156,6 +215,10 @@ impl JoinType {
     }
 
     /// Does the join type support swapping inputs?
+    ///
+    /// Single joins do not. The planner swaps a left single join once, to put its
+    /// preserved rows on the probe side, where one partition sees every match.
+    /// They have to stay there.
     pub fn supports_swap(&self) -> bool {
         matches!(
             self,
@@ -182,6 +245,7 @@ impl JoinType {
                 | JoinType::LeftSemi
                 | JoinType::LeftAnti
                 | JoinType::LeftMark
+                | JoinType::LeftSingle
                 | JoinType::RightSemi
         )
     }
@@ -218,6 +282,8 @@ impl Display for JoinType {
             JoinType::RightAnti => "RightAnti",
             JoinType::LeftMark => "LeftMark",
             JoinType::RightMark => "RightMark",
+            JoinType::LeftSingle => "LeftSingle",
+            JoinType::RightSingle => "RightSingle",
         };
         write!(f, "{join_type}")
     }
@@ -239,6 +305,8 @@ impl FromStr for JoinType {
             "RIGHTANTI" => Ok(JoinType::RightAnti),
             "LEFTMARK" => Ok(JoinType::LeftMark),
             "RIGHTMARK" => Ok(JoinType::RightMark),
+            "LEFTSINGLE" => Ok(JoinType::LeftSingle),
+            "RIGHTSINGLE" => Ok(JoinType::RightSingle),
             _ => _not_impl_err!("The join type {s} does not exist or is not implemented"),
         }
     }

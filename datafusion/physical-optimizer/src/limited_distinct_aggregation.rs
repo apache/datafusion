@@ -18,6 +18,7 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 
 use crate::PhysicalOptimizerRule;
+use crate::utils::SingleJoinChecks;
 
 /// Pushes a soft limit into unordered DISTINCT aggregations. For
 /// `SELECT DISTINCT a FROM t LIMIT 10`, any ten distinct values are sufficient:
@@ -28,6 +29,9 @@ use crate::PhysicalOptimizerRule;
 /// Each partial stage can also stop after finding ten distinct keys: those keys
 /// remain distinct in the final stage, even if other partitions contribute
 /// duplicates.
+///
+/// An input with a single join still needs to check later rows for multiple
+/// matches, even when those rows cannot introduce another group.
 ///
 /// Before:
 ///
@@ -81,6 +85,7 @@ impl LimitedDistinctAggregation {
     /// Rewrite a limit and its immediately adjacent final/partial aggregate pair.
     fn transform_limit(
         plan: Arc<dyn ExecutionPlan>,
+        checks: &SingleJoinChecks,
     ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
         // Step 1: Identify the plan shape,
         //
@@ -128,6 +133,9 @@ impl LimitedDistinctAggregation {
         if !final_agg.transformed && !partial_agg.transformed {
             return Ok(Transformed::no(plan));
         }
+        if checks.in_plan(partial_agg.data.input())? {
+            return Ok(Transformed::no(plan));
+        }
 
         let input = Arc::new(final_agg.data).replace_children(
             vec![Arc::new(partial_agg.data)],
@@ -154,7 +162,12 @@ impl PhysicalOptimizerRule for LimitedDistinctAggregation {
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if config.optimizer.enable_distinct_aggregation_soft_limit {
-            plan.transform_down(Self::transform_limit).data()
+            let mut checks = SingleJoinChecks::default();
+            plan.transform_down(|plan| {
+                checks.register_cte(&plan)?;
+                Self::transform_limit(plan, &checks)
+            })
+            .data()
         } else {
             Ok(plan)
         }

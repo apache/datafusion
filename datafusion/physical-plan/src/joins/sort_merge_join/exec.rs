@@ -214,6 +214,10 @@ impl SortMergeJoinExec {
         sort_options: Vec<SortOptions>,
         null_equality: NullEquality,
     ) -> Result<Self> {
+        if join_type.is_single() {
+            return plan_err!("SortMergeJoinExec does not support {join_type}");
+        }
+
         let left_schema = left.schema();
         let right_schema = right.schema();
 
@@ -313,11 +317,13 @@ impl SortMergeJoinExec {
         match join_type {
             // TODO: sort merge support for right mark (tracked here: https://github.com/apache/datafusion/issues/16226)
             JoinType::Right
+            | JoinType::RightSingle
             | JoinType::RightSemi
             | JoinType::RightAnti
             | JoinType::RightMark => JoinSide::Right,
             JoinType::Inner
             | JoinType::Left
+            | JoinType::LeftSingle
             | JoinType::Full
             | JoinType::LeftAnti
             | JoinType::LeftSemi

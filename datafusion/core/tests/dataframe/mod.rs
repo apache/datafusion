@@ -44,7 +44,7 @@ use tempfile::TempDir;
 use url::Url;
 
 use datafusion::dataframe::{DataFrame, DataFrameWriteOptions};
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{MemTable, ViewTable, provider_as_source};
 use datafusion::error::Result;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::session_state::SessionStateBuilder;
@@ -70,10 +70,10 @@ use datafusion_expr::expr::{
 use datafusion_expr::var_provider::{VarProvider, VarType};
 use datafusion_expr::{
     CreateMemoryTable, CreateView, DdlStatement, Expr, ExprFunctionExt, ExprSchemable,
-    LogicalPlan, LogicalPlanBuilder, ScalarFunctionImplementation, SortExpr, TableType,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, cast, col,
-    create_udf, exists, in_subquery, lambda, lambda_var, lit, out_ref_col, placeholder,
-    scalar_subquery, when, wildcard,
+    LogicalPlan, LogicalPlanBuilder, ScalarFunctionImplementation, SortExpr,
+    TableScanBuilder, TableType, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunctionDefinition, cast, col, create_udf, exists, in_subquery, lambda,
+    lambda_var, lit, out_ref_col, placeholder, scalar_subquery, when, wildcard,
 };
 use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -1576,6 +1576,631 @@ async fn join() -> Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[tokio::test]
+async fn single_join_predicates(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+    #[values(false, true)] equijoin: bool,
+) -> Result<()> {
+    let config = SessionConfig::new()
+        .with_target_partitions(3)
+        .set_bool("datafusion.optimizer.prefer_hash_join", false)
+        .set_bool("datafusion.optimizer.enable_piecewise_merge_join", true);
+    let ctx = SessionContext::new_with_config(config);
+    let mut orders = record_batch!(("id", Int32, [1, 1, 3]), ("cap", Int32, [8, 3, 8]))?;
+    let mut prices = record_batch!(
+        ("amount", Int32, [6, 9]),
+        ("id", Int32, [2, 2]),
+        ("sku", Utf8, ["a", "b"])
+    )?;
+    orders.schema_metadata_mut().insert("source", "orders");
+    prices.schema_metadata_mut().insert("source", "prices");
+    let orders = ctx.read_batch(orders)?.alias("o")?;
+    let prices = ctx.read_batch(prices)?.alias("p")?;
+    let (left, right) = if join_type == JoinType::LeftSingle {
+        (orders, prices)
+    } else {
+        (prices, orders)
+    };
+    let mut conditions = vec![(col("p.amount") + lit(1)).lt(col("o.cap"))];
+    if equijoin {
+        conditions.push((col("o.id") + lit(1)).eq(col("p.id")));
+    }
+    let joined = left.join_on(right, join_type, conditions)?;
+    let plan = joined.clone().create_physical_plan().await?;
+    assert_eq!(plan.schema().as_ref(), joined.schema().as_arrow());
+    assert_eq!(plan.schema().metadata()["source"], "orders");
+    let algorithm = if equijoin {
+        "HashJoinExec"
+    } else {
+        "NestedLoopJoinExec"
+    };
+    assert_contains!(
+        displayable(plan.as_ref()).indent(true).to_string(),
+        algorithm
+    );
+
+    let results = joined
+        .select(vec![col("o.id"), col("p.sku"), col("o.cap")])?
+        .collect()
+        .await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+-----+-----+",
+            "| id | sku | cap |",
+            "+----+-----+-----+",
+            "| 1  | a   | 8   |",
+            "| 1  |     | 3   |",
+            if equijoin {
+                "| 3  |     | 8   |"
+            } else {
+                "| 3  | a   | 8   |"
+            },
+            "+----+-----+-----+",
+        ],
+        &results
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_evaluates_keys_per_row_and_filters_per_pair() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().optimizer.filter_null_join_keys = true;
+    let ctx = SessionContext::new_with_config(config);
+    let orders = ctx.read_batch(record_batch!(
+        ("item", Int32, [1, 1]),
+        ("backup", Int32, [None, Some(1)])
+    )?)?;
+    let prices = ctx.read_batch(record_batch!(("sku", Int32, [1]))?)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let alternate = create_udf(
+        "alternate",
+        vec![DataType::Int32],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let len = ColumnarValue::values_to_arrays(args)?[0].len();
+            let start = counter.fetch_add(len, Ordering::Relaxed);
+            let mask = BooleanArray::from_iter(
+                (start..start + len).map(|i| Some(i.is_multiple_of(2))),
+            );
+            Ok(ColumnarValue::Array(Arc::new(mask)))
+        }),
+    );
+    let same_item = col("item").eq(col("sku"));
+    let eligible = alternate.call(vec![col("sku")]);
+    let has_backup = col("backup").is_not_null();
+    // An explicit key runs once per input row, before any residual filter.
+    // Neither an inferred IS NOT NULL nor a pushed price filter may change that.
+    let both_prices = ctx.read_batch(record_batch!(("sku", Int32, [1, 2]))?)?;
+    for (input, filter, expected) in [
+        (prices.clone(), None, (1, 0)),
+        (both_prices, Some(col("sku").eq(lit(2i32))), (2, 2)),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let plan = LogicalPlanBuilder::from(orders.logical_plan().clone())
+            .join_with_expr_keys(
+                input.into_unoptimized_plan(),
+                JoinType::LeftSingle,
+                (vec![col("item").gt(lit(0i32))], vec![eligible.clone()]),
+                filter,
+            )?
+            .build()?;
+        let result = DataFrame::new(ctx.state(), plan)
+            .select(vec![col("sku")])?
+            .collect()
+            .await?;
+        let misses: usize = result.iter().map(|b| b.column(0).null_count()).sum();
+        assert_eq!((calls.load(Ordering::Relaxed), misses), expected);
+    }
+
+    // The first pair gets true and the second gets false. An unknown equality
+    // still needs the next conjunct, whereas a false equality short-circuits.
+    for (condition, misses) in [
+        (same_item.clone().and(eligible.clone()), 1),
+        (same_item.and(alternate.call(vec![col("item")])), 1),
+        (has_backup.clone().eq(eligible.clone()), 2),
+        (eligible.clone().and(has_backup), 2),
+        (col("backup").eq(col("sku")).and(eligible), 2),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let result = orders
+            .clone()
+            .join_on(prices.clone(), JoinType::LeftSingle, [condition.clone()])?
+            .select(vec![col("sku")])?
+            .collect()
+            .await?;
+        let actual: usize = result.iter().map(|b| b.column(0).null_count()).sum();
+        assert_eq!(
+            (calls.load(Ordering::Relaxed), actual),
+            (2, misses),
+            "{condition}"
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_checks_matches_before_limit_count_and_filter(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+    #[values(false, true)] equijoin: bool,
+) -> Result<()> {
+    let ctx = SessionContext::new();
+    let orders = ctx
+        .read_batch(record_batch!(("id", Int32, [1]))?)?
+        .alias("o")?;
+    let prices = ctx
+        .read_batch(record_batch!(
+            ("id", Int32, [1, 1]),
+            ("price", Int32, [6, 9])
+        )?)?
+        .alias("p")?;
+    let (left, right) = if join_type == JoinType::LeftSingle {
+        (orders, prices)
+    } else {
+        (prices, orders)
+    };
+    let keys: &[&str] = if equijoin { &["id"] } else { &[] };
+    let joined = left.join(right, join_type, keys, keys, None)?;
+    for query in [
+        joined.clone().select(vec![lit(1)])?.limit(0, Some(1))?,
+        joined.clone().aggregate(vec![], vec![count_all()])?,
+        joined
+            .clone()
+            .aggregate(vec![], vec![count_all()])?
+            .select(vec![lit(1)])?,
+        joined.filter(col("price").eq(lit(6)))?,
+    ] {
+        let error = query.collect().await.unwrap_err();
+        assert_contains!(
+            error.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_below_an_unused_global_aggregate() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1),
+    );
+    let orders = record_batch!(("id", Int32, [1, 2]), ("text", Utf8, ["x", "y"]))?;
+    let prices = record_batch!(("item", Int32, [2, 2]))?;
+    let query = |rows, matches| {
+        ctx.read_batch(orders.slice(0, rows))?
+            .join(
+                ctx.read_batch(prices.slice(0, matches))?,
+                JoinType::LeftSingle,
+                &["id"],
+                &["item"],
+                None,
+            )?
+            .aggregate(vec![], vec![sum(cast(col("text"), DataType::Int32))])?
+            .select(vec![lit(1).alias("result")])
+    };
+
+    // The global group exists even on empty input. Its unused SUM would fail
+    // on the first order, hiding the second order's duplicate matches.
+    for rows in [0, 2] {
+        let result = query(rows, 1)?.collect().await?;
+        assert_batches_eq!(
+            [
+                "+--------+",
+                "| result |",
+                "+--------+",
+                "| 1      |",
+                "+--------+"
+            ],
+            &result
+        );
+    }
+    for grouped in [
+        query(2, 2)?,
+        query(2, 2)?.aggregate(vec![], vec![count_all()])?,
+        query(2, 2)?.limit(0, Some(1))?,
+    ] {
+        let error = grouped.collect().await.unwrap_err();
+        assert_contains!(
+            error.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_in_a_scalar_subquery_that_always_has_a_row() -> Result<()> {
+    let ctx = SessionContext::new();
+    let one = |name: &str| ctx.read_empty()?.select(vec![lit(1).alias(name)]);
+    let checked =
+        one("id")?.join(one("item")?, JoinType::LeftSingle, &["id"], &["item"], None)?;
+    let total = checked.clone().aggregate(vec![], vec![count_all()])?;
+    let distinct = checked.select(Vec::<Expr>::new())?.distinct()?;
+    for input in [total, distinct] {
+        let subquery = input.select(vec![lit(1)])?.into_unoptimized_plan();
+        // The union keeps the nullability computed before the optimizer replaced
+        // the aggregate or DISTINCT, and planning MAX checks it.
+        let result = ctx
+            .read_empty()?
+            .select(vec![scalar_subquery(Arc::new(subquery)).alias("result")])?
+            .union(ctx.read_empty()?.select(vec![lit(2).alias("result")])?)?
+            .aggregate(vec![], vec![max(col("result")).alias("result")])?
+            .collect()
+            .await?;
+        assert_batches_eq!(
+            [
+                "+--------+",
+                "| result |",
+                "+--------+",
+                "| 2      |",
+                "+--------+"
+            ],
+            &result
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_checked_when_counting_a_materialized_cte() -> Result<()> {
+    let ctx = SessionContext::new();
+    let orders = ctx.read_batch(record_batch!(("id", Int32, [1]))?)?;
+    let prices = ctx.read_batch(record_batch!(("item", Int32, [1, 1]))?)?;
+    let total = orders
+        .join(prices, JoinType::LeftSingle, &["id"], &["item"], None)?
+        .aggregate(vec![], vec![sum(col("id"))])?;
+    // The scan has an exact row count, but reading it is what runs the join.
+    let cte = datafusion_expr::MaterializedCteBuilder::new(
+        "total",
+        total.into_unoptimized_plan(),
+    );
+    let count = DataFrame::new(ctx.state(), cte.scan().into())
+        .aggregate(vec![], vec![count_all()])?;
+    let plan = cte.build(count.into_unoptimized_plan())?;
+    let error = DataFrame::new(ctx.state(), plan.into())
+        .collect()
+        .await
+        .unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_below_distinct_without_columns(
+    #[values(false, true)] cte: bool,
+) -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1),
+    );
+    let orders = record_batch!(("id", Int32, [1, 2]))?;
+    let prices = record_batch!(("item", Int32, [1, 2, 2]))?;
+    // Every row is the same empty tuple, so the first one already determines
+    // the result. The duplicate match belongs to a later batch.
+    let query = |rows, matches| {
+        let checked = ctx
+            .read_batches([orders.slice(0, 1), orders.slice(1, 1)])?
+            .filter(col("id").lt_eq(lit(rows)))?
+            .join(
+                ctx.read_batch(prices.slice(0, matches))?,
+                JoinType::LeftSingle,
+                &["id"],
+                &["item"],
+                None,
+            )?
+            .select(vec![col("id")])?;
+        if !cte {
+            return checked.select(Vec::<Expr>::new())?.distinct();
+        }
+        let builder = datafusion_expr::MaterializedCteBuilder::new(
+            "checked",
+            checked.into_unoptimized_plan(),
+        );
+        let scan = DataFrame::new(ctx.state(), builder.scan().into());
+        let distinct = ctx
+            .read_batch(orders.slice(0, rows as usize))?
+            .union(scan)?
+            .select(Vec::<Expr>::new())?
+            .distinct()?;
+        let plan = builder.build(distinct.into_unoptimized_plan())?;
+        Ok(DataFrame::new(ctx.state(), plan.into()))
+    };
+
+    for (rows, expected) in [(0, 0), (2, 1)] {
+        let result = query(rows, 2)?.collect().await?;
+        let actual: usize = result.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(actual, expected);
+    }
+    let error = query(2, 3)?.collect().await.unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_below_redundant_distinct() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1),
+    );
+    let ids = record_batch!(("id", Int32, [1, 2]))?;
+    let orders = MemTable::try_new(ids.schema(), vec![vec![ids]])?.with_constraints(
+        Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]),
+    );
+    let prices = ctx.read_batch(record_batch!(("item", Int32, [2, 2]))?)?;
+    // The join keeps the key unique, which makes the DISTINCT redundant. The
+    // duplicate match belongs to a batch the LIMIT alone would never read.
+    let query = ctx
+        .read_table(Arc::new(orders))?
+        .join(prices, JoinType::LeftSingle, &["id"], &["item"], None)?
+        .select(vec![col("id")])?
+        .distinct()?
+        .limit(0, Some(1))?;
+    let error = query.collect().await.unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_in_a_filtered_view() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1),
+    );
+    let orders = ctx.read_batch(record_batch!(("id", Int32, [1, 2]))?)?;
+    let prices = ctx.read_batch(record_batch!(("item", Int32, [2, 2]))?)?;
+    let checked = orders
+        .clone()
+        .join(prices, JoinType::LeftSingle, &["id"], &["item"], None)?
+        .select(vec![col("id").alias("order_id")])?;
+    let view = ViewTable::new(checked.into_unoptimized_plan(), None);
+    // A scan with filters keeps the view as an opaque table.
+    let scan = TableScanBuilder::new("checked", provider_as_source(Arc::new(view)))
+        .with_filters(vec![col("order_id").gt(lit(0))])
+        .build()?;
+    let scan = LogicalPlanBuilder::table_scan(scan)?.build()?;
+    let scan = DataFrame::new(ctx.state(), scan);
+
+    let unused_join = orders
+        .join(scan.clone(), JoinType::Left, &["id"], &["order_id"], None)?
+        .aggregate(vec![col("id")], vec![])?;
+    let unused_count = scan
+        .clone()
+        .aggregate(vec![], vec![count_all().alias("n")])?
+        .select(vec![lit(1)])?;
+    let empty_distinct = scan.select(Vec::<Expr>::new())?.distinct()?;
+
+    for query in [unused_join, unused_count, empty_distinct] {
+        let error = query.collect().await.unwrap_err();
+        assert_contains!(
+            error.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_in_an_unused_aggregate_argument() -> Result<()> {
+    let ctx = SessionContext::new();
+    let orders = ctx.read_batch(record_batch!(("item", Int32, [1]))?)?;
+    let prices = ctx.read_batch(record_batch!(("sku", Int32, [1, 1]))?)?;
+    let checked = orders
+        .clone()
+        .join(prices, JoinType::LeftSingle, &["item"], &["sku"], None)?
+        .select(vec![col("sku")])?;
+    let price = scalar_subquery(Arc::new(checked.into_unoptimized_plan()));
+    let totals = orders.aggregate(
+        vec![],
+        vec![count_all().alias("n"), max(price).alias("price")],
+    )?;
+    // Only MAX needs the subquery. Pruning it must work even if the
+    // projection also drops the last aggregate column.
+    for expr in [col("n"), lit(1)] {
+        let result = totals
+            .clone()
+            .select(vec![expr.alias("n")])?
+            .collect()
+            .await?;
+        assert_batches_eq!(["+---+", "| n |", "+---+", "| 1 |", "+---+"], &result);
+    }
+    let error = totals
+        .select(vec![col("price")])?
+        .collect()
+        .await
+        .unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_survives_outer_join_elimination(
+    #[values(false, true)] primary_key: bool,
+    #[values(0, 2)] cte_depth: usize,
+) -> Result<()> {
+    let ctx = SessionContext::new();
+    let orders = ctx.read_batch(record_batch!(("item", Int32, [1]))?)?;
+    let prices = ctx.read_batch(record_batch!(("sku", Int32, [1, 1]))?)?;
+    let items = if primary_key {
+        ctx.read_table(table_with_constraints())?
+    } else {
+        ctx.read_batch(record_batch!(("id", Int32, [1]))?)?
+    };
+    let mut priced = items
+        .join(prices, JoinType::LeftSingle, &["id"], &["sku"], None)?
+        .select(vec![col("id")])?;
+    // A scan can reach the check indirectly through another materialized CTE.
+    let mut ctes = vec![];
+    for i in 0..cte_depth {
+        let builder = datafusion_expr::MaterializedCteBuilder::new(
+            format!("priced{i}"),
+            priced.into_unoptimized_plan(),
+        );
+        priced = DataFrame::new(ctx.state(), builder.scan().into());
+        ctes.push(builder);
+    }
+
+    // Either uniqueness or DISTINCT makes the number of matches irrelevant
+    // to the outer join. Neither makes the inner cardinality check optional.
+    let mut query = if primary_key {
+        priced
+            .join(orders, JoinType::Right, &["id"], &["item"], None)?
+            .select(vec![col("item")])?
+    } else {
+        orders
+            .join(priced, JoinType::Left, &["item"], &["id"], None)?
+            .select(vec![col("item")])?
+            .distinct()?
+    };
+    for builder in ctes.into_iter().rev() {
+        let plan = builder.build(query.into_unoptimized_plan())?;
+        query = DataFrame::new(ctx.state(), plan.into());
+    }
+    let error = query.collect().await.unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_join_in_outer_join_condition() -> Result<()> {
+    let ctx = SessionContext::new();
+    let orders = ctx.read_batch(record_batch!(("item", Int32, [1]))?)?;
+    let prices = ctx.read_batch(record_batch!(("sku", Int32, [1, 1]))?)?;
+    let items = ctx.read_table(table_with_constraints())?;
+    let subquery = items
+        .clone()
+        .join(prices, JoinType::LeftSingle, &["id"], &["sku"], None)?
+        .select(vec![col("id")])?;
+    let condition =
+        scalar_subquery(Arc::new(subquery.into_unoptimized_plan())).eq(lit(1));
+    let query = orders
+        .join(items, JoinType::Left, &["item"], &["id"], Some(condition))?
+        .select(vec![col("item")])?;
+    let error = query.collect().await.unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_pads_misses(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+) -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let orders = ctx.read_batch(record_batch!((
+        "item",
+        Int32,
+        [None, Some(2), Some(1), Some(2), Some(3)]
+    ))?)?;
+    let prices = ctx.read_batch(record_batch!(
+        ("sku", Int32, [Some(2), None]),
+        ("price", Int32, [6, 9])
+    )?)?;
+    let (left, right) = if join_type == JoinType::LeftSingle {
+        (orders, prices)
+    } else {
+        (prices, orders)
+    };
+    let batches = left
+        .join_on(right, join_type, [col("item").eq(col("sku"))])?
+        .select(vec![col("item"), col("price")])?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        [
+            "+------+-------+",
+            "| item | price |",
+            "+------+-------+",
+            "|      |       |",
+            "| 2    | 6     |",
+            "| 1    |       |",
+            "| 2    | 6     |",
+            "| 3    |       |",
+            "+------+-------+",
+        ],
+        &batches
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_keeps_the_ordering_on_the_probe_columns(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+) -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    // Both inputs call column 0 "rank". Only the orders are sorted by it.
+    let batch = record_batch!(("rank", Int32, [1, 2, 3]), ("id", Int32, [1, 2, 3]))?;
+    let orders = MemTable::try_new(batch.schema(), vec![vec![batch]])?
+        .with_sort_order(vec![vec![col("rank").sort(true, true)]]);
+    let orders = ctx.read_table(Arc::new(orders))?.alias("o")?;
+    let prices = ctx
+        .read_batch(record_batch!(
+            ("rank", Int32, [3, 2, 1]),
+            ("item", Int32, [1, 2, 3])
+        )?)?
+        .alias("p")?;
+    let (left, right) = if join_type == JoinType::LeftSingle {
+        (orders, prices)
+    } else {
+        (prices, orders)
+    };
+    let joined = left.join_on(right, join_type, [col("o.id").eq(col("p.item"))])?;
+    let result = joined
+        .sort(vec![col("p.rank").sort(true, true)])?
+        .select(vec![
+            col("p.rank").alias("price"),
+            col("o.rank").alias("order"),
+        ])?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        [
+            "+-------+-------+",
+            "| price | order |",
+            "+-------+-------+",
+            "| 1     | 3     |",
+            "| 2     | 2     |",
+            "| 3     | 1     |",
+            "+-------+-------+",
+        ],
+        &result
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn join_asof() -> Result<()> {
     let ctx = SessionContext::new();
@@ -2763,6 +3388,8 @@ async fn verify_join_output_partitioning() -> Result<()> {
         JoinType::RightAnti,
         JoinType::LeftMark,
         JoinType::RightMark,
+        JoinType::LeftSingle,
+        JoinType::RightSingle,
     ];
 
     let default_partition_count = SessionConfig::new().target_partitions();
@@ -2781,6 +3408,7 @@ async fn verify_join_output_partitioning() -> Result<()> {
 
         match join_type {
             JoinType::Left
+            | JoinType::LeftSingle
             | JoinType::LeftSemi
             | JoinType::LeftAnti
             | JoinType::LeftMark => {
@@ -2795,6 +3423,7 @@ async fn verify_join_output_partitioning() -> Result<()> {
             }
             JoinType::Inner
             | JoinType::Right
+            | JoinType::RightSingle
             | JoinType::RightSemi
             | JoinType::RightAnti
             | JoinType::RightMark => {

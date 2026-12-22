@@ -5020,6 +5020,8 @@ impl serde::Serialize for JoinType {
             Self::Rightanti => "RIGHTANTI",
             Self::Leftmark => "LEFTMARK",
             Self::Rightmark => "RIGHTMARK",
+            Self::Leftsingle => "LEFTSINGLE",
+            Self::Rightsingle => "RIGHTSINGLE",
         };
         serializer.serialize_str(variant)
     }
@@ -5041,6 +5043,8 @@ impl<'de> serde::Deserialize<'de> for JoinType {
             "RIGHTANTI",
             "LEFTMARK",
             "RIGHTMARK",
+            "LEFTSINGLE",
+            "RIGHTSINGLE",
         ];
 
         struct GeneratedVisitor;
@@ -5091,6 +5095,8 @@ impl<'de> serde::Deserialize<'de> for JoinType {
                     "RIGHTANTI" => Ok(JoinType::Rightanti),
                     "LEFTMARK" => Ok(JoinType::Leftmark),
                     "RIGHTMARK" => Ok(JoinType::Rightmark),
+                    "LEFTSINGLE" => Ok(JoinType::Leftsingle),
+                    "RIGHTSINGLE" => Ok(JoinType::Rightsingle),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

@@ -77,6 +77,13 @@ impl GroupCursor {
         self.position.match_index == self.matches.len()
     }
 
+    pub(super) fn has_groups(&self) -> bool {
+        match &self.matches {
+            LookupResult::U32(matches) => matches.has_groups(),
+            LookupResult::U64(matches) => matches.has_groups(),
+        }
+    }
+
     /// Return the next chunk of at most `batch_size` build/probe row-index pairs,
     /// resuming from the saved position, which may be partway through a group.
     ///

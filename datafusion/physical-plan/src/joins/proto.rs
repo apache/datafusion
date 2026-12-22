@@ -32,6 +32,8 @@ pub(crate) fn join_type_to_proto(join_type: JoinType) -> protobuf::JoinType {
         JoinType::RightAnti => protobuf::JoinType::Rightanti,
         JoinType::LeftMark => protobuf::JoinType::Leftmark,
         JoinType::RightMark => protobuf::JoinType::Rightmark,
+        JoinType::LeftSingle => protobuf::JoinType::Leftsingle,
+        JoinType::RightSingle => protobuf::JoinType::Rightsingle,
     }
 }
 
@@ -49,6 +51,8 @@ pub(crate) fn join_type_from_proto(value: i32, plan_name: &str) -> Result<JoinTy
         protobuf::JoinType::Rightanti => JoinType::RightAnti,
         protobuf::JoinType::Leftmark => JoinType::LeftMark,
         protobuf::JoinType::Rightmark => JoinType::RightMark,
+        protobuf::JoinType::Leftsingle => JoinType::LeftSingle,
+        protobuf::JoinType::Rightsingle => JoinType::RightSingle,
     })
 }
 
@@ -158,7 +162,7 @@ pub(crate) fn join_filter_from_proto(
 mod tests {
     use super::*;
 
-    const JOIN_TYPES: [JoinType; 10] = [
+    const JOIN_TYPES: [JoinType; 12] = [
         JoinType::Inner,
         JoinType::Left,
         JoinType::Right,
@@ -169,6 +173,8 @@ mod tests {
         JoinType::RightAnti,
         JoinType::LeftMark,
         JoinType::RightMark,
+        JoinType::LeftSingle,
+        JoinType::RightSingle,
     ];
 
     #[test]

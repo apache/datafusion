@@ -71,8 +71,10 @@ use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::ExecutionPlan;
 use datafusion_physical_plan::expressions::col;
 use datafusion_physical_plan::filter::FilterExec;
-use datafusion_physical_plan::joins::SortMergeJoinExec;
 use datafusion_physical_plan::joins::utils::JoinOn;
+use datafusion_physical_plan::joins::{
+    HashJoinExecBuilder, PartitionMode, SortMergeJoinExec,
+};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -2947,6 +2949,7 @@ fn multi_hash_joins() -> Result<()> {
         JoinType::Inner,
         JoinType::Left,
         JoinType::Right,
+        JoinType::RightSingle,
         JoinType::Full,
         JoinType::LeftSemi,
         JoinType::LeftAnti,
@@ -2981,6 +2984,8 @@ fn multi_hash_joins() -> Result<()> {
             JoinType::Inner
             | JoinType::Left
             | JoinType::Right
+            | JoinType::LeftSingle
+            | JoinType::RightSingle
             | JoinType::Full
             | JoinType::LeftSemi
             | JoinType::LeftAnti
@@ -3046,6 +3051,8 @@ fn multi_hash_joins() -> Result<()> {
             JoinType::Inner
             | JoinType::Left
             | JoinType::Right
+            | JoinType::LeftSingle
+            | JoinType::RightSingle
             | JoinType::Full
             | JoinType::RightSemi
             | JoinType::RightAnti
@@ -3065,9 +3072,19 @@ fn multi_hash_joins() -> Result<()> {
 
                 match join_type {
                     // Should include 3 RepartitionExecs
-                    JoinType::Inner | JoinType::Right => {
-                            assert_plan!(parquet_exec(), @"DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet");
-                            },
+                    JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
+                        assert_plan!(plan_distrib, @r"
+                        HashJoinExec: mode=Partitioned, join_type=..., on=[(b1@6, c@2)]
+                          HashJoinExec: mode=Partitioned, join_type=..., on=[(a@0, b1@1)]
+                            RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=1
+                              DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+                            RepartitionExec: partitioning=Hash([b1@1], 10), input_partitions=1
+                              ProjectionExec: expr=[a@0 as a1, b@1 as b1, c@2 as c1, d@3 as d1, e@4 as e1]
+                                DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+                          RepartitionExec: partitioning=Hash([c@2], 10), input_partitions=1
+                            DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+                        ");
+                    }
                     // Should include 3 RepartitionExecs but have a different "on"
                             JoinType::RightSemi | JoinType::RightAnti => {
                             assert_plan!(plan_distrib, @r"
@@ -6781,6 +6798,26 @@ fn maintains_order_preserves_spm_through_union_with_prefer_existing_sort() -> Re
             DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 ASC], file_type=parquet
     ");
 
+    Ok(())
+}
+
+#[test]
+fn single_join_routes_projected_probe_keys() -> Result<()> {
+    // A logical LeftSingle becomes a RightSingle with the probe fields first.
+    let a = col("a", &schema())?;
+    let plan = HashJoinExecBuilder::new(
+        parquet_exec(),
+        parquet_exec(),
+        vec![(Arc::clone(&a), Arc::clone(&a))],
+        JoinType::RightSingle,
+    )
+    .with_partition_mode(PartitionMode::CollectLeft)
+    .with_projection(Some(vec![5, 0]))
+    .build_exec()?;
+    let mut requirements = PlanWithKeyRequirements::new_default(plan);
+    requirements.data = vec![Arc::clone(&a)];
+    let adjusted = adjust_input_keys_ordering(requirements)?.data;
+    assert_eq!(adjusted.children[1].data, vec![a]);
     Ok(())
 }
 

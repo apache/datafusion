@@ -1055,7 +1055,9 @@ impl LogicalPlanBuilder {
     /// See [`join_on`](Self::join_on) for a more concise way to specify the
     /// join condition. Since DataFusion will automatically identify and
     /// optimize equality predicates there is no performance difference between
-    /// this function and `join_on`
+    /// this function and `join_on`. The exception is a single join whose
+    /// condition contains a volatile function or a subquery. It only uses the
+    /// keys passed here to look up rows.
     ///
     /// `left_cols` and `right_cols` are used to form "equijoin" predicates (see
     /// example below), which are then combined with the optional `filter`
@@ -1396,8 +1398,11 @@ impl LogicalPlanBuilder {
         let join_schema =
             build_join_schema(self.plan.schema(), right.schema(), &join_type)?;
 
-        // Inner type without join condition is cross join
-        if join_type != JoinType::Inner && on.is_empty() && filter.is_none() {
+        if join_type != JoinType::Inner
+            && !join_type.is_single()
+            && on.is_empty()
+            && filter.is_none()
+        {
             return plan_err!("join condition should not be empty");
         }
 
@@ -1417,6 +1422,9 @@ impl LogicalPlanBuilder {
 
     /// Apply a join with a `USING` constraint.
     ///
+    /// For single joins, use [`Self::join`] with explicit keys or
+    /// [`Self::join_on`] with a predicate.
+    ///
     /// See [join output schema](JoinType#output-schema) for how join keys are
     /// retained.
     pub fn join_using(
@@ -1425,6 +1433,8 @@ impl LogicalPlanBuilder {
         join_type: JoinType,
         using_keys: Vec<Column>,
     ) -> Result<Self> {
+        Join::check_constraint(join_type, JoinConstraint::Using)?;
+
         let left_keys: Vec<Column> = using_keys
             .clone()
             .into_iter()
@@ -1934,7 +1944,7 @@ pub fn build_join_schema(
                 .collect::<Vec<_>>();
             left_fields.into_iter().chain(right_fields).collect()
         }
-        JoinType::Left => {
+        JoinType::Left | JoinType::LeftSingle => {
             // left then right, right set to nullable in case of not matched scenario
             let left_fields = left_fields
                 .map(|(q, f)| (q.cloned(), Arc::clone(f)))
@@ -1944,7 +1954,7 @@ pub fn build_join_schema(
                 .chain(nullify_fields(right_fields))
                 .collect()
         }
-        JoinType::Right => {
+        JoinType::Right | JoinType::RightSingle => {
             // left then right, left set to nullable in case of not matched scenario
             let right_fields = right_fields
                 .map(|(q, f)| (q.cloned(), Arc::clone(f)))
@@ -1982,14 +1992,18 @@ pub fn build_join_schema(
             .chain(once(mark_field(left)))
             .collect(),
     };
-    let func_dependencies = left.functional_dependencies().join(
+    let mut func_dependencies = left.functional_dependencies().join(
         right.functional_dependencies(),
         join_type,
         left.fields().len(),
     );
+    if join_type.is_single() {
+        func_dependencies.extend_target_indices(qualified_fields.len());
+    }
 
     let (schema1, schema2) = match join_type {
         JoinType::Right
+        | JoinType::RightSingle
         | JoinType::RightSemi
         | JoinType::RightAnti
         | JoinType::RightMark => (left, right),
@@ -3468,6 +3482,63 @@ mod tests {
             &HashMap::from([("key".to_string(), "right".to_string())])
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn single_join_rejects_using_before_cross_join_fallback() -> Result<()> {
+        let field = Arc::new(Field::new("item", DataType::Int32, true));
+        let schema =
+            Schema::new(vec![Field::new("key", DataType::ListView(field), false)]);
+        let error = table_scan(Some("l"), &schema, None)?
+            .join_using(
+                table_scan(Some("r"), &schema, None)?.build()?,
+                JoinType::LeftSingle,
+                vec![Column::from_name("key")],
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("LeftSingle does not support USING")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_join_schema() -> Result<()> {
+        let input = |name: &str| {
+            DFSchema::new_with_metadata(
+                vec![(None, Arc::new(Field::new(name, DataType::Int32, false)))],
+                HashMap::from([("key".to_string(), name.to_string())]),
+            )?
+            .with_functional_dependencies(FunctionalDependencies::new(
+                vec![
+                    FunctionalDependence::new(vec![0], vec![0], false)
+                        .with_mode(Dependency::Single),
+                ],
+            ))
+        };
+        let left = input("a")?;
+        let right = input("b")?;
+        for (single, outer, preserved) in [
+            (JoinType::LeftSingle, JoinType::Left, 0),
+            (JoinType::RightSingle, JoinType::Right, 1),
+        ] {
+            let schema = build_join_schema(&left, &right, &single)?;
+            let outer_schema = build_join_schema(&left, &right, &outer)?;
+            assert_eq!(schema.inner(), outer_schema.inner());
+            let dependencies = schema.functional_dependencies();
+            assert_eq!(
+                dependencies[preserved],
+                FunctionalDependence::new(vec![preserved], vec![0, 1], false)
+                    .with_mode(Dependency::Single),
+            );
+            assert_eq!(
+                dependencies[1 - preserved],
+                outer_schema.functional_dependencies()[1 - preserved]
+            );
+        }
         Ok(())
     }
 

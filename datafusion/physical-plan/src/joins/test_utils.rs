@@ -32,6 +32,30 @@ use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
 use rand::prelude::StdRng;
 use rand::{Rng, SeedableRng};
 
+pub(super) fn independent_dictionaries() -> Result<Vec<RecordBatch>> {
+    use arrow::array::{DictionaryArray, Int8Array, StringViewArray};
+    use arrow::datatypes::Int8Type;
+
+    // Each input dictionary has one used entry. Concatenating 129 of
+    // them would require key 128, even with just two distinct labels.
+    let mut batches = vec![];
+    for key in 0..129 {
+        let label = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![0]),
+            Arc::new(StringViewArray::from(vec![if key % 2 == 0 {
+                "even"
+            } else {
+                "odd"
+            }])),
+        )?;
+        batches.push(RecordBatch::try_from_iter([
+            ("x", Arc::new(Int32Array::from(vec![key])) as ArrayRef),
+            ("label", Arc::new(label) as ArrayRef),
+        ])?);
+    }
+    Ok(batches)
+}
+
 pub fn compare_batches(collected_1: &[RecordBatch], collected_2: &[RecordBatch]) {
     let left_row_num: usize = collected_1.iter().map(|batch| batch.num_rows()).sum();
     let right_row_num: usize = collected_2.iter().map(|batch| batch.num_rows()).sum();

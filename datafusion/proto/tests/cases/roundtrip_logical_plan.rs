@@ -4273,6 +4273,43 @@ async fn roundtrip_join_null_equality() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_single_join() -> Result<()> {
+    use datafusion_common::NullEquality;
+    use datafusion_expr::JoinType;
+
+    let ctx = SessionContext::new();
+    for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+        let left = LogicalPlanBuilder::values(vec![vec![lit(1)]])?.alias("l")?;
+        let right = LogicalPlanBuilder::values(vec![vec![lit(2)]])?
+            .alias("r")?
+            .build()?;
+        let plan = left
+            .join_detailed(
+                right,
+                join_type,
+                (vec!["l.column1"], vec!["r.column1"]),
+                Some(col("r.column1").gt(lit(0))),
+                NullEquality::NullEqualsNull,
+            )?
+            .build()?;
+        let bytes = logical_plan_to_bytes(&plan)?;
+        assert_eq!(logical_plan_from_bytes(&bytes, &ctx.task_ctx())?, plan);
+
+        let mut node = protobuf::LogicalPlanNode::decode(bytes.as_ref()).unwrap();
+        let Some(protobuf::logical_plan_node::LogicalPlanType::Join(join)) =
+            node.logical_plan_type.as_mut()
+        else {
+            panic!("expected a Join node");
+        };
+        join.join_constraint = protobuf::JoinConstraint::Using.into();
+        let error =
+            logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx()).unwrap_err();
+        assert!(error.to_string().contains("does not support USING"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_asof_join() -> Result<()> {
     let ctx = SessionContext::new();
     let left_schema = Arc::new(Schema::new(vec![

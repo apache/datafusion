@@ -23,8 +23,9 @@ use crate::joins::logical_batch::{BatchRow, LogicalBatch, RowIndices};
 use crate::joins::probe_completion::{Completion, ProbeCompletion};
 use crate::joins::utils::{
     BuildProbeJoinMetrics, ColumnIndex, JoinFilter, OnceAsync, OnceFut,
-    boolean_mask_from_filter, build_join_schema, check_join_is_valid,
-    estimate_join_statistics, need_produce_right_in_final,
+    SingleJoinMatches, boolean_mask_from_filter, build_join_schema, check_join_is_valid,
+    check_single_join_build, estimate_join_statistics, execute_join_probe,
+    has_dictionary, need_produce_right_in_final,
 };
 use crate::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet, RatioMetrics,
@@ -50,6 +51,7 @@ use arrow::compute::{
     BatchCoalescer, filter, filter_record_batch, not, take, take_record_batch,
 };
 use arrow::datatypes::{Schema, SchemaRef};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use arrow::util::bit_iterator::BitIndexIterator;
 use arrow_schema::DataType;
@@ -124,14 +126,13 @@ use crate::spill::spill_manager::SpillManager;
 /// The execution follows a two-phase design:
 ///
 /// ## 1. Buffering Left Input
-/// - The operator eagerly buffers all left-side input batches into memory,
-///   util a memory limit is reached. The batches are kept as they arrive and
-///   addressed as one contiguous batch (see `LogicalBatch`), so buffering
-///   does not copy them into a merged batch.
-///   Currently, an out-of-memory error will be thrown if all the left-side input batches
-///   cannot fit into memory at once.
-///   In the future, it's possible to make this case finish execution. (see
-///   'Memory-limited Execution' section)
+/// - The operator buffers left-side batches as they arrive. [`LogicalBatch`]
+///   addresses them as one contiguous batch without copying the data.
+/// - [`JoinType::RightSingle`] requires a bounded, single-partition left
+///   input that fits in memory. Each right row must see the entire build
+///   before the join can return its match or pad the left columns with NULLs.
+///   A second match raises an execution error. Without a filter, every pair
+///   matches.
 /// - The rationale for buffering the left side is that scanning the right side
 ///   can be expensive (e.g., decoding Parquet files), so buffering more left
 ///   rows reduces the number of right-side scan passes required.
@@ -160,16 +161,22 @@ use crate::spill::spill_manager::SpillManager;
 /// The operator uses an intermediate output buffer to accumulate results. Once
 /// the output threshold is reached (currently set to the same value as
 /// `batch_size` in the configuration), the results will be eagerly output.
+/// A single join emits batches with dictionary columns directly. Combining
+/// independent dictionaries can exceed the key range.
 ///
 /// # Extra Notes
 /// - The operator always considers the **left** side as the build (buffered) side.
-///   Therefore, the physical optimizer should assign the smaller input to the left.
+///   The optimizer can put the smaller input on the left when the join supports
+///   a physical swap. A single join must keep the preserved input on the right.
 /// - The design try to minimize the intermediate data size to approximately
 ///   1 batch, for better cache locality and memory efficiency.
 ///
 /// # Memory-limited Execution
-/// When the memory budget is exceeded during left-side buffering, the operator
-/// falls back to a multi-pass strategy:
+/// [`JoinType::RightSingle`] returns `ResourcesExhausted` if the build exceeds
+/// the memory budget. The spill bitmap records whether a row matched and loses
+/// both the matching row's identity and the number of matches.
+///
+/// Other joins can fall back to multiple passes when buffering exceeds the budget.
 /// 1. Buffer as many left rows as fit in memory (one "chunk")
 /// 2. On the first pass, the right side is both processed and spilled to disk
 /// 3. For each subsequent left chunk, the right side is re-read from the spill file
@@ -184,8 +191,7 @@ use crate::spill::spill_manager::SpillManager;
 /// therefore share one chunk at a time, which is as large as it gets, and move
 /// on to the next one together (see [`LeftChunkBarrier`]).
 ///
-/// All join types are supported, and both sides defer their unmatched rows
-/// until every chunk has been probed:
+/// Both sides defer their unmatched rows until every chunk has been probed.
 /// - For RIGHT/FULL/RIGHT SEMI/RIGHT ANTI/RIGHT MARK joins, each partition
 ///   keeps a global right-side bitmap (indexed by right batch sequence number)
 ///   that accumulates matches across all left chunks. After the last left
@@ -289,6 +295,8 @@ impl NestedLoopJoinExecBuilder {
             filter,
             projection,
         } = self;
+
+        check_single_join_build(join_type, left.as_ref())?;
 
         let left_schema = left.schema();
         let right_schema = right.schema();
@@ -409,11 +417,13 @@ impl NestedLoopJoinExec {
                     | JoinType::LeftSemi
                     | JoinType::RightSemi
                     | JoinType::Right
+                    | JoinType::RightSingle
                     | JoinType::RightAnti
                     | JoinType::RightMark => EmissionType::Incremental,
                     // If we need to generate unmatched rows from the *build side*,
                     // we need to emit them at the end.
                     JoinType::Left
+                    | JoinType::LeftSingle
                     | JoinType::LeftAnti
                     | JoinType::LeftMark
                     | JoinType::Full => EmissionType::Both,
@@ -613,6 +623,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
             ChildrenPropertiesMode::Keep => {
                 let left = children.swap_remove(0);
                 let right = children.swap_remove(0);
+                check_single_join_build(self.join_type, left.as_ref())?;
                 // Counts the partitions of the right child, so it is built for
                 // the new one rather than shared with `self`.
                 let left_chunk_barrier = Arc::new(LeftChunkBarrier::new(
@@ -716,8 +727,9 @@ impl ExecutionPlan for NestedLoopJoinExec {
         //    `enable_nlj_coordinated_fallback = false` to opt out for the
         //    affected join types (left-emitting joins over a multi-partition
         //    right side), which then fail with resource exhaustion under
-        //    memory pressure instead of stalling. Single-partition joins
-        //    always keep the fallback, as do non-left-emitting ones.
+        //    memory pressure instead of stalling.
+        // 3. A single join needs the matching row and must detect a second
+        //    match across chunks. The spill bitmap only tracks existence.
         let coordinated_fallback_disabled = !context
             .session_config()
             .options()
@@ -725,7 +737,8 @@ impl ExecutionPlan for NestedLoopJoinExec {
             .enable_nlj_coordinated_fallback
             && need_produce_result_in_final(self.join_type)
             && right_partition_count > 1;
-        let can_spill = context.runtime_env().disk_manager.tmp_files_enabled()
+        let can_spill = !self.join_type.is_single()
+            && context.runtime_env().disk_manager.tmp_files_enabled()
             && !coordinated_fallback_disabled;
 
         let build_side_data = self.build_side_data.try_once(|| {
@@ -753,7 +766,13 @@ impl ExecutionPlan for NestedLoopJoinExec {
             ))
         })?;
 
-        let probe_side_data = self.right.execute(partition, Arc::clone(&context))?;
+        let probe_side_data = execute_join_probe(
+            self.right.as_ref(),
+            self.join_type,
+            partition,
+            &context,
+            &self.metrics,
+        )?;
 
         let spill_state = if can_spill {
             SpillState::Pending {
@@ -797,9 +816,8 @@ impl ExecutionPlan for NestedLoopJoinExec {
         // ON clause (e.g., `t1 JOIN t2 ON (t1.v1 + t2.v1) % 2 = 0`). Any join
         // predicates are stored in `self.filter`, but `estimate_join_statistics`
         // currently doesn't support selectivity estimation for such arbitrary
-        // filter expressions. We pass an empty join column list, which means
-        // the cardinality estimation cannot use column statistics and returns
-        // unknown row counts.
+        // filter expressions. Semi, anti, mark and single joins fall back to
+        // the preserved input's row count.
         let join_columns = Vec::new();
 
         let left_stats = input_stats[0].as_ref().clone();
@@ -832,30 +850,15 @@ impl ExecutionPlan for NestedLoopJoinExec {
                 .with_child(ChildFilterDescription::all_unsupported(&parent_filters)));
         }
 
-        // Removing rows from the non-preserved side of an outer or anti join
-        // can create new unmatched rows. Only route filters to output-preserving
-        // inputs; unlike a hash join, an NLJ has no equijoin keys to translate
-        // filters onto the other input of a semi join.
-        let (left_preserved, right_preserved) = match self.join_type {
-            JoinType::Inner => (true, true),
-            JoinType::Left
-            | JoinType::LeftSemi
-            | JoinType::LeftAnti
-            | JoinType::LeftMark => (true, false),
-            JoinType::Right
-            | JoinType::RightSemi
-            | JoinType::RightAnti
-            | JoinType::RightMark => (false, true),
-            JoinType::Full => (false, false),
-        };
+        let (push_left, push_right) = self.join_type.post_join_filter_pushdown();
         let output_indices: Vec<_> = match &self.projection {
             Some(projection) => projection.to_vec(),
             None => (0..self.column_indices.len()).collect(),
         };
         let mut description = FilterDescription::new();
-        for (side, preserved, child) in [
-            (JoinSide::Left, left_preserved, self.left()),
-            (JoinSide::Right, right_preserved, self.right()),
+        for (side, push, child) in [
+            (JoinSide::Left, push_left, self.left()),
+            (JoinSide::Right, push_right, self.right()),
         ] {
             // Map positions explicitly: names can repeat within an input as
             // well as across the two sides of the join.
@@ -867,7 +870,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                     (column.side == side).then_some((output, column.index))
                 })
                 .collect();
-            let mut child_description = if preserved {
+            let mut child_description = if push {
                 ChildFilterDescription::from_child_with_column_mapping(
                     &parent_filters,
                     column_mapping,
@@ -2109,8 +2112,7 @@ pub(crate) struct NestedLoopJoinStream {
     //
     // Note: The implementation uses the terms left/build-side table and
     // right/probe-side table interchangeably. Treating the left side as the
-    // build side is a convention in DataFusion: the planner always tries to
-    // swap the smaller table to the left side.
+    // build side is a convention in DataFusion.
     // ========================================================================
     /// Output schema
     pub(crate) output_schema: Arc<Schema>,
@@ -2141,6 +2143,10 @@ pub(crate) struct NestedLoopJoinStream {
 
     /// `batch_size` from configuration
     batch_size: usize,
+
+    /// A filter that reads build dictionaries can overflow their keys if
+    /// the Cartesian product spans multiple build batches. Set only for single joins.
+    preserve_build_segments: bool,
 
     /// See comments in [`need_produce_right_in_final`] for more detail
     should_track_unmatched_right: bool,
@@ -2185,6 +2191,8 @@ pub(crate) struct NestedLoopJoinStream {
     current_right_batch_matched: Option<BooleanArray>,
     /// Candidate pruning for right semi/anti joins in the current left chunk.
     right_existence_probe: Option<RightExistenceProbe>,
+    /// A later left range can still contribute a second match.
+    single_matches: Option<SingleJoinMatches>,
 
     /// Memory-limited spill fallback state. See [`SpillState`] for details.
     spill_state: SpillState,
@@ -2520,8 +2528,24 @@ impl NestedLoopJoinStream {
         batch_size: usize,
         spill_state: SpillState,
     ) -> Self {
+        let preserve_build_segments = join_type.is_single()
+            && filter.as_ref().is_some_and(|filter| {
+                let fields = filter
+                    .column_indices()
+                    .iter()
+                    .zip(filter.schema().fields())
+                    .filter(|(column, _)| column.side == JoinSide::Left)
+                    .map(|(_, field)| Arc::clone(field))
+                    .collect::<Vec<_>>();
+                has_dictionary(&Schema::new(fields))
+            });
+        let mut output_buffer = BatchCoalescer::new(Arc::clone(&schema), batch_size);
+        if join_type.is_single() && has_dictionary(&schema) {
+            // Recombining two checked batches can overflow the keys again.
+            output_buffer.set_biggest_coalesce_batch_size(Some(0));
+        }
         Self {
-            output_schema: Arc::clone(&schema),
+            output_schema: schema,
             join_filter: filter,
             join_type,
             right_data: Some(right_data),
@@ -2530,11 +2554,13 @@ impl NestedLoopJoinStream {
             metrics,
             in_memory_probe_completion: None,
             buffered_left_data: None,
-            output_buffer: Box::new(BatchCoalescer::new(schema, batch_size)),
+            output_buffer: Box::new(output_buffer),
             batch_size,
+            preserve_build_segments,
             current_right_batch: None,
             current_right_batch_matched: None,
             right_existence_probe: None,
+            single_matches: None,
             state: NLJState::BufferingLeft,
             left_probe_idx: 0,
             left_unmatched_end: 0,
@@ -2877,6 +2903,10 @@ impl NestedLoopJoinStream {
                 }
 
                 self.current_right_batch = Some(right_batch);
+
+                if self.join_type == JoinType::RightSingle {
+                    self.single_matches = Some(SingleJoinMatches::new(right_batch_rows));
+                }
 
                 // Prepare right bitmap
                 if self.should_track_unmatched_right
@@ -3362,9 +3392,19 @@ impl NestedLoopJoinStream {
                 (start..end).find(|&idx| bitmap.get_bit(idx)).unwrap_or(end);
         }
 
-        // stop probing, the caller will go to the next state
         if self.left_probe_idx >= left_rows {
+            if let Some(matches) = self.single_matches.take() {
+                self.push_single_join_batches(
+                    left_data.batch(),
+                    &right_batch,
+                    &matches.finish(),
+                )?;
+                return Ok(true);
+            }
             return Ok(false);
+        }
+        if self.single_matches.is_some() && self.join_filter.is_none() && left_rows > 1 {
+            return Err(SingleJoinMatches::multiple_matches_error());
         }
 
         // ========
@@ -3392,8 +3432,12 @@ impl NestedLoopJoinStream {
             // batch.
             // Keep full ranges even if some rows already matched. Splitting
             // around those rows can turn vectorized probes into single-row work.
-            let l_row_count =
-                std::cmp::min(l_row_cnt_ratio, left_rows - self.left_probe_idx);
+            let end = if self.preserve_build_segments {
+                left_data.batch().segment_end(self.left_probe_idx)
+            } else {
+                left_rows
+            };
+            let l_row_count = l_row_cnt_ratio.min(end - self.left_probe_idx);
 
             debug_assert!(
                 l_row_count != 0,
@@ -3430,6 +3474,82 @@ impl NestedLoopJoinStream {
 
         // Return true to continue probing
         Ok(true)
+    }
+
+    // Separate dictionaries may not fit in one output array even after
+    // compaction. Split only the gather, never the predicate evaluation or
+    // the check for a second match.
+    fn push_single_join_batches(
+        &mut self,
+        left: &LogicalBatch,
+        right: &RecordBatch,
+        rows: &UInt64Array,
+    ) -> Result<()> {
+        let mut offset = 0;
+        let mut len = rows.len();
+        while offset < rows.len() {
+            let batch = if len == rows.len() {
+                self.build_single_join_batch(left, right, rows)
+            } else {
+                self.build_single_join_batch(
+                    left,
+                    &right.slice(offset, len),
+                    &rows.slice(offset, len),
+                )
+            };
+            match batch {
+                Err(DataFusionError::ArrowError(error, _))
+                    if len > 1
+                        && matches!(*error, ArrowError::DictionaryKeyOverflowError) =>
+                {
+                    len /= 2;
+                    continue;
+                }
+                result => self.output_buffer.push_batch(result?)?,
+            }
+            offset += len;
+            len = len.min(rows.len() - offset);
+        }
+        Ok(())
+    }
+
+    fn build_single_join_batch(
+        &self,
+        left: &LogicalBatch,
+        right: &RecordBatch,
+        rows: &UInt64Array,
+    ) -> Result<RecordBatch> {
+        if self.column_indices.is_empty() {
+            return create_record_batch_with_empty_schema(
+                Arc::clone(&self.output_schema),
+                right.num_rows(),
+            );
+        }
+        let build_columns = self
+            .column_indices
+            .iter()
+            .filter_map(|c| (c.side == JoinSide::Left).then_some(c.index))
+            .collect::<Vec<_>>();
+        let mut build = left
+            .take_nullable_columns(&build_columns, rows)?
+            .into_iter();
+        let columns = self
+            .column_indices
+            .iter()
+            .map(|column| {
+                if column.side == JoinSide::Left {
+                    build
+                        .next()
+                        .ok_or_else(|| internal_datafusion_err!("Missing build column"))
+                } else {
+                    Ok(Arc::clone(right.column(column.index)))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RecordBatch::try_new(
+            Arc::clone(&self.output_schema),
+            columns,
+        )?)
     }
 
     /// Process [l_start_index, l_start_index + l_count) JOIN right_batch
@@ -3482,6 +3602,14 @@ impl NestedLoopJoinStream {
             // No filter: all pairs match
             BooleanArray::new(BooleanBuffer::new_set(total_rows), None)
         };
+
+        if let Some(matches) = &mut self.single_matches {
+            for i in bitmap_combined.values().set_indices() {
+                matches
+                    .record(i % right_rows, (l_start_index + i / right_rows) as u64)?;
+            }
+            return Ok(None);
+        }
 
         // Update the global left or right bitmap for matched indices
         // -----------------------------------------------------------
@@ -3614,6 +3742,13 @@ impl NestedLoopJoinStream {
         } else {
             BooleanArray::new(BooleanBuffer::new_set(right_row_count), None)
         };
+
+        if let Some(matches) = &mut self.single_matches {
+            for row in cur_right_bitmap.values().set_indices() {
+                matches.record(row, l_index as u64)?;
+            }
+            return Ok(None);
+        }
 
         self.update_matched_bitmap(l_index, &cur_right_bitmap)?;
 
@@ -4305,6 +4440,7 @@ fn build_unmatched_batch(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::joins::test_utils::independent_dictionaries;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -4316,7 +4452,8 @@ pub(crate) mod tests {
         common, expressions::Column, repartition::RepartitionExec, test::build_table_i32,
     };
 
-    use arrow::compute::SortOptions;
+    use arrow::array::record_batch;
+    use arrow::compute::{SortOptions, concat_batches};
     use arrow::datatypes::{DataType, Field};
     use bytes::Bytes;
     use datafusion_common::assert_contains;
@@ -4340,7 +4477,6 @@ pub(crate) mod tests {
     #[test]
     fn test_nlj_dynamic_filter_pushdown() -> Result<()> {
         use crate::filter_pushdown::PushedDown;
-        use arrow::array::record_batch;
         use datafusion_physical_expr::expressions::lit;
 
         // Identical names within and across inputs must not affect routing.
@@ -4359,6 +4495,7 @@ pub(crate) mod tests {
             JoinType::RightAnti,
             JoinType::LeftMark,
             JoinType::RightMark,
+            JoinType::RightSingle,
         ] {
             let join = NestedLoopJoinExec::try_new(
                 Arc::clone(&input),
@@ -4400,7 +4537,9 @@ pub(crate) mod tests {
                         | JoinType::RightSemi
                         | JoinType::RightAnti
                         | JoinType::RightMark => [false, side == JoinSide::Right],
-                        JoinType::Full => [false, false],
+                        JoinType::Full | JoinType::LeftSingle | JoinType::RightSingle => {
+                            [false, false]
+                        }
                     };
                     // Update after routing to prove the remapped consumer stays live.
                     source.update(Arc::new(BinaryExpr::new(
@@ -5057,6 +5196,274 @@ pub(crate) mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn single_join_checks_each_probe_row(
+        #[values(2, 128)] batch_size: usize,
+    ) -> Result<()> {
+        let build = record_batch!(
+            ("x", Int32, [Some(1), None, Some(2)]),
+            ("label", Utf8, ["a", "b", "c"])
+        )?;
+        let y = vec![None, Some(1), Some(1), Some(2), None, Some(1)];
+        let probe = record_batch!(("y", Int32, y.clone()))?;
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("x", 0)),
+                Operator::NotEq,
+                Arc::new(Column::new("y", 1)),
+            )),
+            JoinFilter::build_column_indices(vec![0], vec![0]),
+            Arc::new(Schema::new(vec![
+                build.schema().field(0).clone(),
+                probe.schema().field(0).clone(),
+            ])),
+        );
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![build.slice(0, 2), build.slice(2, 1)]],
+            build.schema(),
+            None,
+        )?;
+        let right = TestMemoryExec::try_new_exec(
+            &[
+                vec![probe.clone()],
+                vec![probe.slice(0, 2), probe.slice(2, 4)],
+            ],
+            probe.schema(),
+            None,
+        )?;
+        let join = NestedLoopJoinExec::try_new(
+            left,
+            right,
+            Some(filter),
+            &JoinType::RightSingle,
+            Some(vec![2, 1]),
+        )?;
+        let expected = record_batch!(
+            ("y", Int32, y),
+            (
+                "label",
+                Utf8,
+                [None, Some("c"), Some("c"), Some("a"), None, Some("c")]
+            )
+        )?;
+        for partition in 0..2 {
+            let batches =
+                common::collect(join.execute(partition, new_task_ctx(batch_size))?)
+                    .await?;
+            assert_eq!(concat_batches(&join.schema(), &batches)?, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_join_filter_independent_dictionaries() -> Result<()> {
+        use datafusion_physical_expr::expressions::IsNullExpr;
+
+        let build = independent_dictionaries()?;
+        let schema = build[0].schema();
+        let probe = record_batch!(("y", Int32, [1]))?;
+        let filter = JoinFilter::new(
+            Arc::new(IsNullExpr::new(Arc::new(Column::new("label", 0)))),
+            JoinFilter::build_column_indices(vec![1], vec![]),
+            Arc::new(schema.project(&[1])?),
+        );
+        let join = NestedLoopJoinExec::try_new(
+            TestMemoryExec::try_new_exec(&[build], schema, None)?,
+            TestMemoryExec::try_new_exec(&[vec![probe.clone()]], probe.schema(), None)?,
+            Some(filter),
+            &JoinType::RightSingle,
+            Some(vec![0]),
+        )?;
+        let batches = common::collect(join.execute(0, new_task_ctx(8192))?).await?;
+        assert_eq!(batches[0].column(0).null_count(), 1);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn single_join_independent_dictionaries(
+        #[values(1, 8192)] batch_size: usize,
+    ) -> Result<()> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int32Type;
+
+        let build = independent_dictionaries()?;
+        let probe = record_batch!(("y", Int32, (0..=129).rev().collect::<Vec<_>>()))?;
+        let schema = build[0].schema();
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("x", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("y", 1)),
+            )),
+            JoinFilter::build_column_indices(vec![0], vec![0]),
+            Arc::new(Schema::new(vec![
+                schema.field(0).clone(),
+                probe.schema().field(0).clone(),
+            ])),
+        );
+        let join = NestedLoopJoinExec::try_new(
+            TestMemoryExec::try_new_exec(&[build], schema, None)?,
+            TestMemoryExec::try_new_exec(&[vec![probe.clone()]], probe.schema(), None)?,
+            Some(filter),
+            &JoinType::RightSingle,
+            Some(vec![2, 1]),
+        )?;
+        let batches = common::collect(join.execute(0, new_task_ctx(batch_size))?).await?;
+        let mut expected = (0..=129).rev();
+        for batch in batches {
+            assert!(batch.num_rows() <= batch_size);
+            let labels = arrow::compute::cast(batch.column(1), &DataType::Utf8View)?;
+            let keys = batch.column(0).as_primitive::<Int32Type>();
+            for (key, label) in keys.values().iter().zip(labels.as_string_view()) {
+                assert_eq!(Some(*key), expected.next());
+                assert_eq!(
+                    label,
+                    (*key < 129).then_some(if key % 2 == 0 { "even" } else { "odd" })
+                );
+            }
+        }
+        assert_eq!(expected.next(), None);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn single_join_checks_later_ranges_before_output(
+        #[values(1, 16, 64)] batch_size: usize,
+    ) -> Result<()> {
+        let mut keys = vec![8; 17];
+        keys[0] = 5;
+        keys[16] = 5;
+        let left = build_table(
+            ("a1", &vec![1; 17]),
+            ("b1", &keys),
+            ("c1", &vec![10; 17]),
+            Some(1),
+            vec![],
+        );
+        let right = build_table(
+            ("a2", &vec![1]),
+            ("b2", &vec![2]),
+            ("c2", &vec![3]),
+            None,
+            vec![],
+        );
+        let join = NestedLoopJoinExec::try_new(
+            left,
+            right,
+            Some(prepare_join_filter()),
+            &JoinType::RightSingle,
+            Some(vec![]),
+        )?;
+        let mut stream = join.execute(0, new_task_ctx(batch_size))?;
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_contains!(
+            error.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_join_without_filter() -> Result<()> {
+        let build = record_batch!(("x", Int32, [7, 7]))?;
+        let probe = record_batch!(("y", Int32, [1, 2]))?;
+        let join = |build_rows, probe_rows| {
+            NestedLoopJoinExec::try_new(
+                TestMemoryExec::try_new_exec(
+                    &[vec![build.slice(0, build_rows)]],
+                    build.schema(),
+                    None,
+                )?,
+                TestMemoryExec::try_new_exec(
+                    &[vec![probe.slice(0, probe_rows)]],
+                    probe.schema(),
+                    None,
+                )?,
+                None,
+                &JoinType::RightSingle,
+                None,
+            )
+        };
+        for (rows, value) in [(0, None), (1, Some(7))] {
+            let plan = join(rows, 2)?;
+            let result = common::collect(plan.execute(0, new_task_ctx(16))?).await?;
+            assert_eq!(
+                concat_batches(&plan.schema(), &result)?,
+                record_batch!(("x", Int32, [value, value]), ("y", Int32, [1, 2]))?
+            );
+        }
+        let result = common::collect(join(2, 0)?.execute(0, new_task_ctx(16))?).await?;
+        assert!(result.iter().all(|batch| batch.num_rows() == 0));
+        let error = common::collect(join(2, 2)?.execute(0, new_task_ctx(16))?)
+            .await
+            .unwrap_err();
+        assert_contains!(
+            error.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_join_empty_projection() -> Result<()> {
+        let join = NestedLoopJoinExec::try_new(
+            build_left_table(),
+            build_right_table(),
+            Some(prepare_join_filter()),
+            &JoinType::RightSingle,
+            Some(vec![]),
+        )?;
+        let batches = common::collect(join.execute(0, new_task_ctx(2))?).await?;
+        assert!(batches.iter().all(|batch| batch.num_columns() == 0));
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_join_requires_a_complete_build() -> Result<()> {
+        let join = NestedLoopJoinExec::try_new(
+            build_left_table(),
+            build_right_table(),
+            Some(prepare_join_filter()),
+            &JoinType::RightSingle,
+            None,
+        )?;
+        let error =
+            common::collect(join.execute(0, task_ctx_with_memory_limit(50, 16)?)?)
+                .await
+                .unwrap_err();
+        assert!(matches!(
+            error.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        assert_contains!(join.swap_inputs().unwrap_err().to_string(), "RightSingle");
+
+        let unbounded = Arc::new(crate::streaming::StreamingTableExec::try_new(
+            join.left().schema(),
+            vec![Arc::new(crate::test::TestPartitionStream {
+                schema: join.left().schema(),
+                batches: vec![],
+            })],
+            None,
+            [],
+            true,
+            None,
+        )?);
+        let error = NestedLoopJoinExec::try_new(
+            unbounded,
+            build_right_table(),
+            None,
+            &JoinType::RightSingle,
+            None,
+        )
+        .unwrap_err();
+        assert_contains!(error.to_string(), "bounded build");
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn join_inner_with_filter(#[values(1, 2, 16)] batch_size: usize) -> Result<()> {
         let task_ctx = new_task_ctx(batch_size);
         let left = build_left_table();
@@ -5540,7 +5947,7 @@ pub(crate) mod tests {
         );
         let filter = prepare_join_filter();
 
-        // All join types support memory-limited fallback under
+        // These join types support memory-limited fallback under
         // multi-partition right inputs (left visited state is shared
         // across partitions via `FallbackCoordinator`).
         let fallback_join_types = vec![

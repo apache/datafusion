@@ -1506,8 +1506,8 @@ async fn test_filtered_join_spill_fuzz() {
 }
 
 /// Fuzz test: compare NLJ under memory pressure against the same NLJ without a
-/// memory limit, for every join type. Under pressure the left side is spilled
-/// and read back in chunks that several right partitions probe, so this
+/// memory limit, for every join type that can spill. Under pressure the left
+/// side is read back in chunks that several right partitions probe, so this
 /// exercises the unmatched rows that have to be tracked across chunks and
 /// across partitions, with chunk boundaries that random batch sizes make
 /// different on every run.

@@ -7,7 +7,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
 
@@ -22,8 +21,8 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::logical_plan::Join;
 use datafusion_expr::logical_plan::builder::unique_field_aliases;
-use datafusion_expr::logical_plan::{Join, JoinType};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
 use datafusion_expr::{
@@ -254,13 +253,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     TreeNodeRecursion::Jump,
                 ))
             }
-            // A correlated filter can only move above a join from a side whose
-            // rows the join preserves. Below the side an outer join fills with
-            // NULLs, the filter decides which rows are unmatched, so pulling it
-            // above the join changes the result. The side a semi, anti or mark
-            // join does not output cannot give its columns to a pulled up
-            // filter either.
-            LogicalPlan::Join(ref join) if !correlated_inputs_are_preserved(join) => {
+            LogicalPlan::Join(ref join) if !can_pull_up_from_join_inputs(join) => {
                 Ok(self.stop_pull_up(plan))
             }
             // An ASOF join keeps each left row once, so a filter on the left
@@ -1054,12 +1047,7 @@ fn depends_only_on_input_having_rows(plan: &LogicalPlan) -> bool {
 /// the columns it leaves out with NULL, such as the grand total row of `ROLLUP`.
 fn may_reintroduce_nulls(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Join(join) => {
-            matches!(
-                join.join_type,
-                JoinType::Left | JoinType::Right | JoinType::Full
-            )
-        }
+        LogicalPlan::Join(join) => join.join_type.is_outer(),
         LogicalPlan::Union(_) => true,
         LogicalPlan::Aggregate(aggregate) => aggregate
             .group_expr
@@ -1069,13 +1057,12 @@ fn may_reintroduce_nulls(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Whether every input of `join` that holds outer references is a side whose
-/// rows the join preserves, so a correlated filter below it can be pulled above
-/// the join without changing the result.
-fn correlated_inputs_are_preserved(join: &Join) -> bool {
-    let (left_preserved, right_preserved) = lr_is_preserved(join.join_type);
-    (left_preserved || !holds_outer_reference(&join.left))
-        && (right_preserved || !holds_outer_reference(&join.right))
+/// A correlated filter moved above a join must still see its columns and
+/// must not change which rows get NULLs or cause a single join to raise an error.
+fn can_pull_up_from_join_inputs(join: &Join) -> bool {
+    let (from_left, from_right) = join.join_type.post_join_filter_pushdown();
+    (from_left || !holds_outer_reference(&join.left))
+        && (from_right || !holds_outer_reference(&join.right))
 }
 
 /// Whether `plan` or any of its inputs holds an outer reference of the scope

@@ -7,9 +7,14 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array, new_empty_array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, UInt32Array, UInt64Array, new_empty_array,
+    new_null_array,
+};
 use arrow::compute::{TakeOptions, concat, concat_batches, take};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
+use arrow::error::ArrowError;
+use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 
 /// A logically contiguous batch backed by a sequence of [`RecordBatch`]es
@@ -190,6 +195,62 @@ impl LogicalBatch {
         }))
     }
 
+    /// Gathers projected columns in probe order, padding unmatched rows with NULLs.
+    pub(super) fn take_nullable_columns(
+        &self,
+        columns: &[usize],
+        rows: &UInt64Array,
+    ) -> Result<Vec<ArrayRef>> {
+        if columns.is_empty() {
+            return Ok(vec![]);
+        }
+        if rows.null_count() == rows.len() {
+            return Ok(columns
+                .iter()
+                .map(|&c| new_null_array(self.schema.field(c).data_type(), rows.len()))
+                .collect());
+        }
+        if let [batch] = self.segments.as_slice() {
+            return columns
+                .iter()
+                .map(|&c| Ok(take(batch.column(c), rows, None)?))
+                .collect();
+        }
+        if rows.null_count() == 0 && rows.values().is_sorted() {
+            let indices = self.row_indices(rows.values().iter().map(|&i| i as usize))?;
+            return columns
+                .iter()
+                .map(|&c| self.take_column(c, &indices))
+                .collect();
+        }
+
+        // Each segment spans a contiguous range of build indices. Sorting just
+        // the matches lets take_column visit each segment once, even when the
+        // probe alternates between segments. Share the permutation across columns.
+        let mut matches = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(probe, row)| row.map(|build| (build, probe)))
+            .collect::<Vec<_>>();
+        matches.sort_unstable_by_key(|&(build, _)| build);
+
+        let mut probe_order = vec![0; rows.len()];
+        let indices = self.row_indices(matches.into_iter().enumerate().map(
+            |(index, (build, probe))| {
+                probe_order[probe] = index as u64;
+                build as usize
+            },
+        ))?;
+        let probe_order = UInt64Array::new(probe_order.into(), rows.nulls().cloned());
+        columns
+            .iter()
+            .map(|&column| {
+                let values = self.take_column(column, &indices)?;
+                Ok(take(&values, &probe_order, None)?)
+            })
+            .collect()
+    }
+
     /// Gathers the rows selected by `indices` from column `column`, like
     /// [`take`] on the column of a plain batch.
     ///
@@ -240,7 +301,14 @@ impl LogicalBatch {
                     .collect::<Result<Vec<_>, _>>()?;
                 let arrays: Vec<&dyn Array> =
                     arrays.iter().map(|array| array.as_ref()).collect();
-                concat(&arrays)?
+                match concat(&arrays) {
+                    Err(ArrowError::DictionaryKeyOverflowError)
+                        if matches!(field.data_type(), DataType::Dictionary(..)) =>
+                    {
+                        concat_compact_dictionaries(&arrays)?
+                    }
+                    result => result?,
+                }
             }
         })
     }
@@ -286,6 +354,11 @@ impl LogicalBatch {
         Ok(concat_batches(&self.schema, pieces)?)
     }
 
+    /// Exclusive end of the segment containing the in-bounds row `row`.
+    pub(super) fn segment_end(&self, row: usize) -> usize {
+        self.offsets[self.segment_of(row, 0) + 1]
+    }
+
     /// Index of the segment holding global row `row`, which must be in
     /// bounds. `hint` is checked before falling back to a binary search.
     fn segment_of(&self, row: usize, hint: usize) -> usize {
@@ -298,6 +371,18 @@ impl LogicalBatch {
         // `offsets[0] == 0 <= row`, so at least one offset precedes the row
         self.offsets.partition_point(|&start| start <= row) - 1
     }
+}
+
+/// Arrow can concatenate whole dictionaries even if the selected rows use
+/// very few keys. Discard unused entries only when the original keys overflow.
+#[cold]
+fn concat_compact_dictionaries(arrays: &[&dyn Array]) -> Result<ArrayRef> {
+    let compact = arrays
+        .iter()
+        .map(|array| garbage_collect_any_dictionary(array.as_any_dictionary()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let arrays = compact.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+    Ok(concat(&arrays)?)
 }
 
 impl From<RecordBatch> for LogicalBatch {
@@ -427,8 +512,10 @@ mod tests {
 
     use std::ops::Range;
 
-    use arrow::array::{AsArray, Int32Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use arrow::array::{
+        DictionaryArray, Int8Array, Int32Array, StringArray, StringViewArray,
+    };
+    use arrow::datatypes::{Field, Int8Type, Int32Type, Schema};
     use datafusion_common::DataFusionError;
 
     fn schema() -> SchemaRef {
@@ -592,6 +679,28 @@ mod tests {
         assert_take(&logical_batch, &expected, &[3, 4, 4, 7, 5, 3]);
         // Selections may skip segments.
         assert_take(&logical_batch, &expected, &[0, 8]);
+    }
+
+    #[test]
+    fn matched_rows_fit_even_when_source_dictionaries_do_not() -> Result<()> {
+        let prices = |base| {
+            let values = StringViewArray::from_iter_values(
+                (0..80).map(|i| format!("p{}", base + i)),
+            );
+            let keys = Int8Array::from_iter_values(0..80);
+            let labels = DictionaryArray::<Int8Type>::try_new(keys, Arc::new(values))?;
+            RecordBatch::try_from_iter([("label", Arc::new(labels) as ArrayRef)])
+        };
+        let first = prices(0)?;
+        let input = LogicalBatch::new(first.schema(), vec![first, prices(80)?])?;
+        let rows = UInt64Array::from(vec![Some(81), None, Some(1), Some(81)]);
+        let result = input.take_nullable_columns(&[0], &rows)?;
+        let labels = arrow::compute::cast(&result[0], &DataType::Utf8View)?;
+        assert_eq!(
+            labels.as_string_view(),
+            &StringViewArray::from(vec![Some("p81"), None, Some("p1"), Some("p81")])
+        );
+        Ok(())
     }
 
     #[test]
