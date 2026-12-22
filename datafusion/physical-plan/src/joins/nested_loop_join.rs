@@ -2520,11 +2520,6 @@ impl NestedLoopJoinStream {
         batch_size: usize,
         spill_state: SpillState,
     ) -> Self {
-        // Large output batches pass through the coalescer uncopied. Without a filter
-        // every output batch is a whole right batch (or a range of left rows against
-        // a small one) that the coalescer would only copy, so all of them pass.
-        let biggest_coalesce_batch_size =
-            if filter.is_none() { 0 } else { batch_size / 2 };
         Self {
             output_schema: Arc::clone(&schema),
             join_filter: filter,
@@ -2537,7 +2532,8 @@ impl NestedLoopJoinStream {
             buffered_left_data: None,
             output_buffer: Box::new(
                 BatchCoalescer::new(schema, batch_size)
-                    .with_biggest_coalesce_batch_size(Some(biggest_coalesce_batch_size)),
+                    // Batches of at least half the target size pass through uncopied.
+                    .with_biggest_coalesce_batch_size(Some(batch_size / 2)),
             ),
             batch_size,
             current_right_batch: None,
@@ -3424,9 +3420,7 @@ impl NestedLoopJoinStream {
         );
 
         let l_row_cnt_ratio = self.batch_size / right_batch.num_rows();
-        // Without a filter, joining several left rows at once only copies both sides into
-        // a bigger batch; one left row at a time passes the right batch through instead.
-        if self.join_filter.is_some() && l_row_cnt_ratio > 10 {
+        if l_row_cnt_ratio > 10 {
             // Calculate max left rows to handle at once. This operator tries to handle
             // up to `datafusion.execution.batch_size` rows at once in the intermediate
             // batch.
@@ -5132,6 +5126,45 @@ pub(crate) mod tests {
         // limit max size of intermediate batch used in nlj to 1
         let cfg = base.session_config().clone().with_batch_size(batch_size);
         Arc::new(base.with_session_config(cfg))
+    }
+
+    /// Without a filter, a small right side still yields output batches near
+    /// `batch_size`, not one tiny batch per left row.
+    #[rstest]
+    #[tokio::test]
+    async fn join_without_filter_small_right_side_fills_batches(
+        #[values(JoinType::Inner, JoinType::Left)] join_type: JoinType,
+    ) -> Result<()> {
+        let batch_size = 64;
+        let left_values: Vec<i32> = (0..1000).collect();
+        let left = build_table(
+            ("a1", &left_values),
+            ("b1", &left_values),
+            ("c1", &left_values),
+            None,
+            Vec::new(),
+        );
+        let join = NestedLoopJoinExec::try_new(
+            left,
+            build_right_table(),
+            None,
+            &join_type,
+            None,
+        )?;
+        let batches = common::collect(join.execute(0, new_task_ctx(batch_size))?).await?;
+
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 3000);
+        let (last, full) = batches.split_last().unwrap();
+        assert!(last.num_rows() <= batch_size);
+        for batch in full {
+            assert!(
+                (batch_size / 2..=batch_size).contains(&batch.num_rows()),
+                "{} rows",
+                batch.num_rows()
+            );
+        }
+        Ok(())
     }
 
     #[rstest]
