@@ -2544,7 +2544,7 @@ dependencies = [
  "indexmap 2.15.0",
  "itertools 0.16.0",
  "parking_lot 0.13.0",
- "pin-project",
+ "pin-project-lite",
  "rand 0.9.4",
  "regex",
 ]
