@@ -166,4 +166,5 @@ pub mod generated {
 }
 
 #[cfg(doctest)]
-doc_comment::doctest!("../README.md", readme_example_test);
+#[doc = include_str!("../README.md")]
+mod readme_example_test {}

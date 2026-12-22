@@ -1769,7 +1769,6 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-session",
  "datafusion-sql",
- "doc-comment",
  "env_logger",
  "flate2",
  "futures",
@@ -2262,7 +2261,6 @@ dependencies = [
  "datafusion-proto",
  "datafusion-proto-common",
  "datafusion-session",
- "doc-comment",
  "futures",
  "libloading",
  "log",
@@ -2645,7 +2643,6 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-proto-common",
  "datafusion-proto-models",
- "doc-comment",
  "flate2",
  "object_store",
  "parking_lot 0.13.0",
@@ -2663,7 +2660,6 @@ version = "57.0.0-dev"
 dependencies = [
  "arrow",
  "datafusion-common",
- "doc-comment",
  "pbjson 0.9.0",
  "prost",
  "serde",
@@ -2908,12 +2904,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "doc-comment"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "780955b8b195a21ab8e4ac6b60dd1dbdcec1dc6c51c0617964b08c81785e12c9"
 
 [[package]]
 name = "docker_credential"
