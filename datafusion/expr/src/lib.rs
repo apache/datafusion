@@ -56,11 +56,10 @@ pub mod dml {
     pub use crate::logical_plan::dml::*;
 }
 pub mod planner;
-/// Protobuf conversions for [`WindowFrame`], [`WindowFrameBound`],
-/// [`WindowFrameUnits`], [`MergeIntoClauseKind`] and
-/// [`NullTreatment`](expr::NullTreatment), gated on the `proto` feature.
+/// Protobuf conversions and function-state encoding types gated on the `proto`
+/// feature.
 #[cfg(feature = "proto")]
-mod proto;
+pub mod proto;
 pub mod registry;
 pub mod simplify;
 pub mod sort_properties {
@@ -128,6 +127,8 @@ pub use literal::{
 };
 pub use logical_plan::*;
 pub use partition_evaluator::PartitionEvaluator;
+#[cfg(feature = "proto")]
+pub use proto::{EncodedFunction, FunctionEncodeCtx, UDFState};
 #[cfg(feature = "sql")]
 pub use sqlparser;
 pub use table_source::{TableProviderFilterPushDown, TableSource, TableType};
