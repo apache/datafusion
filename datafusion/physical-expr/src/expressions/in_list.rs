@@ -80,13 +80,18 @@ fn evaluate_list(
     let scalars = list
         .iter()
         .map(|expr| {
-            expr.evaluate(batch).and_then(|r| match r {
-                ColumnarValue::Array(_) => {
-                    exec_err!("InList expression must evaluate to a scalar")
+            let scalar = match expr.evaluate(batch)? {
+                ColumnarValue::Scalar(s) => s,
+                ColumnarValue::Array(array) if array.len() == 1 => {
+                    ScalarValue::try_from_array(&array, 0)?
                 }
-                // Flatten dictionary values
-                ColumnarValue::Scalar(ScalarValue::Dictionary(_, v)) => Ok(*v),
-                ColumnarValue::Scalar(s) => Ok(s),
+                ColumnarValue::Array(_) => {
+                    return exec_err!("InList expression must evaluate to a scalar");
+                }
+            };
+            Ok(match scalar {
+                ScalarValue::Dictionary(_, value) => *value,
+                other => other,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -116,6 +121,8 @@ fn try_evaluate_constant_list(
         }
     }
 
+    // Use one row because an empty CASE predicate has no false or NULL entries.
+    // CASE can mistake that for all rows matching and return THEN incorrectly.
     match evaluate_list(list, create_dummy_batch()?) {
         Ok(array) => Ok(Some(array)),
         Err(_) => {
@@ -3182,6 +3189,38 @@ mod tests {
             ],
         )?;
 
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn test_in_list_constant_case_null(
+        #[values(false, true)] negated: bool,
+    ) -> Result<()> {
+        // Build the physical CASE directly so the optimizer cannot fold it away.
+        // NULL AND NULL produces a predicate array with one entry per input row.
+        let batch = create_dummy_batch()?;
+        let schema = batch.schema_ref();
+        let null = lit(ScalarValue::Boolean(None));
+        let when = binary(Arc::clone(&null), Operator::And, null, schema)?;
+        let item = case(None, vec![(when, lit(5i32))], None)?;
+        let expr =
+            InListExpr::try_new(lit(5i32), vec![lit(6i32), item], negated, schema)?;
+
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![None]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_constant_case_array() -> Result<()> {
+        // CASE with two literal branches returns an array even for scalar inputs.
+        let batch = create_dummy_batch()?;
+        let item = case(None, vec![(lit(false), lit(5i32))], Some(lit(6i32)))?;
+        let expr = InListExpr::try_new(lit(6i32), vec![item], false, batch.schema_ref())?;
+
+        assert!(expr.static_filter.is_some());
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![true]));
         Ok(())
     }
 
