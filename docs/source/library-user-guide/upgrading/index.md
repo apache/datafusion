@@ -40,7 +40,8 @@ fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usiz
 `WindowAggExec` now reserves the memory of the rows it buffers, their
 concatenation and the window results ([#27868]). It cannot spill, so with a
 memory limit, a window query that needs more than the limit now fails with
-`ResourcesExhausted` instead of exceeding it.
+`ResourcesExhausted`. The results of each `PARTITION BY` partition, before they
+are concatenated, are not reserved yet.
 
 [#27868]: https://github.com/apache/datafusion/pull/27868
 

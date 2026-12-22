@@ -493,7 +493,6 @@ pub struct WindowAggStream {
     /// Maximum number of rows in an output batch, and in one call that
     /// evaluates several partitions
     batch_size: usize,
-    /// Reserves the buffered input, its concatenation and the window results
     reservation: MemoryReservation,
 }
 
@@ -600,17 +599,15 @@ impl WindowAggStream {
                 Box::pin(EmptyRecordBatchStream::new(input_schema)),
             ));
             if let Some(output) = self.compute_aggregates(input_counter)? {
-                let num_rows = output.num_rows();
-                debug_assert!(num_rows > 0);
-                // Every slice keeps the whole output alive, so a consumer that
-                // buffers slices reserves all of it with the first one. Release
-                // the reservation along with the slices instead of holding it
-                // until the last one, to limit how much is reserved twice.
-                let reserved_per_row = self.reservation.size() / num_rows;
-                for offset in (0..num_rows).step_by(self.batch_size) {
-                    let len = self.batch_size.min(num_rows - offset);
-                    let remaining_rows = num_rows - offset - len;
-                    self.reservation.resize(reserved_per_row * remaining_rows);
+                debug_assert!(output.num_rows() > 0);
+                // Every slice keeps the whole output alive, and an operator above
+                // that keeps slices (TopK, SortExec, a join build side) reserves
+                // all of it with the first one. Free the reservation so the output
+                // is not reserved twice there; under an operator that streams, the
+                // output stays unreserved until the last slice is dropped.
+                self.reservation.free();
+                for offset in (0..output.num_rows()).step_by(self.batch_size) {
+                    let len = self.batch_size.min(output.num_rows() - offset);
                     emitter.emit(output.slice(offset, len)).await;
                 }
             }
@@ -762,7 +759,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn releases_reservation_with_output_slices() -> Result<()> {
+    async fn releases_reservation_before_emitting_output() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -783,28 +780,25 @@ mod tests {
                 .with_runtime(runtime),
         );
 
-        // One input and one result column
-        let row_bytes = 2 * size_of::<i64>();
-        let mut stream = window.execute(0, Arc::clone(&context))?;
-        for remaining_rows in [10, 4, 0] {
-            stream.next().await.unwrap()?;
-            assert_eq!(pool.reserved(), remaining_rows * row_bytes);
-        }
-        assert!(stream.next().await.is_none());
-
-        // Dropping the stream early releases the rest
+        // A consumer that buffers the slices reserves the whole output with the
+        // first one, so only it may hold a reservation for the output.
+        let consumer = MemoryConsumer::new("buffering consumer").register(&pool);
+        let mut counter = RecordBatchMemoryCounter::new();
+        let mut slices = vec![];
         let mut stream = window.execute(0, context)?;
-        stream.next().await.unwrap()?;
-        assert!(pool.reserved() > 0);
-        drop(stream);
-        assert_eq!(pool.reserved(), 0);
+        while let Some(slice) = stream.next().await.transpose()? {
+            consumer.grow(counter.count_batch(&slice));
+            slices.push(slice);
+            assert_eq!(pool.reserved(), consumer.size());
+        }
+        assert_eq!(slices.len(), 3);
         Ok(())
     }
 
     #[tokio::test]
-    async fn peak_drops_input_batches_before_window_results() -> Result<()> {
+    async fn peak_releases_input_reservation_before_window_results() -> Result<()> {
         // With two input columns, the result column is 0.5x the input. The peak is
-        // the input and its concatenation (2x), unless the input is still held
+        // the input and its concatenation (2x), unless the input is still reserved
         // when the result is reserved (2.5x). The power-of-two row count makes
         // the buffer capacities exact.
         let schema = Arc::new(Schema::new(vec![
