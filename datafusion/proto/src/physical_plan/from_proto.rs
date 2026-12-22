@@ -236,7 +236,7 @@ pub fn parse_physical_expr_with_converter(
         ExprType::TryCast(_) => TryCastExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::ScalarUdf(e) => {
             let protobuf::PhysicalScalarUdfNode {
-                name,
+                function,
                 args,
                 fun_definition,
                 return_type,
@@ -244,6 +244,20 @@ pub fn parse_physical_expr_with_converter(
                 return_field_name,
                 return_field_metadata,
             } = e;
+            let name = match function {
+                Some(protobuf::physical_scalar_udf_node::Function::Name(name)) => name,
+                Some(protobuf::physical_scalar_udf_node::Function::Extension(ext)) => {
+                    return not_impl_err!(
+                        "Extension scalar function '{}' is not yet supported",
+                        ext.name
+                    );
+                }
+                None => {
+                    return Err(proto_error(
+                        "PhysicalScalarUdfNode is missing required field 'function'",
+                    ));
+                }
+            };
             let udf = match fun_definition {
                 Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
                 None => ctx
@@ -273,15 +287,31 @@ pub fn parse_physical_expr_with_converter(
             ))
         }
         ExprType::HigherOrderUdf(e) => {
-            let func = match &e.fun_definition {
-                Some(buf) => {
-                    ctx.codec().try_decode_higher_order_function(&e.name, buf)?
+            let name = match &e.function {
+                Some(protobuf::physical_higher_order_udf_node::Function::Name(name)) => {
+                    name
                 }
+                Some(protobuf::physical_higher_order_udf_node::Function::Extension(
+                    ext,
+                )) => {
+                    return not_impl_err!(
+                        "Extension higher-order function '{}' is not yet supported",
+                        ext.name
+                    );
+                }
+                None => {
+                    return Err(proto_error(
+                        "PhysicalHigherOrderUdfNode is missing required field 'function'",
+                    ));
+                }
+            };
+            let func = match &e.fun_definition {
+                Some(buf) => ctx.codec().try_decode_higher_order_function(name, buf)?,
                 None => ctx
                     .task_ctx()
-                    .higher_order_function(e.name.as_str())
+                    .higher_order_function(name.as_str())
                     .or_else(|_| {
-                        ctx.codec().try_decode_higher_order_function(&e.name, &[])
+                        ctx.codec().try_decode_higher_order_function(name, &[])
                     })?,
             };
             let func_def = Arc::clone(&func);

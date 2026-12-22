@@ -158,6 +158,15 @@ pub fn decode_physical_window_expr(
         )) => WindowFunctionDefinition::WindowUDF(
             ctx.decode_udwf(name, proto.fun_definition.as_deref())?,
         ),
+        Some(
+            physical_window_expr_node::WindowFunction::ExtensionAggrFunction(ext)
+            | physical_window_expr_node::WindowFunction::ExtensionWindowFunction(ext),
+        ) => {
+            return not_impl_err!(
+                "Extension window function '{}' is not yet supported",
+                ext.name
+            );
+        }
         None => {
             return internal_err!("Missing required field 'window_function' in protobuf");
         }

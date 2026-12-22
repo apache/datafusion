@@ -199,7 +199,11 @@ pub fn serialize_physical_expr_with_converter(
             expr_id,
             expr_type: Some(protobuf::physical_expr_node::ExprType::ScalarUdf(
                 protobuf::PhysicalScalarUdfNode {
-                    name: expr.name().to_string(),
+                    function: Some(
+                        protobuf::physical_scalar_udf_node::Function::Name(
+                            expr.name().to_string(),
+                        ),
+                    ),
                     args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
                     fun_definition: (!buf.is_empty()).then_some(buf),
                     return_type: Some(return_field.data_type().try_into()?),
@@ -216,7 +220,11 @@ pub fn serialize_physical_expr_with_converter(
             expr_id,
             expr_type: Some(protobuf::physical_expr_node::ExprType::HigherOrderUdf(
                 protobuf::PhysicalHigherOrderUdfNode {
-                    name: expr.name().to_string(),
+                    function: Some(
+                        protobuf::physical_higher_order_udf_node::Function::Name(
+                            expr.name().to_string(),
+                        ),
+                    ),
                     args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
                     fun_definition: (!buf.is_empty()).then_some(buf),
                 },
