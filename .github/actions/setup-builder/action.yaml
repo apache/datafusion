@@ -23,11 +23,17 @@ runs:
       # https://github.com/actions/checkout/issues/766
       shell: bash
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-    - name: Remove unnecessary preinstalled software
+    - name: Free disk space on small runners
       shell: bash
       run: |
+        available_kib=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }') || available_kib=0
+        if [[ $available_kib =~ ^[0-9]+$ ]] && (( available_kib >= 64 * 1024 * 1024 )); then
+          echo "At least 64 GiB free in the workspace, skipping cleanup."
+          exit 0
+        fi
+
         echo "Disk space before cleanup:"
-        df -h 
+        df -h
         apt-get clean
         # remove tool cache: about 8.5GB (github has host /opt/hostedtoolcache mounted as /__t)
         rm -rf /__t/* || true
