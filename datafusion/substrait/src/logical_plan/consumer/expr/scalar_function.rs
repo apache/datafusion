@@ -6,17 +6,25 @@ use super::literal::{
     has_struct_literal_value, name_struct_literals_like_first_struct_expr,
 };
 use crate::logical_plan::consumer::SubstraitConsumerContext;
-use crate::logical_plan::consumer::{SubstraitConsumer, from_substrait_func_args};
+use crate::logical_plan::consumer::{
+    SubstraitConsumer, from_substrait_func_args, from_substrait_type,
+};
+use DataType::*;
+use datafusion::arrow::compute::can_cast_types;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::Result;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::types::{LogicalFieldRef, NativeType};
 use datafusion::common::{
     DFSchema, DataFusionError, ScalarValue, not_impl_err, plan_err, substrait_err,
 };
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{
-    Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, expr,
+    Between, BinaryExpr, Cast, Expr, ExprSchemable, Like, Operator, expr,
 };
+use std::sync::Arc;
 use std::vec::Drain;
+use substrait::proto::Type;
 use substrait::proto::expression::ScalarFunction;
 
 pub async fn from_scalar_function(
@@ -64,7 +72,7 @@ pub async fn from_scalar_function(
 
     // try to first match the requested function into registered higher-order functions, then udfs, built-in ops
     // and finally built-in expressions
-    if let Ok(func) = higher_order_func {
+    let expr = if let Ok(func) = higher_order_func {
         let expr = Expr::HigherOrderFunction(expr::HigherOrderFunction::new(
             func.to_owned(),
             args,
@@ -79,13 +87,13 @@ pub async fn from_scalar_function(
         // `array_transform(s, x -> array_transform([1, 2], i -> get_field(x, 'a') + i))`
         // the inner call uses `x`, so it is resolved when the outer call is.
         if uses_outer_lambda_parameters(&expr, &mut Vec::new())? {
-            Ok(expr)
+            expr
         } else {
-            Ok(expr.resolve_lambda_variables(input_schema)?.data)
+            expr.resolve_lambda_variables(input_schema)?.data
         }
     } else if let Ok(func) = udf_func {
         let call = expr::ScalarFunction::new_udf(func.to_owned(), args);
-        Ok(name_struct_literal_args_if_needed(call, input_schema))
+        name_struct_literal_args_if_needed(call, input_schema)
     } else if let Some(op) = name_to_op(fn_name) {
         if args.len() < 2 {
             return not_impl_err!(
@@ -96,13 +104,169 @@ pub async fn from_scalar_function(
         // an operator always combines its operands, so they need the same field names
         name_struct_literals_like_first_struct_expr(&mut args, input_schema);
         // In those cases we build a balanced tree of BinaryExprs
-        arg_list_to_binary_op_tree(op, args)
+        arg_list_to_binary_op_tree(op, args)?
     } else if let Some(builder) = BuiltinExprBuilder::try_from_name(fn_name) {
         // these combine their arguments too, as in `s BETWEEN low AND high`
         name_struct_literals_like_first_struct_expr(&mut args, input_schema);
-        builder.build(consumer, f, args)
+        builder.build(consumer, f, args)?
     } else {
-        not_impl_err!("Unsupported function name: {fn_name:?}")
+        return not_impl_err!("Unsupported function name: {fn_name:?}");
+    };
+
+    cast_to_output_type(
+        consumer,
+        fn_signature,
+        f.output_type.as_ref(),
+        expr,
+        input_schema,
+    )
+}
+
+/// Casts `expr` to the function's Substrait `output_type` when DataFusion infers
+/// a different type for it.
+///
+/// The cast is applied even when the declared type is narrower: a value that doesn't fit is an error at execution
+/// time, not a silently different schema.
+///
+/// A declared type of another kind than the inferred one, such as `bool` for a
+/// function DataFusion computes as `fp32`, is an error when consuming the plan.
+///
+/// Output types DataFusion cannot represent, and expressions whose type cannot
+/// be inferred, such as a lambda body that uses an outer lambda's parameter, are
+/// left unchanged.
+fn cast_to_output_type(
+    consumer: &impl SubstraitConsumer,
+    fn_signature: &str,
+    output_type: Option<&Type>,
+    expr: Expr,
+    input_schema: &DFSchema,
+) -> Result<Expr> {
+    let Some(output_type) = output_type else {
+        return Ok(expr);
+    };
+    let Ok(declared) = from_substrait_type(consumer, output_type, &[], &mut 0) else {
+        return Ok(expr);
+    };
+    let Ok(inferred) = expr.get_type(input_schema) else {
+        return Ok(expr);
+    };
+    let target = cast_target(&declared, &inferred);
+    if target == inferred {
+        return Ok(expr);
+    }
+    if !same_kind(&declared, &inferred) || !can_cast_types(&inferred, &target) {
+        return plan_err!(
+            "Substrait function {fn_signature} declares output type {declared}, \
+             but DataFusion computes {inferred}, which cannot be cast to it"
+        );
+    }
+    Ok(Expr::Cast(Cast::new(Box::new(expr), target)))
+}
+
+/// Returns the type to cast a value of type `inferred` to so that it has the
+/// Substrait type `declared`, which is `inferred` itself when they already agree.
+fn cast_target(declared: &DataType, inferred: &DataType) -> DataType {
+    if same_logical_type(declared, inferred) {
+        return inferred.clone();
+    }
+    let with_type = |field: &FieldRef, declared: &DataType| {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(cast_target(declared, field.data_type())),
+        )
+    };
+    match (declared, inferred) {
+        (_, Dictionary(key, value)) => {
+            Dictionary(key.clone(), Box::new(cast_target(declared, value)))
+        }
+        (Struct(declared_fields), Struct(fields))
+            if declared_fields.len() == fields.len() =>
+        {
+            Struct(
+                fields
+                    .iter()
+                    .zip(declared_fields.iter())
+                    .map(|(field, declared)| with_type(field, declared.data_type()))
+                    .collect(),
+            )
+        }
+        (List(declared) | LargeList(declared), List(field)) => {
+            List(with_type(field, declared.data_type()))
+        }
+        (List(declared) | LargeList(declared), LargeList(field)) => {
+            LargeList(with_type(field, declared.data_type()))
+        }
+        (List(declared) | LargeList(declared), ListView(field)) => {
+            ListView(with_type(field, declared.data_type()))
+        }
+        (List(declared) | LargeList(declared), LargeListView(field)) => {
+            LargeListView(with_type(field, declared.data_type()))
+        }
+        (List(declared) | LargeList(declared), FixedSizeList(field, size)) => {
+            FixedSizeList(with_type(field, declared.data_type()), *size)
+        }
+        (Map(declared, _), Map(entries, sorted)) => {
+            Map(with_type(entries, declared.data_type()), *sorted)
+        }
+        _ => declared.clone(),
+    }
+}
+
+/// Returns whether `a` and `b` are the same Substrait type: the same
+/// [`NativeType`], except that a timestamp's time zone only matters in whether
+/// it has one, as Substrait's `precision_timestamp_tz` carries no zone name.
+///
+/// [`NativeType`] also compares the field names and nullability of nested
+/// types, which Substrait doesn't carry either. [`cast_target`] recurses into
+/// nested types that differ, so those differences alone never add a cast.
+fn same_logical_type(a: &DataType, b: &DataType) -> bool {
+    match (a, b) {
+        (Timestamp(unit_a, tz_a), Timestamp(unit_b, tz_b)) => {
+            unit_a == unit_b && tz_a.is_some() == tz_b.is_some()
+        }
+        _ => NativeType::from(a) == NativeType::from(b),
+    }
+}
+
+/// Returns whether `a` and `b` are the same kind of type, between which a cast
+/// keeps the meaning of the value: numbers, dates and timestamps, times,
+/// intervals and durations, strings, binaries, and nested types whose parts
+/// are of the same kinds. A `NULL` is of every kind.
+fn same_kind(a: &DataType, b: &DataType) -> bool {
+    same_native_kind(&NativeType::from(a), &NativeType::from(b))
+}
+
+fn same_native_kind(a: &NativeType, b: &NativeType) -> bool {
+    let fields_of_same_kind = |a: &LogicalFieldRef, b: &LogicalFieldRef| {
+        same_native_kind(a.logical_type.native(), b.logical_type.native())
+    };
+    match (a, b) {
+        (
+            NativeType::List(a) | NativeType::FixedSizeList(a, _),
+            NativeType::List(b) | NativeType::FixedSizeList(b, _),
+        )
+        | (NativeType::Map(a), NativeType::Map(b)) => fields_of_same_kind(a, b),
+        (NativeType::Struct(a), NativeType::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(a, b)| fields_of_same_kind(a, b))
+        }
+        _ => {
+            let date_or_timestamp = |t: &NativeType| t.is_date() || t.is_timestamp();
+            let interval_or_duration =
+                |t: &NativeType| t.is_interval() || t.is_duration();
+            a.is_null()
+                || b.is_null()
+                || a.is_numeric() && b.is_numeric()
+                || date_or_timestamp(a) && date_or_timestamp(b)
+                || a.is_time() && b.is_time()
+                || interval_or_duration(a) && interval_or_duration(b)
+                || a.is_binary() && b.is_binary()
+                || a == b
+        }
     }
 }
 
@@ -496,19 +660,27 @@ impl BuiltinExprBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{arg_list_to_binary_op_tree, case_insensitive_option};
+    use super::{
+        arg_list_to_binary_op_tree, case_insensitive_option, cast_target, same_kind,
+    };
     use crate::extensions::Extensions;
     use crate::logical_plan::consumer::SubstraitConsumerContext;
     use crate::logical_plan::consumer::tests::TEST_SESSION_STATE;
     use crate::logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use crate::variation_const::{
+        DECIMAL_128_TYPE_VARIATION_REF, LARGE_CONTAINER_TYPE_VARIATION_REF,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::{DFSchema, Result, ScalarValue};
-    use datafusion::logical_expr::{Expr, Operator};
+    use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlanBuilder, Operator};
+    use datafusion::prelude::SessionContext;
     use insta::assert_snapshot;
-    use substrait::proto::expression::literal::LiteralType;
+    use std::sync::Arc;
+    use substrait::proto::expression::literal::{self, LiteralType};
     use substrait::proto::expression::{Literal, RexType, ScalarFunction};
     use substrait::proto::function_argument::ArgType;
-    use substrait::proto::{Expression, FunctionArgument};
+    use substrait::proto::{Expression, FunctionArgument, Type, r#type};
 
     /// Test that large argument lists for binary operations do not crash the consumer
     #[tokio::test]
@@ -847,6 +1019,368 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        Ok(())
+    }
+
+    fn decimal_literal_arg(value: i128, precision: u8, scale: i8) -> FunctionArgument {
+        FunctionArgument {
+            arg_type: Some(ArgType::Value(Expression {
+                rex_type: Some(RexType::Literal(Literal {
+                    nullable: false,
+                    type_variation_reference: DECIMAL_128_TYPE_VARIATION_REF,
+                    literal_type: Some(LiteralType::Decimal(literal::Decimal {
+                        value: value.to_le_bytes().to_vec(),
+                        precision: precision as i32,
+                        scale: scale as i32,
+                    })),
+                })),
+            })),
+        }
+    }
+
+    fn decimal_type(precision: u8, scale: i8) -> Type {
+        Type {
+            kind: Some(r#type::Kind::Decimal(r#type::Decimal {
+                precision: precision as i32,
+                scale: scale as i32,
+                type_variation_reference: DECIMAL_128_TYPE_VARIATION_REF,
+                nullability: r#type::Nullability::Nullable as i32,
+            })),
+        }
+    }
+
+    fn function_arg(func: ScalarFunction) -> FunctionArgument {
+        FunctionArgument {
+            arg_type: Some(ArgType::Value(Expression {
+                rex_type: Some(RexType::ScalarFunction(func)),
+            })),
+        }
+    }
+
+    /// `100 * x / x` over `decimal<38,9>` values, declared as `decimal<38,6>`
+    /// at each step as the Substrait decimal rules derive. Without honouring
+    /// `output_type`, DataFusion's multiply keeps scale 18 and the divide adds 4
+    /// more, returning `decimal<38,22>`; the extra scale also leaves the divide
+    /// little headroom before its upscaled dividend overflows i128.
+    #[tokio::test]
+    async fn test_decimal_arithmetic_uses_declared_output_type() -> Result<()> {
+        let mut extensions = Extensions::default();
+        extensions
+            .functions
+            .insert(0, String::from("multiply:dec_dec"));
+        extensions
+            .functions
+            .insert(1, String::from("divide:dec_dec"));
+        let consumer = DefaultSubstraitConsumer::new(&extensions, &TEST_SESSION_STATE);
+
+        // 326073.6 at scale 9
+        let x = 326_073_600_000_000_i128;
+        let multiply = ScalarFunction {
+            function_reference: 0,
+            arguments: vec![
+                decimal_literal_arg(100_000_000_000, 38, 9),
+                decimal_literal_arg(x, 38, 9),
+            ],
+            output_type: Some(decimal_type(38, 6)),
+            ..Default::default()
+        };
+        let divide = ScalarFunction {
+            function_reference: 1,
+            arguments: vec![function_arg(multiply), decimal_literal_arg(x, 38, 9)],
+            output_type: Some(decimal_type(38, 6)),
+            ..Default::default()
+        };
+
+        let schema = DFSchema::empty();
+        let expr = consumer
+            .consume_scalar_function(
+                &divide,
+                &schema,
+                &SubstraitConsumerContext::default(),
+            )
+            .await?;
+        assert_eq!(expr.get_type(&schema)?, DataType::Decimal128(38, 6));
+
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![expr.alias("pct")])?
+            .build()?;
+        let batches = SessionContext::new()
+            .execute_logical_plan(plan)
+            .await?
+            .collect()
+            .await?;
+        assert_snapshot!(pretty_format_batches(&batches)?, @"
+        +------------+
+        | pct        |
+        +------------+
+        | 100.000000 |
+        +------------+
+        ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_matching_output_type_is_not_cast() -> Result<()> {
+        let mut extensions = Extensions::default();
+        extensions.functions.insert(0, String::from("add:dec_dec"));
+        let consumer = DefaultSubstraitConsumer::new(&extensions, &TEST_SESSION_STATE);
+
+        let add = ScalarFunction {
+            function_reference: 0,
+            arguments: vec![decimal_literal_arg(1, 10, 2), decimal_literal_arg(2, 10, 2)],
+            output_type: Some(decimal_type(11, 2)),
+            ..Default::default()
+        };
+        let expr = consumer
+            .consume_scalar_function(
+                &add,
+                &DFSchema::empty(),
+                &SubstraitConsumerContext::default(),
+            )
+            .await?;
+        assert!(matches!(expr, Expr::BinaryExpr(_)), "unexpected {expr:?}");
+        Ok(())
+    }
+
+    async fn multiply_15_2(
+        extensions: &Extensions,
+        value: i128,
+        output_type: Type,
+    ) -> Result<Expr> {
+        let consumer = DefaultSubstraitConsumer::new(extensions, &TEST_SESSION_STATE);
+        let multiply = ScalarFunction {
+            function_reference: 0,
+            arguments: vec![
+                decimal_literal_arg(value, 15, 2),
+                decimal_literal_arg(value, 15, 2),
+            ],
+            output_type: Some(output_type),
+            ..Default::default()
+        };
+        consumer
+            .consume_scalar_function(
+                &multiply,
+                &DFSchema::empty(),
+                &SubstraitConsumerContext::default(),
+            )
+            .await
+    }
+
+    /// Calcite caps decimal precision at 19, so Isthmus declares
+    /// `decimal<15,2> * decimal<15,2>` as `decimal<19,4>` while DataFusion
+    /// computes `decimal<31,4>`. The declared type is honoured, and a product
+    /// that doesn't fit in it fails instead of returning a wider type.
+    #[tokio::test]
+    async fn test_narrowing_output_type_is_cast() -> Result<()> {
+        let mut extensions = Extensions::default();
+        extensions
+            .functions
+            .insert(0, String::from("multiply:dec_dec"));
+
+        let expr = multiply_15_2(&extensions, 150, decimal_type(19, 4)).await?;
+        assert_eq!(
+            expr.get_type(&DFSchema::empty())?,
+            DataType::Decimal128(19, 4)
+        );
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![expr.alias("product")])?
+            .build()?;
+        let batches = SessionContext::new()
+            .execute_logical_plan(plan)
+            .await?
+            .collect()
+            .await?;
+        assert_snapshot!(pretty_format_batches(&batches)?, @"
+        +---------+
+        | product |
+        +---------+
+        | 2.2500  |
+        +---------+
+        ");
+
+        // 10^12 squared has 25 integer digits, more than decimal<19,4> holds
+        let expr =
+            multiply_15_2(&extensions, 100_000_000_000_000, decimal_type(19, 4)).await?;
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![expr.alias("product")])?
+            .build()?;
+        let result = SessionContext::new()
+            .execute_logical_plan(plan)
+            .await?
+            .collect()
+            .await;
+        assert!(result.is_err(), "expected an overflow, got {result:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_output_type_that_cannot_be_cast_is_an_error() -> Result<()> {
+        let mut extensions = Extensions::default();
+        extensions
+            .functions
+            .insert(0, String::from("multiply:dec_dec"));
+        let output_type = Type {
+            kind: Some(r#type::Kind::Struct(r#type::Struct {
+                types: vec![decimal_type(31, 4), decimal_type(31, 4)],
+                ..Default::default()
+            })),
+        };
+
+        let err = multiply_15_2(&extensions, 1, output_type)
+            .await
+            .unwrap_err();
+        assert_snapshot!(err.strip_backtrace(), @"Error during planning: Substrait function multiply:dec_dec declares output type Struct(\"c0\": Decimal128(31, 4), \"c1\": Decimal128(31, 4)), but DataFusion computes Decimal128(31, 4), which cannot be cast to it");
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_target() {
+        use DataType::*;
+        let field =
+            |name: &str, data_type: DataType| Arc::new(Field::new(name, data_type, true));
+        let utc = || Some(Arc::from("UTC"));
+        let offset = || Some(Arc::from("+00:00"));
+        let dictionary = |value: DataType| Dictionary(Box::new(Int32), Box::new(value));
+
+        // Types that agree keep DataFusion's representation, without a cast.
+        for (declared, inferred) in [
+            (Int64, Int64),
+            (Utf8, Utf8View),
+            (LargeUtf8, Utf8),
+            (Binary, BinaryView),
+            (Date32, Date64),
+            (Time64(TimeUnit::Microsecond), Time32(TimeUnit::Microsecond)),
+            (Decimal128(38, 6), Decimal256(38, 6)),
+            (
+                Timestamp(TimeUnit::Microsecond, offset()),
+                Timestamp(TimeUnit::Microsecond, utc()),
+            ),
+            (Utf8, dictionary(Utf8View)),
+            (
+                Int64,
+                RunEndEncoded(field("run_ends", Int32), field("values", Int64)),
+            ),
+            (
+                Struct(vec![field("c0", Timestamp(TimeUnit::Second, offset()))].into()),
+                Struct(vec![field("t", Timestamp(TimeUnit::Second, utc()))].into()),
+            ),
+            (
+                List(field("item", Utf8)),
+                LargeList(field("element", Utf8View)),
+            ),
+            (
+                Struct(vec![field("c0", Int64)].into()),
+                Struct(vec![field("a", Int64)].into()),
+            ),
+        ] {
+            assert_eq!(cast_target(&declared, &inferred), inferred, "{declared}");
+        }
+
+        // Types that don't agree take the declared type, widening or narrowing.
+        for (declared, inferred) in [
+            (Float64, Int64),
+            (Int32, Int64),
+            (Float32, Float64),
+            (Decimal128(19, 4), Decimal128(31, 4)),
+            (Decimal128(38, 6), Decimal128(38, 22)),
+            (
+                Timestamp(TimeUnit::Microsecond, None),
+                Timestamp(TimeUnit::Nanosecond, None),
+            ),
+            (
+                Timestamp(TimeUnit::Nanosecond, offset()),
+                Timestamp(TimeUnit::Nanosecond, None),
+            ),
+            (Int64, Null),
+        ] {
+            assert_eq!(cast_target(&declared, &inferred), declared, "{inferred}");
+        }
+
+        // Nested types keep DataFusion's field names and containers, and only
+        // take the declared types of what they hold.
+        assert_eq!(
+            cast_target(
+                &Struct(vec![field("c0", Int64), field("c1", Utf8)].into()),
+                &Struct(vec![field("a", Int32), field("b", Utf8View)].into()),
+            ),
+            Struct(vec![field("a", Int64), field("b", Utf8View)].into()),
+        );
+        assert_eq!(
+            cast_target(
+                &List(field("item", Struct(vec![field("c0", Float64)].into()))),
+                &LargeList(field("element", Struct(vec![field("x", Float32)].into()))),
+            ),
+            LargeList(field("element", Struct(vec![field("x", Float64)].into()))),
+        );
+        assert_eq!(cast_target(&Int64, &dictionary(Int32)), dictionary(Int64));
+
+        for (a, b) in [
+            (Int64, Decimal128(38, 6)),
+            (Float32, UInt8),
+            (Date32, Timestamp(TimeUnit::Second, None)),
+            (Utf8, dictionary(LargeUtf8)),
+            (
+                Float64,
+                RunEndEncoded(field("run_ends", Int32), field("values", Int32)),
+            ),
+            (
+                Struct(vec![field("c0", Null)].into()),
+                Struct(vec![field("a", Utf8)].into()),
+            ),
+            (Int64, Null),
+        ] {
+            assert!(same_kind(&a, &b), "{a} and {b}");
+        }
+        for (a, b) in [
+            (Boolean, Float32),
+            (Utf8, Int64),
+            (Timestamp(TimeUnit::Second, None), Int64),
+            (Utf8, Binary),
+            (
+                Struct(vec![field("c0", Int64)].into()),
+                Struct(vec![field("a", Utf8)].into()),
+            ),
+        ] {
+            assert!(!same_kind(&a, &b), "{a} and {b}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_numeric_output_type_is_not_cast() -> Result<()> {
+        let mut extensions = Extensions::default();
+        extensions
+            .functions
+            .insert(0, String::from("str_concat:str_str"));
+        let consumer = DefaultSubstraitConsumer::new(&extensions, &TEST_SESSION_STATE);
+
+        let string_arg = |value: &str| FunctionArgument {
+            arg_type: Some(ArgType::Value(Expression {
+                rex_type: Some(RexType::Literal(Literal {
+                    nullable: false,
+                    type_variation_reference: 0,
+                    literal_type: Some(LiteralType::String(value.to_string())),
+                })),
+            })),
+        };
+        let concat = ScalarFunction {
+            function_reference: 0,
+            arguments: vec![string_arg("a"), string_arg("b")],
+            output_type: Some(Type {
+                kind: Some(r#type::Kind::String(r#type::String {
+                    type_variation_reference: LARGE_CONTAINER_TYPE_VARIATION_REF,
+                    nullability: r#type::Nullability::Nullable as i32,
+                })),
+            }),
+            ..Default::default()
+        };
+        let expr = consumer
+            .consume_scalar_function(
+                &concat,
+                &DFSchema::empty(),
+                &SubstraitConsumerContext::default(),
+            )
+            .await?;
+        assert!(matches!(expr, Expr::BinaryExpr(_)), "unexpected {expr:?}");
         Ok(())
     }
 }
