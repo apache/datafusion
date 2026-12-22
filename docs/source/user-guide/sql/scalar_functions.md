@@ -4921,7 +4921,7 @@ Converts an array of arrays to a flat array.
 - Applies to any depth of nested arrays
 - Does not change arrays that are already flat
 
-The flattened array contains all the elements from all source arrays.
+The flattened array contains all the elements from all source arrays. A NULL inner array adds no elements, while NULL elements inside an inner array are kept, so `[[9, NULL], NULL]` becomes `[9, NULL]`. A NULL input row stays NULL.
 
 ```sql
 flatten(array)
