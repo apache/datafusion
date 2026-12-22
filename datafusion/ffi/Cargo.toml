@@ -65,7 +65,6 @@ datafusion-functions = { workspace = true }
 datafusion-functions-aggregate = { workspace = true }
 datafusion-functions-aggregate-common = { workspace = true }
 datafusion-functions-window = { workspace = true }
-doc-comment = { workspace = true }
 
 [features]
 default = ["parquet"]
