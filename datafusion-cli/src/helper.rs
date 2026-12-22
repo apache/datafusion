@@ -259,6 +259,10 @@ mod tests {
             "orders",
             "customers",
             "order",
+            "where",
+            "table",
+            "unnest",
+            "interval",
             "customer orders",
             "MixedCase",
         ] {

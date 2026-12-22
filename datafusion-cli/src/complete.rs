@@ -111,8 +111,25 @@ fn table_prefix<'a>(
 }
 
 fn is_bare_name(name: &str, dialect: &dyn SqlDialect) -> bool {
-    matches!(
-        Tokenizer::new(dialect, name).tokenize().as_deref(),
-        Ok([Token::Word(word)]) if word.keyword == Keyword::NoKeyword && word.quote_style.is_none()
-    )
+    let Ok(tokens) = Tokenizer::new(dialect, name).tokenize() else {
+        return false;
+    };
+    let [Token::Word(word)] = tokens.as_slice() else {
+        return false;
+    };
+    if word.quote_style.is_some() {
+        return false;
+    }
+    let keyword = word.keyword;
+    if keyword == Keyword::NoKeyword {
+        return true;
+    }
+
+    // DATA is a keyword but can name a table. Check for special forms like
+    // TABLE(...) and use the dialect's alias rules to skip clauses like ORDER BY.
+    let mut parser = Parser::new(dialect).with_tokens(tokens);
+    !dialect.is_reserved_for_identifier(keyword)
+        && matches!(parser.parse_table_factor(), Ok(TableFactor::Table { .. }))
+        && dialect.is_table_factor(&keyword, &mut parser)
+        && dialect.is_table_alias(&keyword, &mut parser)
 }
