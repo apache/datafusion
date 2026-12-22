@@ -509,6 +509,10 @@ pub(crate) fn estimate_join_statistics(
     schema: &Schema,
     filter: Option<&JoinFilter>,
 ) -> Result<Statistics> {
+    // Without keys or a filter, an inner join pairs every left row with every right row.
+    if on.is_empty() && filter.is_none() && *join_type == JoinType::Inner {
+        return Ok(stats_cartesian_product(left_stats, right_stats));
+    }
     let filter_selectivity = if *join_type == JoinType::Inner {
         filter
             .map(|filter| {
@@ -3708,6 +3712,24 @@ mod tests {
             Some(&filter),
         )?;
         assert_eq!(with_filter.num_rows, Inexact(49));
+        Ok(())
+    }
+
+    #[test]
+    fn test_inner_join_without_keys_or_filter_is_a_cartesian_product() -> Result<()> {
+        let (left_stats, right_stats, _, join_schema, _, _) = residual_join_test_inputs();
+        let expected = left_stats.num_rows.multiply(&right_stats.num_rows);
+        let stats = estimate_join_statistics(
+            left_stats,
+            right_stats,
+            &vec![],
+            NullEquality::NullEqualsNothing,
+            &JoinType::Inner,
+            &join_schema,
+            None,
+        )?;
+        assert!(expected.is_exact().unwrap_or(false));
+        assert_eq!(stats.num_rows, expected);
         Ok(())
     }
 

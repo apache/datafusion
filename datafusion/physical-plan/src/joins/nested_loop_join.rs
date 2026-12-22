@@ -24,7 +24,7 @@ use crate::joins::probe_completion::{Completion, ProbeCompletion};
 use crate::joins::utils::{
     BuildProbeJoinMetrics, ColumnIndex, JoinFilter, OnceAsync, OnceFut,
     boolean_mask_from_filter, build_join_schema, check_join_is_valid,
-    estimate_join_statistics, need_produce_right_in_final, stats_cartesian_product,
+    estimate_join_statistics, need_produce_right_in_final,
 };
 use crate::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet, RatioMetrics,
@@ -804,12 +804,6 @@ impl ExecutionPlan for NestedLoopJoinExec {
 
         let left_stats = input_stats[0].as_ref().clone();
         let right_stats = input_stats[1].as_ref().clone();
-
-        // An inner join without a filter is a cross join: every pair of rows.
-        if self.filter.is_none() && self.join_type == JoinType::Inner {
-            let stats = stats_cartesian_product(left_stats, right_stats);
-            return Ok(Arc::new(stats.project(self.projection.as_ref())));
-        }
 
         let stats = estimate_join_statistics(
             left_stats,
