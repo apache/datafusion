@@ -7119,21 +7119,32 @@ fn ordered_by(name: &str, descending: bool) -> Result<LexOrdering> {
 /// Runs `EnsureRequirements` on `plan`, then again on its output, and returns
 /// the plan after the first run. A plan that selects rows by position must not
 /// change on the second run either.
+///
+/// As in the optimizer, `OutputRequirements` adds the output requirements of
+/// the plan before the runs and removes them after, so that the root of the
+/// plan keeps what the query asks for.
 fn ensure_requirements_twice(plan: Arc<dyn ExecutionPlan>) -> Result<String> {
     let config = test_suite_default_config_options();
+    let plan = OutputRequirements::new_add_mode().optimize(plan, &config)?;
     let once = EnsureRequirements::new().optimize(plan, &config)?;
     let twice = EnsureRequirements::new().optimize(Arc::clone(&once), &config)?;
+    let once = OutputRequirements::new_remove_mode().optimize(once, &config)?;
+    let twice = OutputRequirements::new_remove_mode().optimize(twice, &config)?;
     let once = displayable(once.as_ref()).indent(true).to_string();
     let twice = displayable(twice.as_ref()).indent(true).to_string();
     assert_eq!(once, twice, "a second run changed the plan");
     Ok(once)
 }
 
-/// Runs `EnsureRequirements` on `plan` once and returns the plan.
-fn ensure_requirements_once(plan: Arc<dyn ExecutionPlan>) -> Result<String> {
+/// Runs `EnsureRequirements` on `plan` once, with the output requirements of
+/// the plan added as in [`ensure_requirements_twice`], and returns the plan.
+fn ensure_requirements_once(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let config = test_suite_default_config_options();
+    let plan = OutputRequirements::new_add_mode().optimize(plan, &config)?;
     let plan = EnsureRequirements::new().optimize(plan, &config)?;
-    Ok(displayable(plan.as_ref()).indent(true).to_string())
+    OutputRequirements::new_remove_mode().optimize(plan, &config)
 }
 
 /// An offset skips the first rows of its input in their order. A sort above it
@@ -7292,7 +7303,7 @@ fn local_limit_keeps_the_partitions_of_its_input() -> Result<()> {
     let coalesce = Arc::new(CoalescePartitionsExec::new(limit));
     let plan = sort_exec(ordered_by("c", false)?, coalesce);
 
-    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r"
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
     SortPreservingMergeExec: [c@2 ASC]
       SortExec: expr=[c@2 ASC], preserve_partitioning=[true]
         LocalLimitExec: fetch=2
@@ -7478,7 +7489,7 @@ fn local_limit_keeps_both_sides_of_a_partitioned_join() -> Result<()> {
     let limit = Arc::new(LocalLimitExec::new(join, 2));
     let plan = sort_exec(ordered_by("c", false)?, limit);
 
-    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r"
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
     SortPreservingMergeExec: [c@2 ASC]
       SortExec: expr=[c@2 ASC], preserve_partitioning=[true]
         LocalLimitExec: fetch=2
@@ -7504,7 +7515,7 @@ fn local_limit_keeps_the_merges_below_a_union() -> Result<()> {
     let limit = Arc::new(LocalLimitExec::new(union_exec(vec![merge()?, merge()?]), 2));
     let plan = sort_exec(ordered_by("c", false)?, limit);
 
-    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r"
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
     SortPreservingMergeExec: [c@2 ASC]
       SortExec: expr=[c@2 ASC], preserve_partitioning=[true]
         LocalLimitExec: fetch=2
@@ -7645,7 +7656,11 @@ fn local_limit_does_not_keep_partitions_a_window_cannot_use() -> Result<()> {
     );
     let plan = Arc::new(LocalLimitExec::new(window, 2));
 
-    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r#"
+    // The first run adds the hash repartition and the sort that the window
+    // needs. They are now between the limit and the merge, so the limit no
+    // longer depends on the merge, and the second run removes it.
+    let once = ensure_requirements_once(plan)?;
+    insta::assert_snapshot!(displayable(once.as_ref()).indent(true), @r#"
     LocalLimitExec: fetch=2
       BoundedWindowAggExec: wdw=[count: Field { "count": Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
         SortExec: expr=[c@2 ASC NULLS LAST], preserve_partitioning=[true]
@@ -7653,6 +7668,13 @@ fn local_limit_does_not_keep_partitions_a_window_cannot_use() -> Result<()> {
             RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
               SortPreservingMergeExec: [c@2 DESC]
                 DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    "#);
+    insta::assert_snapshot!(ensure_requirements_twice(once)?, @r#"
+    LocalLimitExec: fetch=2
+      BoundedWindowAggExec: wdw=[count: Field { "count": Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        SortExec: expr=[c@2 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([c@2], 10), input_partitions=2
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
     "#);
     Ok(())
 }
@@ -7727,7 +7749,7 @@ fn local_limit_does_not_keep_a_repartition_that_loses_the_order() -> Result<()> 
     insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
     LocalLimitExec: fetch=2
       FilterExec: c@2 = 0
-        RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=2, preserve_order=true, sort_exprs=c@2 DESC
+        RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=2
           DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
     ");
     Ok(())
