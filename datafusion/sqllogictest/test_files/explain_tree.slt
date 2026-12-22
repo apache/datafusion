@@ -1683,7 +1683,7 @@ physical_plan
 17)└───────────────────────────┘
 
 
-# Test explain tree rendering for CoalesceBatchesExec with limit
+# Test explain tree rendering for a filter with limit
 statement ok
 CREATE TABLE IF NOT EXISTS t1 (a INT) AS VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9),(10);
 
