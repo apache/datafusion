@@ -616,9 +616,10 @@ impl PhysicalExpr for CastExpr {
         // optimizers from assuming a non-null result when a null input could
         // still propagate.  `return_field()` continues to expose the exact
         // target metadata separately.
-        let child_nullable = self.expr.nullable(input_schema)?;
-        let target_nullable = self.resolved_target_field(input_schema)?.is_nullable();
-        Ok(child_nullable || target_nullable)
+        //
+        // Do not derive this from `resolved_target_field()`: it visits the child
+        // again, which is exponential in the depth of nested casts.
+        Ok(self.expr.nullable(input_schema)? || self.target_nullable().unwrap_or(false))
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
@@ -906,7 +907,7 @@ pub fn cast(
 mod tests {
     use super::*;
 
-    use crate::expressions::column::col;
+    use crate::expressions::{binary, column::col, lit};
 
     use arrow::{
         array::{
@@ -922,9 +923,11 @@ mod tests {
         as_uint8_array,
     };
     use datafusion_common::rounding::{next_down, next_up};
+    use datafusion_expr_common::operator::Operator;
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use insta::assert_snapshot;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_cast_constraint_propagation() -> Result<()> {
@@ -1746,6 +1749,101 @@ mod tests {
         assert_eq!(type_only.target_nullable(), None);
         assert!(!type_only.has_explicit_metadata());
         assert!(!type_only.has_explicit_nullability());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cast_of_nullable_child_with_non_null_field_is_nullable() -> Result<()> {
+        // The inner cast's field is declared non-null, but its input can still be null.
+        let schema = Schema::new(vec![Field::new("a", Int32, true)]);
+        let inner = Arc::new(CastExpr::new_with_target_field(
+            col("a", &schema)?,
+            Arc::new(Field::new("a", Int64, false)),
+            None,
+        ));
+        assert!(!inner.return_field(&schema)?.is_nullable());
+
+        let outer = CastExpr::new(inner, Float64, None);
+        assert!(outer.nullable(&schema)?);
+
+        Ok(())
+    }
+
+    /// Leaf expression that counts the calls to `nullable`.
+    #[derive(Debug)]
+    struct CountingExpr(AtomicUsize);
+
+    impl PartialEq for CountingExpr {
+        fn eq(&self, other: &Self) -> bool {
+            std::ptr::eq(self, other)
+        }
+    }
+
+    impl Eq for CountingExpr {}
+
+    impl Hash for CountingExpr {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            std::ptr::hash(self, state);
+        }
+    }
+
+    impl fmt::Display for CountingExpr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "counting")
+        }
+    }
+
+    impl PhysicalExpr for CountingExpr {
+        fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+            Ok(Float64)
+        }
+
+        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+
+        fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
+            unimplemented!()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(self, f)
+        }
+    }
+
+    #[test]
+    fn nested_cast_nullable_visits_each_child_once() -> Result<()> {
+        let schema = Schema::empty();
+        let leaf = Arc::new(CountingExpr(AtomicUsize::new(0)));
+
+        // CAST(CAST(leaf > 1 AS DOUBLE) > 1 AS DOUBLE) ...
+        let mut expr: Arc<dyn PhysicalExpr> = Arc::<CountingExpr>::clone(&leaf);
+        for _ in 0..10 {
+            let comparison = binary(expr, Operator::Gt, lit(1.0), &schema)?;
+            expr = Arc::new(CastExpr::new(comparison, Float64, None));
+        }
+
+        // Building the expression may ask for nullability as well
+        leaf.0.store(0, Ordering::Relaxed);
+        assert!(expr.nullable(&schema)?);
+        assert_eq!(leaf.0.load(Ordering::Relaxed), 1);
+
+        leaf.0.store(0, Ordering::Relaxed);
+        assert!(expr.return_field(&schema)?.is_nullable());
+        assert_eq!(leaf.0.load(Ordering::Relaxed), 1);
 
         Ok(())
     }
