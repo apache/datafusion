@@ -2,6 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed under the Apache Software Foundation (ASF)
+#
+# Convert the raw IMDb CSV files to Parquet:
+#
+#   ./benchmarks/convert_imdb.sh <input-directory> <output-directory>
+#
+# By default, the script runs the release-nonlto `datafusion-cli` binary
+# through Cargo. Set DATAFUSION_CLI to override the command, for example:
+#
+#   DATAFUSION_CLI="cargo run --profile release-nonlto -p datafusion-cli --" \
+#       ./benchmarks/convert_imdb.sh benchmarks/data/imdb benchmarks/data/imdb
+#
+# The input directory must contain one CSV file for each IMDb table. The
+# output directory receives one Parquet file for each table.
 
 set -euo pipefail
 
@@ -16,12 +29,13 @@ output_dir=$2
 if [[ -n "${DATAFUSION_CLI:-}" ]]; then
     read -r -a datafusion_cli <<< "${DATAFUSION_CLI}"
 else
-    datafusion_cli=(cargo run --release -p datafusion-cli --)
+    datafusion_cli=(cargo run --profile release-nonlto -p datafusion-cli --)
 fi
 
 sql_file=$(mktemp)
 trap 'rm -f "${sql_file}"' EXIT
 
+# Print the SQL schema for an IMDb table.
 schema() {
     case "$1" in
         aka_name)
@@ -33,8 +47,7 @@ imdb_index VARCHAR,
 name_pcode_cf VARCHAR,
 name_pcode_nf VARCHAR,
 surname_pcode VARCHAR,
-md5sum VARCHAR,
-padding VARCHAR
+md5sum VARCHAR
 SQL
             ;;
         aka_title)
@@ -50,8 +63,7 @@ episode_of_id INT,
 season_nr INT,
 episode_nr INT,
 note VARCHAR,
-md5sum VARCHAR,
-padding VARCHAR
+md5sum VARCHAR
 SQL
             ;;
         cast_info)
@@ -62,8 +74,7 @@ movie_id INT NOT NULL,
 person_role_id INT,
 note VARCHAR,
 nr_order INT,
-role_id INT NOT NULL,
-padding VARCHAR
+role_id INT NOT NULL
 SQL
             ;;
         char_name)
@@ -74,15 +85,13 @@ imdb_index VARCHAR,
 imdb_id INT,
 name_pcode_nf VARCHAR,
 surname_pcode VARCHAR,
-md5sum VARCHAR,
-padding VARCHAR
+md5sum VARCHAR
 SQL
             ;;
         comp_cast_type)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
-kind VARCHAR NOT NULL,
-padding VARCHAR
+kind VARCHAR NOT NULL
 SQL
             ;;
         company_name)
@@ -93,15 +102,13 @@ country_code VARCHAR,
 imdb_id INT,
 name_pcode_nf VARCHAR,
 name_pcode_sf VARCHAR,
-md5sum VARCHAR,
-padding VARCHAR
+md5sum VARCHAR
 SQL
             ;;
         company_type)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
-kind VARCHAR,
-padding VARCHAR
+kind VARCHAR
 SQL
             ;;
         complete_cast)
@@ -109,37 +116,32 @@ SQL
 id INT UNSIGNED NOT NULL,
 movie_id INT,
 subject_id INT NOT NULL,
-status_id INT NOT NULL,
-padding VARCHAR
+status_id INT NOT NULL
 SQL
             ;;
         info_type)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
-info VARCHAR NOT NULL,
-padding VARCHAR
+info VARCHAR NOT NULL
 SQL
             ;;
         keyword)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
 keyword VARCHAR NOT NULL,
-phonetic_code VARCHAR,
-padding VARCHAR
+phonetic_code VARCHAR
 SQL
             ;;
         kind_type)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
-kind VARCHAR,
-padding VARCHAR
+kind VARCHAR
 SQL
             ;;
         link_type)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
-link VARCHAR NOT NULL,
-padding VARCHAR
+link VARCHAR NOT NULL
 SQL
             ;;
         movie_companies)
@@ -148,8 +150,7 @@ id INT UNSIGNED NOT NULL,
 movie_id INT NOT NULL,
 company_id INT NOT NULL,
 company_type_id INT NOT NULL,
-note VARCHAR,
-padding VARCHAR
+note VARCHAR
 SQL
             ;;
         movie_info_idx)
@@ -158,16 +159,14 @@ id INT UNSIGNED NOT NULL,
 movie_id INT NOT NULL,
 info_type_id INT NOT NULL,
 info VARCHAR NOT NULL,
-note VARCHAR,
-padding VARCHAR
+note VARCHAR
 SQL
             ;;
         movie_keyword)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
 movie_id INT NOT NULL,
-keyword_id INT NOT NULL,
-padding VARCHAR
+keyword_id INT NOT NULL
 SQL
             ;;
         movie_link)
@@ -175,8 +174,7 @@ SQL
 id INT UNSIGNED NOT NULL,
 movie_id INT NOT NULL,
 linked_movie_id INT NOT NULL,
-link_type_id INT NOT NULL,
-padding VARCHAR
+link_type_id INT NOT NULL
 SQL
             ;;
         name)
@@ -189,15 +187,13 @@ gender VARCHAR,
 name_pcode_cf VARCHAR,
 name_pcode_nf VARCHAR,
 surname_pcode VARCHAR,
-md5sum VARCHAR,
-padding VARCHAR
+md5sum VARCHAR
 SQL
             ;;
         role_type)
             cat <<'SQL'
 id INT UNSIGNED NOT NULL,
-role VARCHAR NOT NULL,
-padding VARCHAR
+role VARCHAR NOT NULL
 SQL
             ;;
         title)
@@ -213,8 +209,7 @@ episode_of_id INT,
 season_nr INT,
 episode_nr INT,
 series_years VARCHAR,
-md5sum VARCHAR,
-padding VARCHAR
+md5sum VARCHAR
 SQL
             ;;
         movie_info)
@@ -223,8 +218,7 @@ id INT UNSIGNED NOT NULL,
 movie_id INT NOT NULL,
 info_type_id INT NOT NULL,
 info VARCHAR NOT NULL,
-note VARCHAR,
-padding VARCHAR
+note VARCHAR
 SQL
             ;;
         person_info)
@@ -233,8 +227,7 @@ id INT UNSIGNED NOT NULL,
 person_id INT NOT NULL,
 info_type_id INT NOT NULL,
 info VARCHAR NOT NULL,
-note VARCHAR,
-padding VARCHAR
+note VARCHAR
 SQL
             ;;
         *)
@@ -268,6 +261,7 @@ tables=(
     person_info
 )
 
+# Escape a filesystem path for use inside a single-quoted SQL string literal.
 sql_literal() {
     printf "%s" "$1" | sed "s/'/''/g"
 }
@@ -279,7 +273,6 @@ for table in "${tables[@]}"; do
     columns=$(schema "${table}")
     select_list=
     while read -r column _; do
-        [[ "${column}" == padding ]] && continue
         if [[ -n "${select_list}" ]]; then
             select_list+=", "
         fi
