@@ -982,6 +982,24 @@ fn test_sort_pushdown_through_cast_projection(
 }
 
 #[test]
+fn test_sort_pushdown_rejects_order_changing_cast() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+    let cast =
+        expressions::cast(expressions::col("b", &schema)?, &schema, DataType::Utf8)?;
+    let projection = projection_exec(
+        vec![(cast, "x".to_owned())],
+        Arc::new(TestScan::new(schema, vec![])),
+    )?;
+
+    // '10' sorts before '9', so `b` is not even an approximate order for `x`.
+    assert!(matches!(
+        projection.try_pushdown_sort(&[sort_expr_named("x", 0)])?,
+        SortOrderPushdownResult::Unsupported
+    ));
+    Ok(())
+}
+
+#[test]
 fn test_sort_pushdown_rejects_cast_inside_sort_expression() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
     let cast =
