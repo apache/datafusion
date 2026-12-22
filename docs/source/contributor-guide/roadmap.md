@@ -14,10 +14,20 @@ align to that vision.
 
 DataFusion uses [GitHub issues] to track planned work. We collect related
 tickets using [tracking issues marked with the `EPIC` label][all open epics], containing
-discussion and links to more detailed items:
+discussion and links to more detailed items.
 
 [github issues]: https://github.com/apache/datafusion/issues
 [all open epics]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC
+
+Epics offer a high level roadmap of what the DataFusion community is thinking
+about. Epics are not meant to restrict possibilities, but rather help
+organize the community and make it easier to see where development is headed,
+align our work, and inspire additional contributions.
+
+We also welcome contributions for items not covered by epics. However, before
+submitting a large PR, we strongly suggest and request you start a conversation as described in [Discussing New Features](#discussing-new-features) below.
+
+### Release-specific EPIC
 
 We try to mark active epics with a release-specific label, such as [`v57-EPIC`
 for DataFusion 57]. The label tells contributors which epics are likely to get
@@ -31,16 +41,6 @@ design and PR reviews are listed at the top of the epic, so others know whom to
 contact.
 
 [`v57-EPIC` for DataFusion 57]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC%20label%3Av57-EPIC
-
-Epics offer a high level roadmap of what the DataFusion community is thinking
-about. The epics are not meant to restrict possibilities, but rather help
-organize the community and make it easier to see where development is headed,
-align our work, and inspire additional contributions.
-
-We also welcome contributions for items not covered by epics. However, before
-submitting a large PR, we strongly suggest and request you start a conversation as described in [Discussing New Features](#discussing-new-features) below.
-
-[dev@arrow.apache.org]: mailto:dev@arrow.apache.org
 
 ## Quarterly Roadmap
 
