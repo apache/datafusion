@@ -477,21 +477,34 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <p>The <a class="reference internal" href="../user-guide/introduction.html"><span class="std std-doc">project introduction</span></a> explains the
 overview and goals of DataFusion, and our development efforts largely
 align to that vision.</p>
+<p>You can see what we have planned and request features for the next release on
+the relevant release ticket.</p>
+<ul class="simple">
+<li><p><a class="reference external" href="https://github.com/apache/datafusion/issues/25901">57.0.0</a></p></li>
+</ul>
 <section id="planning-epics">
 <h2>Planning <code class="docutils literal notranslate"><span class="pre">EPIC</span></code>s<a class="headerlink" href="#planning-epics" title="Link to this heading">#</a></h2>
 <p>DataFusion uses <a class="reference external" href="https://github.com/apache/datafusion/issues">GitHub issues</a> to track planned work. We collect related
-tickets using tracking issues marked with the <code class="docutils literal notranslate"><span class="pre">EPIC</span></code> label, containing
-discussion and links to more detailed items:</p>
-<ul class="simple">
-<li><p><a class="reference external" href="https://github.com/apache/datafusion/issues?q=is%3Aissue%20state%3Aopen%20label%3AEPIC">The current list of <code class="docutils literal notranslate"><span class="pre">EPIC</span></code>s can be found here.</a></p></li>
-<li><p><a class="reference external" href="https://github.com/apache/datafusion/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22PROPOSAL%20EPIC%22">The current list of <code class="docutils literal notranslate"><span class="pre">PROPOSAL</span> <span class="pre">EPIC</span></code> (that are not yet underway) can be found here.</a></p></li>
-</ul>
+tickets using <a class="reference external" href="https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC">tracking issues marked with the <code class="docutils literal notranslate"><span class="pre">EPIC</span></code> label</a>, containing
+discussion and links to more detailed items.</p>
 <p>Epics offer a high level roadmap of what the DataFusion community is thinking
-about. The epics are not meant to restrict possibilities, but rather help
+about. Epics are not meant to restrict possibilities, but rather help
 organize the community and make it easier to see where development is headed,
 align our work, and inspire additional contributions.</p>
 <p>We also welcome contributions for items not covered by epics. However, before
 submitting a large PR, we strongly suggest and request you start a conversation as described in <a class="reference internal" href="#discussing-new-features">Discussing New Features</a> below.</p>
+<section id="release-specific-epic">
+<h3>Release-specific EPIC<a class="headerlink" href="#release-specific-epic" title="Link to this heading">#</a></h3>
+<p>We try to mark active epics with a release-specific label, such as <a class="reference external" href="https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC%20label%3Av57-EPIC"><code class="docutils literal notranslate"><span class="pre">v57-EPIC</span></code>
+for DataFusion 57</a>. The label tells contributors which epics are likely to get
+maintainer attention during that release, but it does not imply a deadline for
+completion. Epics may span multiple releases, and we add a label for each
+release we have committers helping drive the work.</p>
+<p>Only committers can add the release EPIC label. When adding the label, they
+ensure the names and roles of the committer(s) who have volunteered to help with
+design and PR reviews are listed at the top of the epic, so others know whom to
+contact.</p>
+</section>
 </section>
 <section id="quarterly-roadmap">
 <h2>Quarterly Roadmap<a class="headerlink" href="#quarterly-roadmap" title="Link to this heading">#</a></h2>
@@ -518,10 +531,10 @@ discussion.</p>
 a good idea to open one for discussion. Advanced discussion helps avoid wasted
 effort by determining if the feature is a good fit for DataFusion before too
 much time is invested. Discussion on a ticket can help gather feedback from the
-community and is likely easier to discuss than a 1000 line PR.</p>
-<p>Maintainers will mark major proposals as <code class="docutils literal notranslate"><span class="pre">PROPOSED</span> <span class="pre">EPIC</span></code> to make them more
-visible, but we are very limited on review bandwidth. If you open a ticket and it
-doesn’t get any response, try <code class="docutils literal notranslate"><span class="pre">&#64;</span></code>-mentioning recently active community members
+community and is likely easier to discuss than a 1000 line PR.
+If you open a ticket and it
+doesn’t get any response, try finding a related epic or
+try <code class="docutils literal notranslate"><span class="pre">&#64;</span></code>-mentioning recently active community members
 in the ticket, or <a class="reference internal" href="communication.html"><span class="std std-doc">posting to the mailing list or Discord</span></a>.</p>
 </section>
 <section id="supervising-maintainers">
@@ -533,8 +546,8 @@ communicates with the community. If you want to ship a large feature, we
 recommend finding such maintainer upfront; otherwise, your PRs may
 remain unreviewed for a very long time.</p>
 <p>Supervising maintainers have no additional formal authority and there is
-currently no formal process for appointing, approving or tracking who has that
-role for a given epic. Instead, we rely on discussion on the ticket or PR.
+no formal appointment process. For example, a committer and a contributor can
+agree on their roles while reviewing a proof-of-concept PR.
 Helping complete an epic is a significant time commitment, so maintainers are
 more likely to help features they are particularly interested in or align with
 their own project’s use of DataFusion.</p>
@@ -641,7 +654,10 @@ for more contributions.</p>
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#planning-epics">Planning <code class="docutils literal notranslate"><span class="pre">EPIC</span></code>s</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#planning-epics">Planning <code class="docutils literal notranslate"><span class="pre">EPIC</span></code>s</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#release-specific-epic">Release-specific EPIC</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#quarterly-roadmap">Quarterly Roadmap</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#improvement-proposals">Improvement Proposals</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#discussing-new-features">Discussing New Features</a></li>
