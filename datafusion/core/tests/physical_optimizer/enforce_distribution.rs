@@ -44,13 +44,16 @@ use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_expr::{JoinType, Operator};
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal, binary, lit};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, CaseExpr, Column, Literal, binary, lit,
+};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{
     LexOrdering, OrderingRequirements, PhysicalSortExpr,
 };
 use datafusion_physical_optimizer::PhysicalOptimizerContext;
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
+use datafusion_physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
 use datafusion_physical_optimizer::enforce_distribution::*;
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::join_selection::JoinSelection;
@@ -1190,6 +1193,180 @@ async fn range_transform_locality_does_not_satisfy_join_distribution() -> Result
         3 * 2 * 2,
         "three hour buckets, each joining two left rows with two right rows"
     );
+    Ok(())
+}
+
+/// Two partitions laid out by `Range([window, series_id])` with a split at
+/// `(0, 42)`, where `window` is `CASE WHEN bin < 10 THEN 0 ELSE 1 END`.
+fn derived_key_range_input() -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("bin", DataType::Int64, true),
+        Field::new("series_id", DataType::Int64, false),
+    ]));
+    let partitions = [
+        vec![(Some(3), 7), (Some(3), 7), (Some(4), 7), (Some(4), 20)],
+        vec![
+            (Some(3), 51),
+            (Some(5), 60),
+            (Some(12), 7),
+            (Some(12), 7),
+            (Some(13), 60),
+            // NULL bins take the ELSE branch
+            (None, 7),
+            (None, 7),
+        ],
+    ]
+    .into_iter()
+    .map(|rows| -> Result<_> {
+        let (bins, series): (Vec<Option<i64>>, Vec<i64>) = rows.into_iter().unzip();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(bins)),
+                Arc::new(Int64Array::from(series)),
+            ],
+        )?;
+        Ok(vec![batch])
+    })
+    .collect::<Result<Vec<_>>>()?;
+
+    let window: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+        None,
+        vec![(
+            binary(col("bin", &schema)?, Operator::Lt, lit(10_i64), &schema)?,
+            lit(0_i64),
+        )],
+        Some(lit(1_i64)),
+    )?);
+    let range = RangePartitioning::try_new(
+        [
+            PhysicalSortExpr::new_default(window),
+            PhysicalSortExpr::new_default(col("series_id", &schema)?),
+        ]
+        .into(),
+        vec![SplitPoint::new(vec![
+            ScalarValue::Int64(Some(0)),
+            ScalarValue::Int64(Some(42)),
+        ])],
+    )?;
+    let source = MemorySourceConfig::try_new_exec(&partitions, schema, None)?;
+    Ok(Arc::new(
+        source
+            .as_ref()
+            .clone()
+            .with_partitioning(Partitioning::Range(range)),
+    ))
+}
+
+fn partial_final_count_by(columns: &[&str]) -> Result<Arc<dyn ExecutionPlan>> {
+    let input = derived_key_range_input()?;
+    let input_schema = input.schema();
+    let group_by = PhysicalGroupBy::new_single(
+        columns
+            .iter()
+            .map(|name| Ok((col(name, &input_schema)?, name.to_string())))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    let count = Arc::new(
+        AggregateExprBuilder::new(count_udaf(), vec![col("series_id", &input_schema)?])
+            .schema(Arc::clone(&input_schema))
+            .alias("count")
+            .build()?,
+    );
+    let partial = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        group_by.clone(),
+        vec![Arc::clone(&count)],
+        vec![None],
+        input,
+        Arc::clone(&input_schema),
+    )?);
+
+    Ok(Arc::new(AggregateExec::try_new(
+        AggregateMode::FinalPartitioned,
+        group_by.as_final(),
+        vec![count],
+        vec![None],
+        partial,
+        input_schema,
+    )?))
+}
+
+#[tokio::test]
+async fn derived_range_keys_avoid_shuffle_before_aggregation() -> Result<()> {
+    let mut config = TestConfig::default()
+        .with_query_execution_partitions(2)
+        .config;
+
+    // Two partitions are below the default subset threshold, so this
+    // reference plan repartitions.
+    let reference = EnsureRequirements::new()
+        .optimize(partial_final_count_by(&["bin", "series_id"])?, &config)?;
+    check_plan_tree_sanity(&reference, &config.optimizer)?;
+    assert_plan!(
+        reference,
+        @r"
+    AggregateExec: mode=FinalPartitioned, gby=[bin@0 as bin, series_id@1 as series_id], aggr=[count]
+      RepartitionExec: partitioning=Hash([bin@0, series_id@1], 2), input_partitions=2
+        AggregateExec: mode=Partial, gby=[bin@0 as bin, series_id@1 as series_id], aggr=[count]
+          DataSourceExec: partitions=2, partition_sizes=[1, 1]
+    "
+    );
+
+    config.optimizer.subset_repartition_threshold = 2;
+    let optimized = EnsureRequirements::new()
+        .optimize(partial_final_count_by(&["bin", "series_id"])?, &config)?;
+    let optimized = CombinePartialFinalAggregate::new().optimize(optimized, &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
+    assert_plan!(
+        optimized,
+        @r"
+    AggregateExec: mode=SinglePartitioned, gby=[bin@0 as bin, series_id@1 as series_id], aggr=[count]
+      DataSourceExec: partitions=2, partition_sizes=[1, 1]
+    "
+    );
+
+    let task_ctx = SessionContext::new().task_ctx();
+    let expected = [
+        "+-----+-----------+-------+",
+        "| bin | series_id | count |",
+        "+-----+-----------+-------+",
+        "|     | 7         | 2     |",
+        "| 12  | 7         | 2     |",
+        "| 13  | 60        | 1     |",
+        "| 3   | 51        | 1     |",
+        "| 3   | 7         | 2     |",
+        "| 4   | 20        | 1     |",
+        "| 4   | 7         | 1     |",
+        "| 5   | 60        | 1     |",
+        "+-----+-----------+-------+",
+    ];
+    for plan in [reference, optimized] {
+        let batches = collect(plan, Arc::clone(&task_ctx)).await?;
+        assert_batches_sorted_eq!(expected, &batches);
+    }
+    Ok(())
+}
+
+#[test]
+fn undetermined_range_keys_keep_shuffle_before_aggregation() -> Result<()> {
+    let mut config = TestConfig::default()
+        .with_query_execution_partitions(2)
+        .config;
+    config.optimizer.subset_repartition_threshold = 2;
+
+    for column in ["bin", "series_id"] {
+        let optimized = EnsureRequirements::new()
+            .optimize(partial_final_count_by(&[column])?, &config)?;
+        check_plan_tree_sanity(&optimized, &config.optimizer)?;
+        assert!(
+            displayable(optimized.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("RepartitionExec: partitioning=Hash"),
+            "grouping by {column} alone must repartition"
+        );
+    }
     Ok(())
 }
 
