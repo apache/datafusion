@@ -134,4 +134,4 @@ reducing the number of calls to them (e.g. caching or changing the algorithm).
 [benchmark-runner]: ../../../benchmarks/README.md#running-benchmark_runner-directly
 [samply]: https://github.com/mstange/samply
 [profiling-video]: https://youtu.be/5T0c4MOxDxI
-[profiling-video-thumbnail]: profiling_video.png
+[profiling-video-thumbnail]: profiling_video.jpg
