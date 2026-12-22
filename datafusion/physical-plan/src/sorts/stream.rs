@@ -262,8 +262,9 @@ pub struct FieldCursorStream<T: CursorArray> {
     sort: PhysicalSortExpr,
     /// Input streams
     streams: FusedStreams,
-    /// Create new reservations for each array
-    reservation: MemoryReservation,
+    /// Tracks the memory used by each partition's computed sort key, see
+    /// [`Self::convert_batch`]
+    key_reservations: Vec<MemoryReservation>,
     phantom: PhantomData<fn(T) -> T>,
 }
 
@@ -279,18 +280,23 @@ impl<T: CursorArray> FieldCursorStream<T> {
     pub fn new(
         sort: PhysicalSortExpr,
         streams: Vec<SendableRecordBatchStream>,
-        reservation: MemoryReservation,
+        reservation: &MemoryReservation,
     ) -> Self {
-        let streams = streams.into_iter().map(|s| s.fuse()).collect();
+        let streams: Vec<_> = streams.into_iter().map(|s| s.fuse()).collect();
+        let key_reservations = streams.iter().map(|_| reservation.new_empty()).collect();
         Self {
             sort,
             streams: FusedStreams(streams),
-            reservation,
+            key_reservations,
             phantom: Default::default(),
         }
     }
 
-    fn convert_batch(&mut self, batch: &RecordBatch) -> Result<ArrayValues<T::Values>> {
+    fn convert_batch(
+        &mut self,
+        batch: &RecordBatch,
+        stream_idx: usize,
+    ) -> Result<ArrayValues<T::Values>> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
         // A column key is part of `batch`, so only a computed key needs memory
@@ -298,19 +304,15 @@ impl<T: CursorArray> FieldCursorStream<T> {
         // its last row. When that row fills the output batch, the merge emits
         // it before dropping this cursor, so one column key is unreserved
         // during that emit.
-        let size_in_mem = if self.sort.expr.downcast_ref::<Column>().is_some() {
-            0
-        } else {
-            array.get_buffer_memory_size()
-        };
+        // A computed key stays reserved for its partition until the next
+        // batch's key replaces it, as `RowCursorStream` keeps its `Rows`, so
+        // the merge does not free the key and reserve it again for every batch.
+        if self.sort.expr.downcast_ref::<Column>().is_none() {
+            self.key_reservations[stream_idx]
+                .try_resize(array.get_buffer_memory_size())?;
+        }
         let array = array.as_any().downcast_ref::<T>().expect("field values");
-        let array_reservation = self.reservation.new_empty();
-        array_reservation.try_grow(size_in_mem)?;
-        Ok(ArrayValues::new(
-            self.sort.options,
-            array,
-            array_reservation,
-        ))
+        Ok(ArrayValues::new(self.sort.options, array))
     }
 }
 
@@ -326,9 +328,14 @@ impl<T: CursorArray> PartitionedStream for FieldCursorStream<T> {
         cx: &mut Context<'_>,
         stream_idx: usize,
     ) -> Poll<Option<Self::Output>> {
-        Poll::Ready(ready!(self.streams.poll_next(cx, stream_idx)).map(|r| {
+        let polled = ready!(self.streams.poll_next(cx, stream_idx));
+        if polled.is_none() {
+            // The partition is finished, so it computes no more keys
+            self.key_reservations[stream_idx].free();
+        }
+        Poll::Ready(polled.map(|r| {
             r.and_then(|batch| {
-                let cursor = self.convert_batch(&batch)?;
+                let cursor = self.convert_batch(&batch, stream_idx)?;
                 Ok((cursor, batch))
             })
         }))
@@ -1106,8 +1113,11 @@ mod tests {
         Ok(())
     }
 
-    /// A column key is part of its batch, which the merge reserves, so its cursor
-    /// reserves nothing. A computed key is a new array, which its cursor reserves.
+    /// A column key is part of its batch, which the merge reserves, so it needs
+    /// no reservation. A computed key is a new array, which stays reserved for
+    /// its partition after the merge drops its cursor, until the next batch's
+    /// key replaces it or the partition is finished. A key that does not fit
+    /// in the pool is an error.
     #[test]
     fn field_cursor_reserves_only_computed_keys() -> Result<()> {
         use arrow::array::PrimitiveArray;
@@ -1115,33 +1125,65 @@ mod tests {
         use datafusion_physical_expr::expressions::{BinaryExpr, lit};
 
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from_iter_values(0..1024))],
-        )?;
         let column = col("a", &schema)?;
         let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::clone(&column),
             Operator::Plus,
             lit(1i32),
         ));
-        for (expr, expected) in [(column, 0), (computed, 1024 * size_of::<i32>())] {
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-            let reservation = MemoryConsumer::new("cursor").register(&pool);
-            let stream =
-                MemoryStream::try_new(vec![batch.clone()], Arc::clone(&schema), None)?;
+        for (expr, key_bytes_per_row) in [(column, 0), (computed, size_of::<i32>())] {
+            // Two partitions, with the rows of each of their batches
+            let streams = [[1024, 4096], [2048, 512]]
+                .into_iter()
+                .map(|partition| {
+                    let batches = partition
+                        .into_iter()
+                        .map(|rows| {
+                            RecordBatch::try_new(
+                                Arc::clone(&schema),
+                                vec![Arc::new(Int32Array::from_iter_values(0..rows))],
+                            )
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let stream =
+                        MemoryStream::try_new(batches, Arc::clone(&schema), None)?;
+                    Ok(Box::pin(stream) as SendableRecordBatchStream)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Fits the first key of both partitions
+            let pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new((1024 + 2048) * size_of::<i32>()));
             let mut cursors = FieldCursorStream::<PrimitiveArray<Int32Type>>::new(
                 PhysicalSortExpr::new_default(Arc::clone(&expr)),
-                vec![Box::pin(stream)],
-                reservation,
+                streams,
+                &MemoryConsumer::new("cursor").register(&pool),
             );
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);
+            for (stream_idx, reserved_rows) in
+                [(0, 1024), (1, 1024 + 2048), (1, 1024 + 512)]
+            {
+                let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, stream_idx)
+                else {
+                    panic!("expected a cursor");
+                };
+                // The merge drops a finished cursor before it polls the next batch
+                drop(polled?);
+                let expected = reserved_rows * key_bytes_per_row;
+                assert_eq!(pool.reserved(), expected, "sort key {expr}");
+            }
+            // Partition 0's second key does not fit next to partition 1's
             let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
                 panic!("expected a cursor");
             };
-            let (_cursor, _batch) = polled?;
-            assert_eq!(pool.reserved(), expected, "sort key {expr}");
+            let exhausted = matches!(polled, Err(DataFusionError::ResourcesExhausted(_)));
+            assert_eq!(exhausted, key_bytes_per_row > 0, "sort key {expr}");
+            // Finished partitions free their keys
+            for stream_idx in [0, 1] {
+                let polled = cursors.poll_next(&mut cx, stream_idx);
+                assert!(matches!(polled, Poll::Ready(None)));
+            }
+            assert_eq!(pool.reserved(), 0, "sort key {expr}");
         }
         Ok(())
     }

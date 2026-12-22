@@ -53,7 +53,6 @@ async fn aggregate_scalar_filter() -> Result<()> {
         for skip in [false, true] {
             let config = SessionConfig::new()
                 .with_target_partitions(partitions)
-                .with_coalesce_batches(false)
                 .set_usize(
                     "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
                     if skip { 0 } else { usize::MAX },

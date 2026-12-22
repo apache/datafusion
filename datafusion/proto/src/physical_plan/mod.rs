@@ -40,11 +40,6 @@ use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::analyze::AnalyzeExec;
 use datafusion_physical_plan::async_func::AsyncFuncExec;
 use datafusion_physical_plan::buffer::BufferExec;
-#[expect(
-    deprecated,
-    reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
-)]
-use datafusion_physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::empty::EmptyExec;
@@ -1244,13 +1239,6 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::DataSource(node) => decode_data_source(node, &decode_ctx),
             PhysicalPlanType::DataSink(node) => decode_data_sink(node, &decode_ctx),
-            #[expect(
-                deprecated,
-                reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
-            )]
-            PhysicalPlanType::CoalesceBatches(_) => {
-                CoalesceBatchesExec::try_from_proto(self.node(), &decode_ctx)
-            }
             PhysicalPlanType::Merge(_) => {
                 CoalescePartitionsExec::try_from_proto(self.node(), &decode_ctx)
             }
@@ -1819,6 +1807,51 @@ impl PhysicalProtoConverterExtension for DeduplicatingDeserializer {
 /// [`DynamicFilterPhysicalExpr`] are pushed down, it is important to preserve
 /// referential integrity).
 ///
+/// Because of this, a serialize and decode round trip with this converter
+/// makes a deep copy of a plan that can run at the same time as other copies.
+///
+/// # Example: copying a plan to run it more than once concurrently
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion::physical_plan::collect;
+/// # use datafusion::prelude::*;
+/// # use datafusion_common::Result;
+/// # use datafusion_proto::bytes::{
+/// #     physical_plan_from_bytes_with_proto_converter,
+/// #     physical_plan_to_bytes_with_proto_converter,
+/// # };
+/// # use datafusion_proto::physical_plan::{
+/// #     DeduplicatingProtoConverter, DefaultPhysicalExtensionCodec,
+/// # };
+/// # #[tokio::main]
+/// # async fn main() -> Result<()> {
+/// let ctx = SessionContext::new();
+/// let plan = ctx
+///     .sql("SELECT a FROM (VALUES (3), (1), (2)) t(a) ORDER BY a LIMIT 1")
+///     .await?
+///     .create_physical_plan()
+///     .await?;
+///
+/// let codec = DefaultPhysicalExtensionCodec {};
+/// let converter = DeduplicatingProtoConverter {};
+/// let bytes =
+///     physical_plan_to_bytes_with_proto_converter(Arc::clone(&plan), &codec, &converter)?;
+/// let task_ctx = ctx.task_ctx();
+/// let copy = || {
+///     physical_plan_from_bytes_with_proto_converter(&bytes, &task_ctx, &codec, &converter)
+/// };
+///
+/// // Each copy has its own state, such as its dynamic filters, so the copies
+/// // can run at the same time
+/// let (first, second) = (copy()?, copy()?);
+/// let (first, second) = tokio::try_join!(
+///     collect(first, ctx.task_ctx()),
+///     collect(second, ctx.task_ctx()),
+/// )?;
+/// assert_eq!(first, second);
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// [`DynamicFilterPhysicalExpr`]: https://docs.rs/datafusion-physical-expr/latest/datafusion_physical_expr/expressions/struct.DynamicFilterPhysicalExpr.html
 #[derive(Debug, Default, Clone, Copy)]

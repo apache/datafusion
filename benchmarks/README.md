@@ -202,6 +202,23 @@ git pull
 Note: if `gh` is installed, you can run `gh pr checkout $PR_NUMBER` instead of
 the `git fetch` command.
 
+## Interleave a baseline and a branch
+
+`interleave.py` runs two `benchmark_runner` processes in lockstep. It
+alternates single iterations between them, so both sides see the same machine
+noise. Each process writes its own results file, and `compare.py` reads them as
+usual.
+
+```shell
+cd benchmarks
+./interleave.py --iterations 3 --max-time 30 \
+    --baseline "../../base/target/release/benchmark_runner tpch -o base.json" \
+    --branch "../target/release/benchmark_runner tpch -o branch.json"
+uv run ./compare.py base.json branch.json
+```
+
+Run `./interleave.py --help` for the stopping rules.
+
 ## Running `benchmark_runner` directly
 
 You can also run a suite from [sql_benchmarks](sql_benchmarks) without
@@ -248,72 +265,6 @@ You can also run the helper directly to customize arguments further:
 ```shell
 ./benchmarks/compile_profile.py --profiles dev release --data /path/to/tpch_sf1
 ```
-
-# Profiling Memory Stats for each benchmark query
-
-The `mem_profile` program wraps benchmark execution to measure memory usage statistics, such as peak RSS. It runs each benchmark query in a separate subprocess, capturing the child process’s stdout to print structured output.
-
-Subcommands supported by mem_profile are the subset of those in `dfbench`.
-Currently supported benchmarks include: Clickbench, H2o, Imdb, SortTpch, Tpch, TPCDS
-
-Before running benchmarks, `mem_profile` automatically compiles the benchmark binary (`dfbench`) using `cargo build`. Note that the build profile used for `dfbench` is not tied to the profile used for running `mem_profile` itself. We can explicitly specify the desired build profile using the `--bench-profile` option (e.g. release-nonlto). By prebuilding the binary and running each query in a separate process, we can ensure accurate memory statistics.
-
-Currently, `mem_profile` only supports `mimalloc` as the memory allocator, since it relies on `mimalloc`'s API to collect memory statistics.
-
-Because it runs the compiled binary directly from the target directory, make sure your working directory is the top-level datafusion/ directory, where the target/ is also located.
-
-The benchmark subcommand (e.g., `tpch`) and all following arguments are passed directly to `dfbench`. Be sure to specify `--bench-profile` before the benchmark subcommand.
-
-Example:
-
-```shell
-datafusion$ cargo run --profile release-nonlto --bin mem_profile -- --bench-profile release-nonlto tpch --path benchmarks/data/tpch_sf1 --partitions 4 --format parquet
-```
-
-Example Output:
-
-```
-Query     Time (ms)     Peak RSS  Peak Commit  Major Page Faults
-----------------------------------------------------------------
-1            503.42     283.4 MB       3.0 GB                  0
-2            431.09     240.7 MB       3.0 GB                  0
-3            594.28     350.1 MB       3.0 GB                  0
-4            468.90     462.4 MB       3.0 GB                  0
-5            653.58     385.4 MB       3.0 GB                  0
-6            296.79     247.3 MB       2.0 GB                  0
-7            662.32     652.4 MB       3.0 GB                  0
-8            702.48     396.0 MB       3.0 GB                  0
-9            774.21     611.5 MB       3.0 GB                  0
-10           733.62     397.9 MB       3.0 GB                  0
-11           271.71     209.6 MB       3.0 GB                  0
-12           512.60     212.5 MB       2.0 GB                  0
-13           507.83     381.5 MB       2.0 GB                  0
-14           420.89     313.5 MB       3.0 GB                  0
-15           539.97     288.0 MB       2.0 GB                  0
-16           370.91     229.8 MB       3.0 GB                  0
-17           758.33     467.0 MB       2.0 GB                  0
-18          1112.32     638.9 MB       3.0 GB                  0
-19           712.72     280.9 MB       2.0 GB                  0
-20           620.64     402.9 MB       2.9 GB                  0
-21           971.63     388.9 MB       2.9 GB                  0
-22           404.50     164.8 MB       2.0 GB                  0
-```
-
-## Reported Metrics
-
-When running benchmarks, `mem_profile` collects several memory-related statistics using the mimalloc API:
-
-- Peak RSS (Resident Set Size):
-  The maximum amount of physical memory used by the process.
-  This is a process-level metric collected via OS-specific mechanisms and is not mimalloc-specific.
-
-- Peak Commit:
-  The peak amount of memory committed by the allocator (i.e., total virtual memory reserved).
-  This is mimalloc-specific. It gives a more allocator-aware view of memory usage than RSS.
-
-- Major Page Faults:
-  The number of major page faults triggered during execution.
-  This metric is obtained from the operating system and is not mimalloc-specific.
 
 # Writing a new benchmark
 
@@ -416,7 +367,7 @@ To generate the expected TPC-H SF=1 Parquet input for this benchmark, run:
 ./bench.sh data tpch
 ```
 
-For the `lineitem` table used by `sort-tpch`, this uses `tpchgen-cli` to generate Parquet data that is already ordered by `l_orderkey`. If you use a different input directory, only pass `--sorted` when the `lineitem` files already have that ordering.
+For the `lineitem` table used by `sort-tpch`, this uses `tpcgen-cli` to generate Parquet data that is already ordered by `l_orderkey`. If you use a different input directory, only pass `--sorted` when the `lineitem` files already have that ordering.
 
 Additionally, an optional `--limit` flag is available for the sort benchmark. When specified, this flag appends a `LIMIT n` clause to the SQL query, effectively converting the query into a TopK query. Combining the `--sorted` and `--limit` options enables benchmarking of TopK queries on pre-sorted inputs.
 
