@@ -24,6 +24,7 @@ use arrow_schema::{SortOptions, TimeUnit};
 use datafusion::{assert_batches_eq, dataframe};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_expr::select_expr::SelectExpr;
+use datafusion_functions::core::expr_fn::{named_struct, to_json};
 use datafusion_functions_aggregate::count::{count_all, count_all_window};
 use datafusion_functions_aggregate::expr_fn::{
     array_agg, avg, avg_distinct, count, count_distinct, max, median, min, sum,
@@ -2089,6 +2090,44 @@ async fn test_window_function_with_column() -> Result<()> {
     | d  | 5  | -40 | -35 | 2 |
     +----+----+-----+-----+---+
     "
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_column_to_json() -> Result<()> {
+    let df = test_table()
+        .await?
+        .select_columns(&["c1", "c2", "c3"])?
+        .filter(col("c2").eq(lit(3)).and(col("c1").eq(lit("a"))))?
+        .with_column(
+            "json",
+            to_json(named_struct(vec![
+                lit("c1"),
+                col("c1"),
+                lit("c3"),
+                col("c3"),
+            ])),
+        )?;
+
+    let json_field = df.schema().field_with_unqualified_name("json")?;
+    assert_eq!(json_field.data_type(), &DataType::Utf8);
+
+    assert_snapshot!(
+        batches_to_sort_string(&df.collect().await?),
+        @r#"
+    +----+----+-----+---------------------+
+    | c1 | c2 | c3  | json                |
+    +----+----+-----+---------------------+
+    | a  | 3  | -12 | {"c1":"a","c3":-12} |
+    | a  | 3  | -72 | {"c1":"a","c3":-72} |
+    | a  | 3  | 13  | {"c1":"a","c3":13}  |
+    | a  | 3  | 13  | {"c1":"a","c3":13}  |
+    | a  | 3  | 14  | {"c1":"a","c3":14}  |
+    | a  | 3  | 17  | {"c1":"a","c3":17}  |
+    +----+----+-----+---------------------+
+    "#
     );
 
     Ok(())
