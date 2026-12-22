@@ -7229,22 +7229,21 @@ FROM ordered_timestamps ORDER BY micros ASC NULLS LAST, t;
 ----
 physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/timestamps/conversion_asc.parquet]]}, projection=[micros, to_timestamp_micros(id@1) as t], output_ordering=[micros@0 ASC NULLS LAST], file_type=parquet
 
-# Truncation creates ties, so sorting by seconds then id still needs SortExec.
+# Sub-second units floor negative values to -1 and positive sub-second values to 0.
 query II
 SELECT to_unixtime(ts) AS seconds, id FROM ordered_timestamps ORDER BY seconds ASC NULLS LAST, id;
 ----
+-1 1
 0 0
-0 1
 1 2
 NULL 3
 
-# Date64 and the other sub-second units also merge -1 and 0 into one group.
 query II
 SELECT to_unixtime(arrow_cast(micros, 'Date64')) AS seconds, id
 FROM ordered_timestamps ORDER BY seconds ASC NULLS LAST, id;
 ----
+-1 1
 0 0
-0 1
 1000 2
 NULL 3
 
@@ -7252,8 +7251,8 @@ query II
 SELECT to_unixtime(ts_millis) AS seconds, id
 FROM ordered_timestamps ORDER BY seconds ASC NULLS LAST, id;
 ----
+-1 1
 0 0
-0 1
 1000 2
 NULL 3
 
@@ -7261,8 +7260,8 @@ query II
 SELECT to_unixtime(ts_nanos) AS seconds, id
 FROM ordered_timestamps ORDER BY seconds ASC NULLS LAST, id;
 ----
+-1 1
 0 0
-0 1
 0 2
 NULL 3
 
@@ -7456,7 +7455,7 @@ FROM (VALUES ('-9223372036854775808'::BIGINT, -2147483648),
              (9223372036854775807::BIGINT, 2147483647), (NULL::BIGINT, NULL)) AS t(v, d)
 ORDER BY v ASC NULLS LAST;
 ----
--9223372036854775808 -9223372036854775 -9223372036854 -9223372036 -9223372036854775 -185542587187200
+-9223372036854775808 -9223372036854776 -9223372036855 -9223372037 -9223372036854776 -185542587187200
 9223372036854775807 9223372036854775 9223372036854 9223372036 9223372036854775 185542587100800
 NULL NULL NULL NULL NULL NULL
 
