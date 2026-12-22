@@ -21,10 +21,7 @@ use std::sync::Arc;
 
 use crate::join_selection::below_collect_thresholds;
 use crate::output_requirements::OutputRequirementExec;
-use crate::utils::{
-    add_sort_above_with_check, is_coalesce_partitions, is_limit, is_repartition,
-    is_sort_preserving_merge,
-};
+use crate::utils::{add_sort_above_with_check, is_limit, is_sort_preserving_merge};
 
 use arrow::compute::SortOptions;
 use datafusion_common::config::ConfigOptions;
@@ -1065,17 +1062,12 @@ fn remove_dist_changing_operators(
         return distribution_context;
     }
     while distribution_context.plan.fetch().is_none()
-        && is_dist_changing(&distribution_context.plan)
+        && distribution_context.plan.only_changes_distribution()
+        && distribution_context.children.len() == 1
     {
-        // All of the above operators have a single child.
         distribution_context = distribution_context.children.swap_remove(0);
     }
     distribution_context
-}
-
-/// Whether `plan` only changes the distribution of its input.
-fn is_dist_changing(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    is_repartition(plan) || is_coalesce_partitions(plan) || is_sort_preserving_merge(plan)
 }
 
 /// The top-down step before [`ensure_distribution_with_stats`]: marks, in
@@ -2198,7 +2190,7 @@ fn update_children(
     for (child_context, marked) in dist_context.children.iter_mut().zip(marked_children) {
         // A distribution operator a limit depends on is not tracked, so an
         // ancestor does not replace it. Other ones below the limit still are.
-        if *marked && is_dist_changing(&child_context.plan) {
+        if *marked && child_context.plan.only_changes_distribution() {
             child_context.data = false;
             continue;
         }

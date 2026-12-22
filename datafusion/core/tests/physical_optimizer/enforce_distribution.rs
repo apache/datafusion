@@ -841,6 +841,15 @@ impl TestConfig {
             optimized = optimizer.optimize(optimized, &self.config)?;
         }
 
+        // The rule must not change a plan that it has already optimized.
+        let again =
+            EnsureRequirements::new().optimize(Arc::clone(&optimized), &self.config)?;
+        assert_eq!(
+            displayable(optimized.as_ref()).indent(true).to_string(),
+            displayable(again.as_ref()).indent(true).to_string(),
+            "one more run of EnsureRequirements changed the plan"
+        );
+
         // Remove the ancillary output requirements operator when done:
         let optimizer = OutputRequirements::new_remove_mode();
         let optimized = optimizer.optimize(optimized, &self.config)?;
@@ -7693,5 +7702,59 @@ fn local_limit_still_splits_a_filter_below_its_merge() -> Result<()> {
             SortPreservingMergeExec: [c@2 DESC], fetch=6
               DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
     ");
+    Ok(())
+}
+
+/// A hash repartition does not keep the order of the merge below it, so a
+/// limit above it does not depend on that merge, and it is still removed.
+#[test]
+fn local_limit_does_not_keep_a_repartition_that_loses_the_order() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let split = Arc::new(RepartitionExec::try_new(
+        merge,
+        Partitioning::RoundRobinBatch(2),
+    )?);
+    let repartition = Arc::new(RepartitionExec::try_new(
+        split,
+        Partitioning::Hash(vec![col("a", &schema())?], 4),
+    )?);
+    let limit = Arc::new(LocalLimitExec::new(filter_exec(repartition), 2));
+    let plan = Arc::new(CoalescePartitionsExec::new(limit));
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    LocalLimitExec: fetch=2
+      FilterExec: c@2 = 0
+        RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=2, preserve_order=true, sort_exprs=c@2 DESC
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// The operators that `EnsureRequirements` removes and adds again say so
+/// through [`ExecutionPlan::only_changes_distribution`]; other operators do
+/// not.
+#[test]
+fn only_distribution_operators_only_change_distribution() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    assert!(merge.only_changes_distribution());
+
+    let repartition: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+        parquet_exec(),
+        Partitioning::RoundRobinBatch(2),
+    )?);
+    assert!(repartition.only_changes_distribution());
+
+    let coalesce: Arc<dyn ExecutionPlan> =
+        Arc::new(CoalescePartitionsExec::new(parquet_exec_multiple()));
+    assert!(coalesce.only_changes_distribution());
+
+    assert!(!parquet_exec().only_changes_distribution());
+    assert!(!filter_exec(parquet_exec()).only_changes_distribution());
     Ok(())
 }
