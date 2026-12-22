@@ -24,14 +24,18 @@ use crate::{
     WindowExpr, validate_child_count,
 };
 
-use arrow::compute::concat_batches;
+use arrow::array::{Array, ArrayRef};
+use arrow::compute::{concat_batches, filter as arrow_filter};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::cast::as_boolean_array;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
-use datafusion_common::{Result, assert_eq_or_internal_err, plan_err};
+use datafusion_common::{Result, assert_eq_or_internal_err, internal_err, plan_err};
 use datafusion_execution::{TaskContext, async_try_stream};
+use datafusion_expr::Accumulator;
+use datafusion_physical_expr::window::{AggregateWindowExpr, PlainAggregateWindowExpr};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
 };
@@ -519,6 +523,53 @@ impl WindowAggStream {
         })
     }
 
+    fn constant_unpartitioned_accumulators(
+        &self,
+    ) -> Result<Option<Vec<Box<dyn Accumulator>>>> {
+        let mut accumulators = Vec::new();
+        for expr in &self.window_expr {
+            let Some(plain) = expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
+            else {
+                return Ok(None);
+            };
+            if !plain.partition_by().is_empty() || !plain.is_constant_in_partition() {
+                return Ok(None);
+            }
+            accumulators.push(plain.get_accumulator()?);
+        }
+        Ok(Some(accumulators))
+    }
+
+    fn update_constant_accumulators(
+        &self,
+        batch: &RecordBatch,
+        accumulators: &mut [Box<dyn Accumulator>],
+    ) -> Result<()> {
+        let _timer = self.baseline_metrics.elapsed_compute().timer();
+        for (expr, acc) in self.window_expr.iter().zip(accumulators.iter_mut()) {
+            let Some(plain) = expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
+            else {
+                return internal_err!(
+                    "expected PlainAggregateWindowExpr in constant_unpartitioned_accumulators"
+                );
+            };
+            let mut values = plain.evaluate_args(batch)?;
+            if let Some(filter_expr) = plain.filter_expr() {
+                let mask_arr =
+                    filter_expr.evaluate(batch)?.into_array(batch.num_rows())?;
+                let mask = as_boolean_array(&mask_arr)?;
+                values = values
+                    .iter()
+                    .map(|arr| Ok(arrow_filter(arr.as_ref(), mask)?))
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            if values.first().is_none_or(|a| !a.is_empty()) {
+                acc.update_batch(&values)?;
+            }
+        }
+        Ok(())
+    }
+
     fn compute_aggregates(&self) -> Result<Option<RecordBatch>> {
         // record compute time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
@@ -560,6 +611,56 @@ impl WindowAggStream {
         let schema = Arc::clone(&self.schema);
         let metrics = self.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
+            if let Some(mut accumulators) = self.constant_unpartitioned_accumulators()? {
+                let mut max_batch_rows = 0usize;
+                while let Some(batch) = self.input.next().await.transpose()? {
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    self.update_constant_accumulators(&batch, &mut accumulators)?;
+                    max_batch_rows = max_batch_rows.max(batch.num_rows());
+                    self.batches.push(batch);
+                }
+                let input_schema = self.input.schema();
+                drop(std::mem::replace(
+                    &mut self.input,
+                    Box::pin(EmptyRecordBatchStream::new(input_schema)),
+                ));
+                if self.batches.is_empty() {
+                    return Ok(());
+                }
+
+                // Materialize one reusable constant column capped at `batch_size`
+                // instead of repeating the scalar across the full concatenated stream.
+                let max_chunk_rows = max_batch_rows.min(self.batch_size);
+                let const_columns: Vec<ArrayRef> = {
+                    let _timer = self.baseline_metrics.elapsed_compute().timer();
+                    accumulators
+                        .into_iter()
+                        .map(|mut acc| acc.evaluate()?.to_array_of_size(max_chunk_rows))
+                        .collect::<Result<Vec<_>>>()?
+                };
+
+                for input_batch in self.batches.drain(..) {
+                    let num_rows = input_batch.num_rows();
+                    for chunk_start in (0..num_rows).step_by(self.batch_size) {
+                        let chunk_len = self.batch_size.min(num_rows - chunk_start);
+                        let out_batch = {
+                            let _timer = self.baseline_metrics.elapsed_compute().timer();
+                            let chunk = input_batch.slice(chunk_start, chunk_len);
+                            let mut cols = Vec::with_capacity(self.schema.fields().len());
+                            cols.extend_from_slice(chunk.columns());
+                            for col in &const_columns {
+                                cols.push(col.slice(0, chunk_len));
+                            }
+                            RecordBatch::try_new(Arc::clone(&self.schema), cols)?
+                        };
+                        emitter.emit(out_batch).await;
+                    }
+                }
+                return Ok(());
+            }
+
             while let Some(batch) = self.input.next().await.transpose()? {
                 self.batches.push(batch);
             }
@@ -749,6 +850,95 @@ mod tests {
             err.strip_backtrace(),
             "Error during planning: WindowAggExec requires at least one window expression"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn constant_unpartitioned_aggregate_respects_batch_size_and_skips_concat()
+    -> Result<()> {
+        use crate::collect;
+        use arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
+        use datafusion_execution::config::SessionConfig;
+        use datafusion_functions_aggregate::sum::sum_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("label", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let empty = RecordBatch::new_empty(Arc::clone(&schema));
+        let labels_1 = Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"]));
+        let labels_1_ptr = labels_1.values().as_ptr();
+        let batch_1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::clone(&labels_1) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+            ],
+        )?;
+        let labels_2 = Arc::new(StringArray::from(vec!["f", "g"]));
+        let labels_2_ptr = labels_2.values().as_ptr();
+        let batch_2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::clone(&labels_2) as ArrayRef,
+                Arc::new(Int64Array::from(vec![6, 7])),
+            ],
+        )?;
+        let input = TestMemoryExec::try_new_exec(
+            &[vec![empty, batch_1, batch_2]],
+            Arc::clone(&schema),
+            None,
+        )?;
+
+        let window_expr = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "sum(v)".to_string(),
+            &[crate::expressions::col("v", &schema)?],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::Following(ScalarValue::UInt64(None)),
+            )),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window = Arc::new(WindowAggExec::try_new(vec![window_expr], input, true)?);
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(4)),
+        );
+
+        let batches = collect(window, context).await?;
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            vec![4, 1, 2]
+        );
+        // Pass-through string buffers are sliced/forwarded without concatenation copies.
+        assert_eq!(
+            batches[0].column(0).as_string::<i32>().values().as_ptr(),
+            labels_1_ptr
+        );
+        assert_eq!(
+            batches[1].column(0).as_string::<i32>().values().as_ptr(),
+            labels_1_ptr
+        );
+        assert_eq!(
+            batches[2].column(0).as_string::<i32>().values().as_ptr(),
+            labels_2_ptr
+        );
+
+        let combined = concat_batches(&batches[0].schema(), &batches)?;
+        let sums = combined
+            .column(2)
+            .as_primitive::<arrow::datatypes::Int64Type>();
+        assert_eq!(sums.values(), &[28; 7]);
         Ok(())
     }
 }
