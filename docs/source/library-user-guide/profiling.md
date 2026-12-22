@@ -131,7 +131,7 @@ Optimization typically involves optimizing the expensive functions or
 reducing the number of calls to them (e.g. caching or changing the algorithm).
 
 [datafusion-cli]: ../user-guide/cli/overview.md
-[benchmark-runner]: ../../../benchmarks/README.md#running-benchmark_runner-directly
+[benchmark-runner]: https://github.com/apache/datafusion/blob/main/benchmarks/README.md#running-benchmark_runner-directly
 [samply]: https://github.com/mstange/samply
 [profiling-video]: https://youtu.be/5T0c4MOxDxI
 [profiling-video-thumbnail]: profiling_video.jpg
