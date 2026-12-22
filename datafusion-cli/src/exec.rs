@@ -942,4 +942,62 @@ mod tests {
 
         Ok(())
     }
+
+    /// Runs a query on a local CSV file after registering its object store
+    /// `registrations` times, as the CLI does for every `CREATE EXTERNAL TABLE`,
+    /// and returns the object store requests recorded for the query.
+    async fn profiled_local_requests(registrations: usize) -> Result<usize> {
+        use crate::object_storage::instrumented::{
+            InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::{CsvReadOptions, SessionConfig};
+        use std::sync::Arc;
+
+        let registry = Arc::new(
+            InstrumentedObjectStoreRegistry::new()
+                .with_profile_mode(InstrumentedObjectStoreMode::Trace),
+        );
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(Arc::clone(&registry) as _)
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+
+        let location = format!(
+            "{}/../datafusion/core/tests/data/aggregate_simple.csv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        for _ in 0..registrations {
+            register_object_store_and_config_extensions(
+                &ctx,
+                &location,
+                &HashMap::new(),
+                Some(ConfigFileType::CSV),
+                false,
+            )
+            .await?;
+        }
+        for store in registry.stores() {
+            store.take_requests();
+        }
+
+        ctx.read_csv(&location, CsvReadOptions::new())
+            .await?
+            .count()
+            .await?;
+
+        Ok(registry
+            .stores()
+            .iter()
+            .map(|store| store.take_requests().len())
+            .sum())
+    }
+
+    #[tokio::test]
+    async fn object_store_profiling_records_each_request_once() -> Result<()> {
+        let once = profiled_local_requests(1).await?;
+        assert!(once > 0, "expected the query to be profiled");
+        assert_eq!(profiled_local_requests(3).await?, once);
+        Ok(())
+    }
 }

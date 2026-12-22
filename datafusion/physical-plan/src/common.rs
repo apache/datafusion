@@ -228,16 +228,17 @@ pub fn compute_record_batch_statistics(
         None => (0..schema.fields().len()).collect(),
     };
 
+    // Shared buffers are counted once per column, so the sum can overflow.
     let total_byte_size = batches
         .iter()
         .flatten()
-        .map(|b| {
+        .flat_map(|b| {
             projection
                 .iter()
                 .map(|index| b.column(*index).get_array_memory_size())
-                .sum::<usize>()
         })
-        .sum();
+        .try_fold(0usize, usize::checked_add)
+        .map_or(Precision::Inexact(usize::MAX), Precision::Exact);
 
     let mut null_counts = vec![0; projection.len()];
 
@@ -263,7 +264,7 @@ pub fn compute_record_batch_statistics(
 
     Statistics {
         num_rows: Precision::Exact(nb_rows),
-        total_byte_size: Precision::Exact(total_byte_size),
+        total_byte_size,
         column_statistics,
     }
 }
