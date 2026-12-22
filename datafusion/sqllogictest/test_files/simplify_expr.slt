@@ -605,9 +605,11 @@ physical_plan
 statement ok
 drop table int_prices;
 
-# The same overflow policy reaches a dictionary-encoded integer column: the
-# comparison unwraps to the integer column, so an overflowing CAST becomes a
-# TRUE/FALSE comparison and a TRY_CAST no longer renders those rows NULL.
+# A narrowing decimal target does not cover the dictionary's whole Int32 domain,
+# so the comparison keeps its CAST: unwrapping it would turn an overflow error or
+# TRY_CAST NULL into a comparison result. The plain-column int_prices tests above
+# unwrap the same shape, because that overflow policy is admitted for plain
+# columns only.
 statement ok
 create table int_prices_dict(v int) as values (1), (100), (NULL);
 
@@ -615,37 +617,28 @@ statement ok
 create table int_prices_dict_enc as
   select arrow_cast(v, 'Dictionary(Int32, Int32)') as v from int_prices_dict;
 
-# reviewer's example: the overflowing row (100) is no longer filtered out by a
-# TRY_CAST comparison, it is compared as the integer and returns a row
+# strict CAST still overflows on the 100 row, because the cast is not unwrapped
+statement error
+select v from int_prices_dict_enc where cast(v as decimal(2,1)) <> 1.0;
+
+# TRY_CAST renders the overflow row NULL, so the comparison filters it out: the
+# overflowing row is not returned, unlike the whole-domain cases that unwrap and
+# compare the integer directly
 query ?
 select v from int_prices_dict_enc
 where try_cast(v as decimal(2,1)) <> 1.0 order by v;
 ----
-100
 
-# strict and try_cast comparisons side by side: the overflowing row is TRUE/FALSE
-# (not a cast error / NULL) because the rewrite compares the integer directly
-query ?BB
-select
-  v,
-  cast(v as decimal(2,1)) <> cast(1 as decimal(2,1)) as strict_ne,
-  try_cast(v as decimal(2,1)) <> cast(1 as decimal(2,1)) as try_ne
-from int_prices_dict_enc order by v nulls last;
-----
-1 false false
-100 true true
-NULL NULL NULL
-
-# the comparison stays on the dictionary column, no cast left behind
+# the CAST stays on the dictionary column; the comparison is not unwrapped
 query TT
 explain select v from int_prices_dict_enc
 where try_cast(v as decimal(2,1)) <> 1.0;
 ----
 logical_plan
-01)Filter: int_prices_dict_enc.v != Dictionary(Int32, Int32(1))
+01)Filter: TRY_CAST(int_prices_dict_enc.v AS Decimal128(2, 1)) != Decimal128(1.0,2,1)
 02)--TableScan: int_prices_dict_enc projection=[v]
 physical_plan
-01)FilterExec: v@0 != 1
+01)FilterExec: TRY_CAST(v@0 AS Decimal128(2, 1)) != 1.0
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
@@ -655,7 +648,8 @@ statement ok
 drop table int_prices_dict;
 
 # A narrowing TRY_CAST yields NULL on overflow, so it must not be unwrapped.
-# (A TRY_CAST to an overflowing decimal still is, by design; see above.)
+# (A plain-column decimal overflow still is unwrapped, by design; see
+# int_prices. A dictionary column's is not; see int_prices_dict_enc.)
 # See https://github.com/apache/datafusion/issues/24702
 statement ok
 create table try_cast_narrowing as values (5::bigint), (9999999999::bigint);

@@ -245,6 +245,11 @@ fn wrap_dictionary_scalar(source_type: &DataType, scalar: ScalarValue) -> Scalar
 /// compares the source value and returns TRUE/FALSE. This rule is type-based
 /// and does not distinguish implicit coercions from explicit casts.
 ///
+/// A dictionary-encoded source is held to the stricter whole-domain rule: the
+/// decimal target must also have enough integer digits for the source's full
+/// range, so unwrapping the cast cannot turn an overflow error or `TRY_CAST`
+/// NULL into a comparison result.
+///
 /// This is a conservative gate used by [`exact_preimage_cast`] for the non
 /// timestamp cast families; timestamp casts are handled by
 /// [`timestamp_preimage`] instead.
@@ -269,7 +274,20 @@ fn is_exact_cast_safe(source_type: &DataType, target_type: &DataType) -> bool {
         } else {
             0
         };
-        return s_src >= 0 && decimal_precision_scale(tgt).1 >= s_src;
+        let (p_tgt, s_tgt) = decimal_precision_scale(tgt);
+        if s_src < 0 || s_tgt < s_src {
+            return false;
+        }
+        // A dictionary-encoded source must widen over its whole domain, not just
+        // in scale: unwrapping the cast drops the per-row overflow a narrowing
+        // target would hit, turning TRY_CAST NULLs and CAST errors into
+        // comparison results. Plain columns keep the scale-only overflow policy
+        // documented above.
+        if matches!(source_type, DataType::Dictionary(_, _)) {
+            return source_integer_digits(src)
+                .is_some_and(|digits| i16::from(p_tgt) - i16::from(s_tgt) >= digits);
+        }
+        return true;
     }
 
     if src == tgt {
@@ -371,6 +389,25 @@ fn decimal_precision_scale(dt: &DataType) -> (u8, i8) {
         | DataType::Decimal32(p, s) => (*p, *s),
         _ => unreachable!(),
     }
+}
+
+/// Decimal integer-part digits needed to hold a numeric type's whole domain:
+/// the digit count of an integer type's widest magnitude, or precision minus
+/// scale for a decimal. Returns `None` for a non-numeric type.
+fn source_integer_digits(dt: &DataType) -> Option<i16> {
+    use DataType::*;
+    Some(match dt {
+        Int8 | UInt8 => 3,
+        Int16 | UInt16 => 5,
+        Int32 | UInt32 => 10,
+        Int64 => 19,
+        UInt64 => 20,
+        _ if is_decimal_type(dt) => {
+            let (p, s) = decimal_precision_scale(dt);
+            i16::from(p) - i16::from(s)
+        }
+        _ => return None,
+    })
 }
 
 /// Computes a singleton preimage for equality-like predicates over casts whose
@@ -877,9 +914,14 @@ fn try_cast_numeric_literal(
         | DataType::Date32
         | DataType::Date64 => 1_i128,
         DataType::Timestamp(_, _) => 1_i128,
-        DataType::Decimal32(_, scale) => 10_i128.pow(*scale as u32),
-        DataType::Decimal64(_, scale) => 10_i128.pow(*scale as u32),
-        DataType::Decimal128(_, scale) => 10_i128.pow(*scale as u32),
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale) => {
+            // A direct caller of this public helper can pass a negative-scale
+            // decimal target that the predicate preimage gate would reject, so
+            // the scale arithmetic is fallible rather than panicking.
+            10_i128.checked_pow(u32::try_from(*scale).ok()?)?
+        }
         _ => return None,
     };
     let (target_min, target_max) = match target_type {
@@ -2247,6 +2289,32 @@ mod tests {
                 ExpectedCast::Value(s.clone()),
             )
         }
+    }
+
+    #[test]
+    fn test_try_cast_dictionary_negative_scale_decimal_is_none() {
+        // The predicate preimage gate rejects a negative-scale decimal target,
+        // but a direct caller of this public helper is not protected: wrapping
+        // an integer literal into a `Dictionary` whose value type has a negative
+        // scale must return `None`, not panic on the scale arithmetic.
+        assert_eq!(
+            try_cast_literal_to_type(
+                &ScalarValue::Int64(Some(10)),
+                &DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Decimal128(5, -1)),
+                ),
+            ),
+            None
+        );
+        // The same holds for a bare negative-scale decimal target.
+        assert_eq!(
+            try_cast_literal_to_type(
+                &ScalarValue::Int64(Some(10)),
+                &DataType::Decimal128(5, -1),
+            ),
+            None
+        );
     }
 
     #[test]

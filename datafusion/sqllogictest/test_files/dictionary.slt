@@ -470,6 +470,23 @@ physical_plan
 01)FilterExec: column2@1 = 1
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
+# An out-of-range integer literal (2^31, past Int32::MAX) has no exact Int32
+# preimage, so the comparison keeps its widening cast rather than wrapping or
+# clamping the literal: no Int32 value exceeds it, so no rows match.
+query T?
+SELECT * from test_int where column2 > 2147483648::BIGINT;
+----
+
+query TT
+explain SELECT * from test_int where column2 > 2147483648::BIGINT;
+----
+logical_plan
+01)Filter: CAST(test_int.column2 AS Int64) > Int64(2147483648)
+02)--TableScan: test_int projection=[column1, column2]
+physical_plan
+01)FilterExec: CAST(column2@1 AS Int64) > 2147483648
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
 statement ok
 drop table test_int;
 
