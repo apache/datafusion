@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     DFSchema, DataFusionError, HashSet, Result, assert_or_internal_err,
     tree_node::Transformed,
@@ -244,6 +245,29 @@ fn rewrite_pays_for_count(
     Ok(distinct_groups_support(distinct_aggs, input_schema)?.contains(&Some(false)))
 }
 
+/// Returns `base`, or `base` with a numeric suffix if a grouping column's name
+/// contains it.
+///
+/// The rewrite puts its generated columns next to the grouping columns, in the
+/// inner aggregate as `alias1` and in the outer one inside names such as
+/// `count(alias1)`. Either can match a grouping column, which makes the schema
+/// ambiguous. Avoiding every name that contains the alias covers both.
+fn unused_alias(base: String, grouping_columns: &[String]) -> String {
+    let is_unused =
+        |alias: &String| !grouping_columns.iter().any(|name| name.contains(alias));
+    if is_unused(&base) {
+        return base;
+    }
+    let mut suffix = 1;
+    loop {
+        let alias = format!("{base}_{suffix}");
+        if is_unused(&alias) {
+            return alias;
+        }
+        suffix += 1;
+    }
+}
+
 /// Check if the first expr is [Expr::GroupingSet].
 fn contains_grouping_set(expr: &[Expr]) -> bool {
     matches!(expr.first(), Some(Expr::GroupingSet(_)))
@@ -284,6 +308,18 @@ impl OptimizerRule for SingleDistinctToGroupBy {
             )? && !contains_grouping_set(&group_expr) =>
             {
                 let group_size = group_expr.len();
+                // Grouping columns keep their names in the rewritten plan, so
+                // the names generated below must not collide with them. Any
+                // other grouping expression is itself given a generated name.
+                let grouping_columns: Vec<String> = group_expr
+                    .iter()
+                    .filter_map(|expr| match expr {
+                        Expr::Column(column) => Some(column.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let distinct_alias =
+                    unused_alias(SINGLE_DISTINCT_ALIAS.to_string(), &grouping_columns);
                 // alias all original group_by exprs
                 let (mut inner_group_exprs, out_group_expr_with_alias): (
                     Vec<Expr>,
@@ -314,7 +350,10 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                             // ----TableScan: test [a:UInt32, b:UInt32, c:UInt32]
                             //
                             // Second aggregate refers to the `test.a + Int32(1)` expression However, its input do not have `test.a` expression in it.
-                            let alias_str = format!("group_alias_{i}");
+                            let alias_str = unused_alias(
+                                format!("group_alias_{i}"),
+                                &grouping_columns,
+                            );
                             let (qualifier, field) = schema.qualified_field(i);
                             (
                                 group_expr.alias(alias_str.clone()),
@@ -328,11 +367,17 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 let mut index = 1;
                 let mut group_fields_set = HashSet::new();
                 let mut inner_aggr_exprs = vec![];
-                // Each aggregate yields the expression the outer `Aggregate`
-                // computes and the expression the projection above it selects.
-                // They differ only for `count`, whose projection restores the
-                // zero that `sum` reports as NULL over an empty input.
-                let (outer_aggr_exprs, outer_proj_exprs): (Vec<Expr>, Vec<Expr>) = aggr_expr
+                // With their aliases stripped, aggregates that differed only in
+                // their alias are the same expression, and an `Aggregate` cannot
+                // output a name twice. The set computes each one once, and the
+                // projection below selects it under every original name.
+                let mut outer_aggr_exprs = IndexSet::new();
+                // Each aggregate adds the expression the outer `Aggregate`
+                // computes, and yields its position there and the expression the
+                // projection above it selects. The two expressions differ only
+                // for `count`, whose projection restores the zero that `sum`
+                // reports as NULL over an empty input.
+                let outer_proj_exprs: Vec<(usize, Expr)> = aggr_expr
                     .into_iter()
                     // Strip aliases (see `is_single_distinct_agg`); the outer
                     // projection below restores output names from the schema.
@@ -366,22 +411,27 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                                 if group_fields_set.insert(arg.schema_name().to_string())
                                 {
                                     inner_group_exprs
-                                        .push(arg.alias(SINGLE_DISTINCT_ALIAS));
+                                        .push(arg.alias(distinct_alias.clone()));
                                 }
                                 let outer =
                                     Expr::AggregateFunction(AggregateFunction::new_udf(
                                         func,
-                                        vec![col(SINGLE_DISTINCT_ALIAS); arity],
+                                        vec![col(&distinct_alias); arity],
                                         false, // intentional to remove distinct here
                                         filter,
                                         order_by,
                                         null_treatment,
                                     ));
-                                Ok((outer.clone(), outer))
+                                let position =
+                                    outer_aggr_exprs.insert_full(outer.clone()).0;
+                                Ok((position, outer))
                                 // if the aggregate function is not distinct, we need to rewrite it like two phase aggregation
                             } else {
                                 index += 1;
-                                let alias_str = format!("alias{index}");
+                                let alias_str = unused_alias(
+                                    format!("alias{index}"),
+                                    &grouping_columns,
+                                );
                                 // `count`'s outer phase is `sum`, over the
                                 // partial counts the inner group-by produced.
                                 let rollup = count_rollup
@@ -411,33 +461,25 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                                         vec![],
                                         None,
                                     ));
+                                let position =
+                                    outer_aggr_exprs.insert_full(outer.clone()).0;
                                 if rollup.is_none() {
-                                    return Ok((outer.clone(), outer));
+                                    return Ok((position, outer));
                                 }
                                 // `sum` of no rows is NULL where `count` is 0.
                                 // Restoring the 0 also keeps the column
                                 // non-nullable, as `count` had it.
                                 let proj =
-                                    when(outer.clone().is_not_null(), outer.clone())
+                                    when(outer.clone().is_not_null(), outer)
                                         .otherwise(lit(0_i64))?;
-                                Ok((outer, proj))
+                                Ok((position, proj))
                             }
                         }
-                        other => Ok((other.clone(), other)),
+                        other => {
+                            Ok((outer_aggr_exprs.insert_full(other.clone()).0, other))
+                        }
                     })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .unzip();
-
-                // With their aliases stripped, aggregates that differed only in
-                // their alias are the same expression, and an `Aggregate` cannot
-                // output a name twice. Compute each one once: the projection
-                // below still selects it under every original name.
-                let mut unique_outer_aggr_exprs = IndexSet::new();
-                let outer_aggr_positions: Vec<usize> = outer_aggr_exprs
-                    .into_iter()
-                    .map(|expr| unique_outer_aggr_exprs.insert_full(expr).0)
-                    .collect();
+                    .collect::<Result<_>>()?;
 
                 // construct the inner AggrPlan
                 let inner_agg = LogicalPlan::Aggregate(Aggregate::try_new(
@@ -454,7 +496,7 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
                     Arc::new(inner_agg),
                     outer_group_exprs,
-                    unique_outer_aggr_exprs.into_iter().collect(),
+                    outer_aggr_exprs.into_iter().collect(),
                 )?);
 
                 // so the aggregates are displayed in the same way even after the rewrite
@@ -469,26 +511,28 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                         }
                         None => group_expr,
                     })
-                    .chain(
-                        outer_proj_exprs
-                            .into_iter()
-                            .zip(outer_aggr_positions)
-                            .enumerate()
-                            .map(|(idx, (expr, position))| {
-                                let (qualifier, field) =
-                                    schema.qualified_field(idx + group_size);
-                                let current_type = outer_aggr
-                                    .schema()
-                                    .field(position + group_size)
-                                    .data_type();
-                                let expr = if current_type != field.data_type() {
-                                    cast(expr, field.data_type().clone())
-                                } else {
-                                    expr
-                                };
-                                expr.alias_qualified(qualifier.cloned(), field.name())
-                            }),
-                    )
+                    .chain(outer_proj_exprs.into_iter().enumerate().map(
+                        |(idx, (position, expr))| {
+                            let (qualifier, field) =
+                                schema.qualified_field(idx + group_size);
+                            let current_type = outer_aggr
+                                .schema()
+                                .field(position + group_size)
+                                .data_type();
+                            let expr = if current_type != field.data_type() {
+                                cast(expr, field.data_type().clone())
+                            } else {
+                                expr
+                            };
+                            // The stripped alias may have carried metadata.
+                            let metadata = FieldMetadata::from(field.metadata());
+                            expr.alias_qualified_with_metadata(
+                                qualifier.cloned(),
+                                field.name(),
+                                (!metadata.is_empty()).then_some(metadata),
+                            )
+                        },
+                    ))
                     .collect();
 
                 Ok(Transformed::yes(project(outer_aggr, alias_expr)?))
@@ -508,6 +552,7 @@ mod tests {
     use chrono::{DateTime, Utc};
     use datafusion_common::alias::AliasGenerator;
     use datafusion_common::config::ConfigOptions;
+    use datafusion_common::{Column, HashMap};
     use datafusion_expr::ExprFunctionExt;
     use datafusion_expr::expr::GroupingSet;
     use datafusion_expr::function::AccumulatorArgs;
@@ -859,6 +904,103 @@ mod tests {
               TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )
+    }
+
+    #[test]
+    fn identical_distinct_aggregates_keep_alias_metadata() -> Result<()> {
+        let metadata = |value: &str| {
+            FieldMetadata::from(HashMap::from([("key".to_string(), value.to_string())]))
+        };
+
+        // The two counts share one outer aggregate, but each output field keeps
+        // the metadata of its own alias.
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![col("a")],
+                vec![
+                    count_distinct(col("b"))
+                        .alias_with_metadata("n1", Some(metadata("first"))),
+                    count_distinct(col("b"))
+                        .alias_with_metadata("n2", Some(metadata("second"))),
+                ],
+            )?
+            .build()?;
+        let original_schema = Arc::clone(plan.schema());
+
+        let rewritten =
+            SingleDistinctToGroupBy::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(rewritten.transformed);
+        let schema = rewritten.data.schema();
+        for (idx, value) in [(1, "first"), (2, "second")] {
+            assert_eq!(
+                FieldMetadata::from(schema.field(idx).metadata()),
+                metadata(value)
+            );
+            assert_eq!(
+                schema.field(idx).metadata(),
+                original_schema.field(idx).metadata()
+            );
+        }
+        Ok(())
+    }
+
+    /// Groups by a column called `name` and by an expression, and rewrites
+    /// aliased distinct and non-distinct aggregates over the other columns.
+    fn rewrite_with_grouping_column(name: &str) -> Result<LogicalPlan> {
+        let schema = Schema::new(vec![
+            Field::new(name, DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+            Field::new("c", DataType::UInt32, false),
+        ]);
+        let plan = table_scan(Some("test"), &schema, None)?
+            .aggregate(
+                vec![
+                    Expr::Column(Column::new(Some("test"), name)),
+                    col("c") + lit(1),
+                ],
+                vec![
+                    count_distinct(col("b")).alias("n"),
+                    sum(col("c")).alias("s"),
+                ],
+            )?
+            .build()?;
+        let original_schema = Arc::clone(plan.schema());
+
+        let rewritten =
+            SingleDistinctToGroupBy::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(rewritten.transformed);
+        original_schema.has_equivalent_names_and_types(rewritten.data.schema())?;
+        Ok(rewritten.data)
+    }
+
+    #[test]
+    fn grouping_column_named_like_a_generated_alias() -> Result<()> {
+        // The alias of the distinct argument, of another aggregate's argument
+        // and of a grouping expression, and the names of both outer aggregates.
+        for name in [
+            "alias1",
+            "alias2",
+            "group_alias_1",
+            "count(alias1)",
+            "sum(alias2)",
+            "count(alias1_1)",
+        ] {
+            rewrite_with_grouping_column(name)?;
+        }
+
+        insta::assert_snapshot!(rewrite_with_grouping_column("alias1")?, @r"
+        Projection: test.alias1, group_alias_1 AS test.c + Int32(1), count(alias1_1) AS n, sum(alias2) AS s
+          Aggregate: groupBy=[[test.alias1, group_alias_1]], aggr=[[count(alias1_1), sum(alias2)]]
+            Aggregate: groupBy=[[test.alias1, test.c + Int32(1) AS group_alias_1, test.b AS alias1_1]], aggr=[[sum(test.c) AS alias2]]
+              TableScan: test
+        ");
+        insta::assert_snapshot!(rewrite_with_grouping_column("count(alias1)")?, @r"
+        Projection: test.count(alias1), group_alias_1 AS test.c + Int32(1), count(alias1_1) AS n, sum(alias2) AS s
+          Aggregate: groupBy=[[test.count(alias1), group_alias_1]], aggr=[[count(alias1_1), sum(alias2)]]
+            Aggregate: groupBy=[[test.count(alias1), test.c + Int32(1) AS group_alias_1, test.b AS alias1_1]], aggr=[[sum(test.c) AS alias2]]
+              TableScan: test
+        ");
+        Ok(())
     }
 
     #[test]

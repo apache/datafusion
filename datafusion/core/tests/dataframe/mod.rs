@@ -874,6 +874,41 @@ async fn aliased_single_distinct_aggregate_is_rewritten() -> Result<()> {
     Ok(())
 }
 
+/// The rewrite names its own columns `alias1` and `count(alias1)`, which must
+/// not clash with grouping columns that already have those names.
+#[tokio::test]
+async fn aliased_single_distinct_aggregate_with_colliding_group_names() -> Result<()> {
+    for name in ["alias1", "count(alias1)"] {
+        let ctx = SessionContext::new();
+        let df = ctx
+            .read_batch(record_batch!(
+                ("a", Int32, [1, 1, 2, 2]),
+                ("b", Int32, [1, 1, 1, 2])
+            )?)?
+            .with_column_renamed("a", name)?
+            .aggregate(
+                vec![datafusion_expr::ident(name)],
+                vec![count_distinct(col("b")).alias("n")],
+            )?
+            .sort_by(vec![datafusion_expr::ident(name)])?
+            .select(vec![datafusion_expr::ident(name).alias("a"), col("n")])?;
+
+        assert_batches_eq!(
+            &[
+                "+---+---+",
+                "| a | n |",
+                "+---+---+",
+                "| 1 | 1 |",
+                "| 2 | 2 |",
+                "+---+---+",
+            ],
+            &df.collect().await?
+        );
+    }
+
+    Ok(())
+}
+
 /// Stripping the aliases leaves two identical aggregates, which an `Aggregate`
 /// can't output together. They must share one, as the SQL planner's do. The
 /// `sum` follows them so its position in the outer aggregate differs from its
