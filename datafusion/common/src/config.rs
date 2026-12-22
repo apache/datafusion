@@ -17,8 +17,6 @@ use crate::parquet_config::{
 use crate::parsers::{CompressionTypeVariant, CsvQuoteStyle};
 use crate::utils::get_available_parallelism;
 use crate::{DataFusionError, Result};
-#[cfg(feature = "parquet_encryption")]
-use hex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -4336,8 +4334,19 @@ impl Display for OutputFormat {
     }
 }
 
+#[cfg(feature = "parquet_encryption")]
+mod hex {
+    pub(crate) use crate::utils::hex::decode;
+
+    pub(crate) fn encode(bytes: impl AsRef<[u8]>) -> String {
+        crate::utils::hex::encode_bytes(bytes.as_ref(), crate::utils::hex::HexCase::Lower)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "parquet_encryption")]
+    use super::hex;
     use crate::assert_contains;
     #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
