@@ -733,8 +733,7 @@ impl ExternalSorter {
         if self.in_mem_batches.len() == 1 {
             let batch = self.in_mem_batches.swap_remove(0);
             let reservation = self.reservation.take();
-            let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size, spill)?;
+            let sorted_stream = self.sort_batch_stream(batch, reservation, spill)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
@@ -751,8 +750,7 @@ impl ExternalSorter {
                 .try_resize(get_reserved_bytes_for_record_batch(&batch)?)
                 .map_err(Self::err_with_oom_context)?;
             let reservation = self.reservation.take();
-            let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size, spill)?;
+            let sorted_stream = self.sort_batch_stream(batch, reservation, spill)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
@@ -771,25 +769,40 @@ impl ExternalSorter {
         let (sizes, shared_input_size) = self.sort_run_sizes(&runs)?;
         let shared_input =
             shared_input_size.map(|size| Arc::new(self.reservation.split(size)));
+        let sorts = runs
+            .into_iter()
+            .zip(sizes)
+            .map(|(run, size)| {
+                let reservation = self.reservation.split(size);
+                let batch_size = self.merge_run_batch_size(&run)?;
+                self.sort_run(run, reservation, shared_input.clone(), batch_size, true)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let concurrency = SortConcurrency::for_current_runtime(&self.sort_concurrency);
         // The runs time their own sorting
         timer.stop();
         let streams = if let Some(concurrency) = concurrency {
-            // Time this task's setup and collection work, excluding waits for jobs.
-            self.prepare_sort_runs(runs, sizes, shared_input.clone(), &concurrency)
+            // Time collecting the runs, excluding waits for jobs.
+            Self::prepare_sort_runs(sorts, &concurrency)
                 .with_elapsed_compute(elapsed_compute.clone())
                 .await?
         } else {
-            self.sort_run_streams(runs, sizes, shared_input.clone())
-                .await?
+            // Outside a multithreaded runtime, sort the runs one after another
+            // before merging
+            let mut streams = Vec::with_capacity(sorts.len());
+            for sort in sorts {
+                streams.push(sort.await?);
+            }
+            streams
         };
         timer.restart();
-        // Every run is sorted, so the merge can use the memory of their input
-        // for its cursors before another consumer takes it
-        if let Some(shared) = shared_input.and_then(Arc::into_inner) {
+        // Every run is sorted, so hand the memory of their input to the merge
+        // for its cursors before another consumer takes it. The run streams
+        // hold releases, so the bytes outlive this hold.
+        if let Some(shared) = &shared_input {
             self.merge_pool
                 .hold_releases()
-                .hand_off(&shared, shared.size())?;
+                .hand_off(shared, shared.size())?;
         }
 
         StreamingMergeBuilder::new()
@@ -809,37 +822,24 @@ impl ExternalSorter {
 
     /// Sort runs concurrently, returning their streams in input order.
     async fn prepare_sort_runs(
-        &mut self,
-        runs: Vec<RecordBatch>,
-        sizes: Vec<usize>,
-        shared_input: Option<Arc<MemoryReservation>>,
+        sorts: Vec<
+            impl Future<Output = Result<SendableRecordBatchStream>> + Send + 'static,
+        >,
         concurrency: &SortConcurrency,
     ) -> Result<Vec<SendableRecordBatchStream>> {
-        let run_count = runs.len();
-        let jobs =
-            runs.into_iter()
-                .zip(sizes)
-                .enumerate()
-                .map(move |(index, (batch, size))| {
-                    let reservation = self.reservation.split(size);
-                    let batch_size = self.merge_run_batch_size(&batch)?;
-                    let sort = self.sort_run(
-                        batch,
-                        reservation,
-                        shared_input.clone(),
-                        batch_size,
-                        true,
-                    )?;
-                    let permits = Arc::clone(&concurrency.permits);
-                    Ok::<_, DataFusionError>(async move {
-                        let stream = Self::prepare_sort_run(sort, permits).await?;
-                        Ok((index, stream))
-                    })
-                });
+        let run_count = sorts.len();
+        let jobs = sorts.into_iter().enumerate().map(|(index, sort)| {
+            let permits = Arc::clone(&concurrency.permits);
+            async move {
+                let stream = Self::prepare_sort_run(sort, permits).await?;
+                Ok::<_, DataFusionError>((index, stream))
+            }
+        });
         // Ordered buffering would keep completed runs behind a slow earlier run,
         // filling the window and preventing new jobs from starting.
-        let jobs = futures::stream::iter(jobs)
-            .try_buffer_unordered(concurrency.per_partition_limit);
+        let jobs = std::pin::pin!(
+            futures::stream::iter(jobs).buffer_unordered(concurrency.per_partition_limit)
+        );
         Self::collect_prepared_runs(run_count, jobs).await
     }
 
@@ -958,8 +958,7 @@ impl ExternalSorter {
     /// the same buffers independently, so their reservations can overlap.
     ///
     /// Runs can share buffers, for example zero-copy slices of one larger batch.
-    /// Callers hold the shared input reservation until all runs are sorted, and
-    /// then hand it over to the merge.
+    /// Callers hold the shared input reservation until all runs are sorted.
     /// Otherwise each run holds its input charge until its own sort finishes.
     fn sort_run_sizes(
         &self,
@@ -990,32 +989,10 @@ impl ExternalSorter {
         Ok((sizes, shared_input_size))
     }
 
-    /// Sorts each run into its own stream, one after another, splitting
-    /// `self.reservation` between them. Used outside a multithreaded runtime.
-    async fn sort_run_streams(
-        &mut self,
-        runs: Vec<RecordBatch>,
-        sizes: Vec<usize>,
-        shared_input: Option<Arc<MemoryReservation>>,
-    ) -> Result<Vec<SendableRecordBatchStream>> {
-        let mut streams = Vec::with_capacity(runs.len());
-        for (run, size) in runs.into_iter().zip(sizes) {
-            let reservation = self.reservation.split(size);
-            let batch_size = self.merge_run_batch_size(&run)?;
-            let sort =
-                self.sort_run(run, reservation, shared_input.clone(), batch_size, true)?;
-            streams.push(sort.await?);
-        }
-        Ok(streams)
-    }
-
     /// Sorts a single `RecordBatch` into a single stream.
     ///
     /// This may output multiple batches depending on the size of the
     /// sorted data and the target batch size.
-    /// If given, `shared_input` covers the input buffers of every run, which can
-    /// share buffers, and `reservation` only covers sorting `batch`. This stream
-    /// drops its handle to `shared_input` once `batch` is sorted.
     /// For single-batch output cases, `reservation` is freed when the batch is output,
     /// and the consumer of the stream is expected to reserve the batch.
     /// For multi-batch output cases, `reservation` and any borrowed spill workspace
@@ -1028,13 +1005,10 @@ impl ExternalSorter {
         &self,
         batch: RecordBatch,
         reservation: MemoryReservation,
-        shared_input: Option<Arc<MemoryReservation>>,
-        batch_size: usize,
         hand_off: bool,
     ) -> Result<SendableRecordBatchStream> {
         let schema = batch.schema();
-        let sort =
-            self.sort_run(batch, reservation, shared_input, batch_size, hand_off)?;
+        let sort = self.sort_run(batch, reservation, None, self.batch_size, hand_off)?;
         let stream = futures::stream::once(sort).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
@@ -1074,8 +1048,9 @@ impl ExternalSorter {
         let split = batch_size < self.batch_size;
 
         Ok(async move {
-            // Held until `batch` is sorted, when this block ends. The caller
-            // hands the runs' input over to the merge once all runs are sorted.
+            // Held until `batch` is sorted, when this block ends. A spawned sort
+            // can outlive a failed or cancelled caller, and keeps the input
+            // reserved until then.
             let _shared_input = shared_input;
             // Measure sorting where it runs, including on spawned tasks.
             let _timer = elapsed_compute.timer();
