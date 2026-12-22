@@ -12,6 +12,7 @@ use crate::highlighter::{Color, NoSyntaxHighlighter, SyntaxHighlighter};
 
 use datafusion::execution::context::SessionState;
 use datafusion::sql::parser::{DFParser, DFParserBuilder, Statement};
+use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion_common::config::{Dialect, SqlParserOptions};
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
