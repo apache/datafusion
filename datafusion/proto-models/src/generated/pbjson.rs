@@ -5509,6 +5509,9 @@ impl serde::Serialize for CustomTableScanNode {
         if self.skip.is_some() {
             len += 1;
         }
+        if self.table_function_args.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.CustomTableScanNode", len)?;
         if let Some(v) = self.table_name.as_ref() {
             struct_ser.serialize_field("tableName", v)?;
@@ -5537,6 +5540,9 @@ impl serde::Serialize for CustomTableScanNode {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("skip", ToString::to_string(&v).as_str())?;
         }
+        if let Some(v) = self.table_function_args.as_ref() {
+            struct_ser.serialize_field("tableFunctionArgs", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -5556,6 +5562,8 @@ impl<'de> serde::Deserialize<'de> for CustomTableScanNode {
             "customTableData",
             "fetch",
             "skip",
+            "table_function_args",
+            "tableFunctionArgs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5567,6 +5575,7 @@ impl<'de> serde::Deserialize<'de> for CustomTableScanNode {
             CustomTableData,
             Fetch,
             Skip,
+            TableFunctionArgs,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -5595,6 +5604,7 @@ impl<'de> serde::Deserialize<'de> for CustomTableScanNode {
                             "customTableData" | "custom_table_data" => Ok(GeneratedField::CustomTableData),
                             "fetch" => Ok(GeneratedField::Fetch),
                             "skip" => Ok(GeneratedField::Skip),
+                            "tableFunctionArgs" | "table_function_args" => Ok(GeneratedField::TableFunctionArgs),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -5621,6 +5631,7 @@ impl<'de> serde::Deserialize<'de> for CustomTableScanNode {
                 let mut custom_table_data__ = None;
                 let mut fetch__ = None;
                 let mut skip__ = None;
+                let mut table_function_args__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::TableName => {
@@ -5671,6 +5682,12 @@ impl<'de> serde::Deserialize<'de> for CustomTableScanNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::TableFunctionArgs => {
+                            if table_function_args__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableFunctionArgs"));
+                            }
+                            table_function_args__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(CustomTableScanNode {
@@ -5681,6 +5698,7 @@ impl<'de> serde::Deserialize<'de> for CustomTableScanNode {
                     custom_table_data: custom_table_data__.unwrap_or_default(),
                     fetch: fetch__,
                     skip: skip__,
+                    table_function_args: table_function_args__,
                 })
             }
         }
@@ -7157,6 +7175,9 @@ impl serde::Serialize for EmptyTableScanNode {
         if !self.filters.is_empty() {
             len += 1;
         }
+        if self.table_function_args.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.EmptyTableScanNode", len)?;
         if let Some(v) = self.table_name.as_ref() {
             struct_ser.serialize_field("tableName", v)?;
@@ -7169,6 +7190,9 @@ impl serde::Serialize for EmptyTableScanNode {
         }
         if !self.filters.is_empty() {
             struct_ser.serialize_field("filters", &self.filters)?;
+        }
+        if let Some(v) = self.table_function_args.as_ref() {
+            struct_ser.serialize_field("tableFunctionArgs", v)?;
         }
         struct_ser.end()
     }
@@ -7185,6 +7209,8 @@ impl<'de> serde::Deserialize<'de> for EmptyTableScanNode {
             "schema",
             "projection",
             "filters",
+            "table_function_args",
+            "tableFunctionArgs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -7193,6 +7219,7 @@ impl<'de> serde::Deserialize<'de> for EmptyTableScanNode {
             Schema,
             Projection,
             Filters,
+            TableFunctionArgs,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -7218,6 +7245,7 @@ impl<'de> serde::Deserialize<'de> for EmptyTableScanNode {
                             "schema" => Ok(GeneratedField::Schema),
                             "projection" => Ok(GeneratedField::Projection),
                             "filters" => Ok(GeneratedField::Filters),
+                            "tableFunctionArgs" | "table_function_args" => Ok(GeneratedField::TableFunctionArgs),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -7241,6 +7269,7 @@ impl<'de> serde::Deserialize<'de> for EmptyTableScanNode {
                 let mut schema__ = None;
                 let mut projection__ = None;
                 let mut filters__ = None;
+                let mut table_function_args__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::TableName => {
@@ -7267,6 +7296,12 @@ impl<'de> serde::Deserialize<'de> for EmptyTableScanNode {
                             }
                             filters__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::TableFunctionArgs => {
+                            if table_function_args__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableFunctionArgs"));
+                            }
+                            table_function_args__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(EmptyTableScanNode {
@@ -7274,6 +7309,7 @@ impl<'de> serde::Deserialize<'de> for EmptyTableScanNode {
                     schema: schema__,
                     projection: projection__,
                     filters: filters__.unwrap_or_default(),
+                    table_function_args: table_function_args__,
                 })
             }
         }
@@ -14405,6 +14441,9 @@ impl serde::Serialize for ListingTableScanNode {
         if self.skip.is_some() {
             len += 1;
         }
+        if self.table_function_args.is_some() {
+            len += 1;
+        }
         if self.file_format_type.is_some() {
             len += 1;
         }
@@ -14442,6 +14481,9 @@ impl serde::Serialize for ListingTableScanNode {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("skip", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.table_function_args.as_ref() {
+            struct_ser.serialize_field("tableFunctionArgs", v)?;
         }
         if let Some(v) = self.file_format_type.as_ref() {
             match v {
@@ -14486,6 +14528,8 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             "fileSortOrder",
             "fetch",
             "skip",
+            "table_function_args",
+            "tableFunctionArgs",
             "csv",
             "parquet",
             "avro",
@@ -14505,6 +14549,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             FileSortOrder,
             Fetch,
             Skip,
+            TableFunctionArgs,
             Csv,
             Parquet,
             Avro,
@@ -14541,6 +14586,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                             "fileSortOrder" | "file_sort_order" => Ok(GeneratedField::FileSortOrder),
                             "fetch" => Ok(GeneratedField::Fetch),
                             "skip" => Ok(GeneratedField::Skip),
+                            "tableFunctionArgs" | "table_function_args" => Ok(GeneratedField::TableFunctionArgs),
                             "csv" => Ok(GeneratedField::Csv),
                             "parquet" => Ok(GeneratedField::Parquet),
                             "avro" => Ok(GeneratedField::Avro),
@@ -14575,6 +14621,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                 let mut file_sort_order__ = None;
                 let mut fetch__ = None;
                 let mut skip__ = None;
+                let mut table_function_args__ = None;
                 let mut file_format_type__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -14642,6 +14689,12 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::TableFunctionArgs => {
+                            if table_function_args__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableFunctionArgs"));
+                            }
+                            table_function_args__ = map_.next_value()?;
+                        }
                         GeneratedField::Csv => {
                             if file_format_type__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("csv"));
@@ -14690,6 +14743,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                     file_sort_order: file_sort_order__.unwrap_or_default(),
                     fetch: fetch__,
                     skip: skip__,
+                    table_function_args: table_function_args__,
                     file_format_type: file_format_type__,
                 })
             }
@@ -31398,6 +31452,97 @@ impl<'de> serde::Deserialize<'de> for SymmetricHashJoinExecNode {
         deserializer.deserialize_struct("datafusion.SymmetricHashJoinExecNode", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for TableFunctionArgs {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.args.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.TableFunctionArgs", len)?;
+        if !self.args.is_empty() {
+            struct_ser.serialize_field("args", &self.args)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for TableFunctionArgs {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "args",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Args,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "args" => Ok(GeneratedField::Args),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = TableFunctionArgs;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.TableFunctionArgs")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<TableFunctionArgs, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut args__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Args => {
+                            if args__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("args"));
+                            }
+                            args__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(TableFunctionArgs {
+                    args: args__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.TableFunctionArgs", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for TableReference {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -32741,6 +32886,9 @@ impl serde::Serialize for ViewTableScanNode {
         if self.skip.is_some() {
             len += 1;
         }
+        if self.table_function_args.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.ViewTableScanNode", len)?;
         if let Some(v) = self.table_name.as_ref() {
             struct_ser.serialize_field("tableName", v)?;
@@ -32767,6 +32915,9 @@ impl serde::Serialize for ViewTableScanNode {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("skip", ToString::to_string(&v).as_str())?;
         }
+        if let Some(v) = self.table_function_args.as_ref() {
+            struct_ser.serialize_field("tableFunctionArgs", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -32785,6 +32936,8 @@ impl<'de> serde::Deserialize<'de> for ViewTableScanNode {
             "definition",
             "fetch",
             "skip",
+            "table_function_args",
+            "tableFunctionArgs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -32796,6 +32949,7 @@ impl<'de> serde::Deserialize<'de> for ViewTableScanNode {
             Definition,
             Fetch,
             Skip,
+            TableFunctionArgs,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -32824,6 +32978,7 @@ impl<'de> serde::Deserialize<'de> for ViewTableScanNode {
                             "definition" => Ok(GeneratedField::Definition),
                             "fetch" => Ok(GeneratedField::Fetch),
                             "skip" => Ok(GeneratedField::Skip),
+                            "tableFunctionArgs" | "table_function_args" => Ok(GeneratedField::TableFunctionArgs),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -32850,6 +33005,7 @@ impl<'de> serde::Deserialize<'de> for ViewTableScanNode {
                 let mut definition__ = None;
                 let mut fetch__ = None;
                 let mut skip__ = None;
+                let mut table_function_args__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::TableName => {
@@ -32898,6 +33054,12 @@ impl<'de> serde::Deserialize<'de> for ViewTableScanNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::TableFunctionArgs => {
+                            if table_function_args__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableFunctionArgs"));
+                            }
+                            table_function_args__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(ViewTableScanNode {
@@ -32908,6 +33070,7 @@ impl<'de> serde::Deserialize<'de> for ViewTableScanNode {
                     definition: definition__.unwrap_or_default(),
                     fetch: fetch__,
                     skip: skip__,
+                    table_function_args: table_function_args__,
                 })
             }
         }

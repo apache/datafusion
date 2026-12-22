@@ -4392,3 +4392,109 @@ async fn roundtrip_range_partitioning_desc_nulls_last() -> Result<()> {
     assert_eq!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
     Ok(())
 }
+
+/// A table function whose argument `n` scans the CSV file `{n}.csv` in `dir`,
+/// so calls with different arguments read different rows from a listing
+/// table.
+#[derive(Debug)]
+struct FilesTableFunc {
+    dir: std::path::PathBuf,
+}
+
+impl datafusion::catalog::TableFunctionImpl for FilesTableFunc {
+    fn call(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        let Some(Expr::Literal(ScalarValue::Int64(Some(n)), _)) = exprs.first() else {
+            return plan_err!("files() takes one integer literal");
+        };
+        let path = self.dir.join(format!("{n}.csv"));
+        let url = ListingTableUrl::parse(path.to_str().expect("UTF-8 path"))?;
+        let format = datafusion::datasource::file_format::csv::CsvFormat::default()
+            .with_has_header(true);
+        let options = ListingOptions::new(Arc::new(format)).with_file_extension(".csv");
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(options)
+            .with_schema(schema);
+        Ok(Arc::new(ListingTable::try_new(config)?))
+    }
+}
+
+/// A context with a `files` table function over `1.csv` (row `1`) and
+/// `2.csv` (row `2`).
+fn files_table_function_context(dir: &std::path::Path) -> Result<SessionContext> {
+    std::fs::write(dir.join("1.csv"), "a\n1\n")?;
+    std::fs::write(dir.join("2.csv"), "a\n2\n")?;
+    let ctx = SessionContext::new();
+    ctx.register_udtf(
+        "files",
+        Arc::new(FilesTableFunc {
+            dir: dir.to_path_buf(),
+        }),
+    );
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn roundtrip_table_function_scan_keeps_arguments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = files_table_function_context(dir.path())?;
+
+    let plan_1 = ctx
+        .sql("SELECT a FROM files(1)")
+        .await?
+        .into_unoptimized_plan();
+    let plan_2 = ctx
+        .sql("SELECT a FROM files(2)")
+        .await?
+        .into_unoptimized_plan();
+    assert_ne!(plan_1, plan_2);
+
+    let decoded_1 =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&plan_1)?, &ctx.task_ctx())?;
+    let decoded_2 =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&plan_2)?, &ctx.task_ctx())?;
+    assert_eq!(plan_1, decoded_1);
+    assert_eq!(plan_2, decoded_2);
+    assert_ne!(decoded_1, decoded_2);
+
+    // An ordinary table still decodes to a scan with no table function
+    // arguments.
+    ctx.register_csv("t1", "tests/testdata/test.csv", CsvReadOptions::default())
+        .await?;
+    let plan = ctx.table("t1").await?.into_unoptimized_plan();
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+    let LogicalPlan::TableScan(scan) = &decoded else {
+        unreachable!("expected a TableScan");
+    };
+    assert!(scan.source.table_function_args().is_none());
+    assert_eq!(plan, decoded);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_subqueries_over_table_function_scans() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = files_table_function_context(dir.path())?;
+
+    let plan = ctx
+        .sql("SELECT (SELECT a FROM files(1)) AS first, (SELECT a FROM files(2)) AS second")
+        .await?
+        .into_unoptimized_plan();
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+    assert_eq!(plan, decoded);
+
+    let batches = DataFrame::new(ctx.state(), decoded).collect().await?;
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        "+-------+--------+\n\
+         | first | second |\n\
+         +-------+--------+\n\
+         | 1     | 2      |\n\
+         +-------+--------+"
+    );
+
+    Ok(())
+}
