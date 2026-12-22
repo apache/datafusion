@@ -1690,10 +1690,11 @@ fn push_down_through_extraction_projection_into_scan(
         .filter_map(Expr::try_as_col)
         .collect();
     let reads_only_pass_through = |predicate: &Expr| {
-        predicate
-            .column_refs()
-            .iter()
-            .all(|column| pass_through.contains(column))
+        !has_correlated_subquery(predicate)
+            && predicate
+                .column_refs()
+                .iter()
+                .all(|column| pass_through.contains(column))
     };
 
     let Some((scan, exact)) = push_down_into_table_scan(
@@ -5953,6 +5954,37 @@ mod tests {
                 TableScan: t3
             TableScan: t1
           TableScan: t2
+        "
+        )
+    }
+
+    #[test]
+    fn correlated_subquery_not_pushed_past_pure_extraction_projection() -> Result<()> {
+        let proj = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+                col("b"),
+                col("c"),
+            ])?
+            .build()?;
+
+        let plan = LogicalPlanBuilder::from(proj)
+            .filter(
+                col("b")
+                    .gt(lit(5u32))
+                    .and(correlated_exists("__datafusion_extracted_1")?),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: EXISTS (<subquery>)
+          Subquery:
+            Projection: t3.a
+              TableScan: t3, full_filters=[t3.a = outer_ref(__datafusion_extracted_1)]
+          Projection: leaf_udf(test.a) AS __datafusion_extracted_1, test.b, test.c
+            TableScan: test, full_filters=[test.b > UInt32(5)]
         "
         )
     }
