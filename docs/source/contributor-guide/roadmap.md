@@ -11,8 +11,9 @@ overview and goals of DataFusion, and our development efforts largely
 align to that vision.
 
 You can see what we have planned and request features for the next release on
-the relevant release ticket. 
-* [57.0.0](https://github.com/apache/datafusion/issues/25901)
+the relevant release ticket.
+
+- [57.0.0](https://github.com/apache/datafusion/issues/25901)
 
 ## Planning `EPIC`s
 
