@@ -95,6 +95,9 @@ message ListingTableScanNode {
   optional uint64 fetch = 17;
   // Optional number of rows to skip.
   optional uint64 skip = 18;
+  // The arguments of the table function that created the scanned table, if
+  // a table function created it. Unset for an ordinary table.
+  TableFunctionArgs table_function_args = 19;
 }
 
 message ViewTableScanNode {
@@ -108,6 +111,9 @@ message ViewTableScanNode {
   optional uint64 fetch = 7;
   // Optional number of rows to skip.
   optional uint64 skip = 8;
+  // The arguments of the table function that created the scanned table, if
+  // a table function created it. Unset for an ordinary table.
+  TableFunctionArgs table_function_args = 9;
 }
 
 // Logical Plan to Scan a CustomTableProvider registered at runtime
@@ -122,6 +128,14 @@ message CustomTableScanNode {
   optional uint64 fetch = 7;
   // Optional number of rows to skip.
   optional uint64 skip = 8;
+  // The arguments of the table function that created the scanned table, if
+  // a table function created it. Unset for an ordinary table.
+  TableFunctionArgs table_function_args = 9;
+}
+
+// The arguments of a table function call, in call order.
+message TableFunctionArgs {
+  repeated LogicalExprNode args = 1;
 }
 
 message ProjectionNode {
@@ -1734,6 +1748,9 @@ message EmptyTableScanNode {
   datafusion_common.Schema schema = 2;
   ProjectionColumns projection = 3;
   repeated LogicalExprNode filters = 4;
+  // The arguments of the table function that created the scanned table, if
+  // a table function created it. Unset for an ordinary table.
+  TableFunctionArgs table_function_args = 5;
 }
 
 enum GenerateSeriesName {

@@ -17,7 +17,7 @@ mod view_test;
 
 // backwards compatibility
 pub use self::default_table_source::{
-    DefaultTableSource, provider_as_source, source_as_provider,
+    DefaultTableSource, TableFunctionSource, provider_as_source, source_as_provider,
 };
 pub use self::memory::MemTable;
 pub use self::view::ViewTable;

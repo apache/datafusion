@@ -133,6 +133,10 @@ pub struct ListingTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "18")]
     pub skip: ::core::option::Option<u64>,
+    /// The arguments of the table function that created the scanned table, if
+    /// a table function created it. Unset for an ordinary table.
+    #[prost(message, optional, tag = "19")]
+    pub table_function_args: ::core::option::Option<TableFunctionArgs>,
     #[prost(
         oneof = "listing_table_scan_node::FileFormatType",
         tags = "10, 11, 12, 15, 16"
@@ -175,6 +179,10 @@ pub struct ViewTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "8")]
     pub skip: ::core::option::Option<u64>,
+    /// The arguments of the table function that created the scanned table, if
+    /// a table function created it. Unset for an ordinary table.
+    #[prost(message, optional, tag = "9")]
+    pub table_function_args: ::core::option::Option<TableFunctionArgs>,
 }
 /// Logical Plan to Scan a CustomTableProvider registered at runtime
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -195,6 +203,16 @@ pub struct CustomTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "8")]
     pub skip: ::core::option::Option<u64>,
+    /// The arguments of the table function that created the scanned table, if
+    /// a table function created it. Unset for an ordinary table.
+    #[prost(message, optional, tag = "9")]
+    pub table_function_args: ::core::option::Option<TableFunctionArgs>,
+}
+/// The arguments of a table function call, in call order.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TableFunctionArgs {
+    #[prost(message, repeated, tag = "1")]
+    pub args: ::prost::alloc::vec::Vec<LogicalExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProjectionNode {
@@ -2613,6 +2631,10 @@ pub struct EmptyTableScanNode {
     pub projection: ::core::option::Option<ProjectionColumns>,
     #[prost(message, repeated, tag = "4")]
     pub filters: ::prost::alloc::vec::Vec<LogicalExprNode>,
+    /// The arguments of the table function that created the scanned table, if
+    /// a table function created it. Unset for an ordinary table.
+    #[prost(message, optional, tag = "5")]
+    pub table_function_args: ::core::option::Option<TableFunctionArgs>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GenerateSeriesArgsContainsNull {
