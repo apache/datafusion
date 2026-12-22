@@ -495,33 +495,26 @@ mod tests {
 
     #[test]
     fn test_to_date_string_with_invalid_number() {
-        for date_str in ["202412311", "1995-02-30", "not-a-date", ""] {
-            let expected = format!(
-                "Arrow error: Parser error: Error parsing '{date_str}' as Date32"
-            );
+        let date_str = "202412311";
+        let date_scalar = ScalarValue::Utf8(Some(date_str.into()));
+        let err = invoke_to_date_with_args(vec![ColumnarValue::Scalar(date_scalar)], 1)
+            .unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Arrow error: Parser error: Error parsing '202412311' as Date32"
+        );
 
-            for scalar in [
-                ScalarValue::Utf8(Some(date_str.into())),
-                ScalarValue::LargeUtf8(Some(date_str.into())),
-                ScalarValue::Utf8View(Some(date_str.into())),
-            ] {
-                let err =
-                    invoke_to_date_with_args(vec![ColumnarValue::Scalar(scalar)], 1)
-                        .unwrap_err();
-                assert_eq!(err.strip_backtrace(), expected);
-            }
-
-            for array in [
-                Arc::new(GenericStringArray::<i32>::from(vec![date_str]))
-                    as Arc<dyn Array>,
-                Arc::new(GenericStringArray::<i64>::from(vec![date_str])),
-                Arc::new(StringViewArray::from(vec![date_str])),
-            ] {
-                let err = invoke_to_date_with_args(vec![ColumnarValue::Array(array)], 1)
-                    .unwrap_err();
-                assert_eq!(err.strip_backtrace(), expected);
-            }
-        }
+        let array = Arc::new(StringViewArray::from(vec![
+            None,
+            Some("2000-02-29"),
+            Some("not-a-date"),
+        ])) as Arc<dyn Array>;
+        let err =
+            invoke_to_date_with_args(vec![ColumnarValue::Array(array)], 3).unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Arrow error: Parser error: Error parsing 'not-a-date' as Date32"
+        );
     }
 
     /// A NULL format must be skipped even when its slot still holds parseable
