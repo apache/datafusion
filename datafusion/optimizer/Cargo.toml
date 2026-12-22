@@ -40,6 +40,7 @@ recursive_protection = ["dep:recursive"]
 # traits).
 [dependencies]
 arrow = { workspace = true }
+arrow-schema = { workspace = true }
 chrono = { workspace = true }
 datafusion-common = { workspace = true, default-features = true }
 datafusion-expr = { workspace = true }
@@ -56,6 +57,7 @@ regex-syntax = "0.8.9"
 async-trait = { workspace = true }
 criterion = { workspace = true }
 ctor = { workspace = true }
+datafusion-functions = { workspace = true }
 datafusion-functions-aggregate = { workspace = true }
 datafusion-functions-window = { workspace = true }
 datafusion-functions-window-common = { workspace = true }
@@ -81,4 +83,8 @@ harness = false
 
 [[bench]]
 name = "eliminate_cross_join"
+harness = false
+
+[[bench]]
+name = "type_coercion"
 harness = false

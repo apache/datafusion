@@ -292,8 +292,9 @@ pub enum LogicalPlan {
     /// Sorts its input according to a list of sort expressions. This
     /// is used to implement SQL `ORDER BY`
     Sort(Sort),
-    /// Join two logical plans on one or more join columns.
-    /// This is used to implement SQL `JOIN`
+    /// Joins two logical plans to implement SQL `JOIN`.
+    ///
+    /// See [`Join`] for more details.
     Join(Join),
     /// Repartitions the input based on a partitioning scheme. This is
     /// used to add parallelism and is sometimes referred to as an
@@ -530,11 +531,9 @@ impl LogicalPlan {
             LogicalPlan::Subquery(Subquery { subquery, .. }) => vec![subquery],
             LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => vec![input],
             LogicalPlan::Extension(extension) => extension.node.inputs(),
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(MaterializedCte {
-                cte,
-                continuation,
-                ..
-            })) => vec![cte, continuation],
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                vec![cte.body(), cte.continuation()]
+            }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => vec![],
             LogicalPlan::Union(Union { inputs, .. }) => {
                 inputs.iter().map(|arc| arc.as_ref()).collect()
@@ -673,7 +672,7 @@ impl LogicalPlan {
             }
             // A materialized CTE outputs the output of its continuation.
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                cte.continuation.head_output_expr()
+                cte.continuation().head_output_expr()
             }
             LogicalPlan::Extension(_)
             | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => Ok(None),
@@ -1233,9 +1232,11 @@ impl LogicalPlan {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
                 self.assert_no_expressions(expr)?;
                 let (body, continuation) = self.only_two_inputs(inputs)?;
-                Ok(LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                    cte.with_new_inputs(Arc::new(body), Arc::new(continuation)),
-                )))
+                // The scans are not checked. See the documentation of
+                // `materialized_cte`.
+                Ok(cte
+                    .with_new_inputs_unchecked(Arc::new(body), Arc::new(continuation))
+                    .into())
             }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => {
                 self.assert_no_expressions(expr)?;
@@ -4455,7 +4456,7 @@ impl Aggregate {
     }
 
     /// Get the output expressions.
-    fn output_expressions(&self) -> Result<Vec<&Expr>> {
+    pub(crate) fn output_expressions(&self) -> Result<Vec<&Expr>> {
         static INTERNAL_ID_EXPR: LazyLock<Expr> = LazyLock::new(|| {
             Expr::Column(Column::from_name(Aggregate::INTERNAL_GROUPING_ID))
         });
@@ -4558,7 +4559,6 @@ impl PartialOrd for Aggregate {
 /// index among identical entries. For example, if the same set appears three
 /// times, the ordinals are 0, 1, 2 and this function returns 2.
 /// Returns 0 when no grouping set is duplicated.
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn max_grouping_set_duplicate_ordinal(group_expr: &[Expr]) -> usize {
     if let Some(Expr::GroupingSet(GroupingSet::GroupingSets(sets))) = group_expr.first() {
         let mut counts: HashMap<&[Expr], usize> = HashMap::with_capacity(sets.len());
@@ -4686,7 +4686,10 @@ pub struct Sort {
     pub fetch: Option<usize>,
 }
 
-/// Join two logical plans on one or more join columns
+/// Joins two logical plans according to the [`JoinType`] and join conditions.
+///
+/// See the [output schema rules](JoinType#output-schema) for field order,
+/// nullability, and metadata precedence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Join {
     /// Left input
@@ -4701,7 +4704,7 @@ pub struct Join {
     pub join_type: JoinType,
     /// Join constraint
     pub join_constraint: JoinConstraint,
-    /// The output schema, containing fields from the left and right inputs
+    /// The [output schema](JoinType#output-schema) for this join type.
     pub schema: DFSchemaRef,
     /// Defines the null equality for the join.
     pub null_equality: NullEquality,
@@ -4710,8 +4713,8 @@ pub struct Join {
     /// For `LeftAnti`, if the right side contains any NULL in join keys, no rows are output and
     /// left rows with NULL join keys are also excluded.
     ///
-    /// For `LeftMark`, the generated `mark` column becomes nullable so unmatched rows can produce
-    /// `NULL` rather than `false` when SQL three-valued logic requires it.
+    /// For [`JoinType::LeftMark`], an unmatched row can produce a NULL mark
+    /// when the result is SQL UNKNOWN.
     pub null_aware: bool,
     /// Number of `NOT IN` value keys of a null-aware join; ignored unless
     /// [`Self::null_aware`] is set.
@@ -4778,6 +4781,8 @@ impl Display for AsOfMatch {
 }
 
 /// Match each left row with at most one ordered row from the right input.
+///
+/// The [output schema](JoinType#output-schema) follows the rules for a left outer join.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AsOfJoin {
     /// Left input. Every left row is preserved exactly once.
@@ -4916,10 +4921,8 @@ impl PartialOrd for AsOfJoin {
 }
 
 impl Join {
-    /// Creates a new Join operator with automatically computed schema.
-    ///
-    /// This constructor computes the schema based on the join type and inputs,
-    /// removing the need to manually specify the schema or call `recompute_schema`.
+    /// Creates a [`Join`] and computes its [output schema](JoinType#output-schema)
+    /// from the join type and inputs.
     ///
     /// # Arguments
     ///
