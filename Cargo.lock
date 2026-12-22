@@ -2704,7 +2704,6 @@ version = "57.0.0-dev"
 dependencies = [
  "arrow",
  "arrow-schema",
- "bigdecimal",
  "chrono",
  "ctor",
  "datafusion-common",
