@@ -2275,6 +2275,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn null_build_key_with_shared_bytes_keeps_valid_views() {
+        use arrow::datatypes::FieldRef;
+
+        // `take` with a null index copies a real view into the null slot, and
+        // `concat` points the second batch's null slot at buffer 1. After the
+        // merge only buffer 0 exists, so that view must not survive.
+        let repeated = |s: &str| {
+            let one = concat_cast_utf8_views(&[vec![s]]);
+            let mut indices = vec![Some(0); 10];
+            indices.push(None);
+            arrow::compute::take(&one, &Int32Array::from(indices), None).unwrap()
+        };
+        let a = repeated("repeated-long-key-batch-zero");
+        let b = repeated("repeated-long-key-batch-one!");
+        let views = concat(&[a.as_ref(), b.as_ref()]).unwrap();
+        assert_eq!(views.as_string_view().data_buffers().len(), 2);
+        assert_eq!(views.null_count(), 2);
+        let ints = Arc::new(Int32Array::from_iter_values(0..22)) as ArrayRef;
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([views, ints]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            s.to_data().validate_full().unwrap();
+        }
+    }
+
     /// Column indices under the `IS NULL` disjuncts of an `OR` chain.
     fn collect_is_null_columns(expr: &Arc<dyn PhysicalExpr>, out: &mut Vec<usize>) {
         if let Some(or) = expr.downcast_ref::<BinaryExpr>() {
