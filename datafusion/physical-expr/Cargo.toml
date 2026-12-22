@@ -95,6 +95,14 @@ name = "string_concat"
 harness = false
 name = "dictionary_encoding"
 
+[[bench]]
+harness = false
+name = "dict_unwrap_cast"
+
+[[bench]]
+harness = false
+name = "dict_unwrap_cast_dec"
+
 [package.metadata.cargo-machete]
 ignored = ["half"]
 
