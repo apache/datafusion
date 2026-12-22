@@ -65,7 +65,7 @@ jobs:
       - parallel:
           - name: Install Rust
             run: |
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
               source $HOME/.cargo/env
               rustup toolchain install
           - name: Install Protobuf Compiler
@@ -112,8 +112,6 @@ jobs:
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-        with:
-          rust-version: stable
       - name: Run tests
         run: |
           cargo xtask ci step test hash-collisions
