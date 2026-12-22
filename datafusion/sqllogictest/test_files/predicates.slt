@@ -730,20 +730,32 @@ DROP TABLE data_index_bloom_encoding_stats;
 # String coercion
 ########
 
-statement error DataFusion error: This feature is not implemented: Column declarations require an explicit data type
+statement error
 CREATE TABLE t(vendor_id_utf8, vendor_id_dict)
 AS VALUES
 (arrow_cast('124', 'Utf8'), arrow_cast('124', 'Dictionary(Int16, Utf8)')),
 (arrow_cast('345', 'Utf8'), arrow_cast('345', 'Dictionary(Int16, Utf8)'));
+----
+DataFusion error: This feature is not implemented: Column declarations require an explicit data type
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.t' not found
+
+query error
 SELECT * FROM t WHERE vendor_id_utf8 = 124;
+----
+DataFusion error: Error during planning: table 'datafusion.public.t' not found
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.t' not found
+
+query error
 SELECT * FROM t WHERE vendor_id_dict = 124
+----
+DataFusion error: Error during planning: table 'datafusion.public.t' not found
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.t' not found
+
+query error
 SELECT * FROM t WHERE cast(vendor_id_utf8 as varchar) = 124
+----
+DataFusion error: Error during planning: table 'datafusion.public.t' not found
+
 
 ########
 # Multiple OR predicates
