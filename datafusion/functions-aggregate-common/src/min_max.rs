@@ -86,26 +86,16 @@ fn min_max_generic_scalar(
     lhs: &ScalarValue,
     rhs: &ScalarValue,
     ordering: Ordering,
-) -> ScalarValue {
+) -> Result<ScalarValue> {
+    // Compact the new value when it wins, to avoid storing the entire input
     if lhs.is_null() {
-        let mut rhs_copy = rhs.clone();
-        // When the new value won we want to compact it to
-        // avoid storing the entire input
-        rhs_copy.compact();
-        rhs_copy
+        Ok(rhs.clone().compacted())
     } else if rhs.is_null() {
-        lhs.clone()
+        Ok(lhs.clone())
+    } else if lhs.try_cmp(rhs)? == ordering {
+        Ok(rhs.clone().compacted())
     } else {
-        match lhs.partial_cmp(rhs) {
-            Some(order) if order == ordering => {
-                // When the new value won we want to compact it to
-                // avoid storing the entire input
-                let mut rhs_copy = rhs.clone();
-                rhs_copy.compact();
-                rhs_copy
-            }
-            _ => lhs.clone(),
-        }
+        Ok(lhs.clone())
     }
 }
 
@@ -425,8 +415,12 @@ fn min_max_scalar_same_variant(
         (ScalarValue::Struct(_), ScalarValue::Struct(_))
         | (ScalarValue::List(_), ScalarValue::List(_))
         | (ScalarValue::LargeList(_), ScalarValue::LargeList(_))
-        | (ScalarValue::FixedSizeList(_), ScalarValue::FixedSizeList(_)) => {
-            min_max_generic_scalar(lhs, rhs, ordering)
+        | (ScalarValue::FixedSizeList(_), ScalarValue::FixedSizeList(_))
+        | (ScalarValue::ListView(_), ScalarValue::ListView(_))
+        | (ScalarValue::LargeListView(_), ScalarValue::LargeListView(_))
+        | (ScalarValue::Map(_), ScalarValue::Map(_))
+        | (ScalarValue::Union(..), ScalarValue::Union(..)) => {
+            min_max_generic_scalar(lhs, rhs, ordering)?
         }
         _ => {
             return internal_err!(
@@ -780,6 +774,10 @@ pub fn min_batch(values: &ArrayRef) -> Result<ScalarValue> {
         | DataType::List(_)
         | DataType::LargeList(_)
         | DataType::FixedSizeList(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(_, _)
+        | DataType::Union(_, _)
         | DataType::Dictionary(_, _) => min_max_batch_generic(values, Ordering::Greater)?,
         _ => min_max_batch!(values, min),
     })
@@ -858,6 +856,10 @@ pub fn max_batch(values: &ArrayRef) -> Result<ScalarValue> {
         | DataType::List(_)
         | DataType::LargeList(_)
         | DataType::FixedSizeList(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(_, _)
+        | DataType::Union(_, _)
         | DataType::Dictionary(_, _) => min_max_batch_generic(values, Ordering::Less)?,
         _ => min_max_batch!(values, max),
     })
@@ -866,6 +868,9 @@ pub fn max_batch(values: &ArrayRef) -> Result<ScalarValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::UnionArray;
+    use arrow::datatypes::{Field, UnionFields, UnionMode};
+    use std::sync::Arc;
 
     #[test]
     fn min_max_scalar_preserves_core_behaviors() -> Result<()> {
@@ -977,6 +982,76 @@ mod tests {
             "Internal error: Comparison error while computing interval min/max"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn min_max_union_ignores_nulls() -> Result<()> {
+        let fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("i", DataType::Int32, true),
+                Field::new("s", DataType::Utf8, true),
+            ],
+        )?;
+        let data_type = DataType::Union(fields.clone(), UnionMode::Dense);
+        let batch = |type_ids: Vec<i8>, offsets: Vec<i32>| -> Result<ArrayRef> {
+            Ok(Arc::new(UnionArray::try_new(
+                fields.clone(),
+                type_ids.into(),
+                Some(offsets.into()),
+                vec![
+                    Arc::new(Int32Array::from(vec![None, Some(2), Some(1)])),
+                    Arc::new(StringArray::from(vec![None, Some("b"), Some("a")])),
+                ],
+            )?))
+        };
+        // [null, null], [null, 2, "b"], ["a", 1]
+        let batches = [
+            batch(vec![0, 1], vec![0, 0])?,
+            batch(vec![1, 0, 1], vec![0, 1, 1])?,
+            batch(vec![1, 0], vec![2, 2])?,
+        ];
+
+        let mut min = MinAccumulator::try_new(&data_type)?;
+        let mut max = MaxAccumulator::try_new(&data_type)?;
+        min.update_batch(&batches[..1])?;
+        max.update_batch(&batches[..1])?;
+        assert!(min.evaluate()?.is_null());
+        assert_eq!(min.evaluate()?.data_type(), data_type);
+        assert!(max.evaluate()?.is_null());
+
+        for values in &batches[1..] {
+            min.update_batch(std::slice::from_ref(values))?;
+            max.update_batch(std::slice::from_ref(values))?;
+        }
+        let union = |type_id, value| {
+            ScalarValue::Union(
+                Some((type_id, Box::new(value))),
+                fields.clone(),
+                UnionMode::Dense,
+            )
+        };
+        assert_eq!(min.evaluate()?, union(0, ScalarValue::Int32(Some(1))));
+        assert_eq!(max.evaluate()?, union(1, ScalarValue::from("b")));
+        Ok(())
+    }
+
+    #[test]
+    fn min_max_uncomparable_nested_values_error() {
+        let list_of_lists = |value: i32| {
+            let inner = ScalarValue::List(ScalarValue::new_list_nullable(
+                &[ScalarValue::Int32(Some(value))],
+                &DataType::Int32,
+            ));
+            let inner_type = inner.data_type();
+            ScalarValue::List(ScalarValue::new_list_nullable(&[inner], &inner_type))
+        };
+
+        let error =
+            min_max_scalar(&list_of_lists(2), &list_of_lists(1), Ordering::Greater)
+                .unwrap_err();
+
+        assert!(error.to_string().contains("Uncomparable values"));
     }
 
     #[test]

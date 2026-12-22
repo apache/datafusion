@@ -50,8 +50,6 @@ fn get_min_max_result_type(input_types: &[DataType]) -> Result<Vec<DataType>> {
         DataType::RunEndEncoded(_, values) => {
             get_min_max_result_type(&[values.data_type().clone()])
         }
-        // TODO add checker for datatype which min and max supported
-        // For example, the `Struct` and `Map` type are not supported in the MIN and MAX function
         _ => Ok(input_types.to_vec()),
     }
 }

@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+CREATE TABLE min_max_map AS SELECT * FROM (VALUES
+  (1, MAP {'a': 2}),
+  (1, MAP {'a': 1}),
+  (1, NULL),
+  (2, MAP {'b': 1, 'c': 5}),
+  (2, MAP {'b': 1}),
+  (3, NULL)
+) AS t(g, m);
+
+# MIN/MAX follow the order of ORDER BY
+query ?
+SELECT m FROM min_max_map WHERE m IS NOT NULL ORDER BY m;
+----
+{a: 1}
+{a: 2}
+{b: 1}
+{b: 1, c: 5}
+
+query ??
+SELECT MIN(m), MAX(m) FROM min_max_map;
+----
+{a: 1} {b: 1, c: 5}
+
+query I??
+SELECT g, MIN(m), MAX(m) FROM min_max_map GROUP BY g ORDER BY g;
+----
+1 {a: 1} {a: 2}
+2 {b: 1} {b: 1, c: 5}
+3 NULL NULL
+
+# Distinct
+query ??
+SELECT MIN(DISTINCT m), MAX(DISTINCT m) FROM min_max_map;
+----
+{a: 1} {b: 1, c: 5}
+
+# Window frame without retraction
+query I??
+SELECT DISTINCT g, MIN(m) OVER (PARTITION BY g), MAX(m) OVER (PARTITION BY g) FROM min_max_map ORDER BY g;
+----
+1 {a: 1} {a: 2}
+2 {b: 1} {b: 1, c: 5}
+3 NULL NULL
+
+# The best value moves between batches
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+query ??
+SELECT MIN(m), MAX(m) FROM (
+  SELECT MAP {'a': abs(value - 3)} AS m FROM generate_series(1, 5)
+);
+----
+{a: 0} {a: 2}
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE min_max_map;
