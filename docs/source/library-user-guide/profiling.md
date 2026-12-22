@@ -8,6 +8,10 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 The section contains examples of how to perform CPU profiling for Apache DataFusion on different operating systems.
 
+Here is a video walkthrough of the profiling cookbook:
+
+[![Video walkthrough of the profiling cookbook][profiling-video-thumbnail]][profiling-video]
+
 ## Step 1: Prepare the workload, and build the profiling binary
 
 First, gather the command and ensure you're in the directory containing the
@@ -55,7 +59,7 @@ You can use multiple tools to generate a profile, including [`samply`][samply],
 an excellent cross-platform profiler that works on Linux, macOS, and Windows. It
 can profile any binary, including `datafusion-cli` or `benchmark_runner`.
 
-First install Samply. 
+First install Samply.
 
 ```shell
 # samply is also distributed via homebrew `brew install samply`
@@ -129,3 +133,5 @@ reducing the number of calls to them (e.g. caching or changing the algorithm).
 [datafusion-cli]: ../user-guide/cli/overview.md
 [benchmark-runner]: ../../../benchmarks/README.md#running-benchmark_runner-directly
 [samply]: https://github.com/mstange/samply
+[profiling-video]: https://youtu.be/5T0c4MOxDxI
+[profiling-video-thumbnail]: profiling_video.png
