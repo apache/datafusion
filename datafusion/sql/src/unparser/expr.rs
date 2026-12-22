@@ -393,6 +393,7 @@ impl Unparser<'_> {
                         pattern,
                         escape_char,
                         any: false,
+                        kind: ast::LikeKind::Like,
                     })
                 }
             }

@@ -238,3 +238,12 @@ SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE 
 
 query error DataFusion error: This feature is not implemented: Calling max: KEEP \(DENSE_RANK LAST ORDER BY x\) is not supported
 SELECT max(x) KEEP (DENSE_RANK LAST ORDER BY x) FROM (SELECT 1 AS x) t;
+
+query error DataFusion error: This feature is not implemented: LIKEC is not supported
+SELECT 'a' LIKEC 'a';
+
+statement error DataFusion error: This feature is not implemented: WITH CHECK OPTION is not supported
+CREATE VIEW v AS SELECT 1 AS x WITH CHECK OPTION;
+
+statement error DataFusion error: This feature is not implemented: Transaction mode DEFERRABLE is not supported
+START TRANSACTION DEFERRABLE;

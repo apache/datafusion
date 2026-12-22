@@ -671,6 +671,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 secure,
                 name_before_not_exists,
                 copy_grants,
+                check_option,
             }) => {
                 if materialized {
                     return not_impl_err!("Materialized views not supported")?;
@@ -693,6 +694,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 if copy_grants {
                     return not_impl_err!("COPY GRANTS not supported")?;
                 }
+                if let Some(check_option) = check_option {
+                    return not_impl_err!("{check_option} is not supported");
+                }
 
                 // put the statement back together temporarily to get the SQL
                 // string representation
@@ -714,6 +718,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     secure,
                     name_before_not_exists,
                     copy_grants,
+                    check_option: None,
                 });
                 let sql = stmt.to_string();
                 let Statement::CreateView(ast::CreateView {
@@ -1320,24 +1325,19 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     return not_impl_err!("Transaction with END keyword not supported");
                 }
                 self.validate_transaction_kind(transaction.as_ref())?;
-                let isolation_level: ast::TransactionIsolationLevel = modes
-                    .iter()
-                    .filter_map(|m: &TransactionMode| match m {
-                        TransactionMode::AccessMode(_) => None,
-                        TransactionMode::IsolationLevel(level) => Some(level),
-                    })
-                    .next_back()
-                    .copied()
-                    .unwrap_or(ast::TransactionIsolationLevel::Serializable);
-                let access_mode: ast::TransactionAccessMode = modes
-                    .iter()
-                    .filter_map(|m: &TransactionMode| match m {
-                        TransactionMode::AccessMode(mode) => Some(mode),
-                        TransactionMode::IsolationLevel(_) => None,
-                    })
-                    .next_back()
-                    .copied()
-                    .unwrap_or(ast::TransactionAccessMode::ReadWrite);
+                let mut isolation_level = ast::TransactionIsolationLevel::Serializable;
+                let mut access_mode = ast::TransactionAccessMode::ReadWrite;
+                for mode in modes {
+                    match mode {
+                        TransactionMode::AccessMode(mode) => access_mode = mode,
+                        TransactionMode::IsolationLevel(level) => isolation_level = level,
+                        TransactionMode::Deferrable(_) => {
+                            return not_impl_err!(
+                                "Transaction mode {mode} is not supported"
+                            );
+                        }
+                    }
+                }
                 let isolation_level = match isolation_level {
                     ast::TransactionIsolationLevel::ReadUncommitted => {
                         TransactionIsolationLevel::ReadUncommitted

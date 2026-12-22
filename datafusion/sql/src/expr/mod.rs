@@ -12,8 +12,9 @@ use datafusion_expr::planner::{
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CastFormat, CastKind, CeilFloorKind,
     DataType as SQLDataType, DateTimeField, DictionaryField, Expr as SQLExpr,
-    ExprWithAlias as SQLExprWithAlias, InTarget, JsonPath, JsonPathElem, MapEntry,
-    Spanned, StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
+    ExprWithAlias as SQLExprWithAlias, InTarget, JsonPath, JsonPathElem, LikeKind,
+    MapEntry, Spanned, StructField, Subscript, TrimWhereField, TypedString, Value,
+    ValueWithSpan,
 };
 use sqlparser::ast::{Query, Visit, Visitor};
 
@@ -621,16 +622,22 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 pattern,
                 escape_char,
                 any,
-            } => self.sql_like_to_expr(
-                negated,
-                *expr,
-                *pattern,
-                escape_char,
-                schema,
-                planner_context,
-                false,
-                any,
-            ),
+                kind,
+            } => {
+                if kind != LikeKind::Like {
+                    return not_impl_err!("{kind} is not supported");
+                }
+                self.sql_like_to_expr(
+                    negated,
+                    *expr,
+                    *pattern,
+                    escape_char,
+                    schema,
+                    planner_context,
+                    false,
+                    any,
+                )
+            }
 
             SQLExpr::ILike {
                 negated,

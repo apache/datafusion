@@ -889,7 +889,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             | SQLDataType::Int64
             | SQLDataType::Float64
             | SQLDataType::JSONB
-            | SQLDataType::Unspecified
+            | SQLDataType::Variant(_)
             | SQLDataType::Int16
             | SQLDataType::Int32
             | SQLDataType::Int128
@@ -949,6 +949,9 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             | SQLDataType::DoublePrecisionUnsigned // deprecated mysql type
             => {
                 not_impl_err!("Unsupported SQL type {sql_type}")
+            }
+            SQLDataType::Unspecified => {
+                not_impl_err!("Column declarations require an explicit data type")
             }
         }
     }
