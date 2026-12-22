@@ -1025,6 +1025,14 @@ on truncation. Only the last digit of an inexact average changes.</p>
 </pre></div>
 </div>
 </section>
+<section id="ffi-scalarudf-passes-scalar-arguments-as-scalars">
+<span id="ffi_scalarudf-passes-scalar-arguments-as-scalars"></span><h3><code class="docutils literal notranslate"><span class="pre">FFI_ScalarUDF</span></code> passes scalar arguments as scalars<a class="headerlink" href="#ffi-scalarudf-passes-scalar-arguments-as-scalars" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">FFI_ScalarUDF::invoke_with_args</span></code> now takes its arguments as
+<code class="docutils literal notranslate"><span class="pre">FFI_ColumnarValue</span></code> instead of <code class="docutils literal notranslate"><span class="pre">WrappedArray</span></code>. A scalar argument reaches the
+producer as <code class="docutils literal notranslate"><span class="pre">ColumnarValue::Scalar</span></code> instead of an array repeated to
+<code class="docutils literal notranslate"><span class="pre">number_rows</span></code>. Both sides of the FFI boundary must be rebuilt against 57.0.0.
+See <a class="reference external" href="https://github.com/apache/datafusion/pull/28408">#28408</a> for details.</p>
+</section>
 <section id="sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries">
 <span id="sessionstatebuildernew_from_existing-keeps-the-existing-function-registries"></span><h3><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> keeps the existing function registries<a class="headerlink" href="#sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> now keeps every function registered under the
@@ -1140,6 +1148,7 @@ builder. Read the existing functions from the <code class="docutils literal notr
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#typecoercionrewriter-no-longer-implements-treenoderewriter"><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> no longer implements <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#array-constructors-reject-conflicting-arrow-extension-types">Array constructors reject conflicting Arrow extension types</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#decimal-avg-rounds-instead-of-truncating">Decimal <code class="docutils literal notranslate"><span class="pre">avg</span></code> rounds instead of truncating</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#ffi-scalarudf-passes-scalar-arguments-as-scalars"><code class="docutils literal notranslate"><span class="pre">FFI_ScalarUDF</span></code> passes scalar arguments as scalars</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries"><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> keeps the existing function registries</a></li>
 </ul>
 </li>

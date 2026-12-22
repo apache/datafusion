@@ -685,6 +685,16 @@ SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2
 
 [#27786]: https://github.com/apache/datafusion/pull/27786
 
+### `FFI_ScalarUDF` passes scalar arguments as scalars
+
+`FFI_ScalarUDF::invoke_with_args` now takes its arguments as
+`FFI_ColumnarValue` instead of `WrappedArray`. A scalar argument reaches the
+producer as `ColumnarValue::Scalar` instead of an array repeated to
+`number_rows`. Both sides of the FFI boundary must be rebuilt against 57.0.0.
+See [#28408] for details.
+
+[#28408]: https://github.com/apache/datafusion/pull/28408
+
 ### `SessionStateBuilder::new_from_existing` keeps the existing function registries
 
 `SessionStateBuilder::new_from_existing` now keeps every function registered under the
