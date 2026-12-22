@@ -694,13 +694,14 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     }
     sorter.merge_reservation.free();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
+    // The sorted runs hand their shared input over to the merge
     assert_eq!(
         runtime.memory_pool.reserved(),
-        sorted_bytes + merge_workspace
+        get_record_batch_memory_size(&parent) + sorted_bytes + merge_workspace
     );
 
-    // Another consumer can take the released sort scratch space, while prepared
-    // batches and merge workspace remain reserved for this sort.
+    // Another consumer takes all free memory, while prepared batches, their
+    // input and merge workspace remain reserved for this sort.
     let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
     other.try_grow(capacity - runtime.memory_pool.reserved())?;
     let output: Vec<RecordBatch> = stream.try_collect().await?;
@@ -844,6 +845,41 @@ async fn check_merge_keeps_run_batches_reserved(
     drop(sorter);
     assert_released(&pool, &runtime).await;
     Ok(())
+}
+
+/// Runs that are zero-copy slices of one batch, as an aggregate emits, share
+/// their input, and each reserves only its sorted copy. Once all of them are
+/// sorted, the input's memory goes to the merge, which needs it for its cursors.
+async fn check_merge_keeps_shared_input_reserved() -> Result<()> {
+    let rows = 4096;
+    let input_rows = 4 * rows as i64;
+    let a: ArrayRef = Arc::new(Int64Array::from_iter_values(
+        (0..input_rows).map(|i| (i * 7919) % input_rows),
+    ));
+    let b: ArrayRef = Arc::new(Int64Array::from_iter_values((0..input_rows).rev()));
+    let a_b: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+    ]
+    .into();
+    check_merge_keeps_run_batches_reserved(&a_b, |run| {
+        let start = run as usize * rows;
+        Ok(vec![
+            ("a", a.slice(start, rows)),
+            ("b", b.slice(start, rows)),
+        ])
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_sort_merge_keeps_shared_input_reserved() -> Result<()> {
+    check_merge_keeps_shared_input_reserved().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_merge_keeps_shared_input_reserved_multithreaded() -> Result<()> {
+    check_merge_keeps_shared_input_reserved().await
 }
 
 /// Merging sorted runs in the row format holds the keys of every run's current
