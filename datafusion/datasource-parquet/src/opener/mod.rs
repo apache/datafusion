@@ -2216,7 +2216,7 @@ mod test {
     use arrow::array::{Array, AsArray, RecordBatch, record_batch};
     use arrow::buffer::BooleanBuffer;
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
     use datafusion_common::DataFusionError;
     use datafusion_common::tree_node::{Transformed, TransformedResult};
     use datafusion_common::{
@@ -2259,6 +2259,7 @@ mod test {
     use parquet::encryption::encrypt::FileEncryptionProperties;
     use parquet::file::metadata::{
         ColumnChunkMetaData, FileMetaData, KeyValue, ParquetMetaData,
+        ParquetMetaDataWriter,
     };
     use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
     use parquet::file::writer::SerializedFileWriter;
@@ -3305,6 +3306,91 @@ mod test {
 
             assert_eq!(rows, 2);
             assert_eq!(bytes_processed(&metrics), data_len);
+        }
+    }
+
+    /// Rewrites a Parquet file so each row group stores its column chunks in
+    /// reverse schema order, which the format allows
+    fn reverse_column_chunks(data: &Bytes) -> Vec<u8> {
+        let mut metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(data)
+            .unwrap()
+            .into_builder();
+        let mut row_groups = metadata.take_row_groups();
+        let mut out = b"PAR1".to_vec();
+        for row_group in &mut row_groups {
+            for col in row_group.columns_mut().iter_mut().rev() {
+                let (start, len) = col.byte_range();
+                let shift = out.len() as i64 - start as i64;
+                out.extend_from_slice(&data[start as usize..(start + len) as usize]);
+                *col = col
+                    .clone()
+                    .into_builder()
+                    .set_data_page_offset(col.data_page_offset() + shift)
+                    .set_dictionary_page_offset(
+                        col.dictionary_page_offset().map(|offset| offset + shift),
+                    )
+                    .build()
+                    .unwrap();
+            }
+        }
+        let metadata = metadata.set_row_groups(row_groups).build();
+        // The page indexes are not copied, so drop their old locations
+        ParquetMetaDataWriter::new(&mut out, &metadata)
+            .with_preserve_page_index_locations(false)
+            .finish()
+            .unwrap();
+        out
+    }
+
+    /// Ranges that cover a file read every row group once, also when each row
+    /// group stores column 0 last
+    #[tokio::test]
+    async fn split_file_reads_row_groups_with_first_column_stored_last() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let a: Vec<i32> = (1..=9).collect();
+        // Large enough for a midpoint from column 0 to pass the end of the file
+        let b = vec!["x".repeat(10_000); 9];
+        let batch = record_batch!(("a", Int32, a.clone()), ("b", Utf8, b)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .build();
+        write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let path = Path::from("test.parquet");
+        let data = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let data = reverse_column_chunks(&data);
+        let len = data.len() as i64;
+        store.put(&path, data.into()).await.unwrap();
+
+        for assignment in [
+            RowGroupRangeAssignment::StartOffset,
+            RowGroupRangeAssignment::Midpoint,
+        ] {
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_row_group_range_assignment(assignment)
+                .build();
+            let mut values = vec![];
+            for (start, end) in [(0, len / 2), (len / 2, len)] {
+                let file = PartitionedFile::new_with_range(
+                    "test.parquet".to_string(),
+                    len as u64,
+                    start,
+                    end,
+                );
+                let stream = open_file(&morselizer, file).await.unwrap();
+                values.extend(collect_int32_values(stream).await);
+            }
+            assert_eq!(values, a, "{assignment}");
         }
     }
 
