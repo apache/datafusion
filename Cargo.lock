@@ -2267,7 +2267,6 @@ dependencies = [
  "libloading",
  "log",
  "prost",
- "semver",
  "stabby",
  "tokio",
 ]
