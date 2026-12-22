@@ -15,7 +15,6 @@ runs:
         "${RETRY[@]}" apt-get install -y protobuf-compiler
     - name: Setup Rust toolchain
       shell: bash
-      working-directory: ${{ github.workspace }}
       run: ci/scripts/retry timeout 120 rustup toolchain install
     - name: Configure rust runtime env
       uses: ./.github/actions/setup-rust-runtime

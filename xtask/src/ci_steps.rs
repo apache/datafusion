@@ -16,20 +16,23 @@ type StepRunner = fn(&StepContext, &[String]) -> StepResult<StepCommand>;
 
 enum StepCommand {
     External(CommandSpec),
-    WorkspaceCoverage(CommandSpec),
+    WorkspaceCoverage,
 }
 
 impl StepCommand {
-    fn spec(&self) -> &CommandSpec {
+    fn explanation(&self, context: &StepContext) -> Result<String> {
         match self {
-            Self::External(spec) | Self::WorkspaceCoverage(spec) => spec,
+            Self::External(command) => Ok(command.explanation()),
+            Self::WorkspaceCoverage => {
+                crate::coverage::explanation(&context.root, context.env_reader)
+            }
         }
     }
 
     fn execute(self, context: &StepContext) -> std::result::Result<(), CommandError> {
         match self {
             Self::External(command) => command.execute(),
-            Self::WorkspaceCoverage(_) => {
+            Self::WorkspaceCoverage => {
                 crate::coverage::run(&context.root, context.env_reader)
             }
         }
@@ -148,15 +151,6 @@ impl StepContext {
         }
     }
 
-    /// Appends a `/`-separated path to the workspace root. Unlike [`Path::join`],
-    /// this never inserts `\`, so `--explain` output is the same on Windows.
-    fn root_path(&self, relative: &str) -> PathBuf {
-        let mut path = self.root.clone().into_os_string();
-        path.push("/");
-        path.push(relative);
-        PathBuf::from(path)
-    }
-
     fn run(&self, args: &[String]) -> std::result::Result<(), CommandError> {
         match args {
             [] => {
@@ -178,7 +172,10 @@ impl StepContext {
                 match action {
                     StepAction::Execute => command.execute(self),
                     StepAction::Explain => {
-                        command.spec().explain();
+                        println!(
+                            "{}",
+                            command.explanation(self).map_err(CommandError::Failed)?
+                        );
                         Ok(())
                     }
                 }
@@ -266,30 +263,6 @@ impl StepContext {
             .map_err(StepError::InvalidCommand)
     }
 
-    fn test_data(&self, cmd_builder: &mut CommandSpecBuilder) {
-        for (name, default_path) in [
-            ("ARROW_TEST_DATA", "testing/data"),
-            ("PARQUET_TEST_DATA", "parquet-testing/data"),
-        ] {
-            let path = (self.env_reader)(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| self.root.join(value.trim()));
-            if let Some(path) = path {
-                // Cargo changes the working directory for each test crate.
-                cmd_builder.env(name, &path).requires_path(
-                    path,
-                    format!("check the directory configured by `{name}`"),
-                );
-            } else {
-                cmd_builder.requires_path(
-                    self.root_path(default_path),
-                    "initialize test data with `git submodule update --init --recursive`",
-                );
-            }
-        }
-    }
-
     /// Implementation for `cargo xtask ci step test [args]`
     fn run_test(&self, args: &[String]) -> StepResult<StepCommand> {
         let (variant, coverage) = match args {
@@ -303,28 +276,22 @@ impl StepContext {
             _ => return Err(StepError::Usage),
         };
 
+        if variant == "workspace" && coverage {
+            return Ok(StepCommand::WorkspaceCoverage);
+        }
+
         let mut cmd_builder = CommandSpec::builder(self.env_reader);
         cmd_builder
             .program("cargo")
             .current_dir(&self.root)
             .failure_message("CI test step failed");
 
-        self.test_data(&mut cmd_builder);
+        test_data(&self.root, self.env_reader, &mut cmd_builder);
         if variant != "sqlite" {
             cmd_builder.env("RUST_BACKTRACE", "1");
         }
 
         match variant {
-            "workspace" if coverage => {
-                require_coverage_tools(&mut cmd_builder);
-                cmd_builder
-                    .doc("Run SLT once, write its coverage report, then add the remaining workspace tests to the combined report.")
-                    .args(["xtask", "ci", "step", "test", "workspace", "--coverage"]);
-                return cmd_builder
-                    .build()
-                    .map(StepCommand::WorkspaceCoverage)
-                    .map_err(StepError::InvalidCommand);
-            }
             "workspace" | "slt" => {
                 cmd_builder
                     .args([if coverage { "llvm-cov" } else { "test" }])
@@ -409,7 +376,8 @@ impl StepContext {
                 cmd_builder.env("SORT_AXIS_ROWS", "200000");
                 cmd_builder.env(
                     "CLICKBENCH_DATA_PATH",
-                    self.root_path(
+                    root_path(
+                        &self.root,
                         "datafusion/core/tests/data/clickbench_hits_10.parquet",
                     ),
                 );
@@ -434,7 +402,7 @@ impl StepContext {
                 ]);
             }
             "benchmark-sqllogic" => {
-                let tpch_data = self.root_path(TPCH_DATA_DIR);
+                let tpch_data = root_path(&self.root, TPCH_DATA_DIR);
                 cmd_builder
                     .args([
                         "test",
@@ -469,7 +437,7 @@ impl StepContext {
                         "--test",
                         "sqllogictests",
                     ])
-                    .current_dir(self.root_path("datafusion/sqllogictest"))
+                    .current_dir(root_path(&self.root, "datafusion/sqllogictest"))
                     .env("PG_COMPAT", "true")
                     .env_template(
                         "PG_URI",
@@ -588,7 +556,7 @@ impl StepContext {
                         "--tests",
                         "--features=force_hash_collisions,avro",
                     ])
-                    .current_dir(self.root_path("datafusion"));
+                    .current_dir(root_path(&self.root, "datafusion"));
             }
             "sqlite" => {
                 cmd_builder.doc(
@@ -617,18 +585,44 @@ impl StepContext {
     }
 }
 
-pub(crate) fn coverage_command(root: &Path, env_reader: EnvReader) -> CommandSpecBuilder {
-    let mut builder = CommandSpec::builder(env_reader);
-    StepContext {
-        root: root.to_path_buf(),
-        env_reader,
-    }
-    .test_data(&mut builder);
-    require_coverage_tools(&mut builder);
-    builder
+/// Appends a `/`-separated path to the workspace root. Unlike [`Path::join`],
+/// this never inserts `\`, so `--explain` output is the same on Windows.
+fn root_path(root: &Path, relative: &str) -> PathBuf {
+    let mut path = root.as_os_str().to_os_string();
+    path.push("/");
+    path.push(relative);
+    PathBuf::from(path)
 }
 
-fn require_coverage_tools(builder: &mut CommandSpecBuilder) {
+pub(crate) fn test_data(
+    root: &Path,
+    env_reader: EnvReader,
+    cmd_builder: &mut CommandSpecBuilder,
+) {
+    for (name, default_path) in [
+        ("ARROW_TEST_DATA", "testing/data"),
+        ("PARQUET_TEST_DATA", "parquet-testing/data"),
+    ] {
+        let path = env_reader(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| root.join(value.trim()));
+        if let Some(path) = path {
+            // Cargo changes the working directory for each test crate.
+            cmd_builder.env(name, &path).requires_path(
+                path,
+                format!("check the directory configured by `{name}`"),
+            );
+        } else {
+            cmd_builder.requires_path(
+                root_path(root, default_path),
+                "initialize test data with `git submodule update --init --recursive`",
+            );
+        }
+    }
+}
+
+pub(crate) fn require_coverage_tools(builder: &mut CommandSpecBuilder) {
     builder
         .requires_executable(
             "cargo-llvm-cov",
@@ -721,7 +715,7 @@ mod tests {
             let (_, command) = context
                 .ci_step(&args(&["test", "ffi", "--explain"]))
                 .unwrap();
-            let explanation = command.spec().explanation();
+            let explanation = command.explanation(&context).unwrap();
             assert!(explanation.contains(&format!("Requires path `{path}`")));
             assert!(explanation.contains(&format!("{name}={path}")));
             assert!(matches!(
@@ -746,13 +740,13 @@ mod tests {
             let (_, command) = context
                 .ci_step(&args(&["test", "ffi", "--explain"]))
                 .unwrap();
-            let explanation = command.spec().explanation();
+            let explanation = command.explanation(&context).unwrap();
             for (name, path) in [
                 ("ARROW_TEST_DATA", "/workspace/testing/data"),
                 ("PARQUET_TEST_DATA", "/workspace/parquet-testing/data"),
             ] {
                 assert!(explanation.contains(&format!("Requires path `{path}`")));
-                assert!(!command.spec().full_command().contains(&format!("{name}=")));
+                assert!(!explanation.contains(&format!("{name}=")));
             }
         }
     }
@@ -770,8 +764,8 @@ mod tests {
         assert_eq!(execute_action, StepAction::Execute);
         assert_eq!(explain_action, StepAction::Explain);
         assert_eq!(
-            execute_command.spec().full_command(),
-            explain_command.spec().full_command()
+            execute_command.explanation(&context).unwrap(),
+            explain_command.explanation(&context).unwrap()
         );
     }
 
@@ -914,8 +908,7 @@ cargo check \
                 command: &["test", "workspace", "--coverage"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
-# Run SLT once, write its coverage report, then add the remaining workspace tests to the combined report.
-
+# Cargo resolves the --package and --test placeholders at runtime.
 # Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
 # Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 # Requires executable `cargo-llvm-cov` (install it with `cargo install cargo-llvm-cov --locked`)
@@ -923,8 +916,50 @@ cargo check \
 # Requires Rust tool `llvm-profdata` in the active toolchain (install it with `rustup component add llvm-tools-preview`)
 cd /workspace && \
 RUST_BACKTRACE=1 \
-cargo xtask ci step test workspace \
---coverage
+cargo llvm-cov clean \
+--workspace
+
+cd /workspace && \
+RUST_BACKTRACE=1 \
+cargo llvm-cov \
+--profile ci \
+--workspace \
+--exclude datafusion-examples \
+--exclude ffi_example_table_provider \
+--exclude datafusion-cli \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
+--no-report \
+--test sqllogictests
+
+cd /workspace && \
+RUST_BACKTRACE=1 \
+cargo llvm-cov report \
+--profile ci \
+--codecov \
+--package '<selected-package>' \
+--output-path target/codecov-slt.json
+
+cd /workspace && \
+RUST_BACKTRACE=1 \
+cargo llvm-cov \
+--profile ci \
+--workspace \
+--exclude datafusion-examples \
+--exclude ffi_example_table_provider \
+--exclude datafusion-cli \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
+--no-report \
+--lib \
+--bins \
+--test '<enabled-test-except-sqllogictests>'
+
+cd /workspace && \
+RUST_BACKTRACE=1 \
+cargo llvm-cov report \
+--profile ci \
+--codecov \
+--package '<selected-package>' \
+--output-path target/codecov.json
 ")
                 },
             },
@@ -1243,7 +1278,7 @@ cargo test \
             let (action, actual) = context.ci_step(&args(&explain_args)).unwrap();
 
             assert_eq!(action, StepAction::Explain);
-            expected(&actual.spec().explanation());
+            expected(&actual.explanation(&context).unwrap());
         }
     }
 }

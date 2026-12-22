@@ -5,7 +5,8 @@
 //! Workspace coverage with one SLT run and separate SLT-only and combined reports.
 
 use crate::Result;
-use crate::command::{CommandError, CommandSpec, EnvReader};
+use crate::ci_steps::{require_coverage_tools, test_data};
+use crate::command::{CommandError, CommandSpec, CommandSpecBuilder, EnvReader};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,52 +34,38 @@ pub(crate) fn test_args() -> Vec<String> {
     args
 }
 
-fn cargo(root: &Path, env_reader: EnvReader, args: &[String]) -> Result<CommandSpec> {
-    let mut builder = if args.first().is_some_and(|arg| arg == "llvm-cov") {
-        crate::ci_steps::coverage_command(root, env_reader)
-    } else {
-        CommandSpec::builder(env_reader)
-    };
+fn cargo(root: &Path, env_reader: EnvReader) -> CommandSpecBuilder {
+    let mut builder = CommandSpec::builder(env_reader);
     builder
         .program("cargo")
-        .args(args)
         .current_dir(root)
         .env("RUST_BACKTRACE", "1")
         .failure_message("Workspace coverage failed");
-    builder.build()
+    builder
 }
 
 fn llvm_cov(root: &Path, env_reader: EnvReader, args: &[String]) -> Result<CommandSpec> {
-    let mut command = vec!["llvm-cov".to_string()];
-    command.extend_from_slice(args);
-    cargo(root, env_reader, &command)
-}
-
-struct TestTarget {
-    package: String,
-    name: String,
-    features: BTreeSet<String>,
-    enabled: bool,
+    let mut builder = cargo(root, env_reader);
+    builder.args(["llvm-cov"]).args(args);
+    test_data(root, env_reader, &mut builder);
+    require_coverage_tools(&mut builder);
+    builder.build()
 }
 
 fn workspace_tests(
     root: &Path,
     env_reader: EnvReader,
     selection: &[String],
-) -> Result<(Vec<String>, Vec<TestTarget>)> {
-    let metadata = cargo(
-        root,
-        env_reader,
-        &strings(&["metadata", "--no-deps", "--format-version", "1", "--locked"]),
-    )?
-    .output()?;
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut metadata = cargo(root, env_reader);
+    metadata.args(["metadata", "--no-deps", "--format-version", "1", "--locked"]);
+    let metadata = metadata.build()?.output()?;
     let metadata: Value = serde_json::from_slice(&metadata)
         .map_err(|error| format!("invalid Cargo metadata: {error}"))?;
 
     // Unlike metadata's workspace-wide resolve graph, tree honors --exclude.
-    let mut args = strings(&["tree"]);
-    args.extend_from_slice(selection);
-    args.extend(strings(&[
+    let mut tree = cargo(root, env_reader);
+    tree.args(["tree"]).args(selection).args([
         "--locked",
         "--depth",
         "0",
@@ -89,8 +76,8 @@ fn workspace_tests(
         "never",
         "--format",
         "{p}|{f}",
-    ]));
-    let tree = String::from_utf8(cargo(root, env_reader, &args)?.output()?)
+    ]);
+    let tree = String::from_utf8(tree.build()?.output()?)
         .map_err(|error| format!("invalid Cargo tree output: {error}"))?;
     let mut features = BTreeMap::<String, BTreeSet<String>>::new();
     for line in tree.lines().filter(|line| !line.is_empty()) {
@@ -111,7 +98,7 @@ fn workspace_tests(
         );
     }
     let mut packages = Vec::new();
-    let mut tests = Vec::new();
+    let mut tests = BTreeMap::new();
     for package in array(&metadata["packages"])? {
         let name = string(&package["name"])?;
         let Some(enabled) = features.get(name) else {
@@ -119,38 +106,39 @@ fn workspace_tests(
         };
         packages.push(name.to_string());
         for target in array(&package["targets"])? {
-            let is_test = array(&target["kind"])?.iter().any(|kind| kind == "test");
+            if !array(&target["kind"])?.iter().any(|kind| kind == "test") {
+                continue;
+            }
+            let name = string(&target["name"])?;
             let required = target
                 .get("required-features")
                 .map(array)
                 .transpose()?
                 .unwrap_or_default();
-            if is_test {
-                let enabled_target = required
-                    .iter()
-                    .all(|feature| feature.as_str().is_some_and(|f| enabled.contains(f)));
-                tests.push(TestTarget {
-                    package: name.to_string(),
-                    name: string(&target["name"])?.to_string(),
-                    features: enabled.clone(),
-                    enabled: enabled_target,
-                });
+            let active = required
+                .iter()
+                .all(|feature| feature.as_str().is_some_and(|f| enabled.contains(f)));
+            // A workspace-wide --test selects every target with that name.
+            if let Some(previous) = tests.insert(name, active)
+                && (previous != active || name == "sqllogictests")
+            {
+                return Err(format!("ambiguous workspace test target `{name}`"));
             }
         }
     }
     if packages.len() != features.len() {
         return Err("Cargo tree selected packages absent from Cargo metadata".to_string());
     }
-    let slt = tests
-        .iter()
-        .filter(|test| test.name == "sqllogictests")
-        .collect::<Vec<_>>();
-    if slt.len() != 1 || !slt[0].enabled {
+    if tests.remove("sqllogictests") != Some(true) {
         return Err(
-            "Cargo selection must include exactly one enabled sqllogictests target"
-                .to_string(),
+            "Cargo selection must include an enabled sqllogictests target".to_string(),
         );
     }
+    let tests = tests
+        .into_iter()
+        .filter(|(_, active)| *active)
+        .map(|(name, _)| name.to_string())
+        .collect();
     Ok((packages, tests))
 }
 
@@ -159,8 +147,8 @@ fn commands(
     env_reader: EnvReader,
     selection: &[String],
     packages: &[String],
-    tests: &[TestTarget],
-) -> Result<Vec<CommandSpec>> {
+    tests: &[String],
+) -> Result<[CommandSpec; 5]> {
     let mut report = strings(&["report", "--profile", "ci", "--codecov"]);
     for package in packages {
         report.extend(["--package".to_string(), package.clone()]);
@@ -171,70 +159,43 @@ fn commands(
         llvm_cov(root, env_reader, &args)
     };
 
-    let mut commands = vec![llvm_cov(
-        root,
-        env_reader,
-        &strings(&["clean", "--workspace"]),
-    )?];
-    let mut common = strings(&["--profile", "ci"]);
-    common.extend_from_slice(selection);
-    let mut args = common.clone();
-    args.extend(strings(&["--no-report", "--test", "sqllogictests"]));
-    // Report before other tests add their profiles to the SLT-only coverage.
-    commands.push(llvm_cov(root, env_reader, &args)?);
-    commands.push(write_report("target/codecov-slt.json")?);
-
-    for args in remaining_test_args(selection, tests) {
-        commands.push(llvm_cov(root, env_reader, &args)?);
-    }
-    commands.push(write_report("target/codecov.json")?);
-    Ok(commands)
-}
-
-fn remaining_test_args(selection: &[String], tests: &[TestTarget]) -> Vec<Vec<String>> {
-    let disabled = tests
-        .iter()
-        .filter(|test| !test.enabled)
-        .map(|test| &test.name)
-        .collect::<BTreeSet<_>>();
-    // --tests would run SLT twice. Explicit --test names must also avoid
-    // matching a feature-disabled target with the same name in another package.
     let mut workspace = strings(&["--profile", "ci"]);
     workspace.extend_from_slice(selection);
-    workspace.extend(strings(&["--no-report", "--lib", "--bins"]));
-    let mut separate = Vec::new();
-    let mut workspace_names = BTreeSet::new();
-    for test in tests
-        .iter()
-        .filter(|test| test.enabled && test.name != "sqllogictests")
-    {
-        if !disabled.contains(&test.name) {
-            workspace_names.insert(&test.name);
-        } else {
-            let mut args = strings(&[
-                "--profile",
-                "ci",
-                "--no-report",
-                "--no-default-features",
-                "--package",
-            ]);
-            args.push(test.package.clone());
-            if !test.features.is_empty() {
-                args.extend([
-                    "--features".to_string(),
-                    test.features.iter().cloned().collect::<Vec<_>>().join(","),
-                ]);
-            }
-            args.extend(["--test".to_string(), test.name.clone()]);
-            separate.push(args);
-        }
-    }
-    for name in workspace_names {
+    workspace.push("--no-report".to_string());
+    let mut slt = workspace.clone();
+    slt.extend(strings(&["--test", "sqllogictests"]));
+    // --tests would run SLT twice.
+    workspace.extend(strings(&["--lib", "--bins"]));
+    for name in tests {
         workspace.extend(["--test".to_string(), name.clone()]);
     }
-    let mut commands = vec![workspace];
-    commands.extend(separate);
-    commands
+
+    Ok([
+        llvm_cov(root, env_reader, &strings(&["clean", "--workspace"]))?,
+        llvm_cov(root, env_reader, &slt)?,
+        // Report before other tests add their profiles to the SLT-only coverage.
+        write_report("target/codecov-slt.json")?,
+        llvm_cov(root, env_reader, &workspace)?,
+        write_report("target/codecov.json")?,
+    ])
+}
+
+pub(crate) fn explanation(root: &Path, env_reader: EnvReader) -> Result<String> {
+    let [clean, rest @ ..] = commands(
+        root,
+        env_reader,
+        &package_args(),
+        &strings(&["<selected-package>"]),
+        &strings(&["<enabled-test-except-sqllogictests>"]),
+    )?;
+    Ok(format!(
+        "# Cargo resolves the --package and --test placeholders at runtime.\n{}\n\n{}",
+        clean.explanation(),
+        rest.iter()
+            .map(CommandSpec::full_command)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    ))
 }
 
 pub(crate) fn run(
@@ -274,7 +235,8 @@ mod tests {
     use super::*;
     use crate::command::system_env;
 
-    fn fixture() -> tempfile::TempDir {
+    #[test]
+    fn excluded_member_does_not_enable_an_integration_target() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for package in ["core", "examples"] {
@@ -327,20 +289,13 @@ coverage-core = { path = "../core", features = ["excluded-only"] }
 "#,
         )
         .unwrap();
-        dir
-    }
 
-    #[test]
-    fn excluded_member_does_not_enable_an_integration_target() -> Result<()> {
-        let dir = fixture();
-        let root = dir.path();
-        cargo(
-            root,
-            system_env,
-            &strings(&["generate-lockfile", "--offline"]),
-        )?
-        .execute()
-        .map_err(|error| error.to_string())?;
+        let mut lockfile = cargo(root, system_env);
+        lockfile.args(["generate-lockfile", "--offline"]);
+        lockfile
+            .build()?
+            .execute()
+            .map_err(|error| error.to_string())?;
         let selection = strings(&[
             "--workspace",
             "--exclude",
@@ -350,14 +305,7 @@ coverage-core = { path = "../core", features = ["excluded-only"] }
         ]);
         let (packages, tests) = workspace_tests(root, system_env, &selection)?;
         assert_eq!(packages, ["coverage-core"]);
-        assert_eq!(
-            tests
-                .iter()
-                .filter(|test| test.enabled)
-                .map(|test| test.name.clone())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["enabled".to_string(), "sqllogictests".to_string()])
-        );
+        assert_eq!(tests, ["enabled"]);
         let commands = commands(root, system_env, &selection, &packages, &tests)?;
         let rendered = commands
             .iter()
@@ -415,98 +363,7 @@ cargo llvm-cov report \
             system_env,
             &strings(&["--workspace", "--features", "enabled"]),
         )?;
-        assert!(
-            tests
-                .iter()
-                .any(|test| test.enabled && test.name == "excluded")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn same_named_targets_keep_package_feature_requirements() -> Result<()> {
-        let dir = fixture();
-        let root = dir.path();
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['core', 'examples', 'other']\nresolver = '3'\n[profile.ci]\ninherits = 'dev'\n").unwrap();
-        std::fs::create_dir_all(root.join("other/src")).unwrap();
-        std::fs::write(root.join("other/src/lib.rs"), "").unwrap();
-        std::fs::create_dir_all(root.join("other/tests")).unwrap();
-        std::fs::write(root.join("other/tests/enabled.rs"), "").unwrap();
-        std::fs::write(
-            root.join("other/Cargo.toml"),
-            r#"
-[package]
-name = "coverage-other"
-version = "0.1.0"
-edition = "2024"
-[features]
-disabled = []
-[[test]]
-name = "enabled"
-path = "tests/enabled.rs"
-required-features = ["disabled"]
-"#,
-        )
-        .unwrap();
-        cargo(
-            root,
-            system_env,
-            &strings(&["generate-lockfile", "--offline"]),
-        )?
-        .execute()
-        .map_err(|error| error.to_string())?;
-        let selection = strings(&[
-            "--workspace",
-            "--exclude",
-            "datafusion-examples",
-            "--features",
-            "enabled",
-        ]);
-        let (_, tests) = workspace_tests(root, system_env, &selection)?;
-        assert!(tests.iter().any(|test| test.package == "coverage-core"
-            && test.name == "enabled"
-            && test.enabled));
-        assert!(tests.iter().any(|test| test.package == "coverage-other"
-            && test.name == "enabled"
-            && !test.enabled));
-
-        let mut built_tests = BTreeSet::new();
-        for args in remaining_test_args(&selection, &tests) {
-            let mut command =
-                strings(&["test", "--offline", "--no-run", "--message-format=json"]);
-            command.extend(args.into_iter().filter(|arg| arg != "--no-report"));
-            command.extend([
-                "--target-dir".to_string(),
-                root.join("target").display().to_string(),
-            ]);
-            let output = cargo(root, system_env, &command)?.output()?;
-            for artifact in
-                serde_json::Deserializer::from_slice(&output).into_iter::<Value>()
-            {
-                let artifact = artifact.map_err(|error| error.to_string())?;
-                if artifact["reason"] == "compiler-artifact"
-                    && artifact["target"]["kind"]
-                        .as_array()
-                        .is_some_and(|kind| kind.iter().any(|kind| kind == "test"))
-                {
-                    let manifest = Path::new(string(&artifact["manifest_path"])?);
-                    built_tests.insert((
-                        manifest
-                            .parent()
-                            .unwrap()
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned(),
-                        string(&artifact["target"]["name"])?.to_string(),
-                    ));
-                }
-            }
-        }
-        assert_eq!(
-            built_tests,
-            BTreeSet::from([("core".to_string(), "enabled".to_string())])
-        );
+        assert_eq!(tests, ["enabled", "excluded"]);
         Ok(())
     }
 }

@@ -517,10 +517,6 @@ impl CommandSpecBuilder {
 }
 
 impl CommandSpec {
-    pub(crate) fn explain(&self) {
-        println!("{}", self.explanation());
-    }
-
     pub(crate) fn explanation(&self) -> String {
         let mut lines = Vec::new();
         if let Some(doc) = self.doc {
