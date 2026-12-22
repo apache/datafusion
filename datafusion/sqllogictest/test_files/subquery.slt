@@ -5316,3 +5316,32 @@ DROP TABLE t27691_i;
 
 statement ok
 DROP TABLE t27691_u;
+
+# https://github.com/apache/datafusion/issues/28574
+# An uncorrelated scalar subquery in HAVING must still filter the row emitted
+# by a global aggregate when its input is empty.
+statement ok
+SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = true;
+
+statement ok
+CREATE TABLE t28574_left (c0 INT, c1 VARCHAR);
+
+statement ok
+CREATE TABLE t28574_right (c0 INT, c1 BOOLEAN, c2 DATE, c5 VARCHAR);
+
+# Constant FALSE is the control: both HAVING forms must reject the
+# single row that a global aggregate emits on empty input.
+query B
+SELECT (SUBSTR(MAX('{"k": 1}'::text), 52) SIMILAR TO '%(a|b)%')
+FROM (t28574_left JOIN t28574_right ON NULL)
+HAVING FALSE;
+----
+
+query B
+SELECT (SUBSTR(MAX('{"k": 1}'::text), 52) SIMILAR TO '%(a|b)%')
+FROM (t28574_left JOIN t28574_right ON NULL)
+HAVING (SELECT FALSE);
+----
+
+statement ok
+RESET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
