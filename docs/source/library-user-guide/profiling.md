@@ -123,7 +123,7 @@ In general, you want to look for
 1. The functions that take a significant amount of time.
 2. The call stack to see which functions are calling the expensive functions
 
-Optimization then typically involves optimizing the expensive functions or
+Optimization typically involves optimizing the expensive functions or
 reducing the number of calls to them (e.g. caching or changing the algorithm).
 
 [datafusion-cli]: ../user-guide/cli/overview.md
