@@ -170,10 +170,11 @@ EXPLAIN SELECT a FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b);
 logical_plan
 01)Filter: l.a < (<subquery>)
 02)--Subquery:
-03)----Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
-04)------SubqueryAlias: __correlated_sq_1
-05)--------TableScan: r projection=[b]
-06)--TableScan: l projection=[a]
+03)----SubqueryAlias: __existence_sq_2
+04)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+05)--------SubqueryAlias: __correlated_sq_1
+06)----------TableScan: r projection=[b]
+07)--TableScan: l projection=[a]
 physical_plan
 01)ScalarSubqueryExec: subqueries=1
 02)--FilterExec: a@0 < scalar_subquery(<pending>)
@@ -188,10 +189,11 @@ EXPLAIN SELECT a FROM l WHERE EXISTS (SELECT 1 FROM r_bad WHERE l.a < r_bad.w);
 logical_plan
 01)Filter: CAST(l.a AS Int64) < (<subquery>)
 02)--Subquery:
-03)----Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.w)]]
-04)------SubqueryAlias: __correlated_sq_1
-05)--------TableScan: r_bad projection=[w]
-06)--TableScan: l projection=[a]
+03)----SubqueryAlias: __existence_sq_2
+04)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.w)]]
+05)--------SubqueryAlias: __correlated_sq_1
+06)----------TableScan: r_bad projection=[w]
+07)--TableScan: l projection=[a]
 physical_plan
 01)ScalarSubqueryExec: subqueries=1
 02)--FilterExec: CAST(a@0 AS Int64) < scalar_subquery(<pending>)
@@ -209,10 +211,11 @@ logical_plan
 01)Projection: l.a
 02)--Filter: l.p = Int32(0) AND l.a < (<subquery>) IS NOT TRUE
 03)----Subquery:
-04)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
-05)--------SubqueryAlias: __correlated_sq_1
-06)----------TableScan: r projection=[b]
-07)----TableScan: l projection=[a, p]
+04)------SubqueryAlias: __existence_sq_2
+05)--------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+06)----------SubqueryAlias: __correlated_sq_1
+07)------------TableScan: r projection=[b]
+08)----TableScan: l projection=[a, p]
 physical_plan
 01)ScalarSubqueryExec: subqueries=1
 02)--FilterExec: (p@1 = 0 AND a@0 < scalar_subquery(<pending>)) IS DISTINCT FROM true, projection=[a@0]
@@ -228,10 +231,11 @@ logical_plan
 01)Projection: l.a
 02)--Filter: l.p = Int32(2) OR l.a < (<subquery>) IS TRUE
 03)----Subquery:
-04)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
-05)--------SubqueryAlias: __correlated_sq_1
-06)----------TableScan: r projection=[b]
-07)----TableScan: l projection=[a, p]
+04)------SubqueryAlias: __existence_sq_2
+05)--------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+06)----------SubqueryAlias: __correlated_sq_1
+07)------------TableScan: r projection=[b]
+08)----TableScan: l projection=[a, p]
 physical_plan
 01)ScalarSubqueryExec: subqueries=1
 02)--FilterExec: p@1 = 2 OR (a@0 < scalar_subquery(<pending>)) IS NOT DISTINCT FROM true, projection=[a@0]
@@ -249,12 +253,13 @@ EXPLAIN SELECT a FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b);
 ----
 logical_plan
 01)Projection: l.a
-02)--Inner Join:  Filter: l.a < __scalar_sq_2.max(__correlated_sq_1.b)
+02)--Inner Join:  Filter: l.a < __scalar_sq_3.max(__correlated_sq_1.b)
 03)----TableScan: l projection=[a]
-04)----SubqueryAlias: __scalar_sq_2
-05)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
-06)--------SubqueryAlias: __correlated_sq_1
-07)----------TableScan: r projection=[b]
+04)----SubqueryAlias: __scalar_sq_3
+05)------SubqueryAlias: __existence_sq_2
+06)--------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+07)----------SubqueryAlias: __correlated_sq_1
+08)------------TableScan: r projection=[b]
 physical_plan
 01)NestedLoopJoinExec: join_type=Inner, filter=a@0 < max(__correlated_sq_1.b)@1, projection=[a@1]
 02)--AggregateExec: mode=Single, gby=[], aggr=[max(__correlated_sq_1.b)]

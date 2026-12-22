@@ -6,17 +6,18 @@
 //! range comparison into a filter against the `min` or `max` of the inner input.
 use std::sync::Arc;
 
-use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
+use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, Result, internal_err};
 use datafusion_expr::expr::{Alias, Cast, InList};
 use datafusion_expr::expr_fn::{is_not_true, is_true, scalar_subquery};
+use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
-    Operator, Projection, TableType,
+    Operator, Projection, RecursiveQuery,
 };
 use datafusion_physical_expr::expressions::CastExpr;
 
@@ -64,11 +65,14 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// so the filter and the plan of `r` may only use expressions that cannot fail
 /// (columns, literals, comparisons, `IN` lists, `AND`/`OR`/`NOT`, `IS` tests
 /// and widening casts), and `r` only scans, filters, projections and aliases.
-/// This covers the expressions the rewrite evaluates, not reading `r`
-/// itself: a scan that fails on a row the join never reached, such as a
-/// malformed line in a file, still fails the rewritten query. Nor may `r` read
-/// the work table of a recursive CTE, which changes on every iteration while
-/// the rewrite evaluates `r` once.
+/// This covers the expressions the rewrite evaluates, not reading `r` itself: a
+/// scan that fails on a row the join never reached, such as a malformed line in
+/// a file, still fails the rewritten query.
+///
+/// Joins in the recursive term of a recursive CTE are not rewritten. The term
+/// reads the work table, which changes on every iteration, while the rewrite
+/// evaluates `r` once. The work table is recognized by where it is read rather
+/// than by its source, which a `ContextProvider` may implement any way.
 ///
 /// The join filter is split on `AND`:
 /// - Conjuncts that reference no column of `r` decide nothing about `r`, so
@@ -96,6 +100,11 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// join would not (<https://github.com/apache/datafusion/issues/27456>). The
 /// rule cannot tell a partition column from any other.
 ///
+/// The rule also cannot tell whether `r` is bounded. An anti or mark join over
+/// an unbounded `r` can finish once every row of `l` has a match, while the
+/// aggregate needs all of `r`, so the physical planner rejects the rewritten
+/// plan as pipeline breaking.
+///
 /// With `P` the rewritten predicate, the join becomes:
 /// - `LeftSemi`: `Filter(P)`
 /// - `LeftAnti`: `Filter(P IS NOT TRUE)`
@@ -118,6 +127,8 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        // Checked once for the whole plan, so a session with the rule off does
+        // not traverse it.
         if !config
             .options()
             .optimizer
@@ -125,6 +136,51 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         {
             return Ok(Transformed::no(plan));
         }
+        // A session without `min` or `max` keeps the join rather than failing.
+        let Some(registry) = config.function_registry() else {
+            return Ok(Transformed::no(plan));
+        };
+        Self::rewrite_up(plan, registry, config.alias_generator())
+    }
+
+    fn name(&self) -> &str {
+        "existence_join_to_aggregate"
+    }
+}
+
+impl ExistenceJoinToAggregate {
+    /// Rewrites the existence joins in `plan` and its subqueries, bottom up, except
+    /// in the recursive term of a recursive CTE (see [`ExistenceJoinToAggregate`]).
+    fn rewrite_up(
+        plan: LogicalPlan,
+        registry: &dyn FunctionRegistry,
+        alias_generator: &AliasGenerator,
+    ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::RecursiveQuery(query) = plan {
+            let static_term = Arc::unwrap_or_clone(query.static_term);
+            return Self::rewrite_up(static_term, registry, alias_generator)?.map_data(
+                |static_term| {
+                    Ok(LogicalPlan::RecursiveQuery(RecursiveQuery {
+                        static_term: Arc::new(static_term),
+                        ..query
+                    }))
+                },
+            );
+        }
+        plan.map_subqueries(|subquery| {
+            Self::rewrite_up(subquery, registry, alias_generator)
+        })?
+        .transform_data(|plan| {
+            plan.map_children(|child| Self::rewrite_up(child, registry, alias_generator))
+        })?
+        .transform_data(|plan| Self::rewrite_join(plan, registry, alias_generator))
+    }
+
+    fn rewrite_join(
+        plan: LogicalPlan,
+        registry: &dyn FunctionRegistry,
+        alias_generator: &AliasGenerator,
+    ) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Join(join) = &plan else {
             return Ok(Transformed::no(plan));
         };
@@ -142,9 +198,6 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         {
             return Ok(Transformed::no(plan));
         }
-        let Some(registry) = config.function_registry() else {
-            return Ok(Transformed::no(plan));
-        };
         let (left, right) = (join.left.schema(), join.right.schema());
         let Some(SplitFilter {
             left_only,
@@ -162,19 +215,18 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         // where the join would not have evaluated it. This also declines
         // subqueries and outer references, before anything below types them.
         let all_cannot_fail =
-            |exprs: &[Expr], schema| exprs.iter().all(|e| cannot_fail(e, schema));
-        if !(cannot_fail(&outer, left)
+            |exprs: &[&Expr], schema| exprs.iter().all(|e| cannot_fail(e, schema));
+        if !(cannot_fail(outer, left)
             && all_cannot_fail(&left_only, left)
-            && cannot_fail(&inner, right)
+            && cannot_fail(inner, right)
             && all_cannot_fail(&right_only, right)
             && plan_expressions_cannot_fail(&join.right)?)
         {
             return Ok(Transformed::no(plan));
         }
-        // A session without `min` or `max` keeps the join rather than failing.
-        // So does one whose function under that name does not declare itself
-        // as `max`/`min` through `is_descending`: an override may order values
-        // differently from the comparison.
+        // A function registered as `min`/`max` that does not declare itself as
+        // such through `is_descending` keeps the join: an override may order
+        // values differently from the comparison.
         let descending = extreme == "max";
         let Some(extreme) = registry
             .udaf(extreme)
@@ -197,27 +249,38 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         //   leave out NaN, which the comparison orders above every other value
         //   (-NaN below), so they can give the wrong `max` (`min`)
         //   (https://github.com/apache/datafusion/issues/15812).
+        // `min`/`max` must also return the key's type, which the comparison
+        // was typed against: an override may not.
         let key_type = inner.get_type(right)?;
+        let key = std::slice::from_ref(&key_type);
         let keeps_type = !key_type.is_nested()
             && !key_type.is_floating()
             && extreme
-                .coerce_types(std::slice::from_ref(&key_type))
-                .is_ok_and(|coerced| coerced == [key_type]);
+                .coerce_types(key)
+                .is_ok_and(|coerced| coerced == key)
+            && extreme
+                .return_type(key)
+                .is_ok_and(|returned| returned == key_type);
         if !keeps_type {
             return Ok(Transformed::no(plan));
         }
-        let input = match conjunction(right_only) {
+        let input = match conjunction(right_only.into_iter().cloned()) {
             Some(predicate) => Arc::new(LogicalPlan::Filter(Filter::try_new(
                 predicate,
                 Arc::clone(&join.right),
             )?)),
             None => Arc::clone(&join.right),
         };
+        // Each subquery gets its own alias. The physical planner runs equal
+        // scalar subqueries once, and two plans can be equal while reading
+        // different data: `TableScan` equality ignores the source, so a scan of
+        // `generate_series(1, 3)` equals one of `generate_series(1, 10)`.
         let aggregate = LogicalPlanBuilder::from(input)
-            .aggregate(Vec::<Expr>::new(), vec![extreme.call(vec![inner])])?
+            .aggregate(Vec::<Expr>::new(), vec![extreme.call(vec![inner.clone()])])?
+            .alias(alias_generator.next("__existence_sq"))?
             .build()?;
         let comparison = Expr::BinaryExpr(BinaryExpr::new(
-            Box::new(outer),
+            Box::new(outer.clone()),
             op,
             Box::new(scalar_subquery(Arc::new(aggregate))),
         ));
@@ -227,7 +290,7 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         // no match. The left-only conjuncts must be inside the predicate for this
         // to hold, since a row that fails them has no match and is still kept by
         // the anti join.
-        let predicate = match conjunction(left_only) {
+        let predicate = match conjunction(left_only.into_iter().cloned()) {
             Some(left_only) => left_only.and(comparison),
             None => comparison,
         };
@@ -263,26 +326,18 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         };
         Ok(Transformed::yes(new_plan))
     }
-
-    fn name(&self) -> &str {
-        "existence_join_to_aggregate"
-    }
-
-    fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
-    }
 }
 
 /// The join filter split into what the rewrite needs. See
 /// [`ExistenceJoinToAggregate`] for why each part is handled the way it is.
-struct SplitFilter {
-    left_only: Vec<Expr>,
-    right_only: Vec<Expr>,
+struct SplitFilter<'a> {
+    left_only: Vec<&'a Expr>,
+    right_only: Vec<&'a Expr>,
     /// The comparison is `outer op inner`, with `outer` referencing only the
     /// left input and `inner` only the right one.
-    outer: Expr,
+    outer: &'a Expr,
     op: Operator,
-    inner: Expr,
+    inner: &'a Expr,
     /// The aggregate the comparison is rewritten against, `"min"` or `"max"`
     extreme: &'static str,
 }
@@ -318,7 +373,11 @@ fn side(expr: &Expr, left: &DFSchema, right: &DFSchema) -> Option<Side> {
     })
 }
 
-fn split_filter(filter: &Expr, left: &DFSchema, right: &DFSchema) -> Option<SplitFilter> {
+fn split_filter<'a>(
+    filter: &'a Expr,
+    left: &DFSchema,
+    right: &DFSchema,
+) -> Option<SplitFilter<'a>> {
     let (mut left_only, mut right_only, mut cross) = (vec![], vec![], None);
     for conjunct in split_conjunction(filter) {
         match side(conjunct, left, right)? {
@@ -353,11 +412,11 @@ fn split_filter(filter: &Expr, left: &DFSchema, right: &DFSchema) -> Option<Spli
         "min"
     };
     Some(SplitFilter {
-        left_only: left_only.into_iter().cloned().collect(),
-        right_only: right_only.into_iter().cloned().collect(),
-        outer: outer.as_ref().clone(),
+        left_only,
+        right_only,
+        outer,
         op,
-        inner: inner.as_ref().clone(),
+        inner,
         extreme,
     })
 }
@@ -437,23 +496,16 @@ fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
 fn plan_expressions_cannot_fail(plan: &LogicalPlan) -> Result<bool> {
     let may_fail = plan.exists(|node| {
         let allowed = match node {
-            // The work table of a recursive CTE changes on every iteration, but
-            // the scalar subquery this rule creates runs once, before the first.
-            LogicalPlan::TableScan(scan)
-                if scan.source.table_type() == TableType::Temporary =>
-            {
-                false
-            }
             LogicalPlan::TableScan(scan) if scan.filters.is_empty() => true,
             // Pushed-down filters are typed against the whole table, and may
-            // read columns the scan does not project.
-            LogicalPlan::TableScan(scan) => {
-                let schema = DFSchema::try_from_qualified_schema(
-                    scan.table_name.clone(),
-                    &scan.source.schema(),
-                )?;
-                scan.filters.iter().all(|e| cannot_fail(e, &schema))
-            }
+            // read columns the scan does not project. A table whose schema has
+            // no `DFSchema`, such as one with duplicate field names, keeps the
+            // join.
+            LogicalPlan::TableScan(scan) => DFSchema::try_from_qualified_schema(
+                scan.table_name.clone(),
+                &scan.source.schema(),
+            )
+            .is_ok_and(|schema| scan.filters.iter().all(|e| cannot_fail(e, &schema))),
             LogicalPlan::Filter(filter) => {
                 cannot_fail(&filter.predicate, filter.input.schema())
             }
@@ -546,8 +598,9 @@ mod tests {
         insta::assert_snapshot!(optimized.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r
+            SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -559,8 +612,9 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a >= (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[min(r.a)]]
-              TableScan: r
+             SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[min(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -573,8 +627,9 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r
+             SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -586,8 +641,9 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a < (<subquery>) IS NOT TRUE
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r
+              SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -601,8 +657,9 @@ mod tests {
         insta::assert_snapshot!(optimized, @"
         Projection: l.a, l.b, l.c, l.a < (<subquery>) IS TRUE AS mark
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r
+             SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         assert!(
@@ -623,8 +680,9 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.b = UInt32(0) AND l.a < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r
+           SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -639,8 +697,9 @@ mod tests {
         insta::assert_snapshot!(optimized, @"
         Filter: l.b = UInt32(0) AND l.a < (<subquery>) IS NOT TRUE
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r
+            SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r
           TableScan: l
         ");
         // `Display` prints `(A AND B) IS NOT TRUE` and `A AND (B IS NOT TRUE)` the
@@ -668,9 +727,10 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              Filter: r.b > UInt32(5)
-                TableScan: r
+             SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                Filter: r.b > UInt32(5)
+                  TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -683,9 +743,10 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              Filter: r.b IN ([UInt32(1), UInt32(2)])
-                TableScan: r
+             SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                Filter: r.b IN ([UInt32(1), UInt32(2)])
+                  TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -698,8 +759,9 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: CAST(l.a AS UInt64) < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(CAST(r.a AS UInt64))]]
-              TableScan: r
+             SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(CAST(r.a AS UInt64))]]
+                TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -726,8 +788,9 @@ mod tests {
         insta::assert_snapshot!(optimized.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
-              TableScan: r projection=[a], full_filters=[CAST(r.b AS UInt64) > UInt64(5)]
+           SubqueryAlias: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                TableScan: r projection=[a], full_filters=[CAST(r.b AS UInt64) > UInt64(5)]
           TableScan: l
         ");
         Ok(())
@@ -775,25 +838,39 @@ mod tests {
         // A function registered as `max` that leaves `is_descending` unset may
         // order values differently from `<`.
         let plan = join(JoinType::LeftSemi, col("l.a").lt(col("r.a")))?;
-        let max = Arc::new(AggregateUDF::from(UndeclaredMax::new()));
+        let max = Arc::new(AggregateUDF::from(TestMax::new(None, None)));
         assert_unchanged_with(plan, &config(true, vec![max, min_udaf()]))
     }
 
-    /// The built-in `max`, but without `is_descending`.
-    #[derive(Debug, PartialEq, Eq, Hash)]
-    struct UndeclaredMax {
-        signature: Signature,
+    #[test]
+    fn max_that_returns_another_type() -> Result<()> {
+        // The comparison was typed against the `UInt32` key.
+        let plan = join(JoinType::LeftSemi, col("l.a").lt(col("r.a")))?;
+        let max = TestMax::new(Some(true), Some(DataType::Int64));
+        let max = Arc::new(AggregateUDF::from(max));
+        assert_unchanged_with(plan, &config(true, vec![max, min_udaf()]))
     }
 
-    impl UndeclaredMax {
-        fn new() -> Self {
+    /// A function named `max` with the given `is_descending`, returning
+    /// `return_type` or else its argument's type.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TestMax {
+        signature: Signature,
+        is_descending: Option<bool>,
+        return_type: Option<DataType>,
+    }
+
+    impl TestMax {
+        fn new(is_descending: Option<bool>, return_type: Option<DataType>) -> Self {
             Self {
                 signature: Signature::user_defined(Volatility::Immutable),
+                is_descending,
+                return_type,
             }
         }
     }
 
-    impl AggregateUDFImpl for UndeclaredMax {
+    impl AggregateUDFImpl for TestMax {
         fn name(&self) -> &str {
             "max"
         }
@@ -807,7 +884,14 @@ mod tests {
         }
 
         fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-            Ok(arg_types[0].clone())
+            Ok(self
+                .return_type
+                .clone()
+                .unwrap_or_else(|| arg_types[0].clone()))
+        }
+
+        fn is_descending(&self) -> Option<bool> {
+            self.is_descending
         }
 
         fn accumulator(
@@ -867,6 +951,48 @@ mod tests {
             assert_unchanged(join(JoinType::LeftSemi, filter)?)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn recursive_term_not_rewritten() -> Result<()> {
+        // `r` in the recursive term stands in for a work table whose source
+        // reports `TableType::Base`, as a `ContextProvider` may implement it.
+        let semi = join(JoinType::LeftSemi, col("l.a").lt(col("r.a")))?;
+        let plan = LogicalPlanBuilder::from(semi.clone())
+            .to_recursive_query("t".to_string(), semi, false)?
+            .build()?;
+        insta::assert_snapshot!(rewrite(plan)?.data, @"
+        RecursiveQuery: is_distinct=false
+          Filter: l.a < (<subquery>)
+            Subquery:
+              SubqueryAlias: __existence_sq_1
+                Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                  TableScan: r
+            TableScan: l
+          LeftSemi Join:  Filter: l.a < r.a
+            TableScan: l
+            TableScan: r
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn scan_of_a_table_without_a_dfschema() -> Result<()> {
+        // The scan projects only `b`, so it plans, but the whole table, with
+        // two fields named `a`, has no `DFSchema` to type its filter against.
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+        ]);
+        let filter = col("r.b").gt(lit(5u32));
+        let right =
+            table_scan_with_filters(Some("r"), &schema, Some(vec![2]), vec![filter])?
+                .build()?;
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("l")?)
+            .join_on(right, JoinType::LeftSemi, vec![col("l.a").lt(col("r.b"))])?
+            .build()?;
+        assert_unchanged(plan)
     }
 
     #[test]
