@@ -516,8 +516,15 @@ its import boilerplate:</p>
 <section id="user-guide-documentation">
 <h3>User Guide Documentation<a class="headerlink" href="#user-guide-documentation" title="Link to this heading">#</a></h3>
 <p>Rust example code from the user guide (anything marked with ```rust) is also
-tested in the same way using the <a class="reference external" href="https://docs.rs/doc-comment/latest/doc_comment">doc_comment</a> crate. See the end of
-<a class="reference external" href="https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs#L583">core/src/lib.rs</a> for more details.</p>
+tested in the same way. For example, to test the expressions guide,
+<a class="reference external" href="https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs">core/src/lib.rs</a> contains:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="cp">#[cfg(doctest)]</span>
+<span class="cp">#[doc = include_str!(</span><span class="s">&quot;../../../docs/source/user-guide/expressions.md&quot;</span><span class="cp">)]</span>
+<span class="k">mod</span><span class="w"> </span><span class="nn">user_guide_expressions</span><span class="w"> </span><span class="p">{}</span>
+</pre></div>
+</div>
+<p>When adding a new guide with Rust examples, add a corresponding module to
+<a class="reference external" href="https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs">core/src/lib.rs</a>.</p>
 </section>
 </section>
 <section id="documentation-link-checks">
