@@ -1466,9 +1466,10 @@ fn create_take_indices(
 ///
 /// The final batch will look like:
 ///
-/// ```ignore
+/// ```text
 /// c1: 1, null, 2, 3, 4, null, 5, 6  // Repeated using `indices`
 /// c2: (unchanged placeholder, overwritten by unnested column in `build_batch`)
+/// ```
 fn repeat_arrs_from_lengths(
     batch: &[ArrayRef],
     length_array: &PrimitiveArray<Int64Type>,
