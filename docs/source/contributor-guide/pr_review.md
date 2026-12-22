@@ -188,7 +188,7 @@ When reviewing:
 
 1. Find any relevant existing benchmarks and run them against `main`:
    the [system-level SQL benchmarks] are run with `bench.sh` (see the
-   [benchmarks README]), and microbenchmarks (e.g. in
+   [benchmarks README] and [profiling cookbook]), and microbenchmarks (e.g. in
    `datafusion/functions/benches`) are run with `cargo bench`.
 2. Be aware that benchmarking on a machine where other
    work is being done will make results hard to reproduce. Prefer a quiet,
@@ -208,6 +208,7 @@ When reviewing:
 
 [system-level sql benchmarks]: https://github.com/apache/datafusion/tree/main/benchmarks
 [benchmarks readme]: https://github.com/apache/datafusion/blob/main/benchmarks/README.md
+[profiling cookbook]: ../library-user-guide/profiling.md
 
 ## Best Practices for Reviewers
 
