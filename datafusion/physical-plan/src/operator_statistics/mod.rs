@@ -1034,8 +1034,8 @@ impl StatisticsProvider for JoinStatisticsProvider {
             JoinType::RightAnti => {
                 right_rows.saturating_sub(inner_estimate.min(right_rows))
             }
-            JoinType::LeftMark => left_rows,
-            JoinType::RightMark => right_rows,
+            JoinType::LeftMark | JoinType::LeftSingle => left_rows,
+            JoinType::RightMark | JoinType::RightSingle => right_rows,
         };
 
         // NL join inner with exact inputs is an exact Cartesian product;

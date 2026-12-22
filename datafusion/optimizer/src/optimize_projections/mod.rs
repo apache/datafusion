@@ -30,11 +30,11 @@ use datafusion_expr::expr::Alias;
 use datafusion_expr::utils::passthrough_field_index;
 use datafusion_expr::{
     Aggregate, Distinct, EmptyRelation, Expr, MaterializedCte, Projection,
-    TableScanBuilder, Unnest, Window, logical_plan::LogicalPlan,
+    TableScanBuilder, Unnest, Window, lit, logical_plan::LogicalPlan,
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
-use crate::utils::NamePreserver;
+use crate::utils::{NamePreserver, SingleJoinChecks};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeContainer};
 
 /// Optimizer rule to prune unnecessary columns from intermediate schemas
@@ -96,7 +96,7 @@ impl OptimizerRule for OptimizeProjections {
     ) -> Result<Transformed<LogicalPlan>> {
         // All output fields are necessary:
         let indices = RequiredIndices::new_for_all_exprs(&plan);
-        optimize_projections(plan, config, indices)
+        optimize_projections(plan, config, &mut SingleJoinChecks::default(), indices)
     }
 }
 
@@ -108,6 +108,7 @@ impl OptimizerRule for OptimizeProjections {
 ///
 /// - `plan`: A reference to the input `LogicalPlan` to optimize.
 /// - `config`: A reference to the optimizer configuration.
+/// - `checks`: Materialized CTEs seen so far whose bodies contain a single join.
 /// - `indices`: A slice of column indices that represent the necessary column
 ///   indices for downstream (parent) plan nodes.
 ///
@@ -123,6 +124,7 @@ impl OptimizerRule for OptimizeProjections {
 fn optimize_projections(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
+    checks: &mut SingleJoinChecks,
     indices: RequiredIndices,
 ) -> Result<Transformed<LogicalPlan>> {
     // Recursively rewrite any nodes that may be able to avoid computation given
@@ -131,9 +133,9 @@ fn optimize_projections(
         LogicalPlan::Projection(proj) => {
             return merge_consecutive_projections(proj)?
                 .transform_data(|proj| {
-                    rewrite_projection_given_requirements(proj, config, &indices)
+                    rewrite_projection_given_requirements(proj, config, checks, &indices)
                 })?
-                .transform_data(|plan| optimize_subqueries(plan, config));
+                .transform_data(|plan| optimize_subqueries(plan, config, checks));
         }
         LogicalPlan::Aggregate(aggregate) => {
             // Split parent requirements to GROUP BY and aggregate sections:
@@ -181,16 +183,27 @@ fn optimize_projections(
 
             // Only use the absolutely necessary aggregate expressions required
             // by the parent:
-            let new_aggr_expr = aggregate_reqs.get_at_indices(&aggregate.aggr_expr);
+            let mut new_aggr_expr = aggregate_reqs.get_at_indices(&aggregate.aggr_expr);
 
             if new_group_bys.is_empty() && new_aggr_expr.is_empty() {
-                // Global aggregation with no aggregate functions always produces 1 row and no columns.
-                return Ok(Transformed::yes(LogicalPlan::EmptyRelation(
-                    EmptyRelation {
-                        produce_one_row: true,
-                        schema: Arc::new(DFSchema::empty()),
-                    },
-                )));
+                if !checks.in_plan(&aggregate.input)? {
+                    // A global aggregation always produces one row.
+                    return Ok(Transformed::yes(LogicalPlan::EmptyRelation(
+                        EmptyRelation {
+                            produce_one_row: true,
+                            schema: Arc::new(DFSchema::empty()),
+                        },
+                    )));
+                }
+                // Counting reads the whole checked input without evaluating the
+                // unused aggregates.
+                let count = config
+                    .function_registry()
+                    .and_then(|registry| registry.udaf("count").ok());
+                new_aggr_expr = match count {
+                    Some(count) => vec![count.call(vec![lit(1i64)])],
+                    None => aggregate.aggr_expr,
+                };
             }
 
             let all_exprs_iter = new_group_bys.iter().chain(new_aggr_expr.iter());
@@ -202,6 +215,7 @@ fn optimize_projections(
             return optimize_projections(
                 Arc::unwrap_or_clone(aggregate.input),
                 config,
+                checks,
                 necessary_indices,
             )?
             .transform_data(|aggregate_input| {
@@ -221,7 +235,7 @@ fn optimize_projections(
                 )
                 .map(LogicalPlan::Aggregate)
             })?
-            .transform_data(|plan| optimize_subqueries(plan, config));
+            .transform_data(|plan| optimize_subqueries(plan, config, checks));
         }
         LogicalPlan::Window(window) => {
             let input_schema = Arc::clone(window.input.schema());
@@ -242,6 +256,7 @@ fn optimize_projections(
             return optimize_projections(
                 Arc::unwrap_or_clone(window.input),
                 config,
+                checks,
                 required_indices.clone(),
             )?
             .transform_data(|window_child| {
@@ -262,7 +277,7 @@ fn optimize_projections(
                         .map(Transformed::yes)
                 }
             })?
-            .transform_data(|plan| optimize_subqueries(plan, config));
+            .transform_data(|plan| optimize_subqueries(plan, config, checks));
         }
         LogicalPlan::TableScan(table_scan) => {
             // Get indices referred to in the original (schema with all fields)
@@ -276,7 +291,7 @@ fn optimize_projections(
                 .build()?;
 
             return Transformed::yes(LogicalPlan::TableScan(new_scan))
-                .transform_data(|plan| optimize_subqueries(plan, config));
+                .transform_data(|plan| optimize_subqueries(plan, config, checks));
         }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
             // Read only the necessary columns of the CTE body. The node that
@@ -287,7 +302,8 @@ fn optimize_projections(
             return Ok(Transformed::new_transformed(new_scan.into(), transformed));
         }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-            return optimize_materialized_cte(cte, config, indices);
+            checks.register_cte(&cte)?;
+            return optimize_materialized_cte(cte, config, checks, indices);
         }
         // Other node types are handled below
         _ => {}
@@ -385,7 +401,7 @@ fn optimize_projections(
             // (see: https://github.com/apache/datafusion/issues/22249)
             return plan.map_children(|c| {
                 let indices = RequiredIndices::new_for_all_exprs(&c);
-                optimize_projections(c, config, indices)
+                optimize_projections(c, config, checks, indices)
             });
         }
         LogicalPlan::Join(join) => {
@@ -485,7 +501,7 @@ fn optimize_projections(
         let projection_beneficial = required_indices.projection_beneficial();
         let project_exprs = required_indices.get_required_exprs(child.schema());
 
-        optimize_projections(child, config, required_indices)?.transform_data(
+        optimize_projections(child, config, checks, required_indices)?.transform_data(
             |new_input| {
                 if projection_beneficial {
                     add_projection_on_top_if_helpful(new_input, project_exprs)
@@ -496,8 +512,8 @@ fn optimize_projections(
         )
     })?;
 
-    let transformed_plan =
-        transformed_plan.transform_data(|plan| optimize_subqueries(plan, config))?;
+    let transformed_plan = transformed_plan
+        .transform_data(|plan| optimize_subqueries(plan, config, checks))?;
 
     // If any of the children are transformed, we need to potentially update the plan's schema
     if transformed_plan.transformed {
@@ -521,18 +537,19 @@ fn optimize_projections(
 fn optimize_materialized_cte(
     cte: MaterializedCte,
     config: &dyn OptimizerConfig,
+    checks: &mut SingleJoinChecks,
     indices: RequiredIndices,
 ) -> Result<Transformed<LogicalPlan>> {
     // The output is the output of the continuation, so the continuation
     // needs what the parent needs.
     let continuation = cte.map_continuation(|continuation| {
-        optimize_projections(continuation, config, indices)
+        optimize_projections(continuation, config, checks, indices)
     })?;
     let pruned = continuation.data.prune_body_columns()?;
     // All the columns that the body has now are necessary.
     let body = pruned.data.map_body(|body| {
         let indices = RequiredIndices::new_for_all_exprs(&body);
-        optimize_projections(body, config, indices)
+        optimize_projections(body, config, checks, indices)
     })?;
     Ok(Transformed::new_transformed(
         body.data.into(),
@@ -546,10 +563,11 @@ fn optimize_materialized_cte(
 fn optimize_subqueries(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
+    checks: &mut SingleJoinChecks,
 ) -> Result<Transformed<LogicalPlan>> {
     plan.map_uncorrelated_subqueries(|subquery_plan| {
         let indices = RequiredIndices::new_for_all_exprs(&subquery_plan);
-        optimize_projections(subquery_plan, config, indices)
+        optimize_projections(subquery_plan, config, checks, indices)
     })
 }
 
@@ -816,7 +834,12 @@ fn split_join_requirements(
 ) -> (RequiredIndices, RequiredIndices) {
     match join_type {
         // In these cases requirements are split between left/right children:
-        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Right
+        | JoinType::Full
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => {
             // Decrease right side indices by `left_len` so that they point to valid
             // positions within the right child:
             indices.split_off(left_len)
@@ -878,6 +901,7 @@ fn add_projection_on_top_if_helpful(
 ///
 /// * `proj` - A reference to the original projection to rewrite.
 /// * `config` - A reference to the optimizer configuration.
+/// * `checks` - Materialized CTEs seen so far whose bodies contain a single join.
 /// * `indices` - A slice of indices representing the columns required by the
 ///   ancestors of the given projection.
 ///
@@ -891,6 +915,7 @@ fn add_projection_on_top_if_helpful(
 fn rewrite_projection_given_requirements(
     proj: Projection,
     config: &dyn OptimizerConfig,
+    checks: &mut SingleJoinChecks,
     indices: &RequiredIndices,
 ) -> Result<Transformed<LogicalPlan>> {
     let Projection {
@@ -909,8 +934,9 @@ fn rewrite_projection_given_requirements(
 
     // rewrite the children projection, and if they are changed rewrite the
     // projection down
-    optimize_projections(Arc::unwrap_or_clone(input), config, required_indices)?
-        .transform_data(|input| {
+    let input = Arc::unwrap_or_clone(input);
+    optimize_projections(input, config, checks, required_indices)?.transform_data(
+        |input| {
             if is_projection_unnecessary(&input, &exprs_used)? {
                 Ok(Transformed::yes(input))
             } else if exprs_used.iter().any(contains_subquery)
@@ -943,7 +969,8 @@ fn rewrite_projection_given_requirements(
                 .map(LogicalPlan::Projection)
                 .map(Transformed::yes)
             }
-        })
+        },
+    )
 }
 
 /// Returns true if the input fields at `read_indices` of `old` are unchanged in

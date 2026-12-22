@@ -25,8 +25,9 @@ use super::probe_cursor::{GroupCursor, PairBuffer};
 use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::join_index::LookupScratch;
 use crate::joins::utils::{
-    BuildProbeJoinMetrics, ColumnIndex, JoinFilter, adjust_indices_by_join_type,
-    apply_join_filter_to_indices, build_batch_empty_build_side, build_batch_from_indices,
+    BuildProbeJoinMetrics, ColumnIndex, JoinFilter, SingleJoinMatches,
+    adjust_indices_by_join_type, apply_join_filter_to_indices,
+    build_batch_empty_build_side, build_batch_from_indices, has_dictionary,
 };
 
 /// Join semantics and output settings for one probe partition.
@@ -131,6 +132,81 @@ struct ProbeBatch {
     last_probe_row_with_on_match: Option<u32>,
 }
 
+impl ProbeBatch {
+    fn next_matches(
+        &mut self,
+        context: &BatchedJoinProcessorConfig,
+        build: &RegularJoinLeftData,
+        metrics: &BuildProbeJoinMetrics,
+        pair_buffers: &mut PairBuffer,
+    ) -> Result<(UInt64Array, UInt32Array)> {
+        let chunk =
+            self.cursor
+                .next_batch(&build.data.map, context.batch_size, pair_buffers)?;
+        let matched_probe_rows = chunk.newly_matched_probe_rows;
+        metrics.probe_hit_rate.add_part(matched_probe_rows);
+        metrics.avg_fanout.add_part(chunk.build_rows.len());
+        metrics.avg_fanout.add_total(matched_probe_rows);
+
+        if let Some(filter) = &context.filter {
+            apply_join_filter_to_indices(
+                &build.data.batch,
+                &self.input,
+                chunk.build_rows,
+                chunk.probe_rows,
+                filter,
+                JoinSide::Left,
+                None,
+                context.kind.join_type(),
+            )
+        } else {
+            Ok((chunk.build_rows, chunk.probe_rows))
+        }
+    }
+
+    // A single join emits exactly one index pair per probe row, including
+    // misses. Never expose a partial result before checking the last chunk.
+    fn single_join_indices(
+        &mut self,
+        context: &BatchedJoinProcessorConfig,
+        build: &RegularJoinLeftData,
+        metrics: &BuildProbeJoinMetrics,
+        pair_buffers: &mut PairBuffer,
+    ) -> Result<(UInt64Array, UInt32Array)> {
+        let probe_rows = self.input.num_rows();
+        let grouped = self.cursor.has_groups();
+        // A group means this probe found at least two equal keys.
+        if grouped && context.filter.is_none() {
+            return Err(SingleJoinMatches::multiple_matches_error());
+        }
+
+        // Singleton matches fit in one chunk and filtering can only remove rows.
+        let (mut build_indices, mut probe_indices) =
+            self.next_matches(context, build, metrics, pair_buffers)?;
+        if !grouped && probe_indices.len() == probe_rows {
+            return Ok((build_indices, probe_indices));
+        }
+
+        let mut matches = SingleJoinMatches::new(probe_rows);
+        loop {
+            for (&build_row, &probe_row) in
+                build_indices.values().iter().zip(probe_indices.values())
+            {
+                matches.record(probe_row as usize, build_row)?;
+            }
+            if self.cursor.is_finished() {
+                break;
+            }
+            (build_indices, probe_indices) =
+                self.next_matches(context, build, metrics, pair_buffers)?;
+        }
+        Ok((
+            matches.finish(),
+            UInt32Array::from_iter_values(0..probe_rows as u32),
+        ))
+    }
+}
+
 /// The next action for the caller of [`BatchedJoinProcessor::next_output_batch`].
 pub(super) enum JoinStep {
     /// A joined output batch is ready.
@@ -176,6 +252,14 @@ impl BatchedJoinProcessor {
         };
         let lookup_scratch = LookupScratch::new();
         let pair_buffers = PairBuffer::new();
+        // A target of one passes each nonempty batch through intact. Combining
+        // independent dictionaries can overflow their key type.
+        let target_batch_size =
+            if join_type.is_single() && has_dictionary(&context.schema) {
+                1
+            } else {
+                context.batch_size
+            };
         Self {
             build,
             probe: None,
@@ -183,7 +267,7 @@ impl BatchedJoinProcessor {
             pair_buffers,
             output: LimitedBatchCoalescer::new(
                 Arc::clone(&context.schema),
-                context.batch_size,
+                target_batch_size,
                 context.fetch,
             ),
             context,
@@ -317,7 +401,8 @@ impl BatchedJoinProcessor {
         Ok(())
     }
 
-    /// Filter and materialize one chunk; see [`BatchedJoinProcessor`] for the flow.
+    /// Filter and materialize one chunk, or the whole probe batch for a single
+    /// join; see [`BatchedJoinProcessor`] for the flow.
     ///
     /// Records matched build rows and emits unmatched probe rows as required by
     /// the join type. Returns a possibly empty batch, or `None` when the current
@@ -344,65 +429,52 @@ impl BatchedJoinProcessor {
             return Ok(Some(batch));
         }
 
-        let input = &probe.input;
-        let chunk = probe.cursor.next_batch(
-            &build.data.map,
-            context.batch_size,
-            &mut self.pair_buffers,
-        )?;
-        let exhausted = probe.cursor.is_finished();
-        let last_on_match = &mut probe.last_probe_row_with_on_match;
-        let matched_probe_rows = chunk.newly_matched_probe_rows;
-        let (build_indices, probe_indices) = (chunk.build_rows, chunk.probe_rows);
-        self.metrics.probe_hit_rate.add_part(matched_probe_rows);
-        self.metrics.avg_fanout.add_part(build_indices.len());
-        self.metrics.avg_fanout.add_total(matched_probe_rows);
-
-        let (build_indices, probe_indices) = if let Some(filter) = &context.filter {
-            apply_join_filter_to_indices(
-                &build.data.batch,
-                input,
-                build_indices,
-                probe_indices,
-                filter,
-                JoinSide::Left,
-                None,
-                context.kind.join_type(),
-            )?
-        } else {
-            (build_indices, probe_indices)
-        };
-
-        // Only rows that satisfy the full ON condition suppress unmatched build
-        // output. Rows rejected by the residual filter remain eligible for final output.
-        build.record_matches(&build_indices);
-
-        let (build_indices, probe_indices) = if context.kind.preserves_probe() {
-            let last_joined_probe_row = probe_indices.values().last().copied();
-            let start = last_on_match.map_or(0, |row| row as usize + 1);
-            let end = if exhausted {
-                input.num_rows()
+        let (build_indices, probe_indices) =
+            if matches!(context.kind, RegularJoinKind::RightSingle) {
+                probe.single_join_indices(
+                    context,
+                    build,
+                    &self.metrics,
+                    &mut self.pair_buffers,
+                )?
             } else {
-                last_joined_probe_row.map_or(0, |row| row as usize + 1)
+                let (build_indices, probe_indices) = probe.next_matches(
+                    context,
+                    build,
+                    &self.metrics,
+                    &mut self.pair_buffers,
+                )?;
+                // Only matches that pass the full ON condition suppress unmatched
+                // build output. Record them before adding NULLs for unmatched probes.
+                build.record_matches(&build_indices);
+                if matches!(context.kind, RegularJoinKind::Right | RegularJoinKind::Full)
+                {
+                    let last_on_match = &mut probe.last_probe_row_with_on_match;
+                    let last_joined_probe_row = probe_indices.values().last().copied();
+                    let start = last_on_match.map_or(0, |row| row as usize + 1);
+                    let end = if probe.cursor.is_finished() {
+                        probe.input.num_rows()
+                    } else {
+                        last_joined_probe_row.map_or(0, |row| row as usize + 1)
+                    };
+                    if last_joined_probe_row.is_some() {
+                        *last_on_match = last_joined_probe_row;
+                    }
+                    adjust_indices_by_join_type(
+                        build_indices,
+                        probe_indices,
+                        start..end,
+                        context.kind.join_type(),
+                        context.right_side_ordered,
+                    )?
+                } else {
+                    (build_indices, probe_indices)
+                }
             };
-            if last_joined_probe_row.is_some() {
-                *last_on_match = last_joined_probe_row;
-            }
-            adjust_indices_by_join_type(
-                build_indices,
-                probe_indices,
-                start..end,
-                context.kind.join_type(),
-                context.right_side_ordered,
-            )?
-        } else {
-            (build_indices, probe_indices)
-        };
-
         let output = build_batch_from_indices(
             &context.schema,
             &build.data.batch,
-            input,
+            &probe.input,
             &build_indices,
             &probe_indices,
             &context.column_indices,
@@ -410,7 +482,7 @@ impl BatchedJoinProcessor {
             context.kind.join_type(),
             None,
         )?;
-        if exhausted {
+        if probe.cursor.is_finished() {
             self.probe = None;
         }
         Ok(Some(output))
@@ -432,6 +504,7 @@ pub(super) enum RegularJoinKind {
     Inner,
     Left,
     Right,
+    RightSingle,
     Full,
 }
 
@@ -441,6 +514,7 @@ impl RegularJoinKind {
             JoinType::Inner => Some(Self::Inner),
             JoinType::Left => Some(Self::Left),
             JoinType::Right => Some(Self::Right),
+            JoinType::RightSingle => Some(Self::RightSingle),
             JoinType::Full => Some(Self::Full),
             _ => None,
         }
@@ -451,11 +525,8 @@ impl RegularJoinKind {
             Self::Inner => JoinType::Inner,
             Self::Left => JoinType::Left,
             Self::Right => JoinType::Right,
+            Self::RightSingle => JoinType::RightSingle,
             Self::Full => JoinType::Full,
         }
-    }
-
-    fn preserves_probe(self) -> bool {
-        matches!(self, Self::Right | Self::Full)
     }
 }

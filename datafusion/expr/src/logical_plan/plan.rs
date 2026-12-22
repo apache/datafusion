@@ -635,7 +635,12 @@ impl LogicalPlan {
                 join_type,
                 ..
             }) => match join_type {
-                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                JoinType::Inner
+                | JoinType::Left
+                | JoinType::Right
+                | JoinType::Full
+                | JoinType::LeftSingle
+                | JoinType::RightSingle => {
                     if left.schema().fields().is_empty() {
                         right.head_output_expr()
                     } else {
@@ -1580,12 +1585,14 @@ impl LogicalPlan {
                         (left_max, right_max, _) => Some(left_max * right_max),
                     }
                 }
-                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
-                    left.max_rows()
-                }
-                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-                    right.max_rows()
-                }
+                JoinType::LeftSemi
+                | JoinType::LeftAnti
+                | JoinType::LeftMark
+                | JoinType::LeftSingle => left.max_rows(),
+                JoinType::RightSemi
+                | JoinType::RightAnti
+                | JoinType::RightMark
+                | JoinType::RightSingle => right.max_rows(),
             },
             LogicalPlan::AsOfJoin(AsOfJoin { left, .. }) => left.max_rows(),
             LogicalPlan::Repartition(Repartition { input, .. }) => input.max_rows(),
@@ -1655,8 +1662,12 @@ impl LogicalPlan {
                 JoinType::Inner if on.is_empty() && filter.is_none() => {
                     left.min_rows().saturating_mul(right.min_rows())
                 }
-                JoinType::Left | JoinType::LeftMark => left.min_rows(),
-                JoinType::Right | JoinType::RightMark => right.min_rows(),
+                JoinType::Left | JoinType::LeftMark | JoinType::LeftSingle => {
+                    left.min_rows()
+                }
+                JoinType::Right | JoinType::RightMark | JoinType::RightSingle => {
+                    right.min_rows()
+                }
                 JoinType::Full => left.min_rows().max(right.min_rows()),
                 JoinType::Inner
                 | JoinType::LeftSemi
@@ -4921,6 +4932,20 @@ impl PartialOrd for AsOfJoin {
 }
 
 impl Join {
+    pub(super) fn check_constraint(
+        join_type: JoinType,
+        constraint: JoinConstraint,
+    ) -> Result<()> {
+        // An unqualified USING key or wildcard can select the NULL-padded
+        // key instead of the preserved key on an unmatched row.
+        if join_type.is_single() && constraint == JoinConstraint::Using {
+            return plan_err!(
+                "{join_type} does not support USING. Use join with explicit keys or join_on"
+            );
+        }
+        Ok(())
+    }
+
     /// Creates a [`Join`] and computes its [output schema](JoinType#output-schema)
     /// from the join type and inputs.
     ///
@@ -4931,7 +4956,8 @@ impl Join {
     /// * `on` - Join condition as a vector of (left_expr, right_expr) pairs
     /// * `filter` - Optional filter expression (for non-equijoin conditions)
     /// * `join_type` - Type of join (Inner, Left, Right, etc.)
-    /// * `join_constraint` - Join constraint (On, Using)
+    /// * `join_constraint` - Single joins require [`JoinConstraint::On`].
+    ///   Other joins also accept [`JoinConstraint::Using`].
     /// * `null_equality` - How to handle nulls in join comparisons
     /// * `null_aware` - Whether this join needs null-aware NOT IN semantics
     ///
@@ -4949,6 +4975,7 @@ impl Join {
         null_equality: NullEquality,
         null_aware: bool,
     ) -> Result<Self> {
+        Self::check_constraint(join_type, join_constraint)?;
         let join_schema = build_join_schema(left.schema(), right.schema(), &join_type)?;
 
         Ok(Join {
@@ -4989,13 +5016,7 @@ impl Join {
 
         let mut requalified = false;
 
-        // By definition, the resulting schema of an inner/left/right & full join will have first the left side fields and then the right,
-        // potentially having duplicate field names. Note this will only qualify fields if they have not been qualified before.
-        if original_join.join_type == JoinType::Inner
-            || original_join.join_type == JoinType::Left
-            || original_join.join_type == JoinType::Right
-            || original_join.join_type == JoinType::Full
-        {
+        if original_join.join_type.outputs_both_sides() {
             (left_sch, right_sch, requalified) =
                 requalify_sides_if_needed(left_sch.clone(), right_sch.clone())?;
         }
@@ -6723,6 +6744,8 @@ mod tests {
             (JoinType::Inner, 0),
             (JoinType::Left, 2),
             (JoinType::Right, 1),
+            (JoinType::LeftSingle, 2),
+            (JoinType::RightSingle, 1),
             (JoinType::Full, 2),
             (JoinType::LeftSemi, 0),
         ] {
@@ -6734,6 +6757,9 @@ mod tests {
                 )?
                 .build()?;
             assert_eq!(join.min_rows(), expected_min_rows, "{join_type} join");
+            if join_type.is_single() {
+                assert_eq!(join.max_rows(), Some(expected_min_rows), "{join_type} join");
+            }
         }
 
         Ok(())

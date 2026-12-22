@@ -18,8 +18,8 @@ use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
-    logical_plan::LogicalPlan,
+    ColumnarValue, DistinctHandling, Expr, GroupingSet, Join, MaterializedCte,
+    MaterializedCteId, MaterializedCtePlan, WriteOp, logical_plan::LogicalPlan,
 };
 use datafusion_physical_expr::create_physical_expr;
 use log::{debug, trace};
@@ -32,7 +32,14 @@ pub use datafusion_expr::expr_rewriter::NamePreserver;
 /// Whether an expression is free of volatile functions and subqueries.
 /// Subqueries are conservative barriers because their plans may contain
 /// volatile expressions that [`Expr::is_volatile`] does not visit.
-pub(crate) fn is_repeatable(expr: &Expr) -> bool {
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn is_repeatable(expr: &Expr) -> bool {
     !expr
         .exists(|expr| {
             Ok(expr.is_volatile_node()
@@ -45,6 +52,85 @@ pub(crate) fn is_repeatable(expr: &Expr) -> bool {
                 ))
         })
         .expect("expression traversal is infallible")
+}
+
+pub(crate) fn join_condition_exprs(join: &Join) -> impl Iterator<Item = &Expr> {
+    join.on
+        .iter()
+        .flat_map(|(left, right)| [left, right])
+        .chain(&join.filter)
+}
+
+/// Explicit keys run on input rows and the filter runs on candidate pairs.
+/// Moving even a deterministic conjunct can change the pairs a volatile
+/// function sees. For example, `NULL = key AND f()` still evaluates `f()`,
+/// but a hash lookup skips the pair.
+pub(crate) fn single_join_has_non_repeatable_condition(join: &Join) -> bool {
+    join.join_type.is_single() && !join_condition_exprs(join).all(is_repeatable)
+}
+
+/// A materialized CTE scan is a leaf, and its body runs only if a scan
+/// survives. Remember the checks behind each scan by id, including those
+/// reached through another CTE. A cloned plan can repeat an id, which at worst
+/// blocks a rewrite that would have been safe.
+#[derive(Default)]
+pub(crate) struct SingleJoinChecks {
+    ctes: HashSet<MaterializedCteId>,
+}
+
+impl SingleJoinChecks {
+    pub(crate) fn register_cte(&mut self, cte: &MaterializedCte) -> Result<()> {
+        if self.in_plan(cte.body())? {
+            self.ctes.insert(cte.id());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn in_plan(&self, plan: &LogicalPlan) -> Result<bool> {
+        let result = plan.apply_with_subqueries(|node| {
+            let required = match node {
+                LogicalPlan::Join(join) => join.join_type.is_single(),
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
+                    self.ctes.contains(&scan.id())
+                }
+                // A view scan that has its own filters is not inlined.
+                LogicalPlan::TableScan(scan) => match scan.source.get_logical_plan() {
+                    Some(view) => self.in_plan(&view)?,
+                    None => false,
+                },
+                _ => false,
+            };
+            Ok(if required {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(result == TreeNodeRecursion::Stop)
+    }
+
+    /// Removing an outer join also discards subqueries in its condition.
+    pub(crate) fn can_discard_join_input(
+        &self,
+        input: &LogicalPlan,
+        join: &Join,
+    ) -> Result<bool> {
+        if self.in_plan(input)? {
+            return Ok(false);
+        }
+        for expr in join_condition_exprs(join) {
+            if expr.exists(|node| match node {
+                Expr::Exists(Exists { subquery, .. })
+                | Expr::InSubquery(InSubquery { subquery, .. })
+                | Expr::SetComparison(SetComparison { subquery, .. })
+                | Expr::ScalarSubquery(subquery) => self.in_plan(&subquery.subquery),
+                _ => Ok(false),
+            })? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// A global aggregate or an empty grouping set produces a grand total even on empty input.

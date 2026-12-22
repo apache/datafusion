@@ -9,7 +9,9 @@ use arrow::{
 };
 use arrow_schema::{SchemaRef, SortOptions};
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{JoinSide, Result, internal_datafusion_err, internal_err};
+use datafusion_common::{
+    JoinSide, Result, internal_datafusion_err, internal_err, plan_err,
+};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::{
     SendableRecordBatchStream,
@@ -317,6 +319,10 @@ impl PiecewiseMergeJoinExec {
         join_type: JoinType,
         num_partitions: usize,
     ) -> Result<Self> {
+        if join_type.is_single() {
+            return plan_err!("PiecewiseMergeJoinExec does not support {join_type}");
+        }
+
         // There is no `null_aware` parameter here, unlike `HashJoinExec::try_new`:
         // `mark_streamed_batch`/`emit_matched` always build a non-nullable `mark` column.
         // That is sound because `join_on` is guaranteed non-empty whenever `null_aware` is
@@ -413,12 +419,14 @@ impl PiecewiseMergeJoinExec {
     pub fn probe_side(join_type: &JoinType) -> JoinSide {
         match join_type {
             JoinType::Right
+            | JoinType::RightSingle
             | JoinType::Inner
             | JoinType::Full
             | JoinType::RightSemi
             | JoinType::RightAnti
             | JoinType::RightMark => JoinSide::Right,
             JoinType::Left
+            | JoinType::LeftSingle
             | JoinType::LeftAnti
             | JoinType::LeftSemi
             | JoinType::LeftMark => JoinSide::Left,
@@ -788,6 +796,9 @@ impl ExecutionPlan for PiecewiseMergeJoinExec {
                     metrics,
                     batch_size,
                 )))
+            }
+            JoinType::LeftSingle | JoinType::RightSingle => {
+                plan_err!("PiecewiseMergeJoinExec does not support {}", self.join_type)
             }
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
                 unreachable!(

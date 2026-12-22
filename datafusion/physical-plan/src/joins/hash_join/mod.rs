@@ -4,7 +4,11 @@
 
 //! [`HashJoinExec`]: implementation for hash join.
 //!
-//! # Regular (inner/left/right/full) Hash Join implementation
+//! # Regular hash joins
+//!
+//! This path handles inner, left, right, full and right single joins.
+//! A right single join checks every candidate for a probe row before
+//! emitting it, even when a fetch limit would stop at the first match.
 //!
 //! There are three major layers during execution:
 //!

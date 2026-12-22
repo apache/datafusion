@@ -33,9 +33,12 @@ impl OptimizerRule for FilterNullJoinKeys {
             return Ok(Transformed::no(plan));
         }
         match plan {
+            // An input of a single join can compute a volatile key. Dropping NULL
+            // rows below that projection would change the key's other values.
             LogicalPlan::Join(mut join)
                 if !join.on.is_empty()
                     && !join.null_aware
+                    && !join.join_type.is_single()
                     && join.null_equality == NullEquality::NullEqualsNothing =>
             {
                 let (left_preserved, right_preserved) =

@@ -23,7 +23,7 @@ use datafusion::physical_plan::joins::{
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{JoinSide, NullEquality, Result};
+use datafusion_common::{JoinSide, NullEquality, Result, assert_contains};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_proto::bytes::{
     physical_plan_from_bytes_with_proto_converter,
@@ -997,28 +997,33 @@ fn piecewise_merge_join_rejects_unsupported_join_type_on_the_wire() -> Result<()
     let mut node = protobuf::PhysicalPlanNode::decode(valid.as_ref())
         .expect("a plan just encoded by try_to_proto must decode as a PhysicalPlanNode");
 
-    // Past the last tag, so it maps to no variant.
-    let wire_value = i32::MAX;
+    for (wire_value, expected) in [
+        (i32::MAX, "unknown JoinType"),
+        (
+            protobuf::JoinType::Leftsingle.into(),
+            "does not support LeftSingle",
+        ),
+        (
+            protobuf::JoinType::Rightsingle.into(),
+            "does not support RightSingle",
+        ),
+    ] {
+        let Some(PhysicalPlanType::PiecewiseMergeJoin(join)) =
+            node.physical_plan_type.as_mut()
+        else {
+            panic!("expected a PiecewiseMergeJoin node");
+        };
+        join.join_type = wire_value;
 
-    let Some(PhysicalPlanType::PiecewiseMergeJoin(join)) =
-        node.physical_plan_type.as_mut()
-    else {
-        panic!("expected a PiecewiseMergeJoin node");
-    };
-    join.join_type = wire_value;
-
-    let Err(err) = physical_plan_from_bytes_with_proto_converter(
-        &node.encode_to_vec(),
-        ctx.task_ctx().as_ref(),
-        &codec,
-        &proto_converter,
-    ) else {
-        panic!("decoding must fail for an out-of-range join_type");
-    };
-    assert!(
-        err.to_string().contains("unknown JoinType"),
-        "expected an error containing \"unknown JoinType\", got: {err}"
-    );
+        let err = physical_plan_from_bytes_with_proto_converter(
+            &node.encode_to_vec(),
+            ctx.task_ctx().as_ref(),
+            &codec,
+            &proto_converter,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
     Ok(())
 }
 
@@ -1151,6 +1156,85 @@ async fn roundtrip_planned_piecewise_merge_join() -> Result<()> {
         assert!(found, "expected a PiecewiseMergeJoinExec for: {query}");
 
         roundtrip_test(plan)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_planned_single_join() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::col;
+
+    let ctx = SessionContext::new();
+    let orders = ctx.sql("SELECT 1 AS id, 7 AS cap").await?.alias("o")?;
+    let prices = ctx.sql("SELECT 1 AS id, 6 AS amount").await?.alias("p")?;
+    for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+        for keys in [&["id"][..], &[]] {
+            let plan = orders
+                .clone()
+                .join(
+                    prices.clone(),
+                    join_type,
+                    keys,
+                    keys,
+                    Some(col("p.amount").lt(col("o.cap"))),
+                )?
+                .create_physical_plan()
+                .await?;
+            let decoded = roundtrip_test_and_return(
+                Arc::clone(&plan),
+                &ctx,
+                &DefaultPhysicalExtensionCodec {},
+                &DefaultPhysicalProtoConverter {},
+            )?;
+            assert_eq!(decoded.schema(), plan.schema());
+            assert_eq!(
+                collect(decoded, ctx.task_ctx()).await?,
+                collect(plan, ctx.task_ctx()).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_unused_total_over_single_join() -> Result<()> {
+    use datafusion::functions_aggregate::expr_fn::max;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{col, lit};
+
+    let ctx = SessionContext::new();
+    for (prices, unique) in [("(1), (2)", true), ("(1), (1)", false)] {
+        let orders = ctx.sql("SELECT 1 AS id").await?;
+        let prices = format!("SELECT * FROM (VALUES {prices}) AS p(item)");
+        let plan = orders
+            .join(
+                ctx.sql(&prices).await?,
+                JoinType::LeftSingle,
+                &["id"],
+                &["item"],
+                None,
+            )?
+            .aggregate(vec![], vec![max(col("item"))])?
+            .select(vec![lit(1)])?
+            .create_physical_plan()
+            .await?;
+        let decoded = roundtrip_test_and_return(
+            plan,
+            &ctx,
+            &DefaultPhysicalExtensionCodec {},
+            &DefaultPhysicalProtoConverter {},
+        )?;
+        let result = collect(decoded, ctx.task_ctx()).await;
+        if unique {
+            let rows: usize = result?.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 1);
+        } else {
+            assert_contains!(
+                result.unwrap_err().to_string(),
+                "Scalar subquery returned more than one row"
+            );
+        }
     }
     Ok(())
 }

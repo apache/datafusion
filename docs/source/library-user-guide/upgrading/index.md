@@ -14,6 +14,18 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `JoinType` adds `LeftSingle` and `RightSingle`
+
+Add arms for `JoinType::LeftSingle` and `JoinType::RightSingle` to exhaustive
+matches on `JoinType`. Both variants return `true` from `is_outer()`.
+If you implement a join rewrite, preserve the check for a
+second match. For example, replacing `LeftSingle` with `Left` would duplicate
+a left row with two matches instead of raising an error.
+
+See related issue [#27229].
+
+[#27229]: https://github.com/apache/datafusion/issues/27229
+
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
 `MemoryPool` has a new provided method, `transfer`, that moves bytes between

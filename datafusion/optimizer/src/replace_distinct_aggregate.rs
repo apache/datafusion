@@ -5,15 +5,18 @@
 //! [`ReplaceDistinctWithAggregate`] replaces `DISTINCT ...` with `GROUP BY ...`
 
 use crate::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
+use crate::utils::SingleJoinChecks;
 use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
-use datafusion_common::tree_node::Transformed;
+use datafusion_common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion_common::{Column, Dependency, Result};
 use datafusion_expr::expr_rewriter::normalize_cols;
 use datafusion_expr::utils::expand_wildcard;
 use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan};
-use datafusion_expr::{ExprFunctionExt, Limit, LogicalPlanBuilder, col, lit};
+use datafusion_expr::{
+    ExprFunctionExt, Limit, LogicalPlanBuilder, MaterializedCtePlan, col, lit,
+};
 
 /// Optimizer that replaces logical [[Distinct]] with a logical [[Aggregate]]
 ///
@@ -52,6 +55,9 @@ use datafusion_expr::{ExprFunctionExt, Limit, LogicalPlanBuilder, col, lit};
 /// ```text
 /// SELECT * FROM empty_table LIMIT 1
 /// ```
+///
+/// A limit could stop the input before a single join has checked every row, so
+/// an input that may contain one is aggregated instead.
 #[derive(Default, Debug)]
 pub struct ReplaceDistinctWithAggregate {}
 
@@ -73,8 +79,26 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                 let group_expr = expand_wildcard(input.schema(), &input, None)?;
 
                 if group_expr.is_empty() {
-                    // Special case: there are no columns to group by, so we can't replace it by a group by
-                    // however, we can replace it by LIMIT 1 because there is either no output or a single empty row
+                    if may_contain_single_join(&input)? {
+                        // Counting guarantees a row, so it only fits an input that
+                        // always has one. Grouping also returns nothing for empty
+                        // input, but would lose the lower bound on the row count.
+                        let count = config
+                            .function_registry()
+                            .and_then(|registry| registry.udaf("count").ok())
+                            .filter(|_| input.min_rows() > 0);
+                        let (group_expr, aggr_expr) = match count {
+                            Some(count) => (vec![], vec![count.call(vec![lit(1i64)])]),
+                            None => (vec![lit(1i64)], vec![]),
+                        };
+                        let plan = LogicalPlanBuilder::from(input)
+                            .aggregate(group_expr, aggr_expr)?
+                            .project(Vec::<Expr>::new())?
+                            .build()?;
+                        return Ok(Transformed::yes(plan));
+                    }
+                    // Special case: there are no columns to group by. LIMIT 1 is
+                    // enough because there is either no output or a single empty row
                     return Ok(Transformed::yes(LogicalPlan::Limit(Limit {
                         skip: None,
                         fetch: Some(Box::new(lit(1i64))),
@@ -99,6 +123,10 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                             .iter()
                             .enumerate()
                             .all(|(idx, f_idx)| idx == *f_idx)
+                        // Without the DISTINCT, a LIMIT could stop a single join
+                        // before it has checked every row. A materialized CTE
+                        // scan is safe: its first row runs the whole body.
+                        && !SingleJoinChecks::default().in_plan(&input)?
                     {
                         return Ok(Transformed::yes(Arc::unwrap_or_clone(input)));
                     }
@@ -192,6 +220,24 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(BottomUp)
     }
+}
+
+/// This rule sees one node at a time, so it cannot look up the body behind a
+/// materialized CTE scan. Any scan may hide a single join, and a limit can be
+/// met by another `UNION` input before the scan runs.
+fn may_contain_single_join(plan: &LogicalPlan) -> Result<bool> {
+    if SingleJoinChecks::default().in_plan(plan)? {
+        return Ok(true);
+    }
+    let result = plan.apply_with_subqueries(|node| {
+        Ok(match node {
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => {
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(result == TreeNodeRecursion::Stop)
 }
 
 #[cfg(test)]

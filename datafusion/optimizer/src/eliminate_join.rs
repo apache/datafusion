@@ -21,20 +21,21 @@
 //!        on the join keys).
 //!
 //! * A left outer join `L ⟕ R` can be removed entirely, i.e. replaced by `L`,
-//!   under the same two conditions. Unlike an inner join, a left join
-//!   preserves every row of L whether or not it has a match in R, so when R's
-//!   columns are unused and R cannot multiply L's rows the join has no
-//!   observable effect at all. Such joins commonly appear in generated SQL
-//!   and in queries over views that join in lookup tables the query does not
-//!   read. A repeatable join filter does not prevent this rewrite: for a left
+//!   under the same two conditions if removing the join cannot suppress a
+//!   single-join check in R or the join condition. A left join
+//!   preserves every row of L whether or not it has a match in R. Skipping R
+//!   can still suppress a single join's cardinality error, even when none
+//!   of its columns are used. Redundant outer joins commonly appear in
+//!   generated SQL and in views that join in unused lookup tables.
+//!   A repeatable join filter does not prevent this rewrite: for a left
 //!   join it only decides whether a left row is matched or null-padded, and
 //!   either way the row is emitted. Symmetrically, a right outer join `L ⟖ R`
 //!   can be replaced by `R` when L's columns are unused and L cannot multiply
-//!   R's rows.
+//!   R's rows, subject to the same checks.
 //!
 //! # Overview
 //!
-//! `rewrite_subtree` walks the plan top-down, threading two pieces of context
+//! `rewrite_subtree` walks the plan top-down, threading three pieces of context
 //! down to each join:
 //!
 //! * `live` — which of the join's output columns are referenced above it. It is
@@ -52,6 +53,8 @@
 //!   clears it. It is therefore fixed by the nearest such node, not by the
 //!   whole ancestor chain: a collapsing node shields its subtree,
 //!   so a duplicate-sensitive node further above does not matter.
+//! * `checks` — the materialized CTEs seen so far whose bodies contain a single
+//!   join, so that a scan of one counts as a check that must not be removed.
 //!
 //! At each join, `rewritten_join_type` combines this context with the side's
 //! functional dependencies to choose `Inner`, `LeftSemi`, or `RightSemi`, or
@@ -60,7 +63,8 @@
 //! `rewrite_single_input`; nodes that alter column requirements or
 //! duplicate-sensitivity (projection, aggregate, sort, ...) adjust it first.
 use crate::utils::{
-    for_each_referenced_index, is_duplicate_insensitive_aggregate, is_repeatable,
+    SingleJoinChecks, for_each_referenced_index, is_duplicate_insensitive_aggregate,
+    is_repeatable, join_condition_exprs,
 };
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -68,7 +72,7 @@ use datafusion_common::{
     DFSchema, Dependency, HashSet, NullEquality, Result, ScalarValue,
 };
 use datafusion_expr::{
-    Expr, JoinType,
+    Expr, JoinType, MaterializedCtePlan,
     logical_plan::{
         Aggregate, Distinct, DistinctOn, EmptyRelation, Filter, Join, Limit, LogicalPlan,
         Partitioning, Projection, Repartition, Sort, SubqueryAlias,
@@ -171,7 +175,7 @@ impl OptimizerRule for EliminateJoin {
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         let live = LiveColumns::all(plan.schema());
-        rewrite_subtree(plan, live, false)
+        rewrite_subtree(plan, live, false, &mut SingleJoinChecks::default())
     }
 }
 
@@ -186,11 +190,15 @@ fn rewrite_subtree(
     plan: LogicalPlan,
     live: LiveColumns,
     duplicate_insensitive: bool,
+    checks: &mut SingleJoinChecks,
 ) -> Result<Transformed<LogicalPlan>> {
-    rewrite_node(plan, live, duplicate_insensitive)?.transform_data(|plan| {
+    if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = &plan {
+        checks.register_cte(cte)?;
+    }
+    rewrite_node(plan, live, duplicate_insensitive, checks)?.transform_data(|plan| {
         plan.map_subqueries(|subquery| {
             let live = LiveColumns::all(subquery.schema());
-            rewrite_subtree(subquery, live, false)
+            rewrite_subtree(subquery, live, false, checks)
         })
     })
 }
@@ -199,10 +207,13 @@ fn rewrite_node(
     plan: LogicalPlan,
     live: LiveColumns,
     duplicate_insensitive: bool,
+    checks: &mut SingleJoinChecks,
 ) -> Result<Transformed<LogicalPlan>> {
     match plan {
         // The only arm that rewrites a join; the rest just thread context down to one.
-        LogicalPlan::Join(join) => rewrite_join(join, &live, duplicate_insensitive),
+        LogicalPlan::Join(join) => {
+            rewrite_join(join, &live, duplicate_insensitive, checks)
+        }
         LogicalPlan::Projection(Projection {
             expr,
             input,
@@ -217,6 +228,7 @@ fn rewrite_node(
                 input,
                 child_live,
                 child_duplicate_insensitive,
+                checks,
                 |input| {
                     Ok(LogicalPlan::Projection(Projection::try_new_with_schema(
                         expr, input, schema,
@@ -236,6 +248,7 @@ fn rewrite_node(
                 input,
                 child_live,
                 child_duplicate_insensitive,
+                checks,
                 |input| Ok(LogicalPlan::Filter(Filter::new(predicate, input))),
             )
         }
@@ -266,6 +279,7 @@ fn rewrite_node(
                 input,
                 child_live,
                 child_duplicate_insensitive,
+                checks,
                 |input| {
                     Ok(LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
                         input, group_expr, aggr_expr, schema,
@@ -278,7 +292,7 @@ fn rewrite_node(
             // over every input column, so the input is duplicate-insensitive,
             // but every column is part of the dedup key.
             let child_live = LiveColumns::all(input.schema());
-            rewrite_single_input(input, child_live, true, |input| {
+            rewrite_single_input(input, child_live, true, checks, |input| {
                 Ok(LogicalPlan::Distinct(Distinct::All(input)))
             })
         }
@@ -305,6 +319,7 @@ fn rewrite_node(
                 input,
                 child_live,
                 child_duplicate_insensitive,
+                checks,
                 |input| {
                     Ok(LogicalPlan::Distinct(Distinct::On(DistinctOn {
                         on_expr,
@@ -330,18 +345,19 @@ fn rewrite_node(
                 input,
                 child_live,
                 child_duplicate_insensitive,
+                checks,
                 |input| Ok(LogicalPlan::Sort(Sort { expr, input, fetch })),
             )
         }
         LogicalPlan::Limit(Limit { skip, fetch, input }) => {
             // LIMIT makes the row count observable, so it clears duplicate-insensitivity.
-            rewrite_single_input(input, live, false, |input| {
+            rewrite_single_input(input, live, false, checks, |input| {
                 Ok(LogicalPlan::Limit(Limit { skip, fetch, input }))
             })
         }
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
             // Re-aliases columns 1:1, so `live` and duplicate-sensitivity pass through unchanged.
-            rewrite_single_input(input, live, duplicate_insensitive, |input| {
+            rewrite_single_input(input, live, duplicate_insensitive, checks, |input| {
                 Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
                     input, alias,
                 )?))
@@ -365,18 +381,24 @@ fn rewrite_node(
                 }
                 Partitioning::RoundRobinBatch(_) => {}
             }
-            rewrite_single_input(input, child_live, duplicate_insensitive, |input| {
-                Ok(LogicalPlan::Repartition(Repartition {
-                    input,
-                    partitioning_scheme,
-                }))
-            })
+            rewrite_single_input(
+                input,
+                child_live,
+                duplicate_insensitive,
+                checks,
+                |input| {
+                    Ok(LogicalPlan::Repartition(Repartition {
+                        input,
+                        partitioning_scheme,
+                    }))
+                },
+            )
         }
         // Conservatively treat any other plan node as a fresh root, since we are
         // not sure of its semantics with respect to duplicates or live columns.
         _ => plan.map_children(|child| {
             let live = LiveColumns::all(child.schema());
-            rewrite_subtree(child, live, false)
+            rewrite_subtree(child, live, false, checks)
         }),
     }
 }
@@ -389,6 +411,7 @@ fn rewrite_single_input<F>(
     input: Arc<LogicalPlan>,
     child_live: LiveColumns,
     duplicate_insensitive: bool,
+    checks: &mut SingleJoinChecks,
     rebuild: F,
 ) -> Result<Transformed<LogicalPlan>>
 where
@@ -398,6 +421,7 @@ where
         Arc::unwrap_or_clone(input),
         child_live,
         duplicate_insensitive,
+        checks,
     )?
     .map_data(|input| rebuild(Arc::new(input)))
 }
@@ -406,6 +430,7 @@ fn rewrite_join(
     join: Join,
     live: &LiveColumns,
     duplicate_insensitive: bool,
+    checks: &mut SingleJoinChecks,
 ) -> Result<Transformed<LogicalPlan>> {
     if join.join_type == JoinType::Inner
         && join.on.is_empty()
@@ -428,11 +453,7 @@ fn rewrite_join(
     // If the conditions are not repeatable, skipping evaluations can change
     // later matches. Removing duplicate input rows can have the same effect.
     // Require repeatable conditions for this join and rewrites of its inputs.
-    let repeatable = join
-        .on
-        .iter()
-        .all(|(left, right)| is_repeatable(left) && is_repeatable(right))
-        && join.filter.iter().all(is_repeatable);
+    let repeatable = join_condition_exprs(&join).all(is_repeatable);
     let duplicate_insensitive = duplicate_insensitive && repeatable;
 
     let rewritten_join_type = match rewritten_join_type(
@@ -440,12 +461,14 @@ fn rewrite_join(
         &visible_left,
         &visible_right,
         duplicate_insensitive,
-    ) {
+        checks,
+    )? {
         JoinRewrite::ReplaceWithLeft => {
             let left = rewrite_subtree(
                 Arc::unwrap_or_clone(join.left),
                 visible_left,
                 duplicate_insensitive,
+                checks,
             )?;
             return Ok(Transformed::yes(left.data));
         }
@@ -454,6 +477,7 @@ fn rewrite_join(
                 Arc::unwrap_or_clone(join.right),
                 visible_right,
                 duplicate_insensitive,
+                checks,
             )?;
             return Ok(Transformed::yes(right.data));
         }
@@ -482,11 +506,13 @@ fn rewrite_join(
         Arc::unwrap_or_clone(join.left),
         left_live,
         left_dup_insensitive,
+        checks,
     )?;
     let right = rewrite_subtree(
         Arc::unwrap_or_clone(join.right),
         right_live,
         right_dup_insensitive,
+        checks,
     )?;
 
     let changed =
@@ -546,7 +572,11 @@ fn child_duplicate_insensitivity(
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             (repeatable, duplicate_insensitive)
         }
-        JoinType::Left | JoinType::Right | JoinType::Full => (false, false),
+        JoinType::Left
+        | JoinType::Right
+        | JoinType::Full
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => (false, false),
     }
 }
 
@@ -569,7 +599,8 @@ fn rewritten_join_type(
     visible_left: &LiveColumns,
     visible_right: &LiveColumns,
     duplicate_insensitive: bool,
-) -> JoinRewrite {
+    checks: &SingleJoinChecks,
+) -> Result<JoinRewrite> {
     // A side is redundant when nothing above the join references its columns
     // and it cannot multiply the other side's rows (the ancestors are
     // duplicate-insensitive, or the side is unique on the join keys).
@@ -581,13 +612,13 @@ fn rewritten_join_type(
                 join.null_equality,
             ));
 
-    // A LEFT JOIN preserves every left row, so with a redundant right side the
-    // join has no observable effect and can be replaced by its left input.
-    // A filter only decides whether a row is matched or null-padded. When
-    // relying on duplicate-insensitivity, the caller has already required
-    // repeatable join conditions.
-    if join.join_type == JoinType::Left && can_remove_right {
-        return JoinRewrite::ReplaceWithLeft;
+    // A LEFT JOIN preserves every left row. Even if the right side cannot
+    // affect the output rows, dropping it can hide a cardinality error.
+    if join.join_type == JoinType::Left
+        && can_remove_right
+        && checks.can_discard_join_input(&join.right, join)?
+    {
+        return Ok(JoinRewrite::ReplaceWithLeft);
     }
     let can_remove_left = visible_left.is_empty()
         && (duplicate_insensitive
@@ -598,22 +629,25 @@ fn rewritten_join_type(
             ));
 
     // Symmetrical rule for RIGHT JOIN removal (same explanation as above for the left-join case)
-    if join.join_type == JoinType::Right && can_remove_left {
-        return JoinRewrite::ReplaceWithRight;
+    if join.join_type == JoinType::Right
+        && can_remove_left
+        && checks.can_discard_join_input(&join.left, join)?
+    {
+        return Ok(JoinRewrite::ReplaceWithRight);
     }
 
     if join.join_type != JoinType::Inner || join.on.is_empty() {
-        return JoinRewrite::Join(join.join_type);
+        return Ok(JoinRewrite::Join(join.join_type));
     }
 
     if can_remove_right {
-        return JoinRewrite::Join(JoinType::LeftSemi);
+        return Ok(JoinRewrite::Join(JoinType::LeftSemi));
     }
     if can_remove_left {
-        return JoinRewrite::Join(JoinType::RightSemi);
+        return Ok(JoinRewrite::Join(JoinType::RightSemi));
     }
 
-    JoinRewrite::Join(JoinType::Inner)
+    Ok(JoinRewrite::Join(JoinType::Inner))
 }
 
 fn add_join_condition_columns(
@@ -638,9 +672,12 @@ fn split_join_output_columns(
 ) -> (LiveColumns, LiveColumns) {
     let left_len = join.left.schema().fields().len();
     match join.join_type {
-        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
-            live.split_at(left_len)
-        }
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Right
+        | JoinType::Full
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => live.split_at(left_len),
         // A semi/anti/mark join outputs only the surviving side's columns, with
         // the same index space, so `live` passes straight through to that side.
         JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {

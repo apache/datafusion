@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use crate::PhysicalOptimizerRule;
 use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
+use crate::utils::SingleJoinChecks;
 
 /// Optimizer that uses available statistics for aggregate functions
 #[derive(Default, Debug)]
@@ -44,13 +45,17 @@ impl PhysicalOptimizerRule for AggregateStatistics {
         self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
     }
 
-    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn optimize_with_context(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if let Some(partial_agg_exec) = take_optimizable(&plan) {
+        let mut checks = SingleJoinChecks::default();
+        plan.transform_down(|plan| {
+            checks.register_cte(&plan)?;
+            let Some(partial_agg_exec) = take_optimizable(&plan) else {
+                return Ok(Transformed::no(plan));
+            };
             let partial_agg_exec = partial_agg_exec
                 .downcast_ref::<AggregateExec>()
                 .expect("take_optimizable() ensures that this is a AggregateExec");
@@ -84,26 +89,18 @@ impl PhysicalOptimizerRule for AggregateStatistics {
             }
 
             // TODO fullres: use statistics even if not all aggr_expr could be resolved
-            if projections.len() == partial_agg_exec.aggr_expr().len() {
-                // input can be entirely removed
-                Ok(Arc::new(ProjectionExec::try_new(
+            if projections.len() == partial_agg_exec.aggr_expr().len()
+                && !checks.in_plan(partial_agg_exec.input())?
+            {
+                Ok(Transformed::yes(Arc::new(ProjectionExec::try_new(
                     projections,
                     Arc::new(PlaceholderRowExec::new(plan.schema())),
-                )?))
+                )?)))
             } else {
-                plan.map_children(|child| {
-                    self.optimize_with_context(child, context)
-                        .map(Transformed::yes)
-                })
-                .data()
+                Ok(Transformed::no(plan))
             }
-        } else {
-            plan.map_children(|child| {
-                self.optimize_with_context(child, context)
-                    .map(Transformed::yes)
-            })
-            .data()
-        }
+        })
+        .data()
     }
 
     fn name(&self) -> &str {

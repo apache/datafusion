@@ -1451,7 +1451,9 @@ impl DataFrame {
     /// See [`join_on`](Self::join_on) for a more concise way to specify the
     /// join condition. Since DataFusion will automatically identify and
     /// optimize equality predicates there is no performance difference between
-    /// this function and `join_on`
+    /// this function and `join_on`. The exception is a single join whose
+    /// condition contains a volatile function or a subquery. It only uses the
+    /// keys passed here to look up rows.
     ///
     /// `left_cols` and `right_cols` are used to form "equijoin" predicates (see
     /// example below), which are then combined with the optional `filter`
@@ -1558,6 +1560,57 @@ impl DataFrame {
     ///     "+---+---+---+----+----+----+",
     /// ];
     /// # assert_batches_sorted_eq!(expected, &join_on.collect().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Single joins
+    ///
+    /// [`JoinType::LeftSingle`] preserves each left row. [`JoinType::RightSingle`]
+    /// preserves each right row. The join pairs each preserved row with the
+    /// only row that satisfies the full condition, or with NULLs if none
+    /// match. A second match raises an execution error.
+    ///
+    /// Both orders below are for the same item. Only the price of 6 meets
+    /// the cap of 8. Neither price meets the cap of 3.
+    ///
+    /// ```
+    /// # use datafusion::arrow::array::record_batch;
+    /// # use datafusion::error::Result;
+    /// # use datafusion::prelude::*;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let ctx = SessionContext::new();
+    /// let orders = ctx.read_batch(record_batch!(
+    ///     ("item", Int32, [1, 1]), ("cap", Int32, [8, 3])
+    /// )?)?;
+    /// let prices = ctx.read_batch(record_batch!(
+    ///     ("sku", Int32, [1, 1]), ("price", Int32, [6, 9])
+    /// )?)?;
+    /// let same_item = col("item").eq(col("sku"));
+    /// let joined = orders.clone().join_on(
+    ///     prices.clone(),
+    ///     JoinType::LeftSingle,
+    ///     [same_item.clone(), col("price").lt_eq(col("cap"))],
+    /// )?;
+    /// datafusion::assert_batches_sorted_eq!(
+    ///     [
+    ///         "+------+-----+-----+-------+",
+    ///         "| item | cap | sku | price |",
+    ///         "+------+-----+-----+-------+",
+    ///         "| 1    | 8   | 1   | 6     |",
+    ///         "| 1    | 3   |     |       |",
+    ///         "+------+-----+-----+-------+",
+    ///     ],
+    ///     &joined.collect().await?
+    /// );
+    ///
+    /// // RightSingle preserves the orders on the right. Removing the cap
+    /// // lets both prices match each order.
+    /// let joined = prices.join_on(orders, JoinType::RightSingle, [same_item])?;
+    /// let error = joined.collect().await.unwrap_err();
+    /// assert!(error.to_string()
+    ///     .contains("Scalar subquery returned more than one row"));
     /// # Ok(())
     /// # }
     /// ```

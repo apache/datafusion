@@ -3,9 +3,14 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::producer::SubstraitProducer;
-use datafusion::common::{JoinConstraint, JoinType, NullEquality, not_impl_err};
+use datafusion::common::alias::AliasGenerator;
+use datafusion::common::{HashMap, JoinConstraint, JoinType, NullEquality, not_impl_err};
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, Join, Operator, lit};
+use datafusion::logical_expr::{
+    Expr, Join, LogicalPlan, LogicalPlanBuilder, Operator, lit, when,
+    wrap_projection_for_join_if_necessary,
+};
+use datafusion::optimizer::utils::is_repeatable;
 use datafusion::prelude::binary_expr;
 use std::sync::Arc;
 use substrait::proto::rel::RelType;
@@ -21,15 +26,20 @@ pub fn from_join(
         JoinConstraint::Using => return not_impl_err!("join constraint: `using`"),
     }
 
+    let condition =
+        to_substrait_join_expr(join.on.clone(), join.null_equality, join.filter.clone());
+    if join.join_type.is_single()
+        && !join.on.is_empty()
+        && condition.as_ref().is_some_and(|expr| !is_repeatable(expr))
+    {
+        return producer.handle_plan(&single_join_with_pair_filter(join)?);
+    }
+
     let left = producer.handle_plan(join.left.as_ref())?;
     let right = producer.handle_plan(join.right.as_ref())?;
     let join_type = to_substrait_jointype(join.join_type);
 
-    let join_expression = match to_substrait_join_expr(
-        join.on.clone(),
-        join.null_equality,
-        join.filter.clone(),
-    ) {
+    let join_expression = match condition {
         Some(expr) => {
             let in_join_schema = Arc::new(join.left.schema().join(join.right.schema())?);
             producer.handle_expr(&expr, &in_join_schema)?
@@ -62,6 +72,56 @@ pub fn from_join(
     }))
 }
 
+/// JoinRel has one pair predicate. Preserve the two evaluation scopes by
+/// computing expression keys on their inputs and evaluating the residual
+/// only for matching keys. A NULL equality must skip the residual too.
+fn single_join_with_pair_filter(join: &Join) -> datafusion::common::Result<LogicalPlan> {
+    let (mut left_keys, mut right_keys): (Vec<_>, Vec<_>) =
+        join.on.iter().cloned().unzip();
+    // Both sides' expression keys share one schema on the wire. Give each
+    // a private name, reusing the same projection for a repeated input key.
+    let names = AliasGenerator::new();
+    let next_name = || loop {
+        let name = names.next("__single_join_key");
+        if !join.schema.has_column_with_unqualified_name(&name) {
+            break name;
+        }
+    };
+    for keys in [&mut left_keys, &mut right_keys] {
+        let mut aliases = HashMap::new();
+        for key in keys {
+            if matches!(key, Expr::Column(_)) {
+                continue;
+            }
+            let name = aliases.entry(key.clone()).or_insert_with(next_name);
+            *key = key.clone().unalias().alias(name.clone());
+        }
+    }
+    let (left, left_keys, project_left) =
+        wrap_projection_for_join_if_necessary(&left_keys, join.left.as_ref().clone())?;
+    let (right, right_keys, project_right) =
+        wrap_projection_for_join_if_necessary(&right_keys, join.right.as_ref().clone())?;
+    let keys = left_keys
+        .into_iter()
+        .zip(right_keys)
+        .map(|(l, r)| (Expr::Column(l), Expr::Column(r)))
+        .collect();
+    let condition =
+        to_substrait_join_expr(keys, join.null_equality, None).ok_or_else(|| {
+            datafusion::common::internal_datafusion_err!("Missing single join keys")
+        })?;
+    let predicate = match &join.filter {
+        Some(filter) => when(condition, filter.clone()).end()?,
+        None => condition,
+    };
+    let mut plan =
+        LogicalPlanBuilder::from(left).join_on(right, join.join_type, [predicate])?;
+    if project_left || project_right {
+        plan = plan.project(join.schema.columns().into_iter().map(Expr::Column))?;
+    }
+    plan.build()
+}
+
 fn to_substrait_join_expr(
     join_on: Vec<(Expr, Expr)>,
     null_equality: NullEquality,
@@ -89,6 +149,8 @@ fn to_substrait_jointype(join_type: JoinType) -> join_rel::JoinType {
         JoinType::LeftSemi => join_rel::JoinType::LeftSemi,
         JoinType::LeftMark => join_rel::JoinType::LeftMark,
         JoinType::RightMark => join_rel::JoinType::RightMark,
+        JoinType::LeftSingle => join_rel::JoinType::LeftSingle,
+        JoinType::RightSingle => join_rel::JoinType::RightSingle,
         JoinType::RightAnti => join_rel::JoinType::RightAnti,
         JoinType::RightSemi => join_rel::JoinType::RightSemi,
     }

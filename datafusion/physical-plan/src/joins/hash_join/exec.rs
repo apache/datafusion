@@ -60,8 +60,9 @@ use crate::{
     common::can_project,
     joins::utils::{
         BuildProbeJoinMetrics, ColumnIndex, JoinFilter, JoinHashMapType,
-        build_join_schema, check_join_is_valid, estimate_join_statistics,
-        need_produce_result_in_final, symmetric_join_output_partitioning,
+        build_join_schema, check_join_is_valid, check_single_join_build,
+        estimate_join_statistics, execute_join_probe, need_produce_result_in_final,
+        symmetric_join_output_partitioning,
     },
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
@@ -244,7 +245,8 @@ fn array_map_key_range(
 /// a prepared build retains this choice when reused with a different config.
 pub(super) enum JoinBuildData {
     Regular(Arc<RegularBuildData>),
-    /// Existence/null-aware joins and regular joins with migration disabled.
+    /// Existence and null-aware joins, plus inner, left, right and full joins
+    /// when migration is disabled.
     Legacy(Arc<LegacyBuildData>),
 }
 
@@ -362,8 +364,7 @@ impl CollectedBuild {
     }
 }
 
-/// Left-side data and mutable bookkeeping for one legacy join execution,
-/// including regular joins when migration is disabled.
+/// Left-side data and mutable bookkeeping for one legacy join execution.
 pub(super) struct JoinLeftData {
     /// The `NOT IN` state of a null-aware join, see [`NotInBuild`].
     not_in: Option<NotInBuild>,
@@ -633,6 +634,8 @@ impl HashJoinExecBuilder {
             preserve_properties,
         } = self;
 
+        check_single_join_build(exec.join_type, exec.left.as_ref())?;
+
         if let Some(prepared) = &exec.prepared_build {
             prepared.validate(&exec)?;
             exec.left_fut = Default::default();
@@ -812,9 +815,16 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
 /// "probe". The build side is the first child, and the probe side is the second
 /// child.
 ///
-/// The two inputs are treated differently and it is VERY important that the
-/// *smaller* input is placed on the build side to minimize the work of creating
-/// the hash table.
+/// Building the hash table on the smaller input usually takes less work.
+/// For a single join, use [`JoinType::RightSingle`] with a bounded build
+/// input. The preserved rows must stay on the probe side regardless of
+/// input size. The probe input can be unbounded.
+///
+/// [`PartitionMode::CollectLeft`] requires one build partition. With
+/// [`PartitionMode::Partitioned`], partition both inputs on corresponding
+/// join keys so each probe row sees all possible matches. For single joins,
+/// both modes check for a second match even when `enable_migration_hash_join`
+/// is disabled.
 ///
 /// ```text
 ///          ┌───────────┐
@@ -1396,6 +1406,34 @@ impl HashJoinExec {
         JoinSide::Right
     }
 
+    /// Maps an output expression to the probe input after accounting for the
+    /// join's projection. Returns `None` for any build or mark column. The
+    /// caller must check that the join preserves the required property.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn map_expr_to_probe(
+        &self,
+        expr: PhysicalExprRef,
+    ) -> Result<Option<PhysicalExprRef>> {
+        let schema = self.right.schema();
+        map_join_columns(expr, |output| {
+            let index = match &self.projection {
+                Some(projection) => *projection.get(output)?,
+                None => output,
+            };
+            let column = self.column_indices.get(index)?;
+            (column.side == Self::probe_side()).then(|| {
+                Arc::new(Column::new(schema.field(column.index).name(), column.index))
+                    as _
+            })
+        })
+    }
+
     /// Return whether the join contains a projection
     pub fn contains_projection(&self) -> bool {
         self.projection.is_some()
@@ -1806,6 +1844,8 @@ impl ExecutionPlan for HashJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        // The join type and children are public and may have changed since planning.
+        check_single_join_build(self.join_type, self.left.as_ref())?;
         let on_left = self
             .on
             .iter()
@@ -1874,6 +1914,9 @@ impl ExecutionPlan for HashJoinExec {
             // Public join fields can change after builder validation.
             prepared.validate(self)?;
             prepared.is_regular()
+        } else if self.join_type == JoinType::RightSingle {
+            // The legacy stream cannot enforce the cardinality check.
+            true
         } else {
             context
                 .session_config()
@@ -1916,7 +1959,13 @@ impl ExecutionPlan for HashJoinExec {
 
         // The probe stream is not polled until build collection and dynamic
         // filter preparation finish.
-        let right_stream = self.right.execute(partition, Arc::clone(&context))?;
+        let right_stream = execute_join_probe(
+            self.right.as_ref(),
+            self.join_type,
+            partition,
+            &context,
+            &self.metrics,
+        )?;
 
         // update column indices to reflect the projection
         let column_indices_after_projection = match self.projection.as_ref() {
@@ -2142,19 +2191,20 @@ impl ExecutionPlan for HashJoinExec {
         config: &ConfigOptions,
     ) -> Result<FilterDescription> {
         // This is the physical-plan equivalent of `push_down_all_join` in
-        // `datafusion/optimizer/src/push_down_filter.rs`. That function uses `lr_is_preserved`
-        // to decide which parent predicates can be pushed past a logical join to its children,
-        // then checks column references to route each predicate to the correct side.
+        // `datafusion/optimizer/src/push_down_filter.rs`. That function uses
+        // `JoinType::post_join_filter_pushdown` to decide which parent predicates can be
+        // pushed past a logical join to its children, then checks column references to
+        // route each predicate to the correct side.
         //
         // We apply the same two-level logic here:
-        // 1. `lr_is_preserved` gates whether a side is eligible at all.
+        // 1. `filter_pushdown_sides` gates whether a side is eligible at all.
         // 2. For each filter, we check that all column references belong to the
         //    target child (using `column_indices` to map output column positions
         //    to join sides). Columns are mapped by position, never by name:
         //    different join sides, or a nested join on one side, can produce
         //    columns with the same name (e.g. nested mark joins both producing
         //    "mark" columns, or several `id` columns).
-        let (left_preserved, right_preserved) = lr_is_preserved(self.join_type);
+        let (push_left, push_right) = filter_pushdown_sides(self.join_type);
 
         // Map each output position to its input position, accounting for the
         // join's projection.
@@ -2186,18 +2236,18 @@ impl ExecutionPlan for HashJoinExec {
         // expressions. This is how a dynamic filter from a join above reaches
         // the scans on both sides of this join, and how a semi join prunes its
         // non-output side. Like the plain column routing, a transfer only
-        // targets a side that `lr_is_preserved` permits.
+        // targets a side that `filter_pushdown_sides` permits.
         let (to_right, to_left) = if Self::supports_key_transfer(self.join_type) {
             self.key_transfer_maps(&column_indices)
         } else {
             Default::default()
         };
-        let describe_child = |preserved: bool,
+        let describe_child = |push: bool,
                               column_mapping: HashMap<usize, usize>,
                               key_map: &KeyTransferMap,
                               child: &Arc<dyn ExecutionPlan>|
          -> Result<ChildFilterDescription> {
-            if !preserved {
+            if !push {
                 return Ok(ChildFilterDescription::all_unsupported(&parent_filters));
             }
             let mut description = ChildFilterDescription::from_child_with_column_mapping(
@@ -2209,10 +2259,9 @@ impl ExecutionPlan for HashJoinExec {
             Ok(description)
         };
 
-        let left_child =
-            describe_child(left_preserved, left_mapping, &to_left, self.left())?;
+        let left_child = describe_child(push_left, left_mapping, &to_left, self.left())?;
         let mut right_child =
-            describe_child(right_preserved, right_mapping, &to_right, self.right())?;
+            describe_child(push_right, right_mapping, &to_right, self.right())?;
 
         // Add dynamic filters in Post phase if enabled. Skip when this join
         // already carries a dynamic filter from a previous pass — the shared
@@ -2939,66 +2988,49 @@ fn transfer_key_filters(
         return Ok(());
     }
     for (filter, pushed) in parent_filters.iter().zip(child.parent_filters.iter_mut()) {
-        if let Some(transferred) = transfer_filter_across_keys(filter, key_map)? {
+        if let Some(transferred) =
+            map_join_columns(Arc::clone(filter), |i| key_map.get(&i).cloned())?
+        {
             *pushed = PushedDownPredicate::supported(transferred);
         }
     }
     Ok(())
 }
 
-/// Rewrites `filter` over the other side's join keys, or returns `None` when
-/// it references a column that is not a transferable key.
-///
-/// A [`DynamicFilterPhysicalExpr`] comes out as a view sharing the original's
-/// state with its key columns remapped, so it keeps tracking the build side.
-fn transfer_filter_across_keys(
-    filter: &Arc<dyn PhysicalExpr>,
-    key_map: &KeyTransferMap,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let mut all_keys = true;
-    let transformed = Arc::clone(filter).transform_down(|expr| {
+/// Rewrites all referenced join output columns or none of them. Dynamic
+/// filters retain their shared state when the expression is rebuilt.
+fn map_join_columns(
+    expr: PhysicalExprRef,
+    input_expr: impl Fn(usize) -> Option<PhysicalExprRef>,
+) -> Result<Option<PhysicalExprRef>> {
+    let mut all_mapped = true;
+    let transformed = expr.transform_down(|expr| {
         let Some(column) = expr.downcast_ref::<Column>() else {
             return Ok(Transformed::no(expr));
         };
-        match key_map.get(&column.index()) {
-            // The replacement is in the other side's input schema, so its
+        match input_expr(column.index()) {
+            // The replacement is in an input's schema, so its
             // columns are not output indices of this join: `Jump` over it.
             // Descending would substitute again whenever the key column's
             // index is also an output index, e.g. `CAST(k@0 AS Int64)` for
             // output column 0, and never terminate.
-            Some(other_key) => Ok(Transformed::new(
-                Arc::clone(other_key),
-                true,
-                TreeNodeRecursion::Jump,
-            )),
+            Some(input) => Ok(Transformed::new(input, true, TreeNodeRecursion::Jump)),
             None => {
-                all_keys = false;
+                all_mapped = false;
                 Ok(Transformed::new(expr, false, TreeNodeRecursion::Stop))
             }
         }
     })?;
-    Ok(all_keys.then_some(transformed.data))
+    Ok(all_mapped.then_some(transformed.data))
 }
 
-/// Determines which sides of a join are "preserved" for filter pushdown.
-///
-/// A preserved side means filters on that side's columns can be safely pushed
-/// below the join. This mostly mirrors the logical optimizer's `lr_is_preserved`;
-/// semi joins additionally allow join-key filters on the non-output side.
-fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
-    match join_type {
-        JoinType::Inner => (true, true),
-        JoinType::Left => (true, false),
-        JoinType::Right => (false, true),
-        JoinType::Full => (false, false),
-        // A semi join emits only matched rows, so pruning either input by a
-        // filter its output satisfies is exact. The non-output side has no
-        // output columns, so the column routing sends it nothing but
-        // column-free filters; key filters reach it through the transfer in
-        // `HashJoinExec::gather_filters_for_pushdown`.
-        JoinType::LeftSemi | JoinType::RightSemi => (true, true),
-        JoinType::LeftAnti | JoinType::LeftMark => (true, false),
-        JoinType::RightAnti | JoinType::RightMark => (false, true),
+/// Semi joins can also send filters to the non-output side by translating
+/// them across equal join keys. Arbitrary output columns cannot move this way.
+fn filter_pushdown_sides(join_type: JoinType) -> (bool, bool) {
+    if HashJoinExec::supports_key_transfer(join_type) {
+        (true, true)
+    } else {
+        join_type.post_join_filter_pushdown()
     }
 }
 
@@ -5918,8 +5950,11 @@ mod tests {
     }
 
     /// A build side without any batch has no rows to fill the hash map from.
+    #[rstest]
     #[tokio::test]
-    async fn join_build_side_without_batches() -> Result<()> {
+    async fn join_build_side_without_batches(
+        #[values(JoinType::Right, JoinType::RightSingle)] join_type: JoinType,
+    ) -> Result<()> {
         let task_ctx = prepare_task_ctx(8192, false);
         let schema =
             build_table_i32(("a1", &vec![]), ("b1", &vec![]), ("c1", &vec![])).schema();
@@ -5938,21 +5973,23 @@ mod tests {
             left,
             right,
             on,
-            &JoinType::Right,
+            &join_type,
             NullEquality::NullEqualsNothing,
             task_ctx,
         )
         .await?;
 
         assert_eq!(columns, vec!["a1", "b1", "c1", "a2", "b1", "c2"]);
-        assert_snapshot!(batches_to_string(&batches), @r"
-        +----+----+----+----+----+----+
-        | a1 | b1 | c1 | a2 | b1 | c2 |
-        +----+----+----+----+----+----+
-        |    |    |    | 10 | 1  | 70 |
-        |    |    |    | 20 | 2  | 80 |
-        +----+----+----+----+----+----+
-        ");
+        allow_duplicates! {
+            assert_snapshot!(batches_to_string(&batches), @r"
+            +----+----+----+----+----+----+
+            | a1 | b1 | c1 | a2 | b1 | c2 |
+            +----+----+----+----+----+----+
+            |    |    |    | 10 | 1  | 70 |
+            |    |    |    | 20 | 2  | 80 |
+            +----+----+----+----+----+----+
+            ");
+        }
         assert_phj_used(&metrics, false);
 
         Ok(())
@@ -6671,6 +6708,163 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn single_join_preserves_probe_dictionaries() -> Result<()> {
+        let probe = crate::joins::test_utils::independent_dictionaries()?;
+        let schema = probe[0].schema();
+        let probe = TestMemoryExec::try_new_exec(&[probe], schema, None)?;
+        let build =
+            build_table_two_cols(("id", &vec![Some(1)]), ("price", &vec![Some(7)]));
+        let join = HashJoinExecBuilder::new(
+            build,
+            probe,
+            vec![(
+                Arc::new(Column::new("id", 0)),
+                Arc::new(Column::new("x", 0)),
+            )],
+            JoinType::RightSingle,
+        )
+        .with_partition_mode(PartitionMode::CollectLeft)
+        .build()?;
+        let batches =
+            common::collect(join.execute(0, prepare_task_ctx(8192, false))?).await?;
+        let mut row = 0;
+        for batch in batches {
+            let labels = arrow::compute::cast(batch.column(3), &DataType::Utf8View)?;
+            for label in labels.as_string_view() {
+                assert_eq!(label, Some(if row % 2 == 0 { "even" } else { "odd" }));
+                row += 1;
+            }
+        }
+        assert_eq!(row, 129);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn single_join_checks_filtered_matches_per_probe_row(
+        #[values(true, false)] perfect_hash: bool,
+    ) -> Result<()> {
+        let build = build_table(
+            ("price", &vec![10, 20]),
+            ("key", &vec![1, 1]),
+            ("end", &vec![3, 7]),
+        );
+        let probe = build_table(
+            ("id", &vec![1, 2, 3, 4]),
+            ("key", &vec![1, 1, 2, 1]),
+            ("start", &vec![3, 7, 0, 4]),
+        );
+        let key = Arc::new(Column::new("key", 1));
+        let join = HashJoinExecBuilder::new(
+            build,
+            probe,
+            vec![(Arc::clone(&key) as _, key)],
+            JoinType::RightSingle,
+        )
+        .with_partition_mode(PartitionMode::CollectLeft)
+        .with_filter(Some(prepare_join_filter()))
+        .with_projection(Some(vec![3, 0]))
+        .build()?;
+
+        let batches =
+            common::collect(join.execute(0, prepare_task_ctx(1, perfect_hash))?).await?;
+        assert_batches_eq!(
+            [
+                "+----+-------+",
+                "| id | price |",
+                "+----+-------+",
+                "| 1  | 20    |",
+                "| 2  |       |",
+                "| 3  |       |",
+                "| 4  | 20    |",
+                "+----+-------+",
+            ],
+            &batches
+        );
+        assert_phj_used(&join.metrics().unwrap(), perfect_hash);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn single_join_rejects_duplicate_before_fetch(
+        #[values(true, false)] enable_migration: bool,
+        #[values(true, false)] with_filter: bool,
+        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
+        partition_mode: PartitionMode,
+    ) -> Result<()> {
+        let build = build_table(
+            ("price", &vec![10, 10, 10]),
+            ("key", &vec![1, 1, 1]),
+            ("end", &vec![7, 1, 7]),
+        );
+        let probe = build_table(("id", &vec![1]), ("key", &vec![1]), ("start", &vec![3]));
+        let key = Arc::new(Column::new("key", 1));
+        let join = HashJoinExecBuilder::new(
+            build,
+            probe,
+            vec![(Arc::clone(&key) as _, key)],
+            JoinType::RightSingle,
+        )
+        .with_partition_mode(partition_mode)
+        .with_filter(with_filter.then(prepare_join_filter))
+        .with_fetch(Some(1))
+        .build()?;
+        let mut config = SessionConfig::new().with_batch_size(1);
+        config.options_mut().execution.enable_migration_hash_join = enable_migration;
+        let ctx = Arc::new(TaskContext::default().with_session_config(config));
+        let mut stream = join.execute(0, ctx)?;
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_contains!(
+            error.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn single_join_ignores_unprobed_duplicates(
+        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
+        partition_mode: PartitionMode,
+    ) -> Result<()> {
+        let build = build_table_two_cols(
+            ("key", &vec![Some(1), Some(1), None]),
+            ("price", &vec![Some(10), Some(20), Some(30)]),
+        );
+        let probe = build_table_two_cols(
+            ("id", &vec![Some(1), Some(2), Some(3)]),
+            ("key", &vec![None, Some(2), None]),
+        );
+        let (_, batches, _) = join_collect_with_partition_mode(
+            build,
+            probe,
+            vec![(
+                Arc::new(Column::new("key", 0)),
+                Arc::new(Column::new("key", 1)),
+            )],
+            &JoinType::RightSingle,
+            partition_mode,
+            NullEquality::NullEqualsNull,
+            prepare_task_ctx(2, false),
+        )
+        .await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-----+-------+----+-----+",
+                "| key | price | id | key |",
+                "+-----+-------+----+-----+",
+                "|     | 30    | 1  |     |",
+                "|     |       | 2  | 2   |",
+                "|     | 30    | 3  |     |",
+                "+-----+-------+----+-----+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
     /// Under NullEqualsNothing, NULL join keys are not inserted into the hash
     /// map, so a build side whose keys are all NULL produces an empty map even
     /// though it contains rows. Join types that emit unmatched build rows must
@@ -6698,6 +6892,7 @@ mod tests {
             JoinType::Inner,
             JoinType::Left,
             JoinType::Right,
+            JoinType::RightSingle,
             JoinType::Full,
             JoinType::LeftSemi,
             JoinType::LeftAnti,
@@ -6740,7 +6935,7 @@ mod tests {
                     let num_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                     assert_eq!(num_rows, 0, "unexpected rows for {join_type}");
                 }
-                JoinType::Left => {
+                JoinType::Left | JoinType::LeftSingle => {
                     allow_duplicates! {
                         assert_snapshot!(batches_to_sort_string(&batches), @r"
                         +----+----+----+----+
@@ -6752,7 +6947,7 @@ mod tests {
                         ");
                     }
                 }
-                JoinType::Right => {
+                JoinType::Right | JoinType::RightSingle => {
                     allow_duplicates! {
                         assert_snapshot!(batches_to_sort_string(&batches), @r"
                         +----+----+----+----+
@@ -12729,17 +12924,18 @@ mod tests {
     }
 
     #[test]
-    fn test_lr_is_preserved() {
-        assert_eq!(lr_is_preserved(JoinType::Inner), (true, true));
-        assert_eq!(lr_is_preserved(JoinType::Left), (true, false));
-        assert_eq!(lr_is_preserved(JoinType::Right), (false, true));
-        assert_eq!(lr_is_preserved(JoinType::Full), (false, false));
-        assert_eq!(lr_is_preserved(JoinType::LeftSemi), (true, true));
-        assert_eq!(lr_is_preserved(JoinType::LeftAnti), (true, false));
-        assert_eq!(lr_is_preserved(JoinType::LeftMark), (true, false));
-        assert_eq!(lr_is_preserved(JoinType::RightSemi), (true, true));
-        assert_eq!(lr_is_preserved(JoinType::RightAnti), (false, true));
-        assert_eq!(lr_is_preserved(JoinType::RightMark), (false, true));
+    fn test_filter_pushdown_sides() {
+        assert_eq!(filter_pushdown_sides(JoinType::Inner), (true, true));
+        assert_eq!(filter_pushdown_sides(JoinType::Left), (true, false));
+        assert_eq!(filter_pushdown_sides(JoinType::Right), (false, true));
+        assert_eq!(filter_pushdown_sides(JoinType::Full), (false, false));
+        assert_eq!(filter_pushdown_sides(JoinType::LeftSemi), (true, true));
+        assert_eq!(filter_pushdown_sides(JoinType::LeftAnti), (true, false));
+        assert_eq!(filter_pushdown_sides(JoinType::LeftMark), (true, false));
+        assert_eq!(filter_pushdown_sides(JoinType::RightSemi), (true, true));
+        assert_eq!(filter_pushdown_sides(JoinType::RightAnti), (false, true));
+        assert_eq!(filter_pushdown_sides(JoinType::RightMark), (false, true));
+        assert_eq!(filter_pushdown_sides(JoinType::RightSingle), (false, false));
     }
 
     #[test]
@@ -13111,6 +13307,34 @@ mod tests {
         )
         .with_partition_mode(PartitionMode::Partitioned)
         .build()
+    }
+
+    #[tokio::test]
+    async fn single_join_requires_a_complete_build() -> Result<()> {
+        let (left, right) = fallback_inputs()?;
+        let join = fallback_join(left, right, JoinType::RightSingle)?;
+        let error = common::collect(join.execute(0, fallback_context(Some(4096)))?)
+            .await
+            .unwrap_err();
+        assert_contains!(error.to_string(), "Resources exhausted");
+        let error = join.swap_inputs(PartitionMode::CollectLeft).unwrap_err();
+        assert_contains!(error.to_string(), "RightSingle");
+        let unbounded = Arc::new(crate::streaming::StreamingTableExec::try_new(
+            join.left().schema(),
+            vec![Arc::new(crate::test::TestPartitionStream {
+                schema: join.left().schema(),
+                batches: vec![],
+            })],
+            None,
+            [],
+            true,
+            None,
+        )?);
+        let error =
+            fallback_join(unbounded, Arc::clone(join.right()), JoinType::RightSingle)
+                .unwrap_err();
+        assert_contains!(error.to_string(), "bounded build");
+        Ok(())
     }
 
     #[tokio::test]

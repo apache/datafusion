@@ -4,12 +4,17 @@
 
 use std::sync::Arc;
 
-use datafusion_common::Result;
+use datafusion_common::tree_node::TreeNode;
+use datafusion_common::{HashSet, Result};
 use datafusion_physical_expr::{
     AcrossPartitions, Distribution, LexOrdering, LexRequirement,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::materialized_cte::{
+    MaterializedCteExec, MaterializedCteScanExec,
+};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -17,6 +22,40 @@ use datafusion_physical_plan::tree_node::PlanContext;
 use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+
+/// Finds single joins a rewrite must still run, including those behind a
+/// materialized CTE scan. Holds the CTEs seen so far whose bodies contain one.
+#[derive(Default)]
+pub(crate) struct SingleJoinChecks {
+    ctes: HashSet<u64>,
+}
+
+impl SingleJoinChecks {
+    // A scan is a leaf. Remember which bodies require a check before
+    // visiting the continuation, including those that scan an earlier CTE.
+    pub(crate) fn register_cte(&mut self, plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+        if let Some(cte) = plan.downcast_ref::<MaterializedCteExec>()
+            && self.in_plan(cte.body())?
+        {
+            self.ctes.insert(cte.buffer().id());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn in_plan(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+        plan.exists(|node| {
+            Ok(node
+                .downcast_ref::<HashJoinExec>()
+                .is_some_and(|join| join.join_type().is_single())
+                || node
+                    .downcast_ref::<NestedLoopJoinExec>()
+                    .is_some_and(|join| join.join_type().is_single())
+                || node
+                    .downcast_ref::<MaterializedCteScanExec>()
+                    .is_some_and(|scan| self.ctes.contains(&scan.id())))
+        })
+    }
+}
 
 /// Builds the ordering of a sort placed above `plan` from `sort_requirements`,
 /// leaving out the requirements whose expression is constant in `plan`'s

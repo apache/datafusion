@@ -15,12 +15,13 @@ use std::task::{Context, Poll};
 
 use crate::metrics::{
     self, BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
-    MetricType,
+    MetricType, SplitMetrics,
 };
 use crate::projection::{ProjectionExec, ProjectionExpr};
+use crate::stream::BatchSplitStream;
 use crate::{
     ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    RangePartitioning, Statistics,
+    RangePartitioning, SendableRecordBatchStream, Statistics,
 };
 // compatibility
 pub use super::join_filter::JoinFilter;
@@ -62,8 +63,9 @@ use datafusion_common::stats::Precision;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, SharedResult,
-    internal_datafusion_err, internal_err, not_impl_err, plan_err,
+    exec_datafusion_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
+use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
 use datafusion_expr::interval_arithmetic::{Interval, comparison_selectivity};
 use datafusion_physical_expr::expressions::{BinaryExpr, Column};
@@ -176,15 +178,14 @@ pub fn calculate_join_output_ordering(
             let Some(right_ordering) = right_ordering else {
                 return Ok(None);
             };
-            match join_type {
-                JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
-                    add_offset_to_physical_sort_exprs(
-                        right_ordering.clone(),
-                        left_columns_len as _,
-                    )
-                    .map(LexOrdering::new)
-                }
-                _ => Ok(Some(right_ordering.clone())),
+            if join_type.outputs_both_sides() {
+                add_offset_to_physical_sort_exprs(
+                    right_ordering.clone(),
+                    left_columns_len as _,
+                )
+                .map(LexOrdering::new)
+            } else {
+                Ok(Some(right_ordering.clone()))
             }
         }
         // Doesn't maintain ordering, output ordering is None.
@@ -208,9 +209,9 @@ pub struct ColumnIndex {
 fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> Field {
     let force_nullable = match join_type {
         JoinType::Inner => false,
-        JoinType::Left => !is_left, // right input is padded with nulls
-        JoinType::Right => is_left, // left input is padded with nulls
-        JoinType::Full => true,     // both inputs can be padded with nulls
+        JoinType::Left | JoinType::LeftSingle => !is_left,
+        JoinType::Right | JoinType::RightSingle => is_left,
+        JoinType::Full => true, // both inputs can be padded with nulls
         JoinType::LeftSemi => false, // doesn't introduce nulls
         JoinType::RightSemi => false, // doesn't introduce nulls
         JoinType::LeftAnti => false, // doesn't introduce nulls (or can it??)
@@ -269,7 +270,12 @@ pub fn build_join_schema(
     };
 
     let (fields, column_indices): (SchemaBuilder, Vec<ColumnIndex>) = match join_type {
-        JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Full
+        | JoinType::Right
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => {
             // left then right
             left_fields().chain(right_fields()).unzip()
         }
@@ -301,6 +307,7 @@ pub fn build_join_schema(
 
     let (schema1, schema2) = match join_type {
         JoinType::Right
+        | JoinType::RightSingle
         | JoinType::RightSemi
         | JoinType::RightAnti
         | JoinType::RightMark => (left, right),
@@ -406,17 +413,17 @@ struct PartialJoinStatistics {
 ///   counts are scaled to the output rows, NULL-padded rows of an outer join add
 ///   NULLs, and join keys under `NullEqualsNothing` keep only the NULLs of unmatched
 ///   rows. For semi/anti joins, the preserved side's statistics are normalized as
-///   subset estimates.
+///   subset estimates. Single joins use the preserved input's row count as an
+///   estimate and leave column statistics unknown.
 /// - **Byte size**: For semi/anti joins, sums normalized column byte-size estimates
 ///   when every output column has one. Other join types return `Precision::Absent`
 ///   because join output size is difficult to estimate without knowing the actual data.
 ///
 /// # The `on` Parameter
 ///
-/// The `on` parameter represents equijoin keys (e.g., `t1.id = t2.id`). When `on` is
-/// empty (as in NestedLoopJoinExec which handles non-equijoin predicates), the
-/// cardinality estimation cannot compute selectivity from join keys, and this function
-/// returns unknown statistics (`num_rows: Precision::Absent`).
+/// The `on` parameter represents equijoin keys (e.g., `t1.id = t2.id`). Without
+/// keys, the estimator cannot compute join selectivity. Semi, anti, mark and
+/// single joins fall back to the preserved input's row count.
 ///
 /// # Limitations
 ///
@@ -794,6 +801,20 @@ fn estimate_join_cardinality(
             })
         }
 
+        JoinType::LeftSingle | JoinType::RightSingle => {
+            let rows = if *join_type == JoinType::LeftSingle {
+                left_stats.num_rows
+            } else {
+                right_stats.num_rows
+            };
+            let width =
+                left_stats.column_statistics.len() + right_stats.column_statistics.len();
+            Some(PartialJoinStatistics {
+                num_rows: *rows.get_value()?,
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![ColumnStatistics::new_unknown(); width],
+            })
+        }
         JoinType::LeftMark => {
             let num_rows = *left_stats.num_rows.get_value()?;
             let mut column_statistics = left_stats.column_statistics;
@@ -1734,6 +1755,90 @@ pub(crate) fn build_batch_empty_build_side(
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
+/// Each preserved row must see every possible match in one probe partition.
+pub(super) fn check_single_join_build(
+    join_type: JoinType,
+    build: &dyn ExecutionPlan,
+) -> Result<()> {
+    match join_type {
+        JoinType::LeftSingle => plan_err!(
+            "LeftSingle requires swapping the inputs and using RightSingle to preserve probe rows"
+        ),
+        JoinType::RightSingle if build.boundedness().is_unbounded() => {
+            plan_err!("RightSingle requires a bounded build input")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Both single-join operators finish checking a probe batch before yielding it. Bound
+/// that work even when a source provides one oversized batch.
+pub(super) fn execute_join_probe(
+    probe: &dyn ExecutionPlan,
+    join_type: JoinType,
+    partition: usize,
+    context: &Arc<TaskContext>,
+    metrics: &ExecutionPlanMetricsSet,
+) -> Result<SendableRecordBatchStream> {
+    let stream = probe.execute(partition, Arc::clone(context))?;
+    if join_type.is_single() {
+        Ok(Box::pin(BatchSplitStream::new(
+            stream,
+            context.session_config().batch_size(),
+            SplitMetrics::new(metrics, partition),
+        )))
+    } else {
+        Ok(stream)
+    }
+}
+
+pub(super) fn has_dictionary(schema: &Schema) -> bool {
+    schema
+        .flattened_fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Dictionary(..)))
+}
+
+/// One nullable build index per probe row. A repeated build key alone says
+/// nothing about how many rows satisfy the full predicate for a given probe.
+pub(super) struct SingleJoinMatches {
+    build_rows: Vec<u64>,
+    matched: BooleanBufferBuilder,
+}
+
+impl SingleJoinMatches {
+    pub(super) fn new(probe_rows: usize) -> Self {
+        let mut matched = BooleanBufferBuilder::new(probe_rows);
+        matched.advance(probe_rows);
+        Self {
+            build_rows: vec![0; probe_rows],
+            matched,
+        }
+    }
+
+    // The same text as `execute_scalar_subquery`, so that a subquery planned as a
+    // single join would fail the same way.
+    pub(super) fn multiple_matches_error() -> DataFusionError {
+        exec_datafusion_err!("Scalar subquery returned more than one row")
+    }
+
+    pub(super) fn record(&mut self, probe_row: usize, build_row: u64) -> Result<()> {
+        if self.matched.get_bit(probe_row) {
+            return Err(Self::multiple_matches_error());
+        }
+        self.matched.set_bit(probe_row, true);
+        self.build_rows[probe_row] = build_row;
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> UInt64Array {
+        UInt64Array::new(
+            self.build_rows.into(),
+            Some(NullBuffer::new(self.matched.finish())),
+        )
+    }
+}
+
 /// The input is the matched indices for left and right and
 /// adjust the indices according to the join type
 pub(crate) fn adjust_indices_by_join_type(
@@ -1791,6 +1896,9 @@ pub(crate) fn adjust_indices_by_join_type(
                 UInt64Array::from_iter_values(vec![]),
                 UInt32Array::from_iter_values(vec![]),
             ))
+        }
+        JoinType::LeftSingle | JoinType::RightSingle => {
+            internal_err!("Single joins must check all matches before emitting a row")
         }
     }
 }
@@ -2235,13 +2343,15 @@ pub(crate) fn symmetric_join_output_partitioning(
     let left_partitioning = left.output_partitioning();
     let right_partitioning = right.output_partitioning();
     let result = match join_type {
-        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
-            left_partitioning.clone()
-        }
+        JoinType::Left
+        | JoinType::LeftSingle
+        | JoinType::LeftSemi
+        | JoinType::LeftAnti
+        | JoinType::LeftMark => left_partitioning.clone(),
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             right_partitioning.clone()
         }
-        JoinType::Inner | JoinType::Right => {
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
             adjust_right_output_partitioning(right_partitioning, left_columns_len)?
         }
         JoinType::Full => {
@@ -2272,14 +2382,17 @@ pub(crate) fn asymmetric_join_output_partitioning(
     join_type: &JoinType,
 ) -> Result<Partitioning> {
     let result = match join_type {
-        JoinType::Inner | JoinType::Right => adjust_right_output_partitioning(
-            right.output_partitioning(),
-            left.schema().fields().len(),
-        )?,
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
+            adjust_right_output_partitioning(
+                right.output_partitioning(),
+                left.schema().fields().len(),
+            )?
+        }
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             right.output_partitioning().clone()
         }
         JoinType::Left
+        | JoinType::LeftSingle
         | JoinType::LeftSemi
         | JoinType::LeftAnti
         | JoinType::Full
@@ -3055,6 +3168,65 @@ mod tests {
     use crate::joins::join_hash_map::ProbeOffset::AtRow;
     use rstest::rstest;
 
+    #[rstest]
+    #[tokio::test]
+    async fn single_join_bounds_probe_work(
+        #[values(false, true)] hash: bool,
+    ) -> Result<()> {
+        use crate::joins::{HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode};
+        use crate::test::TestMemoryExec;
+        use arrow::array::record_batch;
+        use datafusion_execution::{TaskContext, config::SessionConfig};
+        use futures::TryStreamExt;
+
+        let build = record_batch!(("id", Int32, [1]))?;
+        let probe = record_batch!(("key", Int32, [1, 1, 1, 1, 1, 1]))?;
+        let left =
+            TestMemoryExec::try_new_exec(&[vec![build.clone()]], build.schema(), None)?;
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![probe.clone()]], probe.schema(), None)?;
+        let join: Arc<dyn ExecutionPlan> = if hash {
+            Arc::new(
+                HashJoinExecBuilder::new(
+                    left,
+                    right,
+                    vec![(
+                        Arc::new(Column::new("id", 0)),
+                        Arc::new(Column::new("key", 0)),
+                    )],
+                    JoinType::RightSingle,
+                )
+                .with_partition_mode(PartitionMode::CollectLeft)
+                .build()?,
+            )
+        } else {
+            Arc::new(NestedLoopJoinExec::try_new(
+                left,
+                right,
+                None,
+                &JoinType::RightSingle,
+                None,
+            )?)
+        };
+        let config = SessionConfig::new().with_batch_size(2);
+        let mut stream = join.execute(
+            0,
+            Arc::new(TaskContext::default().with_session_config(config)),
+        )?;
+        let first = stream.try_next().await?.unwrap();
+        // Slicing a full materialized result into small batches is still eager.
+        let seen = join
+            .metrics()
+            .unwrap()
+            .sum_by_name("input_rows")
+            .unwrap()
+            .as_usize();
+        assert_eq!((first.num_rows(), seen), (2, 2));
+        let rest = crate::common::collect(stream).await?;
+        assert_eq!(rest.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        Ok(())
+    }
+
     fn assert_u32_values(array: &UInt32Array, expected: &[u32]) {
         assert_eq!(array.values().as_ref(), expected);
     }
@@ -3467,11 +3639,13 @@ mod tests {
             (&a_nulls, &b_nulls, JoinType::Inner, &a_nulls, &b_nulls),
             // right input of a `LEFT` join can be null, regardless of input nullness
             (&a, &b, JoinType::Left, &a, &b_nulls),
+            (&a, &b, JoinType::LeftSingle, &a, &b_nulls),
             (&a, &b_nulls, JoinType::Left, &a, &b_nulls),
             (&a_nulls, &b, JoinType::Left, &a_nulls, &b_nulls),
             (&a_nulls, &b_nulls, JoinType::Left, &a_nulls, &b_nulls),
             // left input of a `RIGHT` join can be null, regardless of input nullness
             (&a, &b, JoinType::Right, &a_nulls, &b),
+            (&a, &b, JoinType::RightSingle, &a_nulls, &b),
             (&a, &b_nulls, JoinType::Right, &a_nulls, &b_nulls),
             (&a_nulls, &b, JoinType::Right, &a_nulls, &b),
             (&a_nulls, &b_nulls, JoinType::Right, &a_nulls, &b_nulls),
@@ -3771,6 +3945,8 @@ mod tests {
             JoinType::RightAnti,
             JoinType::LeftMark,
             JoinType::RightMark,
+            JoinType::LeftSingle,
+            JoinType::RightSingle,
         ];
         for join_type in join_types {
             let left_schema = Schema::new(vec![
@@ -5578,8 +5754,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_calculate_join_output_ordering() -> Result<()> {
+    #[rstest::rstest]
+    fn test_calculate_join_output_ordering(
+        #[values(JoinType::Inner, JoinType::LeftSingle, JoinType::RightSingle)]
+        join_type: JoinType,
+    ) -> Result<()> {
         let left_ordering = LexOrdering::new(vec![
             PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
             PhysicalSortExpr::new_default(Arc::new(Column::new("c", 2))),
@@ -5589,7 +5768,6 @@ mod tests {
             PhysicalSortExpr::new_default(Arc::new(Column::new("z", 2))),
             PhysicalSortExpr::new_default(Arc::new(Column::new("y", 1))),
         ]);
-        let join_type = JoinType::Inner;
         let left_columns_len = 5;
         let maintains_input_orders = [[true, false], [false, true]];
         let probe_sides = [Some(JoinSide::Left), Some(JoinSide::Right)];

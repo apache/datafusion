@@ -13,6 +13,7 @@ use datafusion::logical_expr::utils::{
 use datafusion::logical_expr::{
     BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator,
 };
+use datafusion::optimizer::utils::is_repeatable;
 
 use substrait::proto::{JoinRel, join_rel};
 
@@ -51,12 +52,15 @@ pub async fn from_join_rel(
                 .await?;
             // Extract equality comparisons across inputs as join keys. Same-input
             // comparisons must remain filters, including on the preserved side of an outer join.
-            let (join_ons, null_equality, join_filter) =
+            let (join_ons, null_equality, join_filter) = if join_type.is_single() {
+                split_single_join_predicate(on, left.schema(), right.schema())?
+            } else {
                 split_eq_and_noneq_join_predicate_with_nulls_equality(
                     on,
                     left.schema(),
                     right.schema(),
-                )?;
+                )?
+            };
             let (left_cols, right_cols): (Vec<_>, Vec<_>) =
                 itertools::multiunzip(join_ons);
             left.join_detailed(
@@ -83,6 +87,45 @@ pub async fn from_join_rel(
 }
 
 type JoinPredicateParts = (Vec<(Column, Column)>, NullEquality, Option<Expr>);
+
+/// In `CASE WHEN keys THEN filter END` only matching pairs evaluate the
+/// filter. A conjunction lacks that guarantee, since an unknown equality
+/// can still require evaluating the next conjunct.
+fn split_single_join_predicate(
+    predicate: Expr,
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
+) -> datafusion::common::Result<JoinPredicateParts> {
+    if let Expr::Case(case) = &predicate
+        && case.expr.is_none()
+        && case.else_expr.is_none()
+        && let [(guard, filter)] = case.when_then_expr.as_slice()
+        && let (keys, null_equality, None) =
+            split_eq_and_noneq_join_predicate_with_nulls_equality(
+                guard.as_ref().clone(),
+                left_schema,
+                right_schema,
+            )?
+    {
+        // A projected key can hide a volatile expression. Keep a repeatable
+        // filter tied to both inputs so it cannot move ahead of that key.
+        // The optimizer already prevents moving a non-repeatable filter.
+        let residual = if is_repeatable(filter) {
+            predicate
+        } else {
+            filter.as_ref().clone()
+        };
+        return Ok((keys, null_equality, Some(residual)));
+    }
+    if !is_repeatable(&predicate) {
+        return Ok((vec![], NullEquality::NullEqualsNothing, Some(predicate)));
+    }
+    split_eq_and_noneq_join_predicate_with_nulls_equality(
+        predicate,
+        left_schema,
+        right_schema,
+    )
+}
 
 fn split_eq_and_noneq_join_predicate_with_nulls_equality(
     filter: Expr,
@@ -165,6 +208,8 @@ fn from_substrait_jointype(join_type: i32) -> datafusion::common::Result<JoinTyp
             join_rel::JoinType::LeftSemi => Ok(JoinType::LeftSemi),
             join_rel::JoinType::LeftMark => Ok(JoinType::LeftMark),
             join_rel::JoinType::RightMark => Ok(JoinType::RightMark),
+            join_rel::JoinType::LeftSingle => Ok(JoinType::LeftSingle),
+            join_rel::JoinType::RightSingle => Ok(JoinType::RightSingle),
             join_rel::JoinType::RightAnti => Ok(JoinType::RightAnti),
             join_rel::JoinType::RightSemi => Ok(JoinType::RightSemi),
             _ => plan_err!("unsupported join type {substrait_join_type:?}"),

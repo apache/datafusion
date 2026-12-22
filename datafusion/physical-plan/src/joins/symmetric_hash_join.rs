@@ -197,7 +197,8 @@ impl SymmetricHashJoinExec {
     /// This function errors when:
     /// - It is not possible to join the left and right sides on keys `on`, or
     /// - It fails to construct `SortedFilterExpr`s, or
-    /// - It fails to create the [ExprIntervalGraph].
+    /// - It fails to create the [ExprIntervalGraph], or
+    /// - The join is a single join, which requires a complete build input.
     #[expect(clippy::too_many_arguments)]
     pub fn try_new(
         left: Arc<dyn ExecutionPlan>,
@@ -210,6 +211,10 @@ impl SymmetricHashJoinExec {
         right_sort_exprs: Option<LexOrdering>,
         mode: StreamJoinPartitionMode,
     ) -> Result<Self> {
+        if join_type.is_single() {
+            return plan_err!("SymmetricHashJoinExec does not support {join_type}");
+        }
+
         let left_schema = left.schema();
         let right_schema = right.schema();
 
@@ -698,18 +703,7 @@ impl ExecutionPlan for SymmetricHashJoinExec {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let join_type = match join_type {
-            JoinType::Inner => protobuf::JoinType::Inner,
-            JoinType::Left => protobuf::JoinType::Left,
-            JoinType::Right => protobuf::JoinType::Right,
-            JoinType::Full => protobuf::JoinType::Full,
-            JoinType::LeftSemi => protobuf::JoinType::Leftsemi,
-            JoinType::RightSemi => protobuf::JoinType::Rightsemi,
-            JoinType::LeftAnti => protobuf::JoinType::Leftanti,
-            JoinType::RightAnti => protobuf::JoinType::Rightanti,
-            JoinType::LeftMark => protobuf::JoinType::Leftmark,
-            JoinType::RightMark => protobuf::JoinType::Rightmark,
-        };
+        let join_type = crate::joins::proto::join_type_to_proto(*join_type);
         let null_equality = match null_equality {
             NullEquality::NullEqualsNothing => protobuf::NullEquality::NullEqualsNothing,
             NullEquality::NullEqualsNull => protobuf::NullEquality::NullEqualsNull,
@@ -841,22 +835,10 @@ impl SymmetricHashJoinExec {
             })
             .collect::<Result<JoinOn>>()?;
 
-        let join_type = match protobuf::JoinType::try_from(*join_type).map_err(|_| {
-            internal_datafusion_err!(
-                "SymmetricHashJoinExec: unknown JoinType {join_type}"
-            )
-        })? {
-            protobuf::JoinType::Inner => JoinType::Inner,
-            protobuf::JoinType::Left => JoinType::Left,
-            protobuf::JoinType::Right => JoinType::Right,
-            protobuf::JoinType::Full => JoinType::Full,
-            protobuf::JoinType::Leftsemi => JoinType::LeftSemi,
-            protobuf::JoinType::Rightsemi => JoinType::RightSemi,
-            protobuf::JoinType::Leftanti => JoinType::LeftAnti,
-            protobuf::JoinType::Rightanti => JoinType::RightAnti,
-            protobuf::JoinType::Leftmark => JoinType::LeftMark,
-            protobuf::JoinType::Rightmark => JoinType::RightMark,
-        };
+        let join_type = crate::joins::proto::join_type_from_proto(
+            *join_type,
+            "SymmetricHashJoinExec",
+        )?;
         let null_equality = match protobuf::NullEquality::try_from(*null_equality)
             .map_err(|_| {
                 internal_datafusion_err!(

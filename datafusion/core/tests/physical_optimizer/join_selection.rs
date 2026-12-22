@@ -45,6 +45,7 @@ use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::utils::JoinFilter;
 use datafusion_physical_plan::joins::{
     CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+    StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::operator_statistics::{
     ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
@@ -462,6 +463,67 @@ async fn test_join_with_swap_semi() {
         );
         assert_eq!(original_schema, swapped_join.schema());
     }
+}
+
+#[test]
+fn single_join_rejects_two_unbounded_inputs() -> Result<()> {
+    let batch = record_batch!(("id", Int32, [1]))?;
+    let stream = || -> Arc<dyn ExecutionPlan> {
+        Arc::new(UnboundedExec::new(None, batch.clone(), 2))
+    };
+    let key = col("id", &batch.schema())?;
+    let on = vec![(Arc::clone(&key), key)];
+
+    // Hash joins reject an unbounded build before JoinSelection can convert
+    // them to symmetric joins. The latter can also be constructed directly.
+    let err =
+        HashJoinExecBuilder::new(stream(), stream(), on.clone(), JoinType::RightSingle)
+            .build()
+            .unwrap_err();
+    datafusion_common::assert_contains!(err.to_string(), "bounded build");
+    for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+        let err = SymmetricHashJoinExec::try_new(
+            stream(),
+            stream(),
+            on.clone(),
+            None,
+            &join_type,
+            NullEquality::NullEqualsNothing,
+            None,
+            None,
+            StreamJoinPartitionMode::Partitioned,
+        )
+        .unwrap_err();
+        datafusion_common::assert_contains!(err.to_string(), "does not support");
+    }
+    Ok(())
+}
+
+#[test]
+fn single_join_keeps_the_preserved_input_on_the_probe_side() -> Result<()> {
+    let (big, small) = create_big_and_small();
+    let nested = NestedLoopJoinExec::try_new(
+        Arc::clone(&big),
+        Arc::clone(&small),
+        nl_join_filter(),
+        &JoinType::RightSingle,
+        None,
+    )?;
+    let optimized =
+        JoinSelection::new().optimize(Arc::new(nested), &ConfigOptions::new())?;
+    let nested = optimized.downcast_ref::<NestedLoopJoinExec>().unwrap();
+    assert_eq!(nested.right().schema().field(0).name(), "small_col");
+
+    let on = vec![(
+        col("big_col", &big.schema())?,
+        col("small_col", &small.schema())?,
+    )];
+    let join =
+        HashJoinExecBuilder::new(big, small, on, JoinType::RightSingle).build_exec()?;
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    let join = optimized.downcast_ref::<HashJoinExec>().unwrap();
+    assert_eq!(join.right().schema().field(0).name(), "small_col");
+    Ok(())
 }
 
 /// A null-aware `LeftAnti` swaps to a null-aware `RightAnti` that builds on

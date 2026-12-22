@@ -4,6 +4,7 @@
 
 //! [`ExtractEquijoinPredicate`] identifies equality join (equijoin) predicates
 use crate::optimizer::ApplyOrder;
+use crate::utils::single_join_has_non_repeatable_condition;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{DFSchema, assert_or_internal_err};
@@ -50,6 +51,11 @@ impl OptimizerRule for ExtractEquijoinPredicate {
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
+            LogicalPlan::Join(ref join)
+                if single_join_has_non_repeatable_condition(join) =>
+            {
+                Ok(Transformed::no(plan))
+            }
             LogicalPlan::Join(Join {
                 left,
                 right,

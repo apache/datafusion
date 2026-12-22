@@ -1538,7 +1538,7 @@ impl DefaultPhysicalPlanner {
                 // All equi-join keys are columns now, create physical join plan
                 let left_df_schema = left.schema();
                 let right_df_schema = right.schema();
-                let join_on = keys
+                let mut join_on = keys
                     .iter()
                     .map(|(l, r)| {
                         let l = create_physical_expr(
@@ -1562,7 +1562,7 @@ impl DefaultPhysicalPlanner {
                 let mut range_filters: Vec<Expr> = Vec::new();
                 let mut total_filters = 0;
 
-                let join_filter = match filter {
+                let mut join_filter = match filter {
                     Some(expr) => {
                         let split_expr = split_conjunction(expr);
                         for expr in split_expr.iter() {
@@ -1669,6 +1669,31 @@ impl DefaultPhysicalPlanner {
                     _ => None,
                 };
 
+                // Keep each preserved row on the probe side so it sees all matches.
+                // Restore logical column order before removing temporary expression keys.
+                let (physical_left, physical_right, join_type, projection) =
+                    match join_type {
+                        JoinType::LeftSingle => {
+                            for (left_key, right_key) in &mut join_on {
+                                std::mem::swap(left_key, right_key);
+                            }
+                            join_filter =
+                                join_filter.as_ref().map(join_utils::JoinFilter::swap);
+                            let left_len = left_df_schema.fields().len();
+                            let right_len = right_df_schema.fields().len();
+                            let projection = (right_len..right_len + left_len)
+                                .chain(0..right_len)
+                                .collect();
+                            (
+                                physical_right,
+                                physical_left,
+                                &JoinType::RightSingle,
+                                Some(projection),
+                            )
+                        }
+                        _ => (physical_left, physical_right, join_type, None),
+                    };
+
                 let prefer_hash_join =
                     session.config_options().optimizer.prefer_hash_join;
                 // Null-aware hash joins require CollectLeft for global NULL tracking,
@@ -1697,6 +1722,7 @@ impl DefaultPhysicalPlanner {
                         Arc::new(CrossJoinExec::new(physical_left, physical_right))
                     } else if num_range_filters == 1
                         && total_filters == 1
+                        && !join_type.is_single()
                         && session
                             .config_options()
                             .optimizer
@@ -1811,7 +1837,7 @@ impl DefaultPhysicalPlanner {
                             physical_right,
                             join_filter,
                             join_type,
-                            None,
+                            projection,
                         )?)
                     }
                 } else if *null_aware
@@ -1841,6 +1867,7 @@ impl DefaultPhysicalPlanner {
                     && session.config().repartition_joins()
                     && !prefer_hash_join
                     && !*null_aware
+                    && !join_type.is_single()
                 // Null-aware joins (e.g. `NOT IN` with a nullable subquery) that do not
                 // satisfy the conditions above must use the CollectLeft HashJoin below.
                 // SortMergeJoinExec currently supports null-aware semantics only for
@@ -1879,6 +1906,7 @@ impl DefaultPhysicalPlanner {
                             *join_type,
                         )
                         .with_filter(join_filter)
+                        .with_projection(projection)
                         .with_partition_mode(partition_mode)
                         .with_null_equality(*null_equality)
                         .with_null_aware(*null_aware)
