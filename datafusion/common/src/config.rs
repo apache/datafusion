@@ -875,12 +875,6 @@ config_namespace! {
         /// Support for build_side.num_rows() >= u32::MAX will be added in the future.
         pub perfect_hash_join_min_key_density: f64, default = 0.15
 
-        /// When set to true, record batches will be examined between each operator and
-        /// small batches will be coalesced into larger batches. This is helpful when there
-        /// are highly selective filters or joins that could produce tiny output batches. The
-        /// target batch size is determined by the configuration setting
-        pub coalesce_batches: bool, default = true
-
         /// Should DataFusion collect statistics when first creating a table.
         /// Has no effect after the table is created. Defaults to true.
         pub collect_statistics: bool, default = true
@@ -1577,7 +1571,7 @@ config_namespace! {
         /// Boosting these values is likely worthwhile when
         /// writing out already in-memory data, such as from a cached
         /// data frame.
-        pub maximum_buffered_record_batches_per_stream: usize, default = 2
+        pub maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize, default = non_zero_usize_default(2)
 
         /// (writing) EXPERIMENTAL: Content-defined chunking (CDC) options when writing
         /// parquet files. Disabled by default; toggle with
