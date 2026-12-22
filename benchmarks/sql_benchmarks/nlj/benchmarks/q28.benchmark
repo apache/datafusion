@@ -1,0 +1,8 @@
+name Q28
+group nlj
+
+run
+-- Q28: CROSS JOIN 1K x 20K
+SELECT *
+FROM range(1000) AS t1
+         CROSS JOIN range(20000) AS t2;

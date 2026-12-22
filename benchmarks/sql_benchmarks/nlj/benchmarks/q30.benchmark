@@ -1,0 +1,8 @@
+name Q30
+group nlj
+
+run
+-- Q30: CROSS JOIN 5K x 5K under an aggregate
+SELECT count(*), sum(t1.value + t2.value)
+FROM range(5000) AS t1
+         CROSS JOIN range(5000) AS t2;

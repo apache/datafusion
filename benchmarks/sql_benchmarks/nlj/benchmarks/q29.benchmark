@@ -1,0 +1,8 @@
+name Q29
+group nlj
+
+run
+-- Q29: CROSS JOIN 5K x 5K
+SELECT *
+FROM range(5000) AS t1
+         CROSS JOIN range(5000) AS t2;

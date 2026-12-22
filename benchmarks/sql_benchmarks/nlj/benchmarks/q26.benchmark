@@ -1,0 +1,8 @@
+name Q26
+group nlj
+
+run
+-- Q26: CROSS JOIN 1 x 10M
+SELECT *
+FROM range(1) AS t1
+         CROSS JOIN range(10000000) AS t2;

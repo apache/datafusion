@@ -1,0 +1,10 @@
+name Q31
+group nlj
+
+expect_plan NestedLoopJoinExec
+
+run
+-- Q31: LEFT JOIN 1K x 20K without a join condition
+SELECT *
+FROM range(1000) AS t1
+         LEFT JOIN range(20000) AS t2 ON true;
