@@ -107,6 +107,15 @@ impl MemoryPool for GreedyMemoryPool {
         Ok(())
     }
 
+    fn transfer(
+        &self,
+        _from: &MemoryReservation,
+        _to: &MemoryReservation,
+        _bytes: usize,
+    ) {
+        // Only the total is tracked, and a transfer keeps it
+    }
+
     fn reserved(&self) -> usize {
         self.used.load(Ordering::Relaxed)
     }
@@ -217,6 +226,22 @@ impl MemoryPool for FairSpillPool {
         match reservation.registration.consumer.can_spill {
             true => state.spillable -= shrink,
             false => state.unspillable -= shrink,
+        }
+    }
+
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        let from_spills = from.registration.consumer.can_spill;
+        // Bytes that stay spillable, or unspillable, change neither total
+        if from_spills == to.registration.consumer.can_spill {
+            return;
+        }
+        let mut state = self.state.lock();
+        if from_spills {
+            state.spillable -= bytes;
+            state.unspillable += bytes;
+        } else {
+            state.unspillable -= bytes;
+            state.spillable += bytes;
         }
     }
 
@@ -605,6 +630,17 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
         Ok(())
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.inner.transfer(from, to, bytes);
+        let tracked = self.tracked_consumers.read();
+        if let Some(to) = tracked.get(&to.consumer().id()) {
+            to.grow(bytes);
+        }
+        if let Some(from) = tracked.get(&from.consumer().id()) {
+            from.shrink(bytes);
+        }
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }
@@ -704,6 +740,46 @@ mod tests {
         let r4 = MemoryConsumer::new("s4").register(&pool);
         let err = r4.try_grow(30).unwrap_err().strip_backtrace();
         assert_snapshot!(err, @"Resources exhausted: Failed to allocate additional 30.0 B for s4 with 0.0 B already allocated for this reservation - 20.0 B remain available for the total memory pool: fair(pool_size: 100.0 B)");
+    }
+
+    #[test]
+    fn test_transfer_to_tracked_fair_pool() {
+        // A fair pool keeps separate totals for consumers that can spill, and
+        // the tracking pool keeps one for each consumer
+        let tracked = Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(100),
+            NonZeroUsize::new(3).unwrap(),
+        ));
+        let pool = Arc::clone(&tracked) as Arc<dyn MemoryPool>;
+        let unspillable = MemoryConsumer::new("unspillable").register(&pool);
+        let a = MemoryConsumer::new("a")
+            .with_can_spill(true)
+            .register(&pool);
+        let b = MemoryConsumer::new("b")
+            .with_can_spill(true)
+            .register(&pool);
+        // Bytes that become spillable leave 100 - 20 to share between a and b
+        unspillable.try_grow(40).unwrap();
+        unspillable.transfer_to(&a, 20).unwrap();
+        a.try_grow(20).unwrap();
+        assert!(a.try_grow(1).is_err());
+        // Bytes that stay spillable leave the shares as they are
+        a.transfer_to(&b, 30).unwrap();
+        b.try_grow(10).unwrap();
+        assert!(b.try_grow(1).is_err());
+        // Bytes that become unspillable leave 100 - 50 to share
+        b.transfer_to(&unspillable, 30).unwrap();
+        a.try_grow(15).unwrap();
+        assert!(a.try_grow(1).is_err());
+
+        assert_eq!(pool.reserved(), 85);
+        let setting = make_settings();
+        let _bound = setting.bind_to_scope();
+        assert_snapshot!(tracked.report_top(3), @r"
+        unspillable#[ID](can spill: false) consumed 50.0 B, peak 50.0 B,
+        a#[ID](can spill: true) consumed 25.0 B, peak 40.0 B,
+        b#[ID](can spill: true) consumed 10.0 B, peak 40.0 B.
+        ");
     }
 
     #[test]

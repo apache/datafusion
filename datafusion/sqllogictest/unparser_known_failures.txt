@@ -14,6 +14,7 @@ aggregate.slt
 aggregate_memory_spill.slt
 aggregates_topk.slt
 alias.slt
+approx_top_k.slt
 array/array_all.slt
 array/array_any_match.slt
 array/array_append.slt
@@ -75,7 +76,7 @@ encoding.slt
 errors.slt
 expr.slt
 first_last_primitive_key.slt
-floor_preimage.slt
+floor_ceil_preimage.slt
 from_unixtime_timezone.slt
 functional_dependencies.slt
 functions.slt
