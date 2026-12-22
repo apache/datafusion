@@ -1108,10 +1108,12 @@ pub fn apply_operator(op: &Operator, lhs: &Interval, rhs: &Interval) -> Result<I
 /// ordering or endpoint monotonicity is not guaranteed.
 ///
 /// Non-interval arithmetic is linear (monotonic modulo overflow). For
-/// `temporal ± interval`, calendar month-end clamping, 24-hour `Time`
-/// wrapping, and multi-field `Interval` lexicographical ordering can all
-/// break monotonicity, so only provably monotonic combinations are allowed:
-/// - `Timestamp` / `Date64` with a fixed (singleton) zero-month `Interval`
+/// `temporal ± interval`, calendar month-end clamping, DST day transitions,
+/// 24-hour `Time` wrapping, and multi-field `Interval` lexicographical
+/// ordering can all break monotonicity, so only provably monotonic
+/// combinations are allowed:
+/// - `Timestamp` / `Date64` with a fixed (singleton) zero-month `Interval`,
+///   with zero days unless the timezone is UTC or a fixed offset
 /// - `Date32` with a fixed (singleton) `Interval` or an `Interval(YearMonth)`
 ///
 /// # Public Only for Internal Use:
@@ -1128,6 +1130,13 @@ pub fn is_monotonic_temporal_interval_arithmetic(lhs: &Interval, rhs: &Interval)
         _ => return true,
     };
 
+    if matches!(
+        temporal.data_type(),
+        DataType::Time32(_) | DataType::Time64(_)
+    ) {
+        return false;
+    }
+
     let is_singleton = |i: &Interval| !i.lower.is_null() && i.lower == i.upper;
     let interval_is_singleton = is_singleton(interval);
     if interval_is_singleton && is_singleton(temporal) {
@@ -1136,15 +1145,20 @@ pub fn is_monotonic_temporal_interval_arithmetic(lhs: &Interval, rhs: &Interval)
 
     match temporal.data_type() {
         DataType::Timestamp(_, _) | DataType::Date64 => {
-            interval_is_singleton
-                && matches!(
-                    &interval.lower,
-                    ScalarValue::IntervalDayTime(Some(_))
-                        | ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano {
-                            months: 0,
-                            ..
-                        }))
-                )
+            let days = match &interval.lower {
+                ScalarValue::IntervalDayTime(Some(v)) => v.days,
+                ScalarValue::IntervalMonthDayNano(Some(v)) if v.months == 0 => v.days,
+                _ => return false,
+            };
+            // Days are added in local time, so a DST transition can reverse the
+            // order of two instants. UTC and fixed offsets have no transitions.
+            let no_transitions = match temporal.data_type() {
+                DataType::Timestamp(_, Some(tz)) => {
+                    tz.as_ref() == "UTC" || tz.starts_with(['+', '-'])
+                }
+                _ => true,
+            };
+            interval_is_singleton && (days == 0 || no_transitions)
         }
         DataType::Date32 => {
             interval_is_singleton
@@ -5865,5 +5879,88 @@ mod tests {
                 "Failed for interval: {interval} and value {value:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_timestamp_day_interval_monotonicity_by_timezone() -> Result<()> {
+        use crate::interval_arithmetic::is_monotonic_temporal_interval_arithmetic;
+        use arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+
+        let day =
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 1, 0)));
+        let hour = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+            0,
+            0,
+            3_600_000_000_000,
+        )));
+        let day_time = ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0)));
+        // 2023-11-05 05:30Z and 06:10Z: 01:30 EDT and 01:10 EST in New York.
+        for (tz, interval, expected) in [
+            (Some("America/New_York"), &day, false),
+            (Some("America/New_York"), &day_time, false),
+            (Some("America/New_York"), &hour, true),
+            (Some("UTC"), &day, true),
+            (Some("+05:30"), &day, true),
+            (None, &day_time, true),
+        ] {
+            let ts = Interval::try_new(
+                ScalarValue::TimestampSecond(Some(1_699_162_200), tz.map(Into::into)),
+                ScalarValue::TimestampSecond(Some(1_699_164_600), tz.map(Into::into)),
+            )?;
+            let interval = Interval::from(interval.clone());
+            assert_eq!(
+                is_monotonic_temporal_interval_arithmetic(&ts, &interval),
+                expected,
+                "{tz:?} + {interval}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_monotonic_temporal_interval_arithmetic_other_arms() -> Result<()> {
+        use crate::interval_arithmetic::is_monotonic_temporal_interval_arithmetic;
+        use arrow::datatypes::{IntervalMonthDayNano, TimeUnit};
+
+        let months = |m| {
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(m, 0, 0)))
+        };
+        // interval ± interval
+        let interval_range = Interval::try_new(months(1), months(2))?;
+        assert!(is_monotonic_temporal_interval_arithmetic(
+            &Interval::from(months(1)),
+            &interval_range
+        ));
+        // A single timestamp plus a single month interval is one value.
+        let ts = ScalarValue::TimestampSecond(Some(1_675_119_600), None);
+        assert!(is_monotonic_temporal_interval_arithmetic(
+            &Interval::from(ts),
+            &Interval::from(months(1))
+        ));
+        // Date32 plus a range of whole months
+        let dates = Interval::try_new(
+            ScalarValue::Date32(Some(19_387)),
+            ScalarValue::Date32(Some(19_388)),
+        )?;
+        let year_months = Interval::try_new(
+            ScalarValue::IntervalYearMonth(Some(1)),
+            ScalarValue::IntervalYearMonth(Some(3)),
+        )?;
+        assert!(is_monotonic_temporal_interval_arithmetic(
+            &dates,
+            &year_months
+        ));
+        // Singleton Time ± Interval must return unbounded rather than panicking.
+        let time: Interval = ScalarValue::Time32Second(Some(86_399)).into();
+        let second: Interval = ScalarValue::IntervalMonthDayNano(Some(
+            IntervalMonthDayNano::new(0, 0, 1_000_000_000),
+        ))
+        .into();
+        assert!(!is_monotonic_temporal_interval_arithmetic(&time, &second));
+        assert_eq!(
+            time.add(&second)?,
+            Interval::make_unbounded(&DataType::Time32(TimeUnit::Second))?
+        );
+        Ok(())
     }
 }

@@ -8451,6 +8451,7 @@ mod tests {
     #[test]
     fn test_timestamp_month_interval_ordering() -> Result<()> {
         let asc = SortProperties::Ordered(SortOptions::new(false, false));
+        let ts_dt = DataType::Timestamp(TimeUnit::Second, None);
         let ts_props =
             ExprProperties::new_unknown()
                 .with_order(asc)
@@ -8458,53 +8459,49 @@ mod tests {
                     ScalarValue::TimestampSecond(Some(1_675_119_600), None),
                     ScalarValue::TimestampSecond(Some(1_675_126_800), None),
                 )?);
+        let one_month_scalar =
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(1, 0, 0)));
         let one_month = ExprProperties::new_unknown()
             .with_order(SortProperties::Singleton)
-            .with_range(
-                ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
-                    1, 0, 0,
-                )))
-                .into(),
-            );
+            .with_range(one_month_scalar.clone().into());
+        let one_second_scalar = ScalarValue::IntervalMonthDayNano(Some(
+            IntervalMonthDayNano::new(0, 0, 1_000_000_000),
+        ));
         let one_second = ExprProperties::new_unknown()
             .with_order(SortProperties::Singleton)
-            .with_range(
-                ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
-                    0,
-                    0,
-                    1_000_000_000,
-                )))
-                .into(),
-            );
+            .with_range(one_second_scalar.clone().into());
 
-        let col = Arc::new(Column::new("ts", 0)) as Arc<dyn PhysicalExpr>;
-        let lit = Arc::new(Literal::new(ScalarValue::IntervalMonthDayNano(Some(
-            IntervalMonthDayNano::new(1, 0, 0),
-        )))) as Arc<dyn PhysicalExpr>;
+        let ts_col = Arc::new(Column::new("ts", 0)) as Arc<dyn PhysicalExpr>;
+        let month_lit = Arc::new(Literal::new(one_month_scalar)) as Arc<dyn PhysicalExpr>;
+        let sec_lit = Arc::new(Literal::new(one_second_scalar)) as Arc<dyn PhysicalExpr>;
+        let iv_col = Arc::new(Column::new("iv", 1)) as Arc<dyn PhysicalExpr>;
+        let date_col = Arc::new(Column::new("d", 0)) as Arc<dyn PhysicalExpr>;
+        let unbounded_ts = Interval::make_unbounded(&ts_dt)?;
 
         // Non-zero month interval must not preserve ordering, even with fail_on_overflow = true.
         for op in [Operator::Plus, Operator::Minus] {
             for fail_on_overflow in [false, true] {
-                let expr = BinaryExpr::new(Arc::clone(&col), op, Arc::clone(&lit))
-                    .with_fail_on_overflow(fail_on_overflow);
+                let expr =
+                    BinaryExpr::new(Arc::clone(&ts_col), op, Arc::clone(&month_lit))
+                        .with_fail_on_overflow(fail_on_overflow);
                 let props =
                     expr.get_properties(&[ts_props.clone(), one_month.clone()])?;
                 assert_eq!(props.sort_properties, SortProperties::Unordered);
-                assert!(props.range.is_unbounded());
+                assert_eq!(props.range, unbounded_ts);
             }
         }
 
         // Commuted `interval + timestamp` must also drop ordering.
         let commuted =
-            BinaryExpr::new(Arc::clone(&lit), Operator::Plus, Arc::clone(&col))
+            BinaryExpr::new(Arc::clone(&month_lit), Operator::Plus, Arc::clone(&ts_col))
                 .with_fail_on_overflow(true);
         let commuted_props =
             commuted.get_properties(&[one_month.clone(), ts_props.clone()])?;
         assert_eq!(commuted_props.sort_properties, SortProperties::Unordered);
+        assert_eq!(commuted_props.range, unbounded_ts);
 
         // Zero-month singleton interval (e.g. 1 second) still preserves ordering when bounded.
-        let sec_expr =
-            BinaryExpr::new(Arc::clone(&col), Operator::Plus, Arc::clone(&lit));
+        let sec_expr = BinaryExpr::new(Arc::clone(&ts_col), Operator::Plus, sec_lit);
         let sec_props = sec_expr.get_properties(&[ts_props.clone(), one_second])?;
         assert_eq!(sec_props.sort_properties, asc);
         assert!(!sec_props.range.is_unbounded());
@@ -8521,11 +8518,10 @@ mod tests {
                     ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0))),
                 )?);
         let varying_expr =
-            BinaryExpr::new(Arc::clone(&col), Operator::Plus, Arc::clone(&lit))
-                .with_fail_on_overflow(true);
+            BinaryExpr::new(ts_col, Operator::Plus, iv_col).with_fail_on_overflow(true);
         let varying_props = varying_expr.get_properties(&[ts_props, varying_day_time])?;
         assert_eq!(varying_props.sort_properties, SortProperties::Unordered);
-        assert!(varying_props.range.is_unbounded());
+        assert_eq!(varying_props.range, unbounded_ts);
 
         // Date32 + 1 month is weakly monotonic (no time-of-day), so ordering is preserved.
         let date32_props =
@@ -8535,7 +8531,7 @@ mod tests {
                     ScalarValue::Date32(Some(19_387)),
                     ScalarValue::Date32(Some(19_388)),
                 )?);
-        let date32_expr = BinaryExpr::new(col, Operator::Plus, lit);
+        let date32_expr = BinaryExpr::new(date_col, Operator::Plus, month_lit);
         let date32_out = date32_expr.get_properties(&[date32_props, one_month])?;
         assert_eq!(date32_out.sort_properties, asc);
         assert!(!date32_out.range.is_unbounded());
