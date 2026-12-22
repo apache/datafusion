@@ -489,4 +489,17 @@ select generate_series(start, '1993-03-01T00:00:00'::timestamp, INTERVAL '1 year
 [1989-04-01T00:00:00, 1990-04-01T00:00:00, 1991-04-01T00:00:00, 1992-04-01T00:00:00]
 
 
+# Timestamp range/generate_series must preserve the final valid timestamp when
+# advancing by `step` overflows TimestampNanosecond bounds.
+query ?????
+SELECT
+  generate_series(TIMESTAMP '2262-04-01T00:00:00', TIMESTAMP '2262-04-11T00:00:00', INTERVAL '1 month'),
+  range(TIMESTAMP '2262-04-01T00:00:00', TIMESTAMP '2262-04-11T00:00:00', INTERVAL '1 month'),
+  generate_series(TIMESTAMP '2262-03-01T00:00:00', TIMESTAMP '2262-04-11T00:00:00', INTERVAL '1 month'),
+  generate_series(TIMESTAMP '1677-09-25T00:00:00', TIMESTAMP '1677-09-22T00:00:00', INTERVAL '-1 month'),
+  range(TIMESTAMP '2262-04-01T00:00:00', TIMESTAMP '2262-04-01T00:00:00', INTERVAL '1 month');
+----
+[2262-04-01T00:00:00] [2262-04-01T00:00:00] [2262-03-01T00:00:00, 2262-04-01T00:00:00] [1677-09-25T00:00:00] []
+
+
 include ./cleanup.slt.part
