@@ -1808,8 +1808,11 @@ mod tests {
             }
         }
 
-        fn get_function_meta(&self, _name: &str) -> Option<Arc<ScalarUDF>> {
-            None
+        fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+            match name {
+                "power" => Some(datafusion_functions::math::power()),
+                _ => None,
+            }
         }
 
         fn get_higher_order_meta(&self, _name: &str) -> Option<Arc<HigherOrderUDF>> {
@@ -1895,6 +1898,62 @@ mod tests {
     test_stack_overflow!(test_stack_overflow_2048, 2048);
     test_stack_overflow!(test_stack_overflow_4096, 4096);
     test_stack_overflow!(test_stack_overflow_8192, 8192);
+
+    #[cfg(feature = "recursive_protection")]
+    #[test]
+    fn test_deeply_nested_function_does_not_overflow_stack() {
+        use crate::parser::DFParser;
+        use datafusion_expr::ExprSchemable;
+        use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+
+        const DEPTH: usize = 1_000;
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let context_provider = TestContextProvider::new();
+                let sql_to_rel = SqlToRel::new(&context_provider);
+
+                let sql_32 =
+                    format!("SELECT {}1.0{}", "power(".repeat(32), ", 2.0)".repeat(32));
+                let mut stmts_32 = DFParser::parse_sql(&sql_32).unwrap();
+                sql_to_rel
+                    .statement_to_plan(stmts_32.pop_front().unwrap())
+                    .unwrap();
+
+                let parse = |s| {
+                    Parser::new(&GenericDialect {})
+                        .try_with_sql(s)
+                        .unwrap()
+                        .parse_expr()
+                        .unwrap()
+                };
+                let template = parse("power(1.0, 2.0)");
+                let mut nested = parse("1.0");
+                for _ in 0..DEPTH {
+                    let mut call = template.clone();
+                    if let SQLExpr::Function(f) = &mut call
+                        && let FunctionArguments::List(list) = &mut f.args
+                    {
+                        list.args[0] =
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(nested));
+                    }
+                    nested = call;
+                }
+
+                let schema = DFSchema::empty();
+                let mut planner_context = PlannerContext::default();
+                let planned = sql_to_rel
+                    .sql_to_expr(nested, &schema, &mut planner_context)
+                    .unwrap();
+                planned.get_type(&schema).unwrap();
+                planned.nullable(&schema).unwrap();
+            })
+            .unwrap();
+
+        handle.join().unwrap();
+    }
+
     #[test]
     fn test_sql_to_expr_with_alias() {
         let schema = DFSchema::empty();
