@@ -65,9 +65,9 @@ pub mod tests;
 /// boundary. This call is intended to be used by implementers to validate
 /// they have compatible libraries.
 pub extern "C" fn version() -> u64 {
-    let version_str = env!("CARGO_PKG_VERSION");
-    let version = semver::Version::parse(version_str).expect("Invalid version string");
-    version.major
+    env!("CARGO_PKG_VERSION_MAJOR")
+        .parse()
+        .expect("Invalid version string")
 }
 
 static LIBRARY_MARKER: u8 = 0;
