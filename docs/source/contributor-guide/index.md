@@ -211,6 +211,18 @@ The automatic draft notification also counts as activity and restarts this timer
 
 ## CI Runners
 
+### Job Timeouts
+
+Set `timeout-minutes` on every workflow job that runs on a runner. An explicit
+limit stops a hung job before GitHub Actions' six-hour default.
+
+Use recent successful runs to choose a limit. Allow extra time for cold caches
+and slower runners, including those used by forks. If a change increases a job's
+expected runtime, adjust its limit in the same pull request.
+
+For reusable workflows, set the limit on jobs in the called workflow. The merge
+queue has a separate deadline for required checks.
+
 ### Runs-On
 
 We use [Runs-On](https://runs-on.com/) for some actions in the main repository, which run in the ASF AWS account to speed up CI. In forks, these actions run on the default GitHub runners since forks do not have access to ASF infrastructure.
@@ -256,10 +268,10 @@ identified them among its largest GitHub Actions users in
 [#25148](https://github.com/apache/datafusion/issues/25148). Fork CI reduces
 duplicate work on ASF's shared runners.
 
-For a pull request from a fork to `main`, run the Rust workflow manually on your fork,
-with your own GitHub Actions runners. The main repository runs only the fast lint jobs for
-such a pull request and adds a `Rust (fork)` check that links to the run on
-your fork. The merge queue runs the full workflow on the merged result before
+A pull request from a fork to `main` runs the Rust workflow on your fork, with
+your own GitHub Actions runners. The main repository runs only the fast lint jobs for
+such a pull request. The `Rust (fork)` status in the pull request summary
+links to the run on your fork. The merge queue runs the full workflow on the merged result before
 a pull request merges, so a green fork run does not replace it.
 
 macOS tests skip fork runs to avoid runner timeouts. They remain required in the
@@ -274,9 +286,6 @@ To make this work:
    synced fork builds much faster.
 3. Rebase your branch before you push. The fork run tests your branch as it
    is, while the merge queue tests it merged with `main`.
-4. After pushing, select **Actions → Rust → Run workflow** on your fork and
-   choose your PR branch. Pushes start the Rust workflow automatically only on
-   `main` and `branch-*`; feature branches require a manual run.
 
 #### Obsolete Merge Queue Runs
 

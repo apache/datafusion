@@ -352,8 +352,8 @@ Only approved releases of the tarball should be published to
 crates.io, in order to conform to Apache Software Foundation
 governance standards.
 
-An Arrow committer can publish this crate after an official project release has
-been made to crates.io using the following instructions.
+A DataFusion PMC member who owns the crates on crates.io can publish them after
+an official project release has been made, using the following instructions.
 
 Follow [these
 instructions](https://doc.rust-lang.org/cargo/reference/publishing.html) to
@@ -427,6 +427,30 @@ Caused by:
   required by package `datafusion-ffi v55.2.0 (/private/tmp/apache-datafusion-55.2.0/datafusion/ffi)`
 ```
 
+#### Add Owners to New Crates
+
+`cargo publish` makes the publisher the only owner of a crate that is published
+for the first time. When a release introduces a new crate, the release manager
+must add all [DataFusion PMC members](https://projects.apache.org/committee.html?datafusion)
+as owners, so that every crate has the same owners.
+
+Before publishing, list the crates that are not on crates.io yet:
+
+```shell
+./dev/release/list-new-crates.sh
+```
+
+After publishing, add the owners to each new crate. Owners are identified by
+their GitHub login. `cargo owner --list datafusion-common` shows the logins of
+the current owners.
+
+```shell
+cargo owner --add <github-login> <new-crate>
+```
+
+Each new owner gets an email invitation and must accept it on
+[crates.io](https://crates.io/me/pending-invites).
+
 ### Publish datafusion-cli on Homebrew
 
 Note: [`datafusion` formula](https://formulae.brew.sh/formula/datafusion) is [updated automatically](https://github.com/Homebrew/homebrew-core/pulls?q=is%3Apr+datafusion+is%3Aclosed),
@@ -447,12 +471,16 @@ git fetch apache && git checkout -b sync_change_log apache/main
 ```
 
 - Cherry-pick or patch the changelog updates from step 6
-- Update the crate version in the user-facing examples (such as
-  `docs/source/download.md`) to the newly released version, for example `56.0.0`:
+- If the release is the newest DataFusion release, update the crate version in
+  the user-facing examples and the release links on the download page
+  (`docs/source/download.md`) to it, for example `56.0.0`:
 
   ```shell
   python3 dev/update_datafusion_versions.py --user-facing-docs-only 56.0.0
   ```
+
+  The download page also lists the latest release of each subproject without
+  its own download page. Each subproject's release guide updates its entry.
 
 - Commit changes, `git commit -a -m 'Sync changelog and docs for 56.0.0 to main'`
 - Push to `origin/sync_change_log`

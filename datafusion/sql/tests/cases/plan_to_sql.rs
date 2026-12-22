@@ -165,6 +165,10 @@ fn roundtrip_statement() -> Result<()> {
             "select id, count(*) as cnt from (select id from person) group by id",
             "select (id-1)/2, count(*) / (sum(id/10)-1) as agg_expr from (select (id-1) as id from person) group by id",
             "select CAST(id/2 as VARCHAR) NOT LIKE 'foo*' from person where NOT EXISTS (select ta.j1_id, tb.j2_string from j1 ta join j2 tb on (ta.j1_id = tb.j2_id))",
+            "select j1_string from j1 where j1_string SIMILAR TO 'a(b|c)%'",
+            "select j1_string NOT SIMILAR TO '_b%' from j1",
+            "select j1_string from j1 where j1_string SIMILAR TO 'a!%%' ESCAPE '!'",
+            "select j1_string NOT SIMILAR TO 'a!%%' ESCAPE '!' from j1",
             r#"select "First Name" from person_quoted_cols"#,
             "select DISTINCT id FROM person",
             "select DISTINCT on (id) id, first_name from person",
@@ -378,6 +382,44 @@ fn roundtrip_non_finite_float_literals() -> Result<()> {
         let plan_roundtrip =
             fold_literal_casts(sql_to_rel.sql_statement_to_plan(roundtrip_statement)?)?;
         assert_eq!(plan, plan_roundtrip);
+    }
+
+    Ok(())
+}
+
+// `roundtrip_statement` plans the unparsed AST directly; this test also renders it
+// to SQL text and parses the text again.
+#[test]
+fn roundtrip_similar_to_sql_text() -> Result<()> {
+    let tests = [
+        "select j1_string from j1 where j1_string SIMILAR TO 'a(b|c)%'",
+        "select j1_string NOT SIMILAR TO '_b%' from j1",
+        "select j1_string from j1 where j1_string SIMILAR TO 'a!%%' ESCAPE '!'",
+        "select j1_string NOT SIMILAR TO 'a!%%' ESCAPE '!' from j1",
+    ];
+
+    let dialect = GenericDialect {};
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let sql_to_rel = SqlToRel::new(&context);
+    for query in tests {
+        let statement = Parser::new(&dialect)
+            .try_with_sql(query)?
+            .parse_statement()?;
+        let plan = sql_to_rel.sql_statement_to_plan(statement)?;
+
+        let sql = plan_to_sql(&plan)?.to_string();
+        let statement = Parser::new(&dialect)
+            .try_with_sql(&sql)?
+            .parse_statement()?;
+        let plan_roundtrip = sql_to_rel.sql_statement_to_plan(statement)?;
+
+        assert_eq!(
+            normalize_aliases(plan)?,
+            normalize_aliases(plan_roundtrip)?,
+            "{sql}"
+        );
     }
 
     Ok(())
@@ -1579,6 +1621,106 @@ fn test_table_scan_with_empty_projection_and_filter_default_dialect() {
     );
 }
 
+fn filter_with_empty_projection_helper() -> LogicalPlan {
+    table_scan(Some("table"), &test_schema(), None)
+        .unwrap()
+        .filter(col("id").gt(lit(10)))
+        .unwrap()
+        .project(Vec::<Expr>::new())
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn test_empty_projection_with_filter_default_dialect() {
+    let plan = filter_with_empty_projection_helper();
+    let unparser = Unparser::new(&UnparserDefaultDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM "table" WHERE ("table".id > 10)"#
+    );
+}
+
+#[test]
+fn test_empty_projection_with_filter_postgres() {
+    let plan = filter_with_empty_projection_helper();
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT FROM "table" WHERE ("table"."id" > 10)"#
+    );
+}
+
+#[test]
+fn test_empty_projection_with_filter_bigquery() {
+    let plan = filter_with_empty_projection_helper();
+    let unparser = Unparser::new(&BigQueryDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @"SELECT 1 FROM `table` WHERE (`table`.`id` > 10)"
+    );
+}
+
+fn projection_over_aggregate_helper(
+    group_expr: Vec<Expr>,
+    projection: Vec<Expr>,
+) -> LogicalPlan {
+    table_scan(Some("table"), &test_schema(), None)
+        .unwrap()
+        .aggregate(group_expr, vec![max(col("id"))])
+        .unwrap()
+        .project(projection)
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn test_empty_projection_over_global_aggregate_default_dialect() {
+    let plan = projection_over_aggregate_helper(vec![], vec![]);
+    let unparser = Unparser::new(&UnparserDefaultDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM (SELECT max("table".id) FROM "table")"#
+    );
+}
+
+#[test]
+fn test_empty_projection_over_global_aggregate_postgres() {
+    let plan = projection_over_aggregate_helper(vec![], vec![]);
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sql = unparser.plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT FROM (SELECT max("table"."id") FROM "table") AS "derived_projection""#
+    );
+}
+
+#[test]
+fn test_constant_projection_over_global_aggregate() {
+    let plan = projection_over_aggregate_helper(vec![], vec![lit(1)]);
+    let sql = plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM (SELECT max("table".id) FROM "table")"#
+    );
+}
+
+#[test]
+fn test_empty_projection_over_grouped_aggregate() {
+    let plan = projection_over_aggregate_helper(vec![col("value")], vec![]);
+    let sql = plan_to_sql(&plan).unwrap();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT 1 FROM "table" GROUP BY "table"."value""#
+    );
+}
+
 fn table_scan_with_empty_projection_and_none_projection_helper(
     table_name: &str,
     table_schema: Schema,
@@ -2296,6 +2438,39 @@ fn test_cast_to_tinyint() -> Result<(), DataFusionError> {
         parser_dialect: GenericDialect {},
         unparser_dialect: UnparserPostgreSqlDialect {},
         expected: @"SELECT CAST(3 AS SMALLINT)",
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cast_to_array() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select cast(NULL as text[])",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @"SELECT CAST(NULL AS VARCHAR[])",
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cast_to_fixed_size_array_default_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select cast(NULL as int[2])",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT CAST(NULL AS INTEGER[2])",
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cast_to_nested_array() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "select cast(NULL as int[][][])",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @"SELECT CAST(NULL AS INTEGER[][][])",
     );
     Ok(())
 }

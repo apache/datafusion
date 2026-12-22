@@ -9,6 +9,7 @@ use super::{roundtrip_test_and_return, roundtrip_test_sql_with_context};
 use arrow::array::RecordBatch;
 use datafusion::arrow::compute::kernels::sort::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -35,7 +36,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr,
-    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
+    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, displayable,
 };
 use datafusion::prelude::SessionContext;
 use datafusion_common::config::{ConfigOptions, TableParquetOptions};
@@ -1108,6 +1109,130 @@ fn extension_codec_expr_participates_in_deduplication() -> Result<()> {
     // observable from the wrapped-side filter, proving both refs back the
     // same `Inner`.
     assert_dynamic_filter_update_is_visible(&decoded_left, &decoded_wrapper.inner)?;
+
+    Ok(())
+}
+
+/// Ensure that dynamic filters are reset by `reset_plan_states` so plans can be re-executed after
+/// serialization.
+///
+/// See <https://github.com/apache/datafusion/issues/27543>
+#[tokio::test]
+async fn test_dynamic_filter_roundtrip_after_execution_and_reset() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_str().unwrap();
+    let ctx = SessionContext::new();
+    for (name, end) in [("big", 201), ("small", 4)] {
+        ctx.sql(&format!("COPY (SELECT value AS id FROM range(1, {end})) TO '{path}/{name}/t.parquet' STORED AS PARQUET"))
+            .await?
+            .collect()
+            .await?;
+        ctx.register_parquet(name, format!("{path}/{name}"), Default::default())
+            .await?;
+    }
+
+    for sql in [
+        "SELECT * FROM big ORDER BY id LIMIT 1",
+        "SELECT * FROM big ORDER BY id DESC LIMIT 3",
+        "SELECT big.id FROM small JOIN big ON small.id = big.id",
+        "SELECT min(id), max(id) FROM big WHERE id % 2 = 0",
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let expected =
+            datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let display = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(display.contains("DynamicFilter ["), "{sql}: {display}");
+
+        let plan = datafusion::physical_plan::execution_plan::reset_plan_states(plan)?;
+        let bytes = datafusion_proto::bytes::physical_plan_to_bytes(plan)?;
+        let decoded =
+            datafusion_proto::bytes::physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        let actual = datafusion::physical_plan::collect(decoded, ctx.task_ctx()).await?;
+        assert_eq!(
+            pretty_format_batches(&actual)?.to_string(),
+            pretty_format_batches(&expected)?.to_string(),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+/// Each copy of a plan made by a round trip with `DeduplicatingProtoConverter`
+/// gets its own TopK dynamic filter, still connected to that copy's scan, so the
+/// copies don't share state. Copies made with `reset_plan_states` share the
+/// filter (<https://github.com/apache/datafusion/issues/28003>).
+#[tokio::test]
+async fn test_roundtrip_copies_have_independent_dynamic_filters() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.execution.parquet.pushdown_filters = true")
+        .await?
+        .collect()
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.parquet");
+    ctx.sql(&format!(
+        "COPY (SELECT * FROM (VALUES (3), (1), (2)) v(a)) TO '{}' STORED AS PARQUET",
+        path.display()
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.register_parquet("t", path.to_str().unwrap(), Default::default())
+        .await?;
+    let plan = ctx
+        .sql("SELECT a FROM t ORDER BY a LIMIT 1")
+        .await?
+        .create_physical_plan()
+        .await?;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DeduplicatingProtoConverter {};
+    let copy = |plan: &Arc<dyn ExecutionPlan>| {
+        let bytes = physical_plan_to_bytes_with_proto_converter(
+            Arc::clone(plan),
+            &codec,
+            &converter,
+        )?;
+        physical_plan_from_bytes_with_proto_converter(
+            bytes.as_ref(),
+            ctx.task_ctx().as_ref(),
+            &codec,
+            &converter,
+        )
+    };
+    let first = copy(&plan)?;
+    let second = copy(&plan)?;
+    let scan_filter = |plan: &Arc<dyn ExecutionPlan>| {
+        let display = displayable(plan.as_ref()).indent(true).to_string();
+        let scan = display
+            .lines()
+            .find(|line| line.contains("DataSourceExec"))
+            .expect("plan has a scan")
+            .to_string();
+        let start = scan
+            .find("DynamicFilter [")
+            .expect("scan has a dynamic filter");
+        let end = start + scan[start..].find(']').unwrap() + 1;
+        scan[start..end].to_string()
+    };
+
+    let expected = "+---+\n| a |\n+---+\n| 1 |\n+---+";
+    let batches =
+        datafusion::physical_plan::collect(Arc::clone(&first), ctx.task_ctx()).await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+    // The first copy's TopK updated its own scan, but not the second copy's
+    assert_eq!(scan_filter(&first), "DynamicFilter [ a@0 < 1 ]");
+    assert_eq!(scan_filter(&second), "DynamicFilter [ empty ]");
+
+    let batches =
+        datafusion::physical_plan::collect(Arc::clone(&second), ctx.task_ctx()).await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+    assert_eq!(scan_filter(&second), "DynamicFilter [ a@0 < 1 ]");
+
+    // The original plan's filter was never updated
+    let original = plan.dynamic_expressions_produced();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].to_string(), "DynamicFilter [ empty ]");
 
     Ok(())
 }

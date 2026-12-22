@@ -15,11 +15,15 @@ on:
     paths:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
+      - ".github/workflows/audit.yml"
+      - "ci/scripts/security_audit.sh"
 
   pull_request:
     paths:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
+      - ".github/workflows/audit.yml"
+      - "ci/scripts/security_audit.sh"
 
   merge_group:
 
@@ -29,13 +33,20 @@ permissions:
 jobs:
   security_audit:
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Fetch audit base commit
+        if: github.event_name != 'push'
+        run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Install cargo-audit
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
         with:
           tool: cargo-audit
       - name: Run audit check
+        env:
+          # Empty on `push`, so pushes to main audit the full lockfile.
+          AUDIT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: bash ci/scripts/security_audit.sh

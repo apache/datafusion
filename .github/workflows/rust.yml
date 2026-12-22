@@ -23,6 +23,13 @@
 # It is being rolled out incrementally across all workflows.
 # Track progress at https://github.com/apache/datafusion/issues/24487.
 #
+# ## Run the workflow locally
+#
+# cargo xtask ci workflow rust
+#
+# Runs this CI workflow locally. Steps with missing prerequisites are skipped.
+# It is not yet a 1:1 match with CI; see the tracking issue above for progress.
+#
 # # Pushes to `main`
 #
 # Commits reach upstream `main` through the merge queue, which runs this
@@ -45,19 +52,47 @@
 # so it stays the gate. PRs from branches in this repository, and fork PRs to
 # release branches, which have no merge queue, run every job here, as before.
 #
+# # Development notes
+#
+# When adding new test steps:
+# - Define new CI commands in `xtask/src/ci_steps.rs` and invoke them here
+#   with `cargo xtask ci step ...`.
+# - Keep `WORKFLOWS` in `xtask/src/ci_workflows.rs` in sync with job and step
+#   changes so local command can reproduce this workflow with:
+#   `cargo xtask ci workflow rust`
+#
 name: Rust
 
+env:
+  # Use ASF 2 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-slim'.
+  ASF_RUNNER_2_CPU: &ASF_RUNNER_2_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+  # Use ASF 4 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-latest'.
+  ASF_RUNNER_4_CPU: &ASF_RUNNER_4_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 16 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 32 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_32_CPU: &ASF_RUNNER_32_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=32,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+
+  # Skip fork PRs to main; CI runs on the fork and again in the merge queue.
+  RUN_UNLESS_FORK_PR_TO_MAIN: &RUN_UNLESS_FORK_PR_TO_MAIN ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+  # Skip upstream main pushes; the merge queue checks them first.
+  RUN_UNLESS_POST_MERGE_PUSH: &RUN_UNLESS_POST_MERGE_PUSH ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
+  # Run when neither skip condition above applies.
+  RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH: &RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+
 concurrency:
-  # Fork runs cancel superseded runs on the same branch. Upstream main and
+  # Fork pushes cancel superseded runs on the same branch. Upstream main and
   # merge queue runs keep separate groups for each SHA.
   group: ${{ github.repository }}-${{ github.head_ref || (github.repository == 'apache/datafusion' && github.sha || github.ref) }}-${{ github.workflow }}
   cancel-in-progress: true
 
 on:
   push:
-    branches:
-      - main
-      - 'branch-*'
+    branches-ignore:
+      - 'gh-readonly-queue/**'
+      - 'dependabot/**'
     paths-ignore:
       - "docs/**"
       - "**.md"
@@ -74,47 +109,28 @@ permissions:
   contents: read
 
 jobs:
-  # Check crate compiles and base cargo check passes
-  linux-build-lib:
-    name: linux build test
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=8,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
-    container:
-      image: amd64/rust
-    steps:
-      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup-builder
-        with:
-          disk-cleanup-threshold-gb: 20
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
-      - name: Prepare cargo build
-        # `--locked` asserts that Cargo.lock is up to date with the manifest.
-        run: cargo xtask ci step check workspace
-      - &sccache-stats
-        name: Report compiler cache statistics
-        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
-        run: sccache --show-stats
-
   # Check datafusion-common features
   #
   # Ensure via `cargo check` that the crate can be built with a
   # subset of the features packages enabled.
   linux-datafusion-common-features:
     name: cargo check datafusion-common features
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: &xlarge-runner ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_4_CPU
+    timeout-minutes: 15
     container:
       image: amd64/rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check" # Keep cargo check artifacts separate from test builds.
       - name: Check datafusion-common (default features)
         run: cargo xtask ci step check datafusion-common default
       #
@@ -123,7 +139,6 @@ jobs:
       - name: Check datafusion-common (no-default-features)
         run: cargo xtask ci step check datafusion-common no-default
         # Note: don't check other feature flags as datafusion-common is not typically used standalone
-      - *sccache-stats
 
   # Check datafusion-substrait features
   #
@@ -131,11 +146,9 @@ jobs:
   # subset of the features packages enabled.
   linux-datafusion-substrait-features:
     name: cargo check datafusion-substrait features
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    env:
-      CARGO_INCREMENTAL: "0"
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
@@ -143,8 +156,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check"
       - name: Check datafusion-substrait (default features)
         run: cargo xtask ci step check datafusion-substrait default
         #
@@ -160,7 +178,6 @@ jobs:
           apt-get install -y cmake
       - name: Check datafusion-substrait (protoc)
         run: cargo xtask ci step check datafusion-substrait protoc
-      - *sccache-stats
 
   # Check datafusion-proto features
   #
@@ -168,9 +185,9 @@ jobs:
   # subset of the features packages enabled.
   linux-datafusion-proto-features:
     name: cargo check datafusion-proto features
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
@@ -178,8 +195,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check"
       - name: Check datafusion-proto (default features)
         run: cargo xtask ci step check datafusion-proto default
       #
@@ -193,7 +215,6 @@ jobs:
         run: cargo xtask ci step check datafusion-proto parquet
       - name: Check datafusion-proto (avro)
         run: cargo xtask ci step check datafusion-proto avro
-      - *sccache-stats
 
   # Check datafusion-ffi features
   #
@@ -201,9 +222,9 @@ jobs:
   # subset of the features packages enabled.
   linux-datafusion-ffi-features:
     name: cargo check datafusion-ffi features
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
@@ -211,11 +232,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          # Saves the Runs-On cache; the functions check saves GitHub's.
+          save-if: ${{ github.ref_name == 'main' }}
+          shared-key: "amd-ci-check"
       - name: Check datafusion-ffi (no-default-features)
         run: cargo xtask ci step check datafusion-ffi no-default
-      - *sccache-stats
 
 
   # Check datafusion crate features
@@ -224,11 +250,9 @@ jobs:
   # subset of the features packages enabled.
   linux-cargo-check-datafusion:
     name: cargo check datafusion features
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    env:
-      CARGO_INCREMENTAL: "0"
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
@@ -236,8 +260,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check"
       - name: Check datafusion (default features)
         run: cargo xtask ci step check datafusion default
       #
@@ -281,7 +310,6 @@ jobs:
         run: cargo xtask ci step check datafusion unicode_expressions
       - name: Check parquet encryption (parquet_encryption)
         run: cargo xtask ci step check datafusion parquet_encryption
-      - *sccache-stats
 
   # Check datafusion-functions crate features
   #
@@ -289,17 +317,23 @@ jobs:
   # subset of the features packages enabled.
   linux-cargo-check-datafusion-functions:
     name: cargo check datafusion-functions features
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *xlarge-runner
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
+    runs-on: *ASF_RUNNER_4_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          # Saves GitHub's cache; the FFI check saves the Runs-On one.
+          save-if: ${{ github.ref_name == 'main' }}
+          shared-key: "amd-ci-check"
       - name: Check datafusion-functions (default features)
         run: cargo xtask ci step check datafusion-functions default
       #
@@ -321,14 +355,16 @@ jobs:
         run: cargo xtask ci step check datafusion-functions string_expressions
       - name: Check datafusion-functions (unicode_expressions)
         run: cargo xtask ci step check datafusion-functions unicode_expressions
-      - *sccache-stats
 
   # Library and integration tests
   linux-test:
     name: cargo test (amd64)
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
+    # This job is often on the merge queue's critical path. A larger runner
+    # lets more tests run in parallel so PRs can merge sooner.
+    # https://github.com/apache/datafusion/actions/workflows/rust.yml?query=event%3Amerge_group
+    runs-on: *ASF_RUNNER_32_CPU
+    timeout-minutes: 90
     container:
       image: amd64/rust
       volumes:
@@ -336,22 +372,24 @@ jobs:
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
       - name: Install llvm-tools-preview
         run: rustup component add llvm-tools-preview
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
         with:
           tool: cargo-llvm-cov
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
-      - name: Run tests with workspace and SQLLogicTest coverage
-        run: cargo xtask ci step test workspace
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: ${{ github.ref_name == 'main' }}
+          shared-key: "amd-ci"
+      - name: Run workspace tests and collect both workspace and SQLLogicTest coverage
+        run: cargo xtask ci step test workspace --coverage
       - parallel:
           - name: Verify Working Directory Clean
             run: git diff --exit-code
@@ -380,25 +418,24 @@ jobs:
           disable_search: true
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
-      - *sccache-stats
 
   # datafusion-cli tests
   linux-test-datafusion-cli:
     name: cargo test datafusion-cli (amd64)
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
-        run: rustup toolchain install
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        run: rustup toolchain install stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: false # set in linux-test
+          shared-key: "amd-ci"
       # The storage integration tests start RustFS containers. Pulling the image
       # once up front keeps the pull off the critical path of the tests, which
       # would otherwise pull it several times concurrently and occasionally fail
@@ -418,26 +455,28 @@ jobs:
         run: cargo xtask ci step test cli
       - name: Verify Working Directory Clean
         run: git diff --exit-code
-      - *sccache-stats
+
 
   linux-test-example:
     name: cargo examples (amd64)
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 60
     container:
       image: amd64/rust
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: ${{ github.ref_name == 'main' }}
+          shared-key: "amd-ci-linux-test-example"
       - name: Run examples
         run: |
           # test datafusion-sql examples
@@ -446,25 +485,23 @@ jobs:
           ci/scripts/rust_example.sh
       - name: Verify Working Directory Clean
         run: git diff --exit-code
-      - *sccache-stats
 
   # Run `cargo test doc` (test documentation examples)
   linux-test-doc:
     name: cargo test doc (amd64)
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
       - name: Run doctests
         run: cargo xtask ci step test doctest
       - name: Verify Working Directory Clean
@@ -473,9 +510,9 @@ jobs:
   # Run `cargo doc` to ensure the rustdoc is clean
   linux-rustdoc:
     name: cargo doc
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
@@ -483,13 +520,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
       - name: Run cargo doc
         run: ci/scripts/rust_docs.sh
 
   linux-wasm-pack:
     name: build and run with wasm-pack
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       # Use the preinstalled Clang 18 even if the runner's default Clang changes.
       CC_wasm32_unknown_unknown: clang-18
@@ -505,7 +545,7 @@ jobs:
               clang-18 --version
               clang++-18 --version
           - name: Setup wasm-pack
-            uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+            uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
             with:
               tool: wasm-pack
       - name: Run tests with headless mode
@@ -519,21 +559,20 @@ jobs:
   # verify that the benchmark queries return the correct results
   verify-benchmark-results:
     name: verify benchmark results (amd64)
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 45
     container:
       image: amd64/rust
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - parallel:
           - name: Setup Rust toolchain
             uses: ./.github/actions/setup-builder
+            with:
+              rust-version: stable
           - name: Generate benchmark data and expected query results
             run: |
               mkdir -p datafusion/sqllogictest/test_files/tpch/data
@@ -543,17 +582,15 @@ jobs:
               ./dbgen -f -s 0.1
               mv *.tbl ../datafusion/sqllogictest/test_files/tpch/data
       - name: Verify that benchmark queries return expected results
-        run: |
-          cargo xtask ci step test benchmark-plan
-          cargo xtask ci step test benchmark-sqllogic
+        run: cargo xtask ci step test benchmark-sqllogic
       - name: Verify Working Directory Clean
         run: git diff --exit-code
 
   sqllogictest-postgres:
     name: "Run sqllogictest with Postgres runner"
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     services:
@@ -573,12 +610,11 @@ jobs:
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
       - name: Run sqllogictest
         run: cargo xtask ci step test postgres
         env:
@@ -588,20 +624,19 @@ jobs:
 
   sqllogictest-substrait:
     name: "Run sqllogictest in Substrait round-trip mode"
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
       - name: Run sqllogictest
         # TODO: Right now several tests are failing in Substrait round-trip mode, so this
         #  command cannot be run for all the .slt files. Run a supported subset
@@ -610,25 +645,7 @@ jobs:
         run: |
           cargo xtask ci step test substrait
           cargo xtask ci step test substrait-optimized
-
-  #  Temporarily commenting out the Windows flow, the reason is enormously slow running build
-  #  Waiting for new Windows 2025 github runner
-  #  Details: https://github.com/apache/datafusion/issues/13726
-  #
-  #  windows:
-  #    name: cargo test (win64)
-  #    runs-on: windows-latest
-  #    steps:
-  #      - uses: actions/checkout@v4
-  #        with:
-  #          submodules: true
-  #      - name: Setup Rust toolchain
-  #        uses: ./.github/actions/setup-windows-builder
-  #      - name: Run tests (excluding doctests)
-  #        shell: bash
-  #        run: |
-  #          export PATH=$PATH:$HOME/d/protoc/bin
-  #          cargo test --lib --tests --bins --features avro,json,backtrace
+          cargo xtask ci step test unparser
 
   # macOS scope is narrowed to `datafusion-ffi`: the only bug class amd64
   # cannot reproduce is FFI cdylib loading (`.dylib` vs `.so` resolution in
@@ -639,29 +656,27 @@ jobs:
     name: cargo test (macos-aarch64)
     if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') && !(github.repository != 'apache/datafusion') }}
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-macos-aarch64-builder
       - name: Run datafusion-ffi tests
         shell: bash
         run: cargo xtask ci step test ffi
-      - *sccache-stats
 
   vendor:
     name: Verify Vendored Code
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: &small-runner ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_2_CPU
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Install protoc
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
         with:
           tool: protoc@3.36.2
       - name: Run gen
@@ -672,8 +687,9 @@ jobs:
 
   check-fmt:
     name: Check cargo fmt
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
-    runs-on: *small-runner
+    if: *RUN_UNLESS_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_2_CPU
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain
@@ -684,8 +700,9 @@ jobs:
 
   check-workflow-tool-installs:
     name: Check GitHub Actions install tooling
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
-    runs-on: *small-runner
+    if: *RUN_UNLESS_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_2_CPU
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Check workflow tool installs
@@ -694,38 +711,41 @@ jobs:
 
   clippy:
     name: clippy
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 60
     container:
       image: amd64/rust
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - name: Configure compiler cache
-        uses: ./.github/actions/setup-sccache
+        with:
+          rust-version: stable
+      - parallel:
+          - name: Install Clippy
+            run: rustup component add clippy
+          - name: Rust Dependency Cache
+            uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+            with:
+              save-if: ${{ github.ref_name == 'main' }}
+              shared-key: "amd-ci-clippy"
       - name: Install CMake
         # The all-features check builds snmalloc-sys, which requires CMake.
         run: apt-get install -y --no-install-recommends cmake
       - name: Run clippy
         run: ci/scripts/rust_clippy.sh
-      - *sccache-stats
 
   cargo-toml-formatting-checks:
     name: check Cargo.toml formatting
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *small-runner
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_2_CPU
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
       - name: Install taplo
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
         with:
           tool: taplo-cli@0.10.0
       # if you encounter an error, try running 'taplo format' to fix the formatting automatically.
@@ -734,21 +754,19 @@ jobs:
 
   config-docs-check:
     name: check configs.md and ***_functions.md is up-to-date
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 1
-      - name: Checkout test data
-        uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          rust-version: stable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "24"
       - name: Check generated config and function docs
@@ -763,16 +781,15 @@ jobs:
 # 3. Compares the result against the committed README.md and fails if out-of-date
   examples-docs-check:
     name: check example README is up-to-date
-    needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *xlarge-runner
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_4_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
+
       - parallel:
           - name: Mark repository as safe for git
             # Required for git commands inside container (avoids "dubious ownership" error)
@@ -780,7 +797,7 @@ jobs:
 
           - name: Set up Node.js (required for prettier)
             # doc_prettier_check.sh uses npx to run prettier for Markdown formatting
-            uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+            uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
             with:
               node-version: '24'
 
@@ -793,7 +810,8 @@ jobs:
   # See: https://github.com/apache/datafusion/pull/14305
   examples-check-datafusion-crates:
     name: Check datafusion crates used in datafusion-examples
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: python3 ci/scripts/check_examples_datafusion_crates.py
@@ -805,8 +823,9 @@ jobs:
   # - datafusion-cli
   msrv:
     name: Verify MSRV (Min Supported Rust Version)
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *xlarge-runner
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_4_CPU
+    timeout-minutes: 30
     container:
       image: amd64/rust
     steps:
@@ -814,7 +833,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Install cargo-msrv
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112  # v2.91.5
         with:
           tool: cargo-msrv
 
@@ -857,8 +876,9 @@ jobs:
   # publishing them to crates.io, with a publishing dry run.
   depcheck:
     name: Circular Dependency Check
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *small-runner
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
+    runs-on: *ASF_RUNNER_2_CPU
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Rust toolchain

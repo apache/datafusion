@@ -5,7 +5,7 @@
 //! Workspace coverage with one SLT run and separate SLT-only and combined reports.
 
 use crate::Result;
-use crate::command::{CommandSpec, EnvReader};
+use crate::command::{CommandError, CommandSpec, EnvReader};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -34,19 +34,17 @@ pub(crate) fn test_args() -> Vec<String> {
 }
 
 fn cargo(root: &Path, env_reader: EnvReader, args: &[String]) -> Result<CommandSpec> {
-    let mut builder = CommandSpec::builder(env_reader);
+    let mut builder = if args.first().is_some_and(|arg| arg == "llvm-cov") {
+        crate::ci_steps::coverage_command(root, env_reader)
+    } else {
+        CommandSpec::builder(env_reader)
+    };
     builder
         .program("cargo")
         .args(args)
         .current_dir(root)
         .env("RUST_BACKTRACE", "1")
         .failure_message("Workspace coverage failed");
-    if args.first().is_some_and(|arg| arg == "llvm-cov") {
-        builder.requires_executable(
-            "cargo-llvm-cov",
-            "install it with `cargo install cargo-llvm-cov --locked`",
-        );
-    }
     builder.build()
 }
 
@@ -239,24 +237,19 @@ fn remaining_test_args(selection: &[String], tests: &[TestTarget]) -> Vec<Vec<St
     commands
 }
 
-pub(crate) fn run(root: &Path, env_reader: EnvReader) -> Result<()> {
+pub(crate) fn run(
+    root: &Path,
+    env_reader: EnvReader,
+) -> std::result::Result<(), CommandError> {
     let selection = package_args();
-    let (packages, tests) = workspace_tests(root, env_reader, &selection)?;
-    for command in commands(root, env_reader, &selection, &packages, &tests)? {
+    let (packages, tests) =
+        workspace_tests(root, env_reader, &selection).map_err(CommandError::Failed)?;
+    let commands = commands(root, env_reader, &selection, &packages, &tests)
+        .map_err(CommandError::Failed)?;
+    for command in commands {
         command.execute()?;
     }
     Ok(())
-}
-
-pub(crate) fn explanation(root: &Path, env_reader: EnvReader) -> Result<String> {
-    let mut builder = CommandSpec::builder(env_reader);
-    builder
-        .program("cargo")
-        .args(["xtask", "ci", "step", "test", "workspace"])
-        .current_dir(root)
-        .failure_message("Workspace coverage failed")
-        .doc("Resolve coverage targets at runtime; run SLT once and write both reports.");
-    Ok(builder.build()?.explanation())
 }
 
 fn array(value: &Value) -> Result<&[Value]> {
@@ -346,7 +339,8 @@ coverage-core = { path = "../core", features = ["excluded-only"] }
             system_env,
             &strings(&["generate-lockfile", "--offline"]),
         )?
-        .execute()?;
+        .execute()
+        .map_err(|error| error.to_string())?;
         let selection = strings(&[
             "--workspace",
             "--exclude",
@@ -459,7 +453,8 @@ required-features = ["disabled"]
             system_env,
             &strings(&["generate-lockfile", "--offline"]),
         )?
-        .execute()?;
+        .execute()
+        .map_err(|error| error.to_string())?;
         let selection = strings(&[
             "--workspace",
             "--exclude",

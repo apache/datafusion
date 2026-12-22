@@ -68,7 +68,6 @@ FORK_PR_SKIPPED_JOBS = frozenset(
         "config-docs-check",
         "depcheck",
         "examples-docs-check",
-        "linux-build-lib",
         "linux-cargo-check-datafusion",
         "linux-cargo-check-datafusion-functions",
         "linux-datafusion-common-features",
@@ -165,7 +164,6 @@ def check_skip_conditions(workflow, required_checks):
                         f"not a required status check in .asf.yaml, so no "
                         f"run would gate it before it lands on main"
                     )
-
     return errors
 
 
