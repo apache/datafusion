@@ -488,9 +488,8 @@ fn date32_to_timestamp_preimage(
 ///
 /// For example, a timestamp literal of 1,234 milliseconds since the epoch has
 /// the exact preimage `Date64(1234)`. A literal of 1 second has the preimage
-/// `[Date64(1000), Date64(2000))` because every value in that interval
-/// truncates to 1 second. Truncation toward zero gives the epoch second the
-/// wider interval `[Date64(-999), Date64(1000))`.
+/// `[Date64(1000), Date64(2000))` and `-1` second has `[Date64(-1000), Date64(0))`
+/// because Arrow floors pre-epoch values toward negative infinity.
 fn date64_to_timestamp_preimage(
     source_type: &DataType,
     source: &DataType,
@@ -513,8 +512,7 @@ fn date64_to_timestamp_preimage(
             Some(CastPredicatePreimage::Exact(bound(*value)))
         }
         (TimeUnit::Second, ScalarValue::TimestampSecond(Some(value), _)) => {
-            let (lower, upper) =
-                trunc_toward_zero_bucket(*value, i128::from(MILLISECONDS))?;
+            let (lower, upper) = floor_bucket(*value, i128::from(MILLISECONDS))?;
             let lower = bound(Some(i64::try_from(lower).ok()?));
             let upper = bound(Some(i64::try_from(upper).ok()?));
             Interval::try_new(lower, upper)
@@ -595,7 +593,7 @@ fn timestamp_preimage(
     // same-unit cast maps the literal from one source value when it is aligned and
     // from none otherwise.
     let (lower, upper) = if source_scale > target_scale {
-        trunc_toward_zero_bucket(literal_value, source_scale / target_scale)?
+        floor_bucket(literal_value, source_scale / target_scale)?
     } else {
         let ratio = target_scale / source_scale;
         let literal_value = i128::from(literal_value);
@@ -629,41 +627,22 @@ fn timestamp_preimage(
         .map(CastPredicatePreimage::Range)
 }
 
-/// Returns the half-open source-domain bucket `[lower, upper)` that truncates
-/// toward zero to `value` when divided by `bucket_width`.
+/// Returns the half-open source-domain bucket `[lower, upper)` that floors
+/// (`div_euclid`) to `value` when divided by `bucket_width`.
 ///
-/// Timestamp precision narrowing follows integer truncation toward zero rather
-/// than mathematical floor. For example, when `bucket_width = 1_000_000`, both
-/// `999_999` and `-999_999` truncate to `0`, while `-1_000_000` truncates to
-/// `-1`.
-///
-/// This makes the inverse bucket depend on the sign of `value`:
-///
-/// * `value > 0`: `[value * width, (value + 1) * width)`
-/// * `value == 0`: `[1 - width, width)`, spanning small negative and positive
-///   values that both truncate to zero
-/// * `value < 0`: `[(value - 1) * width + 1, value * width + 1)`
+/// Arrow's temporal precision narrowing casts floor toward negative infinity,
+/// so every `value` (positive, zero, or negative) has the uniform bucket
+/// `[value * width, (value + 1) * width)`. For example, when
+/// `bucket_width = 1_000_000`, `0` and `999_999` floor to `0`, while
+/// `-1_000_000` and `-999_999` floor to `-1`.
 ///
 /// The arithmetic uses `checked_*` operations and returns `None` if an
 /// intermediate bound cannot be represented as `i128`.
-fn trunc_toward_zero_bucket(value: i64, bucket_width: i128) -> Option<(i128, i128)> {
-    let value = value as i128;
-    match value.cmp(&0) {
-        Ordering::Greater => {
-            let lower = value.checked_mul(bucket_width)?;
-            let upper = value.checked_add(1)?.checked_mul(bucket_width)?;
-            Some((lower, upper))
-        }
-        Ordering::Equal => Some((1_i128.checked_sub(bucket_width)?, bucket_width)),
-        Ordering::Less => {
-            let lower = value
-                .checked_sub(1)?
-                .checked_mul(bucket_width)?
-                .checked_add(1)?;
-            let upper = value.checked_mul(bucket_width)?.checked_add(1)?;
-            Some((lower, upper))
-        }
-    }
+fn floor_bucket(value: i64, bucket_width: i128) -> Option<(i128, i128)> {
+    let value = i128::from(value);
+    let lower = value.checked_mul(bucket_width)?;
+    let upper = value.checked_add(1)?.checked_mul(bucket_width)?;
+    Some((lower, upper))
 }
 
 fn timestamp_unit_scale(unit: &TimeUnit) -> i64 {
@@ -1075,7 +1054,7 @@ fn cast_between_timestamp(from: &DataType, to: &DataType, value: i128) -> Option
 
     match from_scale.cmp(&to_scale) {
         Ordering::Less => value.checked_mul(to_scale / from_scale),
-        Ordering::Greater => Some(value / (from_scale / to_scale)),
+        Ordering::Greater => Some(value.div_euclid(from_scale / to_scale)),
         Ordering::Equal => Some(value),
     }
 }
@@ -1921,8 +1900,8 @@ mod tests {
 
     #[test]
     fn test_cast_predicate_preimage_timestamp_narrowing_range() {
-        // Truncation toward zero decides the bucket by sign: positive, zero spans
-        // both sides, and negative buckets shift by one.
+        // Flooring toward negative infinity gives every bucket the uniform
+        // half-open interval `[value * width, (value + 1) * width)`.
         for (source_unit, target_unit, lit, lower, upper) in [
             (
                 TimeUnit::Nanosecond,
@@ -1931,19 +1910,13 @@ mod tests {
                 1_000_000_000,
                 1_001_000_000,
             ),
-            (
-                TimeUnit::Nanosecond,
-                TimeUnit::Millisecond,
-                0,
-                -999_999,
-                1_000_000,
-            ),
+            (TimeUnit::Nanosecond, TimeUnit::Millisecond, 0, 0, 1_000_000),
             (
                 TimeUnit::Nanosecond,
                 TimeUnit::Millisecond,
                 -1,
-                -1_999_999,
-                -999_999,
+                -1_000_000,
+                0,
             ),
             (
                 TimeUnit::Microsecond,
@@ -1956,13 +1929,13 @@ mod tests {
                 TimeUnit::Nanosecond,
                 TimeUnit::Second,
                 -2,
-                -2_999_999_999,
-                -1_999_999_999,
+                -2_000_000_000,
+                -1_000_000_000,
             ),
-            (TimeUnit::Nanosecond, TimeUnit::Microsecond, 0, -999, 1_000),
+            (TimeUnit::Nanosecond, TimeUnit::Microsecond, 0, 0, 1_000),
             (TimeUnit::Millisecond, TimeUnit::Second, 1, 1000, 2000),
-            (TimeUnit::Millisecond, TimeUnit::Second, -1, -1999, -999),
-            (TimeUnit::Microsecond, TimeUnit::Millisecond, 0, -999, 1000),
+            (TimeUnit::Millisecond, TimeUnit::Second, -1, -1000, 0),
+            (TimeUnit::Microsecond, TimeUnit::Millisecond, 0, 0, 1000),
         ] {
             assert_timestamp_narrowing_range(source_unit, target_unit, lit, lower, upper);
         }

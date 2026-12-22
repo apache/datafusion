@@ -841,28 +841,27 @@ select id from date_unwrap where cast(d64 as date) in (DATE '2025-01-01') order 
 1
 2
 
-# Pre-epoch dates. Arrow's Date64 -> Date32 cast divides by 86_400_000 and
-# truncates toward zero, so the pre-epoch sub-day value (id 4, -43200000 ms)
-# truncates to day 0 (1970-01-01), not to 1969-12-31. This is arrow's runtime
-# behavior; `scale_date_literal` only ever folds on exact whole-day multiples,
-# so it can never disagree with the value the cast actually produces.
+# Pre-epoch dates. Arrow's Date64 -> Date32 cast floors via `div_euclid`, so
+# the pre-epoch sub-day value (id 4, -43200000 ms) floors to 1969-12-31.
+# `scale_date_literal` only ever folds on exact whole-day multiples, so it can
+# never disagree with the value the cast actually produces.
 query ID
 select id, cast(d64 as date) as truncated from date_unwrap where d64 is not null order by id;
 ----
 1 2025-01-01
 2 2025-01-01
 3 1969-12-31
-4 1970-01-01
+4 1969-12-31
 
 query I
 select id from date_unwrap where cast(d64 as date) = DATE '1969-12-31' order by id;
 ----
 3
+4
 
 query I
 select id from date_unwrap where cast(d64 as date) = DATE '1970-01-01' order by id;
 ----
-4
 
 statement ok
 drop table date_unwrap;
@@ -909,10 +908,10 @@ EXPLAIN SELECT * FROM cast_preimage_ts
 WHERE CAST(ts_nano AS TIMESTAMP(3)) IS DISTINCT FROM arrow_cast(0, 'Timestamp(ms)');
 ----
 logical_plan
-01)Filter: cast_preimage_ts.ts_nano < TimestampNanosecond(-999999, None) OR cast_preimage_ts.ts_nano >= TimestampNanosecond(1000000, None)
+01)Filter: cast_preimage_ts.ts_nano < TimestampNanosecond(0, None) OR cast_preimage_ts.ts_nano >= TimestampNanosecond(1000000, None)
 02)--TableScan: cast_preimage_ts projection=[ts_nano, ts_milli]
 physical_plan
-01)FilterExec: ts_nano@0 < -999999 OR ts_nano@0 >= 1000000
+01)FilterExec: ts_nano@0 < 0 OR ts_nano@0 >= 1000000
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 query TT
@@ -994,10 +993,10 @@ EXPLAIN SELECT * FROM cast_preimage_ts
 WHERE CAST(ts_nano AS TIMESTAMP(3)) = arrow_cast(-1, 'Timestamp(ms)');
 ----
 logical_plan
-01)Filter: cast_preimage_ts.ts_nano >= TimestampNanosecond(-1999999, None) AND cast_preimage_ts.ts_nano < TimestampNanosecond(-999999, None)
+01)Filter: cast_preimage_ts.ts_nano >= TimestampNanosecond(-1000000, None) AND cast_preimage_ts.ts_nano < TimestampNanosecond(0, None)
 02)--TableScan: cast_preimage_ts projection=[ts_nano, ts_milli]
 physical_plan
-01)FilterExec: ts_nano@0 >= -1999999 AND ts_nano@0 < -999999
+01)FilterExec: ts_nano@0 >= -1000000 AND ts_nano@0 < 0
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Signed boundary rows, selected by id so the returned rows are explicit.
@@ -1031,17 +1030,16 @@ WHERE CAST(ts_milli AS TIMESTAMP(9)) = arrow_cast(-123456789, 'Timestamp(ns)');
 ----
 0
 
-# The narrowing bucket for -1ms is `[-1999999ns, -999999ns)`: ids 1-4 truncate
-# to -1, while ids 5 and 6 truncate to 0 and are excluded.
+# The narrowing bucket for -1ms is `[-1000000ns, 0ns)`: ids 3, 5, and 6 floor
+# to -1, while ids 1, 2, and 4 floor to -2 and are excluded.
 query I
 SELECT id FROM cast_preimage_nano
 WHERE CAST(ts_nano AS TIMESTAMP(3)) = arrow_cast(-1, 'Timestamp(ms)')
 ORDER BY ts_nano;
 ----
-1
-2
-4
 3
+5
+6
 
 # A typed NULL literal in a narrowing cast has no truncation bucket, so the CAST
 # is not rewritten and the query still matches no rows (three-valued logic).
@@ -1315,8 +1313,8 @@ physical_plan
 01)FilterExec: d@1 = 1970-01-01
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
-# Seconds truncate toward zero: -1s is [-1999ms, -999ms), 0s is
-# [-999ms, 1000ms), and 1s is [1000ms, 2000ms).
+# Seconds floor toward negative infinity: -1s is [-1000ms, 0ms), 0s is
+# [0ms, 1000ms), and 1s is [1000ms, 2000ms).
 query TT
 EXPLAIN SELECT * FROM cast_preimage_date64
 WHERE CAST(d AS TIMESTAMP(0)) = arrow_cast(-1, 'Timestamp(s)');
@@ -1338,10 +1336,10 @@ SELECT id,
 FROM cast_preimage_date64 ORDER BY id;
 ----
 1 false true false false false
-2 false true true false false
+2 false true false false false
 3 false true true false false
-4 false true false true false
-5 true true false true false
+4 false true true false false
+5 true true true false false
 6 false false false true false
 7 false false false true false
 8 false false false true false
@@ -1363,10 +1361,10 @@ SELECT id,
 FROM cast_preimage_date64 ORDER BY id;
 ----
 1 true true false false true true false
-2 false true false true false false true
+2 true true false false true true false
 3 false true false true false false true
-4 false false true true true true false
-5 false false true true true true false
+4 false true false true false false true
+5 false true false true false false true
 6 false false true true true true false
 7 false false true true true true false
 8 false false true true true true false
@@ -1398,8 +1396,9 @@ WHERE CAST(d AS TIMESTAMP(0)) IN
   (arrow_cast(-1, 'Timestamp(s)'), arrow_cast(1, 'Timestamp(s)'))
 ORDER BY id;
 ----
-2
 3
+4
+5
 9
 10
 
@@ -1467,7 +1466,7 @@ SELECT id,
 FROM cast_preimage_date_dict ORDER BY id;
 ----
 1 false false
-2 false true
+2 false false
 3 true true
 4 false false
 5 NULL NULL
@@ -1517,7 +1516,7 @@ query IBBBBB
 SELECT id,
   CAST(d64 AS TIMESTAMP(3)) = arrow_cast(-9223372036854775808, 'Timestamp(ms)'),
   CAST(d64 AS TIMESTAMP(3)) = arrow_cast(9223372036854775807, 'Timestamp(ms)'),
-  CAST(d64 AS TIMESTAMP(0)) = arrow_cast(-9223372036854775, 'Timestamp(s)'),
+  CAST(d64 AS TIMESTAMP(0)) = arrow_cast(-9223372036854776, 'Timestamp(s)'),
   CAST(d64 AS TIMESTAMP(0)) = arrow_cast(9223372036854775, 'Timestamp(s)'),
   CAST(d64 AS TIMESTAMP(0)) >= arrow_cast(9223372036854775807, 'Timestamp(s)')
 FROM cast_preimage_date_limits ORDER BY id;
