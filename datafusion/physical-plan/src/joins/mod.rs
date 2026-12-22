@@ -6,10 +6,13 @@
 
 use core::fmt;
 use std::fmt::{Display, Formatter};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use arrow::array::BooleanBufferBuilder;
 pub use asof_join::{AsOfJoinExec, AsOfMatchExpr};
 pub use cross_join::CrossJoinExec;
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::PhysicalExprRef;
 /// # Public Only for Internal Use:
 ///
@@ -53,6 +56,7 @@ mod join_filter;
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 pub mod join_hash_map;
+mod join_index;
 pub mod key_range_bitmap;
 
 use array_map::ArrayMap;
@@ -91,6 +95,48 @@ impl Map {
     /// Returns `true` if the map contains no elements.
     pub fn is_empty(&self) -> bool {
         self.num_of_distinct_key() == 0
+    }
+}
+
+/// A [`Map`] and the reservation for its memory, which the dynamic filter
+/// shares for as long as the plan lives. Held together, the memory stays
+/// reserved until the last holder drops the map.
+pub(crate) struct ReservedMap {
+    /// Shared, as [`HashTableLookupExpr::new`] takes one and compares by it.
+    map: Arc<Map>,
+    /// Also charged for data kept with the map, such as the pruning bitmap.
+    /// `None` for a map built outside a join; see [`HashTableLookupExpr::new`].
+    // Keep the reservation after the map it accounts for.
+    reservation: Option<MemoryReservation>,
+}
+
+impl ReservedMap {
+    /// Wraps `map` with the reservation it was charged to.
+    pub(crate) fn new(map: Map, reservation: MemoryReservation) -> Self {
+        Self {
+            map: Arc::new(map),
+            reservation: Some(reservation),
+        }
+    }
+
+    /// Wraps a map that was not charged to a pool.
+    pub(crate) fn unreserved(map: Arc<Map>) -> Self {
+        Self {
+            map,
+            reservation: None,
+        }
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservation.as_ref().map_or(0, MemoryReservation::size)
+    }
+}
+
+impl Deref for ReservedMap {
+    type Target = Map;
+
+    fn deref(&self) -> &Map {
+        &self.map
     }
 }
 

@@ -30,6 +30,11 @@ type CursorStream<C> = Box<dyn PartitionedStream<Output = Result<(C, RecordBatch
 /// Merges a stream of sorted cursors and record batches into a single sorted stream
 #[derive(Debug)]
 pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
+    /// Cursors for each input partition. `None` means the input is exhausted.
+    /// Declared first, so they drop before `in_progress` and `streams`, which
+    /// reserve the memory of their sort keys.
+    cursors: Vec<Option<Cursor<C>>>,
+
     in_progress: BatchBuilder,
 
     /// The sorted input streams to merge together
@@ -73,8 +78,15 @@ pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
     /// Target batch size
     batch_size: usize,
 
-    /// Cursors for each input partition. `None` means the input is exhausted
-    cursors: Vec<Option<Cursor<C>>>,
+    /// See [`Self::with_max_batch_bytes`]
+    max_batch_bytes: Option<usize>,
+
+    /// The average memory size of the rows of each input's current batch
+    avg_row_bytes: Vec<usize>,
+
+    /// The estimated memory size of the in-progress rows, tracked when
+    /// `max_batch_bytes` is set
+    in_progress_bytes: usize,
 
     /// Flag indicating whether we are in the mode of round-robin
     /// tie breaker for the loser tree winners.
@@ -133,9 +145,20 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             poll_reset_epochs: vec![0; stream_count],
             loser_tree: vec![],
             batch_size,
+            max_batch_bytes: None,
+            avg_row_bytes: vec![0; stream_count],
+            in_progress_bytes: 0,
             fetch,
             produced: 0,
         }
+    }
+
+    /// Also emits a batch once its rows take about `max_batch_bytes`, as
+    /// estimated from the average row size of the batches they come from,
+    /// before it has `batch_size` rows.
+    pub(crate) fn with_max_batch_bytes(mut self, max_batch_bytes: Option<usize>) -> Self {
+        self.max_batch_bytes = max_batch_bytes;
+        self
     }
 
     pub(crate) fn into_stream(self) -> SendableRecordBatchStream
@@ -171,7 +194,13 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             Some(Err(e)) => Poll::Ready(Err(e)),
             Some(Ok((cursor, batch))) => {
                 self.cursors[idx] = Some(Cursor::new(cursor));
-                Poll::Ready(self.in_progress.push_batch(idx, batch))
+                let num_rows = batch.num_rows();
+                let size = match self.in_progress.push_batch(idx, batch) {
+                    Ok(size) => size,
+                    Err(e) => return Poll::Ready(Err(e)),
+                };
+                self.avg_row_bytes[idx] = size.div_ceil(num_rows.max(1));
+                Poll::Ready(Ok(()))
             }
         }
     }
@@ -179,7 +208,10 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
     fn emit_in_progress_batch(&mut self) -> Result<Option<RecordBatch>> {
         let rows_before = self.in_progress.len();
         let result = self.in_progress.build_record_batch();
-        self.produced += rows_before - self.in_progress.len();
+        let rows_after = self.in_progress.len();
+        self.produced += rows_before - rows_after;
+        // Rows kept after an offset overflow are assumed to be of average size
+        self.in_progress_bytes = self.in_progress_bytes * rows_after / rows_before.max(1);
         result
     }
 
@@ -237,6 +269,9 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
                 // 3.1. add loser_tree[0] (minimum) stream to pending record batch
                 let winner_stream = self.loser_tree[0];
                 self.in_progress.push_row(winner_stream);
+                if self.max_batch_bytes.is_some() {
+                    self.in_progress_bytes += self.avg_row_bytes[winner_stream];
+                }
 
                 // 3.2. If the new row reached the limit
                 if self.fetch_reached() {
@@ -244,7 +279,11 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
                 }
 
                 // 3.3. if there is enough to emit for a full record batch
-                if self.in_progress.len() >= self.batch_size {
+                if self.in_progress.len() >= self.batch_size
+                    || self
+                        .max_batch_bytes
+                        .is_some_and(|max_bytes| self.in_progress_bytes >= max_bytes)
+                {
                     // 3.3.1 build pending record batch and reset builder
                     let Some(batch) = self.emit_in_progress_batch()? else {
                         return internal_err!("must have batch in progress to emit");
@@ -654,14 +693,17 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
 mod tests {
     use super::*;
     use crate::metrics::ExecutionPlanMetricsSet;
+    use crate::sorts::cursor::{ArrayValues, PrimitiveValues};
     use crate::sorts::stream::PartitionedStream;
     use arrow::array::Int32Array;
+    use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::{
         MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use futures::TryStreamExt;
     use std::cmp::Ordering;
+    use std::sync::atomic::{self, AtomicUsize};
 
     #[derive(Debug)]
     struct EmptyPartitionedStream;
@@ -749,5 +791,71 @@ mod tests {
 
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    /// Serves the same batch and a key array that is not part of it, like the
+    /// computed key that `FieldCursorStream` reserves
+    #[derive(Debug)]
+    struct ComputedKeyStream {
+        batch: RecordBatch,
+        key: Int32Array,
+        /// References to the key's buffer when this stream drops
+        key_refs: Arc<AtomicUsize>,
+    }
+
+    impl PartitionedStream for ComputedKeyStream {
+        type Output = Result<(ArrayValues<PrimitiveValues<i32>>, RecordBatch)>;
+
+        fn partitions(&self) -> usize {
+            1
+        }
+
+        fn poll_next(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _stream_idx: usize,
+        ) -> Poll<Option<Self::Output>> {
+            let values = ArrayValues::new(SortOptions::default(), &self.key);
+            Poll::Ready(Some(Ok((values, self.batch.clone()))))
+        }
+    }
+
+    impl Drop for ComputedKeyStream {
+        fn drop(&mut self) {
+            let key_refs = self.key.values().inner().strong_count();
+            self.key_refs.store(key_refs, atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cursors_drop_before_their_key_reservations() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2]))],
+        )?;
+        let key_refs = Arc::new(AtomicUsize::new(0));
+        let streams = ComputedKeyStream {
+            batch,
+            key: Int32Array::from(vec![2, 3]),
+            key_refs: Arc::clone(&key_refs),
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let mut stream = SortPreservingMergeStream::new(
+            Box::new(streams),
+            schema,
+            BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            1,
+            None,
+            MemoryConsumer::new("test").register(&pool),
+            true,
+        )
+        .into_stream();
+
+        // The cursor has a row left when the merge is dropped
+        assert!(stream.try_next().await?.is_some());
+        drop(stream);
+        assert_eq!(key_refs.load(atomic::Ordering::Relaxed), 1);
+        Ok(())
     }
 }

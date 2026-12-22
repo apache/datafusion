@@ -267,8 +267,6 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
             // Use explicit pattern match instead of a default
             // implementation, so that in the future if someone adds
             // new Expr types, they will check here as well
-            // TODO: remove the next line after `Expr::Wildcard` is removed
-            #[expect(deprecated)]
             Expr::Unnest(_)
             | Expr::ScalarVariable(_, _)
             | Expr::Alias(_)
@@ -299,7 +297,6 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
             | Expr::InSubquery(_)
             | Expr::SetComparison(_)
             | Expr::ScalarSubquery(_)
-            | Expr::Wildcard { .. }
             | Expr::Placeholder(_)
             | Expr::OuterReferenceColumn { .. }
             | Expr::HigherOrderFunction(_)
@@ -391,10 +388,8 @@ fn get_exprs_except_skipped(
     }
 }
 
-/// When a JOIN has a USING clause, the join columns appear in the output
-/// schema once per side (for inner/outer joins) or once total (for semi/anti
-/// joins). An unqualified wildcard should include each USING column only once.
-/// This function returns the duplicate columns that should be excluded.
+/// Returns duplicate `USING` columns to skip when expanding an unqualified
+/// wildcard over the [join output schema](crate::JoinType#output-schema).
 fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
     let output_columns: HashSet<_> = plan.schema().columns().into_iter().collect();
     let mut excluded = HashSet::new();
@@ -427,7 +422,7 @@ fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
     Ok(excluded)
 }
 
-/// Resolves an `Expr::Wildcard` to a collection of `Expr::Column`'s.
+/// Resolves a [`SelectExpr::Wildcard`](crate::select_expr::SelectExpr::Wildcard) to a collection of `Expr::Column`'s.
 pub fn expand_wildcard(
     schema: &DFSchema,
     plan: &LogicalPlan,
@@ -449,7 +444,7 @@ pub fn expand_wildcard(
     Ok(get_exprs_except_skipped(schema, &columns_to_skip))
 }
 
-/// Resolves an `Expr::Wildcard` to a collection of qualified `Expr::Column`'s.
+/// Resolves an [`SelectExpr::QualifiedWildcard`](crate::select_expr::SelectExpr::QualifiedWildcard) to a collection of qualified `Expr::Column`'s.
 pub fn expand_qualified_wildcard(
     qualifier: &TableReference,
     schema: &DFSchema,
@@ -2321,7 +2316,7 @@ mod tests {
             .unwrap_err();
         assert_snapshot!(
             err.strip_backtrace(),
-            @"Error during planning: Aggregate function calls cannot be nested: 'COUNT(b)' is nested inside 'sum(a + COUNT(b))'"
+            @"Error during planning: Aggregate function calls cannot be nested: 'count(b)' is nested inside 'sum(a + count(b))'"
         );
 
         // nested in the FILTER of an aggregate

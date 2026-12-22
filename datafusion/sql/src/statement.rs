@@ -14,7 +14,8 @@ use crate::parser::{
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use crate::utils::normalize_ident;
 
-use arrow::datatypes::{Field, FieldRef, Fields, Metadata};
+use arrow::datatypes::{FieldRef, Fields, Metadata};
+use datafusion_common::datatype::FieldExt;
 use datafusion_common::error::_plan_err;
 use datafusion_common::format::ExplainStatementOptions;
 use datafusion_common::parsers::CompressionTypeVariant;
@@ -54,8 +55,8 @@ use sqlparser::ast::{
     Assignment, AssignmentTarget, ColumnDef, CreateIndex, CreateTable,
     CreateTableOptions, Delete, DescribeAlias, Expr as SQLExpr, FromTable, Ident, Insert,
     ObjectName, ObjectType, Query, SchemaName, SetExpr, ShowCreateObject,
-    ShowStatementFilter, Statement, TableConstraint, TableFactor, TableWithJoins,
-    TransactionMode, UnaryOperator, Value,
+    ShowStatementFilter, Statement, TableAlias, TableConstraint, TableFactor,
+    TableWithJoins, TransactionMode, UnaryOperator, Value,
 };
 use sqlparser::parser::ParserError::ParserError;
 
@@ -1245,8 +1246,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     plan_err!("Delete OUTPUT clause not supported")?;
                 }
 
-                let table_name = self.get_delete_target(from)?;
-                self.delete_to_plan(&table_name, selection)
+                let (table_name, table_alias) = self.get_delete_target(from)?;
+                self.delete_to_plan(&table_name, table_alias, selection)
             }
 
             Statement::Merge(merge) => self.merge_to_plan(merge),
@@ -1385,8 +1386,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         let function_args = function_args
                             .into_iter()
                             .map(|arg| {
-                                let data_type =
-                                    self.convert_data_type_to_field(&arg.data_type)?;
+                                // Name the field after the argument, so that it can also
+                                // be used as the type of the placeholder in the body
+                                let field = self
+                                    .convert_data_type_to_field(&arg.data_type)?
+                                    .renamed(
+                                        arg.name.as_ref().map_or("", |name| &name.value),
+                                    );
 
                                 let default_expr = match arg.default_expr {
                                     Some(expr) => Some(self.sql_to_expr(
@@ -1399,7 +1405,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                 Ok(OperateFunctionArg {
                                     name: arg.name,
                                     default_expr,
-                                    data_type: data_type.data_type().clone(),
+                                    field,
                                 })
                             })
                             .collect::<Result<Vec<OperateFunctionArg>>>();
@@ -1432,15 +1438,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // Convert resulting expression to data fusion expression
                 //
                 let arg_types = args.as_ref().map(|arg| {
-                    arg.iter()
-                        .map(|t| {
-                            let name = match t.name.clone() {
-                                Some(name) => name.value,
-                                None => "".to_string(),
-                            };
-                            Arc::new(Field::new(name, t.data_type.clone(), true))
-                        })
-                        .collect::<Vec<_>>()
+                    arg.iter().map(|t| Arc::clone(&t.field)).collect::<Vec<_>>()
                 });
                 // Validate parameter style
                 if let Some(ref fields) = arg_types {
@@ -1502,7 +1500,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         temporary,
                         name,
                         args,
-                        return_type.map(|f| f.data_type().clone()),
+                        return_type,
                         params,
                     )?));
 
@@ -1634,7 +1632,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
-    fn get_delete_target(&self, from: FromTable) -> Result<ObjectName> {
+    fn get_delete_target(
+        &self,
+        from: FromTable,
+    ) -> Result<(ObjectName, Option<TableAlias>)> {
         let mut from = match from {
             FromTable::WithFromKeyword(v) => v,
             FromTable::WithoutKeyword(v) => v,
@@ -1650,13 +1651,20 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         if !table_factor.joins.is_empty() {
             return not_impl_err!("DELETE FROM only supports single table, got: joins");
         }
-        let TableFactor::Table { name, .. } = table_factor.relation else {
+        let TableFactor::Table { name, alias, .. } = table_factor.relation else {
             return not_impl_err!(
                 "DELETE FROM only supports single table, got: {table_factor:?}"
             );
         };
 
-        Ok(name)
+        if alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+        {
+            return not_impl_err!("DELETE target alias column lists are not supported");
+        }
+
+        Ok((name, alias))
     }
 
     /// Generate a logical plan from a "SHOW TABLES" query
@@ -1732,8 +1740,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         let partition_by = statement
             .partitioned_by
-            .iter()
-            .map(|col| input_schema.field_with_name(table_ref.as_ref(), col))
+            .into_iter()
+            .map(|col| {
+                let col = self.ident_normalizer.normalize(col);
+                input_schema.field_with_name(table_ref.as_ref(), &col)
+            })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .map(|f| f.name().to_owned())
@@ -1853,6 +1864,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 "File compression type cannot be set for PARQUET, AVRO, or ARROW files."
             )?;
         }
+
+        let table_partition_cols = table_partition_cols
+            .into_iter()
+            .map(|col| self.ident_normalizer.normalize(col))
+            .collect();
 
         let mut planner_context = PlannerContext::new();
 
@@ -2276,31 +2292,34 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     fn delete_to_plan(
         &self,
         table_name: &ObjectName,
+        table_alias: Option<TableAlias>,
         predicate_expr: Option<SQLExpr>,
     ) -> Result<LogicalPlan> {
         // Do a table lookup to verify the table exists
         let table_ref = self.object_name_to_table_reference(table_name.clone())?;
         let table_source = self.context_provider.get_table_source(table_ref.clone())?;
-        let schema = DFSchema::try_from_qualified_schema(
-            table_ref.clone(),
-            &table_source.schema(),
-        )?;
         let scan =
             LogicalPlanBuilder::scan(table_ref.clone(), Arc::clone(&table_source), None)?
                 .build()?;
+        let scan = match table_alias {
+            Some(alias) => self.apply_table_alias(scan, alias)?,
+            None => scan,
+        };
         let mut planner_context = PlannerContext::new();
 
         let source = match predicate_expr {
             None => scan,
             Some(predicate_expr) => {
-                let filter_expr =
-                    self.sql_to_expr(predicate_expr, &schema, &mut planner_context)?;
-                let schema = Arc::new(schema);
+                let filter_expr = self.sql_to_expr(
+                    predicate_expr,
+                    scan.schema(),
+                    &mut planner_context,
+                )?;
                 let mut using_columns = HashSet::new();
                 expr_to_columns(&filter_expr, &mut using_columns)?;
                 let filter_expr = normalize_col_with_schemas_and_ambiguity_check(
                     filter_expr,
-                    &[&[&schema]],
+                    &[&[scan.schema()]],
                     &[using_columns],
                 )?;
                 LogicalPlan::Filter(Filter::try_new(filter_expr, Arc::new(scan))?)
