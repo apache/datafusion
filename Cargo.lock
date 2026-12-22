@@ -1777,7 +1777,7 @@ dependencies = [
  "half",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "liblzma",
  "log",
  "nix 0.32.0",
@@ -1848,7 +1848,7 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-session",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "object_store",
  "parking_lot 0.13.0",
@@ -1874,7 +1874,7 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-pruning",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "object_store",
  "percent-encoding",
@@ -1931,7 +1931,7 @@ dependencies = [
  "hex",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libc",
  "log",
  "num-traits",
@@ -1980,7 +1980,7 @@ dependencies = [
  "futures",
  "glob",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "liblzma",
  "log",
  "object_store",
@@ -2013,7 +2013,7 @@ dependencies = [
  "datafusion-proto-models",
  "datafusion-session",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "object_store",
  "tokio",
 ]
@@ -2117,7 +2117,7 @@ dependencies = [
  "datafusion-pruning",
  "datafusion-session",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "object_store",
  "parking_lot 0.13.0",
@@ -2215,7 +2215,7 @@ dependencies = [
  "env_logger",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "recursive",
  "serde",
  "serde_json",
@@ -2231,7 +2231,7 @@ dependencies = [
  "datafusion-common",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "rstest",
 ]
 
@@ -2316,7 +2316,7 @@ dependencies = [
  "datafusion-physical-expr-common",
  "env_logger",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "md-5 0.11.0",
  "memchr",
@@ -2345,7 +2345,7 @@ dependencies = [
  "datafusion-physical-expr-common",
  "half",
  "hashbrown 0.17.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "num-traits",
  "rand 0.9.4",
@@ -2382,7 +2382,7 @@ dependencies = [
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
  "hashbrown 0.17.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "itoa",
  "log",
  "memchr",
@@ -2481,7 +2481,7 @@ dependencies = [
  "env_logger",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "recursive",
  "regex",
@@ -2506,7 +2506,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "parking_lot 0.13.0",
  "petgraph",
  "rand 0.9.4",
@@ -2527,7 +2527,7 @@ dependencies = [
  "datafusion-functions",
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
- "itertools 0.15.0",
+ "itertools 0.16.0",
 ]
 
 [[package]]
@@ -2542,7 +2542,7 @@ dependencies = [
  "datafusion-proto-models",
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "parking_lot 0.13.0",
  "pin-project",
  "rand 0.9.4",
@@ -2566,7 +2566,7 @@ dependencies = [
  "datafusion-pruning",
  "datafusion-session",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "recursive",
  "tokio",
 ]
@@ -2604,7 +2604,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "loom",
  "num-traits",
@@ -2697,7 +2697,7 @@ dependencies = [
  "datafusion-physical-expr-common",
  "datafusion-physical-plan",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "rstest",
 ]
@@ -2734,7 +2734,7 @@ dependencies = [
  "env_logger",
  "indexmap 2.15.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "recursive",
  "regex",
@@ -2760,7 +2760,7 @@ dependencies = [
  "futures",
  "half",
  "indicatif",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "num-traits",
  "object_store",
@@ -2787,7 +2787,7 @@ dependencies = [
  "datafusion-functions-aggregate",
  "half",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "object_store",
  "pbjson-types",
  "prost",
@@ -3898,6 +3898,15 @@ name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -5096,7 +5105,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph",
@@ -5115,7 +5124,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
