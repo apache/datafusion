@@ -35,6 +35,10 @@ impl CliSessionContext for MyUnionerContext {
         &self.ctx
     }
 
+    fn session_ctx_mut(&mut self) -> &mut SessionContext {
+        &mut self.ctx
+    }
+
     fn session_state(&self) -> SessionState {
         self.ctx.state()
     }
