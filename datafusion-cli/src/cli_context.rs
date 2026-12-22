@@ -26,6 +26,12 @@ pub trait CliSessionContext {
     /// Get an atomic reference counted task context.
     fn task_ctx(&self) -> Arc<TaskContext>;
 
+    /// Get the underlying `SessionContext`
+    fn session_ctx(&self) -> &SessionContext;
+
+    /// Get a mutable reference to the underlying `SessionContext`
+    fn session_ctx_mut(&mut self) -> &mut SessionContext;
+
     /// Get the session state.
     fn session_state(&self) -> SessionState;
 
@@ -92,6 +98,14 @@ pub trait CliSessionContext {
 impl CliSessionContext for SessionContext {
     fn task_ctx(&self) -> Arc<TaskContext> {
         self.task_ctx()
+    }
+
+    fn session_ctx(&self) -> &Self {
+        self
+    }
+
+    fn session_ctx_mut(&mut self) -> &mut Self {
+        self
     }
 
     fn session_state(&self) -> SessionState {

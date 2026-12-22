@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use clap::Parser as _;
 use datafusion::{
     dataframe::DataFrame,
     error::DataFusionError,
@@ -15,9 +16,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use datafusion_cli::{
-    cli_context::CliSessionContext, exec::exec_from_repl,
-    object_storage::instrumented::InstrumentedObjectStoreRegistry,
-    print_options::PrintOptions,
+    CliArgs, CliSession, cli_context::CliSessionContext, run_cli_session_context,
 };
 use object_store::ObjectStore;
 
@@ -26,18 +25,18 @@ struct MyUnionerContext {
     ctx: SessionContext,
 }
 
-impl Default for MyUnionerContext {
-    fn default() -> Self {
-        Self {
-            ctx: SessionContext::new(),
-        }
-    }
-}
-
 #[async_trait::async_trait]
 impl CliSessionContext for MyUnionerContext {
     fn task_ctx(&self) -> Arc<TaskContext> {
         self.ctx.task_ctx()
+    }
+
+    fn session_ctx(&self) -> &SessionContext {
+        &self.ctx
+    }
+
+    fn session_ctx_mut(&mut self) -> &mut SessionContext {
+        &mut self.ctx
     }
 
     fn session_state(&self) -> SessionState {
@@ -71,16 +70,9 @@ impl CliSessionContext for MyUnionerContext {
 #[tokio::main]
 /// Runs the example.
 pub async fn main() {
-    let my_ctx = MyUnionerContext::default();
+    env_logger::init();
+    let CliSession { ctx, options, .. } = CliArgs::parse().into_session().unwrap();
+    let my_ctx = MyUnionerContext { ctx };
 
-    let mut print_options = PrintOptions {
-        format: datafusion_cli::print_format::PrintFormat::Automatic,
-        quiet: false,
-        maxrows: datafusion_cli::print_options::MaxRows::Unlimited,
-        color: true,
-        target_width: datafusion_cli::print_options::TargetWidth::Auto,
-        instrumented_registry: Arc::new(InstrumentedObjectStoreRegistry::new()),
-    };
-
-    exec_from_repl(&my_ctx, &mut print_options).await.unwrap();
+    run_cli_session_context(&my_ctx, options).await.unwrap();
 }

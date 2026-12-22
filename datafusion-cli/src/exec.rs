@@ -842,6 +842,14 @@ mod tests {
                 self.inner.task_ctx()
             }
 
+            fn session_ctx(&self) -> &SessionContext {
+                &self.inner
+            }
+
+            fn session_ctx_mut(&mut self) -> &mut SessionContext {
+                &mut self.inner
+            }
+
             fn session_state(&self) -> SessionState {
                 self.inner.state()
             }

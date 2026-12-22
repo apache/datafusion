@@ -25,4 +25,4 @@ pub mod print_options;
 mod args;
 mod runner;
 pub use args::CliArgs;
-pub use runner::{CliSession, CliSessionOptions};
+pub use runner::{CliSession, CliSessionOptions, run_cli_session_context};
