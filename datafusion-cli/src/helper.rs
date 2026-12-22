@@ -7,18 +7,11 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
+use crate::complete::{SqlAutocompleter, SqlCompleter};
 use crate::highlighter::{Color, NoSyntaxHighlighter, SyntaxHighlighter};
 
 use datafusion::execution::context::SessionState;
 use datafusion::sql::parser::{DFParser, DFParserBuilder, Statement};
-use datafusion::sql::sqlparser::{
-    ast::{Statement as SqlStatement, TableFactor},
-    dialect::{Dialect as SqlDialect, dialect_from_str},
-    keywords::Keyword,
-    parser::Parser,
-    tokenizer::{Span, Token, TokenWithSpan, Tokenizer},
-};
-use datafusion_common::TableReference;
 use datafusion_common::config::{Dialect, SqlParserOptions};
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
@@ -35,7 +28,7 @@ pub struct CliHelper {
     completer: FilenameCompleter,
     dialect: Dialect,
     recursion_limit: usize,
-    session_state: Option<SessionState>,
+    sql_completer: Box<dyn SqlCompleter>,
     highlighter: Box<dyn Highlighter>,
     /// Tracks whether to show the default hint. Set to `false` once the user
     /// types anything, so the hint doesn't reappear after deleting back to
@@ -54,7 +47,7 @@ impl CliHelper {
             completer: FilenameCompleter::new(),
             dialect: *dialect,
             recursion_limit: SqlParserOptions::default().recursion_limit.get(),
-            session_state: None,
+            sql_completer: Box::new(SqlAutocompleter::default()),
             highlighter,
             show_hint: Cell::new(true),
         }
@@ -62,7 +55,12 @@ impl CliHelper {
 
     pub(crate) fn set_session_state(&mut self, state: SessionState) {
         self.set_parser_options(&state.config_options().sql_parser);
-        self.session_state = Some(state);
+        self.sql_completer.set_session_state(state);
+    }
+
+    /// Replace the default SQL completer.
+    pub fn set_sql_completer(&mut self, sql_completer: Box<dyn SqlCompleter>) {
+        self.sql_completer = sql_completer;
     }
 
     pub fn set_dialect(&mut self, dialect: &Dialect) {
@@ -76,31 +74,6 @@ impl CliHelper {
     pub fn set_parser_options(&mut self, options: &SqlParserOptions) {
         self.set_dialect(&options.dialect);
         self.recursion_limit = options.recursion_limit.get();
-    }
-
-    fn complete_table(&self, line: &str, pos: usize) -> Option<(usize, Vec<Pair>)> {
-        let state = self.session_state.as_ref()?;
-        let dialect = dialect_from_str(self.dialect)?;
-        let prefix = table_prefix(line, pos, dialect.as_ref(), self.recursion_limit)?;
-        let schema = state.schema_for_ref(TableReference::bare(prefix)).ok()?;
-        let mut names = schema.table_names().ok()?;
-        let normalize = state.config_options().sql_parser.enable_ident_normalization;
-        names.retain(|name| {
-            name.get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-                && (!normalize || !name.bytes().any(|b| b.is_ascii_uppercase()))
-                && is_bare_name(name, dialect.as_ref())
-        });
-        names.sort_unstable();
-        names.dedup();
-        let candidates = names
-            .into_iter()
-            .map(|name| Pair {
-                display: name.clone(),
-                replacement: name,
-            })
-            .collect();
-        Some((pos - prefix.len(), candidates))
     }
 
     /// Re-enable the default hint for the next prompt.
@@ -189,56 +162,6 @@ fn is_open_quote_for_location(line: &str, pos: usize) -> bool {
     })
 }
 
-fn table_prefix<'a>(
-    line: &'a str,
-    pos: usize,
-    dialect: &dyn SqlDialect,
-    recursion_limit: usize,
-) -> Option<&'a str> {
-    let (before, after) = line.split_at_checked(pos)?;
-    if !after.is_empty()
-        && !after.starts_with(char::is_whitespace)
-        && !after.starts_with(';')
-    {
-        return None;
-    }
-    let (sql, prefix) = before.rsplit_once(char::is_whitespace)?;
-    if !prefix.chars().all(|ch| dialect.is_identifier_part(ch)) {
-        return None;
-    }
-    let mut tokens = Tokenizer::new(dialect, sql.trim_end())
-        .tokenize_with_location()
-        .ok()?;
-    if !matches!(&tokens.last()?.token, Token::Word(w) if w.keyword == Keyword::FROM) {
-        return None;
-    }
-
-    // Give the incomplete query a table name with an empty source span. Check
-    // where it parsed, since FROM can also occur in expressions like EXTRACT.
-    tokens.push(TokenWithSpan::wrap(Token::make_word("_", None)));
-    let statements = Parser::new(dialect)
-        .with_recursion_limit(recursion_limit)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
-        .ok()?;
-    let SqlStatement::Query(query) = statements.last()? else {
-        return None;
-    };
-    let TableFactor::Table { name, .. } = &query.body.as_select()?.from.first()?.relation
-    else {
-        return None;
-    };
-    let ident = name.0.first()?.as_ident()?;
-    (ident.quote_style.is_none() && ident.span == Span::empty()).then_some(prefix)
-}
-
-fn is_bare_name(name: &str, dialect: &dyn SqlDialect) -> bool {
-    matches!(
-        Tokenizer::new(dialect, name).tokenize().as_deref(),
-        Ok([Token::Word(word)]) if word.keyword == Keyword::NoKeyword && word.quote_style.is_none()
-    )
-}
-
 impl Completer for CliHelper {
     type Candidate = Pair;
 
@@ -251,7 +174,10 @@ impl Completer for CliHelper {
         if is_open_quote_for_location(line, pos) {
             self.completer.complete(line, pos, ctx)
         } else {
-            Ok(self.complete_table(line, pos).unwrap_or_default())
+            Ok(self
+                .sql_completer
+                .try_complete(line, pos)
+                .unwrap_or_default())
         }
     }
 }
@@ -308,6 +234,7 @@ mod tests {
     use arrow::datatypes::Schema;
     use arrow::record_batch::RecordBatch;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_common::TableReference;
     use datafusion_common::config::ConfigNonZeroUsize;
     use rustyline::history::DefaultHistory;
 
@@ -374,6 +301,69 @@ mod tests {
 
         session.deregister_table("orders").unwrap();
         assert_eq!(complete(sql, sql.len()).1, ["customers"]);
+    }
+
+    #[test]
+    fn requested_table_name_prefixes_complete() {
+        let session = SessionContext::new();
+        for name in ["data", "region", "part", "logs", "metrics"] {
+            let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+            session
+                .register_batch(TableReference::bare(name), batch)
+                .unwrap();
+        }
+
+        let mut helper = CliHelper::default();
+        helper.set_session_state(session.state());
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        for (name, input, prefix) in [
+            ("data", "SELECT * FROM da", "da"),
+            ("region", "SELECT * FROM reg", "reg"),
+            ("part", "SELECT * FROM par", "par"),
+            ("logs", "SELECT * FROM lo", "lo"),
+            ("metrics", "SELECT * FROM met", "met"),
+        ] {
+            let (start, pairs) = helper.complete(input, input.len(), &ctx).unwrap();
+            assert_eq!(&input[start..], prefix);
+            assert_eq!(
+                pairs
+                    .into_iter()
+                    .map(|pair| pair.replacement)
+                    .collect::<Vec<_>>(),
+                [name]
+            );
+        }
+    }
+
+    #[test]
+    fn cli_helper_uses_custom_sql_completer() {
+        struct FixedSqlCompleter;
+
+        impl SqlCompleter for FixedSqlCompleter {
+            fn try_complete(
+                &self,
+                _line: &str,
+                _pos: usize,
+            ) -> Option<(usize, Vec<Pair>)> {
+                Some((
+                    0,
+                    vec![Pair {
+                        display: "custom".to_owned(),
+                        replacement: "custom".to_owned(),
+                    }],
+                ))
+            }
+        }
+
+        let mut helper = CliHelper::default();
+        helper.set_sql_completer(Box::new(FixedSqlCompleter));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let (_, pairs) = helper.complete("SELECT", 6, &ctx).unwrap();
+        assert_eq!(pairs[0].replacement, "custom");
     }
 
     fn readline_direct(
