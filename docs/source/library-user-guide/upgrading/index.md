@@ -72,6 +72,14 @@ points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
 
+### Parquet write buffer capacity must be nonzero
+
+`ParquetOptions::maximum_buffered_record_batches_per_stream` now has type
+`ConfigNonZeroUsize` instead of `usize`. Even for nonzero capacities, Rust
+callers must replace direct assignments of `n` with
+`ConfigNonZeroUsize::try_new(n)?` and use `.get()` to read the value as a `usize`.
+The default remains `2`.
+
 ### Substrait consumers use explicit scope context
 
 Custom relation and expression callbacks on `SubstraitConsumer` take a final
@@ -657,6 +665,26 @@ SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2
 ```
 
 [#27786]: https://github.com/apache/datafusion/pull/27786
+
+### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+
+`SessionStateBuilder::new_from_existing` now keeps every function registered under the
+same names as in the existing `SessionState`. Previously it registered the functions again
+in a random order, so a built-in function could replace one that had overridden it.
+
+The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
+`window_functions()` no longer return the existing functions, only those added to the
+builder. Read the existing functions from the `SessionState` instead:
+
+```rust,ignore
+// Before
+let mut builder = SessionStateBuilder::new_from_existing(state);
+let functions = builder.scalar_functions().clone().unwrap_or_default();
+
+// After
+let functions = state.scalar_functions().clone();
+let builder = SessionStateBuilder::new_from_existing(state);
+```
 
 ## Past Upgrade Guides
 
