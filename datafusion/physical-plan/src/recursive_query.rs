@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use super::work_table::{ReservedBatches, WorkTable};
+use crate::aggregates::group_schema_with_large_offsets;
 use crate::aggregates::group_values::{GroupValues, new_group_values};
 use crate::aggregates::order::GroupClustering;
 use crate::common::project_plan_to_schema;
@@ -304,7 +305,7 @@ impl RecursiveQueryStream {
         let reservation =
             MemoryConsumer::new("RecursiveQuery").register(task_context.memory_pool());
         let distinct_deduplicator = is_distinct
-            .then(|| DistinctDeduplicator::new(Arc::clone(&schema), &task_context))
+            .then(|| DistinctDeduplicator::new(&schema, &task_context))
             .transpose()?;
         Ok(Self {
             task_context,
@@ -457,8 +458,10 @@ struct DistinctDeduplicator {
 }
 
 impl DistinctDeduplicator {
-    fn new(schema: SchemaRef, task_context: &TaskContext) -> Result<Self> {
-        let group_values = new_group_values(schema, &GroupClustering::None)?;
+    fn new(schema: &SchemaRef, task_context: &TaskContext) -> Result<Self> {
+        let stored_schema =
+            group_schema_with_large_offsets(schema, schema.fields().len());
+        let group_values = new_group_values(stored_schema, &GroupClustering::None)?;
         let reservation = MemoryConsumer::new("RecursiveQueryHashTable")
             .register(task_context.memory_pool());
         Ok(Self {
@@ -596,6 +599,23 @@ mod tests {
         assert!(exec.schema().field(0).is_nullable());
         assert!(exec.static_term().schema().field(0).is_nullable());
         assert!(exec.recursive_term().schema().field(0).is_nullable());
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_deduplicator_widens_only_stored_keys() -> Result<()> {
+        let input = arrow::array::record_batch!(
+            ("s", Utf8, ["one", "two"]),
+            ("b", Binary, [b"a", b"b"])
+        )?;
+        let mut dedup =
+            DistinctDeduplicator::new(&input.schema(), &TaskContext::default())?;
+        assert_eq!(dedup.deduplicate(&input)?, input);
+        assert_eq!(dedup.deduplicate(&input)?.num_rows(), 0);
+
+        let stored = dedup.group_values.emit(datafusion_expr::EmitTo::All)?;
+        assert_eq!(stored[0].data_type(), &DataType::LargeUtf8);
+        assert_eq!(stored[1].data_type(), &DataType::LargeBinary);
         Ok(())
     }
 

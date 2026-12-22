@@ -66,7 +66,7 @@ impl AggregateHashTable<PartialMarker> {
         &self,
     ) -> Result<AggregateHashTable<PartialSkipMarker>> {
         let state = self.state.building();
-        let group_schema = state.group_by.group_schema(&self.input_schema)?;
+        let group_schema = state.group_by.stored_group_schema(&self.input_schema)?;
         let group_values = new_group_values(group_schema, &GroupClustering::None)?;
         let accumulators = state
             .accumulators

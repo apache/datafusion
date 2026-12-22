@@ -584,15 +584,17 @@ impl PhysicalGroupBy {
         Aggregate::grouping_id_type(self.expr.len(), max_duplicate_ordinal(&self.groups))
     }
 
-    /// Returns the schema for stored group keys.
-    ///
-    /// [`DataType::Utf8`] and [`DataType::Binary`] keys use 64-bit offsets to
-    /// allow more than 2 GiB of key data. Output batches use the declared types.
+    /// Returns the schema of the grouping keys produced by [`evaluate_group_by`].
     pub fn group_schema(&self, schema: &Schema) -> Result<SchemaRef> {
-        let schema = Arc::new(Schema::new(self.group_fields(schema)?));
+        Ok(Arc::new(Schema::new(self.group_fields(schema)?)))
+    }
+
+    /// Stored keys can span more than 2 GiB across input batches.
+    pub(crate) fn stored_group_schema(&self, schema: &Schema) -> Result<SchemaRef> {
+        let schema = self.group_schema(schema)?;
         Ok(group_schema_with_large_offsets(
             &schema,
-            schema.fields().len(),
+            self.num_group_exprs(),
         ))
     }
 
@@ -2983,7 +2985,8 @@ fn group_key_type_with_large_offsets(data_type: &DataType) -> Option<DataType> {
     }
 }
 
-fn group_schema_with_large_offsets(
+/// Widens top-level string and binary keys while preserving any trailing aggregate fields.
+pub(crate) fn group_schema_with_large_offsets(
     schema: &SchemaRef,
     num_group_columns: usize,
 ) -> SchemaRef {
@@ -3055,7 +3058,8 @@ fn output_batch_rows(
     rows.max(1).min(max_rows)
 }
 
-// The result shares the value buffer, so it keeps that buffer in memory.
+// Even a small slice retains the full value buffer. Downstream operators that
+// account for batches independently may charge the same allocation many times.
 fn with_32_bit_offsets<T, U>(array: &GenericByteArray<T>) -> Result<GenericByteArray<U>>
 where
     T: ByteArrayType<Offset = i64>,
@@ -6387,7 +6391,7 @@ mod tests {
         // assertion fires and the test stops covering the row-encoded path.
         let group_schema = partial_reduce
             .group_by()
-            .group_schema(&partial_reduce.schema())?;
+            .stored_group_schema(&partial_reduce.schema())?;
         assert!(
             !group_values::multi_group_by::supported_schema(&group_schema),
             "expected the Null group column to force the GroupValuesRows fallback"
@@ -10841,7 +10845,20 @@ mod tests {
     }
 
     #[test]
-    fn group_schema_uses_large_offsets() -> Result<()> {
+    fn group_schema_matches_evaluated_keys() -> Result<()> {
+        let input = arrow::array::record_batch!(
+            ("s", Utf8, ["one", "two"]),
+            ("b", Binary, [b"a", b"b"])
+        )?;
+        let group_by = simple_group_by(&input.schema(), &["s", "b"]);
+        let schema = group_by.group_schema(&input.schema())?;
+        let keys = evaluate_group_by(&group_by, &input)?.remove(0);
+        assert_eq!(RecordBatch::try_new(schema, keys)?, input);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_group_schema_uses_large_offsets() -> Result<()> {
         let input_schema = Schema::new(vec![
             Field::new("s", DataType::Utf8, true),
             Field::new("b", DataType::Binary, true),
@@ -10858,7 +10875,7 @@ mod tests {
         );
 
         let group_types = group_by
-            .group_schema(&input_schema)?
+            .stored_group_schema(&input_schema)?
             .fields()
             .iter()
             .map(|f| f.data_type().clone())

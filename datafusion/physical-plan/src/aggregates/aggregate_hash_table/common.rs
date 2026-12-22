@@ -176,7 +176,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             })
             .collect::<Result<_>>()?;
 
-        let group_schema = agg.group_by().group_schema(&input_schema)?;
+        let group_schema = agg.group_by().stored_group_schema(&input_schema)?;
         let group_values = new_group_values(group_schema, &GroupClustering::None)?;
 
         Ok(Self {
