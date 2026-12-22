@@ -49,18 +49,19 @@ pub(crate) fn row_group_in_range(
     range: &FileRange,
     assignment: RowGroupRangeAssignment,
 ) -> bool {
-    let col = metadata.column(0);
-    let data_page_offset = col.data_page_offset();
     let offset = match assignment {
-        // The rule from before this option existed. Unlike `Midpoint`, it
-        // keeps a dictionary page offset that follows the first data page.
+        // The rule from before this option existed. Unlike `Midpoint`, it uses
+        // column 0 and keeps a dictionary page offset that follows the first
+        // data page.
         RowGroupRangeAssignment::StartOffset => {
-            col.dictionary_page_offset().unwrap_or(data_page_offset)
+            let col = metadata.column(0);
+            col.dictionary_page_offset()
+                .unwrap_or_else(|| col.data_page_offset())
         }
         // Start from the row group's first page. Unlike parquet-java
         // (https://github.com/apache/parquet-java/issues/4023), don't assume
-        // it is column 0's. Skip offset 0, which the parquet crate reports for
-        // a column encrypted with a key the reader doesn't have.
+        // it is column 0's. No page starts at offset 0, which the parquet crate
+        // reports for a column encrypted with a key the reader doesn't have.
         RowGroupRangeAssignment::Midpoint => metadata
             .columns()
             .iter()
@@ -873,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn midpoint_reads_row_group_with_first_column_stored_last() {
+    fn midpoint_starts_at_first_readable_page() {
         // The last row group of a 1200 byte file. `c2` is stored at
         // [200, 1000) and `c1` at [1000, 1100). `c3` is encrypted with a key
         // the reader doesn't have, so its offset and size are 0.
