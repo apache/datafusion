@@ -641,6 +641,36 @@ SELECT MAP {arrow_cast('a', 'Dictionary(Int32, Utf8)'):1, arrow_cast('b', 'Dicti
 ----
 2
 
+# lookup keys are cast to the map key type, as in map_extract, so a lookup
+# can't fail on rows that a filter or CASE branch would skip
+statement ok
+CREATE TABLE map_key_mismatch AS VALUES (1, MAP(['a', 'b'], [10, 20])), (2, MAP(['c'], [30]));
+
+query I
+SELECT CASE WHEN column1 < 0 THEN column2[7] ELSE 0 END FROM map_key_mismatch WHERE column1 <> 5;
+----
+0
+0
+
+statement ok
+DROP TABLE map_key_mismatch;
+
+query I
+SELECT MAP {'7': 1}[7];
+----
+1
+
+query T
+SELECT MAP {1: 'a', 2: 'b'}[arrow_cast(2, 'Int32')];
+----
+b
+
+query error DataFusion error: Optimizer rule 'simplify_expressions' failed
+SELECT MAP {1: 'a'}['x'];
+
+query error DataFusion error: Error during planning: The key type Struct\("a": Int64\) does not match the map key type Int64
+SELECT MAP {1: 'a'}[named_struct('a', 1)];
+
 # NULLIF turns a map row NULL without clearing its entries; the lookups must
 # report NULL rather than read those entries
 statement ok
