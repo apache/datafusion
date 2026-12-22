@@ -480,6 +480,19 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <p><strong>Note:</strong> DataFusion <code class="docutils literal notranslate"><span class="pre">57.0.0</span></code> has not been released yet. The information provided
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.</p>
+<section id="removed-coalescebatchesexec-and-the-coalesce-batches-option">
+<span id="removed-coalescebatchesexec-and-the-coalesce_batches-option"></span><h3>Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option<a class="headerlink" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option" title="Link to this heading">#</a></h3>
+<p>Remove any explicit setting of <code class="docutils literal notranslate"><span class="pre">datafusion.execution.coalesce_batches</span></code>
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/28058">#28058</a>). The option has had no effect since 53.0.0.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- Delete statements like this from your session setup.</span>
+<span class="k">SET</span><span class="w"> </span><span class="n">datafusion</span><span class="p">.</span><span class="n">execution</span><span class="p">.</span><span class="n">coalesce_batches</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">false</span><span class="p">;</span>
+</pre></div>
+</div>
+<p>In Rust, remove uses of <code class="docutils literal notranslate"><span class="pre">ExecutionOptions::coalesce_batches</span></code>,
+<code class="docutils literal notranslate"><span class="pre">SessionConfig::with_coalesce_batches</span></code>, and <code class="docutils literal notranslate"><span class="pre">SessionConfig::coalesce_batches</span></code>.
+If your plan used <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code>, coalesce batches inside your operators
+using <a class="reference external" href="https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html"><code class="docutils literal notranslate"><span class="pre">BatchCoalescer</span></code></a> or <a class="reference external" href="https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html"><code class="docutils literal notranslate"><span class="pre">LimitedBatchCoalescer</span></code></a>.</p>
+</section>
 <section id="custom-memorypools-should-override-memorypool-transfer">
 <span id="custom-memorypools-should-override-memorypooltransfer"></span><h3>Custom <code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code>s should override <code class="docutils literal notranslate"><span class="pre">MemoryPool::transfer</span></code><a class="headerlink" href="#custom-memorypools-should-override-memorypool-transfer" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code> has a new provided method, <code class="docutils literal notranslate"><span class="pre">transfer</span></code>, that moves bytes between
@@ -1099,6 +1112,7 @@ builder. Read the existing functions from the <code class="docutils literal notr
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-57-0-0">DataFusion 57.0.0</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option">Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#custom-memorypools-should-override-memorypool-transfer">Custom <code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code>s should override <code class="docutils literal notranslate"><span class="pre">MemoryPool::transfer</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata"><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata</a></li>
