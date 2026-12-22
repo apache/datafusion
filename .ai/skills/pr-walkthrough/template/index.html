@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+PR walkthrough engine. bundle.py fills in the title, the per-PR
+walkthrough.js and data.json (from build_data.py) at the three markers below.
+See ../SKILL.md for the contract walkthrough.js must meet.
+-->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@@TITLE@@</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* VOICE: a calm guide; two sentences a screen, never more.
+   IDEA: a guided tour stepper over the PR: one focus per screen.
+   PICTURE: the diagram or code fills the stage; the rest of it dims.
+   COLOUR and TYPE: white/ink, vermilion for what the PR adds; Instrument Sans + JetBrains Mono.
+   LAYOUT: top bar with chapter progress, stage, a small caption card, Back/Next. */
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#120d0b);--ink:light-dark(#151515,#ece7e4);--mute:light-dark(#5f5f5f,#a39b96);
+--line:light-dark(#dcdcdc,#3a3330);--panel:light-dark(#f6f6f4,#1d1715);--acc:light-dark(#e23d12,#ff6a3d);
+--accbg:light-dark(#fff0eb,#3a1a10);--add:light-dark(#e7f6ea,#13301d);--addk:light-dark(#1d7a3a,#6fd690);
+--del:light-dark(#fdebe8,#3a1613);--delk:light-dark(#b3261e,#ff8a80);--code:light-dark(#fbfbfa,#171210);--hi:light-dark(#fff3c4,#3d3312);
+--kw:light-dark(#a3279b,#e39ae0);--str:light-dark(#1d6b3a,#8fd6a5);--com:light-dark(#7a7a7a,#8c827c);--ty:light-dark(#1f5fa8,#8cbcf0);--num:light-dark(#9a5a00,#f0b86a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Instrument Sans",system-ui,sans-serif;overflow:hidden;display:flex;flex-direction:column}
+a{color:inherit;text-decoration-color:var(--acc);text-underline-offset:3px}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.88em}
+code{background:var(--panel);padding:1px 4px;border-radius:4px;overflow-wrap:anywhere}
+button{font:inherit;color:inherit}
+.top{display:flex;align-items:center;gap:14px;padding:10px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.top .pr{font-size:14px;color:var(--mute);white-space:nowrap}
+.chs{display:flex;gap:4px;flex:1 1 240px;min-width:0}
+.ch{flex:1;border:0;background:none;padding:4px 0;cursor:pointer;text-align:left;font-size:12px;color:var(--mute);min-height:36px}
+.ch .bar{display:flex;gap:2px;margin-bottom:4px}.ch .bar i{flex:1;height:4px;border-radius:2px;background:var(--line)}
+.ch .bar i.done{background:var(--ink);opacity:.55}.ch .bar i.cur{background:var(--acc);opacity:1}
+.ch.on{color:var(--ink);font-weight:600}
+@media(max-width:700px){.ch span{display:none}}
+.stage{flex:1;display:grid;grid-template-columns:var(--sw,clamp(240px,30vw,340px)) 8px minmax(0,1fr);min-height:0}
+.stage>.card{order:-2}.stage>.rz{order:-1}
+.rz{cursor:col-resize;background:transparent;position:relative;touch-action:none;border:0;padding:0}
+.rz::after{content:"";position:absolute;top:0;bottom:0;left:3px;width:2px;background:var(--line)}
+.rz:hover::after,.rz:focus-visible::after,.rz.drag::after{background:var(--acc);left:2px;width:4px}
+.rz:focus-visible{outline:none}
+body.resizing{cursor:col-resize;user-select:none}
+.vis{position:relative;overflow:auto;padding:18px;display:flex;align-items:center;justify-content:center}
+.vis.code{align-items:stretch;justify-content:stretch;padding:0}
+.card{padding:26px 24px;display:flex;flex-direction:column;gap:14px;overflow:auto}
+.card .chname{font-size:13px;color:var(--acc);font-weight:600}
+.card h2{font-size:24px;line-height:1.15;margin:0;text-wrap:balance}
+.card p{margin:0;font-size:16px;color:var(--ink)}
+.card .dbtn{align-self:flex-start;border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:8px 14px;min-height:40px;cursor:pointer;font-size:14px;display:flex;gap:8px;align-items:center}
+.card .dbtn b{color:var(--acc)}
+.card .dbtn[hidden]{display:none}
+.card .hint{font-size:13px;color:var(--mute)}
+.nav{display:flex;gap:10px;margin-top:auto;padding-top:10px}
+.nav button{flex:1;min-height:46px;border-radius:10px;border:1px solid var(--line);background:var(--panel);cursor:pointer;font-weight:600}
+.nav button.next{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.nav button:disabled{opacity:.35;cursor:default}
+button:focus-visible,.fn:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+@media(max-width:640px){body{overflow:auto;height:auto}.stage{display:flex;flex-direction:column}.stage>.vis{order:0;display:block;height:var(--vh,52vh);min-height:160px;padding:12px;overflow:auto}.stage>.rz{order:1;display:block;height:14px;cursor:row-resize}.stage>.rz::after{top:6px;bottom:auto;left:0;right:0;width:auto;height:2px}.stage>.rz:hover::after,.stage>.rz.drag::after,.stage>.rz:focus-visible::after{top:5px;left:0;width:auto;height:4px}.stage>.card{order:2}.vis .legend{position:static;margin-top:8px}.nav{position:sticky;bottom:0;background:var(--bg);padding-bottom:10px}}
+svg.fig{width:100%;height:auto;max-height:100%;color:var(--ink)}
+.vis.fig{padding:0;overflow:hidden}.vis.fig>svg.fig{position:absolute;inset:0;width:100%;height:100%;max-height:none;cursor:grab;touch-action:none}
+.vis.fig>svg.fig.panning{cursor:grabbing}
+.duo{position:absolute;inset:0;display:grid;grid-template-rows:var(--exh,36%) 10px minmax(0,1fr)}
+.duo>.ex{position:relative;overflow:hidden}.duo>.ex>#exFig{position:absolute;inset:26px 12px 6px}.duo>.ex>#exFig>svg{width:100%;height:100%}
+#exFig .tm{font-size:15px}#exFig .t1{font-size:16px}#exFig .t2,#exFig .el{font-size:14px}
+.duo .lab{position:absolute;left:14px;top:8px;font-size:12px;color:var(--mute);z-index:2}
+.duo>.rz{cursor:row-resize}.duo>.rz::after{top:4px;bottom:auto;left:0;right:0;width:auto;height:2px}
+.duo>.rz:hover::after,.duo>.rz.drag::after,.duo>.rz:focus-visible::after{top:3px;left:0;width:auto;height:4px}
+.duo>.fl{position:relative;overflow:hidden}.duo>.fl>svg.fig{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+.duo>.fl>.lab{top:auto;bottom:10px}
+.duo>.fl .pzhint{display:none}
+.sel{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--panel);display:flex;flex-direction:column;gap:8px}
+.sel b{font-size:15px}.sel p{font-size:15px}.sel button{align-self:flex-start;border:1px solid var(--acc);color:var(--acc);background:none;border-radius:8px;padding:7px 12px;min-height:38px;cursor:pointer;font-size:14px}
+.sel[hidden]{display:none}
+.zoom{position:absolute;top:12px;right:12px;display:flex;gap:4px;z-index:2}
+.zoom button{min-width:36px;min-height:36px;border:1px solid var(--line);background:var(--panel);border-radius:8px;cursor:pointer;font-size:15px}
+.zoom button:hover{border-color:var(--acc)}
+.pzhint{position:absolute;left:14px;top:12px;font-size:12px;color:var(--mute);z-index:2;pointer-events:none}
+@media(max-width:640px){.vis.fig{position:relative}}
+svg .nd{fill:var(--panel);stroke:var(--line);stroke-width:1.2}
+svg .nd.new{fill:var(--accbg);stroke:var(--acc);stroke-width:1.8}
+svg .nd.chg{stroke:var(--acc);stroke-dasharray:5 4;stroke-width:1.6}
+svg .nd.gone{fill:none;stroke:var(--mute);stroke-dasharray:2 3}
+svg .t1{font:600 13px "Instrument Sans",sans-serif;fill:currentColor}
+svg .t2{font:12px "Instrument Sans",sans-serif;fill:var(--mute)}
+svg .tm{font:12px "JetBrains Mono",monospace;fill:currentColor}
+svg .gone-t{text-decoration:line-through;fill:var(--mute)}
+svg .ed{fill:none;stroke:currentColor;stroke-width:1.3;opacity:.75}
+svg .ed.acc{stroke:var(--acc);opacity:1}
+svg .el{font:12px "Instrument Sans",sans-serif;fill:var(--mute)}
+svg .fn{cursor:pointer}svg .fn:hover .nd{stroke:var(--acc);stroke-width:2.2}
+svg .cell{fill:var(--panel);stroke:var(--line)}svg .cell.ok{fill:var(--add);stroke:var(--addk)}svg .cell.no{fill:var(--del);stroke:var(--delk)}
+svg .cell.keep{fill:var(--accbg);stroke:var(--acc);stroke-width:1.8}svg .cell.fade{opacity:.35}
+svg [data-id]{transition:opacity .25s}
+svg.focusing [data-id]:not(.on){opacity:.16}
+@media(prefers-reduced-motion:reduce){svg [data-id]{transition:none}}
+.legend{position:absolute;right:18px;bottom:12px;display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--mute)}
+.legend i{display:inline-block;width:20px;height:11px;border-radius:3px;vertical-align:-1px;margin-right:5px;border:1.5px solid var(--line);background:var(--panel)}
+.legend i.new{background:var(--accbg);border-color:var(--acc)}.legend i.chg{border:1.5px dashed var(--acc)}.legend i.gone{border:1.5px dotted var(--mute);background:none}
+.cv{width:100%;height:100%;overflow:auto;background:var(--code)}
+.side{display:grid;grid-template-columns:minmax(0,var(--lw,1fr)) 8px minmax(0,1fr);height:100%}
+.side>div{overflow:auto}
+@media(max-width:1100px){.side{grid-template-columns:minmax(0,1fr);height:auto}.side>.rz{display:none}}
+.fnhead{margin:0;padding:7px 12px;font-size:13px;font-weight:600;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:1;display:flex;justify-content:space-between;gap:8px}
+.fnhead a{font-weight:400;color:var(--mute);white-space:nowrap}
+table.c{border-collapse:collapse;width:100%;font:12.5px/1.55 "JetBrains Mono",monospace}
+table.c td{padding:0 8px;vertical-align:top;white-space:pre}
+table.c td.n{color:var(--mute);text-align:right;user-select:none;width:1%;opacity:.7}
+table.c td.m{width:1%;user-select:none;padding:0 2px;color:var(--mute)}
+table.c tr.a{background:var(--add)}table.c tr.a td.m{color:var(--addk)}
+table.c tr.d{background:var(--del)}table.c tr.d td.m{color:var(--delk)}
+table.c tr.hi td{background:var(--hi)}table.c tr.hi td.m{box-shadow:inset 3px 0 var(--acc)}
+.more{font-size:12px;border:1px dashed var(--line);background:none;color:var(--mute);border-radius:6px;padding:4px 10px;min-height:30px;cursor:pointer;margin:3px 8px}
+.hljs-keyword,.hljs-meta{color:var(--kw)}.hljs-string{color:var(--str)}.hljs-comment{color:var(--com);font-style:italic}
+.hljs-type,.hljs-title,.hljs-built_in{color:var(--ty)}.hljs-number,.hljs-literal{color:var(--num)}
+.intro{max-width:760px;text-align:left}
+.intro h1{font-size:clamp(32px,4.4vw,50px);line-height:1.05;margin:0 0 16px;text-wrap:balance}
+.intro .chips{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}
+.intro .chips span{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:6px 14px;font-size:15px}
+.intro .chips span b{color:var(--acc);margin-right:6px}
+.intro .sub{color:var(--mute);font-size:15px}
+.bench{width:100%;max-width:820px}
+.bench .r{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr) 54px;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--line);font-size:13px}
+.bench .r .nm{font-family:"JetBrains Mono",monospace;font-size:12px;overflow-wrap:anywhere}
+.bench .track{position:relative;height:16px}
+.bench .track i{position:absolute;top:0;height:16px;border-radius:3px}
+.bench .track i.f{right:50%;background:var(--addk)}.bench .track i.s{left:50%;background:var(--delk)}
+.bench .track:after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;border-left:1px solid var(--mute)}
+.bench .pc{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bench h3{font-size:15px;margin:0 0 4px}.bench .src{font-size:12px;color:var(--mute);margin-top:8px}
+#drawer{position:fixed;inset:0 0 0 auto;width:min(var(--dw,760px),100vw);background:var(--bg);border-left:1px solid var(--line);z-index:20;display:none;flex-direction:column;box-shadow:-12px 0 40px rgba(0,0,0,.2)}
+#drawer.open{display:flex}
+@media(min-width:641px){body.dopen .stage{margin-right:var(--dwcur,0px)}body.dopen #drawer{box-shadow:none}}
+#rzDrawer{position:absolute;left:-5px;top:0;bottom:0;width:10px;z-index:2}
+#drawer .dh{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)}
+#drawer .dh b{font-size:15px}
+#drawer .db{overflow:auto;flex:1}
+.x{margin-left:auto;border:1px solid var(--line);background:var(--panel);border-radius:8px;min-width:44px;min-height:40px;cursor:pointer}
+details.th{border-bottom:1px solid var(--line)}
+details.th>summary{cursor:pointer;padding:14px 16px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;list-style:none;min-height:44px}
+details.th>summary::-webkit-details-marker{display:none}
+details.th>summary::before{content:"\25B8";color:var(--mute)}details.th[open]>summary::before{content:"\25BE"}
+.kind{font-size:12px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
+.kind.risk{border-color:var(--delk);color:var(--delk)}.kind.alternative{border-color:var(--acc);color:var(--acc)}.kind.evidence{border-color:var(--addk);color:var(--addk)}.kind.decision{border-color:var(--ty);color:var(--ty)}
+.who{font-size:13px;color:var(--mute);margin-left:auto}
+.q{border-top:1px solid var(--line);padding:12px 16px 6px}
+.q .qh{font-size:13px;color:var(--mute);display:flex;flex-wrap:wrap;gap:4px 10px;margin-bottom:4px}
+.q .qh b{color:var(--ink)}.q.rv{border-left:3px solid var(--acc)}.q.au{border-left:3px solid var(--line)}
+.q .md{font-size:15px}.q .md pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px;max-height:340px;overflow:auto}
+.q .md table{border-collapse:collapse;font-size:13px;display:block;overflow-x:auto}.q .md td,.q .md th{border-bottom:1px solid var(--line);padding:4px 10px}
+.q .md summary{cursor:pointer;color:var(--mute)}.q .ex{font-size:12px;color:var(--mute)}
+.tb{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:6px 14px;min-height:36px;cursor:pointer;font-size:13px;white-space:nowrap}
+.tb b{color:var(--acc)}
+.quiz{border:1.5px solid var(--acc);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;background:var(--accbg)}
+.quiz[hidden]{display:none}.quiz b{font-size:15px}
+.quiz .opts{display:flex;flex-direction:column;gap:6px}
+.quiz .opts button{text-align:left;border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:8px 12px;min-height:40px;cursor:pointer;font-size:14px}
+.quiz .opts button:hover{border-color:var(--acc)}
+.quiz .opts button.right{border-color:var(--addk);background:var(--add)}.quiz .opts button.wrong{border-color:var(--delk);background:var(--del)}
+.quiz .why{font-size:14px}.quiz .skip{align-self:flex-start;border:0;background:none;color:var(--mute);font-size:13px;cursor:pointer;padding:4px 0;text-decoration:underline}
+.vis.guess::after{content:"guess first";position:absolute;right:16px;bottom:12px;font-size:12px;color:var(--acc)}
+.rv{display:flex;flex-direction:column;gap:6px}.rv[hidden]{display:none}
+.rvb{display:flex;gap:6px;flex-wrap:wrap}
+.rvb button{flex:1;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:6px 8px;min-height:36px;cursor:pointer;font-size:13px;white-space:nowrap}
+.rvb button[data-m=ok].on{border-color:var(--addk);background:var(--add)}.rvb button[data-m=q].on{border-color:var(--ty);color:var(--ty)}.rvb button[data-m=c].on{border-color:var(--delk);background:var(--del)}
+.rv textarea{font:inherit;font-size:14px;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--bg);color:var(--ink);resize:vertical}
+.draft{padding:16px;display:flex;flex-direction:column;gap:12px}.draft h3{margin:6px 0 0;font-size:15px}
+.draft .it{border-left:3px solid var(--line);padding:4px 10px}.draft .it.c{border-color:var(--delk)}.draft .it.q{border-color:var(--ty)}.draft .it.ok{border-color:var(--addk)}
+.draft .it a{font-size:13px;color:var(--mute)}.draft textarea{width:100%;min-height:200px;font:12.5px/1.5 "JetBrains Mono",monospace;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--code);color:var(--ink)}
+.draft .copy{align-self:flex-start;border:1px solid var(--acc);color:var(--acc);background:none;border-radius:8px;padding:7px 12px;min-height:38px;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="top"><a class="pr" id="prLink" href="#"></a><div class="chs" id="chs"></div><button class="tb" id="myrv" title="Your marks and notes so far, as a draft review">My review <b id="rvn">0</b></button></div>
+<div class="stage">
+  <button class="rz" id="rzMain" role="separator" aria-orientation="vertical" aria-label="Resize the sidebar and the code pane" title="Drag to resize. Double-click to reset."></button>
+  <div class="vis" id="vis"></div>
+  <div class="card">
+    <div class="chname" id="chname"></div>
+    <h2 id="title"></h2>
+    <p id="text"></p>
+    <div class="quiz" id="quiz" hidden></div>
+    <div class="sel" id="sel" hidden></div>
+    <button class="dbtn" id="dbtn" hidden></button>
+    <div class="hint" id="hint"></div>
+    <div class="rv" id="rv" hidden><div class="rvb"><button data-m="ok">✓ Looks right</button><button data-m="q">? Question</button><button data-m="c">! Concern</button></div><textarea id="rvnote" rows="3" hidden></textarea></div>
+    <div class="nav"><button id="back">← Back</button><button id="next" class="next">Next →</button></div>
+  </div>
+</div>
+<div id="drawer" role="dialog" aria-label="Details"><button class="rz" id="rzDrawer" role="separator" aria-orientation="vertical" aria-label="Resize the code panel" title="Drag to resize. Double-click to reset."></button><div class="dh"><b id="dTitle"></b><a id="dLink" class="hint" href="#"></a><button class="x" id="dClose" aria-label="Close">✕</button></div><div class="db" id="dBody"></div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/rust.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<script id="pr-data" type="application/json">@@DATA@@</script>
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let D=JSON.parse(document.getElementById('pr-data').textContent);const addSet={},remSet={};
+const hl=t=>{try{return window.hljs?hljs.highlight(t,{language:(typeof META!=='undefined'&&META.lang)||'rust',ignoreIllegals:true}).value:esc(t)}catch(e){return esc(t)}};
+const md=s=>{try{return window.marked&&window.DOMPurify?DOMPurify.sanitize(marked.parse(s)):'<p>'+esc(s)+'</p>'}catch(e){return '<p>'+esc(s)+'</p>'}};
+const gh=(file,a,b)=>{const f=D.files[file];return `${D.pr.repo_url}/blob/${f.sha}/${f.path}#L${a}-L${b}`};
+const ic=s=>esc(s).replace(/`([^`]+)`/g,'<code>$1</code>');
+
+/* ---------- diagrams ---------- */
+const defs=`<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>`;
+function node(n){const cls='nd'+(n.st?' '+n.st:'');const cx=n.x+n.w/2;const two=n.t2;
+  const y1=two?n.y+n.h/2-3:n.y+n.h/2+4;
+  const t=`<rect class="${cls}" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="8"/><text class="${n.mono?'tm':'t1'}${n.st==='gone'?' gone-t':''}" x="${cx}" y="${y1}" text-anchor="middle">${esc(n.t1)}</text>`+(two?`<text class="t2" x="${cx}" y="${n.y+n.h/2+13}" text-anchor="middle">${esc(n.t2)}</text>`:'');
+  return `<g data-id="${n.id}"${n.fn?` class="fn" tabindex="0" role="button" aria-label="Open the code of ${esc(n.t1)}" data-fn="${n.fn}"`:n.sel?` class="fn" tabindex="0" role="button" aria-label="Explain ${esc(n.t1)}" data-sel="${n.id}" data-name="${esc(n.t1)}"`:''}>${t}</g>`}
+function edge(e){return `<g data-id="${e.id}"><path class="ed${e.acc?' acc':''}" d="M${e.p.map(p=>p.join(',')).join(' L')}" ${e.noarrow?'':'marker-end="url(#ar)"'}/>`+(e.l?`<text class="el" x="${e.l[0]}" y="${e.l[1]}" text-anchor="${e.l[2]}">${esc(e.l[3])}</text>`:'')+`</g>`}
+const svg=(W,H,body,label)=>`<svg class="fig" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">${defs}${body}</svg>`;
+const graph=(W,H,nodes,edges,label,extra='')=>svg(W,H,edges.map(edge).join('')+nodes.map(node).join('')+extra,label);
+
+const FIG={};
+/*@@WALKTHROUGH@@*/
+
+/* ---------- code rendering ---------- */
+function rowsHtml(file,a,b,mark,hi){const L=D.files[file].lines;let h='';
+  for(let i=a;i<=b;i++){const cls=(mark==='add'&&addSet[file]?.has(i)?'a':mark==='rem'&&remSet[file]?.has(i)?'d':'')+(hi&&i>=hi[0]&&i<hi[1]?' hi':'');
+    h+=`<tr class="${cls}"><td class="n">${i}</td><td class="m">${cls.startsWith('a')?'+':cls.startsWith('d')?'−':''}</td><td>${hl(L[i-1]??'')}</td></tr>`}return h}
+function fnBlock(file,name,hiSpec,plain){const r=D.fns[file+':'+name];if(!r)return '';
+  let hi=null;if(hiSpec){const L=D.files[file].lines;for(let i=r[0];i<=r[1];i++)if(L[i-1].includes(hiSpec[0])){hi=[i,i+hiSpec[1]];break}}
+  return `<div class="fnhead"><span class="mono">${file.startsWith('base')?esc(D.pr.base_ref)+' · ':''}${esc(name)}</span><a href="${gh(file,r[0],r[1])}">${D.files[file].path.split('/').pop()}:${r[0]} ↗</a></div><table class="c">${rowsHtml(file,r[0],r[1],plain?null:file.startsWith('head')?'add':'rem',hi)}</table>`}
+function diffHtml(ids){return ids.map(id=>{const h=D.hunks[id];const f=h.file;
+  const ix=h.lines.some(l=>l[3]!=null)?3:2;const first=h.lines.find(l=>l[ix]!=null)[ix];const last=[...h.lines].reverse().find(l=>l[ix]!=null)[ix];
+  return `<div class="hunk" data-file="${f}" data-a="${first}" data-b="${last}"><div class="fnhead"><span class="mono">${esc(h.header)}</span><a href="${gh(f,first,last)}">${D.files[f].path.split('/').pop()}:${first} ↗</a></div><button class="more up">show 20 lines above</button><table class="c"><tbody>`+
+  h.lines.map(([t,x,o,n])=>`<tr class="${t==='+'?'a':t==='-'?'d':''}"><td class="n">${o??''}</td><td class="n">${n??''}</td><td class="m">${t==='+'?'+':t==='-'?'−':''}</td><td>${hl(x)}</td></tr>`).join('')+
+  `</tbody></table><button class="more down">show 20 lines below</button></div>`}).join('')}
+const ctxRows=(f,a,b)=>{const L=D.files[f].lines;let h='';for(let i=a;i<=b;i++)h+=`<tr><td class="n"></td><td class="n">${i}</td><td class="m"></td><td>${hl(L[i-1]??'')}</td></tr>`;return h};
+document.addEventListener('click',e=>{const m=e.target.closest('.more');if(!m)return;const hk=m.closest('.hunk'),f=hk.dataset.file,tb=hk.querySelector('tbody');
+  if(m.classList.contains('up')){const a=+hk.dataset.a,na=Math.max(1,a-20);if(na<a){tb.insertAdjacentHTML('afterbegin',ctxRows(f,na,a-1));hk.dataset.a=na}if(na===1)m.remove()}
+  else{const b=+hk.dataset.b,nb=Math.min(D.files[f].lines.length,b+20);if(nb>b){tb.insertAdjacentHTML('beforeend',ctxRows(f,b+1,nb));hk.dataset.b=nb}}});
+function codeHtml(v){if(v.k==='fns')return `<div class="cv">${v.names.map(n=>fnBlock(v.file,n,v.hi,v.plain)).join('')}</div>`;
+  if(v.k==='diff')return `<div class="cv">${diffHtml(v.hunks)}</div>`;
+  return `<div class="side" style="${sideW?'--lw:'+sideW+'px':''}"><div>${v.before.names.map(n=>fnBlock(v.before.file,n)).join('')}</div><button class="rz" data-rz="side" role="separator" aria-orientation="vertical" aria-label="Resize the before and after columns" title="Drag to resize. Double-click to reset."></button><div>${v.after.names.map(n=>fnBlock(v.after.file,n)).join('')}</div></div>`}
+
+/* ---------- benchmark bars: rows [{n, a, b, p}] = name, before, after, percent change ---------- */
+function benchBars(title,rows,src){return `<div class="bench"><h3>${esc(title)}</h3>`+rows.map(r=>`<div class="r"><div class="nm">${esc(r.n)}</div><div class="track" title="${esc(r.a)} → ${esc(r.b)}"><i class="${r.p<0?'f':'s'}" style="width:${Math.min(50,Math.abs(r.p)/2)}%"></i></div><div class="pc">${r.p>0?'+':''}${r.p}%</div></div>`).join('')+
+  `<div class="src">${esc(src||'')}</div></div>`}
+
+/* ---------- threads drawer ---------- */
+const KIND={decision:'decision',risk:'risk raised',alternative:'alternative discussed',evidence:'evidence',status:'status'};
+function threadsHtml(ids){return ids.map((id,k)=>{const t=D.threads[id];const who=[...new Set(t.quotes.map(q=>q.author))].join(', ');
+  return `<details class="th"${k===0?' open':''}><summary><span class="kind ${t.kind}">${KIND[t.kind]}</span><b>${esc(t.title)}</b><span class="who">${esc(who)}</span></summary>`+
+  t.quotes.map(q=>`<div class="q ${q.tag==='reviewer'?'rv':'au'}"><div class="qh"><b>${esc(q.author)}</b><span>${q.tag==='reviewer'?'reviewer':'author'}</span><span>${esc(q.where)}</span><span>${esc(q.date)}</span><a href="${esc(q.url)}">GitHub ↗</a></div><div class="md">${md(q.body)}</div>${q.excerpt?'<div class="ex">excerpt, verbatim</div>':''}</div>`).join('')+`</details>`}).join('')}
+const dr=document.getElementById('drawer');let lastFocus=null;
+function openDrawer(title,linkHref,linkText,html){lastFocus=document.activeElement;document.getElementById('dTitle').textContent=title;const a=document.getElementById('dLink');
+  a.hidden=!linkHref;if(linkHref){a.href=linkHref;a.textContent=linkText}document.getElementById('dBody').innerHTML=html;dr.classList.add('open');document.body.classList.add('dopen');root.style.setProperty('--dwcur',dr.offsetWidth+'px');document.getElementById('dClose').focus()}
+function closeDrawer(){if(!dr.classList.contains('open'))return;dr.classList.remove('open');document.body.classList.remove('dopen');dr.style.width='';if(savedVB&&pz){animateTo(savedVB);savedVB=null}lastFocus?.focus?.()}
+function openFn(key){const i=key.indexOf(':'),file=key.slice(0,i),name=key.slice(i+1),r=D.fns[key];
+  openDrawer((file.startsWith('base')?D.pr.base_ref+' · ':'PR · ')+name,r&&gh(file,r[0],r[1]),r&&D.files[file].path.split('/').pop()+':'+r[0]+' ↗',`<div class="cv">${fnBlock(file,name)}</div>`)}
+document.getElementById('dClose').addEventListener('click',closeDrawer);
+
+
+
+/* ---------- selecting a box in the "today" diagram ---------- */
+let selId=null;
+function showExample(st,f){const box=document.getElementById('exFig');if(!box)return;box.innerHTML=FIG[META.duo.example](st);const g=box.querySelector('svg');
+  if(f&&f.length){g.classList.add('focusing');f.forEach(id=>g.querySelectorAll(`[data-id="${id}"]`).forEach(e=>e.classList.add('on')))}}
+function selectBox(g){const id=g.dataset.sel,m=SEL[id];if(!m)return;selId=id;const fl=vis.querySelector('.fl svg');
+  fl.classList.add('focusing');fl.querySelectorAll('.on').forEach(e=>e.classList.remove('on'));g.classList.add('on');
+  showExample(m.st,m.f);const el=document.getElementById('sel');el.hidden=false;
+  el.innerHTML=`<b>${esc(g.dataset.name)}</b><p>${esc(m.m)}</p><button id="selCode">Reopen the code →</button>`;
+  const open=()=>{const k0=pz?scale():0;openFns(m.code,g.dataset.name);revealBeside(g,k0)};document.getElementById('selCode').onclick=open;open()}
+function openFns(items,title){const parts=items.map(it=>{const i=it.k.indexOf(':');return fnBlock(it.k.slice(0,i),it.k.slice(i+1),it.hi,true)}).join('');
+  openDrawer(D.pr.base_ref+' · '+title,null,null,`<div class="cv">${parts}</div>`);const h=document.querySelector('#dBody tr.hi');if(h)h.scrollIntoView({block:'center'})}
+
+/* ---------- stepper ---------- */
+let cur=0;const vis=document.getElementById('vis');
+/* ---------- pan & zoom on diagrams ---------- */
+let pz=null,moved=false,savedVB=null;
+function setupPZ(svgEl){const [x,y,w,h]=svgEl.getAttribute('viewBox').split(' ').map(Number);const pad=20;
+  pz={el:svgEl,home:{x:x-pad,y:y-pad,w:w+2*pad,h:h+2*pad}};pz.vb={...pz.home};applyVB();
+  svgEl.parentElement.insertAdjacentHTML('beforeend',`<div class="zoom"><button data-z="in" aria-label="Zoom in" title="Zoom in">+</button><button data-z="out" aria-label="Zoom out" title="Zoom out">−</button><button data-z="fit" aria-label="Fit the diagram" title="Fit">⤢</button></div><div class="pzhint">drag to move · pinch or ctrl+scroll to zoom</div>`)}
+function focusVB(ids){if(!pz||!ids||!ids.length)return;let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
+  ids.forEach(id=>pz.el.querySelectorAll(`[data-id="${id}"]`).forEach(e=>{const b=e.getBBox();if(!b.width&&!b.height)return;x0=Math.min(x0,b.x);y0=Math.min(y0,b.y);x1=Math.max(x1,b.x+b.width);y1=Math.max(y1,b.y+b.height)}));
+  if(x0>x1)return;const pad=28;let w=x1-x0+2*pad,h=y1-y0+2*pad;const R=pz.el.getBoundingClientRect(),mw=Math.max(420,R.width/1.3),mh=Math.max(260,R.height/1.3);if(w<mw){x0-=(mw-w)/2;w=mw}if(h<mh){y0-=(mh-h)/2;h=mh}
+  pz.vb={x:x0-pad,y:y0-pad,w,h};applyVB()}
+function applyVB(){const v=pz.vb;pz.el.setAttribute('viewBox',`${v.x} ${v.y} ${v.w} ${v.h}`)}
+function scale(){const r=pz.el.getBoundingClientRect();return Math.min(r.width/pz.vb.w,r.height/pz.vb.h)}
+function toSvg(cx,cy){const r=pz.el.getBoundingClientRect(),k=scale();const ox=r.left+(r.width-pz.vb.w*k)/2,oy=r.top+(r.height-pz.vb.h*k)/2;return [pz.vb.x+(cx-ox)/k,pz.vb.y+(cy-oy)/k]}
+function zoomAt(f,cx,cy){const v=pz.vb;const nw=Math.max(pz.home.w/6,Math.min(pz.home.w*3,v.w/f));f=v.w/nw;const [sx,sy]=toSvg(cx,cy);
+  pz.vb={x:sx-(sx-v.x)/f,y:sy-(sy-v.y)/f,w:v.w/f,h:v.h/f};applyVB()}
+const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function animateTo(t){if(!pz)return;const a={...pz.vb};if(reduce){pz.vb={...t};applyVB();return}const t0=performance.now();
+  const own=pz;const step=n=>{if(pz!==own)return;const q=Math.min(1,(n-t0)/280),e=1-Math.pow(1-q,3);for(const k of ['x','y','w','h'])pz.vb[k]=a[k]+(t[k]-a[k])*e;applyVB();if(q<1)requestAnimationFrame(step)};requestAnimationFrame(step)}
+vis.addEventListener('pointerdown',e=>{if(!pz||!pz.el.contains(e.target)||e.button!==0)return;const sx=e.clientX,sy=e.clientY,v0={...pz.vb},k=scale();moved=false;
+  const mv=ev=>{const dx=ev.clientX-sx,dy=ev.clientY-sy;if(!moved&&Math.hypot(dx,dy)<4)return;if(!moved){moved=true;pz.el.classList.add('panning')}pz.vb={...v0,x:v0.x-dx/k,y:v0.y-dy/k};applyVB()};
+  const up=()=>{pz?.el.classList.remove('panning');removeEventListener('pointermove',mv);removeEventListener('pointerup',up)};
+  addEventListener('pointermove',mv);addEventListener('pointerup',up)});
+vis.addEventListener('wheel',e=>{if(!pz||!pz.el.contains(e.target))return;e.preventDefault();
+  if(e.ctrlKey||e.metaKey)zoomAt(Math.exp(-Math.max(-60,Math.min(60,e.deltaY))*0.006),e.clientX,e.clientY);
+  else{const k=scale();pz.vb.x+=e.deltaX/k;pz.vb.y+=e.deltaY/k;applyVB()}},{passive:false});
+vis.addEventListener('click',e=>{const b=e.target.closest('.zoom button');if(!b||!pz)return;const r=pz.el.getBoundingClientRect();
+  if(b.dataset.z==='fit')animateTo(pz.home);else zoomAt(b.dataset.z==='in'?1.3:1/1.3,r.left+r.width/2,r.top+r.height/2)});
+/* keep the clicked box in view beside the code panel */
+function revealBeside(g,k0){if(!pz||!g)return;savedVB={...pz.vb};g.classList.add('on');k0=k0||scale();
+  if(!store.get('wt.drawer')&&!stacked()){const vl=vis.getBoundingClientRect().left;const w=Math.round(Math.max(380,Math.min(760,(window.innerWidth-vl)*0.5)));dr.style.width=w+'px';root.style.setProperty('--dwcur',w+'px')}
+  requestAnimationFrame(()=>{if(!pz)return;const r=pz.el.getBoundingClientRect();if(r.width<140)return;
+    const nb=g.getBBox();const cx=nb.x+nb.width/2,cy=nb.y+nb.height/2;
+    const k=Math.max(k0,Math.min(1.2,(r.width-40)/nb.width>k0?k0:(r.width-40)/nb.width));
+    const w=r.width/k,h=r.height/k;animateTo({x:cx-w/2,y:cy-h/2,w,h})})}
+
+
+function renderChapters(){document.getElementById('chs').innerHTML=CH.filter(c=>c!=='Start').map(c=>{const idx=S.map((s,i)=>s.ch===c?i:-1).filter(i=>i>=0);
+  return `<button class="ch${S[cur].ch===c?' on':''}" data-go="${idx[0]}"><div class="bar">${idx.map(i=>`<i class="${i<cur?'done':i===cur?'cur':''}"></i>`).join('')}</div><span>${CHN[c]}</span></button>`}).join('')}
+function introHtml(kind){if(kind===2)return `<div class="intro"><h1>${esc(META.outro.h1)}</h1><p class="sub">${ic(META.outro.sub)}</p></div>`;
+  return `<div class="intro"><h1>${esc(META.intro.h1)}</h1><div class="chips">${META.intro.parts.map((p,i)=>`<span><b>${i+1}</b>${esc(p)}</span>`).join('')}</div><p class="sub">${S.length-1} short steps. Use → and ←, or the buttons.</p></div>`}
+function show(i){cur=Math.max(0,Math.min(S.length-1,i));const s=S[cur];
+  const asking=s.quiz&&!quizDone[cur]&&!selftesting;renderVis(asking&&s.quiz.before?s.quiz.before:s.vis);vis.classList.toggle('guess',!!asking);renderCard(s,asking)}
+function renderVis(v){
+  vis.className='vis'+(v.code?' code':'')+(v.fig||v.duo?' fig':'');pz=null;savedVB=null;selId=null;document.getElementById('sel').hidden=true;
+  if(v.intro)vis.innerHTML=introHtml(v.intro);
+  else if(v.html)vis.innerHTML=v.html();
+  else if(v.code){vis.innerHTML=codeHtml(v.code);const h=vis.querySelector('tr.hi');if(h)h.scrollIntoView({block:'center'})}
+  else if(v.duo){vis.innerHTML=`<div class="duo" style="${store.get('wt.exh')?'--exh:'+store.get('wt.exh')+'px':''}"><div class="ex"><div class="lab">the example</div><div id="exFig"></div></div><button class="rz" id="rzDuo" role="separator" aria-orientation="horizontal" aria-label="Resize the example and the diagram" title="Drag to resize. Double-click to reset."></button><div class="fl">${FIG[META.duo.flow]()}<div class="lab pzh">${esc(META.duo.label)}</div></div></div>`;
+    showExample(v.duo.st,v.duo.f);const g=vis.querySelector('.fl svg');g.classList.add('focusing');v.focus.forEach(id=>g.querySelector(`[data-id="${id}"]`)?.classList.add('on'));setupPZ(g);if(v.zoom!==false)focusVB(v.focus)}
+  else{vis.innerHTML=FIG[v.fig](v.st)+(v.legend?`<div class="legend"><span><i class="new"></i>new</span><span><i class="chg"></i>changed</span><span><i></i>unchanged</span><span><i class="gone"></i>removed</span></div>`:'');
+    const g=vis.querySelector('svg');if(v.focus){g.classList.add('focusing');v.focus.forEach(id=>g.querySelector(`[data-id="${id}"]`)?.classList.add('on'))}setupPZ(g);if(v.zoom)focusVB(v.focus)}}
+function renderCard(s,asking){const v=s.vis;
+  document.getElementById('chname').textContent=s.ch==='Start'?'':CHN[s.ch];
+  document.getElementById('title').textContent=s.title||'A guided review of #'+D.pr.number;
+  const tx=document.getElementById('text');tx.innerHTML=s.text?ic(s.text).replace(/\*([^*]+)\*/g,'<b>$1</b>'):ic(META.intro.text);tx.hidden=!!asking;
+  renderQuiz(s,asking);renderMark();
+  const b=document.getElementById('dbtn');const n=(s.th||[]).reduce((a,id)=>a+D.threads[id].quotes.length,0);
+  b.hidden=!n;if(n)b.innerHTML=`<b>${n}</b> ${n===1?'quote':'quotes'} from the author and reviewers`;
+  document.getElementById('hint').textContent=v.duo?'Click a box to see its code and where it shows in the example.':v.fig&&v.fig!==META.duo?.example?'Click a box to see its code.':v.code&&v.code.plain?'This is '+D.pr.base_ref+', before the PR.':v.code?'Lines marked + or − are the PR’s changes.':'';
+  document.getElementById('back').disabled=cur===0;const nx=document.getElementById('next');nx.textContent=cur===0?'Start →':cur===S.length-1?'My review →':'Next →';nx.disabled=false;
+  renderChapters();try{history.replaceState(null,'','#step-'+cur)}catch(e){}}
+/* ---------- guess, then see: a step's `quiz` asks before it shows ---------- */
+const quizDone={};let selftesting=false;
+function renderQuiz(s,asking){const el=document.getElementById('quiz');const q=s.quiz;el.hidden=!q;if(!q)return;
+  if(asking){el.innerHTML=`<b>${ic(q.q)}</b><div class="opts">${q.options.map((o,k)=>`<button data-k="${k}"><span class="mono">${k+1}</span>&nbsp; ${ic(o)}</button>`).join('')}</div><button class="skip" data-k="-1">just show me</button>`;return}
+  const pick=quizDone[cur];el.innerHTML=`<b>${ic(q.q)}</b><div class="opts">${q.options.map((o,k)=>`<button disabled class="${k===q.answer?'right':k===pick?'wrong':''}"><span class="mono">${k+1}</span>&nbsp; ${ic(o)}</button>`).join('')}</div>`+
+    `<div class="why">${pick===-1?'':pick===q.answer?'<b>Right.</b> ':'<b>Not quite.</b> '}${ic(q.why||'')}</div>`}
+function answer(k){const s=S[cur];if(!s.quiz||quizDone[cur]!=null)return;quizDone[cur]=k;renderVis(s.vis);vis.classList.remove('guess');renderCard(s,false)}
+document.getElementById('quiz').addEventListener('click',e=>{const b=e.target.closest('[data-k]');if(b&&!b.disabled)answer(+b.dataset.k)});
+
+/* ---------- your review, built as you go: a mark and a note per step, kept in this browser ---------- */
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}}};
+const RK='wt.review.'+D.pr.repo+'#'+D.pr.number+'@'+D.pr.head.slice(0,10);
+let marks=(()=>{try{return JSON.parse(store.get(RK)||'{}')}catch(e){return {}}})();
+const saveMarks=()=>{store.set(RK,JSON.stringify(marks));document.getElementById('rvn').textContent=Object.keys(marks).length};
+const MARK={ok:'Looks right',q:'Question',c:'Concern'};
+function renderMark(){const s=S[cur],el=document.getElementById('rv'),m=marks[cur];el.hidden=!!s.vis.intro;
+  el.querySelectorAll('[data-m]').forEach(b=>b.classList.toggle('on',m?.m===b.dataset.m));
+  const t=document.getElementById('rvnote');t.hidden=!m||m.m==='ok';t.value=m?.note||'';t.placeholder=m?.m==='c'?'What worries you here?':'What would you ask the author?'}
+document.getElementById('rv').addEventListener('click',e=>{const b=e.target.closest('[data-m]');if(!b)return;const m=b.dataset.m;
+  if(marks[cur]?.m===m)delete marks[cur];else marks[cur]={m,note:marks[cur]?.note||'',title:S[cur].title};saveMarks();renderMark();
+  if(m!=='ok'&&marks[cur])document.getElementById('rvnote').focus()});
+document.getElementById('rvnote').addEventListener('input',e=>{if(marks[cur]){marks[cur].note=e.target.value;saveMarks()}});
+function stepRef(i){const v=S[i].vis.code;if(!v)return null;
+  if(v.k==='fns'){const r=D.fns[v.file+':'+v.names[0]];return r&&{t:D.files[v.file].path.split('/').pop()+':'+r[0],u:gh(v.file,r[0],r[1])}}
+  if(v.k==='diff'){const h=D.hunks[v.hunks[0]];const n=h.lines.find(l=>l[3]!=null);return n&&{t:D.files[h.file].path.split('/').pop()+':'+n[3],u:gh(h.file,n[3],n[3])}}
+  if(v.k==='side'){const f=v.after.file,r=D.fns[f+':'+v.after.names[0]];return r&&{t:D.files[f].path.split('/').pop()+':'+r[0],u:gh(f,r[0],r[1])}}return null}
+function draftHtml(){const by={c:[],q:[],ok:[]};Object.entries(marks).sort((a,b)=>a[0]-b[0]).forEach(([i,m])=>by[m.m]?.push([+i,m]));
+  const n=Object.keys(marks).length;if(!n)return `<div class="draft"><p>Nothing marked yet. On any step, press <b>✓ Looks right</b>, <b>? Question</b> or <b>! Concern</b>, and add a note. They collect here as a draft review, in your words.</p></div>`;
+  let md='',h='';for(const [k,label] of [['c','Concerns'],['q','Questions'],['ok','Looked right']]){if(!by[k].length)continue;h+=`<h3>${label}</h3>`;md+=`### ${label}\n\n`;
+    for(const [i,m] of by[k]){const r=stepRef(i);h+=`<div class="it ${k}"><a href="#step-${i}" data-go="${i}">${esc(S[i].title||m.title)}</a>${r?` · <a href="${esc(r.u)}">${esc(r.t)} ↗</a>`:''}${m.note?`<div>${esc(m.note)}</div>`:''}</div>`;
+      md+=k==='ok'?`- ${S[i].title}${r?` (${r.u})`:''}\n`:`- ${m.note||'(no note)'}${r?`\n  ${r.u}`:''} (${S[i].title})\n`}md+='\n'}
+  const seen=S.filter((s,i)=>!s.vis.intro&&marks[i]).length,all=S.filter(s=>!s.vis.intro).length;
+  return `<div class="draft"><div class="hint">${seen} of ${all} steps marked. Kept only in this browser. Copy what you want to post, and edit it in your own words first.</div>${h}<h3>As markdown</h3><textarea id="rvmd">${esc(md.trim())}</textarea><button class="copy" id="rvcopy">Copy</button></div>`}
+function openDraft(){openDrawer('My review, so far',null,null,draftHtml())}
+document.getElementById('myrv').addEventListener('click',openDraft);
+document.getElementById('dBody').addEventListener('click',e=>{if(e.target.id==='rvcopy'){const t=document.getElementById('rvmd');t.select();try{navigator.clipboard.writeText(t.value)}catch(_){document.execCommand('copy')}e.target.textContent='Copied'}
+  const g=e.target.closest('.draft [data-go]');if(g){e.preventDefault();closeDrawer();show(+g.dataset.go)}});
+
+/* ---------- keys 1-9 answer a quiz ---------- */
+document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName))return;const s=S[cur];
+  if(s.quiz&&quizDone[cur]==null&&/^[1-9]$/.test(e.key)&&+e.key<=s.quiz.options.length){answer(+e.key-1)}});
+saveMarks();
+
+document.getElementById('dbtn').addEventListener('click',()=>{const s=S[cur];openDrawer('From the PR discussion',null,null,threadsHtml(s.th))});
+document.getElementById('next').addEventListener('click',()=>{if(cur===S.length-1)openDraft();else show(cur+1)});
+document.getElementById('back').addEventListener('click',()=>show(cur-1));
+document.getElementById('chs').addEventListener('click',e=>{const b=e.target.closest('[data-go]');if(b)show(+b.dataset.go)});
+vis.addEventListener('click',e=>{const g=e.target.closest('.fn');if(!g)return;if(moved){moved=false;return}if(g.dataset.sel){selectBox(g);return}const k0=pz?scale():0;openFn(g.dataset.fn);revealBeside(g,k0)});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();return}
+  const g=e.target.closest&&e.target.closest('.fn');if(g&&(e.key==='Enter'||e.key===' ')){e.preventDefault();if(g.dataset.sel)selectBox(g);else{const k0=pz?scale():0;openFn(g.dataset.fn);revealBeside(g,k0)}return}
+  if(dr.classList.contains('open')||/INPUT|TEXTAREA/.test(e.target.tagName))return;
+  if(e.key==='ArrowRight'){e.preventDefault();show(cur+1)}if(e.key==='ArrowLeft'){e.preventDefault();show(cur-1)}});
+
+
+/* ---------- resizing ---------- */
+let sideW=null;const root=document.documentElement;
+const dw0=+store.get('wt.drawer');if(dw0)root.style.setProperty('--dw',dw0+'px');const vh0=+store.get('wt.vis');if(vh0)root.style.setProperty('--vh',vh0+'px');
+const sw0=+store.get('wt.sidebar');if(sw0)root.style.setProperty('--sw',sw0+'px');
+sideW=+store.get('wt.side')||null;
+function setMain(w){w=Math.round(Math.max(220,Math.min(window.innerWidth*0.6,w)));root.style.setProperty('--sw',w+'px');store.set('wt.sidebar',w)}
+const stacked=()=>matchMedia('(max-width:640px)').matches;
+function setDrawer(w){w=Math.round(Math.max(320,Math.min(window.innerWidth-40,w)));dr.style.width='';root.style.setProperty('--dwcur',w+'px');root.style.setProperty('--dw',w+'px');store.set('wt.drawer',w)}
+function setVis(h){h=Math.round(Math.max(160,Math.min(window.innerHeight*0.85,h)));root.style.setProperty('--vh',h+'px');store.set('wt.vis',h)}
+function setDuo(el,hh){const H=el.getBoundingClientRect().height;hh=Math.round(Math.max(120,Math.min(H-160,hh)));el.style.setProperty('--exh',hh+'px');store.set('wt.exh',hh)}
+function setSide(el,w){const box=el.getBoundingClientRect();w=Math.round(Math.max(160,Math.min(box.width-168,w)));el.style.setProperty('--lw',w+'px');sideW=w;store.set('wt.side',w)}
+function drag(handle,onMove){handle.classList.add('drag');document.body.classList.add('resizing');
+  const mv=e=>onMove(e.clientX,e.clientY),up=()=>{handle.classList.remove('drag');document.body.classList.remove('resizing');removeEventListener('pointermove',mv);removeEventListener('pointerup',up)};
+  addEventListener('pointermove',mv);addEventListener('pointerup',up)}
+document.addEventListener('pointerdown',e=>{const h=e.target.closest('.rz');if(!h)return;e.preventDefault();
+  if(h.id==='rzDrawer'){drag(h,x=>setDrawer(window.innerWidth-x))}
+  else if(h.id==='rzDuo'){const duo=h.parentElement,top=duo.getBoundingClientRect().top;drag(h,(x,y)=>setDuo(duo,y-top))}
+  else if(h.id==='rzMain'&&stacked()){const top=document.getElementById('vis').getBoundingClientRect().top;drag(h,(x,y)=>setVis(y-top))}
+  else if(h.id==='rzMain'){const left=document.querySelector('.stage').getBoundingClientRect().left;drag(h,x=>setMain(x-left))}
+  else{const side=h.parentElement;const left=side.getBoundingClientRect().left;drag(h,x=>setSide(side,x-left))}});
+document.addEventListener('dblclick',e=>{const h=e.target.closest('.rz');if(!h)return;
+  if(h.id==='rzDuo'){h.parentElement.style.removeProperty('--exh');store.set('wt.exh',null)}else if(h.id==='rzDrawer'){root.style.removeProperty('--dw');store.set('wt.drawer',null)}else if(h.id==='rzMain'&&stacked()){root.style.removeProperty('--vh');store.set('wt.vis',null)}else if(h.id==='rzMain'){root.style.removeProperty('--sw');store.set('wt.sidebar',null)}else{h.parentElement.style.removeProperty('--lw');sideW=null;store.set('wt.side',null)}});
+document.addEventListener('keydown',e=>{const h=e.target.closest&&e.target.closest('.rz');if(!h||!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;
+  e.preventDefault();e.stopPropagation();const d=(e.key==='ArrowLeft'||e.key==='ArrowUp'?-1:1)*(e.shiftKey?60:20);
+  if(h.id==='rzDuo'){const duo=h.parentElement;setDuo(duo,duo.firstElementChild.getBoundingClientRect().height+d)}
+  else if(h.id==='rzDrawer')setDrawer(dr.getBoundingClientRect().width-d);
+  else if(h.id==='rzMain'&&stacked())setVis(document.getElementById('vis').getBoundingClientRect().height+d);
+  else if(h.id==='rzMain')setMain(document.querySelector('.stage .card').getBoundingClientRect().width+d);
+  else{const side=h.parentElement;setSide(side,side.firstElementChild.getBoundingClientRect().width+d)}},true);
+for(const [f,ns] of Object.entries(D.added))addSet[f]=new Set(ns);for(const [f,ns] of Object.entries(D.removed))remSet[f]=new Set(ns);
+const prl=document.getElementById('prLink');prl.href=D.pr.url;prl.textContent=D.pr.repo+' #'+D.pr.number;
+/* #selftest: render every step and click every box; the result is in the title and in #selftest.
+   Headless: chrome --headless --dump-dom 'file:///…/walkthrough.html#selftest' | grep -A99 selftest */
+function selftest(){const bad=[];const chk=(c,msg)=>{if(!c)bad.push(msg)};selftesting=true;
+  S.forEach((s,i)=>{if(s.quiz){const q=s.quiz,at='step '+i+' quiz';chk(Array.isArray(q.options)&&q.options.length>1,at+': needs 2+ options');chk(q.answer>=0&&q.answer<q.options.length,at+': answer out of range');
+    if(q.before)try{renderVis(q.before)}catch(e){bad.push(at+': before: '+e.message)}}});
+  S.forEach((s,i)=>{try{show(i);const at='step '+i+' ('+(s.title||'start')+')';
+    chk(vis.innerHTML.trim(),at+': nothing shown');(s.th||[]).forEach(t=>chk(D.threads[t],at+': unknown thread '+t));
+    vis.querySelectorAll('.fn').forEach(g=>{const what=at+': box '+(g.dataset.name||g.dataset.fn||g.dataset.id);
+      if(g.dataset.sel){const m=SEL[g.dataset.sel];chk(m,what+' has no SEL entry');if(!m)return;selectBox(g);
+        chk(document.querySelectorAll('#dBody table.c tr').length,what+': no code');
+        m.code.forEach(c=>{chk(D.fns[c.k],what+': unknown '+c.k)});
+        chk(!m.code.some(c=>c.hi)||document.querySelector('#dBody tr.hi'),what+': highlight not found');
+        chk(document.querySelector('#exFig svg'),what+': example not drawn')}
+      else{chk(D.fns[g.dataset.fn],what+': unknown '+g.dataset.fn);if(D.fns[g.dataset.fn]){openFn(g.dataset.fn);chk(document.querySelectorAll('#dBody table.c tr').length,what+': no code')}}
+      closeDrawer()});
+    if(s.vis.code&&s.vis.code.hi)chk(vis.querySelector('tr.hi'),at+': highlight not found')}catch(e){bad.push('step '+i+': '+e.message)}});
+  const pre=document.createElement('pre');pre.id='selftest';pre.textContent=bad.length?bad.join('\n'):'ok: '+S.length+' steps';
+  document.body.prepend(pre);document.title='selftest: '+(bad.length?bad.length+' problems':'ok');return bad}
+if(location.hash==='#selftest')selftest();
+else{const m=location.hash.match(/^#step-(\d+)$/);show(m?+m[1]:0)}
+addEventListener('hashchange',()=>{const h=location.hash.match(/^#step-(\d+)$/);if(h&&+h[1]!==cur)show(+h[1])});
+}
+</script>
+</body>
+</html>
