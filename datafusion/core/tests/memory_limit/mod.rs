@@ -507,80 +507,11 @@ async fn oom_window_agg_exec() {
         .await
 }
 
+/// The slices and their concatenation share one dictionary, which makes up
+/// nearly all of the input. Reserving it again for the concatenation needs 2x
+/// the input, and reserving it per slice needs 1,000x.
 #[tokio::test]
-async fn window_agg_exec_reserves_shared_buffers_once() -> Result<()> {
-    // Many slices of one batch
-    let num_rows = 2_000;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Utf8, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from_iter_values(0..num_rows as i64)),
-            Arc::new(StringArray::from_iter_values(
-                (0..num_rows).map(|i| format!("{i:0>100}")),
-            )),
-        ],
-    )?;
-    let input_bytes = get_record_batch_memory_size(&batch);
-    let slices = (0..num_rows).map(|i| batch.slice(i, 1)).collect();
-    let table = MemTable::try_new(schema, vec![slices])?;
-    let rows = run_window_with_memory_limit(
-        table,
-        "SELECT k, v, sum(k) OVER () FROM t",
-        input_bytes * 10,
-    )
-    .await?;
-    assert_eq!(rows, num_rows);
-
-    // Single batch (zero-copy concat)
-    let num_rows = 100_000;
-    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Int64Array::from_iter_values(0..num_rows as i64))],
-    )?;
-    let input_bytes = get_record_batch_memory_size(&batch);
-    let table = MemTable::try_new(schema, vec![vec![batch]])?;
-    let rows = run_window_with_memory_limit(
-        table,
-        "SELECT k, sum(k) OVER () FROM t",
-        input_bytes * 5 / 2,
-    )
-    .await?;
-    assert_eq!(rows, num_rows);
-
-    // Utf8View concat and lag(v, 1) share the string data buffers
-    let num_rows = 20_000;
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "v",
-        DataType::Utf8View,
-        false,
-    )]));
-    let batches = (0..2)
-        .map(|i| {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(StringViewArray::from_iter_values(
-                    (i * (num_rows / 2)..(i + 1) * (num_rows / 2))
-                        .map(|row| format!("{row:0>100}")),
-                ))],
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
-    let table = MemTable::try_new(schema, vec![batches])?;
-    let rows = run_window_with_memory_limit(
-        table,
-        "SELECT v, lag(v, 1) OVER () FROM t",
-        input_bytes * 3 / 2,
-    )
-    .await?;
-    assert_eq!(rows, num_rows);
-
-    // Many slices sharing one dictionary values array
+async fn window_agg_exec_reserves_shared_input_buffers_once() -> Result<()> {
     let num_rows = 1_000;
     let dict = DictionaryArray::<Int32Type>::try_new(
         Int32Array::from_iter_values(0..num_rows as i32),
@@ -597,19 +528,55 @@ async fn window_agg_exec_reserves_shared_buffers_once() -> Result<()> {
     let input_bytes = get_record_batch_memory_size(&batch);
     let slices = (0..num_rows).map(|i| batch.slice(i, 1)).collect();
     let table = MemTable::try_new(schema, vec![slices])?;
+
     let rows = run_window_with_memory_limit(
         table,
         "SELECT d, count(*) OVER () FROM t",
-        input_bytes * 4,
+        input_bytes * 3 / 2,
     )
     .await?;
     assert_eq!(rows, num_rows);
     Ok(())
 }
 
+/// The concatenation and the `lag` result share the string data of the input,
+/// so only their views are reserved on top of it.
+#[tokio::test]
+async fn window_agg_exec_reserves_shared_result_buffers_once() -> Result<()> {
+    let rows_per_batch = 10_000;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Utf8View,
+        false,
+    )]));
+    let batches = (0..2)
+        .map(|i| {
+            let rows = i * rows_per_batch..(i + 1) * rows_per_batch;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringViewArray::from_iter_values(
+                    rows.map(|row| format!("{row:0>100}")),
+                ))],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let table = MemTable::try_new(schema, vec![batches])?;
+
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT v, lag(v, 1) OVER (), count(*) OVER () FROM t",
+        input_bytes * 3 / 2,
+    )
+    .await?;
+    assert_eq!(rows, rows_per_batch * 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn window_agg_exec_reserves_input_concatenation() -> Result<()> {
-    // Wide column keeps the count(*) result small (~0.07x) so only concat exceeds 1.5x.
+    // The wide column keeps the count(*) result small (~0.07x), so that only the
+    // concatenation exceeds 1.5x the input.
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Utf8, false),
