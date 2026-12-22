@@ -133,6 +133,7 @@ Optional features:
 
 - `avro`: support for reading the [Apache Avro] format
 - `backtrace`: include backtrace information in error messages
+- `parquet_crc`: verify Parquet page CRC32 checksums when present on pages read (note: in `parquet` 60.2.0, verification runs after decryption, so do not combine with encrypted pages whose CRC covers ciphertext)
 - `parquet_encryption`: support for using [Parquet Modular Encryption]
 - `serde`: enable arrow-schema's `serde` feature
 

@@ -67,6 +67,7 @@ proto = [
     "datafusion-datasource/proto",
     "datafusion-physical-plan/proto",
 ]
+parquet_crc = ["parquet/crc"]
 parquet_encryption = [
     "parquet/encryption",
     "datafusion-common/parquet_encryption",

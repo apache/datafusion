@@ -308,6 +308,8 @@ jobs:
         run: cargo xtask ci step check datafusion string_expressions
       - name: Check datafusion (unicode_expressions)
         run: cargo xtask ci step check datafusion unicode_expressions
+      - name: Check parquet CRC (parquet_crc)
+        run: cargo xtask ci step check datafusion parquet_crc
       - name: Check parquet encryption (parquet_encryption)
         run: cargo xtask ci step check datafusion parquet_encryption
 
