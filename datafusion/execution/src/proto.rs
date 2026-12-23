@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Function faces of the session-scoped [`ProtoDecoderRegistry`].
+//! Decoder traits that register stateful functions in the session-scoped
+//! [`ProtoDecoderRegistry`].
 //!
 //! A stateful function writes its state with its `try_encode_state` hook.
 //! The wire carries an `ExtensionFunctionNode` with the decoder's `name` and
@@ -229,7 +230,33 @@ define_udf_from_proto! {
     /// Constructor that rebuilds a stateful scalar UDF from the [`UDFState`]
     /// written by [`ScalarUDFImpl::try_encode_state`].
     ///
-    /// ```ignore
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow::datatypes::DataType;
+    /// # use datafusion_common::{Result, not_impl_err};
+    /// # use datafusion_execution::config::SessionConfig;
+    /// # use datafusion_execution::proto::{
+    /// #     FunctionDecodeCtx, FunctionEncodeCtx, ProtoDecoderRegistry,
+    /// #     ScalarUdfFromProto, UDFState, scalar_udf_names,
+    /// # };
+    /// # use datafusion_expr::{
+    /// #     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    /// #     Volatility,
+    /// # };
+    /// #[derive(Debug, PartialEq, Eq, Hash)]
+    /// struct ScaleBy {
+    ///     factor: i64,
+    ///     signature: Signature,
+    /// }
+    ///
+    /// impl ScaleBy {
+    ///     fn new(factor: i64) -> Self {
+    ///         let signature =
+    ///             Signature::exact(vec![DataType::Int64], Volatility::Immutable);
+    ///         Self { factor, signature }
+    ///     }
+    /// }
+    ///
     /// impl ScalarUDFImpl for ScaleBy {
     ///     fn try_encode_state(
     ///         &self,
@@ -237,6 +264,18 @@ define_udf_from_proto! {
     ///     ) -> Result<Option<UDFState>> {
     ///         Ok(Some(Self::encode_state(self.factor.to_le_bytes().to_vec())))
     ///     }
+    /// #   fn name(&self) -> &str {
+    /// #       "scale_by"
+    /// #   }
+    /// #   fn signature(&self) -> &Signature {
+    /// #       &self.signature
+    /// #   }
+    /// #   fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+    /// #       Ok(DataType::Int64)
+    /// #   }
+    /// #   fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    /// #       not_impl_err!("not needed for this example")
+    /// #   }
     ///     // ...
     /// }
     ///
@@ -252,7 +291,21 @@ define_udf_from_proto! {
     ///     }
     /// }
     ///
+    /// # fn main() -> Result<()> {
+    /// // The encoded state carries the registry key and the payload.
+    /// let state = ScaleBy::encode_state(7i64.to_le_bytes().to_vec());
+    /// assert_eq!(state.type_name, "my_crate.ScaleBy");
+    ///
+    /// // The decoding session registers the decoder once.
+    /// let mut config = SessionConfig::new();
     /// config.update_extension(ScaleBy::register_proto)?;
+    /// let registry = config.get_extension::<ProtoDecoderRegistry>().unwrap();
+    /// assert_eq!(
+    ///     scalar_udf_names(&registry).collect::<Vec<_>>(),
+    ///     vec!["my_crate.ScaleBy"]
+    /// );
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// A type that does not implement [`ScalarUdfFromProto`] cannot be
@@ -274,31 +327,8 @@ define_udf_from_proto! {
     /// Constructor that rebuilds a stateful aggregate UDF from the [`UDFState`]
     /// written by [`AggregateUDFImpl::try_encode_state`].
     ///
-    /// ```ignore
-    /// impl AggregateUDFImpl for SumScaled {
-    ///     fn try_encode_state(
-    ///         &self,
-    ///         _ctx: &FunctionEncodeCtx<'_>,
-    ///     ) -> Result<Option<UDFState>> {
-    ///         Ok(Some(Self::encode_state(self.factor.to_le_bytes().to_vec())))
-    ///     }
-    ///     // ...
-    /// }
-    ///
-    /// impl AggregateUdfFromProto for SumScaled {
-    ///     const NAME: &'static str = "my_crate.SumScaled";
-    ///
-    ///     fn try_from_proto(
-    ///         payload: &[u8],
-    ///         _ctx: &FunctionDecodeCtx<'_>,
-    ///     ) -> Result<Arc<AggregateUDF>> {
-    ///         let factor = i64::from_le_bytes(payload.try_into().unwrap());
-    ///         Ok(Arc::new(AggregateUDF::new_from_impl(SumScaled::new(factor))))
-    ///     }
-    /// }
-    ///
-    /// config.update_extension(SumScaled::register_proto)?;
-    /// ```
+    /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
+    /// every function kind.
     trait AggregateUdfFromProto : AggregateUDFImpl => AggregateUDF,
     names_fn: aggregate_udf_names,
     kind_label: "aggregate UDF"
@@ -308,31 +338,8 @@ define_udf_from_proto! {
     /// Constructor that rebuilds a stateful window UDF from the [`UDFState`]
     /// written by [`WindowUDFImpl::try_encode_state`].
     ///
-    /// ```ignore
-    /// impl WindowUDFImpl for RowTimes {
-    ///     fn try_encode_state(
-    ///         &self,
-    ///         _ctx: &FunctionEncodeCtx<'_>,
-    ///     ) -> Result<Option<UDFState>> {
-    ///         Ok(Some(Self::encode_state(self.factor.to_le_bytes().to_vec())))
-    ///     }
-    ///     // ...
-    /// }
-    ///
-    /// impl WindowUdfFromProto for RowTimes {
-    ///     const NAME: &'static str = "my_crate.RowTimes";
-    ///
-    ///     fn try_from_proto(
-    ///         payload: &[u8],
-    ///         _ctx: &FunctionDecodeCtx<'_>,
-    ///     ) -> Result<Arc<WindowUDF>> {
-    ///         let factor = i64::from_le_bytes(payload.try_into().unwrap());
-    ///         Ok(Arc::new(WindowUDF::new_from_impl(RowTimes::new(factor))))
-    ///     }
-    /// }
-    ///
-    /// config.update_extension(RowTimes::register_proto)?;
-    /// ```
+    /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
+    /// every function kind.
     trait WindowUdfFromProto : WindowUDFImpl => WindowUDF,
     names_fn: window_udf_names,
     kind_label: "window UDF"
@@ -342,33 +349,8 @@ define_udf_from_proto! {
     /// Constructor that rebuilds a stateful higher-order function from the
     /// [`UDFState`] written by [`HigherOrderUDFImpl::try_encode_state`].
     ///
-    /// ```ignore
-    /// impl HigherOrderUDFImpl for TaggedTransform {
-    ///     fn try_encode_state(
-    ///         &self,
-    ///         _ctx: &FunctionEncodeCtx<'_>,
-    ///     ) -> Result<Option<UDFState>> {
-    ///         Ok(Some(Self::encode_state(self.tag.to_le_bytes().to_vec())))
-    ///     }
-    ///     // ...
-    /// }
-    ///
-    /// impl HigherOrderUdfFromProto for TaggedTransform {
-    ///     const NAME: &'static str = "my_crate.TaggedTransform";
-    ///
-    ///     fn try_from_proto(
-    ///         payload: &[u8],
-    ///         _ctx: &FunctionDecodeCtx<'_>,
-    ///     ) -> Result<Arc<HigherOrderUDF>> {
-    ///         let tag = i64::from_le_bytes(payload.try_into().unwrap());
-    ///         Ok(Arc::new(HigherOrderUDF::new_from_impl(
-    ///             TaggedTransform::new(tag),
-    ///         )))
-    ///     }
-    /// }
-    ///
-    /// config.update_extension(TaggedTransform::register_proto)?;
-    /// ```
+    /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
+    /// every function kind.
     trait HigherOrderUdfFromProto : HigherOrderUDFImpl => HigherOrderUDF,
     names_fn: higher_order_udf_names,
     kind_label: "higher-order function"

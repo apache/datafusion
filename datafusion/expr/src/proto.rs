@@ -37,10 +37,8 @@ pub struct UDFState {
     /// Registry key of the decoder that rebuilds the function.
     ///
     /// This names the implementing type, not the SQL name of one instance.
-    /// Rust implementations borrow their static decoder `NAME`; dynamic
-    /// wrappers such as FFI can supply an owned `String`.
     pub type_name: Cow<'static, str>,
-    /// Serialized state of this instance. An empty `Vec` is still a payload.
+    /// Serialized state of this instance.
     pub payload: Vec<u8>,
 }
 
