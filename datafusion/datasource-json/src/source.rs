@@ -37,7 +37,6 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::buffered::BufWriter;
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
 use tokio::io::AsyncWriteExt;
-use tokio_stream::wrappers::ReceiverStream;
 
 /// Channel buffer size for streaming JSON array processing.
 /// With ~128KB average chunk size, 128 chunks ≈ 16MB buffer.
@@ -56,7 +55,9 @@ const JSON_CONVERTER_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 /// This ensures cancel-safety: when the stream is dropped, the tasks
 /// are properly aborted via SpawnedTask's Drop implementation.
 struct JsonArrayStream {
-    inner: ReceiverStream<std::result::Result<RecordBatch, arrow::error::ArrowError>>,
+    inner: tokio::sync::mpsc::Receiver<
+        std::result::Result<RecordBatch, arrow::error::ArrowError>,
+    >,
     /// Task that reads from object store and sends bytes to channel.
     /// Kept alive until stream is consumed or dropped.
     _read_task: SpawnedTask<()>,
@@ -72,11 +73,11 @@ impl Stream for JsonArrayStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
+        self.inner.poll_recv(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        (self.inner.len(), None)
     }
 }
 // ============================================================================
@@ -550,7 +551,7 @@ impl FileOpener for JsonOpener {
 
                         // Wrap in JsonArrayStream to keep tasks alive until stream is consumed
                         let stream = JsonArrayStream {
-                            inner: ReceiverStream::new(result_rx),
+                            inner: result_rx,
                             _read_task: read_task,
                             _parse_task: parse_task,
                         };

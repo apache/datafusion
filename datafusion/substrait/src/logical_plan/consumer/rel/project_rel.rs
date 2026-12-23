@@ -4,7 +4,6 @@
 
 use crate::logical_plan::consumer::utils::NameTracker;
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use async_recursion::async_recursion;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, not_impl_err};
 use datafusion::logical_expr::builder::project;
@@ -15,7 +14,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use substrait::proto::ProjectRel;
 
-#[async_recursion]
 pub async fn from_project_rel(
     consumer: &impl SubstraitConsumer,
     p: &ProjectRel,
