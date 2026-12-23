@@ -123,9 +123,10 @@ SELECT a, s.b FROM t, LATERAL (SELECT b FROM u WHERE u.b = t.a) AS s;
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 
-# DecorrelatePredicateSubquery decorrelates this subquery only in the second
-# optimizer pass. In the first pass, DecorrelateDependentJoins declines it. The
-# plan must be the same as with `off`, including the alias numbers.
+# With `off`, DecorrelatePredicateSubquery decorrelates this subquery only in
+# the second optimizer pass. With `after_existing`, DecorrelateDependentJoins
+# decorrelates it in the first pass, after the existing rules have declined it,
+# and the plan is the same apart from the name of the alias.
 statement ok
 CREATE TABLE v(c INT, d INT) AS VALUES (1, 1), (2, 3);
 
@@ -154,9 +155,9 @@ query TT
 EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
 ----
 logical_plan
-01)LeftSemi Join: t.a = __correlated_sq_2.d
+01)LeftSemi Join: t.a = __dj_right_1.d
 02)--TableScan: t projection=[a]
-03)--SubqueryAlias: __correlated_sq_2
+03)--SubqueryAlias: __dj_right_1
 04)----Projection: v.d
 05)------RightSemi Join: u.b = v.c
 06)--------TableScan: u projection=[b]
@@ -356,15 +357,17 @@ physical_plan
 23)--------------MaterializedCteScanExec: name=__dj_domain_4
 24)------MaterializedCteScanExec: name=__dj_left_1
 
-# The rule declines the join that reads a binding in the first optimizer pass.
-# `push_down_filter` then moves the filter below the alias `o`, so in the
-# second pass the binding `o.a` is not a column of the left input any more,
-# and the rule declines again.
+# A join whose condition reads a binding, below an aliased outer table.
+# Expected rows from DuckDB.
 statement ok
 SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
 
-query error Physical plan does not support logical expression Exists
-SELECT o.a FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t3 ON t2.a = t3.a AND t3.a = o.a);
+query II
+SELECT o.a, o.b FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t1 x ON t2.a = x.a AND x.a = o.a) ORDER BY o.a, o.b;
+----
+1 10
+1 11
+4 NULL
 
 # The outer subquery reads t1.a only inside the inner subquery, so its
 # dependent join has no binding. The rule declines it, because references that
@@ -400,6 +403,79 @@ SELECT a, b FROM t1 WHERE EXISTS (SELECT * FROM (SELECT t2.b + t1.b FROM t2 WHER
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 
+# When the right input reads bindings only in filters with a path of filters
+# and projections to the top, DecorrelateDependentJoins moves those conjuncts
+# into the join condition and builds no binding domain. The existing rules
+# decorrelate these subqueries too, so they run with `exclusive`. Expected rows
+# from DuckDB.
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b > 5);
+----
+1 10
+1 11
+4 NULL
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b > 5);
+----
+logical_plan
+01)LeftSemi Join: t1.a = __dj_right_1.a
+02)--TableScan: t1 projection=[a, b]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: t2.a
+05)------Filter: t2.b > Int32(5)
+06)--------TableScan: t2 projection=[a, b]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(a@0, a@0)]
+02)--FilterExec: b@1 > 5, projection=[a@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A non-equi conjunct that reads a binding, and NULLs on both sides.
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b <> t1.b);
+----
+1 10
+2 20
+3 30
+4 NULL
+NULL 40
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b <> t1.b);
+----
+logical_plan
+01)LeftAnti Join: t1.a = __dj_right_1.a Filter: __dj_right_1.b != t1.b
+02)--TableScan: t1 projection=[a, b]
+03)--SubqueryAlias: __dj_right_1
+04)----TableScan: t2 projection=[a, b]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(a@0, a@0)], filter=b@1 != b@0
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b AS x FROM t2 WHERE t2.a IS NOT DISTINCT FROM t1.a);
+----
+1 10
+1 11
+4 NULL
+NULL 40
+
+# A subquery inside the right input that reads only columns of the right input
+# stays in the plan, and is decorrelated in the next optimizer pass.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.b > t2.b));
+----
+1 10
+1 11
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
 statement ok
 DROP TABLE t1;
 
@@ -408,3 +484,83 @@ DROP TABLE t2;
 
 statement ok
 DROP TABLE t3;
+
+# Inner joins whose condition reads a binding. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The condition of an inner join reads a binding. The rule pulls the
+# conjunct up into the condition of the dependent join, as for a filter.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k = o.k) ORDER BY o.id;
+----
+1
+2
+
+# A conjunct of the join condition that is not an equality.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+2
+
+# Two inner joins, the outer one with a conjunct that reads a binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id JOIN lo x ON x.k = i.k AND x.t = o.t) ORDER BY o.id;
+----
+1
+2
+
+# A binding compared with `IS NOT DISTINCT FROM` in a join condition.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k IS NOT DISTINCT FROM o.k) ORDER BY o.id;
+----
+3
+
+# The plan has no domain: the join condition holds every conjunct that reads
+# a binding.
+query TT
+EXPLAIN SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k = o.k) ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id
+03)----LeftSemi Join: o.k = __dj_right_1.k
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k]
+06)------SubqueryAlias: __dj_right_1
+07)--------Projection: i.k
+08)----------LeftSemi Join: i.id = j.id
+09)------------SubqueryAlias: i
+10)--------------TableScan: li projection=[id, k]
+11)------------SubqueryAlias: j
+12)--------------TableScan: lj projection=[id]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(k@0, k@1)], projection=[id@0]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(id@0, id@0)], projection=[k@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+06)----FilterExec: DynamicFilter [ empty ]
+07)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;

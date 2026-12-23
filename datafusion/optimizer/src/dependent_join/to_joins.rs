@@ -6,20 +6,22 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, NullEquality, Result};
 use datafusion_expr::{
     Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
 };
 
 use super::node::{DependentJoin, DependentJoinKind};
+use super::pull_up::{PulledUp, pull_up};
 use super::push_down::Domain;
 use super::{Names, Removal};
 
 /// Replaces a dependent join with ordinary joins.
 ///
-/// If the right input reads no binding, the dependent join becomes an ordinary
-/// join. Otherwise the right input is evaluated once for each row of the
+/// If the right input reads bindings only in filters that can move up to the
+/// join, the dependent join becomes an ordinary join with those filters as its
+/// condition. Otherwise the right input is evaluated once for each row of the
 /// binding domain $D$, and a join matches the results to the rows of the left
 /// input (Neumann and Kemper 2015, §3.2):
 ///
@@ -53,21 +55,6 @@ pub(super) fn remove_dependent_join(
         )));
     }
 
-    if join.bindings.is_empty() {
-        // The alias keeps the columns of the right input apart from those of
-        // the left input when both read the same table.
-        let right =
-            LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.right)))
-                .alias(names.next("right"))?
-                .build()?;
-        // The builder refuses a semi or anti join without a condition, so the
-        // condition is `true`, as in `DecorrelatePredicateSubquery`.
-        let plan = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
-            .join_on(right, join_type, [lit(true)])?
-            .build()?;
-        return Ok(Removal::Removed(plan));
-    }
-
     // `push_down_filter` can move a filter with a subquery below the
     // `SubqueryAlias` that names the columns its outer references read.
     if let Some(binding) = join
@@ -81,6 +68,17 @@ pub(super) fn remove_dependent_join(
             join.kind,
             join.left.display()
         )));
+    }
+
+    // If the right input reads bindings only in filters that can move up to
+    // the join, join on those filters and build no D.
+    if let Some(pulled_up) = pull_up(
+        Arc::unwrap_or_clone(Arc::clone(&join.right)),
+        &join.bindings,
+    )? {
+        return Ok(Removal::Removed(join_on_pulled_up_predicates(
+            join, join_type, pulled_up, names,
+        )?));
     }
 
     if let Some(subquery) = find_correlated_subquery(&join.right)? {
@@ -145,6 +143,47 @@ pub(super) fn remove_dependent_join(
 
     let plan = domain_cte.build(joined)?.into();
     Ok(Removal::Removed(left.wrap(plan)?))
+}
+
+/// Joins the left input of `join` with the right input from which [`pull_up()`]
+/// removed the predicates that read bindings, on those predicates.
+fn join_on_pulled_up_predicates(
+    join: &DependentJoin,
+    join_type: JoinType,
+    pulled_up: PulledUp,
+    names: &Names,
+) -> Result<LogicalPlan> {
+    let PulledUp { plan, predicates } = pulled_up;
+
+    // The alias keeps the columns of the right input apart from those of the
+    // left input when both read the same table. The predicates read columns of
+    // the right input by their names under the alias, and the bindings as
+    // columns of the left input.
+    let alias = names.next("right");
+    let mut condition = vec![];
+    for predicate in predicates {
+        let predicate = predicate.transform_up(|expr| match expr {
+            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(Column::new(
+                Some(alias.as_str()),
+                column.name,
+            )))),
+            Expr::OuterReferenceColumn(_, column) => {
+                Ok(Transformed::yes(Expr::Column(column)))
+            }
+            other => Ok(Transformed::no(other)),
+        })?;
+        condition.push(predicate.data);
+    }
+    // The builder refuses a semi or anti join without a condition, so an
+    // empty condition is `true`, as in `DecorrelatePredicateSubquery`.
+    if condition.is_empty() {
+        condition.push(lit(true));
+    }
+
+    let right = LogicalPlanBuilder::from(plan).alias(alias)?.build()?;
+    LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
+        .join_on(right, join_type, condition)?
+        .build()
 }
 
 /// How the rule reads the left input of a dependent join twice: once to build

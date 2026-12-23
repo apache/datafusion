@@ -963,10 +963,19 @@ statement ok
 CREATE TABLE t3(a INT) AS VALUES (1);
 
 # exists_with_outer_column_in_inner_join_on
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1
-query error Unsupported correlated subquery: correlated column t3\.a has the same name as an earlier column of the subquery output
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
 SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 JOIN t3 ON t2.a = t3.a AND t3.a = t1.a) ORDER BY a;
+----
+1
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t1;
