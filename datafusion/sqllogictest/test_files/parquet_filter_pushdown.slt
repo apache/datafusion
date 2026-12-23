@@ -1173,3 +1173,90 @@ NULL
 
 statement ok
 DROP TABLE struct_with_map;
+
+# Struct IS NULL / IS NOT NULL filter pushdown: pushes down into Parquet scan
+# by reading a single leaf column to reconstruct the struct's null bitmap, and
+# distinguishes a NULL struct from a non-NULL struct whose fields are all NULL.
+statement ok
+COPY (
+  SELECT 1 AS id, named_struct('a', 10, 'b', 'x') AS s
+  UNION ALL
+  SELECT 2 AS id, CAST(NULL AS STRUCT<a INT, b VARCHAR>) AS s
+  UNION ALL
+  SELECT 3 AS id, named_struct('a', CAST(NULL AS INT), 'b', CAST(NULL AS VARCHAR)) AS s
+  UNION ALL
+  SELECT 4 AS id, CAST(NULL AS STRUCT<a INT, b VARCHAR>) AS s
+) TO 'test_files/scratch/parquet_filter_pushdown/struct_null_pushdown.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE struct_null_pushdown STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_filter_pushdown/struct_null_pushdown.parquet';
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = true;
+
+query TT
+EXPLAIN SELECT id FROM struct_null_pushdown WHERE s IS NOT NULL;
+----
+logical_plan
+01)Projection: struct_null_pushdown.id
+02)--Filter: struct_null_pushdown.s IS NOT NULL
+03)----TableScan: struct_null_pushdown projection=[id, s], partial_filters=[struct_null_pushdown.s IS NOT NULL]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_filter_pushdown/struct_null_pushdown.parquet]]}, projection=[id], file_type=parquet, predicate=s@1 IS NOT NULL, pruning_predicate=s_null_count@1 != row_count@0, required_guarantees=[]
+
+query I rowsort
+SELECT id FROM struct_null_pushdown WHERE s IS NOT NULL;
+----
+1
+3
+
+query I rowsort
+SELECT id FROM struct_null_pushdown WHERE s IS NULL;
+----
+2
+4
+
+# Schema evolution across files: file 1 has narrower struct {a}, file 2 has {a, b}.
+# The table schema has {a, b}, so reading file 1 adapts `s` with a CastExpr.
+statement ok
+COPY (
+  SELECT 10 AS id, named_struct('a', 1) AS s
+  UNION ALL
+  SELECT 11 AS id, CAST(NULL AS STRUCT<a INT>) AS s
+) TO 'test_files/scratch/parquet_filter_pushdown/struct_evolve/f1.parquet'
+STORED AS PARQUET;
+
+statement ok
+COPY (
+  SELECT 20 AS id, named_struct('a', 2, 'b', 'y') AS s
+  UNION ALL
+  SELECT 21 AS id, CAST(NULL AS STRUCT<a INT, b VARCHAR>) AS s
+) TO 'test_files/scratch/parquet_filter_pushdown/struct_evolve/f2.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE struct_null_evolve (id INT, s STRUCT<a INT, b VARCHAR>)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_filter_pushdown/struct_evolve/';
+
+query I rowsort
+SELECT id FROM struct_null_evolve WHERE s IS NOT NULL;
+----
+10
+20
+
+query I rowsort
+SELECT id FROM struct_null_evolve WHERE s IS NULL;
+----
+11
+21
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = false;
+
+statement ok
+DROP TABLE struct_null_evolve;
+
+statement ok
+DROP TABLE struct_null_pushdown;

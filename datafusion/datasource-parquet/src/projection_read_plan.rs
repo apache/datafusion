@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Fields, Schema, SchemaRef};
 use datafusion_functions::core::input_file_name::InputFileNameFunc;
 use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
@@ -26,7 +26,9 @@ use datafusion_common::nested_struct::requires_nested_struct_cast;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion_functions::core::file_row_index::FileRowIndexFunc;
 use datafusion_functions::core::getfield::GetFieldFunc;
-use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion_physical_expr::expressions::{
+    CastExpr, Column, IsNotNullExpr, IsNullExpr, Literal,
+};
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 
@@ -327,6 +329,59 @@ impl<'schema> PushdownChecker<'schema> {
         Some(TreeNodeRecursion::Jump)
     }
 
+    /// Handles `IS NULL` / `IS NOT NULL` on a whole struct column by projecting
+    /// a single leaf column under that struct. In Parquet, every leaf under a
+    /// struct carries definition levels for all enclosing struct levels, so
+    /// `arrow-rs` reconstructs the struct's null bitmap from any single leaf.
+    ///
+    /// After schema adaptation (`allow_struct_casts = true`), a struct column
+    /// whose file schema differs from the table schema is wrapped in a
+    /// `CastExpr`. Recording a `CastColumnAccess` preserves pushdown so the
+    /// filter is never silently dropped for that file.
+    fn check_struct_null_check(
+        &mut self,
+        arg: &Arc<dyn PhysicalExpr>,
+    ) -> Option<TreeNodeRecursion> {
+        if let Some(column) = arg.downcast_ref::<Column>() {
+            let Ok(idx) = self.file_schema.index_of(column.name()) else {
+                self.projected_columns = true;
+                return Some(TreeNodeRecursion::Jump);
+            };
+            let DataType::Struct(fields) = self.file_schema.field(idx).data_type() else {
+                return None;
+            };
+            let leaf_path = pick_struct_nullability_leaf_path(fields)?;
+            self.struct_field_accesses.push(StructFieldAccess {
+                root_index: idx,
+                field_path: leaf_path,
+            });
+            return Some(TreeNodeRecursion::Jump);
+        }
+
+        if self.allow_struct_casts
+            && let Some(cast) = arg.downcast_ref::<CastExpr>()
+            && matches!(cast.cast_type(), DataType::Struct(_))
+            && let Some(column) = cast.expr().downcast_ref::<Column>()
+        {
+            let Ok(idx) = self.file_schema.index_of(column.name()) else {
+                self.projected_columns = true;
+                return Some(TreeNodeRecursion::Jump);
+            };
+            let DataType::Struct(fields) = self.file_schema.field(idx).data_type() else {
+                return None;
+            };
+            // Empty structs have no Parquet leaves, matching the bare-column check.
+            pick_struct_nullability_leaf_path(fields)?;
+            self.cast_accesses.push(CastColumnAccess {
+                root_index: idx,
+                target_type: cast.cast_type().clone(),
+            });
+            return Some(TreeNodeRecursion::Jump);
+        }
+
+        None
+    }
+
     fn check_single_column(&mut self, column_name: &str) -> Option<TreeNodeRecursion> {
         let Ok(idx) = self.file_schema.index_of(column_name) else {
             // Column does not exist in the file schema, so we can't push this down.
@@ -405,6 +460,19 @@ impl TreeNodeVisitor<'_> for PushdownChecker<'_> {
     type Node = Arc<dyn PhysicalExpr>;
 
     fn f_down(&mut self, node: &Self::Node) -> Result<TreeNodeRecursion> {
+        // Handle `IS NULL` / `IS NOT NULL` on a struct column or struct-valued
+        // `get_field` path before visiting the struct `Column` (which would
+        // otherwise be rejected as a whole-struct reference).
+        let null_check_arg = node
+            .downcast_ref::<IsNullExpr>()
+            .map(IsNullExpr::arg)
+            .or_else(|| node.downcast_ref::<IsNotNullExpr>().map(IsNotNullExpr::arg));
+        if let Some(arg) = null_check_arg
+            && let Some(recursion) = self.check_struct_null_check(arg)
+        {
+            return Ok(recursion);
+        }
+
         // Handle struct field access like `s['foo']['bar'] > 10`.
         //
         // DataFusion represents nested field access as `get_field(Column("s"), "foo")`
@@ -535,6 +603,69 @@ impl TreeNodeVisitor<'_> for PushdownChecker<'_> {
         }
 
         Ok(TreeNodeRecursion::Continue)
+    }
+}
+
+/// Picks a single field path beneath a `Struct` whose Parquet definition levels
+/// reconstruct the struct's null bitmap. Prefers a fixed-width primitive leaf
+/// (e.g. `Boolean`, `Int32`) over variable-width primitives (`Utf8`/`Binary`),
+/// and primitives over repeated/map containers; returns `None` for empty
+/// structs with no Parquet leaves.
+fn pick_struct_nullability_leaf_path(fields: &Fields) -> Option<Vec<String>> {
+    fn is_fixed_width_primitive(dt: &DataType) -> bool {
+        matches!(dt, DataType::Boolean) || dt.primitive_width().is_some()
+    }
+
+    fn find_matching(
+        fields: &Fields,
+        pred: fn(&DataType) -> bool,
+        path: &mut Vec<String>,
+    ) -> bool {
+        for field in fields {
+            if pred(field.data_type()) {
+                path.push(field.name().clone());
+                return true;
+            }
+        }
+        for field in fields {
+            if let DataType::Struct(sub_fields) = field.data_type() {
+                path.push(field.name().clone());
+                if find_matching(sub_fields, pred, path) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        false
+    }
+
+    fn find_any_non_empty(fields: &Fields, path: &mut Vec<String>) -> bool {
+        for field in fields {
+            match field.data_type() {
+                DataType::Struct(sub_fields) => {
+                    path.push(field.name().clone());
+                    if find_any_non_empty(sub_fields, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+                _ => {
+                    path.push(field.name().clone());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let mut path = Vec::new();
+    if find_matching(fields, is_fixed_width_primitive, &mut path)
+        || find_matching(fields, |dt| !DataType::is_nested(dt), &mut path)
+        || find_any_non_empty(fields, &mut path)
+    {
+        Some(path)
+    } else {
+        None
     }
 }
 
