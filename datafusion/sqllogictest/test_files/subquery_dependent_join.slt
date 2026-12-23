@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for `datafusion.optimizer.dependent_join_decorrelation` and the rule
+# `DecorrelateDependentJoins`.
+
+statement ok
+SET datafusion.catalog.information_schema = true;
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation after_existing
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'EXCLUSIVE';
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation exclusive
+
+statement error Invalid dependent join decorrelation mode: on\. Expected one of: off, after_existing, exclusive
+SET datafusion.optimizer.dependent_join_decorrelation = 'on';
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation off
+
+statement ok
+RESET datafusion.catalog.information_schema;
