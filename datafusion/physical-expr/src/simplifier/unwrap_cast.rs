@@ -54,14 +54,10 @@ fn try_unwrap_cast_binary(
         extract_cast_info(binary.left()),
         binary.right().downcast_ref::<Literal>(),
     ) && binary.op().supports_propagation()
-        && !(is_try_cast
-            && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
-                &inner_expr.data_type(schema)?,
-                cast_type,
-            ))
         && let Some(unwrapped) = try_unwrap_cast_comparison(
             Arc::clone(inner_expr),
             cast_type,
+            is_try_cast,
             literal.value(),
             *binary.op(),
             schema,
@@ -78,14 +74,10 @@ fn try_unwrap_cast_binary(
         // For literal op cast(expr), we need to swap the operator
         if let Some(swapped_op) = binary.op().swap()
             && binary.op().supports_propagation()
-            && !(is_try_cast
-                && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
-                    &inner_expr.data_type(schema)?,
-                    cast_type,
-                ))
             && let Some(unwrapped) = try_unwrap_cast_comparison(
                 Arc::clone(inner_expr),
                 cast_type,
+                is_try_cast,
                 literal.value(),
                 swapped_op,
                 schema,
@@ -121,12 +113,21 @@ fn extract_cast_info(
 fn try_unwrap_cast_comparison(
     inner_expr: Arc<dyn PhysicalExpr>,
     cast_type: &DataType,
+    is_try_cast: bool,
     literal_value: &ScalarValue,
     op: Operator,
     schema: &Schema,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     // Get the data type of the inner expression
     let inner_type = inner_expr.data_type(schema)?;
+    if is_try_cast
+        && datafusion_expr_common::casts::try_cast_comparison_can_lose_null(
+            &inner_type,
+            cast_type,
+        )
+    {
+        return Ok(None);
+    }
 
     match cast_predicate_preimage(&inner_type, cast_type, op, literal_value)? {
         Some(CastPredicatePreimage::Exact(casted_literal)) => {

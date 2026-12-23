@@ -564,6 +564,19 @@ where try_cast(column1 as decimal(10,2)) > cast(4 as decimal(10,2));
 ----
 5
 
+query B
+select try_cast(column1 as decimal(10,2)) not in (4.00, 7.00)
+from try_cast_decimal_overflow order by column1;
+----
+true
+NULL
+
+query I
+select column1 from try_cast_decimal_overflow
+where try_cast(column1 as decimal(10,2)) not in (4.00, 7.00);
+----
+5
+
 statement ok
 drop table try_cast_decimal_overflow;
 
