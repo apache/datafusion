@@ -1642,27 +1642,11 @@ mod tests {
     }
 
     #[test]
-    fn test_array_has_array_needle_sliced() {
-        // Offset normalization for sliced haystacks must keep the element ranges
-        // and the needle column aligned, for both `List` (offsets from the
-        // buffer) and `FixedSizeList` (offsets computed as `i * value_length`).
-        // Slicing is an execution artifact SQL/SLT can't force, so this stays a
-        // unit test; value-level behavior is covered by `array/array_has.slt`.
-        let full = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
-            Some(vec![Some(1), Some(2)]),
-            Some(vec![Some(10), Some(20), Some(30)]), // needle 20 -> true
-            Some(vec![Some(40)]),                     // needle 41 -> false
-            Some(vec![Some(50), Some(60)]),           // needle 60 -> true
-            Some(vec![Some(70)]),
-        ]);
-        let sliced_haystack: ArrayRef = Arc::new(full.slice(1, 3));
-        let sliced_needle: ArrayRef =
-            Arc::new(Int32Array::from(vec![999, 20, 41, 60, 999]).slice(1, 3));
-        let result = invoke_array_has_array(sliced_haystack, sliced_needle);
-        assert_eq!(
-            result.as_boolean().iter().collect::<Vec<_>>(),
-            vec![Some(true), Some(false), Some(true)]
-        );
+    fn test_array_has_array_needle_sliced_fixed_size_list() {
+        // SQL casts a `FixedSizeList` haystack to `List` before `array_has` runs,
+        // so only callers that skip coercion reach the `FixedSizeList` offsets,
+        // which are computed as `i * value_length`. The sliced `List` case is in
+        // `array/array_has.slt`.
 
         // Sliced FixedSizeList (width 2; rows 1..=2 of
         // [[1,2],[11,12],[21,22],[31,32]] visible) with an aligned needle column.

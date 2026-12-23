@@ -947,6 +947,26 @@ false
 statement ok
 drop table array_has_int_needle;
 
+# LIMIT ... OFFSET slices the batch before array_has runs, so the element ranges
+# have to be rebased to the visible values.
+statement ok
+create table array_has_sliced_needle (arr int[], needle int) as values
+  ([1, 2], 999),
+  ([10, 20, 30], 20),
+  ([40], 41),
+  ([50, 60], 60),
+  ([70], 999);
+
+query B
+select array_has(arr, needle) from (select * from array_has_sliced_needle limit 3 offset 1);
+----
+true
+false
+true
+
+statement ok
+drop table array_has_sliced_needle;
+
 statement ok
 create table array_has_str_needle (arr text[], needle text) as values
   (['a', 'bb', 'ccc'], 'bb'),                                  -- inline, found
