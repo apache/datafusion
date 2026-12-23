@@ -65,15 +65,6 @@ SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
 query error Physical plan does not support logical expression Exists
 SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
 
-query error Physical plan does not support logical expression Exists
-SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b > 5);
-
-query error Physical plan does not support logical expression ScalarSubquery
-SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
-
-query error Physical plan does not support logical expression OuterReferenceColumn
-SELECT a, s.b FROM t, LATERAL (SELECT b FROM u WHERE u.b = t.a) AS s;
-
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for the rule `DecorrelateDependentJoins`. The file runs with
+# `dependent_join_decorrelation = 'exclusive'`, so the existing decorrelation
+# rules leave every subquery to the rule. subquery_dependent_join_modes.slt
+# tests the option itself.
+#
+# EXPLAIN prints logical plans only. A record shows a plan only where the plan
+# is what the test checks, such as a removal that builds no binding domain.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+statement ok
+CREATE TABLE t(a INT) AS VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE u(b INT) AS VALUES (1), (10);
+
+# DecorrelateDependentJoins removes a dependent join whose right input reads no
+# binding. Expected rows from DuckDB.
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+----
+1
+2
+NULL
+
+query I rowsort
+SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+----
+
+query I rowsort
+SELECT a FROM t WHERE a > 1 AND NOT EXISTS (SELECT 1 FROM u WHERE u.b > 50);
+----
+2
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT a FROM t WHERE a = 2);
+----
+1
+2
+NULL
+
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE u;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+RESET datafusion.explain.logical_plan_only;

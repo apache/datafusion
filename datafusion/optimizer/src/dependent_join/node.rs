@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! [`DependentJoin`], the logical node that [`super::DecorrelateDependentJoins`]
+//! works on.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::sync::Arc;
+
+use datafusion_common::{
+    Column, DFSchemaRef, Result, assert_eq_or_internal_err, internal_err,
+};
+use datafusion_expr::logical_plan::builder::build_join_schema;
+use datafusion_expr::{
+    Expr, Extension, JoinType, LogicalPlan, UserDefinedLogicalNodeCore,
+};
+
+/// How a [`DependentJoin`] combines each row of its left input with the rows
+/// its right input returns for that row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+#[expect(
+    dead_code,
+    reason = "the spike creates inner, left, mark and single joins in later steps"
+)]
+pub(crate) enum DependentJoinKind {
+    Inner,
+    Left,
+    Semi,
+    Anti,
+    Mark,
+    Single,
+}
+
+impl DependentJoinKind {
+    /// The join type whose output schema is the output schema of this kind.
+    fn join_type_for_schema(self) -> JoinType {
+        match self {
+            Self::Inner => JoinType::Inner,
+            Self::Left => JoinType::Left,
+            Self::Semi => JoinType::LeftSemi,
+            Self::Anti => JoinType::LeftAnti,
+            Self::Mark => JoinType::LeftMark,
+            // A single join adds the one column of its right input, which is
+            // NULL for a row of the left input without a match, as in a left
+            // join.
+            Self::Single => JoinType::Left,
+        }
+    }
+}
+
+impl fmt::Display for DependentJoinKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Inner => "inner",
+            Self::Left => "left",
+            Self::Semi => "semi",
+            Self::Anti => "anti",
+            Self::Mark => "mark",
+            Self::Single => "single",
+        };
+        f.write_str(name)
+    }
+}
+
+/// A join that evaluates its right input once for each row of its left input.
+/// The right input may read the columns of that row, its bindings.
+///
+/// The node exists only inside [`super::DecorrelateDependentJoins`]: the rule
+/// creates the nodes, removes all of them, and never returns a plan that
+/// contains one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DependentJoin {
+    pub(crate) left: Arc<LogicalPlan>,
+    pub(crate) right: Arc<LogicalPlan>,
+    pub(crate) kind: DependentJoinKind,
+    /// The columns of `left` that `right` reads as outer references.
+    pub(crate) bindings: Vec<Column>,
+    /// The join condition. It reads the columns of `left` as outer
+    /// references and those of `right` as columns.
+    pub(crate) condition: Option<Expr>,
+    /// A predicate on `left`: `right` must be evaluated only for the rows of
+    /// `left` for which it is true.
+    pub(crate) guard: Option<Expr>,
+    schema: DFSchemaRef,
+}
+
+impl DependentJoin {
+    pub(crate) fn try_new(
+        left: Arc<LogicalPlan>,
+        right: Arc<LogicalPlan>,
+        kind: DependentJoinKind,
+        bindings: Vec<Column>,
+        condition: Option<Expr>,
+        guard: Option<Expr>,
+    ) -> Result<Self> {
+        let schema = build_join_schema(
+            left.schema(),
+            right.schema(),
+            &kind.join_type_for_schema(),
+        )?;
+        Ok(Self {
+            left,
+            right,
+            kind,
+            bindings,
+            condition,
+            guard,
+            schema: Arc::new(schema),
+        })
+    }
+
+    /// Returns the node if `plan` is a [`DependentJoin`].
+    pub(crate) fn from_plan(plan: &LogicalPlan) -> Option<&Self> {
+        match plan {
+            LogicalPlan::Extension(extension) => {
+                extension.node.as_any().downcast_ref::<Self>()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_plan(self) -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(self),
+        })
+    }
+}
+
+// `DFSchemaRef` has no ordering, and the schema follows from the other fields.
+impl PartialOrd for DependentJoin {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let Self {
+            left,
+            right,
+            kind,
+            bindings,
+            condition,
+            guard,
+            schema: _,
+        } = self;
+        (left, right, kind, bindings, condition, guard).partial_cmp(&(
+            &other.left,
+            &other.right,
+            &other.kind,
+            &other.bindings,
+            &other.condition,
+            &other.guard,
+        ))
+    }
+}
+
+impl UserDefinedLogicalNodeCore for DependentJoin {
+    fn name(&self) -> &str {
+        "DependentJoin"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![&self.left, &self.right]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    /// The bindings, then the condition and the guard if they are set.
+    fn expressions(&self) -> Vec<Expr> {
+        self.bindings
+            .iter()
+            .cloned()
+            .map(Expr::Column)
+            .chain(self.condition.clone())
+            .chain(self.guard.clone())
+            .collect()
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let bindings = self
+            .bindings
+            .iter()
+            .map(|c| c.flat_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "DependentJoin: kind={}, bindings=[{bindings}]",
+            self.kind
+        )?;
+        if let Some(condition) = &self.condition {
+            write!(f, ", condition={condition}")?;
+        }
+        if let Some(guard) = &self.guard {
+            write!(f, ", guard={guard}")?;
+        }
+        Ok(())
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        mut exprs: Vec<Expr>,
+        mut inputs: Vec<LogicalPlan>,
+    ) -> Result<Self> {
+        assert_eq_or_internal_err!(
+            inputs.len(),
+            2,
+            "DependentJoin should have exactly two inputs"
+        );
+        let expected = self.bindings.len()
+            + usize::from(self.condition.is_some())
+            + usize::from(self.guard.is_some());
+        assert_eq_or_internal_err!(
+            exprs.len(),
+            expected,
+            "DependentJoin should have one expression per binding, then its condition and its guard if it has them"
+        );
+        let right = inputs.remove(1);
+        let left = inputs.remove(0);
+
+        // `expressions` returns the bindings, then the condition, then the guard.
+        let mut rest = exprs.split_off(self.bindings.len()).into_iter();
+        let bindings = exprs
+            .into_iter()
+            .map(|expr| match expr {
+                Expr::Column(column) => Ok(column),
+                other => internal_err!("DependentJoin binding is not a column: {other}"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let condition = if self.condition.is_some() {
+            rest.next()
+        } else {
+            None
+        };
+        let guard = if self.guard.is_some() {
+            rest.next()
+        } else {
+            None
+        };
+
+        Self::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            self.kind,
+            bindings,
+            condition,
+            guard,
+        )
+    }
+}
