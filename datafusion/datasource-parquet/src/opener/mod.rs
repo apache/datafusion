@@ -1937,6 +1937,10 @@ impl RowGroupsPrunedParquetOpen {
                 });
                 RowGroupReverser::new(prepared.limit, reservation)
             }),
+            fetch_reservation: prepared.memory_pool.as_ref().map(|pool| {
+                MemoryConsumer::new(format!("ParquetFetch[{}]", prepared.partition_index))
+                    .register(pool)
+            }),
         }
         .into_stream();
 
@@ -2185,7 +2189,7 @@ mod test {
         CachedFileMetadataEntry, FileMetadataCache, FileMetadataCacheKey,
     };
     use datafusion_execution::cache::default_cache::DefaultCache;
-    use datafusion_execution::memory_pool::GreedyMemoryPool;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, PeakRecordingPool};
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::Operator;
     use datafusion_expr::{Expr, col, lit};
@@ -4648,6 +4652,28 @@ mod test {
         (batch.schema(), file)
     }
 
+    /// The compressed size of the largest row group in the file written by
+    /// [`write_twelve_rows_in_three_row_groups`]: the most the scan fetches
+    /// for one row group.
+    async fn largest_row_group_size(store: &Arc<dyn ObjectStore>) -> usize {
+        let data = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&data)
+            .unwrap();
+        metadata
+            .row_groups()
+            .iter()
+            .map(|rg| usize::try_from(rg.compressed_size()).unwrap())
+            .max()
+            .unwrap()
+    }
+
     /// With `reverse_rows`, each row group is emitted back to front, so the
     /// whole file comes out exactly reversed. A batch size smaller than the
     /// row group makes each row group span several batches, which must be
@@ -4811,7 +4837,9 @@ mod test {
     async fn test_exact_reverse_scan_fails_when_memory_pool_is_exhausted() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        // Room for a row group's fetched bytes, but not for its decoded rows too.
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(largest_row_group_size(&store).await));
 
         let opener = ParquetMorselizerBuilder::new()
             .with_store(Arc::clone(&store))
@@ -4827,6 +4855,10 @@ mod test {
         assert!(
             matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
             "expected a resources error, got {err}"
+        );
+        assert!(
+            err.to_string().contains("ParquetReverseRowGroup"),
+            "expected the reversal to run out of memory, got {err}"
         );
     }
 
@@ -4857,6 +4889,97 @@ mod test {
         while let Some(batch) = stream.next().await {
             batch.unwrap();
         }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// The byte ranges fetched for a row group are charged to the memory
+    /// pool before they are fetched, so a pool too small for them fails the
+    /// scan with a resources error.
+    #[tokio::test]
+    async fn test_scan_fails_when_memory_pool_is_too_small_for_fetch() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(schema)
+            .with_projection_indices(&[0])
+            .with_memory_pool(pool)
+            .build();
+        let mut stream = open_file(&opener, file).await.unwrap();
+
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+            "expected a resources error, got {err}"
+        );
+    }
+
+    /// The fetched bytes stay charged while the row group's reader holds
+    /// them, and are released once the scan has emitted everything.
+    #[tokio::test]
+    async fn test_scan_releases_fetch_reservation() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(schema)
+            .with_projection_indices(&[0])
+            .with_batch_size(2)
+            .with_memory_pool(Arc::clone(&pool))
+            .build();
+        let mut stream = open_file(&opener, file).await.unwrap();
+
+        stream.next().await.unwrap().unwrap();
+        assert!(pool.reserved() > 0);
+
+        while let Some(batch) = stream.next().await {
+            batch.unwrap();
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Only one row group's fetched bytes are charged at a time, including
+    /// row groups a pushed-down filter empties, for which the decoder hands
+    /// back no reader.
+    #[tokio::test]
+    async fn test_scan_fetch_reservation_covers_one_row_group() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
+        let largest_row_group = largest_row_group_size(&store).await;
+
+        // Rows 1-4 and 9-12 are filtered out, so the first and last row
+        // groups end without a reader.
+        let predicate =
+            logical2physical(&col("a").gt(lit(4)).and(col("a").lt(lit(9))), &schema);
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(
+            GreedyMemoryPool::new(usize::MAX),
+        )));
+        let pool: Arc<dyn MemoryPool> = Arc::clone(&recording) as _;
+
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(schema)
+            .with_projection_indices(&[0])
+            .with_predicate(predicate)
+            .with_pushdown_filters(true)
+            .with_memory_pool(Arc::clone(&pool))
+            .build();
+        let stream = open_file(&opener, file).await.unwrap();
+
+        assert_eq!(
+            collect_int32_values(stream).await,
+            (5..=8).collect::<Vec<_>>()
+        );
+        assert!(recording.peak_reserved() > 0);
+        assert!(
+            recording.peak_reserved() <= largest_row_group,
+            "peak {} over the largest row group {largest_row_group}",
+            recording.peak_reserved()
+        );
         assert_eq!(pool.reserved(), 0);
     }
 

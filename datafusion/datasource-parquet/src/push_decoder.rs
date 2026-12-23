@@ -328,6 +328,10 @@ pub(crate) struct PushDecoderStreamState {
     /// row group is decoded in full before any of it is returned, so one
     /// decoded row group is held in memory at a time.
     pub(crate) reverser: Option<RowGroupReverser>,
+    /// Charges the memory pool for the byte ranges fetched for the current
+    /// row group, which its reader holds until it is dropped. `None` when the
+    /// scan was opened without a pool.
+    pub(crate) fetch_reservation: Option<MemoryReservation>,
 }
 
 /// A reusable, `Arc`-shared list of prebuilt row-filter candidates.
@@ -485,6 +489,7 @@ impl PushDecoderStreamState {
                         // Reader exhausted: drop and fall through to per-RG
                         // boundary handling, then try_next_reader.
                         self.active_reader = None;
+                        self.release_fetched();
                         // In reverse mode, emit the row group from step 0
                         // first.
                         if let Some(reverser) = self.reverser.as_mut() {
@@ -545,6 +550,11 @@ impl PushDecoderStreamState {
             let decoder = self.decoder.as_mut().expect("decoder present");
             match decoder.try_next_reader() {
                 Ok(DecodeResult::NeedsData(ranges)) => {
+                    let fetch_bytes =
+                        ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+                    if let Err(e) = self.reserve_fetch(fetch_bytes) {
+                        return Some((Err(e), self));
+                    }
                     // I/O, not compute.
                     timer.stop();
                     let data = self
@@ -588,6 +598,42 @@ impl PushDecoderStreamState {
                 }
             }
         }
+    }
+
+    /// Charges the pool for the bytes the decoder holds plus `fetch_bytes`
+    /// about to be fetched.
+    ///
+    /// Only called while no reader is active. Data handed to a reader no longer
+    /// counts in [`ParquetPushDecoder::buffered_bytes`], so this also releases
+    /// what was fetched for a row group the decoder finished without handing
+    /// back a reader.
+    fn reserve_fetch(&self, fetch_bytes: u64) -> Result<()> {
+        let Some(reservation) = &self.fetch_reservation else {
+            return Ok(());
+        };
+        let buffered = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .buffered_bytes();
+        let bytes =
+            usize::try_from(buffered.saturating_add(fetch_bytes)).unwrap_or(usize::MAX);
+        reservation.try_resize(bytes)
+    }
+
+    /// Releases what the dropped reader held, keeping the charge for bytes
+    /// the decoder still buffers.
+    fn release_fetched(&self) {
+        let Some(reservation) = &self.fetch_reservation else {
+            return;
+        };
+        let buffered = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .buffered_bytes();
+        let buffered = usize::try_from(buffered).unwrap_or(usize::MAX);
+        reservation.resize(buffered.min(reservation.size()));
     }
 
     /// Keep `rg_plan.front()` aligned with the row group the decoder will emit
