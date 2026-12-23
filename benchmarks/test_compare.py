@@ -42,6 +42,20 @@ def noisy_run(rng: random.Random, scale: float, iterations: int = ITERATIONS) ->
     }
 
 
+def fixed_run(elapsed: list, success: bool = True) -> dict:
+    """Return a run of one query with these exact timings."""
+    run = noisy_run(random.Random(0), 1.0)
+    run["queries"] = [
+        {
+            "query": 1,
+            "start_time": 0,
+            "iterations": [{"elapsed": e, "row_count": 1} for e in elapsed],
+            "success": success,
+        }
+    ]
+    return run
+
+
 def run_compare(baseline: dict, comparison: dict, **kwargs) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         paths = []
@@ -83,6 +97,20 @@ class CompareTest(unittest.TestCase):
         self.assertIn("1.50x slower", out)
         self.assertEqual(out.count("no change"), QUERIES - 1, out)
         self.assertIn("n/a", out)
+
+    def test_threshold_is_inclusive(self):
+        for iterations in (1, 5):
+            for elapsed, verdict in [
+                (94.9, "+1.05x faster"),
+                (95.0, "no change"),
+                (105.0, "no change"),
+                (105.1, "1.05x slower"),
+            ]:
+                with self.subTest(iterations=iterations, elapsed=elapsed):
+                    out = run_compare(
+                        fixed_run([100.0] * iterations), fixed_run([elapsed] * iterations)
+                    )
+                    self.assertIn(verdict, out)
 
     def test_hide_times_drops_time_columns(self):
         rng = random.Random(5)

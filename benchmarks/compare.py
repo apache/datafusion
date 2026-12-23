@@ -125,6 +125,11 @@ def bootstrap_median_ratio_ci(
     return ratio, low, high
 
 
+def within_noise(ratio: float, noise_threshold: float) -> bool:
+    """Both ends of the band count as noise: a ratio of exactly 0.95 or 1.05 is no change."""
+    return 1.0 - noise_threshold <= ratio <= 1.0 + noise_threshold
+
+
 def classify_change(
     baseline: QueryRun,
     comparison: QueryRun,
@@ -144,10 +149,10 @@ def classify_change(
     c = [i.elapsed for i in comparison.iterations]
     if len(b) < 2 or len(c) < 2:
         ratio = comparison_value / baseline_value
-        return ratio, None, abs(ratio - 1.0) > noise_threshold
+        return ratio, None, not within_noise(ratio, noise_threshold)
     ratio, low, high = bootstrap_median_ratio_ci(b, c)
     excludes_one = low > 1.0 or high < 1.0
-    return ratio, (low, high), excludes_one and abs(ratio - 1.0) > noise_threshold
+    return ratio, (low, high), excludes_one and not within_noise(ratio, noise_threshold)
 
 
 @dataclass
