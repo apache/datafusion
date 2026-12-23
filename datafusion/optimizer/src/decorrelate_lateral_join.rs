@@ -19,9 +19,11 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
+#[expect(deprecated)]
+use datafusion_expr::SubqueryAlias;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Filter, LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
+use datafusion_expr::{Filter, LogicalPlan, LogicalPlanBuilder};
 
 /// Optimizer rule for rewriting lateral joins to joins
 #[derive(Default, Debug)]
@@ -140,6 +142,7 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     let (right_plan, correlation_filter, original_join_filter) =
         if let Some(ref alias) = alias {
             let inner_schema = Arc::clone(rewritten_subquery.schema());
+            #[expect(deprecated)]
             let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
                 Arc::new(rewritten_subquery),
                 alias.clone(),
@@ -342,6 +345,7 @@ fn having_over_ungrouped_aggregate(plan: &LogicalPlan) -> Option<&Filter> {
         LogicalPlan::Projection(projection) => {
             having_over_ungrouped_aggregate(&projection.input)
         }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(alias) => {
             having_over_ungrouped_aggregate(&alias.input)
         }
@@ -360,6 +364,7 @@ fn feeds_ungrouped_aggregate(plan: &LogicalPlan) -> bool {
         LogicalPlan::Projection(projection) => {
             feeds_ungrouped_aggregate(&projection.input)
         }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(alias) => feeds_ungrouped_aggregate(&alias.input),
         LogicalPlan::Filter(filter) => feeds_ungrouped_aggregate(&filter.input),
         _ => false,
@@ -372,6 +377,7 @@ fn extract_lateral_subquery(
 ) -> Option<(Subquery, Option<TableReference>)> {
     match plan {
         LogicalPlan::Subquery(sq) => Some((sq.clone(), None)),
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
             if let LogicalPlan::Subquery(sq) = input.as_ref() {
                 Some((sq.clone(), Some(alias.clone())))

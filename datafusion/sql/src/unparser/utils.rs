@@ -40,23 +40,19 @@ pub(crate) fn find_agg_node_within_select(
         input.first()?
     };
     // Agg nodes explicitly return immediately with a single node
-    if let LogicalPlan::Aggregate(agg) = input {
-        Some(agg)
-    } else if matches!(
-        input,
-        LogicalPlan::TableScan(_)
-            | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_)
-    ) {
-        None
-    } else if let LogicalPlan::Projection(_) = input {
-        if already_projected {
-            None
-        } else {
-            find_agg_node_within_select(input, true)
+    match input {
+        LogicalPlan::Aggregate(agg) => Some(agg),
+        LogicalPlan::TableScan(_) | LogicalPlan::Subquery(_) => None,
+        #[expect(deprecated)]
+        LogicalPlan::SubqueryAlias(_) => None,
+        LogicalPlan::Projection(_) => {
+            if already_projected {
+                None
+            } else {
+                find_agg_node_within_select(input, true)
+            }
         }
-    } else {
-        find_agg_node_within_select(input, already_projected)
+        _ => find_agg_node_within_select(input, already_projected),
     }
 }
 
@@ -94,16 +90,12 @@ pub(crate) fn find_unnest_node_until_relation(plan: &LogicalPlan) -> Option<&Unn
         input.first()?
     };
 
-    if let LogicalPlan::Unnest(unnest) = input {
-        Some(unnest)
-    } else if let LogicalPlan::TableScan(_) = input {
-        None
-    } else if let LogicalPlan::Subquery(_) = input {
-        None
-    } else if let LogicalPlan::SubqueryAlias(_) = input {
-        None
-    } else {
-        find_unnest_node_within_select(input)
+    match input {
+        LogicalPlan::Unnest(unnest) => Some(unnest),
+        LogicalPlan::TableScan(_) | LogicalPlan::Subquery(_) => None,
+        #[expect(deprecated)]
+        LogicalPlan::SubqueryAlias(_) => None,
+        _ => find_unnest_node_within_select(input),
     }
 }
 
@@ -365,6 +357,7 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
 
     while let Some(current_plan) = plan_stack.pop() {
         match current_plan {
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 table_alias = Some(alias.alias.clone());
                 plan_stack.push(alias.input.as_ref());

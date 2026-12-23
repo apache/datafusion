@@ -11,11 +11,13 @@ use datafusion_common::Result;
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
+#[expect(deprecated)]
+use datafusion_expr::SubqueryAlias;
 use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::utils::disjunction;
 use datafusion_expr::{
-    Distinct, Expr, Filter, LogicalPlan, Projection, SubqueryAlias, TableSource, Union,
+    Distinct, Expr, Filter, LogicalPlan, Projection, TableSource, Union,
 };
 use log::debug;
 use std::sync::Arc;
@@ -258,6 +260,7 @@ fn peel_wrappers(mut plan: LogicalPlan) -> (Vec<Wrapper>, LogicalPlan) {
                 wrappers.push(Wrapper::Projection { expr, schema });
                 plan = Arc::unwrap_or_clone(input);
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias {
                 input,
                 alias,
@@ -286,6 +289,7 @@ fn wrap_branch(mut plan: LogicalPlan, wrappers: &[Wrapper]) -> Result<LogicalPla
             // This is safe because the source table is unchanged; only the
             // filter predicate differs, so the recomputed schema matches the
             // original one stored in peel_wrappers.
+            #[expect(deprecated)]
             Wrapper::SubqueryAlias { alias, .. } => LogicalPlan::SubqueryAlias(
                 SubqueryAlias::try_new(Arc::new(plan), alias.clone())?,
             ),

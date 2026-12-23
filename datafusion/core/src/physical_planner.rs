@@ -1340,6 +1340,7 @@ impl DefaultPhysicalPlanner {
                     "Physical plan does not support undecorrelated Subquery"
                 );
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(_) => children.one()?,
             LogicalPlan::Limit(limit) => {
                 let input = children.one()?;
@@ -2620,6 +2621,7 @@ fn collect_dml_target_refs(
 ) -> Result<Vec<TableReference>> {
     let mut allowed_refs = vec![target.clone()];
     input.apply(|node| {
+        #[expect(deprecated)]
         if let LogicalPlan::SubqueryAlias(alias) = node
             // Check if this alias points to the target table
             && let LogicalPlan::TableScan(scan) = alias.input.as_ref()
@@ -2692,7 +2694,6 @@ fn classify_dml_input(
             // hold no row restriction of their own.
             LogicalPlan::TableScan(_)
             | LogicalPlan::Projection(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Repartition(_)
             // A `Limit` carries no predicate, so it reaches the provider as no
@@ -2703,6 +2704,8 @@ fn classify_dml_input(
             // A subquery expression that survives to this point fails later,
             // when the provider compiles the filter it belongs to.
             | LogicalPlan::Subquery(_) => {}
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => {}
             // Everything else either restricts or multiplies the rows of the
             // target table in a way that no filter list can express.
             other => {
@@ -2805,7 +2808,6 @@ fn extract_dml_filters(
             }
             // Plans with inputs (may contain filters in children)
             LogicalPlan::Projection(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Union(_)
@@ -2818,6 +2820,8 @@ fn extract_dml_filters(
                 // Filter information may appear in child nodes; continue traversal
                 // to extract filters from Filter/TableScan nodes deeper in the plan
             }
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => {}
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -3904,7 +3908,6 @@ mod tests {
     };
     use datafusion_execution::TaskContext;
     use datafusion_execution::runtime_env::RuntimeEnv;
-    use datafusion_expr::builder::subquery_alias;
     use datafusion_expr::dml::MergeIntoClause;
     use datafusion_expr::expr::AggregateFunctionParams;
     use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -6129,9 +6132,10 @@ digraph {
             vec![Column::new(Some("right"), "a")],
         );
 
-        let join = left.join(right, JoinType::Full, join_keys, None)?.build()?;
-
-        let alias = subquery_alias(join, "alias")?;
+        let alias = left
+            .join(right, JoinType::Full, join_keys, None)?
+            .alias("alias")?
+            .build()?;
 
         let planner = DefaultPhysicalPlanner::default();
 

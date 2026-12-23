@@ -178,11 +178,12 @@ impl Unparser<'_> {
             | LogicalPlan::TableScan(_)
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Values(_)
             | LogicalPlan::Distinct(_) => self.select_to_sql_statement(&plan),
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => self.select_to_sql_statement(&plan),
             LogicalPlan::Dml(_) => self.dml_to_sql(&plan),
             LogicalPlan::Extension(extension) => {
                 self.extension_to_statement(extension.node.as_ref())
@@ -435,10 +436,11 @@ impl Unparser<'_> {
             LogicalPlan::Projection(_) => true,
             LogicalPlan::TableScan(_)
             | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Join(_)
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Values(_) => false,
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => false,
             _ => {
                 let inputs = plan.inputs();
                 matches!(
@@ -559,10 +561,11 @@ impl Unparser<'_> {
             LogicalPlan::Aggregate(_) => true,
             LogicalPlan::TableScan(_)
             | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Join(_)
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Values(_) => false,
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => false,
             _ => {
                 let inputs = plan.inputs();
                 matches!(
@@ -1663,6 +1666,7 @@ impl Unparser<'_> {
             LogicalPlan::AsOfJoin(join) => {
                 self.asof_join_to_sql(join, query, select, relation)
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(plan_alias) => {
                 let (plan, mut columns) =
                     subquery_alias_inner_query_and_columns(plan_alias);
@@ -2092,6 +2096,7 @@ impl Unparser<'_> {
     fn peel_to_inner_projection(plan: &LogicalPlan) -> Option<&Projection> {
         match plan {
             LogicalPlan::Projection(p) => Some(p),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 Self::peel_to_inner_projection(alias.input.as_ref())
             }
@@ -2265,6 +2270,7 @@ impl Unparser<'_> {
             LogicalPlan::Unnest(_) => true,
             LogicalPlan::Projection(p) => Self::contains_unnest(&p.input),
             LogicalPlan::Subquery(s) => Self::contains_unnest(&s.subquery),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(a) => Self::contains_unnest(&a.input),
             _ => false,
         }
@@ -2272,6 +2278,7 @@ impl Unparser<'_> {
 
     fn collect_flatten_aliases(plan: &LogicalPlan, select: &mut SelectBuilder) {
         match plan {
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias)
                 if Self::contains_unnest(alias.input.as_ref()) =>
             {
@@ -2388,6 +2395,7 @@ impl Unparser<'_> {
             |scan: &TableScan| scan.filters.is_empty() && scan.fetch.is_none();
         match plan {
             LogicalPlan::TableScan(scan) => !simple_scan(scan),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 !matches!(alias.input.as_ref(), LogicalPlan::TableScan(scan) if simple_scan(scan))
             }
@@ -2400,6 +2408,7 @@ impl Unparser<'_> {
         plan: &LogicalPlan,
         relation: &mut RelationBuilder,
     ) -> Result<Option<TableReference>> {
+        #[expect(deprecated)]
         if let LogicalPlan::SubqueryAlias(alias) = plan {
             let (inner, columns) = subquery_alias_inner_query_and_columns(alias);
             let table_alias = alias.alias.clone();
@@ -2660,6 +2669,7 @@ impl Unparser<'_> {
 
                 Ok(Some(builder.build()?))
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(subquery_alias) => {
                 let ret = self.unparse_table_scan_pushdown(
                     &subquery_alias.input,

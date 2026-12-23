@@ -296,6 +296,7 @@ fn optimize_projections(
     // For other plan node types, calculate indices for columns they use and
     // try to rewrite their children
     let mut child_required_indices: Vec<RequiredIndices> = match &plan {
+        #[expect(deprecated)]
         LogicalPlan::Sort(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::Repartition(_)

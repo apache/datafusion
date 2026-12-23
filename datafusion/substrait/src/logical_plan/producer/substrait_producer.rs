@@ -21,14 +21,16 @@ use datafusion::common::{
 use datafusion::execution::SessionState;
 use datafusion::execution::registry::SerializerRegistry;
 use datafusion::logical_expr::Subquery;
+#[expect(deprecated)]
+use datafusion::logical_expr::SubqueryAlias;
 use datafusion::logical_expr::expr::{
     Alias, Exists, InList, InSubquery, Lambda, LambdaVariable, Placeholder,
     SetComparison, WindowFunction,
 };
 use datafusion::logical_expr::{
     Aggregate, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr, Extension,
-    Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort, SubqueryAlias,
-    TableScan, TryCast, Union, Values, Window, expr,
+    Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort, TableScan,
+    TryCast, Union, Values, Window, expr,
 };
 use pbjson_types::Any as ProtoAny;
 use substrait::proto::aggregate_rel::Measure;
@@ -225,6 +227,7 @@ pub trait SubstraitProducer: Send + Sync + Sized {
         from_empty_relation(self, plan)
     }
 
+    #[expect(deprecated)]
     fn handle_subquery_alias(
         &mut self,
         plan: &SubqueryAlias,

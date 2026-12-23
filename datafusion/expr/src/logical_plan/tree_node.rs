@@ -26,13 +26,15 @@
 
 use std::sync::Arc;
 
+#[expect(deprecated)]
+use crate::SubqueryAlias;
 use crate::logical_plan::plan::RangePartitioning;
 use crate::{
     Aggregate, Analyze, AsOfJoin, AsOfMatch, CreateMemoryTable, CreateView, DdlStatement,
     Distinct, DistinctOn, DmlStatement, Execute, Explain, Expr, Extension, Filter, Join,
     Limit, LogicalPlan, MaterializedCte, MaterializedCtePlan, Partitioning, Prepare,
-    Projection, RecursiveQuery, Repartition, Sort, Statement, Subquery, SubqueryAlias,
-    TableScan, Union, Unnest, UserDefinedLogicalNode, Values, Window, WriteOp,
+    Projection, RecursiveQuery, Repartition, Sort, Statement, Subquery, TableScan, Union,
+    Unnest, UserDefinedLogicalNode, Values, Window, WriteOp,
     builder::unnest_with_options, dml::CopyTo,
 };
 use datafusion_common::tree_node::TreeNodeRefContainer;
@@ -164,13 +166,16 @@ impl TreeNode for LogicalPlan {
                 subquery,
                 outer_ref_columns,
                 spans,
+                alias,
             }) => subquery.map_elements(f)?.update_data(|subquery| {
                 LogicalPlan::Subquery(Subquery {
                     subquery,
                     outer_ref_columns,
                     spans,
+                    alias,
                 })
             }),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias {
                 input,
                 alias,
@@ -523,7 +528,6 @@ impl LogicalPlan {
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::MaterializedCte(_)
             | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Explain(_)
             | LogicalPlan::Union(_)
@@ -532,6 +536,8 @@ impl LogicalPlan {
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_) => Ok(TreeNodeRecursion::Continue),
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => Ok(TreeNodeRecursion::Continue),
         }
     }
 
@@ -826,7 +832,6 @@ impl LogicalPlan {
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::MaterializedCte(_)
             | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Explain(_)
             | LogicalPlan::Union(_)
@@ -835,6 +840,8 @@ impl LogicalPlan {
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_) => Transformed::no(self),
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => Transformed::no(self),
         })
     }
 
@@ -1105,9 +1112,7 @@ impl LogicalPlan {
         mut f: F,
     ) -> Result<Transformed<Self>> {
         self.map_subqueries(|subquery_plan| match &subquery_plan {
-            LogicalPlan::Subquery(sq) if sq.outer_ref_columns.is_empty() => {
-                f(subquery_plan)
-            }
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => f(subquery_plan),
             _ => Ok(Transformed::no(subquery_plan)),
         })
     }

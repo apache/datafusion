@@ -1421,6 +1421,7 @@ fn try_push_into_inputs(
 
     // SubqueryAlias remaps qualifiers between input and output.
     // Rewrite pairs/columns from alias-space to input-space before routing.
+    #[expect(deprecated)]
     let remapped = if let LogicalPlan::SubqueryAlias(sa) = node {
         remap_pairs_and_columns(pairs, columns_needed, &sa.schema, sa.input.schema())?
     } else {

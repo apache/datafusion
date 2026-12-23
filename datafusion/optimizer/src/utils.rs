@@ -320,7 +320,6 @@ fn coerce(expr: Expr, schema: &DFSchema) -> Result<Expr> {
 mod tests {
     use super::*;
     use crate::test::test_table_scan_with_name;
-    use datafusion_common::Spans;
     use datafusion_expr::expr::SetQuantifier;
     use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
     use datafusion_expr::{
@@ -336,11 +335,7 @@ mod tests {
             .unwrap();
         let expr = Expr::SetComparison(SetComparison::new(
             Box::new(col("a")),
-            Subquery {
-                subquery: Arc::new(subquery),
-                outer_ref_columns: vec![],
-                spans: Spans::new(),
-            },
+            Subquery::new(Arc::new(subquery), vec![]),
             Operator::Gt,
             SetQuantifier::Any,
         ));

@@ -67,11 +67,13 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     DFSchema, Dependency, HashSet, NullEquality, Result, ScalarValue,
 };
+#[expect(deprecated)]
+use datafusion_expr::logical_plan::SubqueryAlias;
 use datafusion_expr::{
     Expr, JoinType,
     logical_plan::{
         Aggregate, Distinct, DistinctOn, EmptyRelation, Filter, Join, Limit, LogicalPlan,
-        Partitioning, Projection, Repartition, Sort, SubqueryAlias,
+        Partitioning, Projection, Repartition, Sort,
     },
 };
 use std::sync::Arc;
@@ -339,6 +341,7 @@ fn rewrite_node(
                 Ok(LogicalPlan::Limit(Limit { skip, fetch, input }))
             })
         }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
             // Re-aliases columns 1:1, so `live` and duplicate-sensitivity pass through unchanged.
             rewrite_single_input(input, live, duplicate_insensitive, |input| {

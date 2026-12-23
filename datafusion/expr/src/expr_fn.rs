@@ -27,7 +27,7 @@ use arrow::compute::kernels::cast_utils::{
     parse_interval_day_time, parse_interval_month_day_nano, parse_interval_year_month,
 };
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::{Column, Result, ScalarValue, Spans, TableReference, plan_err};
+use datafusion_common::{Column, Result, ScalarValue, TableReference, plan_err};
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
 use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -238,11 +238,7 @@ pub fn in_list(expr: Expr, list: Vec<Expr>, negated: bool) -> Expr {
 pub fn exists(subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::Exists(Exists {
-        subquery: Subquery {
-            subquery,
-            outer_ref_columns,
-            spans: Spans::new(),
-        },
+        subquery: Subquery::new(subquery, outer_ref_columns),
         negated: false,
     })
 }
@@ -251,11 +247,7 @@ pub fn exists(subquery: Arc<LogicalPlan>) -> Expr {
 pub fn not_exists(subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::Exists(Exists {
-        subquery: Subquery {
-            subquery,
-            outer_ref_columns,
-            spans: Spans::new(),
-        },
+        subquery: Subquery::new(subquery, outer_ref_columns),
         negated: true,
     })
 }
@@ -265,11 +257,7 @@ pub fn in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::InSubquery(InSubquery::new(
         Box::new(expr),
-        Subquery {
-            subquery,
-            outer_ref_columns,
-            spans: Spans::new(),
-        },
+        Subquery::new(subquery, outer_ref_columns),
         false,
     ))
 }
@@ -279,11 +267,7 @@ pub fn not_in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::InSubquery(InSubquery::new(
         Box::new(expr),
-        Subquery {
-            subquery,
-            outer_ref_columns,
-            spans: Spans::new(),
-        },
+        Subquery::new(subquery, outer_ref_columns),
         true,
     ))
 }
@@ -291,11 +275,7 @@ pub fn not_in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
 /// Create a scalar subquery expression
 pub fn scalar_subquery(subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
-    Expr::ScalarSubquery(Subquery {
-        subquery,
-        outer_ref_columns,
-        spans: Spans::new(),
-    })
+    Expr::ScalarSubquery(Subquery::new(subquery, outer_ref_columns))
 }
 
 /// Create a grouping set

@@ -736,16 +736,20 @@ impl<'a> TypeCoercionRewriter<'a> {
     }
 
     fn analyze_subquery(&self, subquery: Subquery) -> Result<Subquery> {
+        let alias = subquery.alias().cloned();
+        let outer_ref_columns = subquery.outer_ref_columns;
+        let spans = subquery.spans;
         let plan = analyze_internal(
             self.schema,
             Arc::unwrap_or_clone(subquery.subquery),
             self.session_time_zone,
         )?
         .data;
-        Ok(Subquery {
-            subquery: Arc::new(plan),
-            ..subquery
-        })
+        let subquery = Subquery::new(Arc::new(plan), outer_ref_columns).with_spans(spans);
+        match alias {
+            Some(alias) => subquery.try_with_alias(alias),
+            None => Ok(subquery),
+        }
     }
 
     /// Casts the operand of `NOT` or `IS [NOT] {TRUE,FALSE,UNKNOWN}` to
@@ -1998,9 +2002,7 @@ mod test {
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::metadata::FieldMetadata;
-    use datafusion_common::{
-        DFSchema, DFSchemaRef, Result, ScalarValue, Spans, TableReference,
-    };
+    use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue, TableReference};
     use datafusion_expr::expr::{
         self, InSubquery, Like, ScalarFunction, SetComparison, SetQuantifier,
     };
@@ -3819,11 +3821,7 @@ mod test {
 
         let in_subquery_expr = Expr::InSubquery(InSubquery::new(
             Box::new(col("a")),
-            Subquery {
-                subquery: empty_int32,
-                outer_ref_columns: vec![],
-                spans: Spans::new(),
-            },
+            Subquery::new(empty_int32, vec![]),
             false,
         ));
         let plan = LogicalPlan::Filter(Filter::try_new(in_subquery_expr, empty_int64)?);
@@ -3848,11 +3846,7 @@ mod test {
 
         let in_subquery_expr = Expr::InSubquery(InSubquery::new(
             Box::new(col("a")),
-            Subquery {
-                subquery: empty_int64,
-                outer_ref_columns: vec![],
-                spans: Spans::new(),
-            },
+            Subquery::new(empty_int64, vec![]),
             false,
         ));
         let plan = LogicalPlan::Filter(Filter::try_new(in_subquery_expr, empty_int32)?);
@@ -3876,11 +3870,7 @@ mod test {
 
         let in_subquery_expr = Expr::InSubquery(InSubquery::new(
             Box::new(col("a")),
-            Subquery {
-                subquery: empty_inside,
-                outer_ref_columns: vec![],
-                spans: Spans::new(),
-            },
+            Subquery::new(empty_inside, vec![]),
             false,
         ));
         let plan = LogicalPlan::Filter(Filter::try_new(in_subquery_expr, empty_outside)?);
@@ -3945,11 +3935,7 @@ mod test {
         let subquery = empty_with_type(DataType::Timestamp(TimeUnit::Nanosecond, None));
         let set_comparison = Expr::SetComparison(SetComparison::new(
             Box::new(col("a")),
-            Subquery {
-                subquery,
-                outer_ref_columns: vec![],
-                spans: Spans::new(),
-            },
+            Subquery::new(subquery, vec![]),
             Operator::Eq,
             SetQuantifier::Any,
         ));

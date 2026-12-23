@@ -988,6 +988,7 @@ impl OptimizerRule for PushDownFilter {
                 sort.input = Arc::new(LogicalPlan::Filter(filter));
                 Ok(Transformed::yes(LogicalPlan::Sort(sort)))
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(mut subquery_alias) => {
                 let mut replace_map =
                     HashMap::with_capacity(subquery_alias.input.schema().fields().len());
@@ -1849,7 +1850,7 @@ mod tests {
     use arrow::datatypes::{Field, Metadata, Schema, SchemaRef};
     use async_trait::async_trait;
 
-    use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue, Spans};
+    use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
     use datafusion_expr::expr::{ScalarFunction, SetComparison, SetQuantifier};
     use datafusion_expr::logical_plan::table_scan;
     use datafusion_expr::{
@@ -2529,11 +2530,7 @@ mod tests {
         let outer_ref_columns = subquery.all_out_ref_exprs();
         let set_comparison = Expr::SetComparison(SetComparison::new(
             Box::new(col("test.a")),
-            Subquery {
-                subquery: Arc::new(subquery),
-                outer_ref_columns,
-                spans: Spans::new(),
-            },
+            Subquery::new(Arc::new(subquery), outer_ref_columns),
             Operator::Gt,
             SetQuantifier::Any,
         ));

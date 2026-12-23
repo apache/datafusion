@@ -135,10 +135,14 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
                         .project(project_exprs)?
                         .build()?;
 
+                #[expect(deprecated)]
                 let subquery_alias =
                     datafusion_expr::SubqueryAlias::try_new(Arc::new(input), qualifier)?;
 
-                filter.input = Arc::new(LogicalPlan::SubqueryAlias(subquery_alias));
+                #[expect(deprecated)]
+                {
+                    filter.input = Arc::new(LogicalPlan::SubqueryAlias(subquery_alias));
+                }
                 Ok(Transformed::yes(LogicalPlan::Filter(filter)))
             } else {
                 Ok(Transformed::no(LogicalPlan::Filter(filter)))
@@ -319,6 +323,7 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
 /// Caveat: this won't handle the case like `select * from (select 1, 2) AS a (b, c)`
 /// as the parser gives a wrong plan which has mismatch `Int(1)` types: Literal and
 /// Column in the Projections. Once the parser side is fixed, this logic should work
+#[expect(deprecated)]
 pub(super) fn subquery_alias_inner_query_and_columns(
     subquery_alias: &datafusion_expr::SubqueryAlias,
 ) -> (&LogicalPlan, Vec<Ident>) {
@@ -578,6 +583,7 @@ mod tests {
             .build()
             .unwrap();
 
+        #[expect(deprecated)]
         let LogicalPlan::SubqueryAlias(subquery_alias) = &outer_plan else {
             panic!("expected SubqueryAlias");
         };

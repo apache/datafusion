@@ -7,12 +7,14 @@
 use std::collections::HashMap;
 use std::fmt;
 
+#[expect(deprecated)]
+use crate::SubqueryAlias;
 use crate::{
     Aggregate, AsOfJoin, Distinct, DistinctOn, DmlStatement, Expr, Filter, Join, Limit,
     LogicalPlan, MaterializedCte, MaterializedCtePlan, MaterializedCteScan, Partitioning,
-    Projection, RecursiveQuery, Repartition, Show, ShowKind, Sort, Subquery,
-    SubqueryAlias, TableProviderFilterPushDown, TableScan, Unnest, Values, Window,
-    WriteOp, expr_vec_fmt,
+    Projection, RecursiveQuery, Repartition, Show, ShowKind, Sort,
+    TableProviderFilterPushDown, TableScan, Unnest, Values, Window, WriteOp,
+    expr_vec_fmt,
 };
 
 use crate::dml::CopyTo;
@@ -626,11 +628,16 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                 }
                 object
             }
-            LogicalPlan::Subquery(Subquery { .. }) => {
-                pg_fields!(
+            LogicalPlan::Subquery(subquery) => {
+                let mut object = pg_fields!(
                     "Node Type": "Subquery"
-                )
+                );
+                if let Some(alias) = subquery.alias() {
+                    object.push("Alias", alias.table());
+                }
+                object
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
                 pg_fields!(
                     "Node Type": "Subquery",

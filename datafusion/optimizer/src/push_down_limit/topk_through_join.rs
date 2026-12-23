@@ -33,8 +33,10 @@ use crate::utils::{has_all_column_refs, schema_columns};
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result, internal_err};
+#[expect(deprecated)]
+use datafusion_expr::logical_plan::SubqueryAlias;
 use datafusion_expr::logical_plan::{
-    JoinType, LogicalPlan, Projection, Sort as SortPlan, SubqueryAlias,
+    JoinType, LogicalPlan, Projection, Sort as SortPlan,
 };
 use datafusion_expr::{Expr, SortExpr};
 
@@ -62,6 +64,7 @@ fn peel_transparent_layer<'a>(
             proj.input.as_ref(),
             resolve_sort_exprs_through_projection(exprs, proj)?,
         ))),
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(sq) => Ok(Some((
             sq.input.as_ref(),
             resolve_sort_exprs_through_subquery_alias(exprs, sq)?,
@@ -275,6 +278,7 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
                 new_proj.input = new_sort_input;
                 LogicalPlan::Projection(new_proj)
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(sq) => LogicalPlan::SubqueryAlias(
                 SubqueryAlias::try_new(new_sort_input, sq.alias.clone())?,
             ),
@@ -352,6 +356,7 @@ fn sort_exprs_equal(a: &[SortExpr], b: &[SortExpr]) -> bool {
 
 /// Resolve sort expressions through a `SubqueryAlias` by replacing the
 /// alias qualifier with the input schema's qualifier.
+#[expect(deprecated)]
 fn resolve_sort_exprs_through_subquery_alias(
     sort_exprs: &[SortExpr],
     subquery_alias: &SubqueryAlias,
@@ -395,6 +400,7 @@ fn rebuild_with_tightened_sort(
             new_proj.input = new_input;
             Ok(Arc::new(LogicalPlan::Projection(new_proj)))
         }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(sq) => {
             let new_input =
                 rebuild_with_tightened_sort(sq.input.as_ref(), target_exprs, new_fetch)?;
@@ -1109,6 +1115,7 @@ mod test {
         let LogicalPlan::Projection(proj) = &plan else {
             panic!("expected Projection");
         };
+        #[expect(deprecated)]
         let LogicalPlan::SubqueryAlias(sq) = proj.input.as_ref() else {
             panic!("expected SubqueryAlias");
         };
@@ -1127,6 +1134,7 @@ mod test {
     fn resolve_through_subquery_alias_simple() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("sub")?.build()?;
+        #[expect(deprecated)]
         let LogicalPlan::SubqueryAlias(sq) = &plan else {
             panic!("expected SubqueryAlias");
         };
@@ -1144,6 +1152,7 @@ mod test {
     fn resolve_through_subquery_alias_multi_column() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("sub")?.build()?;
+        #[expect(deprecated)]
         let LogicalPlan::SubqueryAlias(sq) = &plan else {
             panic!("expected SubqueryAlias");
         };
@@ -1166,6 +1175,7 @@ mod test {
     fn resolve_through_subquery_alias_different_name() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("foo")?.build()?;
+        #[expect(deprecated)]
         let LogicalPlan::SubqueryAlias(sq) = &plan else {
             panic!("expected SubqueryAlias");
         };
@@ -1181,6 +1191,7 @@ mod test {
     fn resolve_through_subquery_alias_nested_expr() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("sub")?.build()?;
+        #[expect(deprecated)]
         let LogicalPlan::SubqueryAlias(sq) = &plan else {
             panic!("expected SubqueryAlias");
         };

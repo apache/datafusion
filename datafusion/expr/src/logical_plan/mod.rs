@@ -30,13 +30,15 @@ pub use dml::{
     DmlStatement, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind, MergeIntoOp,
     WriteOp,
 };
+#[expect(deprecated)]
+pub use plan::SubqueryAlias;
 pub use plan::{
     Aggregate, Analyze, AsOfJoin, AsOfMatch, ColumnUnnestList, Distinct, DistinctOn,
     EmptyRelation, Explain, ExplainOption, Extension, FetchType, Filter, Join,
     JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning, PlanType, Projection,
     RangePartitioning, RecursiveQuery, Repartition, Show, ShowKind, SkipType, Sort,
-    StringifiedPlan, Subquery, SubqueryAlias, TableScan, TableScanBuilder,
-    ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,
+    StringifiedPlan, Subquery, TableScan, TableScanBuilder, ToStringifiedPlan, Union,
+    Unnest, Values, Window, projection_schema,
 };
 pub use statement::{
     Deallocate, Execute, Prepare, ResetVariable, SetVariable, Statement,

@@ -190,6 +190,7 @@ fn rewrite_limit(mut limit: Limit) -> Result<Transformed<LogicalPlan>> {
             proj.input = Arc::new(new_limit);
             Ok(Transformed::yes(LogicalPlan::Projection(proj)))
         }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(mut subquery_alias) => {
             // commute
             limit.input = Arc::clone(&subquery_alias.input);

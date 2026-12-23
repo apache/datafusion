@@ -43,6 +43,7 @@ impl OptimizerRule for PropagateEmptyRelation {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::EmptyRelation(_) => Ok(Transformed::no(plan)),
+            #[expect(deprecated)]
             LogicalPlan::Projection(_)
             | LogicalPlan::Filter(_)
             | LogicalPlan::Window(_)

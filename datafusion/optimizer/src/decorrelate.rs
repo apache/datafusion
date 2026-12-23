@@ -368,6 +368,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             //   filter on a column it passes through keeps the same rows.
             //   The arm above checks that the filter does not read an unnested
             //   column.
+            #[expect(deprecated)]
             LogicalPlan::Projection(_)
             | LogicalPlan::Aggregate(_)
             | LogicalPlan::Distinct(Distinct::All(_))
@@ -420,6 +421,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         let aliases_before = self.aliases_before.pop().unwrap_or(0);
 
         let transformed = self.pull_up(plan)?;
+        #[expect(deprecated)]
         if matches!(transformed.data, LogicalPlan::SubqueryAlias(_)) {
             let has_facts = self.has_facts(&transformed.data);
             let next_order = self.alias_order.len();
@@ -757,6 +759,7 @@ impl PullUpCorrelatedExpr {
                 }
                 Ok(Transformed::yes(new_plan))
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 let mut local_correlated_cols = BTreeSet::new();
                 collect_local_correlated_cols(
@@ -1035,17 +1038,18 @@ impl PullUpCorrelatedExpr {
 /// user-defined `Extension`, is treated as not holding: the `Limit` stays and
 /// the subquery is not decorrelated.
 fn depends_only_on_input_having_rows(plan: &LogicalPlan) -> bool {
-    matches!(
-        plan,
+    match plan {
         LogicalPlan::Projection(_)
-            | LogicalPlan::SubqueryAlias(_)
-            | LogicalPlan::Sort(_)
-            | LogicalPlan::Window(_)
-            | LogicalPlan::Repartition(_)
-            | LogicalPlan::Distinct(Distinct::All(_))
-            | LogicalPlan::Aggregate(_)
-            | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
-    )
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Aggregate(_)
+        | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_)) => true,
+        #[expect(deprecated)]
+        LogicalPlan::SubqueryAlias(_) => true,
+        _ => false,
+    }
 }
 
 /// Whether `plan` can output a NULL in a column that a filter below it keeps
@@ -1251,6 +1255,7 @@ fn collect_local_correlated_cols(
             local_cols.extend(cols.iter().cloned());
         }
         // SubqueryAlias is treated as the leaf node
+        #[expect(deprecated)]
         if !matches!(child, LogicalPlan::SubqueryAlias(_)) {
             collect_local_correlated_cols(child, all_cols_map, local_cols);
         }

@@ -25,7 +25,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    DFSchema, DFSchemaRef, DataFusionError, Spans, not_impl_err, plan_err,
+    DFSchema, DFSchemaRef, DataFusionError, not_impl_err, plan_err,
 };
 use datafusion::error::Result;
 use datafusion::execution::registry::SerializerRegistry;
@@ -3494,11 +3494,7 @@ async fn build_set_comparison_plan(
         .build()?;
     let predicate = Expr::SetComparison(SetComparison::new(
         Box::new(col("data.a")),
-        Subquery {
-            subquery: Arc::new(subquery_plan),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        },
+        Subquery::new(Arc::new(subquery_plan), vec![]),
         op,
         quantifier,
     ));
@@ -3518,11 +3514,8 @@ async fn build_scalar_subquery_projection_plan(
         .limit(0, Some(1))?
         .build()?;
 
-    let scalar_subquery = Expr::ScalarSubquery(Subquery {
-        subquery: Arc::new(subquery_plan),
-        outer_ref_columns: vec![],
-        spans: Spans::new(),
-    });
+    let scalar_subquery =
+        Expr::ScalarSubquery(Subquery::new(Arc::new(subquery_plan), vec![]));
 
     let outer_empty_relation = LogicalPlan::EmptyRelation(EmptyRelation {
         produce_one_row: true,
@@ -3545,11 +3538,7 @@ async fn build_exists_filter_plan(
         .build()?;
 
     let predicate = Expr::Exists(Exists::new(
-        Subquery {
-            subquery: Arc::new(subquery_plan),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        },
+        Subquery::new(Arc::new(subquery_plan), vec![]),
         negated,
     ));
 

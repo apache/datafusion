@@ -6,7 +6,9 @@ use crate::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_named_struct,
 };
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{LogicalPlan, SubqueryAlias};
+use datafusion::logical_expr::LogicalPlan;
+#[expect(deprecated)]
+use datafusion::logical_expr::SubqueryAlias;
 use substrait::proto::{Plan, PlanRel, Rel, RelRoot, plan_rel};
 use substrait::version;
 
@@ -41,6 +43,7 @@ pub fn to_substrait_plan(
     }))
 }
 
+#[expect(deprecated)]
 pub fn from_subquery_alias(
     producer: &mut impl SubstraitProducer,
     alias: &SubqueryAlias,

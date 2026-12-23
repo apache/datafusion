@@ -17,11 +17,13 @@ use crate::expr_rewriter::{
     normalize_col_with_schemas_and_ambiguity_check, normalize_cols, normalize_sorts,
     rewrite_sort_cols_by_aggs,
 };
+#[expect(deprecated)]
+use crate::logical_plan::SubqueryAlias;
 use crate::logical_plan::{
     Aggregate, Analyze, AsOfJoin, AsOfMatch, Distinct, DistinctOn, EmptyRelation,
     Explain, Filter, Join, JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning,
-    PlanType, Prepare, Projection, Repartition, Show, ShowKind, Sort, SubqueryAlias,
-    TableScanBuilder, Union, Unnest, Values, Window,
+    PlanType, Prepare, Projection, Repartition, Show, ShowKind, Sort, TableScanBuilder,
+    Union, Unnest, Values, Window,
 };
 use crate::select_expr::SelectExpr;
 use crate::utils::{
@@ -813,6 +815,7 @@ impl LogicalPlanBuilder {
 
     /// Apply an alias
     pub fn alias(self, alias: impl Into<TableReference>) -> Result<Self> {
+        #[expect(deprecated)]
         subquery_alias(Arc::unwrap_or_clone(self.plan), alias).map(Self::new)
     }
 
@@ -2358,10 +2361,15 @@ fn replace_columns(
 }
 
 /// Create a SubqueryAlias to wrap a LogicalPlan.
+#[deprecated(
+    since = "57.0.0",
+    note = "Use `LogicalPlanBuilder::alias` or `Subquery::try_new_with_alias` instead."
+)]
 pub fn subquery_alias(
     plan: LogicalPlan,
     alias: impl Into<TableReference>,
 ) -> Result<LogicalPlan> {
+    #[expect(deprecated)]
     SubqueryAlias::try_new(Arc::new(plan), alias).map(LogicalPlan::SubqueryAlias)
 }
 
