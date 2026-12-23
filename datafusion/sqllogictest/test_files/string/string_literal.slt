@@ -85,6 +85,9 @@ phabet al NULL
 query error Can't cast value 18446744073709551615 to type Int64
 SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
 
+query error Function 'substr' requires Int64, but received Float64
+SELECT substr('alphabet', 1.5)
+
 query TT
 select
     substr(arrow_cast('alphabet', 'LargeUtf8'), 3, 20),
@@ -547,6 +550,12 @@ foofoofoo
 query error DataFusion error: Execution error: string size overflow on repeat, max size is 2147483647, but got \d+
 SELECT repeat(x, 9223372036854775807)
 FROM (VALUES ('abc')) AS t(x);
+
+query error
+SELECT repeat('a', 1048576) AS s FROM generate_series(1, 2048);
+----
+DataFusion error: Arrow error: Offset overflow error: 2147483648
+
 
 query T
 SELECT arrow_typeof(repeat('foo', 3))

@@ -92,4 +92,5 @@ pub use generated::datafusion_proto_common::*;
 pub use to_proto::Error as ToProtoError;
 
 #[cfg(doctest)]
-doc_comment::doctest!("../README.md", readme_example_test);
+#[doc = include_str!("../README.md")]
+mod readme_example_test {}
