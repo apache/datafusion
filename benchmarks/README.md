@@ -219,6 +219,34 @@ uv run ./compare.py base.json branch.json
 
 Run `./interleave.py --help` for the stopping rules.
 
+## Run a suite under memory limits
+
+`memory_limit.py` reports which queries of a SQL benchmark suite fail when they
+have less memory than they would use, and why. It runs each query with a high
+memory limit to record the peak reservation of its memory pool, then again with
+the limit at 50%, 25% and 10% of that peak, with the `fair` and `greedy` pools,
+and with hash joins and sort-merge joins.
+
+```shell
+cd benchmarks
+./bench.sh data tpcds
+cargo build --release --bin benchmark_runner
+./memory_limit.py --runner ../target/release/benchmark_runner \
+    --output results/memory_limit/main
+```
+
+It writes one line per run to `results.jsonl` and a report to `summary.md` in the
+output directory. The report counts the runs that succeeded, groups the
+out-of-memory failures by cause and by the consumer that failed, lists the
+operators that spilled, and counts the runs that reserved more than their limit.
+TPC-DS at scale factor 1 takes about 5 minutes.
+
+Spilling can use much more disk than the data: TPC-DS q72 with sort-merge joins
+writes more than 38 GB of spill files at scale factor 1. Point `TMPDIR` at a
+volume with room, or leave it out with `--queries 1-71,73-99`.
+
+Run `./memory_limit.py --help` for the causes and the other options.
+
 ## Running `benchmark_runner` directly
 
 You can also run a suite from [sql_benchmarks](sql_benchmarks) without
