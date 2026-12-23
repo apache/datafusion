@@ -218,10 +218,24 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias,
-            } => (
-                self.plan_table_with_joins(*table_with_joins, planner_context)?,
-                alias,
-            ),
+            } => {
+                let mut plan =
+                    self.plan_table_with_joins(*table_with_joins, planner_context)?;
+                // The alias hides both input qualifiers. Project the visible
+                // USING keys before assigning the relation's column names.
+                if alias.is_some() {
+                    let visible = datafusion_expr::utils::expand_wildcard(
+                        plan.schema(),
+                        &plan,
+                        None,
+                    )?;
+                    if visible.len() < plan.schema().fields().len() {
+                        plan =
+                            LogicalPlanBuilder::from(plan).project(visible)?.build()?;
+                    }
+                }
+                (plan, alias)
+            }
             TableFactor::UNNEST {
                 alias,
                 array_exprs,

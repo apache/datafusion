@@ -23,9 +23,9 @@ use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
-    exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, NullEquality, Result, ScalarValue,
+    TableReference, exec_err, internal_datafusion_err, internal_err, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::{
     self, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Exists,
@@ -49,10 +49,10 @@ use datafusion_expr::type_coercion::other::{
 use datafusion_expr::type_coercion::{
     is_datetime, is_interval, is_signed_numeric, is_timestamp,
 };
-use datafusion_expr::utils::merge_schema;
+use datafusion_expr::utils::{can_hash, merge_schema};
 use datafusion_expr::{
-    AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit,
-    LogicalPlan, MaterializedCtePlan, Operator, Projection, Union, ValueOrLambda,
+    AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, JoinConstraint,
+    Limit, LogicalPlan, MaterializedCtePlan, Operator, Projection, Union, ValueOrLambda,
     WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false, is_not_false,
     is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
@@ -345,24 +345,36 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// For example, on_exprs like `t1.a = t2.b AND t1.x = t2.y` will be stored
     /// as a list of `(t1.a, t2.b), (t1.x, t2.y)`
     pub fn coerce_join(&mut self, mut join: Join) -> Result<LogicalPlan> {
-        join.on = join
-            .on
-            .into_iter()
-            .map(|(lhs, rhs)| {
-                // coerce the arguments as though they were a single binary equality
-                // expression
-                let left_schema = join.left.schema();
-                let right_schema = join.right.schema();
-                let (lhs, rhs) = self.coerce_binary_op(
-                    lhs,
-                    left_schema,
-                    Operator::Eq,
-                    rhs,
-                    right_schema,
-                )?;
-                Ok((lhs, rhs))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut keys = Vec::with_capacity(join.on.len());
+        for (lhs, rhs) in join.on {
+            let (lhs, rhs) = self.coerce_binary_op(
+                lhs,
+                join.left.schema(),
+                Operator::Eq,
+                rhs,
+                join.right.schema(),
+            )?;
+            // Keep every USING key available during name resolution. Only
+            // after coercion do we know which equalities require a residual
+            // predicate. It belongs to the join, including for outer joins.
+            if join.join_constraint == JoinConstraint::Using
+                && !can_hash(&lhs.get_type(join.left.schema())?)
+            {
+                let op = match join.null_equality {
+                    NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
+                    NullEquality::NullEqualsNothing => Operator::Eq,
+                };
+                let eq =
+                    Expr::BinaryExpr(BinaryExpr::new(Box::new(lhs), op, Box::new(rhs)));
+                join.filter = Some(match join.filter {
+                    Some(filter) => filter.and(eq),
+                    None => eq,
+                });
+            } else {
+                keys.push((lhs, rhs));
+            }
+        }
+        join.on = keys;
 
         // Join filter must be boolean
         join.filter = join
