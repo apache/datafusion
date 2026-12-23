@@ -577,6 +577,62 @@ impl Display for SpillCompression {
     }
 }
 
+/// Whether the optimizer decorrelates subqueries through dependent joins.
+///
+/// See [`OptimizerOptions::dependent_join_decorrelation`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DependentJoinDecorrelation {
+    /// Subqueries are decorrelated only by the rules
+    /// `DecorrelatePredicateSubquery`, `ScalarSubqueryToJoin` and
+    /// `DecorrelateLateralJoin`.
+    #[default]
+    Off,
+    /// The rule `DecorrelateDependentJoins` runs after those three rules, on
+    /// the subqueries they leave in the plan.
+    AfterExisting,
+    /// Those three rules leave the plan unchanged, so that every subquery goes
+    /// through `DecorrelateDependentJoins`. This value exists for tests only:
+    /// queries that the three rules handle can fail with it.
+    Exclusive,
+}
+
+impl FromStr for DependentJoinDecorrelation {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "after_existing" => Ok(Self::AfterExisting),
+            "exclusive" => Ok(Self::Exclusive),
+            other => Err(DataFusionError::Configuration(format!(
+                "Invalid dependent join decorrelation mode: {other}. Expected one of: off, after_existing, exclusive"
+            ))),
+        }
+    }
+}
+
+impl ConfigField for DependentJoinDecorrelation {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(key, self, description)
+    }
+
+    fn set(&mut self, _: &str, value: &str) -> Result<()> {
+        *self = DependentJoinDecorrelation::from_str(value)?;
+        Ok(())
+    }
+}
+
+impl Display for DependentJoinDecorrelation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let str = match self {
+            Self::Off => "off",
+            Self::AfterExisting => "after_existing",
+            Self::Exclusive => "exclusive",
+        };
+        write!(f, "{str}")
+    }
+}
+
 /// A `usize` configuration value that rejects zero when set from strings.
 ///
 /// Use this for options where zero is never a meaningful runtime value.
@@ -1696,6 +1752,16 @@ config_namespace! {
         /// frameworks and is planned to be removed in a future DataFusion
         /// release.
         pub enable_physical_uncorrelated_scalar_subquery: bool, default = true
+
+        /// Experimental. Whether the optimizer decorrelates subqueries through
+        /// dependent joins, with the rule `DecorrelateDependentJoins`.
+        /// `off`: the rule does nothing.
+        /// `after_existing`: the rule runs after the existing decorrelation
+        /// rules, on the subqueries they leave in the plan.
+        /// `exclusive`: the existing decorrelation rules leave the plan
+        /// unchanged, so that every subquery goes through the rule. For tests
+        /// only: queries that the existing rules handle can fail with it.
+        pub dependent_join_decorrelation: DependentJoinDecorrelation, default = DependentJoinDecorrelation::Off
 
         /// When set to true, the optimizer will attempt to push down Join dynamic filters
         /// into the file scan phase.
