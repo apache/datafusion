@@ -142,6 +142,14 @@ def mean_ratio_ci(
     return ratio, low, high
 
 
+def format_ci(low: float, high: float) -> str:
+    """Use two decimals, or more if an endpoint that is not 1.0 would read as 1.0."""
+    decimals = 2
+    while any(x != 1.0 and round(x, decimals) == 1.0 for x in (low, high)):
+        decimals += 1
+    return f"[{low:.{decimals}f}, {high:.{decimals}f}]"
+
+
 def within_noise(ratio: float, noise_threshold: float) -> bool:
     """Both ends of the band count as noise: a ratio of exactly 0.95 or 1.05 is no change."""
     return 1.0 - noise_threshold <= ratio <= 1.0 + noise_threshold
@@ -291,7 +299,7 @@ def compare(
             f"Q{baseline_result.query}",
             *([baseline_text, comparison_text] if show_times else []),
             change_text,
-            *([f"[{ci[0]:.2f}, {ci[1]:.2f}]" if ci else "n/a"] if show_ci else []),
+            *([format_ci(*ci) if ci else "n/a"] if show_ci else []),
         )
 
     console.print(table)

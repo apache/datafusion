@@ -112,6 +112,24 @@ class CompareTest(unittest.TestCase):
                     )
                     self.assertIn(verdict, out)
 
+    def test_ci_precision_shows_the_side_of_one(self):
+        for ci, text in [
+            ((1.004, 1.1), "[1.004, 1.100]"),
+            ((0.9, 0.99996), "[0.90000, 0.99996]"),
+            ((0.98, 1.0004), "[0.9800, 1.0004]"),
+            ((1.0, 1.1), "[1.00, 1.10]"),
+            ((1.03, 1.14), "[1.03, 1.14]"),
+        ]:
+            with self.subTest(ci=ci):
+                self.assertEqual(compare.format_ci(*ci), text)
+
+    def test_ci_endpoint_near_one_in_the_table(self):
+        out = run_compare(
+            fixed_run([100.0] * 5), fixed_run([97.5, 110.0, 110.0, 110.0, 110.0])
+        )
+        self.assertIn("1.07x slower", out)
+        self.assertIn("[1.004, 1.148]", out)
+
     def test_hide_times_drops_time_columns(self):
         rng = random.Random(5)
         base, comp = noisy_run(rng, 1.0), noisy_run(rng, 2.0)
