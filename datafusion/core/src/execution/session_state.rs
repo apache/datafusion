@@ -747,6 +747,60 @@ impl SessionState {
     /// interface that handles DDL and verification of allowed
     /// statements.
     ///
+    /// # Subqueries in logical plans
+    ///
+    /// Given `orders(id)` and `items(order_id, price)`, these queries both
+    /// reference `o.id` from the outer query. In the first plan the
+    /// [`Subquery`](datafusion_expr::Subquery) belongs to the `EXISTS` predicate.
+    ///
+    /// ```
+    /// # use datafusion::prelude::SessionContext;
+    /// # #[tokio::main]
+    /// # async fn main() -> datafusion::error::Result<()> {
+    /// # let ctx = SessionContext::new();
+    /// # ctx.sql("CREATE TABLE orders (id INT)").await?;
+    /// # ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+    /// let state = ctx.state();
+    ///
+    /// let plan = state.create_logical_plan("
+    ///     SELECT o.id FROM orders o
+    ///     WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
+    /// ").await?;
+    ///
+    /// insta::assert_snapshot!(plan.display_indent(), @"
+    /// Projection: o.id
+    ///   Filter: EXISTS (<subquery>)
+    ///     Subquery:
+    ///       Projection: Int64(1)
+    ///         Filter: i.order_id = outer_ref(o.id)
+    ///           SubqueryAlias: i
+    ///             TableScan: items
+    ///     SubqueryAlias: o
+    ///       TableScan: orders
+    /// ");
+    ///
+    /// // The lateral subquery is the right input of the join, under the alias s.
+    /// let plan = state.create_logical_plan("
+    ///     SELECT o.id, s.price FROM orders o
+    ///     CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s
+    /// ").await?;
+    ///
+    /// insta::assert_snapshot!(plan.display_indent(), @"
+    /// Projection: o.id, s.price
+    ///   Cross Join:
+    ///     SubqueryAlias: o
+    ///       TableScan: orders
+    ///     SubqueryAlias: s
+    ///       Subquery:
+    ///         Projection: i.price
+    ///           Filter: i.order_id = outer_ref(o.id)
+    ///             SubqueryAlias: i
+    ///               TableScan: items
+    /// ");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// [`SessionContext::sql`]: crate::execution::context::SessionContext::sql
     /// [`SessionContext::sql_with_options`]: crate::execution::context::SessionContext::sql_with_options
     #[cfg(feature = "sql")]

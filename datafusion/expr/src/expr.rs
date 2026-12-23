@@ -369,13 +369,13 @@ pub enum Expr {
     WindowFunction(Box<WindowFunction>),
     /// Returns whether the list contains the expr value.
     InList(InList),
-    /// EXISTS subquery
+    /// Tests whether a [`Subquery`] returns any rows.
     Exists(Exists),
-    /// IN subquery
+    /// Tests membership in the result of a [`Subquery`].
     InSubquery(InSubquery),
-    /// Set comparison subquery (e.g. `= ANY`, `> ALL`)
+    /// Compares a value with a [`Subquery`] using `ANY` or `ALL`.
     SetComparison(SetComparison),
-    /// Scalar subquery
+    /// A [`Subquery`] used as a scalar value.
     ScalarSubquery(Subquery),
     /// List of grouping set expressions. Only valid in the context of an aggregate
     /// GROUP BY expression list
@@ -383,8 +383,7 @@ pub enum Expr {
     /// A place holder for parameters in a prepared statement
     /// (e.g. `$foo` or `$1`)
     Placeholder(Placeholder),
-    /// A placeholder which holds a reference to a qualified field
-    /// in the outer query, used for correlated sub queries.
+    /// A column from an outer query referenced by a correlated [`Subquery`].
     OuterReferenceColumn(FieldRef, Column),
     /// Unnest expression
     Unnest(Unnest),
@@ -1272,10 +1271,10 @@ impl WindowFunction {
     }
 }
 
-/// EXISTS expression
+/// Tests whether a [`Subquery`] returns any rows (`EXISTS` or `NOT EXISTS`).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct Exists {
-    /// Subquery that will produce a single column of data
+    /// Only the presence of rows matters, regardless of the projected columns.
     pub subquery: Subquery,
     /// Whether the expression is negated
     pub negated: bool,
@@ -1306,7 +1305,7 @@ impl Display for SetQuantifier {
     }
 }
 
-/// Set comparison subquery (e.g. `= ANY`, `> ALL`)
+/// Compares a value with the rows of a [`Subquery`] using `ANY` or `ALL`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct SetComparison {
     /// The expression to compare
@@ -1358,12 +1357,12 @@ impl InList {
     }
 }
 
-/// IN subquery
+/// Tests membership in the result of a [`Subquery`] (`IN` or `NOT IN`).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct InSubquery {
     /// The expression to compare
     pub expr: Box<Expr>,
-    /// Subquery that will produce a single column of data to compare against
+    /// Returns one column for a scalar comparison or one per tuple element.
     pub subquery: Subquery,
     /// Whether the expression is negated
     pub negated: bool,
