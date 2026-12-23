@@ -535,14 +535,16 @@ impl WindowAggStream {
         // record compute time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
 
-        // Reserve the copy after making it: it can share buffers with the inputs
-        // (views, dictionaries), so its size is only known once it exists.
         let batch = concat_batches(&self.input.schema(), &self.batches)?;
-        self.reservation
-            .try_grow(input_counter.count_batch(&batch))?;
+        // Return before reserving: `try_grow` can fail even for 0 bytes, if other
+        // operators have pushed the pool over its limit.
         if batch.num_rows() == 0 {
             return Ok(None);
         }
+        // Reserve the copy after making it: it can share buffers with the inputs
+        // (views, dictionaries), so its size is only known once it exists.
+        self.reservation
+            .try_grow(input_counter.count_batch(&batch))?;
 
         // Counters identify buffers by address, which can be reused once the
         // inputs are dropped, so count what is left with a new one.
@@ -589,6 +591,9 @@ impl WindowAggStream {
         let stream = async_try_stream(|mut emitter| async move {
             let mut input_counter = RecordBatchMemoryCounter::new();
             while let Some(batch) = self.input.next().await.transpose()? {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
                 self.reservation
                     .try_grow(input_counter.count_batch(&batch))?;
                 self.batches.push(batch);
@@ -629,7 +634,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{
-        MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::{
@@ -792,6 +797,33 @@ mod tests {
             assert_eq!(pool.reserved(), consumer.size());
         }
         assert_eq!(slices.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_input_succeeds_when_pool_is_over_its_limit() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+        for batches in [vec![], vec![empty_batch]] {
+            let case = format!("{} empty batches", batches.len());
+            let input =
+                TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+            let window =
+                WindowAggExec::try_new(vec![count_window_expr(&schema)?], input, true)?;
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+            // `grow` can exceed the limit, as it does in the external sort
+            let other = MemoryConsumer::new("other operator").register(&pool);
+            other.grow(200);
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()?;
+            let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+            let mut stream = window.execute(0, context)?;
+            let output = stream.next().await.transpose();
+            assert!(matches!(output, Ok(None)), "{case}: {output:?}");
+        }
         Ok(())
     }
 

@@ -624,7 +624,10 @@ async fn window_agg_exec_reserves_window_result_columns() -> Result<()> {
     let make_table = || MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]);
     let sql = "SELECT k, sum(k) OVER (), min(k) OVER (), max(k) OVER () FROM t";
 
-    let err = run_window_with_memory_limit(make_table()?, sql, input_bytes * 2)
+    // The concatenation of a single batch shares its buffers, so the query needs 4x:
+    // the input and three results. 3.5x is only exceeded if the input stays
+    // reserved while the results are.
+    let err = run_window_with_memory_limit(make_table()?, sql, input_bytes * 7 / 2)
         .await
         .unwrap_err();
     assert_contains!(err.to_string(), "Resources exhausted");
