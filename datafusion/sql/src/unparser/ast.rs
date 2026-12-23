@@ -282,7 +282,7 @@ impl SelectBuilder {
     ///
     /// This method is primarily used to modify LEFT MARK JOIN expressions.
     /// When processing a LEFT MARK JOIN, we need to replace the placeholder expression
-    /// with the actual join condition in the selection clause.
+    /// with the actual join condition in the selection clause and in the projection.
     ///
     /// # Arguments
     ///
@@ -293,13 +293,19 @@ impl SelectBuilder {
         existing_expr: &ast::Expr,
         value: &ast::Expr,
     ) -> &mut Self {
+        let mut replace = |expr: &mut ast::Expr| {
+            if expr == existing_expr {
+                *expr = value.clone();
+            }
+            ControlFlow::<()>::Continue(())
+        };
         if let Some(selection) = &mut self.selection {
-            let _ = visit_expressions_mut(selection, |expr| {
-                if expr == existing_expr {
-                    *expr = value.clone();
-                }
-                ControlFlow::<()>::Continue(())
-            });
+            let _ = visit_expressions_mut(selection, &mut replace);
+        }
+        // The mark can also be referenced in the SELECT list, e.g.
+        // `SELECT EXISTS (...) AS seen FROM t`.
+        if let Some(projection) = &mut self.projection {
+            let _ = visit_expressions_mut(projection, &mut replace);
         }
         self
     }
