@@ -331,6 +331,13 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) reverser: Option<RowGroupReverser>,
     /// Charges the memory pool for the byte ranges fetched for the current
     /// row group, which its reader holds until it is dropped.
+    ///
+    /// The charge is an estimate based on the requested lengths. An
+    /// [`ObjectStore`] may coalesce nearby ranges into one request and return
+    /// slices of the larger buffer, which stays allocated while any slice is
+    /// alive.
+    ///
+    /// [`ObjectStore`]: object_store::ObjectStore
     pub(crate) fetch_reservation: Option<MemoryReservation>,
 }
 
@@ -489,8 +496,8 @@ impl PushDecoderStreamState {
                         // Reader exhausted: drop and fall through to per-RG
                         // boundary handling, then try_next_reader.
                         self.active_reader = None;
-                        if let Err(e) = self.charge_fetch(&[]) {
-                            return Some((Err(e), self));
+                        if let Some(reservation) = &self.fetch_reservation {
+                            reservation.free();
                         }
                         // In reverse mode, emit the row group from step 0
                         // first.
@@ -550,9 +557,12 @@ impl PushDecoderStreamState {
 
             // Step 3: drive the decoder.
             let decoder = self.decoder.as_mut().expect("decoder present");
+            let row_groups_remaining = decoder.row_groups_remaining();
             match decoder.try_next_reader() {
                 Ok(DecodeResult::NeedsData(ranges)) => {
-                    if let Err(e) = self.charge_fetch(&ranges) {
+                    let same_row_group =
+                        decoder.row_groups_remaining() == row_groups_remaining;
+                    if let Err(e) = self.charge_fetch(&ranges, same_row_group) {
                         return Some((Err(e), self));
                     }
                     // I/O, not compute.
@@ -600,24 +610,25 @@ impl PushDecoderStreamState {
         }
     }
 
-    /// Sets the fetch reservation to the bytes the decoder buffers plus
-    /// `ranges` about to be fetched.
+    /// Charges the bytes of `ranges` to the fetch reservation.
     ///
-    /// Only called while no reader is active. It resizes rather than grows,
-    /// because the decoder drops the bytes of a row group it finishes without
-    /// handing back a reader.
-    fn charge_fetch(&self, ranges: &[Range<u64>]) -> Result<()> {
+    /// A fetch for the same row group adds to the charge, because the decoder
+    /// keeps the chunks of earlier stages to build the row group's reader.
+    /// Filter columns the reader does not read stay charged until it is
+    /// dropped. A fetch for the next row group replaces the charge, because
+    /// the decoder drops the bytes of a row group it finishes without
+    /// returning a reader.
+    fn charge_fetch(&self, ranges: &[Range<u64>], same_row_group: bool) -> Result<()> {
         let Some(reservation) = &self.fetch_reservation else {
             return Ok(());
         };
-        let fetch_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        let buffered = self
-            .decoder
-            .as_ref()
-            .expect("decoder present")
-            .buffered_bytes();
-        reservation
-            .try_resize(usize::try_from(buffered + fetch_bytes).unwrap_or(usize::MAX))
+        let bytes = usize::try_from(ranges.iter().map(|r| r.end - r.start).sum::<u64>())
+            .unwrap_or(usize::MAX);
+        if same_row_group {
+            reservation.try_grow(bytes)
+        } else {
+            reservation.try_resize(bytes)
+        }
     }
 
     /// Keep `rg_plan.front()` aligned with the row group the decoder will emit
