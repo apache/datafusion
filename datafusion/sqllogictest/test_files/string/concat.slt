@@ -73,17 +73,23 @@ SELECT concat_ws(NULL, 'hello', 'world');
 NULL
 
 # every argument after a non-literal separator is NULL
+statement ok
+create table separators(sep varchar) as values (','), (NULL);
+
 query T rowsort
-SELECT concat_ws(sep, NULL, NULL) FROM (VALUES (','), (NULL)) AS t(sep);
+SELECT concat_ws(sep, NULL, NULL) FROM separators;
 ----
 (empty)
 NULL
 
 query I rowsort
-SELECT octet_length(concat_ws(arrow_cast(sep, 'Binary'), NULL)) FROM (VALUES (','), (NULL)) AS t(sep);
+SELECT octet_length(concat_ws(arrow_cast(sep, 'Binary'), NULL)) FROM separators;
 ----
 0
 NULL
+
+statement ok
+drop table separators
 
 # simplification removes every argument
 query T
