@@ -2899,6 +2899,10 @@ pub struct ParquetSourceNode {
     /// exactly ordered. Only meaningful with `reverse_row_groups`.
     #[prost(bool, tag = "6")]
     pub reverse_rows: bool,
+    /// Whether dynamic filters join the row filter that `pushdown_filters`
+    /// enables. Absent means true.
+    #[prost(bool, optional, tag = "7")]
+    pub pushdown_dynamic_filters: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CsvSourceNode {

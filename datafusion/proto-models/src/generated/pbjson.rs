@@ -18994,6 +18994,9 @@ impl serde::Serialize for ParquetSourceNode {
         if self.reverse_rows {
             len += 1;
         }
+        if self.pushdown_dynamic_filters.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.ParquetSourceNode", len)?;
         if let Some(v) = self.predicate.as_ref() {
             struct_ser.serialize_field("predicate", v)?;
@@ -19014,6 +19017,9 @@ impl serde::Serialize for ParquetSourceNode {
         }
         if self.reverse_rows {
             struct_ser.serialize_field("reverseRows", &self.reverse_rows)?;
+        }
+        if let Some(v) = self.pushdown_dynamic_filters.as_ref() {
+            struct_ser.serialize_field("pushdownDynamicFilters", v)?;
         }
         struct_ser.end()
     }
@@ -19036,6 +19042,8 @@ impl<'de> serde::Deserialize<'de> for ParquetSourceNode {
             "metadataSizeHint",
             "reverse_rows",
             "reverseRows",
+            "pushdown_dynamic_filters",
+            "pushdownDynamicFilters",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -19046,6 +19054,7 @@ impl<'de> serde::Deserialize<'de> for ParquetSourceNode {
             ReverseRowGroups,
             MetadataSizeHint,
             ReverseRows,
+            PushdownDynamicFilters,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -19073,6 +19082,7 @@ impl<'de> serde::Deserialize<'de> for ParquetSourceNode {
                             "reverseRowGroups" | "reverse_row_groups" => Ok(GeneratedField::ReverseRowGroups),
                             "metadataSizeHint" | "metadata_size_hint" => Ok(GeneratedField::MetadataSizeHint),
                             "reverseRows" | "reverse_rows" => Ok(GeneratedField::ReverseRows),
+                            "pushdownDynamicFilters" | "pushdown_dynamic_filters" => Ok(GeneratedField::PushdownDynamicFilters),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -19098,6 +19108,7 @@ impl<'de> serde::Deserialize<'de> for ParquetSourceNode {
                 let mut reverse_row_groups__ = None;
                 let mut metadata_size_hint__ = None;
                 let mut reverse_rows__ = None;
+                let mut pushdown_dynamic_filters__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Predicate => {
@@ -19138,6 +19149,12 @@ impl<'de> serde::Deserialize<'de> for ParquetSourceNode {
                             }
                             reverse_rows__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::PushdownDynamicFilters => {
+                            if pushdown_dynamic_filters__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pushdownDynamicFilters"));
+                            }
+                            pushdown_dynamic_filters__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(ParquetSourceNode {
@@ -19147,6 +19164,7 @@ impl<'de> serde::Deserialize<'de> for ParquetSourceNode {
                     reverse_row_groups: reverse_row_groups__.unwrap_or_default(),
                     metadata_size_hint: metadata_size_hint__,
                     reverse_rows: reverse_rows__.unwrap_or_default(),
+                    pushdown_dynamic_filters: pushdown_dynamic_filters__,
                 })
             }
         }
