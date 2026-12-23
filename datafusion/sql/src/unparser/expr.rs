@@ -1449,6 +1449,15 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
+            ScalarValue::FixedSizeList(_)
+            | ScalarValue::List(_)
+            | ScalarValue::LargeList(_)
+            | ScalarValue::ListView(_)
+            | ScalarValue::LargeListView(_)
+                if v.is_null() =>
+            {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
             ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::List(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(a.values()),
@@ -3585,6 +3594,33 @@ mod tests {
             .expr_to_sql(&null_struct)
             .unwrap_err();
         assert!(err.to_string().contains("Unsupported scalar"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_list_literal_to_sql() -> Result<()> {
+        let item = Arc::new(Field::new_list_field(DataType::Int32, true));
+        for data_type in [
+            DataType::List(Arc::clone(&item)),
+            DataType::LargeList(Arc::clone(&item)),
+            DataType::FixedSizeList(Arc::clone(&item), 2),
+            DataType::ListView(Arc::clone(&item)),
+            DataType::LargeListView(Arc::clone(&item)),
+        ] {
+            let null_list = ScalarValue::try_new_null(&data_type)?;
+            let ast = expr_to_sql(&Expr::Literal(null_list.clone(), None))?;
+            assert_eq!(ast.to_string(), "NULL", "{data_type}");
+
+            let array = StructArray::new(
+                Fields::from(vec![Field::new("a", data_type.clone(), true)]),
+                vec![null_list.to_array()?],
+                None,
+            );
+            let expr = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+            let ast = expr_to_sql(&expr)?;
+            assert_eq!(ast.to_string(), "{a: NULL}", "{data_type}");
+        }
 
         Ok(())
     }
