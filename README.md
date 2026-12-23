@@ -38,6 +38,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 [Website](https://datafusion.apache.org/) |
 [API Docs](https://docs.rs/datafusion/latest/datafusion/) |
+[Roadmap](https://datafusion.apache.org/contributor-guide/roadmap.html) |
 [Chat](https://discord.com/channels/885562378132000778/885562378132000781)
 
 <a href="https://datafusion.apache.org/">
@@ -100,14 +101,12 @@ It lets you start quickly from a fully working engine, and then customize those 
 
 Please see the [contributor guide] and [communication] pages for more information.
 
-We discuss our [roadmap] via GitHub issues and invite you
-to join the conversation. The current discussion is the
-[DataFusion 2026 Q3-Q4 Roadmap Discussion].
+See the [roadmap] to explore plans for the next release, request features,
+and join the current roadmap discussion.
 
 [contributor guide]: https://datafusion.apache.org/contributor-guide
 [communication]: https://datafusion.apache.org/contributor-guide/communication.html
 [roadmap]: https://datafusion.apache.org/contributor-guide/roadmap.html
-[datafusion 2026 q3-q4 roadmap discussion]: https://github.com/apache/datafusion/issues/22882
 
 ## Crate features
 
