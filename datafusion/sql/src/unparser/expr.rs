@@ -1587,7 +1587,13 @@ impl Unparser<'_> {
             ScalarValue::DurationNanosecond(None) => {
                 Ok(ast::Expr::value(ast::Value::Null))
             }
-            ScalarValue::Struct(array) if array.len() == 1 && array.is_valid(0) => {
+            // `named_struct` rejects a struct without fields and an empty field name.
+            ScalarValue::Struct(array)
+                if array.len() == 1
+                    && array.is_valid(0)
+                    && !array.fields().is_empty()
+                    && array.fields().iter().all(|f| !f.name().is_empty()) =>
+            {
                 let args = array
                     .fields()
                     .iter()
@@ -1603,7 +1609,14 @@ impl Unparser<'_> {
                     })
                     .collect::<Result<Vec<_>>>()?
                     .concat();
-                self.named_struct_to_sql(&args)
+                match self.dialect.scalar_function_to_sql_overrides(
+                    self,
+                    "named_struct",
+                    &args,
+                )? {
+                    Some(expr) => Ok(expr),
+                    None => self.named_struct_to_sql(&args),
+                }
             }
             ScalarValue::Struct(_) => not_impl_err!("Unsupported scalar: {v:?}"),
             ScalarValue::Map(_) => not_impl_err!("Unsupported scalar: {v:?}"),
@@ -3594,6 +3607,50 @@ mod tests {
             .expr_to_sql(&null_struct)
             .unwrap_err();
         assert!(err.to_string().contains("Unsupported scalar"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_literal_unsupported_by_named_struct() -> Result<()> {
+        let empty_name = StructArray::new(
+            Fields::from(vec![Field::new("", DataType::Int32, true)]),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            None,
+        );
+        for array in [StructArray::new_empty_fields(1, None), empty_name] {
+            let expr = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+            for dialect in [&DefaultDialect {} as &dyn Dialect, &PostgreSqlDialect {}] {
+                let err = Unparser::new(dialect).expr_to_sql(&expr).unwrap_err();
+                assert!(err.to_string().contains("Unsupported scalar"), "{err}");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_literal_uses_named_struct_override() -> Result<()> {
+        let dialect = DuckDBDialect::new().with_custom_scalar_overrides(vec![(
+            "named_struct",
+            Box::new(|unparser: &Unparser, args: &[Expr]| {
+                unparser
+                    .scalar_function_to_sql("struct_pack", args)
+                    .map(Some)
+            }) as ScalarFnToSqlHandler,
+        )]);
+        let array = StructArray::new(
+            Fields::from(vec![Field::new("a", DataType::Int32, true)]),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            None,
+        );
+        let literal = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+        let call = named_struct(vec![lit("a"), lit(1)]);
+
+        for expr in [call, literal] {
+            let ast = Unparser::new(&dialect).expr_to_sql(&expr)?;
+            assert_eq!(ast.to_string(), "struct_pack('a', 1)");
+        }
 
         Ok(())
     }
