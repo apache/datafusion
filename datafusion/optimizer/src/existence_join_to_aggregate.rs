@@ -612,7 +612,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a >= (<subquery>)
           Subquery:
-             SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[min(r.a)]]
                 TableScan: r
           TableScan: l
@@ -627,7 +627,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-             SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -641,7 +641,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a < (<subquery>) IS NOT TRUE
           Subquery:
-              SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -657,7 +657,7 @@ mod tests {
         insta::assert_snapshot!(optimized, @"
         Projection: l.a, l.b, l.c, l.a < (<subquery>) IS TRUE AS mark
           Subquery:
-             SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -680,7 +680,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.b = UInt32(0) AND l.a < (<subquery>)
           Subquery:
-           SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -727,7 +727,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-             SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 Filter: r.b > UInt32(5)
                   TableScan: r
@@ -743,7 +743,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-             SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 Filter: r.b IN ([UInt32(1), UInt32(2)])
                   TableScan: r
@@ -759,7 +759,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: CAST(l.a AS UInt64) < (<subquery>)
           Subquery:
-             SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(CAST(r.a AS UInt64))]]
                 TableScan: r
           TableScan: l
@@ -788,7 +788,7 @@ mod tests {
         insta::assert_snapshot!(optimized.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-           SubqueryAlias: __existence_sq_1
+            SubqueryAlias: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r projection=[a], full_filters=[CAST(r.b AS UInt64) > UInt64(5)]
           TableScan: l
