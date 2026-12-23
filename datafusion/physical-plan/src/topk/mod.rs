@@ -14,6 +14,7 @@ use arrow::{
 use datafusion_expr::{ColumnarValue, Operator};
 use std::borrow::Borrow;
 use std::mem::size_of;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
@@ -21,10 +22,17 @@ use super::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     RecordOutput,
 };
+use crate::byte_view::ReferencedBuffers;
 use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
-use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
-use arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use arrow::array::{
+    ArrayRef, GenericByteViewArray, RecordBatch, RecordBatchOptions, UInt32Array,
+    UInt64Array,
+};
+use arrow::buffer::Buffer;
+use arrow::datatypes::{
+    BinaryViewType, ByteViewType, FieldRef, Schema, SchemaRef, StringViewType,
+};
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
     HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
@@ -481,7 +489,7 @@ impl TopK {
             self.heap.insert_batch_entry(batch_entry);
 
             // conserve memory
-            self.heap.maybe_compact()?;
+            self.heap.maybe_compact(&self.reservation)?;
 
             // update memory reservation
             self.reservation.try_resize(self.size())?;
@@ -1053,8 +1061,10 @@ impl TopKHeap {
     }
 
     /// Compact this heap, rewriting all stored batches into a single
-    /// input batch
-    pub fn maybe_compact(&mut self) -> Result<()> {
+    /// input batch. `reservation` is grown for the values and views
+    /// [`compact_view_buffers`] allocates; the caller resizes it to
+    /// [`Self::size`] afterwards.
+    pub fn maybe_compact(&mut self, reservation: &MemoryReservation) -> Result<()> {
         // Don't compact if there's only one batch (compacting into itself is pointless)
         if self.store.len() <= 1 {
             return Ok(());
@@ -1076,9 +1086,12 @@ impl TopKHeap {
 
         // Note: new batch is in the same order as inner
         let (new_batch, mut topk_rows) = self.emit_with_state()?;
-        let Some(new_batch) = new_batch else {
+        let Some(mut new_batch) = new_batch else {
             return Ok(());
         };
+        if let Some(compacted) = compact_view_buffers(&new_batch, reservation)? {
+            new_batch = compacted;
+        }
 
         // clear all old entries in store (this invalidates all
         // store_ids in `inner`)
@@ -1107,6 +1120,192 @@ impl TopKHeap {
             + (self.inner.capacity() * size_of::<TopKRow>())
             + self.store.size()
             + self.owned_bytes
+    }
+}
+
+/// The values in a data buffer of a view column are copied out of it when the
+/// rows of the compacted batch use less than one in this many of its bytes:
+/// less than half, the same threshold as arrow's `BatchCoalescer` and
+/// `FilterExec`, so that the copy allocates less than half of what it frees.
+/// A copy that later compactions leave sparse is copied again, each time into
+/// less than half of the previous size.
+const VIEW_BUFFER_SPARSE_RATIO: usize = 2;
+
+/// Each compaction that copies adds a buffer to the compacted batch. Buffers
+/// smaller than this are also copied, if that reduces the number of buffers of
+/// the column, so that they do not accumulate.
+const VIEW_BUFFER_SMALL_BYTES: usize = 4096;
+
+/// Copies the values that the top-level `Utf8View` / `BinaryView` columns of
+/// `batch` reference in sparsely used data buffers into one new buffer per
+/// column, or returns `None` if nothing changes.
+///
+/// `batch` interleaves the stored batches, and `interleave_record_batch` keeps
+/// every data buffer a kept row points into, so a few rows from each input
+/// batch would keep its whole buffer. Buffers no valid view references are
+/// dropped (see [`ReferencedBuffers`]).
+///
+/// - Judged: each allocation, as the store's memory tracker charges it, by the
+///   bytes all top-level view columns of `batch` reference in any slice of it
+///   against its capacity. Bytes that views share count once per view, so a
+///   Parquet dictionary's buffer is rarely sparse.
+/// - Copied: allocations used less than half
+///   ([`VIEW_BUFFER_SPARSE_RATIO`]), in every column, so that the copy frees
+///   them. If a nested column or a column outside the store also references
+///   one, the copy (less than half of it) is made once and it stays.
+/// - Merged: buffers smaller than [`VIEW_BUFFER_SMALL_BYTES`] go into the copy
+///   of their column when that reduces its number of buffers, unless their
+///   kept bytes exceed their capacity, so values many views share are not
+///   expanded.
+/// - Reserved: the copies and the new views are reserved before they are made.
+///   If the pool refuses, nothing is copied and only the buffers no valid view
+///   references are dropped; if that is refused too, the batch is left as is.
+/// - Not handled: view arrays nested in other types, and columns whose copy
+///   would exceed `i32::MAX` bytes, the limit of one buffer (not copied).
+fn compact_view_buffers(
+    batch: &RecordBatch,
+    reservation: &MemoryReservation,
+) -> Result<Option<RecordBatch>> {
+    let mut columns: Vec<(usize, ReferencedViews)> = Vec::new();
+    for (c, column) in batch.columns().iter().enumerate() {
+        if let Some(referenced) = ReferencedViews::of(column) {
+            columns.push((c, referenced));
+        }
+    }
+    if columns.is_empty() {
+        return Ok(None);
+    }
+
+    // The capacity of each allocation and the bytes referenced in it
+    let mut allocations: HashMap<NonNull<u8>, (usize, usize)> = HashMap::new();
+    for (_, referenced) in &columns {
+        for (buffer, used) in
+            (referenced.kept().iter()).zip(referenced.referenced_bytes())
+        {
+            let allocation = allocations.entry(buffer.data_ptr()).or_insert((0, 0));
+            allocation.0 = allocation.0.max(buffer.capacity());
+            allocation.1 += used;
+        }
+    }
+    let sparse = |buffer: &Buffer| {
+        let (capacity, used) = allocations[&buffer.data_ptr()];
+        capacity > VIEW_BUFFER_SPARSE_RATIO * used
+    };
+    let is_small = |buffer: &Buffer| {
+        let (capacity, used) = allocations[&buffer.data_ptr()];
+        capacity < VIEW_BUFFER_SMALL_BYTES && used <= capacity
+    };
+
+    let mut copy_bytes = 0;
+    let mut copies: Vec<Vec<bool>> = columns
+        .iter()
+        .map(|(_, referenced)| {
+            let kept = referenced.kept();
+            let mut copy: Vec<bool> = kept.iter().map(sparse).collect();
+            let small: Vec<bool> = kept.iter().map(is_small).collect();
+            let candidates = (copy.iter().zip(&small)).filter(|(a, b)| **a || **b);
+            if candidates.count() > 1 {
+                for (copy, small) in copy.iter_mut().zip(small) {
+                    *copy |= small;
+                }
+            }
+            let bytes = referenced.copy_bytes(&copy);
+            // The copy of a column goes into one buffer, which view offsets
+            // limit (`apply_copying` would not copy)
+            if i32::try_from(bytes).is_err() {
+                return vec![];
+            }
+            copy_bytes += bytes;
+            copy
+        })
+        .collect();
+    // A rewritten column also allocates new views while `batch` still holds
+    // the old ones
+    let views = batch.num_rows() * size_of::<u128>();
+    let rewritten = (columns.iter().zip(&copies))
+        .filter(|((_, r), copy)| copy.contains(&true) || !r.is_unchanged())
+        .count();
+    if rewritten == 0 {
+        return Ok(None);
+    }
+    if reservation
+        .try_grow(copy_bytes + rewritten * views)
+        .is_err()
+    {
+        // Without the copies, only drop the buffers only null views reference
+        copies.iter_mut().for_each(Vec::clear);
+        let rewritten = columns.iter().filter(|(_, r)| !r.is_unchanged()).count();
+        if rewritten == 0 || reservation.try_grow(rewritten * views).is_err() {
+            return Ok(None);
+        }
+    }
+
+    let mut new_columns = batch.columns().to_vec();
+    for ((c, referenced), copy) in columns.into_iter().zip(copies) {
+        if copy.contains(&true) || !referenced.is_unchanged() {
+            new_columns[c] = referenced.apply_copying(&copy);
+        }
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    let compacted =
+        RecordBatch::try_new_with_options(batch.schema(), new_columns, &options)?;
+    Ok(Some(compacted))
+}
+
+/// [`ReferencedBuffers`] of a `Utf8View` or `BinaryView` column.
+enum ReferencedViews<'a> {
+    Utf8(ReferencedBuffers<'a, StringViewType>),
+    Binary(ReferencedBuffers<'a, BinaryViewType>),
+}
+
+impl<'a> ReferencedViews<'a> {
+    /// `None` if `column` is not a view column or has no data buffers.
+    fn of(column: &'a ArrayRef) -> Option<Self> {
+        fn scan<T: ByteViewType>(
+            array: &GenericByteViewArray<T>,
+        ) -> Option<ReferencedBuffers<'_, T>> {
+            (!array.data_buffers().is_empty()).then(|| ReferencedBuffers::of(array))
+        }
+        if let Some(array) = column.as_string_view_opt() {
+            scan(array).map(Self::Utf8)
+        } else {
+            scan(column.as_binary_view_opt()?).map(Self::Binary)
+        }
+    }
+
+    fn kept(&self) -> &[Buffer] {
+        match self {
+            Self::Utf8(r) => r.kept(),
+            Self::Binary(r) => r.kept(),
+        }
+    }
+
+    fn referenced_bytes(&self) -> &[usize] {
+        match self {
+            Self::Utf8(r) => r.referenced_bytes(),
+            Self::Binary(r) => r.referenced_bytes(),
+        }
+    }
+
+    fn is_unchanged(&self) -> bool {
+        match self {
+            Self::Utf8(r) => r.is_unchanged(),
+            Self::Binary(r) => r.is_unchanged(),
+        }
+    }
+
+    fn copy_bytes(&self, copy: &[bool]) -> usize {
+        match self {
+            Self::Utf8(r) => r.copy_bytes(copy),
+            Self::Binary(r) => r.copy_bytes(copy),
+        }
+    }
+
+    fn apply_copying(self, copy: &[bool]) -> ArrayRef {
+        match self {
+            Self::Utf8(r) => Arc::new(r.apply_copying(copy)),
+            Self::Binary(r) => Arc::new(r.apply_copying(copy)),
+        }
     }
 }
 
@@ -3212,14 +3411,19 @@ mod tests {
     use crate::metrics::MetricValue;
     use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
-        AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
-        StringDictionaryBuilder,
+        AsArray, BinaryViewBuilder, BooleanArray, Float64Array, Int32Array, Int64Array,
+        StringArray, StringDictionaryBuilder, StringViewArray, StringViewBuilder,
+        builder::make_view,
     };
+    use arrow::buffer::NullBuffer;
+    use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Int32Type, Int64Type, Schema, UInt64Type};
     use arrow_schema::SortOptions;
     use datafusion_common::utils::memory::RecordBatchMemoryCounter;
     use datafusion_common::{assert_batches_eq, exec_datafusion_err};
-    use datafusion_execution::memory_pool::GreedyMemoryPool;
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+    };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::{DynamicFilterTracking, expressions::col};
     use futures::TryStreamExt;
@@ -8162,5 +8366,284 @@ mod tests {
             &results
         );
         Ok(())
+    }
+
+    /// A `TopK` keeping the `k` smallest values of column `key`.
+    fn view_topk(schema: &SchemaRef, key: &str, k: usize) -> Result<TopK> {
+        let sort_expr = PhysicalSortExpr {
+            expr: col(key, schema.as_ref())?,
+            options: SortOptions::default(),
+        };
+        TopK::try_new(
+            0,
+            Arc::clone(schema),
+            vec![],
+            LexOrdering::from([sort_expr]),
+            k,
+            8192,
+            RuntimeEnvBuilder::new().build_arc()?,
+            &ExecutionPlanMetricsSet::new(),
+            make_topk_filter(),
+        )
+    }
+
+    /// A `Utf8View` array of `values`, with its long strings in data buffers
+    /// of `block` bytes, as a Parquet page decodes into one buffer.
+    fn view_strings(
+        block: u32,
+        values: impl IntoIterator<Item = Option<String>>,
+    ) -> StringViewArray {
+        let mut builder = StringViewBuilder::new().with_fixed_block_size(block);
+        builder.extend(values);
+        builder.finish()
+    }
+
+    /// Capacity of the data buffers of `Utf8View` column `c` of `batch`.
+    fn data_buffer_bytes(batch: &RecordBatch, c: usize) -> usize {
+        let buffers = batch.column(c).as_string_view().data_buffers();
+        buffers.iter().map(|buffer| buffer.capacity()).sum()
+    }
+
+    /// `interleave` keeps every view data buffer a kept row points into, so
+    /// compaction must copy the kept bytes, or a few rows from each input
+    /// batch pin its whole buffer. Covers a view sort key, NULLs and inline
+    /// strings.
+    #[tokio::test]
+    async fn test_topk_compaction_releases_view_buffers() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8View, false),
+            Field::new("a", DataType::Int32, false),
+            Field::new("s", DataType::Utf8View, true),
+        ]));
+        let k = 100;
+        let mut topk = view_topk(&schema, "key", k)?;
+        const BATCHES: i32 = 50;
+        let key = |a: i32| Some(format!("key-{a:032}"));
+        let value = |a: i32| match a % BATCHES {
+            b if b % 7 == 3 => None,
+            b if b % 5 == 2 => Some(format!("s{a}")),
+            _ => Some(format!("{a:064}")),
+        };
+        // The top `2 * BATCHES` keys are rows 0 and 1 of every batch
+        for b in 0..BATCHES {
+            let a: Vec<i32> = (0..1000).map(|i| i * BATCHES + b).collect();
+            topk.insert_batch(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(view_strings(128 * 1024, a.iter().map(|&a| key(a)))),
+                    Arc::new(Int32Array::from(a.clone())),
+                    Arc::new(view_strings(128 * 1024, a.iter().map(|&a| value(a)))),
+                ],
+            )?)?;
+        }
+
+        // At most twice 36 + 64 bytes for each kept row (a copy is kept while
+        // the rows use at least half of it), not 50 buffers of 128 KB.
+        assert_eq!(topk.heap.store.len(), 1);
+        let batch = &topk.heap.store.batches.values().next().unwrap().batch;
+        let bytes = data_buffer_bytes(batch, 0) + data_buffer_bytes(batch, 2);
+        let bound = VIEW_BUFFER_SPARSE_RATIO * 100 * k;
+        assert!(bytes <= bound, "kept rows pin {bytes} bytes");
+
+        let results: Vec<_> = topk.emit()?.try_collect().await?;
+        let results = concat_batches(&schema, &results)?;
+        let expected: StringViewArray = (0..k as i32).map(key).collect();
+        assert_eq!(results.column(0).as_string_view(), &expected);
+        let expected = Int32Array::from_iter_values(0..k as i32);
+        assert_eq!(results.column(1).as_primitive::<Int32Type>(), &expected);
+        let expected: StringViewArray = (0..k as i32).map(value).collect();
+        assert_eq!(results.column(2).as_string_view(), &expected);
+        Ok(())
+    }
+
+    /// A `Utf8View` array with one view per `(offset, len)` into `buffer`.
+    fn views_into(buffer: &Buffer, values: &[(usize, usize)]) -> ArrayRef {
+        let views = values.iter().map(|&(offset, len)| {
+            make_view(&buffer[offset..offset + len], 0, offset as u32)
+        });
+        let array = StringViewArray::try_new(views.collect(), vec![buffer.clone()], None);
+        Arc::new(array.unwrap())
+    }
+
+    /// A batch of `columns`.
+    fn batch_of(columns: Vec<ArrayRef>) -> RecordBatch {
+        let columns = columns.into_iter().enumerate();
+        let columns = columns.map(|(i, c)| (format!("c{i}"), c, true));
+        RecordBatch::try_from_iter_with_nullable(columns).unwrap()
+    }
+
+    /// Runs [`compact_view_buffers`] on `batch` with a reservation of `pool`
+    /// and checks that the values are unchanged and that the reservation grew
+    /// by the capacity of the new buffers and views. Returns the batch,
+    /// compacted or not, and whether it changed.
+    fn compact_in(batch: &RecordBatch, pool: Arc<dyn MemoryPool>) -> (RecordBatch, bool) {
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let compacted = compact_view_buffers(batch, &reservation).unwrap();
+        let changed = compacted.is_some();
+        let compacted = compacted.unwrap_or_else(|| batch.clone());
+        let mut new_bytes = 0;
+        for c in 0..batch.num_columns() {
+            assert_eq!(compacted.column(c).as_ref(), batch.column(c).as_ref());
+            if !Arc::ptr_eq(compacted.column(c), batch.column(c)) {
+                // The new views
+                new_bytes += batch.num_rows() * size_of::<u128>();
+            }
+            let old: Vec<_> = view_buffers(batch.column(c))
+                .iter()
+                .map(Buffer::as_ptr)
+                .collect();
+            let new = view_buffers(compacted.column(c));
+            new_bytes += (new.iter())
+                .filter(|buffer| !old.contains(&buffer.as_ptr()))
+                .map(Buffer::capacity)
+                .sum::<usize>();
+        }
+        assert_eq!(reservation.size(), new_bytes);
+        (compacted, changed)
+    }
+
+    fn compact(batch: &RecordBatch) -> (RecordBatch, bool) {
+        compact_in(batch, Arc::new(UnboundedMemoryPool::default()))
+    }
+
+    /// The data buffers of a view column, none for another type.
+    fn view_buffers(column: &ArrayRef) -> Vec<Buffer> {
+        match column.data_type() {
+            DataType::Utf8View => column.as_string_view().data_buffers().to_vec(),
+            DataType::BinaryView => column.as_binary_view().data_buffers().to_vec(),
+            _ => vec![],
+        }
+    }
+
+    /// Whether column `c` of `batch` references a data buffer of `source`.
+    fn keeps(batch: &RecordBatch, c: usize, source: &ArrayRef) -> bool {
+        let sources = view_buffers(source);
+        let sources: Vec<_> = sources.iter().map(Buffer::data_ptr).collect();
+        let buffers = view_buffers(batch.column(c));
+        buffers.iter().any(|b| sources.contains(&b.data_ptr()))
+    }
+
+    /// The first `rows` of `n` 64-byte strings that fill one buffer.
+    fn sparse_views(n: usize, rows: usize) -> ArrayRef {
+        let values = (0..n).map(|v| Some(format!("{v:064}")));
+        let array = view_strings(64 * n as u32, values);
+        assert_eq!(array.data_buffers().len(), 1);
+        assert_eq!(
+            array.data_buffers()[0].capacity(),
+            64 * n,
+            "the sparse/dense cases rely on a buffer of exactly 64 * n bytes"
+        );
+        Arc::new(array.slice(0, rows))
+    }
+
+    /// Values are copied out of a buffer of which the rows use less than
+    /// half, in `Utf8View` and `BinaryView` columns; denser buffers, inline
+    /// values and other types are kept as they are.
+    #[test]
+    fn test_compact_view_buffers_copies_from_sparse_buffers() {
+        // 1024 values of 64 bytes, a buffer of 64 KiB: 511 rows use less than
+        // half of it, 512 rows exactly half
+        let sparse = sparse_views(1024, 511);
+        let (compacted, changed) = compact(&batch_of(vec![Arc::clone(&sparse)]));
+        assert!(changed && !keeps(&compacted, 0, &sparse));
+        assert_eq!(data_buffer_bytes(&compacted, 0), 511 * 64);
+
+        let dense = sparse_views(1024, 512);
+        assert!(!compact(&batch_of(vec![dense])).1);
+
+        let inline: ArrayRef = Arc::new(StringViewArray::from(vec!["x"; 1024]));
+        let int: ArrayRef = Arc::new(Int32Array::from(vec![1; 1024]));
+        assert!(!compact(&batch_of(vec![inline, int])).1);
+
+        let mut builder = BinaryViewBuilder::new().with_fixed_block_size(64 * 1024);
+        for v in 0..1024u32 {
+            builder.append_value([0xff, (v % 251) as u8].repeat(32));
+        }
+        let binary: ArrayRef = Arc::new(builder.finish());
+        let (compacted, changed) = compact(&batch_of(vec![binary.slice(0, 10)]));
+        assert!(changed && !keeps(&compacted, 0, &binary));
+    }
+
+    /// An allocation is judged on the bytes all view columns reference in
+    /// it: copied out of in every column, or in none.
+    #[test]
+    fn test_compact_view_buffers_judges_allocations_across_columns() {
+        // Two slices of one allocation of 64 KiB in two columns, each sparse
+        // on its own; 2 x 256 rows of 64 bytes use exactly half of it, 2 x 255
+        // less
+        let values = (0..1024).map(|v| Some(format!("{v:064}")));
+        let full: ArrayRef = Arc::new(view_strings(64 * 1024, values));
+        let data = full.as_string_view().data_buffers()[0].clone();
+        let low = data.slice_with_length(0, 32 * 1024);
+        let high = data.slice_with_length(32 * 1024, 32 * 1024);
+        let rows: Vec<_> = (0..256).map(|v| (v * 64, 64)).collect();
+        let batch = batch_of(vec![views_into(&low, &rows), views_into(&high, &rows)]);
+        assert!(!compact(&batch).1);
+        let rows = &rows[..255];
+        let batch = batch_of(vec![views_into(&low, rows), views_into(&high, rows)]);
+        let (compacted, changed) = compact(&batch);
+        assert!(changed && !keeps(&compacted, 0, &full) && !keeps(&compacted, 1, &full));
+    }
+
+    /// Small buffers are merged into one when that reduces their number, and
+    /// not when it would only copy one buffer again. A small buffer whose
+    /// bytes many views share is not merged, since copying would expand them.
+    #[test]
+    fn test_compact_view_buffers_merges_small_buffers() {
+        let concat = |a: &ArrayRef, b: &ArrayRef| {
+            arrow::compute::concat(&[a.as_ref(), b.as_ref()]).unwrap()
+        };
+        let one = sparse_views(16, 16);
+        assert!(!compact(&batch_of(vec![Arc::clone(&one)])).1);
+
+        let sparse = sparse_views(1024, 10);
+        for other in [sparse_views(32, 32), Arc::clone(&sparse)] {
+            let (compacted, changed) = compact(&batch_of(vec![concat(&one, &other)]));
+            assert!(changed);
+            assert_eq!(view_buffers(compacted.column(0)).len(), 1);
+        }
+
+        let value = Buffer::from(b"repeated-13-b".to_vec());
+        let repeated = views_into(&value, &[(0, 13); 100]);
+        let column = concat(&repeated, &sparse);
+        let (compacted, changed) = compact(&batch_of(vec![column]));
+        assert!(
+            changed && keeps(&compacted, 0, &repeated) && !keeps(&compacted, 0, &sparse)
+        );
+    }
+
+    /// A buffer that only null views reference is dropped, also when the
+    /// pool refuses the copy, which then keeps the sparse buffers.
+    #[test]
+    fn test_compact_view_buffers_drops_null_buffers_when_pool_refuses() {
+        let sparse = sparse_views(1024, 10);
+        let other = sparse_views(1024, 10);
+        let column = arrow::compute::concat(&[sparse.as_ref(), other.as_ref()]).unwrap();
+        let s = column.as_string_view();
+        let nulls = NullBuffer::from_iter((0..20).map(|i| i < 10));
+        let column: ArrayRef = Arc::new(StringViewArray::new(
+            s.views().clone(),
+            s.data_buffers().to_vec(),
+            Some(nulls),
+        ));
+        let batch = batch_of(vec![column]);
+
+        let (compacted, changed) = compact(&batch);
+        assert!(
+            changed && !keeps(&compacted, 0, &sparse) && !keeps(&compacted, 0, &other)
+        );
+
+        // Room for the new views (320 bytes), not for the copy (640 more)
+        let refusing = Arc::new(GreedyMemoryPool::new(400));
+        let (compacted, changed) = compact_in(&batch, refusing);
+        assert!(
+            changed && keeps(&compacted, 0, &sparse) && !keeps(&compacted, 0, &other)
+        );
+        assert_eq!(view_buffers(compacted.column(0)).len(), 1);
+
+        // No room for the new views either: the batch is left as it is
+        let refusing = Arc::new(GreedyMemoryPool::new(300));
+        let (compacted, changed) = compact_in(&batch, refusing);
+        assert!(!changed && keeps(&compacted, 0, &other));
     }
 }
