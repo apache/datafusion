@@ -193,7 +193,8 @@ impl AggregateSpill {
             spill_metrics,
             Arc::clone(spill_schema),
         )
-        .with_compression_type(context.session_config().spill_compression());
+        .with_compression_type(context.session_config().spill_compression())
+        .with_spill_read_validation(context.session_config().spill_read_validation());
 
         Ok(Self {
             replay_agg,
@@ -267,7 +268,10 @@ impl AggregateSpill {
             self.spill_manager.metrics.clone(),
             schema,
         )
-        .with_compression_type(self.spill_manager.compression);
+        .with_compression_type(self.spill_manager.compression)
+        .with_spill_read_validation(
+            self.context.session_config().spill_read_validation(),
+        );
         let spill_file = spill_manager
             .spill_record_batch_iter_and_return_max_batch_memory(batches, self.label)?;
         let Some((file, max_record_batch_memory)) = spill_file else {

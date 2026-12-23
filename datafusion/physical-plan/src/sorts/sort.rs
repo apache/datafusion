@@ -1992,6 +1992,9 @@ impl ExecutionPlan for SortExec {
                     }),
                 ));
                 sorter.sort_concurrency = Arc::clone(&self.sort_concurrency);
+                sorter.spill_manager.set_spill_read_validation(
+                    context.session_config().spill_read_validation(),
+                );
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::once(async move {
