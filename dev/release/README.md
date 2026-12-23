@@ -369,11 +369,12 @@ duties should request ownership of all DataFusion crates on
 can send invitations using `cargo owner --add <github-username> <crate-name>`;
 [accept the invitations](https://crates.io/me/pending-invites) before publishing.
 
-The standard owners are `alamb`, `andygrove`, `comphead`, `mbutrovich`,
-`timsaucer`, and `xudong963`. Add other PMC members as they take on release manager
-duties rather than adding everyone up front, to limit the number of accounts
-with publish access. Keep the owner set consistent across all published DataFusion
-crates, including any additional PMC members granted publishing access.
+Add other PMC members as owners only when they take on release manager duties,
+rather than adding everyone up front, to limit the number of accounts with
+publish access. Keep the owner set consistent across all published DataFusion
+crates. Check the current owners on
+[crates.io](https://crates.io/crates/datafusion) (or via
+`cargo owner --list <crate-name>`).
 
 Download and unpack the official release tarball:
 
@@ -454,10 +455,10 @@ Caused by:
 
 `cargo publish` makes the publisher the only owner of a crate that is published
 for the first time. For each new crate identified before publishing, invite any
-missing owners from the roster above: the six standard owners and any additional
-PMC members approved for publishing access. Before inviting any additional PMC
-member, confirm their approval with the DataFusion PMC. Ownership of an existing
-crate alone does not establish approval. Use each owner's GitHub username:
+missing owners so the owner set matches the other published DataFusion crates.
+Check the current owners on crates.io (or via `cargo owner --list <crate-name>`).
+Add additional PMC members as owners only when they take on release manager
+duties. Use each owner's GitHub username:
 
 ```shell
 cargo owner --add <github-username> <new-crate-name>
