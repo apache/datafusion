@@ -787,11 +787,20 @@ impl ExternalSorter {
                 .with_elapsed_compute(elapsed_compute.clone())
                 .await?
         } else {
-            // Outside a multithreaded runtime, sort the runs one after another
-            // before merging
+            // Outside a multithreaded runtime, sort each run when the merge polls
+            // it, so a run whose output exceeds its estimate can borrow what
+            // earlier runs handed over. Runs that share their input sort before
+            // the merge starts, since its cursors take over the input's memory.
             let mut streams = Vec::with_capacity(sorts.len());
             for sort in sorts {
-                streams.push(sort.await?);
+                streams.push(if shared_input.is_some() {
+                    sort.await?
+                } else {
+                    Box::pin(RecordBatchStreamAdapter::new(
+                        Arc::clone(&self.schema),
+                        futures::stream::once(sort).try_flatten(),
+                    ))
+                });
             }
             streams
         };
