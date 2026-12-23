@@ -245,11 +245,31 @@ pub fn propagate_arithmetic(
 ) -> Result<Option<(Interval, Interval)>> {
     let inverse_op = get_inverse_op(*op)?;
     match (left_child.data_type(), right_child.data_type()) {
-        // Subtracting two dates gives a day count, which cannot recover a
-        // calendar interval. Month-end clamping also makes the date ambiguous.
-        (DataType::Date32 | DataType::Date64, DataType::Interval(_))
-        | (DataType::Interval(_), DataType::Date32 | DataType::Date64)
-            if matches!(op, Operator::Plus | Operator::Minus) =>
+        // Subtracting two dates gives an `Int64` day count (not a calendar
+        // interval), month-end clamping makes date/interval inversion
+        // ambiguous, and `Time` arithmetic wraps around midnight / lacks
+        // inverse Arrow kernels. Skip backward propagation conservatively.
+        (
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_),
+            DataType::Interval(_),
+        )
+        | (
+            DataType::Interval(_),
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_),
+        ) if matches!(op, Operator::Plus | Operator::Minus) => {
+            Ok(Some((left_child.clone(), right_child.clone())))
+        }
+        (DataType::Date32, DataType::Date32)
+        | (DataType::Date64, DataType::Date64)
+        | (DataType::Time32(_), DataType::Time32(_))
+        | (DataType::Time64(_), DataType::Time64(_))
+            if *op == Operator::Minus =>
         {
             Ok(Some((left_child.clone(), right_child.clone())))
         }

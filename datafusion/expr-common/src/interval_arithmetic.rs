@@ -838,7 +838,16 @@ impl Interval {
         let dt =
             BinaryTypeCoercer::new(&self.data_type(), &Operator::Minus, &rhs.data_type())
                 .get_result_type()?;
-        if !is_monotonic_temporal_interval_arithmetic(self, rhs) {
+        // DataFusion evaluates `Date - Date` as an `Int64` day count, whereas
+        // Arrow's `sub_checked` kernel returns a `Duration`, so endpoint
+        // subtraction produces mismatched bound types.
+        if !is_monotonic_temporal_interval_arithmetic(self, rhs)
+            || matches!(
+                (self.data_type(), rhs.data_type()),
+                (DataType::Date32, DataType::Date32)
+                    | (DataType::Date64, DataType::Date64)
+            )
+        {
             return Self::make_unbounded(&dt);
         }
 

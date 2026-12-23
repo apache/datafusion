@@ -6750,6 +6750,68 @@ DROP TABLE shj_date_lhs;
 statement ok
 DROP TABLE shj_date_rhs;
 
+# `Date - Date` evaluates to an `Int64` day count at runtime, whereas Arrow's
+# `sub_checked` returns a `Duration`. Test both same-direction (which previously
+# pruned `(2023-02-28, 2023-03-01)`) and opposite-direction (which panicked with
+# mismatched bound types `Int64 != Duration(s)`).
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, DATE '2023-03-01'), (1, DATE '2023-02-28')) AS t(k, d)
+    ORDER BY d DESC
+)
+TO 'test_files/scratch/joins/shj_date_sub_desc.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, DATE '2023-02-28'), (1, DATE '2023-03-01')) AS t(k, d)
+    ORDER BY d ASC
+)
+TO 'test_files/scratch/joins/shj_date_sub_asc.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_sub_desc (k INT, d DATE)
+STORED AS CSV WITH ORDER (d DESC)
+LOCATION 'test_files/scratch/joins/shj_date_sub_desc.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_sub_asc (k INT, d DATE)
+STORED AS CSV WITH ORDER (d ASC)
+LOCATION 'test_files/scratch/joins/shj_date_sub_asc.csv'
+OPTIONS ('format.has_header' 'true');
+
+query DD rowsort
+SELECT l.d, r.d
+FROM shj_date_sub_desc l
+JOIN shj_date_sub_desc r
+  ON l.k = r.k
+ AND l.d + INTERVAL '1 month' - r.d >= 0;
+----
+2023-02-28 2023-02-28
+2023-02-28 2023-03-01
+2023-03-01 2023-02-28
+2023-03-01 2023-03-01
+
+query DD rowsort
+SELECT l.d, r.d
+FROM shj_date_sub_desc l
+JOIN shj_date_sub_asc r
+  ON l.k = r.k
+ AND l.d + INTERVAL '1 month' - r.d >= 0;
+----
+2023-02-28 2023-02-28
+2023-02-28 2023-03-01
+2023-03-01 2023-02-28
+2023-03-01 2023-03-01
+
+statement ok
+DROP TABLE shj_date_sub_desc;
+
+statement ok
+DROP TABLE shj_date_sub_asc;
+
 statement ok
 RESET datafusion.execution.batch_size;
 
