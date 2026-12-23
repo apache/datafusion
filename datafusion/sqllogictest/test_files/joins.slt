@@ -6816,3 +6816,140 @@ DROP TABLE shj_time_rhs;
 
 statement ok
 RESET datafusion.execution.batch_size;
+
+# The solver also narrows `ts` from the sum. `Feb 28 23:00 - 1 month` is only
+# Jan 28 23:00, but Jan 30 23:00 + 1 month is Feb 28 23:00 too.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-01-31 01:00:00'),
+        (1, TIMESTAMP '2023-01-30 23:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_month_eq_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-01-30 00:00:00'),
+        (1, TIMESTAMP '2023-01-29 00:00:00'),
+        (1, TIMESTAMP '2023-01-28 00:00:00'),
+        (1, TIMESTAMP '2023-01-27 00:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_month_eq_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_eq_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_month_eq_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_eq_rhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_month_eq_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_month_eq_lhs l
+LEFT JOIN shj_month_eq_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 month' = TIMESTAMP '2023-02-28 23:00:00'
+ AND l.ts >= r.ts;
+----
+2023-01-30T23:00:00 2023-01-27T00:00:00
+2023-01-30T23:00:00 2023-01-28T00:00:00
+2023-01-30T23:00:00 2023-01-29T00:00:00
+2023-01-30T23:00:00 2023-01-30T00:00:00
+2023-01-31T01:00:00 NULL
+
+statement ok
+DROP TABLE shj_month_eq_lhs;
+
+statement ok
+DROP TABLE shj_month_eq_rhs;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# Subtracting a day and a fractional second from a second-resolution
+# timestamp can put the upper bound one second below a matching row.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-01-02T00:00:10'),
+        (1, '2023-01-02T00:00:05')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_precision_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-01-03T00:00:10'),
+        (1, '2023-01-03T00:00:10'),
+        (1, '2023-01-03T00:00:10'),
+        (1, '2023-01-03T00:00:05'),
+        (1, '2023-01-03T00:00:05'),
+        (1, '2023-01-03T00:00:05')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_precision_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_precision_lhs (k INT, ts TIMESTAMP(0))
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_precision_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_precision_rhs (k INT, ts TIMESTAMP(0))
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_precision_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_precision_lhs l
+JOIN shj_precision_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 day 500 milliseconds' <= r.ts;
+----
+2023-01-02T00:00:05 2023-01-03T00:00:05
+2023-01-02T00:00:05 2023-01-03T00:00:05
+2023-01-02T00:00:05 2023-01-03T00:00:05
+2023-01-02T00:00:05 2023-01-03T00:00:10
+2023-01-02T00:00:05 2023-01-03T00:00:10
+2023-01-02T00:00:05 2023-01-03T00:00:10
+2023-01-02T00:00:10 2023-01-03T00:00:10
+2023-01-02T00:00:10 2023-01-03T00:00:10
+2023-01-02T00:00:10 2023-01-03T00:00:10
+
+statement ok
+DROP TABLE shj_precision_lhs;
+
+statement ok
+DROP TABLE shj_precision_rhs;
+
+statement ok
+RESET datafusion.execution.batch_size;

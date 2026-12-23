@@ -1109,11 +1109,13 @@ pub fn apply_operator(op: &Operator, lhs: &Interval, rhs: &Interval) -> Result<I
 ///
 /// Non-interval arithmetic is linear (monotonic modulo overflow). For
 /// `temporal ± interval`, calendar month-end clamping, DST day transitions,
-/// 24-hour `Time` wrapping, and multi-field `Interval` lexicographical
-/// ordering can all break monotonicity, so only provably monotonic
-/// combinations are allowed:
+/// sub-unit truncation, 24-hour `Time` wrapping, and multi-field `Interval`
+/// lexicographical ordering can all break monotonicity or backward bound
+/// propagation. These cases require conservative bounds because the constraint
+/// solver also propagates bounds backwards through arithmetic:
 /// - `Timestamp` / `Date64` with a fixed (singleton) zero-month `Interval`,
-///   with zero days unless the timezone is UTC or a fixed offset
+///   with zero days unless the timezone is naive, UTC, or a fixed offset and
+///   the sub-day remainder is a whole multiple of the timestamp's unit
 /// - `Date32` with a fixed (singleton) `Interval` or an `Interval(YearMonth)`
 ///
 /// # Public Only for Internal Use:
@@ -1130,24 +1132,20 @@ pub fn is_monotonic_temporal_interval_arithmetic(lhs: &Interval, rhs: &Interval)
         _ => return true,
     };
 
-    if matches!(
-        temporal.data_type(),
-        DataType::Time32(_) | DataType::Time64(_)
-    ) {
-        return false;
-    }
-
-    let is_singleton = |i: &Interval| !i.lower.is_null() && i.lower == i.upper;
-    let interval_is_singleton = is_singleton(interval);
-    if interval_is_singleton && is_singleton(temporal) {
-        return true;
-    }
+    // One timestamp gets no shortcut: the constraint solver also runs this
+    // backwards, where `Feb 28 - 1 month` is Jan 28 and misses Jan 31.
+    let interval_is_singleton =
+        !interval.lower.is_null() && interval.lower == interval.upper;
 
     match temporal.data_type() {
         DataType::Timestamp(_, _) | DataType::Date64 => {
-            let days = match &interval.lower {
-                ScalarValue::IntervalDayTime(Some(v)) => v.days,
-                ScalarValue::IntervalMonthDayNano(Some(v)) if v.months == 0 => v.days,
+            let (days, nanos) = match &interval.lower {
+                ScalarValue::IntervalDayTime(Some(v)) => {
+                    (v.days, i64::from(v.milliseconds) * 1_000_000)
+                }
+                ScalarValue::IntervalMonthDayNano(Some(v)) if v.months == 0 => {
+                    (v.days, v.nanoseconds)
+                }
                 _ => return false,
             };
             // Days are added in local time, so a DST transition can reverse the
@@ -1158,7 +1156,16 @@ pub fn is_monotonic_temporal_interval_arithmetic(lhs: &Interval, rhs: &Interval)
                 }
                 _ => true,
             };
-            interval_is_singleton && (days == 0 || no_transitions)
+            // Arrow truncates the result to the timestamp's unit, so subtracting
+            // a finer interval from it can land below the original timestamp.
+            let unit_nanos = match temporal.data_type() {
+                DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+                DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+                DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+                _ => 1,
+            };
+            interval_is_singleton
+                && (days == 0 || (no_transitions && nanos % unit_nanos == 0))
         }
         DataType::Date32 => {
             interval_is_singleton
@@ -5901,6 +5908,7 @@ mod tests {
             (Some("America/New_York"), &hour, true),
             (Some("UTC"), &day, true),
             (Some("+05:30"), &day, true),
+            (Some("-08:00"), &day, true),
             (None, &day_time, true),
         ] {
             let ts = Interval::try_new(
@@ -5931,9 +5939,9 @@ mod tests {
             &Interval::from(months(1)),
             &interval_range
         ));
-        // A single timestamp plus a single month interval is one value.
-        let ts = ScalarValue::TimestampSecond(Some(1_675_119_600), None);
-        assert!(is_monotonic_temporal_interval_arithmetic(
+        // Feb 28 - 1 month is one value, but not the only one that maps to Feb 28.
+        let ts = ScalarValue::TimestampSecond(Some(1_677_546_000), None);
+        assert!(!is_monotonic_temporal_interval_arithmetic(
             &Interval::from(ts),
             &Interval::from(months(1))
         ));
@@ -5950,6 +5958,9 @@ mod tests {
             &dates,
             &year_months
         ));
+        // An interval column with unknown bounds is not one fixed interval.
+        let unknown = Interval::make_unbounded(&months(1).data_type())?;
+        assert!(!is_monotonic_temporal_interval_arithmetic(&dates, &unknown));
         // Singleton Time ± Interval must return unbounded rather than panicking.
         let time: Interval = ScalarValue::Time32Second(Some(86_399)).into();
         let second: Interval = ScalarValue::IntervalMonthDayNano(Some(
@@ -5961,6 +5972,47 @@ mod tests {
             time.add(&second)?,
             Interval::make_unbounded(&DataType::Time32(TimeUnit::Second))?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_timestamp_day_interval_finer_than_unit() -> Result<()> {
+        use crate::interval_arithmetic::is_monotonic_temporal_interval_arithmetic;
+        use arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+
+        let second = |v| ScalarValue::TimestampSecond(Some(v), None);
+        let milli = |v| ScalarValue::TimestampMillisecond(Some(v), None);
+        let micro = |v| ScalarValue::TimestampMicrosecond(Some(v), None);
+        let nano = |v| ScalarValue::TimestampNanosecond(Some(v), None);
+        let mdn = |days, nanos| {
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+                0, days, nanos,
+            )))
+        };
+        let day_time =
+            |days, ms| ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, ms)));
+        for (lower, upper, interval, expected) in [
+            (second(1), second(2), mdn(1, 500_000_000), false),
+            (second(1), second(2), mdn(1, 1_000_000_000), true),
+            (second(1), second(2), day_time(1, 500), false),
+            (second(1), second(2), day_time(1, 1_000), true),
+            // Without days, the solver uses an exact `Duration` instead.
+            (second(1), second(2), mdn(0, 500_000_000), true),
+            (milli(1), milli(2), mdn(1, 500_000), false),
+            (milli(1), milli(2), mdn(1, 1_000_000), true),
+            (micro(1), micro(2), mdn(1, 500), false),
+            (micro(1), micro(2), mdn(1, 1_000), true),
+            (nano(1), nano(2), mdn(1, 1), true),
+        ] {
+            let ts = Interval::try_new(lower, upper)?;
+            let interval = Interval::from(interval);
+            assert_eq!(
+                is_monotonic_temporal_interval_arithmetic(&ts, &interval),
+                expected,
+                "{} + {interval}",
+                ts.data_type()
+            );
+        }
         Ok(())
     }
 }
