@@ -2125,6 +2125,7 @@ fn round_trip_scalar_values_and_data_types() {
     let should_pass: Vec<ScalarValue> =
         vec![
             ScalarValue::Boolean(None),
+            ScalarValue::Float16(None),
             ScalarValue::Float32(None),
             ScalarValue::Float64(None),
             ScalarValue::Int8(None),
@@ -2142,6 +2143,9 @@ fn round_trip_scalar_values_and_data_types() {
             ScalarValue::Date32(None),
             ScalarValue::Boolean(Some(true)),
             ScalarValue::Boolean(Some(false)),
+            ScalarValue::new_pi(&DataType::Float16).unwrap(),
+            ScalarValue::new_negative_one(&DataType::Float16).unwrap(),
+            ScalarValue::new_infinity(&DataType::Float16).unwrap(),
             ScalarValue::Float32(Some(1.0)),
             ScalarValue::Float32(Some(f32::MAX)),
             ScalarValue::Float32(Some(f32::MIN)),

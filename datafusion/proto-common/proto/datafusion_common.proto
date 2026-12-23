@@ -285,6 +285,7 @@ message ScalarValue{
     uint32 uint16_value = 9;
     uint32 uint32_value = 10;
     uint64 uint64_value = 11;
+    float  float16_value = 48;
     float  float32_value = 12;
     double float64_value = 13;
     // Literal Date32 value always has a unit of day
