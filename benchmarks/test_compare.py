@@ -121,13 +121,43 @@ class CompareTest(unittest.TestCase):
         self.assertNotIn(" ms ", hidden)
         self.assertEqual(hidden.count("x slower"), QUERIES, hidden)
 
-    def test_ci_is_reproducible(self):
-        b = [100.0, 120.0, 90.0, 130.0, 80.0]
-        c = [200.0, 230.0, 180.0, 260.0, 170.0]
-        first = compare.bootstrap_median_ratio_ci(b, c)
-        self.assertEqual(first, compare.bootstrap_median_ratio_ci(b, c))
-        self.assertEqual(first[0], 2.0)
-        self.assertGreater(first[1], 1.0)
+    def test_ci_matches_welch_t_test(self):
+        # Reference: `scipy.stats.ttest_ind(log(c), log(b), equal_var=False)`, with
+        # the critical value for 4 degrees of freedom instead of 4.97.
+        ratio, low, high = compare.mean_ratio_ci([100.0, 104.0, 98.0], [120.0, 131.0, 118.0, 125.0])
+        self.assertAlmostEqual(ratio, 1.2262, places=4)
+        self.assertAlmostEqual(low, 1.1310, places=4)
+        self.assertAlmostEqual(high, 1.3294, places=4)
+
+    def test_a_a_false_positive_rate(self):
+        # Right-skewed noise, like real timings: a fixed cost plus a random delay.
+        # The bootstrap of the medians gave about 33%, 10% and 3% here.
+        rng = random.Random(6)
+        trials = 2000
+        for iterations in (2, 3, 5, 10):
+            false_positives = 0
+            for _ in range(trials):
+                b, c = (
+                    [100 + rng.expovariate(1 / 10) for _ in range(iterations)] for _ in range(2)
+                )
+                _, low, high = compare.mean_ratio_ci(b, c)
+                false_positives += low > 1.0 or high < 1.0
+            with self.subTest(iterations=iterations):
+                self.assertLess(false_positives / trials, 0.06)
+
+    def test_separated_samples_are_reported_at_small_n(self):
+        for base, comp in [
+            ([100.0, 101.0], [150.0, 151.5]),
+            ([100.0, 101.0, 102.0], [110.0, 111.0, 112.0]),
+        ]:
+            with self.subTest(iterations=len(base)):
+                self.assertIn("x slower", run_compare(fixed_run(base), fixed_run(comp)))
+                self.assertIn("x faster", run_compare(fixed_run(comp), fixed_run(base)))
+
+    def test_small_noisy_samples_are_not_reported(self):
+        # The samples do not overlap, but two noisy values per side prove nothing.
+        out = run_compare(fixed_run([100.0, 120.0]), fixed_run([125.0, 150.0]))
+        self.assertIn("no change", out)
 
 
 if __name__ == "__main__":

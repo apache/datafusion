@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import random
 import statistics
 from dataclasses import dataclass
 from typing import Dict, List, Any
@@ -97,31 +96,49 @@ class QueryRun:
             )
 
 
-BOOTSTRAP_RESAMPLES = 2000
-BOOTSTRAP_SEED = 42
-CONFIDENCE = 0.95
+# Two-sided 95% critical values of Student's t for 1 to 30 degrees of freedom.
+T_CRITICAL_95 = [
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+    2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+]
 
 
-def bootstrap_median_ratio_ci(
+def mean_ratio_ci(
     baseline: List[float], comparison: List[float]
 ) -> tuple[float, float, float]:
-    """Return `(ratio, low, high)` for `median(comparison) / median(baseline)`.
+    """Return `(ratio, low, high)` for the ratio of the geometric means.
 
-    `low` and `high` bound a percentile bootstrap confidence interval at
-    `CONFIDENCE`. Each resample draws both sides independently with
-    replacement. The RNG uses a fixed seed, so the output is reproducible.
+    `low` and `high` bound a 95% confidence interval from Welch's t-test on the
+    log times. Each side needs at least two values. The sides can have different
+    variances and different numbers of iterations.
+
+    A percentile bootstrap of the medians is not reliable here. With two or three
+    iterations it excludes 1.0 whenever the two samples do not overlap. Without
+    any real change, that occurs in 1/3 and 1/10 of the comparisons.
+
+    The interval covers only the variation between iterations of one process. It
+    cannot detect a machine that drifts between a baseline run and a later
+    comparison run. Use `interleave.py` for that.
     """
-    rng = random.Random(BOOTSTRAP_SEED)
-    ratios = []
-    for _ in range(BOOTSTRAP_RESAMPLES):
-        b = statistics.median(rng.choices(baseline, k=len(baseline)))
-        c = statistics.median(rng.choices(comparison, k=len(comparison)))
-        ratios.append(c / b)
-    ratios.sort()
-    tail = (1.0 - CONFIDENCE) / 2
-    low = ratios[int(tail * (BOOTSTRAP_RESAMPLES - 1))]
-    high = ratios[int((1.0 - tail) * (BOOTSTRAP_RESAMPLES - 1))]
-    ratio = statistics.median(comparison) / statistics.median(baseline)
+    log_b = [math.log(x) for x in baseline]
+    log_c = [math.log(x) for x in comparison]
+    diff = statistics.fmean(log_c) - statistics.fmean(log_b)
+    var_b = statistics.variance(log_b) / len(log_b)
+    var_c = statistics.variance(log_c) / len(log_c)
+    var = var_b + var_c
+    margin = 0.0
+    if var > 0:
+        # Welch-Satterthwaite. Rounding down, and the cap at the end of the table,
+        # both make the interval wider.
+        df = var**2 / (var_b**2 / (len(log_b) - 1) + var_c**2 / (len(log_c) - 1))
+        df = min(max(int(df), 1), len(T_CRITICAL_95))
+        margin = T_CRITICAL_95[df - 1] * math.sqrt(var)
+    # `exp` and `log` turn 105 / 100 into 1.0500000000000003, which is outside an
+    # inclusive 5% band.
+    ratio, low, high = (
+        round(math.exp(x), 12) for x in (diff, diff - margin, diff + margin)
+    )
     return ratio, low, high
 
 
@@ -140,7 +157,7 @@ def classify_change(
     """Return `(ratio, ci, significant)` for one query.
 
     With at least two iterations on each side, `ratio` is the ratio of the
-    medians. The change is significant only when the bootstrap CI excludes
+    geometric means. The change is significant only when the 95% CI excludes
     1.0 and `ratio` lies outside `noise_threshold`. With fewer iterations,
     no CI exists. The verdict then uses `comparison_value / baseline_value`
     and the threshold alone.
@@ -150,7 +167,7 @@ def classify_change(
     if len(b) < 2 or len(c) < 2:
         ratio = comparison_value / baseline_value
         return ratio, None, not within_noise(ratio, noise_threshold)
-    ratio, low, high = bootstrap_median_ratio_ci(b, c)
+    ratio, low, high = mean_ratio_ci(b, c)
     excludes_one = low > 1.0 or high < 1.0
     return ratio, (low, high), excludes_one and not within_noise(ratio, noise_threshold)
 
@@ -216,9 +233,7 @@ def compare(
         table.add_column(comparison_header, justify="right", style="dim", no_wrap=True)
     table.add_column("Change", justify="right", style="dim", no_wrap=True)
     if show_ci:
-        table.add_column(
-            f"{CONFIDENCE:.0%} CI (median ratio)", justify="right", style="dim", no_wrap=True
-        )
+        table.add_column("95% CI (mean ratio)", justify="right", style="dim", no_wrap=True)
 
     faster_count = 0
     slower_count = 0
@@ -322,8 +337,10 @@ def main() -> None:
         "--noise-threshold",
         type=float,
         default=0.05,
-        help="Minimum relative change to report (+/- 5%%). A change must also "
-        "have a bootstrap confidence interval that excludes 1.0.",
+        help="Minimum relative change to report (default: 0.05, which is +/- 5%%). "
+        "If both sides have at least two iterations of a query, a change must also "
+        "have a 95%% confidence interval that excludes 1.0. If either side has one "
+        "iteration, no interval exists and this threshold alone decides.",
     )
     compare_parser.add_argument(
         "--detailed",
@@ -336,8 +353,8 @@ def main() -> None:
         "--show-ci",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Show a column with the bootstrap confidence interval of the median ratio. "
-        "Use --no-show-ci to hide it.",
+        help="Show a column with the 95%% confidence interval of the ratio of geometric "
+        "means, or n/a if either side has one iteration. Use --no-show-ci to hide it.",
     )
 
     compare_parser.add_argument(
