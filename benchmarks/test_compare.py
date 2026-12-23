@@ -7,7 +7,10 @@
 import contextlib
 import io
 import json
+import os
 import random
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,7 +59,9 @@ def fixed_run(elapsed: list, success: bool = True) -> dict:
     return run
 
 
-def run_compare(baseline: dict, comparison: dict, **kwargs) -> str:
+@contextlib.contextmanager
+def result_files(baseline: dict, comparison: dict):
+    """Write both runs to disk. Yield the paths, in directories `base` and `comp`."""
     with tempfile.TemporaryDirectory() as tmp:
         paths = []
         for name, data in [("base", baseline), ("comp", comparison)]:
@@ -64,10 +69,25 @@ def run_compare(baseline: dict, comparison: dict, **kwargs) -> str:
             path.parent.mkdir()
             path.write_text(json.dumps(data))
             paths.append(path)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            compare.compare(paths[0], paths[1], 0.05, False, **kwargs)
-        return out.getvalue()
+        yield paths
+
+
+def run_compare(baseline: dict, comparison: dict, **kwargs) -> str:
+    out = io.StringIO()
+    with result_files(baseline, comparison) as paths, contextlib.redirect_stdout(out):
+        compare.compare(*paths, 0.05, False, **kwargs)
+    return out.getvalue()
+
+
+def run_cli(baseline: dict, comparison: dict, *args: str) -> str:
+    with result_files(baseline, comparison) as paths:
+        return subprocess.run(
+            [sys.executable, compare.__file__, *map(str, paths), *args],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        ).stdout
 
 
 class CompareTest(unittest.TestCase):
@@ -155,6 +175,25 @@ class CompareTest(unittest.TestCase):
         self.assertIn(" ms ", shown)
         self.assertNotIn(" ms ", hidden)
         self.assertEqual(hidden.count("x slower"), QUERIES, hidden)
+
+    def test_cli_hides_both_column_groups(self):
+        rng = random.Random(7)
+        base, comp = noisy_run(rng, 1.0), noisy_run(rng, 2.0)
+        queries, summary = run_cli(base, comp).split("┃ Benchmark Summary")
+        compact_queries, compact_summary = run_cli(
+            base, comp, "--no-show-times", "--no-show-ci"
+        ).split("┃ Benchmark Summary")
+
+        def header(table: str) -> list:
+            line = next(line for line in table.splitlines() if "Query" in line)
+            return [cell.strip() for cell in line.strip("┃").split("┃")]
+
+        self.assertEqual(
+            header(queries), ["Query", "base", "comp", "Change", "95% CI (mean ratio)"]
+        )
+        self.assertEqual(header(compact_queries), ["Query", "Change"])
+        self.assertEqual(compact_queries.count("x slower"), QUERIES, compact_queries)
+        self.assertEqual(compact_summary, summary)
 
     def test_ci_matches_welch_t_test(self):
         # Reference: `scipy.stats.ttest_ind(log(c), log(b), equal_var=False)`, with
