@@ -1148,9 +1148,7 @@ mod tests {
         let schema = decimal_cast_schema();
         let column_expr = col("price", &schema).unwrap();
 
-        // Safe TRY_CAST with the literal on the left: Decimal128(15, 2) fits
-        // Int64, so 173665 < TRY_CAST(price AS BIGINT) rewrites to the bucket
-        // upper bound with the swapped operator.
+        // Decimal128(15, 2) fits Int64.
         let try_cast_expr: Arc<dyn PhysicalExpr> =
             Arc::new(TryCastExpr::new(Arc::clone(&column_expr), DataType::Int64));
         let binary_expr = Arc::new(BinaryExpr::new(

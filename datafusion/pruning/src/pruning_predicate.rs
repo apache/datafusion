@@ -6004,8 +6004,6 @@ mod tests {
                 2,
             ),
         );
-        // Containers 0 and 1 can hold an integer 173665, container 2 starts
-        // above the bucket and container 3 ends below it; missing stats keep.
         let expected = [true, true, false, false, true];
 
         prune_with_expr(

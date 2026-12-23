@@ -253,15 +253,12 @@ fn wrap_dictionary_scalar(source_type: &DataType, scalar: ScalarValue) -> Scalar
     }
 }
 
-/// Computes the source-domain bucket that truncates toward zero to an integer
-/// literal for a `Decimal128` source with positive scale and a signed integer
-/// target.
+/// Casting `DECIMAL(5, 2)` to `INT` truncates toward zero:
+/// ` 1 → [ 1.00,  2.00)`, ` 0 → [-0.99,  1.00)`, and
+/// `-1 → [-1.99, -0.99)`.
 ///
-/// Returns `None` unless every value in the source decimal domain has a
-/// truncated result inside the target integer range, so the cast cannot error
-/// (`CAST`) or produce `NULL` (`TRY_CAST`) for a source value the rewritten
-/// predicate would compare as a Boolean. One level of source dictionary is
-/// unwrapped and its key type is kept on both bounds.
+/// The entire source domain must fit after truncation, or the rewrite could
+/// hide CAST errors or TRY_CAST nulls.
 fn decimal_to_integer_range_preimage(
     source_type: &DataType,
     target_type: &DataType,
@@ -307,8 +304,6 @@ fn decimal_to_integer_range_preimage(
     Interval::try_new(bound(lower), bound(upper)).ok()
 }
 
-/// Returns the inclusive value range of a signed integer type, or `None` for
-/// any other type.
 fn signed_integer_type_bounds(int_type: &DataType) -> Option<(i128, i128)> {
     let bounds: (i128, i128) = match int_type {
         DataType::Int8 => (i8::MIN.into(), i8::MAX.into()),
@@ -320,8 +315,6 @@ fn signed_integer_type_bounds(int_type: &DataType) -> Option<(i128, i128)> {
     Some(bounds)
 }
 
-/// Returns the value of a non-null integer literal, or `None` for any other
-/// literal.
 fn integer_literal_value(lit_value: &ScalarValue) -> Option<i128> {
     match lit_value {
         ScalarValue::Int8(Some(value)) => Some(i128::from(*value)),
@@ -336,8 +329,6 @@ fn integer_literal_value(lit_value: &ScalarValue) -> Option<i128> {
     }
 }
 
-/// Returns the inclusive range of raw (`i128`) values that a `Decimal128` of
-/// `precision` can store.
 fn decimal128_value_bounds(precision: u8) -> Option<(i128, i128)> {
     let min = *MIN_DECIMAL128_FOR_EACH_PRECISION.get(precision as usize)?;
     let max = *MAX_DECIMAL128_FOR_EACH_PRECISION.get(precision as usize)?;
@@ -3095,8 +3086,7 @@ mod tests {
             Operator::Eq,
             &ScalarValue::Int64(Some(10)),
         );
-        // decimal → int is not an exact rewrite: it is a many-to-one cast with
-        // its own truncation range preimage.
+        // decimal → int
         assert_decimal_to_integer_range(
             &DataType::Decimal128(18, 2),
             &DataType::Int64,
@@ -3277,8 +3267,7 @@ mod tests {
         }
 
         // The scale-only rule still rejects reduced or negative target scales,
-        // nonaligned literals and a Decimal256 target; decimal → integer is a
-        // range preimage instead of an exact one.
+        // nonaligned literals and a Decimal256 target.
         assert_preimage_none(
             &DataType::Decimal128(38, 1),
             &DataType::Decimal128(38, 0),
@@ -3614,7 +3603,6 @@ mod tests {
             );
         }
 
-        // The exact preimage path must not rewrite a decimal-to-integer cast.
         assert_eq!(
             exact_preimage_cast(
                 &source_type,
@@ -3725,7 +3713,6 @@ mod tests {
             }
         }
 
-        // NULL, non-integer and decimal literals keep the cast.
         for literal in [
             ScalarValue::Int64(None),
             ScalarValue::Decimal128(Some(12300), 15, 2),
@@ -3739,8 +3726,6 @@ mod tests {
                 &literal,
             );
         }
-        // Scale <= 0, non-Decimal128 sources, and unsigned or non-integer
-        // targets are out of scope.
         for scale in [0_i8, -2] {
             assert_preimage_none(
                 &DataType::Decimal128(15, scale),
@@ -3842,8 +3827,6 @@ mod tests {
         );
     }
 
-    /// Asserts the `Range` preimage of a decimal-to-integer cast comparison,
-    /// with `expected` as raw `i128` bounds at the source precision and scale.
     fn assert_decimal_to_integer_range(
         source_type: &DataType,
         target_type: &DataType,

@@ -1584,14 +1584,6 @@ WHERE CAST(d64 AS TIMESTAMP(9)) > TIMESTAMP '1970-01-01 00:00:00';
 statement ok
 DROP TABLE cast_preimage_date_overflow;
 
-# ------------------------------------------------------------------------
-# Decimal -> signed integer cast predicates as source-domain ranges.
-#
-# Casting DECIMAL(15, 2) to BIGINT truncates toward zero, so an integer
-# literal matches a bucket of source values. Rewrites are only applied when
-# the full decimal domain fits the target, keeping CAST errors and TRY_CAST
-# NULL semantics for overflowing values.
-# ------------------------------------------------------------------------
 statement ok
 create table decimal_cast_preimage (k int, price decimal(15, 2)) as values
   (1, 173664.94),
@@ -1603,7 +1595,6 @@ create table decimal_cast_preimage (k int, price decimal(15, 2)) as values
   (7, 205623.50),
   (8, 193846.25);
 
-# Positive bucket [173665.00, 173666.00).
 query TT
 explain select k from decimal_cast_preimage where CAST(price AS BIGINT) = 173665;
 ----
@@ -1623,7 +1614,6 @@ select k from decimal_cast_preimage where CAST(price AS BIGINT) = 173665 order b
 4
 5
 
-# Ordered literal on the left swaps to > and maps to the upper bound.
 query TT
 explain select k from decimal_cast_preimage where 173665 < CAST(price AS BIGINT);
 ----
@@ -1642,7 +1632,6 @@ select k from decimal_cast_preimage where 173665 < CAST(price AS BIGINT) order b
 7
 8
 
-# A bucket outside the decimal domain keeps the CAST.
 query TT
 explain select k from decimal_cast_preimage where CAST(price AS BIGINT) = 99999999999999;
 ----
@@ -1657,7 +1646,6 @@ physical_plan
 statement ok
 drop table decimal_cast_preimage;
 
-# Signed buckets, including the half-open boundary values.
 statement ok
 create table decimal_cast_preimage_signed (k int, price decimal(15, 2)) as values
   (1, -1.99),
@@ -1667,7 +1655,6 @@ create table decimal_cast_preimage_signed (k int, price decimal(15, 2)) as value
   (5, 1.00),
   (6, NULL);
 
-# Zero bucket [-0.99, 1.00).
 query TT
 explain select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = 0;
 ----
@@ -1686,7 +1673,6 @@ select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = 0 order
 3
 4
 
-# Negative bucket [-1.99, -0.99).
 query TT
 explain select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = -1;
 ----
@@ -1703,7 +1689,6 @@ select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = -1 orde
 ----
 1
 
-# NULL is distinct from 0 and is not part of the zero bucket.
 query IBB
 select k,
   CAST(price AS BIGINT) IS DISTINCT FROM 0,
