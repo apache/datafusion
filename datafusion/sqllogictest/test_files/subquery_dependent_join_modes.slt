@@ -57,13 +57,34 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
 ----
 1
 
-# With `exclusive`, the existing rules leave every subquery in the plan.
+# With `exclusive`, the existing rules leave every subquery to
+# DecorrelateDependentJoins. A subquery that it declines stays in the plan.
 
 statement ok
 SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
 
-query error Physical plan does not support logical expression Exists
+query I rowsort
 SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+# DecorrelateDependentJoins declines this subquery in the first optimizer
+# pass, and with `after_existing`, DecorrelatePredicateSubquery still
+# decorrelates it in the second.
+
+statement ok
+CREATE TABLE v(c INT, d INT) AS VALUES (1, 1), (2, 3);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
+----
+1
+
+statement ok
+DROP TABLE v;
 
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
