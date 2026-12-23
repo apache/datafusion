@@ -201,48 +201,50 @@ impl RowGroupPruner {
         }
     }
 
-    /// Returns `true` when the statistics for `row_group_indices` prove that
-    /// every requested row group can be skipped under the current value of
-    /// the dynamic predicate.
+    /// Refresh the cached `PruningPredicate` on the first call and whenever a
+    /// watched dynamic filter has advanced since the last check.
     ///
-    /// On any error (predicate construction, statistics evaluation) the
-    /// pruner conservatively returns `false` and logs the failure, so a
-    /// flaky pruning path never silently drops data.
-    pub(crate) fn should_prune(&mut self, row_group_indices: &[usize]) -> bool {
-        if row_group_indices.is_empty() {
-            return false;
-        }
-
-        // Refresh the cached `PruningPredicate` on the first call and
-        // whenever a watched dynamic filter has advanced since we last
-        // looked. `changed()` is a single atomic load per still-incomplete
-        // filter — no tree walk on every check.
+    /// Returns `true` when the predicate was just initialized or rebuilt, and
+    /// `false` when nothing changed (`changed()` is a single atomic load per
+    /// still-incomplete filter — no tree walk).
+    fn refresh_predicate(&mut self) -> bool {
         let dynamic_changed = self
             .tracking
             .watcher()
             .is_some_and(|tracker| tracker.changed());
-        let file_metadata = self.parquet_metadata.file_metadata();
-        if self.needs_initial_build || dynamic_changed {
-            self.pruning_predicate = match ParquetPruningPredicate::try_new(
-                Arc::clone(&self.predicate),
-                &self.arrow_schema,
-                &file_metadata.schema_descr_ptr(),
-                self.max_in_list_size,
-            ) {
-                Ok(pp) => pp.map(Arc::new),
-                Err(e) => {
-                    debug!("Could not create pruning predicate for: {e}");
-                    self.predicate_creation_errors.add(1);
-                    None
-                }
-            };
-            self.needs_initial_build = false;
-        }
-
-        let Some(pp) = self.pruning_predicate.as_ref() else {
+        if !self.needs_initial_build && !dynamic_changed {
             return false;
+        }
+        let file_metadata = self.parquet_metadata.file_metadata();
+        self.pruning_predicate = match ParquetPruningPredicate::try_new(
+            Arc::clone(&self.predicate),
+            &self.arrow_schema,
+            &file_metadata.schema_descr_ptr(),
+            self.max_in_list_size,
+        ) {
+            Ok(pp) => pp.map(Arc::new),
+            Err(e) => {
+                debug!("Could not create pruning predicate for: {e}");
+                self.predicate_creation_errors.add(1);
+                None
+            }
         };
+        self.needs_initial_build = false;
+        true
+    }
 
+    /// Evaluates the cached pruning predicate once against all
+    /// `row_group_indices`, returning `Some(keep_mask)` where `false` marks a
+    /// row group proven not to contain matching rows.
+    ///
+    /// Returns `None` when no pruning predicate is available, the input is
+    /// empty, or evaluation fails (conservatively keeping every row group).
+    fn evaluate_keep_mask(&self, row_group_indices: &[usize]) -> Option<Vec<bool>> {
+        if row_group_indices.is_empty() {
+            return None;
+        }
+        let pp = self.pruning_predicate.as_ref()?;
+        let file_metadata = self.parquet_metadata.file_metadata();
         let row_group_metadatas = row_group_indices
             .iter()
             .map(|&i| self.parquet_metadata.row_group(i))
@@ -252,16 +254,13 @@ impl RowGroupPruner {
             column_orders: file_metadata.column_orders().map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
-            missing_null_counts_as_zero: missing_null_counts_are_zero(
-                self.parquet_metadata.file_metadata(),
-            ),
+            missing_null_counts_as_zero: missing_null_counts_are_zero(file_metadata),
         };
 
         match pp.predicate().prune(&stats) {
             // `prune` returns `false` per container that the predicate proves
-            // cannot contain matching rows. We can skip the run only when
-            // every requested row group is in that state.
-            Ok(values) => values.iter().all(|&keep| !keep),
+            // cannot contain matching rows.
+            Ok(values) => Some(values),
             Err(e) => {
                 // The predicate was already built successfully (we hold `pp`);
                 // this failure is in *evaluating* it against the row-group
@@ -271,9 +270,45 @@ impl RowGroupPruner {
                     "Ignoring error evaluating runtime row-group pruning predicate: {e}"
                 );
                 self.predicate_evaluation_errors.add(1);
-                false
+                None
             }
         }
+    }
+
+    /// Refreshes the predicate if a dynamic filter changed (or on the initial
+    /// call) and evaluates all indices returned by `rg_indices` in a single
+    /// batched call.
+    ///
+    /// When the predicate is unchanged, `rg_indices` is not invoked and `None`
+    /// is returned immediately with zero allocations.
+    pub(crate) fn prune_mask_if_changed(
+        &mut self,
+        rg_indices: impl FnOnce() -> Vec<usize>,
+    ) -> Option<Vec<bool>> {
+        if !self.refresh_predicate() {
+            return None;
+        }
+        self.pruning_predicate.as_ref()?;
+        let indices = rg_indices();
+        self.evaluate_keep_mask(&indices)
+    }
+
+    /// Returns `true` when the statistics for `row_group_indices` prove that
+    /// every requested row group can be skipped under the current value of
+    /// the dynamic predicate.
+    ///
+    /// On any error (predicate construction, statistics evaluation) the
+    /// pruner conservatively returns `false` and logs the failure, so a
+    /// flaky pruning path never silently drops data.
+    #[cfg(test)]
+    pub(crate) fn should_prune(&mut self, row_group_indices: &[usize]) -> bool {
+        if row_group_indices.is_empty() {
+            return false;
+        }
+
+        self.refresh_predicate();
+        self.evaluate_keep_mask(row_group_indices)
+            .is_some_and(|values| values.iter().all(|&keep| !keep))
     }
 }
 
@@ -651,6 +686,42 @@ impl PushDecoderStreamState {
         )
     }
 
+    /// Apply a per-row-group `keep_mask` (from a single batched prune call) to
+    /// `rg_plan`, dropping entries marked `false`, updating pruned count and
+    /// crediting their bytes. Kept free-standing for unit testing.
+    fn apply_prune_mask(
+        rg_plan: &mut VecDeque<RgPlanEntry>,
+        keep_mask: &[bool],
+        row_groups_pruned_dynamic: &Count,
+        byte_progress: &mut ByteProgress,
+    ) -> usize {
+        if keep_mask.len() != rg_plan.len() {
+            debug_assert_eq!(
+                keep_mask.len(),
+                rg_plan.len(),
+                "keep_mask length must match rg_plan length"
+            );
+            return 0;
+        }
+        if keep_mask.iter().all(|&keep| keep) {
+            return 0;
+        }
+        let mut pruned_count = 0usize;
+        let mut kept = VecDeque::with_capacity(rg_plan.len());
+        for (entry, &keep) in rg_plan.drain(..).zip(keep_mask.iter()) {
+            if keep {
+                kept.push_back(entry);
+            } else {
+                pruned_count += 1;
+                // The scan is done with this row group's bytes.
+                byte_progress.credit(entry.bytes);
+            }
+        }
+        row_groups_pruned_dynamic.add(pruned_count);
+        *rg_plan = kept;
+        pruned_count
+    }
+
     /// Drop every `rg_plan` entry the dynamic pruner proves cannot contribute,
     /// returning how many were pruned. The single decoder rebuild that acts on
     /// the survivors is left to the caller (at most one rebuild per boundary).
@@ -658,20 +729,18 @@ impl PushDecoderStreamState {
         let Some(pruner) = self.row_group_pruner.as_mut() else {
             return 0;
         };
-        let mut pruned_count = 0usize;
-        let mut kept = VecDeque::with_capacity(self.rg_plan.len());
-        while let Some(entry) = self.rg_plan.pop_front() {
-            if pruner.should_prune(&[entry.rg_index]) {
-                pruned_count += 1;
-                self.row_groups_pruned_dynamic.add(1);
-                // The scan is done with this row group's bytes.
-                self.byte_progress.credit(entry.bytes);
-            } else {
-                kept.push_back(entry);
-            }
-        }
-        self.rg_plan = kept;
-        pruned_count
+        let rg_plan = &mut self.rg_plan;
+        let Some(keep_mask) =
+            pruner.prune_mask_if_changed(|| rg_plan.iter().map(|e| e.rg_index).collect())
+        else {
+            return 0;
+        };
+        Self::apply_prune_mask(
+            rg_plan,
+            &keep_mask,
+            &self.row_groups_pruned_dynamic,
+            &mut self.byte_progress,
+        )
     }
 
     /// At a row-group boundary, rebuild the decoder so it reads only the
@@ -1090,5 +1159,127 @@ mod tests {
             err.to_string().contains("diverged"),
             "expected a divergence internal error, got: {err}",
         );
+    }
+
+    #[test]
+    fn prune_mask_if_changed_skips_unchanged_boundaries_and_batches_updates() {
+        let (meta, schema) = build_three_rg_file();
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("v", 0))],
+            gt_predicate(500),
+        ));
+        let (creation, evaluation) = pruner_error_counters();
+        let mut pruner = RowGroupPruner::new(
+            Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>,
+            Arc::clone(&schema),
+            Arc::clone(&meta),
+            creation,
+            evaluation,
+            MAX_IN_LIST_SIZE,
+        );
+
+        // Initial build evaluates all row groups in a single batch.
+        let mut called = false;
+        let mask = pruner.prune_mask_if_changed(|| {
+            called = true;
+            vec![0, 1, 2]
+        });
+        assert!(called);
+        assert_eq!(mask, Some(vec![true, true, true]));
+
+        // Unchanged dynamic filter: must return None without even calling the closure.
+        let mut called = false;
+        let mask = pruner.prune_mask_if_changed(|| {
+            called = true;
+            vec![0, 1, 2]
+        });
+        assert!(!called, "unchanged boundary must not collect rg indices");
+        assert_eq!(mask, None);
+
+        // Tighten threshold to 2500: single batched evaluation prunes RG0 and RG1.
+        dynamic
+            .update(gt_predicate(2500))
+            .expect("update threshold");
+        let mut called = false;
+        let mask = pruner.prune_mask_if_changed(|| {
+            called = true;
+            vec![0, 1, 2]
+        });
+        assert!(called);
+        assert_eq!(mask, Some(vec![false, false, true]));
+
+        // Unchanged again after the update.
+        let mut called = false;
+        let mask = pruner.prune_mask_if_changed(|| {
+            called = true;
+            vec![2]
+        });
+        assert!(
+            !called,
+            "unchanged boundary after update must not re-evaluate"
+        );
+        assert_eq!(mask, None);
+    }
+
+    #[test]
+    fn prune_mask_if_changed_handles_unanalyzable_predicate_conservatively() {
+        let (meta, schema) = build_three_rg_file();
+        let (creation, evaluation) = pruner_error_counters();
+        let mut pruner = RowGroupPruner::new(
+            lit(true) as Arc<dyn PhysicalExpr>,
+            Arc::clone(&schema),
+            Arc::clone(&meta),
+            creation,
+            evaluation,
+            MAX_IN_LIST_SIZE,
+        );
+
+        let mut called = false;
+        assert_eq!(
+            pruner.prune_mask_if_changed(|| {
+                called = true;
+                vec![0, 1, 2]
+            }),
+            None
+        );
+        assert!(
+            !called,
+            "no predicate built means no index collection needed"
+        );
+
+        // Subsequent unchanged calls also skip.
+        assert_eq!(
+            pruner.prune_mask_if_changed(|| {
+                called = true;
+                vec![0, 1, 2]
+            }),
+            None
+        );
+        assert!(!called);
+    }
+
+    #[test]
+    fn apply_prune_mask_drops_disqualified_entries_and_credits_bytes() {
+        let mut plan = rg_plan([0usize, 1, 2]);
+        let pruned_metric = Count::new();
+        let bytes_processed = Count::new();
+        let mut byte_progress = ByteProgress::new(600, Count::clone(&bytes_processed));
+
+        let pruned_count = PushDecoderStreamState::apply_prune_mask(
+            &mut plan,
+            &[false, true, false],
+            &pruned_metric,
+            &mut byte_progress,
+        );
+
+        assert_eq!(pruned_count, 2);
+        assert_eq!(pruned_metric.value(), 2);
+        assert_eq!(
+            plan.iter().map(|e| e.rg_index).collect::<Vec<_>>(),
+            vec![1],
+            "only surviving row groups should remain in order",
+        );
+        // RG0 = 100 bytes, RG2 = 300 bytes -> 400 bytes credited.
+        assert_eq!(bytes_processed.value(), 400);
     }
 }
