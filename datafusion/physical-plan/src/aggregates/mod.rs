@@ -2682,9 +2682,19 @@ fn encode_aggregate_expr(
             aggr_expr.order_bys(),
             &ctx.expr_ctx(),
         )?;
-    let name = aggr_expr.fun().name().to_string();
-    // The context already applies `(!buf.is_empty()).then_some(buf)`.
-    let fun_definition = ctx.encode_udaf(aggr_expr.fun())?;
+    let (aggregate_function, fun_definition) =
+        match ctx.encode_udaf_definition(aggr_expr.fun())? {
+            crate::proto::EncodedFunction::ByName(fun_definition) => (
+                protobuf::physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(
+                    aggr_expr.fun().name().to_string(),
+                ),
+                fun_definition,
+            ),
+            crate::proto::EncodedFunction::Extension(ext) => (
+                protobuf::physical_aggregate_expr_node::AggregateFunction::Extension(ext),
+                None,
+            ),
+        };
     let human_display = match (aggr_expr.human_display(), aggr_expr.human_display_alias())
     {
         (Some(display), Some(alias)) => encode_human_display_alias(display, alias),
@@ -2696,9 +2706,7 @@ fn encode_aggregate_expr(
         expr_id: None,
         expr_type: Some(protobuf::physical_expr_node::ExprType::AggregateExpr(
             protobuf::PhysicalAggregateExprNode {
-                aggregate_function: Some(
-                    protobuf::physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(name),
-                ),
+                aggregate_function: Some(aggregate_function),
                 expr,
                 ordering_req,
                 distinct: aggr_expr.is_distinct(),
@@ -2844,17 +2852,31 @@ impl AggregateExec {
                         &aggregate.ordering_req,
                         &ctx.expr_ctx(input_schema.as_ref()),
                     )?;
-                let Some(AggregateFunction::UserDefinedAggrFunction(udaf_name)) =
-                    aggregate.aggregate_function.as_ref()
-                else {
-                    return internal_err!(
-                        "Invalid AggregateExpr, missing aggregate_function"
-                    );
+                let udaf = match (
+                    aggregate.aggregate_function.as_ref(),
+                    aggregate.fun_definition.as_deref(),
+                ) {
+                    (Some(AggregateFunction::Extension(ext)), None) => {
+                        datafusion_execution::proto::FunctionDecodeCtx::new(
+                            ctx.task_ctx(),
+                        )
+                        .decode_aggregate_udf(&ext.name, &ext.payload)?
+                    }
+                    (Some(AggregateFunction::Extension(ext)), Some(_)) => {
+                        return internal_err!(
+                            "PhysicalAggregateExprNode carries both extension '{}' and legacy fun_definition",
+                            ext.name
+                        );
+                    }
+                    (Some(AggregateFunction::UserDefinedAggrFunction(udaf_name)), payload) => {
+                        ctx.decode_udaf(udaf_name, payload)?
+                    }
+                    (None, _) => {
+                        return internal_err!(
+                            "Invalid AggregateExpr, missing aggregate_function"
+                        );
+                    }
                 };
-                // The context owns the payload-to-codec and
-                // registry-to-codec fallback order.
-                let udaf =
-                    ctx.decode_udaf(udaf_name, aggregate.fun_definition.as_deref())?;
                 let (human_display, human_display_alias) =
                     split_human_display_alias(&aggregate.human_display, name);
                 let builder = AggregateExprBuilder::new(udaf, args)
