@@ -3,8 +3,9 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Rewriting the data buffer list of `Utf8View` / `BinaryView` arrays without
-//! copying bytes, shared by spilling, `BoundedWindowAggExec`, hash join `IN`
-//! list pushdown and the hash join build.
+//! copying bytes, or copying only the values of chosen buffers, shared by
+//! spilling, `BoundedWindowAggExec`, hash join `IN` list pushdown, the hash
+//! join build and `TopK`.
 
 use std::sync::Arc;
 
@@ -22,23 +23,37 @@ pub(crate) struct ReferencedBuffers<'a, T: ByteViewType> {
     array: &'a GenericByteViewArray<T>,
     remap: Vec<u32>,
     kept: Vec<Buffer>,
+    referenced_bytes: Vec<usize>,
 }
 
 impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     /// Scans the views of `array`; reads no values.
     pub(crate) fn of(array: &'a GenericByteViewArray<T>) -> Self {
         let mut kept = KeptBuffers::default();
-        let remap = kept.remap(array);
+        let mut referenced_bytes: Vec<usize> = Vec::new();
+        let remap = kept.remap(array, |new_index, len| {
+            if new_index == referenced_bytes.len() {
+                referenced_bytes.push(0);
+            }
+            referenced_bytes[new_index] += len;
+        });
         Self {
             array,
             remap,
             kept: kept.buffers,
+            referenced_bytes,
         }
     }
 
     /// The referenced buffers.
     pub(crate) fn kept(&self) -> &[Buffer] {
         &self.kept
+    }
+
+    /// The bytes the views reference in each kept buffer. Bytes that several
+    /// views reference are counted once per view.
+    pub(crate) fn referenced_bytes(&self) -> &[usize] {
+        &self.referenced_bytes
     }
 
     /// Whether the array scanned already references every entry it lists and
@@ -52,7 +67,9 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     /// are rewritten. Null views may point at a dropped entry, so they are
     /// zeroed.
     pub(crate) fn apply(self) -> GenericByteViewArray<T> {
-        let Self { array, remap, kept } = self;
+        let Self {
+            array, remap, kept, ..
+        } = self;
         let views: Vec<u128> = array
             .views()
             .iter()
@@ -71,6 +88,92 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
         // views are unchanged, and null views are either unchanged inline views
         // or zeroed (inline empty views). The null buffer is the array's own,
         // of the same length as the views.
+        unsafe {
+            GenericByteViewArray::new_unchecked(views, buffers, array.nulls().cloned())
+        }
+    }
+
+    /// The bytes [`Self::apply_copying`] copies for `copy` (it copies nothing
+    /// if this is more than `i32::MAX`).
+    pub(crate) fn copy_bytes(&self, copy: &[bool]) -> usize {
+        (copy.iter().zip(&self.referenced_bytes))
+            .filter_map(|(copy, bytes)| copy.then_some(bytes))
+            .sum()
+    }
+
+    /// Like [`Self::apply`], but the values in the kept buffers for which
+    /// `copy` is true (one entry per kept buffer, missing entries are false)
+    /// are copied into one new buffer, listed after the other kept buffers.
+    /// The new buffer is allocated with exactly the bytes it holds, the sum of
+    /// [`Self::referenced_bytes`] of the copied buffers. Nothing is copied if
+    /// that sum exceeds `i32::MAX`, since view offsets could not address it.
+    pub(crate) fn apply_copying(self, copy: &[bool]) -> GenericByteViewArray<T> {
+        const COPIED: u32 = u32::MAX;
+        let copy_bytes = self.copy_bytes(copy);
+        if copy_bytes == 0 || i32::try_from(copy_bytes).is_err() {
+            return self.apply();
+        }
+        let Self {
+            array, remap, kept, ..
+        } = self;
+        // The new index of each kept entry, `COPIED` if its values are copied
+        let mut new_index = Vec::with_capacity(kept.len());
+        let mut buffers = Vec::with_capacity(kept.len() + 1);
+        for (k, buffer) in kept.into_iter().enumerate() {
+            if copy.get(k).copied().unwrap_or(false) {
+                new_index.push(COPIED);
+            } else {
+                new_index.push(buffers.len() as u32);
+                buffers.push(buffer);
+            }
+        }
+        let copied_index = buffers.len() as u32;
+        let mut values: Vec<u8> = Vec::with_capacity(copy_bytes);
+        let data = array.data_buffers();
+        let views: Vec<u128> = array
+            .views()
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| {
+                let mut copied = false;
+                let kept_view = remapped_view(array, index, raw, |entry| {
+                    let new_index = new_index[remap[entry] as usize];
+                    copied = new_index == COPIED;
+                    new_index
+                });
+                if !copied {
+                    return kept_view;
+                }
+                let view = ByteView::from(*raw);
+                let start = view.offset as usize;
+                let value = &data[view.buffer_index as usize].as_slice()
+                    [start..start + view.length as usize];
+                let offset = values.len() as u32;
+                values.extend_from_slice(value);
+                ByteView {
+                    buffer_index: copied_index,
+                    offset,
+                    ..view
+                }
+                .as_u128()
+            })
+            .collect();
+        debug_assert_eq!(values.len(), copy_bytes);
+        buffers.push(Buffer::from(values));
+        let views = ScalarBuffer::from(views);
+        let buffers: Arc<[Buffer]> = buffers.into();
+
+        #[cfg(debug_assertions)]
+        T::validate(&views, &buffers).expect("copied views stay valid");
+
+        // SAFETY: every non-null, non-inline view either keeps its offset and
+        // length and points at an entry of `buffers` that holds the same bytes
+        // as the entry it pointed at in `array` (same pointer and length), or
+        // keeps its length and points at the copy of its bytes in the last
+        // entry, which holds at most `i32::MAX` bytes; inline views are
+        // unchanged, and null views are either unchanged inline views or
+        // zeroed (inline empty views). The null buffer is the array's own, of
+        // the same length as the views.
         unsafe {
             GenericByteViewArray::new_unchecked(views, buffers, array.nulls().cloned())
         }
@@ -106,14 +209,20 @@ impl KeptBuffers {
 
     /// Keeps the buffers the views of `array` reference, and returns the new
     /// index of every entry `array` lists, [`Self::UNREFERENCED`] for the
-    /// entries that no view references.
-    fn remap<T: ByteViewType>(&mut self, array: &GenericByteViewArray<T>) -> Vec<u32> {
+    /// entries that no view references. `referenced` gets the new index of the
+    /// buffer and the length of the value of every view that references one.
+    fn remap<T: ByteViewType>(
+        &mut self,
+        array: &GenericByteViewArray<T>,
+        mut referenced: impl FnMut(usize, usize),
+    ) -> Vec<u32> {
         let buffers = array.data_buffers();
         let mut remap = vec![Self::UNREFERENCED; buffers.len()];
         for (index, raw) in array.views().iter().enumerate() {
             if is_referenced(array, index, raw) {
                 let entry = ByteView::from(*raw).buffer_index as usize;
-                self.new_index(buffers, &mut remap, entry);
+                let new_index = self.new_index(buffers, &mut remap, entry);
+                referenced(new_index as usize, *raw as u32 as usize);
             }
         }
         remap
@@ -286,7 +395,7 @@ pub(crate) fn concat_distinct_buffers<T: ByteViewType>(
 mod tests {
     use super::*;
 
-    use arrow::array::make_view;
+    use arrow::array::{StringViewArray, StringViewBuilder, make_view};
     use arrow::buffer::NullBuffer;
     use arrow::compute::concat;
     use arrow::datatypes::{BinaryViewType, StringViewType};
@@ -467,6 +576,62 @@ mod tests {
                 })*
             }
         };
+    }
+
+    fn long(i: usize) -> String {
+        format!("a value longer than twelve bytes, number {i:06}")
+    }
+
+    /// Values of the copied buffer move into one new buffer of exactly their
+    /// bytes, listed last; the other buffer is kept as it is, and a buffer only
+    /// a null view references is dropped. Inline and null views are kept.
+    #[test]
+    fn apply_copying_copies_chosen_buffers() {
+        let part = |values: Vec<Option<String>>| {
+            let mut builder = StringViewBuilder::new().with_fixed_block_size(4096);
+            builder.extend(values);
+            builder.finish()
+        };
+        let a = part(vec![Some(long(0)), Some("inline".into()), Some(long(1))]);
+        let b = part(vec![Some(long(2)), None, Some(long(3))]);
+        let c = part(vec![None]);
+        let d = part(vec![Some(long(4))]);
+        let all = concat(&[&a as &dyn Array, &b, &c, &d]).unwrap();
+        let all = all.as_any().downcast_ref::<StringViewArray>().unwrap();
+        // Row 7 views `d`'s buffer but is null
+        let nulls = NullBuffer::from_iter((0..8).map(|i| i != 7 && all.is_valid(i)));
+        let all = StringViewArray::new(
+            all.views().clone(),
+            all.data_buffers().to_vec(),
+            Some(nulls),
+        );
+        assert_eq!(all.data_buffers().len(), 3);
+
+        let referenced = ReferencedBuffers::of(&all);
+        assert_eq!(referenced.kept().len(), 2);
+        let n = long(0).len();
+        assert_eq!(referenced.referenced_bytes(), &[2 * n, 2 * n]);
+        let copied = referenced.apply_copying(&[true, false]);
+
+        assert_eq!(
+            copied.iter().collect::<Vec<_>>(),
+            all.iter().collect::<Vec<_>>()
+        );
+        let buffers = copied.data_buffers();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(buffers[0].as_ptr(), b.data_buffers()[0].as_ptr());
+        assert_eq!(buffers[1].len(), 2 * n);
+
+        // A slice that starts inside `a`, with the masked null last
+        let sliced = all.slice(2, 6);
+        let copied = ReferencedBuffers::of(&sliced).apply_copying(&[false, true]);
+        assert_eq!(
+            copied.iter().collect::<Vec<_>>(),
+            sliced.iter().collect::<Vec<_>>()
+        );
+        let buffers = copied.data_buffers();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(buffers[0].as_ptr(), a.data_buffers()[0].as_ptr());
     }
 
     both_view_types!(
