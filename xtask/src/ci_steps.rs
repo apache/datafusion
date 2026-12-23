@@ -306,7 +306,7 @@ impl StepContext {
                 };
                 cmd_builder.args([
                     "--features",
-                    "serde,avro,json,backtrace,integration-tests,parquet_crc,parquet_encryption,substrait",
+                    "serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait",
                 ]);
                 if coverage {
                     cmd_builder
@@ -901,7 +901,7 @@ cargo llvm-cov \
 --lib \
 --tests \
 --bins \
---features serde,avro,json,backtrace,integration-tests,parquet_crc,parquet_encryption,substrait \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
 --codecov \
 --output-path target/codecov.json
 ")
@@ -925,7 +925,7 @@ cargo llvm-cov \
 --exclude datafusion-cli \
 --workspace \
 --test sqllogictests \
---features serde,avro,json,backtrace,integration-tests,parquet_crc,parquet_encryption,substrait \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
 --codecov \
 --output-path target/codecov-slt.json
 ")

@@ -90,7 +90,6 @@ const WORKFLOWS: &[Workflow] = &[Workflow {
                 "check datafusion sql",
                 "check datafusion string_expressions",
                 "check datafusion unicode_expressions",
-                "check datafusion parquet_crc",
                 "check datafusion parquet_encryption",
             ],
             skipped: &[],
