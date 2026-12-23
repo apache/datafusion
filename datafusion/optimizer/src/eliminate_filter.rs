@@ -269,9 +269,17 @@ fn is_safe_to_discard(expr: &Expr) -> bool {
     }
 }
 
-/// Arrow's LIKE kernel compiles the pattern to a regex with a 10 MiB size
-/// limit; very long patterns can fail compilation, so only short literal
-/// patterns are safe to discard.
+/// Maximum byte length of a LIKE/ILIKE literal pattern that may be discarded.
+///
+/// `len()` counts bytes, not chars. Arrow's string LIKE/ILIKE kernels compile
+/// the pattern to a regex (`RegexBuilder` in `arrow-string`'s `predicate`,
+/// `case_insensitive(true)` for ILIKE) and reject patterns whose compiled regex
+/// exceeds the regex engine's size limit ("Compiled regex exceeds size limit of
+/// 10485760 bytes"). Measured in `datafusion-cli`: `like repeat('_', 5000)`
+/// returned without that error, while `repeat('_', 20000)` failed with it, and
+/// `repeat('É', 32) ilike repeat('é', 32)` (64-byte non-ASCII pattern with
+/// case folding) matched without error. 64 bytes leaves ample headroom below
+/// that limit. Re-check this cap on Arrow upgrades.
 const MAX_DISCARDABLE_LIKE_PATTERN_LEN: usize = 64;
 
 fn is_safe_like_pattern(pattern: &Expr) -> bool {
@@ -517,6 +525,31 @@ mod tests {
             true,
         ));
         assert!(!is_safe_to_discard(&ilike));
+    }
+
+    #[test]
+    fn ilike_with_64_byte_non_ascii_literal_pattern_is_discardable() {
+        let pattern_64 = "é".repeat(32);
+        assert_eq!(pattern_64.len(), MAX_DISCARDABLE_LIKE_PATTERN_LEN);
+        let ilike_64 = Expr::Like(Like::new(
+            false,
+            Box::new(lit("É")),
+            Box::new(lit(pattern_64)),
+            None,
+            true,
+        ));
+        assert!(is_safe_to_discard(&ilike_64));
+
+        let pattern_65 = format!("{}日", "é".repeat(31));
+        assert_eq!(pattern_65.len(), MAX_DISCARDABLE_LIKE_PATTERN_LEN + 1);
+        let ilike_65 = Expr::Like(Like::new(
+            false,
+            Box::new(lit("É")),
+            Box::new(lit(pattern_65)),
+            None,
+            true,
+        ));
+        assert!(!is_safe_to_discard(&ilike_65));
     }
 
     #[test]

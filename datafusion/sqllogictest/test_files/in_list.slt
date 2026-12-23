@@ -1160,14 +1160,40 @@ where label not in ('one', NULL) and label ilike 'one%';
 
 # LIKE with a pattern too large for Arrow's regex compiler must still error,
 # not be folded away by the NULL conjunct
+statement ok
+CREATE TABLE in_list_like_long (s VARCHAR) AS VALUES ('a'), ('b');
+
 statement error Compiled regex exceeds size limit
-select * from (values ('a'), ('b')) as t(s)
+select * from in_list_like_long
 where s not in ('x', NULL) and s like repeat('_', 50000);
 
+statement ok
+DROP TABLE in_list_like_long;
+
 # LIKE with a pattern from a column is not discarded either.
+statement ok
+CREATE TABLE in_list_like_pattern_col (s VARCHAR, p VARCHAR) AS
+  SELECT 'a', repeat('_', 50000);
+
 statement error Compiled regex exceeds size limit
-select * from (values ('a', repeat('_', 50000))) as t(s, p)
+select * from in_list_like_pattern_col
 where s not in ('x', NULL) and s like p;
+
+statement ok
+DROP TABLE in_list_like_pattern_col;
+
+# A 64-byte non-ASCII ILIKE pattern is discarded without hitting Arrow's regex
+# size limit.
+statement ok
+CREATE TABLE in_list_ilike_unicode (s VARCHAR) AS VALUES ('É'), ('a');
+
+query T
+select s from in_list_ilike_unicode
+where s not in ('x', NULL) and s ilike repeat('é', 32);
+----
+
+statement ok
+DROP TABLE in_list_ilike_unicode;
 
 # Outside a filter the NULL must still make the result NULL, not FALSE.
 query B
