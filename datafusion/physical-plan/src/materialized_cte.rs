@@ -289,20 +289,24 @@ struct MaterializedCteOutputs {
     /// output of every other CTE is the output in `parent`.
     renewed: HashSet<u64>,
     outputs: Mutex<HashMap<u64, Arc<OnceAsync<MaterializedOutput>>>>,
+    /// The bodies that the [`MaterializedCteExec`]s of this run execute.
+    /// `RecursiveQueryExec` rebuilds its recursive term for each iteration, so
+    /// the body in the [`MaterializedCteBuffer`] can be of another run.
+    bodies: Mutex<HashMap<u64, Arc<dyn ExecutionPlan>>>,
 }
 
 impl MaterializedCteOutputs {
-    /// Return the output of the CTE `id`. The first call creates it, empty.
-    fn get(&self, id: u64) -> Result<Arc<OnceAsync<MaterializedOutput>>> {
+    /// Return the outputs that hold the state of the CTE `id`.
+    fn owner(self: Arc<Self>, id: u64) -> Result<Arc<Self>> {
         if let Some(parent) = &self.weak_parent {
             let Some(parent) = parent.upgrade() else {
                 return internal_err!("MaterializedCte: the run of the CTE {id} ended");
             };
-            return parent.get(id);
+            return parent.owner(id);
         }
         match &self.parent {
-            Some(parent) if !self.renewed.contains(&id) => parent.get(id),
-            _ => Ok(Arc::clone(self.outputs.lock().entry(id).or_default())),
+            Some(parent) if !self.renewed.contains(&id) => Arc::clone(parent).owner(id),
+            _ => Ok(self),
         }
     }
 }
@@ -426,18 +430,22 @@ impl MaterializedCteBuffer {
         self: &Arc<Self>,
         context: Arc<TaskContext>,
     ) -> Result<OnceFut<MaterializedOutput>> {
+        let run = context
+            .run_state()
+            .get_or_init::<MaterializedCteOutputs>()
+            .owner(self.id)?;
+        let body = run.bodies.lock().get(&self.id).cloned();
+        // The `MaterializedCteExec` of this run did not execute yet if the scan
+        // is in a scalar subquery. Then the body is the body of the plan.
         // A plan from the planner always has the body. A decoded plan does
         // not have it when the plan was split between the body and a scan.
-        let Some(body) = self.body.lock().clone() else {
+        let Some(body) = body.or_else(|| self.body.lock().clone()) else {
             return exec_err!(
                 "The materialized CTE {} has a MaterializedCteScanExec but no MaterializedCteExec in this plan. The body and the scans of a materialized CTE must be in one plan and run in one process",
                 self.name
             );
         };
-        let once = context
-            .run_state()
-            .get_or_init::<MaterializedCteOutputs>()
-            .get(self.id)?;
+        let once = Arc::clone(run.outputs.lock().entry(self.id).or_default());
         let name = self.name.clone();
         let scan_partitions = self.scan_partitions.lock().clone();
         let metrics = self.metrics.clone();
@@ -746,7 +754,12 @@ impl ExecutionPlan for MaterializedCteExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         // The body runs lazily, when the first scan polls it.
-        self.buffer.set_body(Arc::clone(&self.body));
+        let id = self.buffer.id;
+        let run = context.run_state().get_or_init::<MaterializedCteOutputs>();
+        run.owner(id)?
+            .bodies
+            .lock()
+            .insert(id, Arc::clone(&self.body));
         self.continuation.execute(partition, context)
     }
 
@@ -1297,12 +1310,14 @@ mod tests {
     use crate::empty::EmptyExec;
     use crate::execution_plan::reset_plan_states;
     use crate::filter_pushdown::PushedDown;
+    use crate::scalar_subquery::ScalarSubqueryExec;
     use crate::statistics::StatisticsContext;
     use crate::test::TestMemoryExec;
     use arrow::array::{Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::stats::Precision;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
     use datafusion_physical_expr::expressions::{col, lit};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1853,6 +1868,39 @@ mod tests {
         assert!(pool.reserved() > 0);
         drop(context_1);
         assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// `RecursiveQueryExec` rebuilds the recursive term for each iteration, so
+    /// two runs of one plan have two bodies and one buffer. The scan executes
+    /// after both runs started, and must read the body of its own run.
+    #[tokio::test]
+    async fn overlapping_runs_read_their_own_body() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let body = |rows: Vec<i32>| {
+            let column = Arc::new(Int32Array::from(rows));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+        };
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1);
+        // `ScalarSubqueryExec` executes its input when its stream is polled.
+        let continuation = Arc::new(ScalarSubqueryExec::new(
+            Arc::new(scan.bind(Arc::clone(&buffer))),
+            vec![],
+            ScalarSubqueryResults::new(0),
+        ));
+        let plan = |rows| -> Result<_> {
+            let continuation = Arc::clone(&continuation) as Arc<dyn ExecutionPlan>;
+            let buffer = Arc::clone(&buffer);
+            Ok(MaterializedCteExec::new(body(rows)?, continuation, buffer))
+        };
+        let (plan_1, plan_2) = (plan(vec![1])?, plan(vec![2])?);
+
+        let run_1 = plan_1.execute(0, Arc::new(TaskContext::default()))?;
+        let run_2 = plan_2.execute(0, Arc::new(TaskContext::default()))?;
+        assert_eq!(values(&collect(run_1).await?), vec![1]);
+        assert_eq!(values(&collect(run_2).await?), vec![2]);
         Ok(())
     }
 
