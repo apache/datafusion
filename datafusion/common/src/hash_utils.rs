@@ -3090,8 +3090,11 @@ mod tests {
         let run_ends = Int32Array::from_iter_values(1..=ROWS as i32);
 
         type FromBits<'a> = &'a dyn Fn(&BooleanArray) -> Result<ArrayRef>;
-        let from_bits: [(&str, FromBits); 5] = [
+        let from_bits: [(&str, FromBits); 6] = [
             ("Boolean", &|bits| Ok(Arc::new(bits.clone()))),
+            ("Int32", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Int32)?)
+            }),
             ("Utf8", &|bits| {
                 Ok(arrow::compute::cast(bits, &DataType::Utf8)?)
             }),
