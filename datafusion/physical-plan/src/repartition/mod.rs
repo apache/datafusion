@@ -8,8 +8,8 @@
 
 use std::fmt::{Debug, Display, Formatter};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::vec;
 
@@ -257,28 +257,48 @@ impl OutputChannel {
 /// A producer-side coalescer shared across all input tasks targeting a
 /// single output partition.
 ///
-/// Bundles the [`LimitedBatchCoalescer`] (behind a [`Mutex`]) with the
-/// active-sender counter that tracks how many input tasks may still push
-/// into it. The last task to call [`Self::finalize`] is the one that
-/// finalizes the coalescer and ships the residual batch.
+/// The [`LimitedBatchCoalescer`] is initialized by the first batch sent to
+/// this output partition. Repartition exchanges can have hundreds of output
+/// partitions, and many of them can remain empty for small or skewed inputs.
+/// Deferring the coalescer avoids allocating its buffers for those outputs.
 ///
-/// Cheap to [`Clone`]: both fields are [`Arc`]s.
+/// The active-sender counter tracks how many input tasks may still push into
+/// the coalescer. The last task to call [`Self::finalize`] finalizes an
+/// initialized coalescer and ships its residual batch.
+///
+/// Cheap to [`Clone`]: all state is shared through an [`Arc`].
 #[derive(Clone)]
 struct SharedCoalescer {
-    inner: Arc<Mutex<LimitedBatchCoalescer>>,
-    active_senders: Arc<AtomicUsize>,
+    state: Arc<SharedCoalescerState>,
+}
+
+struct SharedCoalescerState {
+    inner: OnceLock<Mutex<LimitedBatchCoalescer>>,
+    schema: SchemaRef,
+    target_batch_size: usize,
+    active_senders: AtomicUsize,
 }
 
 impl SharedCoalescer {
     fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
+            state: Arc::new(SharedCoalescerState {
+                inner: OnceLock::new(),
                 schema,
                 target_batch_size,
-                None,
-            ))),
-            active_senders: Arc::new(AtomicUsize::new(num_senders)),
+                active_senders: AtomicUsize::new(num_senders),
+            }),
         }
+    }
+
+    fn inner(&self) -> &Mutex<LimitedBatchCoalescer> {
+        self.state.inner.get_or_init(|| {
+            Mutex::new(LimitedBatchCoalescer::new(
+                Arc::clone(&self.state.schema),
+                self.state.target_batch_size,
+                None,
+            ))
+        })
     }
 
     /// Push `batch` into the coalescer and drain any newly completed
@@ -288,7 +308,7 @@ impl SharedCoalescer {
         batch: RecordBatch,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let mut c = self.inner.lock();
+        let mut c = self.inner().lock();
         c.push_batch(batch)?;
         while let Some(b) = c.next_completed_batch() {
             out.push(b);
@@ -300,12 +320,19 @@ impl SharedCoalescer {
     /// sender, finalize the coalescer and return its residual batches; if
     /// other senders are still active, return `Ok(None)`.
     fn finalize(&self) -> Result<Vec<RecordBatch>> {
-        let was_last = self.active_senders.fetch_sub(1, AtomicOrdering::AcqRel) == 1;
+        let was_last = self
+            .state
+            .active_senders
+            .fetch_sub(1, AtomicOrdering::AcqRel)
+            == 1;
         if !was_last {
             return Ok(vec![]);
         }
+        let Some(inner) = self.state.inner.get() else {
+            return Ok(vec![]);
+        };
         let mut acc = Vec::new();
-        let mut c = self.inner.lock();
+        let mut c = inner.lock();
         c.finish()?;
         while let Some(b) = c.next_completed_batch() {
             acc.push(b);
@@ -4230,6 +4257,36 @@ mod tests {
                 assert_eq!(200, batch.num_rows());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_coalescer_is_lazy_for_empty_output() -> Result<()> {
+        let coalescer = SharedCoalescer::new(test_schema(false), 200, 2);
+        let other_sender = coalescer.clone();
+
+        assert!(coalescer.state.inner.get().is_none());
+        assert!(coalescer.finalize()?.is_empty());
+        assert!(other_sender.finalize()?.is_empty());
+        assert!(coalescer.state.inner.get().is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn shared_coalescer_initializes_on_first_batch() -> Result<()> {
+        let coalescer = SharedCoalescer::new(test_schema(false), 200, 1);
+        let mut completed = vec![];
+
+        assert!(coalescer.state.inner.get().is_none());
+        coalescer.push_and_drain(create_batch(), &mut completed)?;
+        assert!(completed.is_empty());
+        assert!(coalescer.state.inner.get().is_some());
+
+        let residual = coalescer.finalize()?;
+        assert_eq!(residual.len(), 1);
+        assert_eq!(residual[0].num_rows(), 8);
+
         Ok(())
     }
 
