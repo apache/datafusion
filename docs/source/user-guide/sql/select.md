@@ -942,6 +942,24 @@ select * from range(0,10)
 +-------+
 ```
 
+`|> WHERE` accepts window functions in its predicate, like the
+[QUALIFY clause](#qualify-clause), while the [WHERE clause](#where-clause) still
+rejects them. They are evaluated over all the rows that enter the stage, before
+the predicate removes any of them, and they add no columns to the output. In
+this example the row with value 0 takes row number 1 even though `value > 0`
+filters it out:
+
+```sql
+select * from range(0,5)
+|> where value > 0 and row_number() over (order by value) <= 3;
++-------+
+| value |
++-------+
+| 1     |
+| 2     |
++-------+
+```
+
 (pipe_order_by)=
 
 ### ORDER BY

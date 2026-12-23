@@ -6226,8 +6226,8 @@ fn test_pipe_where_window_function() {
         plan,
         @r"
     Projection: person.id, person.age
-      Filter: row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = Int64(1)
-        WindowAggr: windowExpr=[[row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+      Filter: __pipe_where_window_0 = Int64(1)
+        WindowAggr: windowExpr=[[row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __pipe_where_window_0]]
           Projection: person.id, person.age
             TableScan: person
     "
@@ -6242,9 +6242,9 @@ fn test_pipe_where_multiple_windows_and_predicate() {
         plan,
         @r#"
     Projection: person.id, person.age, person.state, person.salary
-      Filter: row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = Int64(1) AND sum(person.salary) PARTITION BY [person.state] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING > Int64(0) AND person.age > Int64(20)
-        WindowAggr: windowExpr=[[sum(person.salary) PARTITION BY [person.state] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
-          WindowAggr: windowExpr=[[row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+      Filter: __pipe_where_window_0 = Int64(1) AND __pipe_where_window_1 > Int64(0) AND person.age > Int64(20)
+        WindowAggr: windowExpr=[[sum(person.salary) PARTITION BY [person.state] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS __pipe_where_window_1]]
+          WindowAggr: windowExpr=[[row_number() PARTITION BY [person.age] ORDER BY [person.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __pipe_where_window_0]]
             Projection: person.id, person.age, person.state, person.salary
               TableScan: person
     "#
