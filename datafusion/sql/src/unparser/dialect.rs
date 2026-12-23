@@ -404,6 +404,18 @@ pub enum ArrayTypeStyle {
     Unsupported,
 }
 
+/// The string literal for a dialect that reads a backslash as an escape
+/// character. Returns `None` if the default literal is already correct.
+///
+/// This also escapes each quote. sqlparser does not double a quote that follows
+/// a backslash, so the quote in `\\'` would end the literal.
+fn backslash_escaped_string_literal(s: &str) -> Option<ast::Expr> {
+    s.contains('\\').then(|| {
+        let escaped = s.replace('\\', r"\\").replace('\'', r"\'");
+        ast::Expr::value(ast::Value::SingleQuotedString(escaped))
+    })
+}
+
 pub struct DefaultDialect {}
 
 impl Dialect for DefaultDialect {
@@ -634,6 +646,10 @@ impl Dialect for MySqlDialect {
         false
     }
 
+    fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
+        backslash_escaped_string_literal(s)
+    }
+
     fn supports_qualify(&self) -> bool {
         false
     }
@@ -827,6 +843,10 @@ pub struct BigQueryDialect {}
 impl Dialect for BigQueryDialect {
     fn supports_dictionary_syntax(&self) -> bool {
         false
+    }
+
+    fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
+        backslash_escaped_string_literal(s)
     }
 
     fn supports_nested_arrays(&self) -> bool {

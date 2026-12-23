@@ -3612,6 +3612,40 @@ mod tests {
     }
 
     #[test]
+    fn test_backslash_in_string_literal_round_trip() -> Result<()> {
+        let mysql = MySqlDialect {};
+        let bigquery = BigQueryDialect {};
+        let dialects: [(&dyn Dialect, &dyn sqlparser::dialect::Dialect); 2] = [
+            (&mysql, &sqlparser::dialect::MySqlDialect {}),
+            (&bigquery, &sqlparser::dialect::BigQueryDialect {}),
+        ];
+
+        for (dialect, parser_dialect) in dialects {
+            let unparser = Unparser::new(dialect);
+            for value in [r"a\nb", r"a\", r"a\'b", r"\\''", r"100\%", "it's"] {
+                let sql = unparser.expr_to_sql(&lit(value))?.to_string();
+                let parsed = sqlparser::parser::Parser::new(parser_dialect)
+                    .try_with_sql(&sql)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(
+                    parsed,
+                    ast::Expr::value(SingleQuotedString(value.to_string())),
+                    "{sql}"
+                );
+            }
+
+            let expr = named_struct(vec![lit(r"a\nb"), lit(1)]);
+            assert_eq!(
+                unparser.expr_to_sql(&expr)?.to_string(),
+                r"named_struct('a\\nb', 1)"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_struct_literal_unsupported_by_named_struct() -> Result<()> {
         let empty_name = StructArray::new(
             Fields::from(vec![Field::new("", DataType::Int32, true)]),
