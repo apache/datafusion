@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, check_alias_keeps_column_name,
+    existing_decorrelation_disabled,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -38,8 +39,11 @@ impl OptimizerRule for DecorrelateLateralJoin {
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if existing_decorrelation_disabled(config) {
+            return Ok(Transformed::no(plan));
+        }
         // Find cross joins with outer column references on the right side (i.e., the apply operator).
         let LogicalPlan::Join(join) = plan else {
             return Ok(Transformed::no(plan));

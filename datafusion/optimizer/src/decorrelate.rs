@@ -7,10 +7,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::OptimizerConfig;
 use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
 
+use datafusion_common::config::DependentJoinDecorrelation;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
@@ -1519,6 +1521,15 @@ fn filter_exprs_evaluation_result_on_empty_batch(
         None
     };
     Ok(pull_up_expr)
+}
+
+/// Returns true if `datafusion.optimizer.dependent_join_decorrelation` is
+/// `exclusive`, in which case the rules `DecorrelatePredicateSubquery`,
+/// `ScalarSubqueryToJoin` and `DecorrelateLateralJoin` leave the plan
+/// unchanged, so that every subquery goes through `DecorrelateDependentJoins`.
+pub(crate) fn existing_decorrelation_disabled(config: &dyn OptimizerConfig) -> bool {
+    config.options().optimizer.dependent_join_decorrelation
+        == DependentJoinDecorrelation::Exclusive
 }
 
 #[cfg(test)]
