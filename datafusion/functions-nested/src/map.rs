@@ -512,7 +512,7 @@ fn make_map_array_internal<O: OffsetSizeTrait>(
     let nulls_bitmap = keys.nulls().cloned();
 
     let keys = list_to_arrays::<O>(keys);
-    let values = list_to_arrays_skipping_null_rows::<O>(values, nulls_bitmap.as_ref());
+    let values = values_to_arrays_skipping_null_rows(values, nulls_bitmap.as_ref())?;
 
     build_map_array(
         &keys,
@@ -541,8 +541,7 @@ fn make_map_array_from_fixed_size_list(
     let nulls_bitmap = keys.nulls().cloned();
 
     let keys = fixed_size_list_to_arrays(keys);
-    let values =
-        fixed_size_list_to_arrays_skipping_null_rows(values, nulls_bitmap.as_ref());
+    let values = values_to_arrays_skipping_null_rows(values, nulls_bitmap.as_ref())?;
 
     build_map_array(
         &keys,
@@ -554,6 +553,30 @@ fn make_map_array_from_fixed_size_list(
         entries,
     )
 }
+/// Splits the values into one array per row, skipping the rows whose map is NULL.
+/// The values can be a different list type than the keys, so they are split by
+/// their own type.
+fn values_to_arrays_skipping_null_rows(
+    array: &ArrayRef,
+    null_rows: Option<&arrow::buffer::NullBuffer>,
+) -> Result<Vec<ArrayRef>> {
+    match array.data_type() {
+        DataType::List(_) => {
+            Ok(list_to_arrays_skipping_null_rows::<i32>(array, null_rows))
+        }
+        DataType::LargeList(_) => {
+            Ok(list_to_arrays_skipping_null_rows::<i64>(array, null_rows))
+        }
+        DataType::FixedSizeList(..) => Ok(fixed_size_list_to_arrays_skipping_null_rows(
+            array, null_rows,
+        )),
+        data_type => exec_err!(
+            "Expected List, LargeList, or FixedSizeList, got {:?}",
+            data_type
+        ),
+    }
+}
+
 fn list_to_arrays_skipping_null_rows<O: OffsetSizeTrait>(
     array: &ArrayRef,
     null_rows: Option<&arrow::buffer::NullBuffer>,
@@ -686,6 +709,60 @@ fn build_map_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::ListArray;
+    #[test]
+    fn test_make_map_with_mixed_list_types() {
+        // keys and values of different list types, as columns
+        let keys: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+                Some(vec![Some(1), Some(2)]),
+                Some(vec![Some(3), Some(4)]),
+            ]));
+        let values: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(10), Some(20)]),
+                Some(vec![Some(30), Some(40)]),
+            ]));
+        let list_types = |item: DataType| {
+            let field = Arc::new(Field::new_list_field(item, true));
+            [
+                DataType::List(Arc::clone(&field)),
+                DataType::LargeList(Arc::clone(&field)),
+                DataType::FixedSizeList(field, 2),
+            ]
+        };
+        let make_map = |keys: &ArrayRef, values: &ArrayRef| -> ArrayRef {
+            let entries =
+                map_entries_field(keys.data_type(), values.data_type()).unwrap();
+            let result = make_map_batch_with_entries(
+                vec![
+                    ColumnarValue::Array(Arc::clone(keys)),
+                    ColumnarValue::Array(Arc::clone(values)),
+                ],
+                2,
+                &entries,
+            )
+            .unwrap();
+            let ColumnarValue::Array(map) = result else {
+                panic!("Expected Array result")
+            };
+            map
+        };
+        let expected = make_map(&keys, &values);
+        for keys_type in list_types(DataType::Int32) {
+            for values_type in list_types(DataType::Int64) {
+                let keys = arrow::compute::cast(&keys, &keys_type).unwrap();
+                let values = arrow::compute::cast(&values, &values_type).unwrap();
+                let map = make_map(&keys, &values);
+                assert_eq!(
+                    map.as_map(),
+                    expected.as_map(),
+                    "{keys_type} keys, {values_type} values"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_make_map_with_null_maps() {
         // Test that NULL map values (entire map is NULL) are correctly handled
