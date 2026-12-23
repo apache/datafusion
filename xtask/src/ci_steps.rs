@@ -5,39 +5,12 @@
 //! CI steps that can be inspected or run through `cargo xtask`.
 
 use crate::Result;
-use crate::command::{
-    CommandError, CommandSpec, CommandSpecBuilder, EnvReader, system_env,
-};
+use crate::command::{CommandError, CommandSpec, EnvReader, system_env};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 type StepResult<T> = std::result::Result<T, StepError>;
-type StepRunner = fn(&StepContext, &[String]) -> StepResult<StepCommand>;
-
-enum StepCommand {
-    External(CommandSpec),
-    WorkspaceCoverage,
-}
-
-impl StepCommand {
-    fn explanation(&self, context: &StepContext) -> Result<String> {
-        match self {
-            Self::External(command) => Ok(command.explanation()),
-            Self::WorkspaceCoverage => {
-                crate::coverage::explanation(&context.root, context.env_reader)
-            }
-        }
-    }
-
-    fn execute(self, context: &StepContext) -> std::result::Result<(), CommandError> {
-        match self {
-            Self::External(command) => command.execute(),
-            Self::WorkspaceCoverage => {
-                crate::coverage::run(&context.root, context.env_reader)
-            }
-        }
-    }
-}
+type StepRunner = fn(&StepContext, &[String]) -> StepResult<CommandSpec>;
 
 const CI_COMMAND: &str = "cargo xtask ci step";
 const CI_SHORTCUT: &str = "cargo ci-step";
@@ -151,6 +124,15 @@ impl StepContext {
         }
     }
 
+    /// Appends a `/`-separated path to the workspace root. Unlike [`Path::join`],
+    /// this never inserts `\`, so `--explain` output is the same on Windows.
+    fn root_path(&self, relative: &str) -> PathBuf {
+        let mut path = self.root.clone().into_os_string();
+        path.push("/");
+        path.push(relative);
+        PathBuf::from(path)
+    }
+
     fn run(&self, args: &[String]) -> std::result::Result<(), CommandError> {
         match args {
             [] => {
@@ -170,12 +152,9 @@ impl StepContext {
                 let (action, command) =
                     self.ci_step(step_args).map_err(CommandError::Failed)?;
                 match action {
-                    StepAction::Execute => command.execute(self),
+                    StepAction::Execute => command.execute(),
                     StepAction::Explain => {
-                        println!(
-                            "{}",
-                            command.explanation(self).map_err(CommandError::Failed)?
-                        );
+                        command.explain();
                         Ok(())
                     }
                 }
@@ -184,7 +163,7 @@ impl StepContext {
     }
 
     /// Parses a CI step into an action and its complete command description.
-    fn ci_step(&self, args: &[String]) -> Result<(StepAction, StepCommand)> {
+    fn ci_step(&self, args: &[String]) -> Result<(StepAction, CommandSpec)> {
         let (action, args) = match args.split_last() {
             Some((arg, args)) if arg == "--explain" => (StepAction::Explain, args),
             _ => (StepAction::Execute, args),
@@ -199,7 +178,7 @@ impl StepContext {
     }
 
     /// Implementation for `cargo xtask ci step check [args]`
-    fn run_check(&self, args: &[String]) -> StepResult<StepCommand> {
+    fn run_check(&self, args: &[String]) -> StepResult<CommandSpec> {
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let mut builder = CommandSpec::builder(self.env_reader);
         builder
@@ -257,14 +236,11 @@ impl StepContext {
             _ => return Err(StepError::Usage),
         }
 
-        builder
-            .build()
-            .map(StepCommand::External)
-            .map_err(StepError::InvalidCommand)
+        builder.build().map_err(StepError::InvalidCommand)
     }
 
     /// Implementation for `cargo xtask ci step test [args]`
-    fn run_test(&self, args: &[String]) -> StepResult<StepCommand> {
+    fn run_test(&self, args: &[String]) -> StepResult<CommandSpec> {
         let (variant, coverage) = match args {
             [variant] => (variant.as_str(), false),
             [variant, flag]
@@ -276,38 +252,77 @@ impl StepContext {
             _ => return Err(StepError::Usage),
         };
 
-        if variant == "workspace" && coverage {
-            return Ok(StepCommand::WorkspaceCoverage);
-        }
-
         let mut cmd_builder = CommandSpec::builder(self.env_reader);
         cmd_builder
             .program("cargo")
             .current_dir(&self.root)
             .failure_message("CI test step failed");
 
-        test_data(&self.root, self.env_reader, &mut cmd_builder);
+        for (name, default_path) in [
+            ("ARROW_TEST_DATA", "testing/data"),
+            ("PARQUET_TEST_DATA", "parquet-testing/data"),
+        ] {
+            let path = (self.env_reader)(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| self.root.join(value.trim()));
+            if let Some(path) = path {
+                // Cargo changes the working directory for each test crate.
+                cmd_builder.env(name, &path).requires_path(
+                    path,
+                    format!("check the directory configured by `{name}`"),
+                );
+            } else {
+                cmd_builder.requires_path(
+                    self.root_path(default_path),
+                    "initialize test data with `git submodule update --init --recursive`",
+                );
+            }
+        }
         if variant != "sqlite" {
             cmd_builder.env("RUST_BACKTRACE", "1");
         }
 
         match variant {
             "workspace" | "slt" => {
-                cmd_builder
-                    .args([if coverage { "llvm-cov" } else { "test" }])
-                    .args(crate::coverage::test_args());
-                if variant == "slt" {
+                cmd_builder.args([
+                    if coverage { "llvm-cov" } else { "test" },
+                    "--profile",
+                    "ci",
+                    "--exclude",
+                    "datafusion-examples",
+                    "--exclude",
+                    "ffi_example_table_provider",
+                    "--exclude",
+                    "datafusion-cli",
+                    "--workspace",
+                ]);
+                let output_path = if variant == "slt" {
                     cmd_builder.args(["--test", "sqllogictests"]);
+                    "target/codecov-slt.json"
                 } else {
                     cmd_builder.args(["--lib", "--tests", "--bins"]);
-                }
+                    "target/codecov.json"
+                };
+                cmd_builder.args([
+                    "--features",
+                    "serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait",
+                ]);
                 if coverage {
-                    require_coverage_tools(&mut cmd_builder);
-                    cmd_builder.args([
-                        "--codecov",
-                        "--output-path",
-                        "target/codecov-slt.json",
-                    ]);
+                    cmd_builder
+                        .args(["--codecov", "--output-path", output_path])
+                        .requires_executable(
+                            "cargo-llvm-cov",
+                            "install it with `cargo install cargo-llvm-cov --locked`",
+                        )
+                        .requires_rust_tool(
+                            "llvm-cov",
+                            "install it with `rustup component add llvm-tools-preview`",
+                        )
+                        .requires_rust_tool(
+                            "llvm-profdata",
+                            "install it with `rustup component add llvm-tools-preview`",
+                        );
                 }
             }
             "cli" => {
@@ -376,8 +391,7 @@ impl StepContext {
                 cmd_builder.env("SORT_AXIS_ROWS", "200000");
                 cmd_builder.env(
                     "CLICKBENCH_DATA_PATH",
-                    root_path(
-                        &self.root,
+                    self.root_path(
                         "datafusion/core/tests/data/clickbench_hits_10.parquet",
                     ),
                 );
@@ -402,7 +416,7 @@ impl StepContext {
                 ]);
             }
             "benchmark-sqllogic" => {
-                let tpch_data = root_path(&self.root, TPCH_DATA_DIR);
+                let tpch_data = self.root_path(TPCH_DATA_DIR);
                 cmd_builder
                     .args([
                         "test",
@@ -437,7 +451,7 @@ impl StepContext {
                         "--test",
                         "sqllogictests",
                     ])
-                    .current_dir(root_path(&self.root, "datafusion/sqllogictest"))
+                    .current_dir(self.root_path("datafusion/sqllogictest"))
                     .env("PG_COMPAT", "true")
                     .env_template(
                         "PG_URI",
@@ -556,7 +570,7 @@ impl StepContext {
                         "--tests",
                         "--features=force_hash_collisions,avro",
                     ])
-                    .current_dir(root_path(&self.root, "datafusion"));
+                    .current_dir(self.root_path("datafusion"));
             }
             "sqlite" => {
                 cmd_builder.doc(
@@ -578,64 +592,8 @@ impl StepContext {
             _ => return Err(StepError::Usage),
         }
 
-        cmd_builder
-            .build()
-            .map(StepCommand::External)
-            .map_err(StepError::InvalidCommand)
+        cmd_builder.build().map_err(StepError::InvalidCommand)
     }
-}
-
-/// Appends a `/`-separated path to the workspace root. Unlike [`Path::join`],
-/// this never inserts `\`, so `--explain` output is the same on Windows.
-fn root_path(root: &Path, relative: &str) -> PathBuf {
-    let mut path = root.as_os_str().to_os_string();
-    path.push("/");
-    path.push(relative);
-    PathBuf::from(path)
-}
-
-pub(crate) fn test_data(
-    root: &Path,
-    env_reader: EnvReader,
-    cmd_builder: &mut CommandSpecBuilder,
-) {
-    for (name, default_path) in [
-        ("ARROW_TEST_DATA", "testing/data"),
-        ("PARQUET_TEST_DATA", "parquet-testing/data"),
-    ] {
-        let path = env_reader(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| root.join(value.trim()));
-        if let Some(path) = path {
-            // Cargo changes the working directory for each test crate.
-            cmd_builder.env(name, &path).requires_path(
-                path,
-                format!("check the directory configured by `{name}`"),
-            );
-        } else {
-            cmd_builder.requires_path(
-                root_path(root, default_path),
-                "initialize test data with `git submodule update --init --recursive`",
-            );
-        }
-    }
-}
-
-pub(crate) fn require_coverage_tools(builder: &mut CommandSpecBuilder) {
-    builder
-        .requires_executable(
-            "cargo-llvm-cov",
-            "install it with `cargo install cargo-llvm-cov --locked`",
-        )
-        .requires_rust_tool(
-            "llvm-cov",
-            "install it with `rustup component add llvm-tools-preview`",
-        )
-        .requires_rust_tool(
-            "llvm-profdata",
-            "install it with `rustup component add llvm-tools-preview`",
-        );
 }
 
 #[derive(Debug, PartialEq)]
@@ -715,11 +673,11 @@ mod tests {
             let (_, command) = context
                 .ci_step(&args(&["test", "ffi", "--explain"]))
                 .unwrap();
-            let explanation = command.explanation(&context).unwrap();
+            let explanation = command.explanation();
             assert!(explanation.contains(&format!("Requires path `{path}`")));
             assert!(explanation.contains(&format!("{name}={path}")));
             assert!(matches!(
-                command.execute(&context),
+                command.execute(),
                 Err(CommandError::MissingPrerequisite { reason, .. })
                     if reason.contains(&format!("required path `{path}` does not exist"))
             ));
@@ -740,13 +698,13 @@ mod tests {
             let (_, command) = context
                 .ci_step(&args(&["test", "ffi", "--explain"]))
                 .unwrap();
-            let explanation = command.explanation(&context).unwrap();
+            let explanation = command.explanation();
             for (name, path) in [
                 ("ARROW_TEST_DATA", "/workspace/testing/data"),
                 ("PARQUET_TEST_DATA", "/workspace/parquet-testing/data"),
             ] {
                 assert!(explanation.contains(&format!("Requires path `{path}`")));
-                assert!(!explanation.contains(&format!("{name}=")));
+                assert!(!command.full_command().contains(&format!("{name}=")));
             }
         }
     }
@@ -764,8 +722,8 @@ mod tests {
         assert_eq!(execute_action, StepAction::Execute);
         assert_eq!(explain_action, StepAction::Explain);
         assert_eq!(
-            execute_command.explanation(&context).unwrap(),
-            explain_command.explanation(&context).unwrap()
+            execute_command.full_command(),
+            explain_command.full_command()
         );
     }
 
@@ -908,7 +866,6 @@ cargo check \
                 command: &["test", "workspace", "--coverage"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
-# Cargo resolves the --package and --test placeholders at runtime.
 # Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
 # Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
 # Requires executable `cargo-llvm-cov` (install it with `cargo install cargo-llvm-cov --locked`)
@@ -916,49 +873,17 @@ cargo check \
 # Requires Rust tool `llvm-profdata` in the active toolchain (install it with `rustup component add llvm-tools-preview`)
 cd /workspace && \
 RUST_BACKTRACE=1 \
-cargo llvm-cov clean \
---workspace
-
-cd /workspace && \
-RUST_BACKTRACE=1 \
 cargo llvm-cov \
 --profile ci \
---workspace \
 --exclude datafusion-examples \
 --exclude ffi_example_table_provider \
 --exclude datafusion-cli \
---features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
---no-report \
---test sqllogictests
-
-cd /workspace && \
-RUST_BACKTRACE=1 \
-cargo llvm-cov report \
---profile ci \
---codecov \
---package '<selected-package>' \
---output-path target/codecov-slt.json
-
-cd /workspace && \
-RUST_BACKTRACE=1 \
-cargo llvm-cov \
---profile ci \
 --workspace \
---exclude datafusion-examples \
---exclude ffi_example_table_provider \
---exclude datafusion-cli \
---features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
---no-report \
 --lib \
+--tests \
 --bins \
---test '<enabled-test-except-sqllogictests>'
-
-cd /workspace && \
-RUST_BACKTRACE=1 \
-cargo llvm-cov report \
---profile ci \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
 --codecov \
---package '<selected-package>' \
 --output-path target/codecov.json
 ")
                 },
@@ -976,12 +901,12 @@ cd /workspace && \
 RUST_BACKTRACE=1 \
 cargo llvm-cov \
 --profile ci \
---workspace \
 --exclude datafusion-examples \
 --exclude ffi_example_table_provider \
 --exclude datafusion-cli \
---features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
+--workspace \
 --test sqllogictests \
+--features serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait \
 --codecov \
 --output-path target/codecov-slt.json
 ")
@@ -1278,7 +1203,7 @@ cargo test \
             let (action, actual) = context.ci_step(&args(&explain_args)).unwrap();
 
             assert_eq!(action, StepAction::Explain);
-            expected(&actual.explanation(&context).unwrap());
+            expected(&actual.explanation());
         }
     }
 }

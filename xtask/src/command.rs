@@ -517,6 +517,10 @@ impl CommandSpecBuilder {
 }
 
 impl CommandSpec {
+    pub(crate) fn explain(&self) {
+        println!("{}", self.explanation());
+    }
+
     pub(crate) fn explanation(&self) -> String {
         let mut lines = Vec::new();
         if let Some(doc) = self.doc {
@@ -532,7 +536,7 @@ impl CommandSpec {
         lines.join("\n")
     }
 
-    fn process(&self) -> std::result::Result<Command, CommandError> {
+    pub(crate) fn execute(self) -> std::result::Result<(), CommandError> {
         let env = self
             .validate_requirements()
             .and_then(|()| self.resolve_env())
@@ -542,35 +546,17 @@ impl CommandSpec {
             })?;
         println!("+ {}", self.render_command(&env));
 
-        let mut command = Command::new(&self.program);
-        command
+        let status = Command::new(&self.program)
             .args(&self.args)
             .current_dir(&self.current_dir)
             .envs(env)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        Ok(command)
-    }
-
-    pub(crate) fn output(self) -> Result<Vec<u8>> {
-        let output = self
-            .process()
-            .map_err(|error| error.to_string())?
-            .stdout(Stdio::piped())
-            .output()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(format!("{}: {}", self.failure_message, output.status))
-        }
-    }
-
-    pub(crate) fn execute(self) -> std::result::Result<(), CommandError> {
-        let status = self.process()?.status().map_err(|error| {
-            CommandError::Failed(format!("{}: {error}", self.failure_message))
-        })?;
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|error| {
+                CommandError::Failed(format!("{}: {error}", self.failure_message))
+            })?;
 
         if status.success() {
             Ok(())
@@ -715,7 +701,7 @@ fn shell_command_lines<'a>(
     let mut index = 0;
 
     // Keep command names and leading positional arguments together, such as
-    // `cargo check` and `cargo llvm-cov report`.
+    // `cargo check` and `cargo test plan_q`.
     while index < args.len() && !is_option(args[index]) {
         lines[0].push(' ');
         lines[0].push_str(&shell_quote(args[index]));

@@ -111,7 +111,7 @@ const WORKFLOWS: &[Workflow] = &[Workflow {
         },
         Job {
             name: "linux-test",
-            steps: &["test workspace"],
+            steps: &["test workspace", "test slt"],
             skipped: &[
                 ("tracked-file cleanliness", "not yet migrated to xtask"),
                 ("untracked-file cleanliness", "not yet migrated to xtask"),

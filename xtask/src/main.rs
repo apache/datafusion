@@ -20,6 +20,8 @@
 //! `xtask` is an internal Rust binary in this workspace. The `cargo xtask` alias
 //! builds and runs that binary, forwarding the remaining arguments to it.
 //!
+//! There is no external dependency required.
+//!
 //! ## Reference
 //!
 //! The [`xtask` convention](https://github.com/matklad/cargo-xtask) keeps project
@@ -33,8 +35,7 @@
 //! ## CI steps
 //!
 //! A CI step is one command used by DataFusion's CI that can also be run
-//! locally. `--explain` prints the shell commands without executing them. Workspace
-//! coverage shows placeholders for packages and test targets resolved at runtime.
+//! locally. `--explain` prints the complete shell command without executing it.
 //!
 //! Use `cargo xtask ci step help` to list the available steps and
 //! `cargo xtask ci step <step-name> help` for step-specific arguments.
@@ -83,7 +84,6 @@
 mod ci_steps;
 mod ci_workflows;
 mod command;
-mod coverage;
 
 use std::env;
 use std::path::PathBuf;
