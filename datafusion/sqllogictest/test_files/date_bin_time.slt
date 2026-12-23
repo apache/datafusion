@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# TIME bins crossing midnight remain valid times of day.
+query D
+SELECT date_bin(INTERVAL '1 hour', TIME '00:05:00', TIME '00:15:00')
+----
+23:15:00
+
+query DD
+SELECT t, date_bin(INTERVAL '1 hour', t, TIME '00:15:00')
+FROM (VALUES (TIME '00:00:00'), (TIME '00:14:59.999999999'),
+             (TIME '00:15:00'), (TIME '23:59:59.999999999'), (NULL::TIME)) v(t)
+ORDER BY t
+----
+00:00:00 23:15:00
+00:14:59.999999999 23:15:00
+00:15:00 00:15:00
+23:59:59.999999999 23:15:00
+NULL NULL
+
+query I
+SELECT COUNT(DISTINCT date_bin(INTERVAL '1 hour', t, TIME '00:15:00'))
+FROM (VALUES (TIME '23:35:00'), (TIME '00:05:00')) v(t)
+----
+1
+
+# Normalize the bin start even if the stride does not evenly divide a day.
+query DDD
+SELECT date_bin(INTERVAL '7 hours', TIME '00:05:00', TIME '01:00:00'),
+       date_bin(INTERVAL '1 hour', TIME '00:05:00'),
+       date_bin(INTERVAL '1 hour', TIME '00:05:00', TIME '23:45:00')
+----
+18:00:00 00:00:00 23:45:00
+
+# TIME precisions use the same wrap-around behavior.
+query DDDD
+SELECT date_bin(INTERVAL '1 hour', arrow_cast(TIME '00:05:00', 'Time32(Second)'), arrow_cast(TIME '00:15:00', 'Time32(Second)')),
+       date_bin(INTERVAL '1 hour', arrow_cast(TIME '00:05:00', 'Time32(Millisecond)'), arrow_cast(TIME '00:15:00', 'Time32(Millisecond)')),
+       date_bin(INTERVAL '1 hour', arrow_cast(TIME '00:05:00', 'Time64(Microsecond)'), arrow_cast(TIME '00:15:00', 'Time64(Microsecond)')),
+       date_bin(INTERVAL '1 hour', TIME '00:05:00', TIME '00:15:00')
+----
+23:15:00 23:15:00 23:15:00 23:15:00
+
+query DDDD
+SELECT date_bin(INTERVAL '1 hour', arrow_cast(t, 'Time32(Second)'), arrow_cast(TIME '00:15:00', 'Time32(Second)')),
+       date_bin(INTERVAL '1 hour', arrow_cast(t, 'Time32(Millisecond)'), arrow_cast(TIME '00:15:00', 'Time32(Millisecond)')),
+       date_bin(INTERVAL '1 hour', arrow_cast(t, 'Time64(Microsecond)'), arrow_cast(TIME '00:15:00', 'Time64(Microsecond)')),
+       date_bin(INTERVAL '1 hour', t, TIME '00:15:00')
+FROM (VALUES (TIME '00:05:00'), (TIME '00:15:00'), (NULL::TIME)) v(t)
+ORDER BY t
+----
+23:15:00 23:15:00 23:15:00 23:15:00
+00:15:00 00:15:00 00:15:00 00:15:00
+NULL NULL NULL NULL
+
+# The input file is sorted by t, not by the wrapped bin start.
+query I
+COPY (VALUES (TIME '00:05:00'), (TIME '00:15:00')) TO 'test_files/scratch/date_bin_time/ordered_times.csv'
+OPTIONS ('format.has_header' 'true')
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE ordered_times (t TIME)
+STORED AS CSV
+WITH ORDER (t ASC)
+LOCATION 'test_files/scratch/date_bin_time/ordered_times.csv'
+OPTIONS ('format.has_header' 'true');
+
+query D
+SELECT date_bin(INTERVAL '1 hour', t, TIME '00:15:00') AS b FROM ordered_times ORDER BY b
+----
+00:15:00
+23:15:00
+
+statement ok
+DROP TABLE ordered_times;
