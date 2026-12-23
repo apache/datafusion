@@ -55,13 +55,19 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
 ----
 1
 
-# With `exclusive`, the existing rules leave every subquery in the plan.
+# With `exclusive`, the existing rules leave every subquery to
+# DecorrelateDependentJoins. A subquery that it declines stays in the plan.
 
 statement ok
 SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
 
-query error Physical plan does not support logical expression Exists
+query I rowsort
 SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+query error Physical plan does not support logical expression Exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a LIMIT 1);
 
 # DecorrelateDependentJoins removes a dependent join whose right input reads no
 # binding. Expected rows from DuckDB.
@@ -96,7 +102,7 @@ logical_plan
 01)LeftAnti Join:
 02)--Filter: t.a > Int32(1)
 03)----TableScan: t projection=[a]
-04)--SubqueryAlias: __correlated_sq_1
+04)--SubqueryAlias: __dj_right_1
 05)----Projection:
 06)------Filter: u.b > Int32(50)
 07)--------TableScan: u projection=[b]
@@ -117,8 +123,288 @@ SELECT a, s.b FROM t, LATERAL (SELECT b FROM u WHERE u.b = t.a) AS s;
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 
+# DecorrelatePredicateSubquery decorrelates this subquery only in the second
+# optimizer pass. In the first pass, DecorrelateDependentJoins declines it. The
+# plan must be the same as with `off`, including the alias numbers.
+statement ok
+CREATE TABLE v(c INT, d INT) AS VALUES (1, 1), (2, 3);
+
+query TT
+EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
+----
+logical_plan
+01)LeftSemi Join: t.a = __correlated_sq_2.d
+02)--TableScan: t projection=[a]
+03)--SubqueryAlias: __correlated_sq_2
+04)----Projection: v.d
+05)------RightSemi Join: u.b = v.c
+06)--------TableScan: u projection=[b]
+07)--------TableScan: v projection=[c, d]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(d@0, a@0)]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b@0, c@0)], projection=[d@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query TT
+EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
+----
+logical_plan
+01)LeftSemi Join: t.a = __correlated_sq_2.d
+02)--TableScan: t projection=[a]
+03)--SubqueryAlias: __correlated_sq_2
+04)----Projection: v.d
+05)------RightSemi Join: u.b = v.c
+06)--------TableScan: u projection=[b]
+07)--------TableScan: v projection=[c, d]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(d@0, a@0)]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b@0, c@0)], projection=[d@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE v;
+
 statement ok
 DROP TABLE t;
 
 statement ok
 DROP TABLE u;
+
+# DecorrelateDependentJoins pushes a dependent join through `Filter`,
+# `Projection` and `Union`. The existing rules don't decorrelate a subquery with
+# a correlated `UNION ALL` branch, so with `after_existing` these go through
+# DecorrelateDependentJoins. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE t1(a INT, b INT) AS VALUES (1, 10), (1, 11), (2, 20), (3, 30), (NULL, 40), (4, NULL);
+
+statement ok
+CREATE TABLE t2(a INT, b INT) AS VALUES (1, 10), (NULL, 0), (4, 99);
+
+statement ok
+CREATE TABLE t3(a INT, b INT) AS VALUES (3, 30), (5, 50);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I rowsort
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+1
+1
+3
+4
+
+query TT
+EXPLAIN SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+logical_plan
+01)MaterializedCte: name=__dj_left_1
+02)--TableScan: t1 projection=[a]
+03)--MaterializedCte: name=__dj_domain_3
+04)----Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)------Projection: t1.a AS __dj_binding_2
+06)--------MaterializedCteScan: name=__dj_left_1
+07)----LeftSemi Join: t1.a = __dj_right_4.__dj_binding_2
+08)------MaterializedCteScan: name=__dj_left_1
+09)------SubqueryAlias: __dj_right_4
+10)--------Union
+11)----------Projection: __dj_binding_2
+12)------------Inner Join: t2.a = __dj_binding_2
+13)--------------TableScan: t2 projection=[a]
+14)--------------MaterializedCteScan: name=__dj_domain_3
+15)----------Projection: __dj_binding_2
+16)------------Inner Join: t3.a = __dj_binding_2
+17)--------------TableScan: t3 projection=[a]
+18)--------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)MaterializedCteExec: name=__dj_left_1
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--MaterializedCteExec: name=__dj_domain_3
+04)----AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+05)------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+06)--------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)----------ProjectionExec: expr=[a@0 as __dj_binding_2]
+08)------------MaterializedCteScanExec: name=__dj_left_1
+09)----HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_2@0, a@0)], NullsEqual: true
+10)------CoalescePartitionsExec
+11)--------UnionExec
+12)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, a@0)], projection=[__dj_binding_2@0]
+13)------------CoalescePartitionsExec
+14)--------------MaterializedCteScanExec: name=__dj_domain_3
+15)------------DataSourceExec: partitions=1, partition_sizes=[1]
+16)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, a@0)], projection=[__dj_binding_2@0]
+17)------------CoalescePartitionsExec
+18)--------------MaterializedCteScanExec: name=__dj_domain_3
+19)------------DataSourceExec: partitions=1, partition_sizes=[1]
+20)------MaterializedCteScanExec: name=__dj_left_1
+
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+2 20
+NULL 40
+
+# The binding NULL has a match in t2, so the final join must treat NULL as
+# equal to NULL.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a IS NOT DISTINCT FROM t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+NULL 40
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b = t1.b UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b = t1.b);
+----
+1 10
+3 30
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a > t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < t1.a);
+----
+1 10
+1 11
+2 20
+3 30
+4 NULL
+
+# Outer columns in the select lists of the branches.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t1.b FROM t2 WHERE t2.a = t1.a UNION ALL SELECT t3.b + t1.b FROM t3 WHERE t3.a = t1.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+
+query I rowsort
+SELECT a FROM t1 WHERE a > 1 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+3
+4
+
+# The other conjuncts of the filter go below the dependent join. The left input
+# is then the comma join with its join condition, which push_down_filter turns
+# into an inner join inside the materialized left input, not a cross join.
+query III rowsort
+SELECT t1.a, t1.b, t2.b FROM t1, t2 WHERE t1.a = t2.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.b = t2.b + 40);
+----
+1 10 10
+1 11 10
+
+query TT
+EXPLAIN SELECT t1.a, t1.b, t2.b FROM t1, t2 WHERE t1.a = t2.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.b = t2.b + 40);
+----
+logical_plan
+01)MaterializedCte: name=__dj_left_1
+02)--Projection: t1.a, t1.b, t2.b
+03)----Inner Join: t1.a = t2.a
+04)------TableScan: t1 projection=[a, b]
+05)------TableScan: t2 projection=[a, b]
+06)--MaterializedCte: name=__dj_domain_4
+07)----Aggregate: groupBy=[[__dj_binding_2, __dj_binding_3]], aggr=[[]]
+08)------Projection: t1.a AS __dj_binding_2, t2.b AS __dj_binding_3
+09)--------MaterializedCteScan: name=__dj_left_1 projection=[a, b]
+10)----LeftSemi Join: t1.a = __dj_right_5.__dj_binding_2, t2.b = __dj_right_5.__dj_binding_3
+11)------MaterializedCteScan: name=__dj_left_1
+12)------SubqueryAlias: __dj_right_5
+13)--------Union
+14)----------Projection: __dj_binding_2, __dj_binding_3
+15)------------Inner Join: t3.a = __dj_binding_2
+16)--------------TableScan: t3 projection=[a]
+17)--------------MaterializedCteScan: name=__dj_domain_4
+18)----------Projection: __dj_binding_2, __dj_binding_3
+19)------------Inner Join: CAST(t3.b AS Int64) = CAST(__dj_binding_3 AS Int64) + Int64(40)
+20)--------------TableScan: t3 projection=[b]
+21)--------------MaterializedCteScan: name=__dj_domain_4
+physical_plan
+01)MaterializedCteExec: name=__dj_left_1
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)], projection=[a@2, b@3, b@1]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)------DataSourceExec: partitions=1, partition_sizes=[1]
+06)--MaterializedCteExec: name=__dj_domain_4
+07)----AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2, __dj_binding_3@1 as __dj_binding_3], aggr=[]
+08)------RepartitionExec: partitioning=Hash([__dj_binding_2@0, __dj_binding_3@1], 4), input_partitions=4
+09)--------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2, __dj_binding_3@1 as __dj_binding_3], aggr=[]
+10)----------ProjectionExec: expr=[a@0 as __dj_binding_2, b@1 as __dj_binding_3]
+11)------------MaterializedCteScanExec: name=__dj_left_1, projection=[a, b]
+12)----HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_2@0, a@0), (__dj_binding_3@1, b@2)], NullsEqual: true
+13)------CoalescePartitionsExec
+14)--------UnionExec
+15)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, a@0)], projection=[__dj_binding_2@0, __dj_binding_3@1]
+16)------------CoalescePartitionsExec
+17)--------------MaterializedCteScanExec: name=__dj_domain_4
+18)------------DataSourceExec: partitions=1, partition_sizes=[1]
+19)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(t3.b AS Int64)@1, __dj_binding_3 + Int64(40)@2)], projection=[__dj_binding_2@2, __dj_binding_3@3]
+20)------------ProjectionExec: expr=[b@0 as b, CAST(b@0 AS Int64) as CAST(t3.b AS Int64)]
+21)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+22)------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, __dj_binding_3@1 as __dj_binding_3, CAST(__dj_binding_3@1 AS Int64) + 40 as __dj_binding_3 + Int64(40)]
+23)--------------MaterializedCteScanExec: name=__dj_domain_4
+24)------MaterializedCteScanExec: name=__dj_left_1
+
+# The rule declines the join that reads a binding in the first optimizer pass.
+# `push_down_filter` then moves the filter below the alias `o`, so in the
+# second pass the binding `o.a` is not a column of the left input any more,
+# and the rule declines again.
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query error Physical plan does not support logical expression Exists
+SELECT o.a FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t3 ON t2.a = t3.a AND t3.a = o.a);
+
+# The outer subquery reads t1.a only inside the inner subquery, so its
+# dependent join has no binding. The rule declines it, because references that
+# reach past the directly enclosing query are not supported yet.
+query error Physical plan does not support logical expression Exists
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+----
+logical_plan
+01)Filter: EXISTS (<subquery>)
+02)--Subquery:
+03)----Projection: Int64(1)
+04)------Filter: EXISTS (<subquery>)
+05)--------Subquery:
+06)----------Projection: Int64(1)
+07)------------Filter: t3.a = outer_ref(t1.a) AND t3.b > outer_ref(t2.b)
+08)--------------TableScan: t3
+09)--------TableScan: t2 projection=[b]
+10)--TableScan: t1 projection=[a, b]
+physical_plan_error This feature is not implemented: Physical plan does not support logical expression Exists(Exists { subquery: <subquery>, negated: false })
+
+# The push-down replaces the outer reference in the inner projection, whose
+# column has no alias. The outer projection reads it by its original name.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT * FROM (SELECT t2.b + t1.b FROM t2 WHERE t2.a = t1.a));
+----
+1 10
+1 11
+4 NULL
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t3;

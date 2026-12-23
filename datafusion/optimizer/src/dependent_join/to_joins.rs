@@ -6,32 +6,28 @@
 
 use std::sync::Arc;
 
-use datafusion_common::Result;
-use datafusion_common::alias::AliasGenerator;
-use datafusion_expr::{JoinType, LogicalPlanBuilder, lit};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, NullEquality, Result};
+use datafusion_expr::{
+    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
+};
 
-use super::Removal;
 use super::node::{DependentJoin, DependentJoinKind};
+use super::push_down::Domain;
+use super::{Names, Removal};
 
-/// Replaces a dependent join whose right input reads no binding with an
-/// ordinary join.
+/// Replaces a dependent join with ordinary joins.
+///
+/// If the right input reads no binding, the dependent join becomes an ordinary
+/// join. Otherwise the right input is evaluated once for each row of the
+/// binding domain $D$, and a join matches the results to the rows of the left
+/// input (Neumann and Kemper 2015, §3.2):
+///
+/// $L \bowtie^{dep} R \equiv L \bowtie_{L =_{A(D)} D} (D \bowtie^{dep} R)$
 pub(super) fn remove_dependent_join(
     join: &DependentJoin,
-    alias_generator: &AliasGenerator,
+    names: &Names,
 ) -> Result<Removal> {
-    if !join.bindings.is_empty() {
-        let bindings = join
-            .bindings
-            .iter()
-            .map(|c| c.flat_name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Ok(Removal::Declined(format!(
-            "the {} subquery `{}` reads the bindings [{bindings}], and removal stopped at its root",
-            join.kind,
-            join.right.display()
-        )));
-    }
     let join_type = match join.kind {
         DependentJoinKind::Semi => JoinType::LeftSemi,
         DependentJoinKind::Anti => JoinType::LeftAnti,
@@ -45,15 +41,180 @@ pub(super) fn remove_dependent_join(
         }
     };
 
-    // The alias keeps the columns of the right input apart from those of the
-    // left input when both read the same table.
-    let right = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.right)))
-        .alias(alias_generator.next("__correlated_sq"))?
+    // The bindings are the outer references of the right input's own
+    // operators. A subquery inside the right input can read columns of the
+    // left input as well, which no binding stands for.
+    if let Some(column) = find_left_column_read_by_subquery(join)? {
+        return Ok(Removal::Declined(format!(
+            "a subquery inside the {} subquery reads the column {} of the left input `{}`",
+            join.kind,
+            column.flat_name(),
+            join.left.display()
+        )));
+    }
+
+    if join.bindings.is_empty() {
+        // The alias keeps the columns of the right input apart from those of
+        // the left input when both read the same table.
+        let right =
+            LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.right)))
+                .alias(names.next("right"))?
+                .build()?;
+        // The builder refuses a semi or anti join without a condition, so the
+        // condition is `true`, as in `DecorrelatePredicateSubquery`.
+        let plan = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
+            .join_on(right, join_type, [lit(true)])?
+            .build()?;
+        return Ok(Removal::Removed(plan));
+    }
+
+    // `push_down_filter` can move a filter with a subquery below the
+    // `SubqueryAlias` that names the columns its outer references read.
+    if let Some(binding) = join
+        .bindings
+        .iter()
+        .find(|binding| !join.left.schema().has_column(binding))
+    {
+        return Ok(Removal::Declined(format!(
+            "the binding {} of the {} subquery is not a column of the left input `{}`",
+            binding.flat_name(),
+            join.kind,
+            join.left.display()
+        )));
+    }
+
+    if let Some(subquery) = find_correlated_subquery(&join.right)? {
+        return Ok(Removal::Declined(format!(
+            "the {} subquery contains the correlated subquery `{subquery}`",
+            join.kind
+        )));
+    }
+
+    // Build D from the left input. Each binding gets a column with a fresh
+    // name, which no column of the right input has.
+    let left = SharedLeft::new(
+        Arc::unwrap_or_clone(Arc::clone(&join.left)),
+        names.next("left"),
+    );
+    let bindings = join
+        .bindings
+        .iter()
+        .map(|column| (column.clone(), names.next("binding")))
+        .collect::<Vec<_>>();
+    let domain_body = LogicalPlanBuilder::from(left.read())
+        .project(
+            bindings
+                .iter()
+                .map(|(column, name)| Expr::Column(column.clone()).alias(name)),
+        )?
+        .distinct()?
         .build()?;
-    // The builder refuses a semi or anti join without a condition, so the
-    // condition is `true`, as in `DecorrelatePredicateSubquery`.
-    let plan = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
-        .join_on(right, join_type, [lit(true)])?
+    let domain_cte = MaterializedCteBuilder::new(names.next("domain"), domain_body);
+
+    let domain = Domain {
+        cte: &domain_cte,
+        bindings: &bindings,
+    };
+    let right = match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&join.right)))? {
+        Removal::Removed(right) => right,
+        declined @ Removal::Declined(_) => return Ok(declined),
+    };
+
+    // Match each row of the left input with the results for its bindings.
+    // NULL equals NULL here: a row of D stands for one combination of binding
+    // values, including combinations that contain NULL.
+    let alias = names.next("right");
+    let left_keys = bindings
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect::<Vec<_>>();
+    let right_keys = bindings
+        .iter()
+        .map(|(_, name)| Column::new(Some(alias.as_str()), name))
+        .collect::<Vec<_>>();
+    let right = LogicalPlanBuilder::from(right).alias(alias)?.build()?;
+    let joined = LogicalPlanBuilder::from(left.read())
+        .join_detailed(
+            right,
+            join_type,
+            (left_keys, right_keys),
+            None,
+            NullEquality::NullEqualsNull,
+        )?
         .build()?;
-    Ok(Removal::Removed(plan))
+
+    let plan = domain_cte.build(joined)?.into();
+    Ok(Removal::Removed(left.wrap(plan)?))
+}
+
+/// How the rule reads the left input of a dependent join twice: once to build
+/// $D$, and once for the join that replaces the dependent join.
+///
+/// The rule materializes the left input, so that it is evaluated once.
+struct SharedLeft {
+    cte: MaterializedCteBuilder,
+}
+
+impl SharedLeft {
+    fn new(left: LogicalPlan, name: String) -> Self {
+        Self {
+            cte: MaterializedCteBuilder::new(name, left),
+        }
+    }
+
+    /// A plan that returns the rows of the left input.
+    fn read(&self) -> LogicalPlan {
+        self.cte.scan().into()
+    }
+
+    /// Wraps `plan`, which reads the left input through [`Self::read`], so
+    /// that the left input is evaluated for it.
+    fn wrap(self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        Ok(self.cte.build(plan)?.into())
+    }
+}
+
+/// Returns a column of the left input of `join` that a subquery inside its
+/// right input reads, at any depth.
+///
+/// A column that both the left input and the right input provide counts as a
+/// column of the left input, so the rule declines a dependent join that it
+/// could remove.
+fn find_left_column_read_by_subquery(join: &DependentJoin) -> Result<Option<Column>> {
+    let left_schema = join.left.schema();
+    let mut found = None;
+    join.right.apply(|node| {
+        node.apply_subqueries(|subquery| {
+            subquery.apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    expr.apply(|expr| {
+                        if let Expr::OuterReferenceColumn(_, column) = expr
+                            && left_schema.has_column(column)
+                        {
+                            found = Some(column.clone());
+                            return Ok(TreeNodeRecursion::Stop);
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })
+        })
+    })?;
+    Ok(found)
+}
+
+/// Returns the first subquery expression in `plan` whose subquery reads
+/// columns of an enclosing query.
+fn find_correlated_subquery(plan: &LogicalPlan) -> Result<Option<String>> {
+    let mut found = None;
+    plan.apply(|node| {
+        node.apply_subqueries(|subquery| match subquery {
+            LogicalPlan::Subquery(subquery) if !subquery.outer_ref_columns.is_empty() => {
+                found = Some(subquery.subquery.display().to_string());
+                Ok(TreeNodeRecursion::Stop)
+            }
+            _ => Ok(TreeNodeRecursion::Continue),
+        })
+    })?;
+    Ok(found)
 }

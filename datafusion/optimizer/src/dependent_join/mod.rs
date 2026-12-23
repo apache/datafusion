@@ -7,12 +7,14 @@
 
 mod from_subqueries;
 mod node;
+mod push_down;
 mod to_joins;
 
+use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::DependentJoinDecorrelation;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, internal_err};
-use datafusion_expr::LogicalPlan;
+use datafusion_expr::{LogicalPlan, MaterializedCtePlan};
 use log::debug;
 
 use crate::optimizer::ApplyOrder;
@@ -29,7 +31,8 @@ use to_joins::remove_dependent_join;
 /// unchanged.
 ///
 /// The rule creates dependent joins for `EXISTS` and `NOT EXISTS` in a `WHERE`
-/// conjunct, and removes those whose right input reads no binding.
+/// conjunct. It removes a dependent join whose right input reads bindings only
+/// through `Filter`, `Projection` and `Union`.
 #[derive(Default, Debug)]
 pub(crate) struct DecorrelateDependentJoins {}
 
@@ -67,12 +70,13 @@ impl OptimizerRule for DecorrelateDependentJoins {
 
         // Remove the dependent joins from the top down, and stop at the first
         // one that cannot be removed.
+        let names = Names::for_plan(&plan)?;
         let mut declined = None;
         let removed = with_joins.data.transform_down(|plan| {
             let Some(join) = DependentJoin::from_plan(&plan) else {
                 return Ok(Transformed::no(plan));
             };
-            match remove_dependent_join(join, config.alias_generator())? {
+            match remove_dependent_join(join, &names)? {
                 Removal::Removed(new_plan) => Ok(Transformed::yes(new_plan)),
                 Removal::Declined(reason) => {
                     declined = Some(reason);
@@ -108,4 +112,51 @@ enum Removal {
     Removed(LogicalPlan),
     /// The dependent join cannot be removed, for the given reason.
     Declined(String),
+}
+
+/// The start of every name that the rule gives a column, an alias or a CTE.
+const NAME_PREFIX: &str = "__dj_";
+
+/// Generates the names that the rule gives columns, aliases and CTEs, such as
+/// `__dj_binding_3`.
+///
+/// The rule doesn't use the optimizer's shared [`AliasGenerator`]. It takes
+/// names before it knows whether it will decline, and names taken from the
+/// shared generator would change the names that later rules give, even when
+/// this rule leaves the plan unchanged.
+struct Names(AliasGenerator);
+
+impl Names {
+    /// Returns a generator whose names differ from every name that an earlier
+    /// run of the rule left in `plan`.
+    fn for_plan(plan: &LogicalPlan) -> Result<Self> {
+        let generator = AliasGenerator::new();
+        let note = |name: &str| {
+            if let Some(id) = name
+                .strip_prefix(NAME_PREFIX)
+                .and_then(|rest| rest.rsplit_once('_'))
+                .and_then(|(_, id)| id.parse::<usize>().ok())
+            {
+                generator.update_min_id(id);
+            }
+        };
+        plan.apply_with_subqueries(|node| {
+            for (qualifier, field) in node.schema().iter() {
+                note(field.name());
+                if let Some(qualifier) = qualifier {
+                    note(qualifier.table());
+                }
+            }
+            if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node {
+                note(cte.name());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(Self(generator))
+    }
+
+    /// Returns a new name for the given role, such as `binding`.
+    fn next(&self, role: &str) -> String {
+        self.0.next(&format!("{NAME_PREFIX}{role}"))
+    }
 }

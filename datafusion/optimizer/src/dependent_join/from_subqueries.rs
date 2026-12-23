@@ -14,8 +14,15 @@ use datafusion_expr::{Expr, Filter, LogicalPlan};
 
 use super::node::{DependentJoin, DependentJoinKind};
 
-/// Replaces each `EXISTS` and `NOT EXISTS` conjunct of a `Filter` with a
-/// dependent join of kind semi or anti below the filter.
+/// Replaces a `Filter` with `EXISTS` or `NOT EXISTS` conjuncts with a dependent
+/// join of kind semi or anti for each of them, above a `Filter` with the other
+/// conjuncts.
+///
+/// The other conjuncts go below the dependent joins, so that they filter the
+/// left input. Each semi or anti join keeps or drops a row of its left input
+/// on its own, so the order gives the same rows. A comma-separated `FROM` is
+/// a cross join below the filter until `push_down_filter` turns it into
+/// joins, and the left input must contain the join conditions for that.
 pub(super) fn create_dependent_joins(
     plan: LogicalPlan,
 ) -> Result<Transformed<LogicalPlan>> {
@@ -32,7 +39,10 @@ pub(super) fn create_dependent_joins(
     let (exists, others): (Vec<_>, Vec<_>) = split_conjunction_owned(filter.predicate)
         .into_iter()
         .partition(|expr| matches!(expr, Expr::Exists(_)));
-    let mut input = Arc::unwrap_or_clone(filter.input);
+    let mut input = match conjunction(others) {
+        Some(predicate) => LogicalPlan::Filter(Filter::try_new(predicate, filter.input)?),
+        None => Arc::unwrap_or_clone(filter.input),
+    };
     for expr in exists {
         let Expr::Exists(Exists { subquery, negated }) = expr else {
             return internal_err!("expected an EXISTS conjunct, got {expr}");
@@ -61,11 +71,5 @@ pub(super) fn create_dependent_joins(
         .into_plan();
     }
 
-    let plan = match conjunction(others) {
-        Some(predicate) => {
-            LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(input))?)
-        }
-        None => input,
-    };
-    Ok(Transformed::yes(plan))
+    Ok(Transformed::yes(input))
 }
