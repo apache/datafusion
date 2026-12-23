@@ -936,6 +936,137 @@ impl StringViewArrayBuilder {
     }
 }
 
+/// Builder for a [`StringViewArray`] whose rows are either views into the data
+/// buffers of an existing array or newly written strings.
+///
+/// The existing buffers are shared, not copied, and are left out of the result
+/// when no row points into them.
+pub(crate) struct ZeroCopyStringViewBuilder<'a> {
+    source_buffers: &'a Arc<[Buffer]>,
+    uses_source_buffers: bool,
+    /// `completed` starts with `source_buffers` once a long string has been
+    /// written, so that buffer indexes are the same for both kinds of rows.
+    inner: StringViewArrayBuilder,
+}
+
+impl<'a> ZeroCopyStringViewBuilder<'a> {
+    pub fn with_capacity(
+        item_capacity: usize,
+        source_buffers: &'a Arc<[Buffer]>,
+    ) -> Self {
+        Self {
+            source_buffers,
+            uses_source_buffers: false,
+            inner: StringViewArrayBuilder::with_capacity(item_capacity),
+        }
+    }
+
+    #[inline]
+    pub fn append_null(&mut self) {
+        self.inner.append_placeholder();
+    }
+
+    /// Appends an existing view without copying the string it refers to.
+    ///
+    /// # Safety
+    ///
+    /// `view` must be a valid view of a UTF-8 string that is either inline or
+    /// stored in the source buffers.
+    #[inline]
+    pub unsafe fn append_view(&mut self, view: u128) {
+        let is_long = view as u32 as usize > MAX_INLINE_LEN;
+        debug_assert!(
+            !is_long
+                || (ByteView::from(view).buffer_index as usize)
+                    < self.source_buffers.len(),
+            "long view buffer_index out of bounds for source_buffers"
+        );
+        self.uses_source_buffers |= is_long;
+        self.inner.views.push(view);
+    }
+
+    /// Appends a string by copying it.
+    ///
+    /// # Errors
+    ///
+    /// See [`StringViewArrayBuilder::try_append_value`].
+    pub fn try_append_value(&mut self, value: &str) -> Result<()> {
+        if value.len() > MAX_INLINE_LEN
+            && self.inner.completed.is_empty()
+            && !self.source_buffers.is_empty()
+        {
+            self.inner
+                .completed
+                .extend(self.source_buffers.iter().cloned());
+        }
+        self.inner.try_append_value(value)
+    }
+
+    /// Finalize into a [`StringViewArray`] using the caller-supplied null
+    /// buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `null_buffer.len()` does not match the number of
+    /// appended rows.
+    pub fn finish(self, null_buffer: Option<NullBuffer>) -> Result<StringViewArray> {
+        let Self {
+            source_buffers,
+            uses_source_buffers,
+            mut inner,
+        } = self;
+        if let Some(ref n) = null_buffer
+            && n.len() != inner.views.len()
+        {
+            return internal_err!(
+                "Null buffer length ({}) must match row count ({})",
+                n.len(),
+                inner.views.len()
+            );
+        }
+        let null_count = null_buffer.as_ref().map_or(0, |n| n.null_count());
+        debug_assert!(
+            null_count >= inner.placeholder_count,
+            "{} placeholder rows but null buffer has {null_count} nulls",
+            inner.placeholder_count,
+        );
+
+        inner.flush_in_progress();
+        let buffers = if inner.completed.is_empty() {
+            if uses_source_buffers {
+                Arc::clone(source_buffers)
+            } else {
+                Arc::from([])
+            }
+        } else {
+            if !uses_source_buffers && !source_buffers.is_empty() {
+                inner.completed.drain(..source_buffers.len());
+                let removed = source_buffers.len() as u32;
+                for view in &mut inner.views {
+                    if *view as u32 as usize > MAX_INLINE_LEN {
+                        let mut long = ByteView::from(*view);
+                        long.buffer_index -= removed;
+                        *view = long.as_u128();
+                    }
+                }
+            }
+            inner.completed.into()
+        };
+
+        // SAFETY: `append_view` requires valid views into `source_buffers`, which
+        // keep their indexes in `buffers` whenever a long view refers to them.
+        // The other views were built by `inner` from `&str` values, and their
+        // indexes were adjusted above if the source buffers were removed.
+        Ok(unsafe {
+            StringViewArray::new_unchecked(
+                ScalarBuffer::from(inner.views),
+                buffers,
+                null_buffer,
+            )
+        })
+    }
+}
+
 /// [`StringWriter`] for [`StringViewArrayBuilder`].
 ///
 /// The writer accumulates the first up-to-12 bytes of a row in a stack
@@ -2143,5 +2274,58 @@ mod tests {
         for i in 0..100 {
             assert_eq!(array.value(i), value);
         }
+    }
+
+    #[test]
+    fn zero_copy_string_view_builder_combines_buffers() {
+        let blocks = [
+            "first source block, long string",
+            "second source block, long string",
+        ];
+        let source_buffers: Arc<[Buffer]> =
+            blocks.iter().map(|s| Buffer::from(s.as_bytes())).collect();
+        let source_views: Vec<u128> = (0..)
+            .zip(blocks)
+            .map(|(i, s)| make_view(s.as_bytes(), i, 0))
+            .collect();
+        let written = "x".repeat(STRING_VIEW_INIT_BLOCK_SIZE as usize);
+
+        // (rows taken from the source, rows written, expected number of buffers)
+        for (num_source, num_written, num_buffers) in
+            [(0, 0, 0), (2, 0, 2), (0, 5, 2), (2, 5, 4)]
+        {
+            let mut builder =
+                ZeroCopyStringViewBuilder::with_capacity(16, &source_buffers);
+            let mut expected = vec![None, Some("short")];
+            builder.append_null();
+            builder.try_append_value("short").unwrap();
+            for i in 0..num_source.max(num_written) {
+                if i < num_written {
+                    builder.try_append_value(&written).unwrap();
+                    expected.push(Some(&written));
+                }
+                if i < num_source {
+                    // SAFETY: the view refers to block `i` of `source_buffers`.
+                    unsafe { builder.append_view(source_views[i]) };
+                    expected.push(Some(blocks[i]));
+                }
+            }
+
+            let nulls = expected.iter().map(Option::is_some).collect();
+            let array = builder.finish(Some(nulls)).unwrap();
+            array.to_data().validate_full().unwrap();
+            assert_eq!(array.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(array.data_buffers().len(), num_buffers);
+            assert_eq!(
+                Arc::ptr_eq(array.data_buffers(), &source_buffers),
+                num_source > 0 && num_written == 0
+            );
+        }
+
+        let mut builder = ZeroCopyStringViewBuilder::with_capacity(2, &source_buffers);
+        builder.try_append_value("a").unwrap();
+        builder.try_append_value("b").unwrap();
+        let wrong_len = NullBuffer::from(vec![true]);
+        assert!(builder.finish(Some(wrong_len)).is_err());
     }
 }
