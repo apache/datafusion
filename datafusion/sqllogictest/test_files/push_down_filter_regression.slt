@@ -1087,3 +1087,42 @@ drop table case_key_pushdown;
 
 statement ok
 reset datafusion.execution.parquet.pushdown_filters;
+
+# The physical filter pushdown must not undo the decision of the logical
+# `PushDownFilter`. Four conjuncts that each use `u` one time copy its 35 nodes
+# three extra times, which is over the limit of 100. So they stay above the
+# projection, although a `FilterExec` below it could absorb them.
+
+statement ok
+CREATE TABLE bloat_t(a BIGINT, c INT) AS VALUES (0, 1), (0, 6), (1, 7);
+
+query TT
+EXPLAIN SELECT u, c FROM (
+  SELECT a * 2 + a * 3 + a * 4 + a * 5 + a * 6 + a * 7 + a * 8 + a * 9 + a * 10 AS u, c
+  FROM bloat_t
+)
+WHERE c > 5 AND u % 2 = 0 AND u % 3 = 0 AND u % 5 = 0 AND u % 7 = 0;
+----
+logical_plan
+01)Filter: u % Int64(2) = Int64(0) AND u % Int64(3) = Int64(0) AND u % Int64(5) = Int64(0) AND u % Int64(7) = Int64(0)
+02)--Projection: bloat_t.a * Int64(2) + bloat_t.a * Int64(3) + bloat_t.a * Int64(4) + bloat_t.a * Int64(5) + bloat_t.a * Int64(6) + bloat_t.a * Int64(7) + bloat_t.a * Int64(8) + bloat_t.a * Int64(9) + bloat_t.a * Int64(10) AS u, bloat_t.c
+03)----Filter: bloat_t.c > Int32(5)
+04)------TableScan: bloat_t projection=[a, c]
+physical_plan
+01)FilterExec: u@0 % 2 = 0 AND u@0 % 3 = 0 AND u@0 % 5 = 0 AND u@0 % 7 = 0
+02)--ProjectionExec: expr=[a@0 * 2 + a@0 * 3 + a@0 * 4 + a@0 * 5 + a@0 * 6 + a@0 * 7 + a@0 * 8 + a@0 * 9 + a@0 * 10 as u, c@1 as c]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+04)------FilterExec: c@1 > 5
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II
+SELECT u, c FROM (
+  SELECT a * 2 + a * 3 + a * 4 + a * 5 + a * 6 + a * 7 + a * 8 + a * 9 + a * 10 AS u, c
+  FROM bloat_t
+)
+WHERE c > 5 AND u % 2 = 0 AND u % 3 = 0 AND u % 5 = 0 AND u % 7 = 0;
+----
+0 6
+
+statement ok
+drop table bloat_t;

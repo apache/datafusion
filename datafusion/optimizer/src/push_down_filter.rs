@@ -61,6 +61,7 @@ use datafusion_expr::{
     BinaryExpr, Distinct, EmptyRelation, Expr, Filter, Operator, Projection,
     TableProviderFilterPushDown, and, or,
 };
+use datafusion_expr_common::projection_inlining::exceeds_projection_inlining_bloat;
 
 use crate::extract_leaf_expressions::is_pure_extraction_projection;
 use crate::optimizer::ApplyOrder;
@@ -1435,37 +1436,6 @@ impl OptimizerRule for PushDownFilter {
     }
 }
 
-/// Attempts to push `predicate` into a `FilterExec` below `projection
-///
-/// # Returns
-/// (plan, remaining_predicate)
-///
-/// `plan` is a LogicalPlan for `projection` with possibly a new FilterExec below it.
-/// `remaining_predicate` is any part of the predicate that could not be pushed down
-///
-/// # Args
-/// - predicates: Split predicates like `[foo=5, bar=6]`
-/// - projection: The target projection plan to push down the predicates
-///
-/// # Example
-///
-/// Pushing a predicate like `foo=5 AND bar=6` with an input plan like this:
-///
-/// ```text
-/// Projection(foo, c+d as bar)
-/// ```
-///
-/// Might result in returning `remaining_predicate` of `bar=6` and a plan like
-///
-/// ```text
-/// Projection(foo, c+d as bar)
-///  Filter(foo=5)
-///   ...
-/// ```
-/// Maximum AST node bloat permitted when inlining computed projection
-/// expressions into pushed-down filter predicates.
-const MAX_PROJECTION_INLINING_BLOAT: usize = 100;
-
 /// Returns the number of AST nodes in `expr`.
 fn expr_node_count(expr: &Expr) -> usize {
     let mut count = 0usize;
@@ -1474,6 +1444,25 @@ fn expr_node_count(expr: &Expr) -> usize {
         Ok(TreeNodeRecursion::Continue)
     });
     count
+}
+
+/// Counts how often `predicate` uses each column of `pushable_map`.
+fn pushable_column_uses<'a>(
+    predicate: &Expr,
+    pushable_map: &'a HashMap<Column, &Expr>,
+) -> HashMap<&'a Column, usize> {
+    let mut uses = HashMap::new();
+    predicate
+        .apply(|e| {
+            if let Expr::Column(c) = e
+                && let Some((column, _)) = pushable_map.get_key_value(c)
+            {
+                *uses.entry(column).or_default() += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("closure never fails");
+    uses
 }
 
 fn contains_subquery_or_outer_ref(expr: &Expr) -> bool {
@@ -1620,6 +1609,33 @@ fn try_split_projection(
     Ok(Some(LogicalPlan::Projection(upper_proj)))
 }
 
+/// Attempts to push `predicate` into a `FilterExec` below `projection
+///
+/// # Returns
+/// (plan, remaining_predicate)
+///
+/// `plan` is a LogicalPlan for `projection` with possibly a new FilterExec below it.
+/// `remaining_predicate` is any part of the predicate that could not be pushed down
+///
+/// # Args
+/// - predicates: Split predicates like `[foo=5, bar=6]`
+/// - projection: The target projection plan to push down the predicates
+///
+/// # Example
+///
+/// Pushing a predicate like `foo=5 AND bar=6` with an input plan like this:
+///
+/// ```text
+/// Projection(foo, c+d as bar)
+/// ```
+///
+/// Might result in returning `remaining_predicate` of `bar=6` and a plan like
+///
+/// ```text
+/// Projection(foo, c+d as bar)
+///  Filter(foo=5)
+///   ...
+/// ```
 fn rewrite_projection(
     predicates: Vec<Expr>,
     mut projection: Projection,
@@ -1681,63 +1697,29 @@ fn rewrite_projection(
             }
         }
 
-        // Compute AST node counts for non-leaf pushable projection expressions.
-        let pushable_sizes: HashMap<&Column, usize> = pushable_map
+        let references: Vec<HashMap<&Column, usize>> = candidate_push_predicates
             .iter()
-            .filter_map(|(col, expr)| {
-                let size = expr_node_count(expr);
-                (size > 1).then_some((col, size))
-            })
+            .map(|predicate| pushable_column_uses(predicate, &pushable_map))
             .collect();
-
-        // Count total references to each non-leaf computed column across all
-        // candidate predicates to detect cross-predicate duplicate bloat.
-        let mut total_col_refs: HashMap<&Column, usize> = HashMap::new();
-        for pred in &candidate_push_predicates {
-            let _ = pred.apply(|e| {
-                if let Expr::Column(c) = e
-                    && let Some((key, _)) = pushable_sizes.get_key_value(c)
-                {
-                    *total_col_refs.entry(*key).or_insert(0) += 1;
-                }
-                Ok(TreeNodeRecursion::Continue)
+        let kept_columns: HashSet<&Column> = keep_predicates
+            .iter()
+            .flat_map(|predicate| pushable_column_uses(predicate, &pushable_map))
+            .map(|(column, _)| column)
+            .collect();
+        let exceeds_bloat =
+            exceeds_projection_inlining_bloat(&references, &kept_columns, |column| {
+                expr_node_count(pushable_map[column])
             });
-        }
-
-        let bloated_cols: HashSet<&Column> = total_col_refs
-            .iter()
-            .filter_map(|(col, &k)| {
-                let s = pushable_sizes[col];
-                let dup_bloat = k.saturating_sub(1).saturating_mul(s.saturating_sub(1));
-                (dup_bloat > MAX_PROJECTION_INLINING_BLOAT).then_some(*col)
-            })
-            .collect();
 
         let mut push_predicates = vec![];
         let mut split_predicates = vec![];
-        for pred in candidate_push_predicates {
-            let mut exceeds_bloat = false;
-            let mut added_nodes = 0usize;
-            let _ = pred.apply(|e| {
-                if let Expr::Column(c) = e {
-                    if bloated_cols.contains(c) {
-                        exceeds_bloat = true;
-                        return Ok(TreeNodeRecursion::Stop);
-                    }
-                    if let Some(&s) = pushable_sizes.get(c) {
-                        added_nodes = added_nodes.saturating_add(s - 1);
-                        if added_nodes > MAX_PROJECTION_INLINING_BLOAT {
-                            exceeds_bloat = true;
-                            return Ok(TreeNodeRecursion::Stop);
-                        }
-                    }
-                }
-                Ok(TreeNodeRecursion::Continue)
-            });
+        for (predicate, exceeds_bloat) in
+            candidate_push_predicates.into_iter().zip(exceeds_bloat)
+        {
             if exceeds_bloat {
-                split_predicates.push(pred);
+                split_predicates.push(predicate);
             } else {
-                push_predicates.push(pred);
+                push_predicates.push(predicate);
             }
         }
 
@@ -2091,6 +2073,8 @@ mod tests {
     use crate::test::*;
     use datafusion_expr::test::function_stub::{count, sum};
     use insta::assert_snapshot;
+
+    use datafusion_expr_common::projection_inlining::MAX_PROJECTION_INLINING_BLOAT;
 
     use super::*;
 
@@ -5843,6 +5827,30 @@ mod tests {
           TableScan: test, full_filters=[test.a + UInt32(1) > UInt32(10), CAST(test.b AS Int64) = Int64(5)]
         "
         )
+    }
+
+    #[test]
+    fn large_single_use_projection_expr_still_pushes_to_scan() -> Result<()> {
+        // `x` has 121 nodes, but the filter uses it one time. So the push down
+        // makes no extra copy.
+        let large = (0..60u32).fold(col("a"), |acc, i| acc + lit(i));
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![large.clone().alias("x")])?
+            .filter(col("x").gt(lit(10u32)))?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let LogicalPlan::Projection(projection) = &optimized else {
+            panic!("expected a Projection at the top:\n{optimized}");
+        };
+        let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
+            panic!("expected a TableScan below the Projection:\n{optimized}");
+        };
+        // The test table qualifies `a` as `test.a`.
+        assert_eq!(scan.filters.len(), 1);
+        assert_eq!(expr_node_count(&scan.filters[0]), 123);
+        Ok(())
     }
 
     #[test]
