@@ -14,28 +14,6 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
-### `ExtensionFunctionNode` `oneof` on physical function proto nodes
-
-`PhysicalScalarUdfNode`, `PhysicalHigherOrderUdfNode`,
-`PhysicalAggregateExprNode`, and `PhysicalWindowExprNode` in
-`datafusion-proto-models` now carry self-encoded stateful functions through an
-`ExtensionFunctionNode { name, payload }` variant in their function `oneof`
-([#28009]):
-
-- `PhysicalScalarUdfNode.name` and `PhysicalHigherOrderUdfNode.name` moved into
-  a `function` `oneof` (`Function::Name` or `Function::Extension`). Field tag
-  `1` is unchanged, so binary protobuf and `pbjson` JSON stay wire-compatible
-  for stateless and `PhysicalExtensionCodec` functions.
-- `PhysicalAggregateExprNode::AggregateFunction` gained an `Extension` variant.
-- `PhysicalWindowExprNode::WindowFunction` gained `ExtensionAggrFunction` and
-  `ExtensionWindowFunction` variants.
-
-On `ExecutionPlanEncodeCtx`, the bytes-only `encode_udf`, `encode_udaf`, and
-`encode_udwf` methods are deprecated in favor of `encode_udaf_definition`,
-`encode_udwf_definition`, and `encode_expr` (for scalar functions).
-
-[#28009]: https://github.com/apache/datafusion/pull/28009
-
 ### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 
 Remove any explicit setting of `datafusion.execution.coalesce_batches`
