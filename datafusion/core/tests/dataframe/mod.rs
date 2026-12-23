@@ -10,8 +10,9 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray,
     FixedSizeListBuilder, Float16Array, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int32Builder, Int64Array, LargeListArray, ListArray,
-    ListBuilder, RecordBatch, StringArray, StringBuilder, StructBuilder, UInt8Array,
-    UInt16Array, UInt32Array, UInt32Builder, UInt64Array, UnionArray, record_batch,
+    ListBuilder, NullArray, RecordBatch, StringArray, StringBuilder, StructBuilder,
+    UInt8Array, UInt16Array, UInt32Array, UInt32Builder, UInt64Array, UnionArray,
+    record_batch,
 };
 use arrow::buffer::ScalarBuffer;
 use arrow::compute::kernels::numeric::add;
@@ -131,6 +132,36 @@ async fn assert_logical_expr_schema_eq_physical_expr_schema(df: DataFrame) -> Re
     let physical_expr_schema = batches[0].schema();
     assert_eq!(logical_expr_schema, physical_expr_schema);
     Ok(())
+}
+
+/// n rows with id = 0..n, split into batches of batch_size rows.
+fn id_batches(n: i32, batch_size: usize) -> Result<Vec<RecordBatch>> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    (0..n)
+        .step_by(batch_size)
+        .map(|start| {
+            let end = (start + batch_size as i32).min(n);
+            let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(start..end));
+            Ok(RecordBatch::try_new(Arc::clone(&schema), vec![ids])?)
+        })
+        .collect()
+}
+
+/// All values of an Int32 column across batches, in output order.
+fn column_values(batches: &[RecordBatch], name: &str) -> Vec<i32> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -7780,6 +7811,607 @@ async fn test_dataframe_macro_does_not_shadow_caller_items() -> Result<()> {
     }
 
     let df = dataframe!("id" => SessionContext::ids())?;
+    assert_eq!(df.count().await?, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let scores: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+    let names: ArrayRef =
+        Arc::new(StringArray::from(vec![Some("foo"), Some("bar"), None]));
+
+    let df = df
+        .with_array_column("score", scores)?
+        .with_array_column("name", names)?;
+
+    // Each column keeps the type of its array.
+    let schema = df.schema();
+    assert_eq!(
+        schema.field_with_name(None, "score")?.data_type(),
+        &DataType::Float64
+    );
+    assert_eq!(
+        schema.field_with_name(None, "name")?.data_type(),
+        &DataType::Utf8
+    );
+
+    assert_eq!(df.clone().count().await?, 3);
+    assert_batches_eq!(
+        &[
+            "+----+-------+------+",
+            "| id | score | name |",
+            "+----+-------+------+",
+            "| 1  | 1.0   | foo  |",
+            "| 2  | 2.0   | bar  |",
+            "| 3  | 3.0   |      |",
+            "+----+-------+------+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_replaces_existing_column() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
+    let new_id: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+    let df = df.with_array_column("id", new_id)?;
+
+    // Same position, new type, other columns untouched.
+    assert_eq!(
+        df.schema().field_with_unqualified_name("id")?.data_type(),
+        &DataType::Utf8
+    );
+    assert_batches_eq!(
+        &[
+            "+----+------+",
+            "| id | data |",
+            "+----+------+",
+            "| a  | 42   |",
+            "| b  | 43   |",
+            "| c  | 44   |",
+            "+----+------+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_replaces_array_column() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let first: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let second: ArrayRef = Arc::new(Int32Array::from(vec![11, 21, 31]));
+    let df = df
+        .with_array_column("extra", first)?
+        .with_array_column("extra", second)?;
+
+    assert_eq!(df.schema().fields().len(), 2);
+    assert_batches_eq!(
+        &[
+            "+----+-------+",
+            "| id | extra |",
+            "+----+-------+",
+            "| 1  | 11    |",
+            "| 2  | 21    |",
+            "| 3  | 31    |",
+            "+----+-------+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[test]
+fn test_with_array_column_ambiguous_name() -> Result<()> {
+    let left = dataframe!("id" => [1, 2, 3])?.alias("l")?;
+    let right = dataframe!("id" => [1, 2, 3])?.alias("r")?;
+    let joined = left.join(right, JoinType::Inner, &["id"], &["id"], None)?;
+    let a: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
+    let err = joined.with_array_column("id", a).unwrap_err();
+    assert_contains!(err.to_string(), "ambiguous");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_length_mismatch() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let too_short: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+    let df = df.with_array_column("extra", too_short)?;
+    let err = df.collect().await.unwrap_err();
+    assert!(err.to_string().contains("rows"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_row_order_multi_partition() -> Result<()> {
+    const ROWS: i32 = 1_000;
+    // The session asks for 8 partitions. The input of `with_array_column` is
+    // still planned on one, so the filter is not spread over partitions and
+    // the rows keep their order.
+    let config = SessionConfig::new().with_target_partitions(8);
+    let ctx = SessionContext::new_with_config(config);
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS));
+
+    let df = ctx
+        .read_batches(id_batches(ROWS, 100)?)?
+        .filter(col("id").gt_eq(lit(0)))?
+        .with_array_column("tag", tag)?;
+
+    assert_eq!(df.clone().count().await?, ROWS as usize);
+    let mismatched = df.filter(col("id").not_eq(col("tag")))?.count().await?;
+    assert_eq!(
+        mismatched, 0,
+        "rows were paired with the wrong array values"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_with_array_column_reads_partitions_in_order() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    // 4 partitions x 2 batches x 3 rows, ids 0..24 laid out partition-major:
+    // partition 0 = [0,1,2],[3,4,5]; partition 1 = [6,7,8],[9,10,11]; ...
+    let partitions: Vec<Vec<RecordBatch>> = (0..4)
+        .map(|p| {
+            (0..2)
+                .map(|b| {
+                    let start = p * 6 + b * 3;
+                    let ids: ArrayRef =
+                        Arc::new(Int32Array::from_iter_values(start..start + 3));
+                    Ok(RecordBatch::try_new(Arc::clone(&schema), vec![ids])?)
+                })
+                .collect::<Result<_>>()
+        })
+        .collect::<Result<_>>()?;
+    let table = MemTable::try_new(Arc::clone(&schema), partitions)?;
+
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values((0..24).map(|i| i * 100)));
+    let df = ctx
+        .read_table(Arc::new(table))?
+        .with_array_column("tag", tag)?;
+
+    let batches = df.collect().await?;
+    let ids = column_values(&batches, "id");
+    let tags = column_values(&batches, "tag");
+    // Partition 0 first, then 1, 2, 3 — same order as collect_partitioned() flattened.
+    assert_eq!(ids, (0..24).collect::<Vec<_>>());
+    assert_eq!(tags, ids.iter().map(|i| i * 100).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// A table of 4 partitions x 2 batches x 3 rows, with ids 0..24 laid out
+/// partition-major: partition 0 = [0,1,2],[3,4,5]; partition 1 = [6,7,8],...
+fn four_partition_id_table() -> Result<MemTable> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let partitions: Vec<Vec<RecordBatch>> = (0..4)
+        .map(|p| {
+            (0..2)
+                .map(|b| {
+                    let start = p * 6 + b * 3;
+                    let ids: ArrayRef =
+                        Arc::new(Int32Array::from_iter_values(start..start + 3));
+                    Ok(RecordBatch::try_new(Arc::clone(&schema), vec![ids])?)
+                })
+                .collect::<Result<_>>()
+        })
+        .collect::<Result<_>>()?;
+    MemTable::try_new(schema, partitions)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_with_array_column_rejects_limit_over_partitions() -> Result<()> {
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..12));
+
+    // The limit merges the partitions in arrival order, so the 12 rows it
+    // keeps have no defined order to pair the array with.
+    let df = ctx
+        .read_table(Arc::new(four_partition_id_table()?))?
+        .limit(0, Some(12))?
+        .with_array_column("tag", tag)?;
+
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Sort the DataFrame before adding the column"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_with_array_column_after_sort_and_limit_over_partitions() -> Result<()> {
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..12));
+
+    // With a sort, the rows the limit keeps and their order are defined.
+    let df = ctx
+        .read_table(Arc::new(four_partition_id_table()?))?
+        .sort(vec![col("id").sort(true, true)])?
+        .limit(0, Some(12))?
+        .with_array_column("tag", tag)?;
+
+    let batches = df.collect().await?;
+    assert_eq!(column_values(&batches, "id"), (0..12).collect::<Vec<_>>());
+    assert_eq!(column_values(&batches, "tag"), (0..12).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_rejects_join_without_sort() -> Result<()> {
+    let left = dataframe!("id" => [1, 2, 3])?.alias("l")?;
+    let right = dataframe!("id" => [1, 2, 3])?.alias("r")?;
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    let df = left
+        .join(right, JoinType::Inner, &["id"], &["id"], None)?
+        .with_array_column("tag", tag)?;
+
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Sort the DataFrame before adding the column"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_rejects_aggregate_without_sort() -> Result<()> {
+    let df = dataframe!("k" => [1, 1, 2], "v" => [10, 20, 30])?;
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![100, 200]));
+
+    let df = df
+        .aggregate(vec![col("k")], vec![sum(col("v"))])?
+        .with_array_column("tag", tag)?;
+
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Sort the DataFrame before adding the column"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_plan_display_below_root() -> Result<()> {
+    // Pin the partition count: it appears in the plan above `AddColumnExec`.
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    // The filter puts other operators above `AddColumnExec`.
+    let df = ctx
+        .read_batches(id_batches(3, 3)?)?
+        .with_array_column("tag", tag)?
+        .filter(col("tag").gt(lit(10)))?;
+
+    // The input is not a child of `AddColumnExec`, so the plan printer cannot
+    // indent it. It is shown on the operator's own line.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, tag@1 as tag]
+      FilterExec: tag@1 > 10
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          AddColumnExec: tag, input_partitions=1, input=[DataSourceExec: partitions=1, partition_sizes=[1]]
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_explain_analyze_metrics() -> Result<()> {
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let df = dataframe!("id" => [1, 2, 3])?
+        .with_array_column("tag", tag)?
+        .filter(col("tag").gt(lit(10)))?;
+
+    let results = df.explain(false, true)?.collect().await?;
+    let formatted = pretty_format_batches(&results).unwrap().to_string();
+
+    // The operator's metrics are reported on the operator's own line.
+    let line = formatted
+        .lines()
+        .find(|line| line.contains("AddColumnExec"))
+        .unwrap();
+    assert_contains!(line, "output_rows=3");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_keeps_input_ordering() -> Result<()> {
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let df = dataframe!("id" => [3, 1, 2])?
+        .sort(vec![col("id").sort(true, true)])?
+        .with_array_column("tag", tag)?
+        .sort(vec![col("id").sort(true, true)])?;
+
+    // Rows leave `AddColumnExec` in the order of the first sort, so the
+    // second sort is not needed: the only `SortExec` is in the input.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, tag@1 as tag]
+      CooperativeExec
+        AddColumnExec: tag, input_partitions=1, input=[SortExec: expr=[id@0 ASC], preserve_partitioning=[false] [DataSourceExec: partitions=1, partition_sizes=[1]]]
+    ");
+
+    assert_batches_eq!(
+        &[
+            "+----+-----+",
+            "| id | tag |",
+            "+----+-----+",
+            "| 1  | 10  |",
+            "| 2  | 20  |",
+            "| 3  | 30  |",
+            "+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_physical_plan() -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
+    let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1_000));
+    let df = ctx
+        .read_batches(id_batches(1_000, 100)?)?
+        .filter(col("id").gt_eq(lit(0)))?
+        .with_array_column("tag", tag)?;
+
+    // The session asks for 8 partitions, but the input of `AddColumnExec` is
+    // planned on one: no repartitioning or coalescing below it.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, tag@1 as tag]
+      CooperativeExec
+        AddColumnExec: tag, input_partitions=1, input=[FilterExec: id@0 >= 0 [DataSourceExec: partitions=1, partition_sizes=[10]]]
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_consecutive_calls_collapse() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let b: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "z"]));
+    let c: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
+    let df = df
+        .with_array_column("a", a)?
+        .with_array_column("b", b)?
+        .with_array_column("id", c)?; // replaces an input column
+
+    // One operator for all three columns, not one per call.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    CooperativeExec
+      AddColumnExec: id (replace), a, b, input_partitions=1, input=[DataSourceExec: partitions=1, partition_sizes=[1]]
+    ");
+
+    assert_batches_eq!(
+        &[
+            "+----+----+---+",
+            "| id | a  | b |",
+            "+----+----+---+",
+            "| 7  | 10 | x |",
+            "| 8  | 20 | y |",
+            "| 9  | 30 | z |",
+            "+----+----+---+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_does_not_collapse_across_filter() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    // `b` is aligned with the filtered rows, so it must stay above the filter.
+    let b: ArrayRef = Arc::new(Int32Array::from(vec![200, 300]));
+    let df = df
+        .with_array_column("a", a)?
+        .filter(col("id").gt(lit(1)))?
+        .with_array_column("b", b)?;
+
+    // Two operators: the second one has the filter and the first in its input.
+    assert_snapshot!(physical_plan_to_string(&df).await, @"
+    ProjectionExec: expr=[?table?.id@0 as id, a@1 as a, b@2 as b]
+      CooperativeExec
+        AddColumnExec: b, input_partitions=1, input=[ProjectionExec: expr=[?table?.id@0 as id, a@1 as a] [FilterExec: ?table?.id@0 > 1 [CooperativeExec [AddColumnExec: a, input_partitions=1, input=[DataSourceExec: partitions=1, partition_sizes=[1]]]]]]
+    ");
+
+    assert_batches_eq!(
+        &[
+            "+----+----+-----+",
+            "| id | a  | b   |",
+            "+----+----+-----+",
+            "| 2  | 20 | 200 |",
+            "| 3  | 30 | 300 |",
+            "+----+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[test]
+fn test_with_array_column_arrays_of_different_length() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let b: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+    // Caught when the column is added, not when the DataFrame is executed.
+    let err = df
+        .with_array_column("a", a)?
+        .with_array_column("b", b)
+        .unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Column 'b' has 2 rows but column 'a' has 3"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_with_array_column_nullability() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3])?;
+    let no_nulls: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let with_nulls: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
+    let all_null: ArrayRef = Arc::new(NullArray::new(3));
+
+    let df = df
+        .with_array_column("a", no_nulls)?
+        .with_array_column("b", with_nulls)?
+        .with_array_column("c", all_null)?;
+
+    let schema = df.schema();
+    assert!(!schema.field_with_unqualified_name("a")?.is_nullable());
+    assert!(schema.field_with_unqualified_name("b")?.is_nullable());
+    assert!(schema.field_with_unqualified_name("c")?.is_nullable());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_keeps_registered_tables() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", id_batches(3, 3)?.remove(0))?;
+    let tags: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    let batches = ctx
+        .table("t")
+        .await?
+        .with_array_column("tag", tags)?
+        .collect()
+        .await?;
+    assert_eq!(column_values(&batches, "tag"), vec![10, 20, 30]);
+
+    // Planning the input sub-plan must not touch the session's catalog.
+    assert_eq!(ctx.table("t").await?.count().await?, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_keeps_qualifiers() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", id_batches(3, 3)?.remove(0))?;
+    let tags: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    // Input columns keep their qualifier, as with `with_column`.
+    let df = ctx
+        .table("t")
+        .await?
+        .with_array_column("tag", tags)?
+        .select(vec![col("t.id"), col("tag")])?;
+
+    assert_batches_eq!(
+        &[
+            "+----+-----+",
+            "| id | tag |",
+            "+----+-----+",
+            "| 0  | 10  |",
+            "| 1  | 20  |",
+            "| 2  | 30  |",
+            "+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_after_join_with_shared_names() -> Result<()> {
+    let left = dataframe!("id" => [1, 2, 3])?.alias("l")?;
+    let right = dataframe!("id" => [1, 2, 3])?.alias("r")?;
+    let tags: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    // `l.id` and `r.id` share a name; adding a new column must still work.
+    let df = left
+        .join(right, JoinType::Inner, &["id"], &["id"], None)?
+        .sort(vec![col("l.id").sort(true, true)])?
+        .with_array_column("tag", tags)?
+        .select(vec![col("l.id"), col("r.id"), col("tag")])?;
+
+    assert_batches_eq!(
+        &[
+            "+----+----+-----+",
+            "| id | id | tag |",
+            "+----+----+-----+",
+            "| 1  | 1  | 10  |",
+            "| 2  | 2  | 20  |",
+            "| 3  | 3  | 30  |",
+            "+----+----+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_prunes_unused_input_columns() -> Result<()> {
+    let ctx = SessionContext::new();
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![42]));
+    let df = ctx
+        .read_csv("tests/data/example.csv", CsvReadOptions::new())
+        .await?
+        .with_array_column("tag", tag)?
+        .select(vec![col("a"), col("tag")])?;
+
+    // The file has columns a, b and c; only `a` is needed.
+    let plan = df.clone().create_physical_plan().await?;
+    let displayed = displayable(plan.as_ref()).indent(true).to_string();
+    assert_contains!(&displayed, "projection=[a]");
+
+    assert_batches_eq!(
+        &[
+            "+---+-----+",
+            "| a | tag |",
+            "+---+-----+",
+            "| 1 | 42  |",
+            "+---+-----+",
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_array_column_projections() -> Result<()> {
+    let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
+    let tag: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let data: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
+    let df = df
+        .with_array_column("tag", tag)?
+        .with_array_column("data", data)?; // replaces an input column
+
+    // Only the added column: no input column is needed.
+    let batches = df.clone().select(vec![col("tag")])?.collect().await?;
+    assert_snapshot!(
+        batches_to_string(&batches),
+        @r"
+    +-----+
+    | tag |
+    +-----+
+    | 10  |
+    | 20  |
+    | 30  |
+    +-----+
+    "
+    );
+
+    // Added, replaced and input columns, in a different order.
+    assert_batches_eq!(
+        &[
+            "+-----+------+----+",
+            "| tag | data | id |",
+            "+-----+------+----+",
+            "| 10  | 7    | 1  |",
+            "| 20  | 8    | 2  |",
+            "| 30  | 9    | 3  |",
+            "+-----+------+----+",
+        ],
+        &df.clone()
+            .select(vec![col("tag"), col("data"), col("id")])?
+            .collect()
+            .await?
+    );
+
     assert_eq!(df.count().await?, 3);
     Ok(())
 }
