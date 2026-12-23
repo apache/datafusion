@@ -2,24 +2,29 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, StringBuilder};
-use arrow::datatypes::{DataType, FieldRef};
+use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::json::writer::{EncoderOptions, make_encoder};
-use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, plan_err};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, internal_err, plan_datafusion_err, plan_err,
+};
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility,
 };
 use datafusion_macros::user_doc;
+use strum::VariantNames;
+use strum_macros::{EnumString, VariantNames};
 
 #[user_doc(
     doc_section(label = "Struct Functions"),
     description = "Converts a value to JSON text, using the same logic as DataFusion's JSON writer \
         (`COPY ... TO 'file.json'`). Returns NULL if the input is NULL.",
-    syntax_example = "to_json(expression)",
+    syntax_example = "to_json(expression[, options])",
     sql_example = r#"```sql
 > select to_json(named_struct('a', 1, 'b', 'x', 'c', NULL)) as s, to_json([1, 2]) as l, to_json('text') as t;
 +-----------------+-------+--------+
@@ -27,11 +32,22 @@ use datafusion_macros::user_doc;
 +-----------------+-------+--------+
 | {"a":1,"b":"x"} | [1,2] | "text" |
 +-----------------+-------+--------+
+> select to_json(named_struct('a', 1, 'b', NULL), map(['explicit_nulls'], ['true'])) as s;
++------------------+
+| s                |
++------------------+
+| {"a":1,"b":null} |
++------------------+
 ```"#,
     argument(
         name = "expression",
         description = "Expression to convert. Can be a constant, column, or function, and any combination \
             of operators. Unions and maps with non-string keys are not supported."
+    ),
+    argument(
+        name = "options",
+        description = "Optional constant map of strings. Supported option: `explicit_nulls` (`true` or `false`, \
+            default `false`) writes NULL struct fields and map entries as `null` instead of omitting them."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -48,7 +64,10 @@ impl Default for ToJsonFunc {
 impl ToJsonFunc {
     pub fn new() -> Self {
         Self {
-            signature: Signature::any(1, Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Immutable,
+            ),
         }
     }
 }
@@ -63,26 +82,56 @@ impl ScalarUDFImpl for ToJsonFunc {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [arg_type] = take_function_args(self.name(), arg_types)?;
-        if !is_json_encodable(arg_type) {
-            return plan_err!("to_json does not support {arg_type}");
+        let (value, options) = match arg_types {
+            [value] => (value, None),
+            [value, options] => (value, Some(options)),
+            _ => {
+                return plan_err!(
+                    "to_json expects one or two arguments, got {}",
+                    arg_types.len()
+                );
+            }
+        };
+        if !is_json_encodable(value) {
+            return plan_err!("to_json does not support {value}");
+        }
+        if let Some(options) = options {
+            check_options_type(options)?;
         }
         Ok(DataType::Utf8)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let arg_types: Vec<DataType> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let return_type = self.return_type(&arg_types)?;
+
+        // constant options are checked when the query is planned
+        if let Some(Some(options)) = args.scalar_arguments.get(1) {
+            ToJsonOptions::try_from_scalar(options)?;
+        }
+
+        Ok(Arc::new(Field::new(self.name(), return_type, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs {
             args, arg_fields, ..
         } = args;
-        let [input] = take_function_args(self.name(), args)?;
-        let [field] = take_function_args(self.name(), arg_fields)?;
+        let (Some(input), Some(field)) = (args.first(), arg_fields.first()) else {
+            return internal_err!("to_json expects one or two arguments");
+        };
+        let options = ToJsonOptions::try_new(args.get(1))?;
 
         match input {
             ColumnarValue::Array(array) => {
-                Ok(ColumnarValue::Array(to_json(&field, &array)?))
+                Ok(ColumnarValue::Array(to_json(field, array, &options)?))
             }
             ColumnarValue::Scalar(scalar) => {
-                let result = to_json(&field, &scalar.to_array()?)?;
+                let result = to_json(field, &scalar.to_array()?, &options)?;
                 Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
                     &result, 0,
                 )?))
@@ -93,6 +142,111 @@ impl ScalarUDFImpl for ToJsonFunc {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+}
+
+/// Options of `to_json`, named after the [`EncoderOptions`] setting they control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, VariantNames)]
+#[strum(serialize_all = "snake_case")]
+enum ToJsonOption {
+    /// [`EncoderOptions::with_explicit_nulls`]
+    ExplicitNulls,
+}
+
+/// Values of the [`ToJsonOption`]s, with arrow-json's defaults.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ToJsonOptions {
+    explicit_nulls: bool,
+}
+
+impl ToJsonOptions {
+    /// Reads the options argument, if there is one. It must be a constant.
+    fn try_new(options: Option<&ColumnarValue>) -> Result<Self> {
+        match options {
+            None => Ok(Self::default()),
+            Some(ColumnarValue::Scalar(scalar)) => Self::try_from_scalar(scalar),
+            Some(ColumnarValue::Array(_)) => plan_err!(
+                "to_json: the options argument must be a constant map of strings"
+            ),
+        }
+    }
+
+    /// Reads a constant map of option names to values.
+    fn try_from_scalar(options: &ScalarValue) -> Result<Self> {
+        let ScalarValue::Map(map) = options else {
+            return plan_err!(
+                "to_json: the options argument must be a constant map of strings"
+            );
+        };
+        check_options_type(map.data_type())?;
+        if map.len() != 1 || map.is_null(0) {
+            return plan_err!("to_json: the options argument must not be NULL");
+        }
+
+        let mut parsed = Self::default();
+        let entries = map.value(0);
+        let keys = cast(entries.column(0), &DataType::Utf8)?;
+        let values = cast(entries.column(1), &DataType::Utf8)?;
+        let (keys, values) = (keys.as_string::<i32>(), values.as_string::<i32>());
+        for i in 0..keys.len() {
+            if values.is_null(i) {
+                return plan_err!(
+                    "to_json: the {} option must not be NULL",
+                    keys.value(i)
+                );
+            }
+            parsed.set(keys.value(i), values.value(i))?;
+        }
+        Ok(parsed)
+    }
+
+    /// Applies one entry of the options map.
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        let option = ToJsonOption::from_str(key).map_err(|_| {
+            plan_datafusion_err!(
+                "to_json: unsupported option '{key}', supported options: {}",
+                ToJsonOption::VARIANTS.join(", ")
+            )
+        })?;
+        match option {
+            ToJsonOption::ExplicitNulls => {
+                self.explicit_nulls = parse_bool(key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The arrow-json options for these values.
+    fn encoder_options(&self) -> EncoderOptions {
+        EncoderOptions::default().with_explicit_nulls(self.explicit_nulls)
+    }
+}
+
+/// Parses the value of a boolean option.
+fn parse_bool(key: &str, value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => plan_err!("to_json: the {key} option must be true or false, got '{value}'"),
+    }
+}
+
+/// The options argument must be a map with string keys and values.
+fn check_options_type(data_type: &DataType) -> Result<()> {
+    use DataType::*;
+    let is_string = |t: &DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
+    let is_map_of_strings = match data_type {
+        Map(entries, _) => match entries.data_type() {
+            Struct(kv) => kv.iter().all(|f| is_string(f.data_type())),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !is_map_of_strings {
+        return plan_err!(
+            "to_json: the options argument must be a map of strings, got {data_type}"
+        );
+    }
+    Ok(())
 }
 
 /// Whether arrow-json can encode `data_type`: every type except unions and
@@ -123,8 +277,12 @@ fn is_json_encodable(data_type: &DataType) -> bool {
 
 /// Encodes every row of `array` as JSON text; a NULL row produces NULL.
 /// `field` describes `array` and supplies the key names of nested fields.
-fn to_json(field: &FieldRef, array: &ArrayRef) -> Result<ArrayRef> {
-    let options = EncoderOptions::default();
+fn to_json(
+    field: &FieldRef,
+    array: &ArrayRef,
+    options: &ToJsonOptions,
+) -> Result<ArrayRef> {
+    let options = options.encoder_options();
     let mut encoder = make_encoder(field, array.as_ref(), &options)?;
     let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 32);
     let mut buf = Vec::with_capacity(128);

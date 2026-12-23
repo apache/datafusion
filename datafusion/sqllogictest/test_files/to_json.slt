@@ -291,13 +291,138 @@ SELECT to_json([INTERVAL '1' DAY, INTERVAL '1' MONTH]);
 ----
 ["1 days","1 mons"]
 
+## Options: explicit_nulls
+
+# NULL struct fields are written as null rather than omitted
+query T
+SELECT to_json(named_struct('a', 1, 'b', NULL), map(['explicit_nulls'], ['true']));
+----
+{"a":1,"b":null}
+
+# 'false' is the default
+query T
+SELECT to_json(named_struct('a', 1, 'b', NULL), map(['explicit_nulls'], ['false']));
+----
+{"a":1}
+
+# the options can be a map literal
+query T
+SELECT to_json(named_struct('a', 1, 'b', NULL), MAP {'explicit_nulls': 'true'});
+----
+{"a":1,"b":null}
+
+# it applies to nested structs and to structs inside a list
+query T
+SELECT to_json(named_struct('n', named_struct('a', CAST(NULL AS INT)), 's', CAST(NULL AS VARCHAR)), map(['explicit_nulls'], ['true']));
+----
+{"n":{"a":null},"s":null}
+
+query T
+SELECT to_json([named_struct('a', 1, 'b', CAST(NULL AS VARCHAR))], map(['explicit_nulls'], ['true']));
+----
+[{"a":1,"b":null}]
+
+# NULL map entries are written as null too
+query T
+SELECT to_json(MAP {'a': 1, 'b': NULL}, map(['explicit_nulls'], ['true']));
+----
+{"a":1,"b":null}
+
+# NULL list elements are written as null with either setting
+query T
+SELECT to_json([1, NULL], map(['explicit_nulls'], ['true']));
+----
+[1,null]
+
+# a NULL input is NULL whatever the options
+query T
+SELECT to_json(CASE WHEN false THEN named_struct('a', 1) END, map(['explicit_nulls'], ['true']));
+----
+NULL
+
+query T
+SELECT to_json(NULL, map(['explicit_nulls'], ['true']));
+----
+NULL
+
+# column input
+statement ok
+CREATE TABLE to_json_people(id INT, name VARCHAR) AS VALUES (1, 'a'), (2, NULL), (NULL, 'c');
+
+query T rowsort
+SELECT to_json(named_struct('id', id, 'name', name), map(['explicit_nulls'], ['true'])) FROM to_json_people;
+----
+{"id":1,"name":"a"}
+{"id":2,"name":null}
+{"id":null,"name":"c"}
+
+# valid options and no row to serialize: no error and no result
+query T
+SELECT to_json(named_struct('id', id), map(['explicit_nulls'], ['true'])) FROM to_json_people WHERE id > 100;
+----
+
+## Options: errors
+
+# the options must be a map of strings
+query error to_json: the options argument must be a map of strings, got Struct
+SELECT to_json(named_struct('a', 1), named_struct('b', 2));
+
+query error to_json: the options argument must be a map of strings, got Map
+SELECT to_json(named_struct('a', 1), MAP {'explicit_nulls': true});
+
+query error to_json: the options argument must be a map of strings, got Null
+SELECT to_json(named_struct('a', 1), NULL);
+
+# a boolean option is true or false
+query error to_json: the explicit_nulls option must be true or false, got 'maybe'
+SELECT to_json(named_struct('a', 1), map(['explicit_nulls'], ['maybe']));
+
+# option names and values are matched exactly
+query error to_json: unsupported option 'EXPLICIT_NULLS', supported options: explicit_nulls
+SELECT to_json(named_struct('a', 1), map(['EXPLICIT_NULLS'], ['true']));
+
+query error to_json: the explicit_nulls option must be true or false, got 'True'
+SELECT to_json(named_struct('a', 1), map(['explicit_nulls'], ['True']));
+
+# a NULL option value is an error
+query error to_json: the explicit_nulls option must not be NULL
+SELECT to_json(named_struct('a', 1), map(['explicit_nulls'], [CAST(NULL AS VARCHAR)]));
+
+# an untyped NULL value makes the options a map of non-strings
+query error to_json: the options argument must be a map of strings, got Map
+SELECT to_json(named_struct('a', 1), map(['explicit_nulls'], [NULL]));
+
+# an option that is not supported is an error rather than ignored
+query error to_json: unsupported option 'noSuchOption', supported options: explicit_nulls
+SELECT to_json(named_struct('a', 1), map(['noSuchOption'], ['x']));
+
+# constant options are checked at planning, so a bad option is an error even with no rows
+query error to_json: unsupported option 'noSuchOption', supported options: explicit_nulls
+SELECT to_json(named_struct('id', id), map(['noSuchOption'], ['x'])) FROM to_json_people WHERE id > 100;
+
+query error to_json: the explicit_nulls option must be true or false, got 'maybe'
+SELECT to_json(named_struct('id', id), map(['explicit_nulls'], ['maybe'])) FROM to_json_people WHERE id > 100;
+
+statement ok
+DROP TABLE to_json_people;
+
+# options that are not a constant are rejected when the function runs
+statement ok
+CREATE TABLE to_json_options(x INT, k VARCHAR, v VARCHAR) AS VALUES (1, 'explicit_nulls', 'true');
+
+query error to_json: the options argument must be a constant map of strings
+SELECT to_json(named_struct('a', x), map([k], [v])) FROM to_json_options;
+
+statement ok
+DROP TABLE to_json_options;
+
 ## Errors
 
 query error DataFusion error: Error during planning: 'to_json' does not support zero arguments
 SELECT to_json();
 
-query error to_json.* but received 2
-SELECT to_json(1, 2);
+query error Function 'to_json' failed to match any signature
+SELECT to_json(1, 2, 3);
 
 # map keys must be strings
 query error DataFusion error: Error during planning: to_json does not support Map

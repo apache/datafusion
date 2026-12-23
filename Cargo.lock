@@ -2306,6 +2306,8 @@ dependencies = [
  "rand 0.9.4",
  "regex",
  "sha2",
+ "strum",
+ "strum_macros",
  "tokio",
  "uuid",
 ]
