@@ -389,10 +389,9 @@ async fn test_hash_cross_join() -> Result<()> {
         source_types: (SourceType::Unbounded, SourceType::Unbounded),
         expect_fail: true,
     };
-    // The bounded left side is collected and the unbounded right side streams.
     let test3 = BinaryTestCase {
         source_types: (SourceType::Bounded, SourceType::Unbounded),
-        expect_fail: false,
+        expect_fail: true,
     };
     let test4 = BinaryTestCase {
         source_types: (SourceType::Bounded, SourceType::Bounded),

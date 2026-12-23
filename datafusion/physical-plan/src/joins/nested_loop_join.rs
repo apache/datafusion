@@ -301,6 +301,7 @@ impl NestedLoopJoinExecBuilder {
             &right,
             &join_schema,
             join_type,
+            filter.is_none(),
             projection.as_deref(),
         )?;
         let left_chunk_barrier = Arc::new(LeftChunkBarrier::new(
@@ -379,6 +380,7 @@ impl NestedLoopJoinExec {
         right: &Arc<dyn ExecutionPlan>,
         schema: &SchemaRef,
         join_type: JoinType,
+        no_filter: bool,
         projection: Option<&[usize]>,
     ) -> Result<PlanProperties> {
         // Calculate equivalence properties:
@@ -396,10 +398,18 @@ impl NestedLoopJoinExec {
         let mut output_partitioning =
             asymmetric_join_output_partitioning(left, right, &join_type)?;
 
+        // A cross join (inner, no filter) with an unbounded input breaks the pipeline,
+        // as it did as `CrossJoinExec`.
+        let unbounded_cross_join = no_filter
+            && join_type == JoinType::Inner
+            && right.boundedness().is_unbounded();
         let emission_type =
             // LeftSemi does not emit rows during probing. It records matching build-side
             // rows in a bitmap and can only emit them after the probe side is exhausted.
-            if left.boundedness().is_unbounded() || join_type == JoinType::LeftSemi {
+            if left.boundedness().is_unbounded()
+                || join_type == JoinType::LeftSemi
+                || unbounded_cross_join
+            {
                 EmissionType::Final
             } else if right.pipeline_behavior() == EmissionType::Incremental {
                 match join_type {
@@ -2661,15 +2671,7 @@ impl NestedLoopJoinStream {
                             Some(Arc::clone(probe_completion));
                         self.buffered_left_data = Some(Arc::clone(left_data));
                         self.left_exhausted = true;
-                        // An empty left side joins no right row, so the right side is
-                        // read only by join types that output right rows on their own.
-                        self.state = if left_data.batch().num_rows() == 0
-                            && !need_produce_right_in_final(self.join_type)
-                        {
-                            NLJState::ProbeEnd
-                        } else {
-                            NLJState::FetchingRight
-                        };
+                        self.state = NLJState::FetchingRight;
                         ControlFlow::Continue(())
                     }
                     LeftLoad::Spilled(left_spill) => {
