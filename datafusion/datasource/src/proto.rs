@@ -78,6 +78,16 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
                 .collect::<Result<Vec<_>, _>>()?,
             range: file.range.as_ref().map(TryInto::try_into).transpose()?,
             statistics: file.statistics.as_ref().map(|s| s.as_ref().into()),
+            metadata_size_hint: file
+                .metadata_size_hint
+                .map(|hint| {
+                    u64::try_from(hint).map_err(|_| {
+                        internal_datafusion_err!(
+                            "PartitionedFile::metadata_size_hint {hint} overflows u64"
+                        )
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -115,6 +125,14 @@ impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
             // columns), so assign directly — `with_statistics` would append the partition
             // column stats a second time.
             pf.statistics = Some(Arc::new(proto_stats.try_into()?));
+        }
+        if let Some(hint) = file.metadata_size_hint {
+            let hint = usize::try_from(hint).map_err(|_| {
+                internal_datafusion_err!(
+                    "PartitionedFile::metadata_size_hint {hint} overflows usize"
+                )
+            })?;
+            pf = pf.with_metadata_size_hint(hint);
         }
         Ok(pf)
     }
@@ -168,7 +186,8 @@ mod tests {
         .with_partition_values(vec![ScalarValue::from("2024-01-01")])
         .with_range(10, 20)
         .with_arrow_schema(Arc::clone(&schema))
-        .with_statistics(Arc::new(Statistics::new_unknown(&schema)));
+        .with_statistics(Arc::new(Statistics::new_unknown(&schema)))
+        .with_metadata_size_hint(12_345);
 
         let encoded = protobuf::PartitionedFile::try_from(&pf)?;
         let decoded = PartitionedFile::try_from(&encoded)?;
@@ -189,6 +208,24 @@ mod tests {
             schema.fields().len() + pf.partition_values.len()
         );
         assert_eq!(decoded.statistics, pf.statistics);
+        assert_eq!(decoded.metadata_size_hint, Some(12_345));
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_file_metadata_size_hint_roundtrip() -> Result<()> {
+        let with_hint = PartitionedFile::new("foo/bar.parquet", 100_000)
+            .with_metadata_size_hint(12_345);
+        let encoded = protobuf::PartitionedFile::try_from(&with_hint)?;
+        assert_eq!(encoded.metadata_size_hint, Some(12_345));
+        let decoded = PartitionedFile::try_from(&encoded)?;
+        assert_eq!(decoded.metadata_size_hint, Some(12_345));
+
+        let without_hint = PartitionedFile::new("foo/bar.parquet", 100_000);
+        let encoded = protobuf::PartitionedFile::try_from(&without_hint)?;
+        assert_eq!(encoded.metadata_size_hint, None);
+        let decoded = PartitionedFile::try_from(&encoded)?;
+        assert_eq!(decoded.metadata_size_hint, None);
         Ok(())
     }
 

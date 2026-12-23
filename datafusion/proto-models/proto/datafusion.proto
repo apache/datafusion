@@ -1666,6 +1666,7 @@ message PartitionedFile {
   FileRange range = 5;
   datafusion_common.Statistics statistics = 6;
   datafusion_common.Schema arrow_schema = 7;
+  optional uint64 metadata_size_hint = 8;
 }
 
 message FileRange {
