@@ -4652,9 +4652,8 @@ mod test {
         (batch.schema(), file)
     }
 
-    /// The compressed size of the largest row group in the file written by
-    /// [`write_twelve_rows_in_three_row_groups`]: the most the scan fetches
-    /// for one row group.
+    /// The most the scan fetches for one row group of the file written by
+    /// [`write_twelve_rows_in_three_row_groups`].
     async fn largest_row_group_size(store: &Arc<dyn ObjectStore>) -> usize {
         let data = store
             .get(&Path::from("test.parquet"))
@@ -4669,7 +4668,7 @@ mod test {
         metadata
             .row_groups()
             .iter()
-            .map(|rg| usize::try_from(rg.compressed_size()).unwrap())
+            .map(|rg| usize::try_from(row_group_bytes(rg)).unwrap())
             .max()
             .unwrap()
     }
@@ -4892,9 +4891,7 @@ mod test {
         assert_eq!(pool.reserved(), 0);
     }
 
-    /// The byte ranges fetched for a row group are charged to the memory
-    /// pool before they are fetched, so a pool too small for them fails the
-    /// scan with a resources error.
+    /// A pool too small for a row group's fetch fails the scan.
     #[tokio::test]
     async fn test_scan_fails_when_memory_pool_is_too_small_for_fetch() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
@@ -4916,8 +4913,7 @@ mod test {
         );
     }
 
-    /// The fetched bytes stay charged while the row group's reader holds
-    /// them, and are released once the scan has emitted everything.
+    /// Fetched bytes stay charged while the reader holds them.
     #[tokio::test]
     async fn test_scan_releases_fetch_reservation() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
@@ -4942,23 +4938,19 @@ mod test {
         assert_eq!(pool.reserved(), 0);
     }
 
-    /// Only one row group's fetched bytes are charged at a time, including
-    /// row groups a pushed-down filter empties, for which the decoder hands
-    /// back no reader.
+    /// Row groups a pushed-down filter empties don't add to the reservation.
     #[tokio::test]
     async fn test_scan_fetch_reservation_covers_one_row_group() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
         let largest_row_group = largest_row_group_size(&store).await;
 
-        // Rows 1-4 and 9-12 are filtered out, so the first and last row
-        // groups end without a reader.
+        // Only the middle row group has rows that pass the filter.
         let predicate =
             logical2physical(&col("a").gt(lit(4)).and(col("a").lt(lit(9))), &schema);
         let recording = Arc::new(PeakRecordingPool::new(Arc::new(
             GreedyMemoryPool::new(usize::MAX),
         )));
-        let pool: Arc<dyn MemoryPool> = Arc::clone(&recording) as _;
 
         let opener = ParquetMorselizerBuilder::new()
             .with_store(Arc::clone(&store))
@@ -4966,7 +4958,7 @@ mod test {
             .with_projection_indices(&[0])
             .with_predicate(predicate)
             .with_pushdown_filters(true)
-            .with_memory_pool(Arc::clone(&pool))
+            .with_memory_pool(Arc::clone(&recording) as _)
             .build();
         let stream = open_file(&opener, file).await.unwrap();
 
@@ -4980,7 +4972,7 @@ mod test {
             "peak {} over the largest row group {largest_row_group}",
             recording.peak_reserved()
         );
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(recording.reserved(), 0);
     }
 
     /// Rows removed by a pushed-down filter are dropped before the reversal,
