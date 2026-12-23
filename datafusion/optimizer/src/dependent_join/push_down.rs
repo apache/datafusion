@@ -8,13 +8,13 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result};
+use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
 use datafusion_expr::{
-    Expr, Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, Projection,
-    Union,
+    Aggregate, Expr, Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder,
+    Projection, Union, lit, when,
 };
 
-use super::Removal;
+use super::{Names, Removal};
 
 /// The binding domain $D$ of a dependent join: the distinct values of the
 /// columns of the left input that the right input reads.
@@ -24,6 +24,8 @@ pub(super) struct Domain<'a> {
     /// For each binding, the column of the left input and the name of its
     /// column in $D$.
     pub(super) bindings: &'a [(Column, String)],
+    /// The generator of the names of the aliases the push-down adds.
+    pub(super) names: &'a Names,
 }
 
 impl Domain<'_> {
@@ -46,6 +48,7 @@ impl Domain<'_> {
                 self.push_through_projection(projection)
             }
             LogicalPlan::Union(union) => self.push_through_union(union),
+            LogicalPlan::Aggregate(aggregate) => self.push_through_aggregate(aggregate),
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -110,6 +113,167 @@ impl Domain<'_> {
         )?)))
     }
 
+    /// Groups by the columns of $D$ as well, so that the aggregate computes its
+    /// groups for each binding separately.
+    fn push_through_aggregate(&self, aggregate: Aggregate) -> Result<Removal> {
+        let Aggregate {
+            input,
+            group_expr,
+            aggr_expr,
+            schema,
+            ..
+        } = aggregate;
+        if group_expr
+            .iter()
+            .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+        {
+            return Ok(Removal::Declined(
+                "the dependent join can't be pushed through grouping sets".to_string(),
+            ));
+        }
+        // SQL evaluates an aggregate whose arguments read columns of the outer
+        // query and none of the subquery in the outer query. The SQL planner
+        // puts it in the subquery anyway.
+        for expr in &aggr_expr {
+            if expr.column_refs().is_empty() && self.reads_binding(expr)? {
+                return Ok(Removal::Declined(format!(
+                    "the aggregate `{expr}` reads only columns of the outer query"
+                )));
+            }
+        }
+        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+            Removal::Removed(input) => input,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let is_groupless = group_expr.is_empty();
+        let grouping = group_expr
+            .into_iter()
+            .map(|expr| self.replace_outer_references(expr))
+            .chain(self.columns().map(Ok))
+            .collect::<Result<Vec<_>>>()?;
+        let aggregates = aggr_expr
+            .iter()
+            .cloned()
+            .map(|expr| self.replace_outer_references(expr))
+            .collect::<Result<Vec<_>>>()?;
+        let grouped = LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(input),
+            grouping,
+            aggregates,
+        )?);
+
+        if is_groupless {
+            return self.add_empty_groups(grouped, &aggr_expr, &schema);
+        }
+
+        // The grouped aggregate returns the grouping columns, then the columns
+        // of D, then the aggregates. Return the columns of the original
+        // aggregate, under their original names, followed by those of D.
+        let group_count = schema.fields().len() - aggr_expr.len();
+        let grouped_schema = Arc::clone(grouped.schema());
+        let original_positions = (0..group_count)
+            .chain(group_count + self.bindings.len()..grouped_schema.fields().len());
+        let expr = original_positions
+            .zip(schema.iter())
+            .map(|(position, (qualifier, field))| {
+                Expr::Column(Column::from(grouped_schema.qualified_field(position)))
+                    .alias_qualified(qualifier.cloned(), field.name())
+            })
+            .chain(self.columns())
+            .collect::<Vec<_>>();
+        let projection = Projection::try_new(expr, Arc::new(grouped))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
+    }
+
+    /// Returns a row for each binding that `grouped`, an aggregate without
+    /// `GROUP BY` grouped by the columns of $D$, has no group for.
+    ///
+    /// An aggregate without `GROUP BY` returns one row on empty input, but
+    /// `grouped` returns no row for a binding without input rows. A left join
+    /// of $D$ with `grouped` gives that binding a row, in which each aggregate
+    /// takes its value on empty input, such as 0 for `count`. A marker column
+    /// tells these rows apart from rows in which an aggregate is NULL.
+    fn add_empty_groups(
+        &self,
+        grouped: LogicalPlan,
+        aggr_expr: &[Expr],
+        schema: &DFSchema,
+    ) -> Result<Removal> {
+        let mut values_on_empty_input = Vec::with_capacity(aggr_expr.len());
+        for (expr, field) in aggr_expr.iter().zip(schema.fields()) {
+            match value_on_empty_input(expr, field.data_type())? {
+                Some(value) => values_on_empty_input.push(value),
+                None => {
+                    return Ok(Removal::Declined(format!(
+                        "the value of `{expr}` on empty input is not known"
+                    )));
+                }
+            }
+        }
+
+        // Alias both sides of the join, because both have the columns of D.
+        let domain_alias = self.names.next("domain_scan");
+        let grouped_alias = self.names.next("grouped");
+        let marker = self.names.next("present");
+        // The grouped aggregate returns the columns of D, then the aggregates,
+        // whose names change when their arguments read bindings.
+        let grouped_schema = Arc::clone(grouped.schema());
+        let aggregates = schema.iter().enumerate().map(|(index, (_, field))| {
+            Expr::Column(Column::from(
+                grouped_schema.qualified_field(self.bindings.len() + index),
+            ))
+            .alias(field.name())
+        });
+        let grouped = LogicalPlanBuilder::from(grouped)
+            .project(
+                self.columns()
+                    .chain(aggregates)
+                    .chain([lit(true).alias(&marker)]),
+            )?
+            .alias(&grouped_alias)?
+            .build()?;
+        let keys = self
+            .bindings
+            .iter()
+            .map(|(_, name)| {
+                (
+                    Column::new(Some(domain_alias.as_str()), name),
+                    Column::new(Some(grouped_alias.as_str()), name),
+                )
+            })
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        let joined = LogicalPlanBuilder::from(LogicalPlan::from(self.cte.scan()))
+            .alias(&domain_alias)?
+            .join_detailed(
+                grouped,
+                JoinType::Left,
+                keys,
+                None,
+                NullEquality::NullEqualsNull,
+            )?
+            .build()?;
+
+        let is_empty_group =
+            Expr::Column(Column::new(Some(grouped_alias.as_str()), &marker)).is_null();
+        let expr = schema
+            .iter()
+            .zip(values_on_empty_input)
+            .map(|((qualifier, field), value)| {
+                let aggregate =
+                    Expr::Column(Column::new(Some(grouped_alias.as_str()), field.name()));
+                Ok(when(is_empty_group.clone(), lit(value))
+                    .otherwise(aggregate)?
+                    .alias_qualified(qualifier.cloned(), field.name()))
+            })
+            .chain(self.bindings.iter().map(|(_, name)| {
+                Ok(Expr::Column(Column::new(Some(domain_alias.as_str()), name))
+                    .alias(name))
+            }))
+            .collect::<Result<Vec<_>>>()?;
+        let projection = Projection::try_new(expr, Arc::new(joined))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
+    }
+
     /// The columns of $D$, as they appear in the output of [`Self::push_down`].
     fn columns(&self) -> impl Iterator<Item = Expr> + '_ {
         self.bindings
@@ -163,5 +327,20 @@ impl Domain<'_> {
             .iter()
             .find(|(binding, _)| binding == column)
             .map(|(_, name)| name.as_str())
+    }
+}
+
+/// Returns the value of the aggregate expression `expr` on empty input, or
+/// `None` if `expr` is not an aggregate function.
+fn value_on_empty_input(
+    expr: &Expr,
+    data_type: &arrow::datatypes::DataType,
+) -> Result<Option<datafusion_common::ScalarValue>> {
+    match expr {
+        Expr::Alias(alias) => value_on_empty_input(&alias.expr, data_type),
+        Expr::AggregateFunction(aggregate) => {
+            Ok(Some(aggregate.func.default_value(data_type)?))
+        }
+        _ => Ok(None),
     }
 }
