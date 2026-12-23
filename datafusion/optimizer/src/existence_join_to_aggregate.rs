@@ -47,9 +47,10 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// ```text
 /// Filter: l.a < (<subquery>)
 ///   Subquery:
-///     Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
-///       SubqueryAlias: __correlated_sq_1
-///         TableScan: r
+///     SubqueryAlias: __existence_sq_2
+///       Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+///         SubqueryAlias: __correlated_sq_1
+///           TableScan: r
 ///   TableScan: l
 /// ```
 ///
@@ -68,6 +69,9 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// This covers the expressions the rewrite evaluates, not reading `r` itself: a
 /// scan that fails on a row the join never reached, such as a malformed line in
 /// a file, still fails the rewritten query.
+/// Likewise, when later rules prove that `r` is always empty, they remove the join
+/// and never read `l`, while the rewritten query still reads all of `l`, and
+/// fails if the plan of `l` does.
 ///
 /// Joins in the recursive term of a recursive CTE are not rewritten. The term
 /// reads the work table, which changes on every iteration, while the rewrite
@@ -100,10 +104,12 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// join would not (<https://github.com/apache/datafusion/issues/27456>). The
 /// rule cannot tell a partition column from any other.
 ///
-/// The rule also cannot tell whether `r` is bounded. An anti or mark join over
-/// an unbounded `r` can finish once every row of `l` has a match, while the
-/// aggregate needs all of `r`, so the physical planner rejects the rewritten
-/// plan as pipeline breaking.
+/// The rule also cannot tell whether `r` is bounded
+/// (<https://github.com/apache/datafusion/issues/28622>). An anti or mark join
+/// over an unbounded `r` can finish once every row of `l` has a match, and so
+/// can a semi join with `enable_piecewise_merge_join`, while the aggregate needs
+/// all of `r`, so the physical planner rejects the rewritten plan as pipeline
+/// breaking.
 ///
 /// With `P` the rewritten predicate, the join becomes:
 /// - `LeftSemi`: `Filter(P)`
@@ -151,6 +157,7 @@ impl OptimizerRule for ExistenceJoinToAggregate {
 impl ExistenceJoinToAggregate {
     /// Rewrites the existence joins in `plan` and its subqueries, bottom up, except
     /// in the recursive term of a recursive CTE (see [`ExistenceJoinToAggregate`]).
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn rewrite_up(
         plan: LogicalPlan,
         registry: &dyn FunctionRegistry,
@@ -834,6 +841,15 @@ mod tests {
     }
 
     #[test]
+    fn context_without_a_registry() -> Result<()> {
+        let mut options = ConfigOptions::default();
+        options.optimizer.enable_existence_join_to_aggregate = true;
+        let config = crate::OptimizerContext::new_with_config_options(Arc::new(options));
+        let plan = join(JoinType::LeftSemi, col("l.a").lt(col("r.a")))?;
+        assert_unchanged_with(plan, &config)
+    }
+
+    #[test]
     fn max_that_does_not_declare_itself() -> Result<()> {
         // A function registered as `max` that leaves `is_descending` unset may
         // order values differently from `<`.
@@ -973,6 +989,43 @@ mod tests {
             TableScan: l
             TableScan: r
         ");
+        Ok(())
+    }
+
+    #[test]
+    fn join_inside_a_scalar_subquery() -> Result<()> {
+        let semi = join(JoinType::LeftSemi, col("l.a").lt(col("r.a")))?;
+        let subquery = LogicalPlanBuilder::from(semi)
+            .aggregate(Vec::<Expr>::new(), vec![max_udaf().call(vec![col("l.a")])])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("s")?)
+            .filter(col("s.a").lt(scalar_subquery(Arc::new(subquery))))?
+            .build()?;
+        insta::assert_snapshot!(rewrite(plan)?.data, @"
+        Filter: s.a < (<subquery>)
+          Subquery:
+            Aggregate: groupBy=[[]], aggr=[[max(l.a)]]
+              Filter: l.a < (<subquery>)
+                Subquery:
+                  SubqueryAlias: __existence_sq_1
+                    Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+                      TableScan: r
+                TableScan: l
+          TableScan: s
+        ");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "recursive_protection")]
+    fn deep_plan_does_not_overflow_the_stack() -> Result<()> {
+        let mut plan = join(JoinType::LeftSemi, col("l.a").lt(col("r.a")))?;
+        for _ in 0..1000 {
+            plan = LogicalPlanBuilder::from(plan)
+                .filter(col("l.b").gt(lit(0u32)))?
+                .build()?;
+        }
+        assert!(rewrite(plan)?.transformed);
         Ok(())
     }
 
