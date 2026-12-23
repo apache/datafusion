@@ -51,11 +51,13 @@ use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err,
     plan_err, qualified_name,
 };
+use datafusion_expr::expr::InList;
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, TableScan};
 use datafusion_expr::utils::{
-    conjunction, expr_to_columns, split_conjunction, split_conjunction_owned,
+    conjunction, disjunction, expr_to_columns, split_binary, split_binary_owned,
+    split_conjunction, split_conjunction_owned,
 };
 use datafusion_expr::{
     BinaryExpr, Distinct, EmptyRelation, Expr, Filter, Operator, Projection,
@@ -1587,6 +1589,184 @@ fn partition_bloated_predicates(
     push_predicates
 }
 
+/// For each `OR` predicate kept above `projection` because inlining it would
+/// copy projected expressions too many times, returns weaker predicates that it
+/// implies and that reference each computed column once.
+///
+/// For example, `(a = 1 AND b = 2) OR (a = 3 AND b = 4)` implies `a IN (1, 3)`
+/// and `b IN (2, 4)`. Pushing those below the projection discards rows before
+/// `a` and `b` are computed for every row, and `b` is still only computed for
+/// rows that pass `a IN (1, 3)`. The original predicate stays above.
+///
+/// Branches that only use plain columns are kept once, in front:
+/// `c = 0 OR (a = 1 AND b = 2) OR ...` implies `c = 0 OR (a IN (..) AND b IN (..))`.
+/// Repeating `c = 0` in a weaker predicate per column would let common
+/// subexpression elimination rewrite them, so the next optimizer pass would no
+/// longer find them below and push them again.
+fn weaken_bloated_predicates(
+    bloated: &[Expr],
+    keep_predicates: &[Expr],
+    projection: &Projection,
+    pushable_map: &HashMap<Column, &Expr>,
+) -> Result<Vec<Expr>> {
+    let mut weakened = vec![];
+    for predicate in bloated {
+        if !matches!(
+            predicate,
+            Expr::BinaryExpr(BinaryExpr {
+                op: Operator::Or,
+                ..
+            })
+        ) {
+            continue;
+        }
+        let (computed_branches, plain_branches): (Vec<&Expr>, Vec<&Expr>) =
+            split_binary(predicate, Operator::Or)
+                .into_iter()
+                .partition(|branch| {
+                    !computed_columns_in_order(branch, pushable_map).is_empty()
+                });
+        let Some(computed_part) = disjunction(computed_branches.into_iter().cloned())
+        else {
+            continue;
+        };
+
+        let mut per_column = vec![];
+        for computed in computed_columns_in_order(&computed_part, pushable_map) {
+            let allowed = HashSet::from([
+                ColumnReference::new(computed.relation.as_ref(), computed.name()),
+                ColumnReference::new_unqualified(computed.name()),
+            ]);
+            if let Some(weak) = extract_or_clause(&computed_part, &allowed) {
+                per_column.push(collapse_or_equalities(weak));
+            }
+        }
+        if per_column.is_empty() {
+            continue;
+        }
+
+        let candidates = if plain_branches.is_empty() {
+            per_column
+        } else {
+            let weak = disjunction(
+                plain_branches
+                    .into_iter()
+                    .cloned()
+                    .chain(conjunction(per_column)),
+            )
+            .expect("at least one branch");
+            vec![weak]
+        };
+        for weak in candidates {
+            if &weak == predicate {
+                continue;
+            }
+            let inlined = replace_cols_by_column(weak.clone(), pushable_map)?;
+            if !is_applied_below(projection.input.as_ref(), &inlined) {
+                weakened.push(weak);
+            }
+        }
+    }
+
+    // A weakened predicate can still be too large, for example when a branch
+    // compares a computed column with another column instead of a literal.
+    let mut rejected = keep_predicates.to_vec();
+    Ok(partition_bloated_predicates(
+        weakened,
+        pushable_map,
+        &mut rejected,
+    ))
+}
+
+/// Returns the computed (non-column, non-literal) projected columns referenced
+/// by `expr`, in order of first reference.
+fn computed_columns_in_order(
+    expr: &Expr,
+    pushable_map: &HashMap<Column, &Expr>,
+) -> Vec<Column> {
+    let mut columns: Vec<Column> = vec![];
+    expr.apply(|e| {
+        if let Expr::Column(col) = e
+            && let Some(projected) = pushable_map.get(col)
+            && !matches!(projected, Expr::Column(_) | Expr::Literal(..))
+            && !columns.contains(col)
+        {
+            columns.push(col.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("closure never fails");
+    columns
+}
+
+/// Rewrites `c = v1 OR c = v2 OR ...` into `c IN (v1, v2, ...)` for every
+/// column `c` compared with literals in the disjunction, so a weakened
+/// predicate references each column once.
+fn collapse_or_equalities(expr: Expr) -> Expr {
+    let mut lists: Vec<(Expr, Vec<Expr>)> = vec![];
+    let mut others = vec![];
+    for disjunct in split_binary_owned(expr, Operator::Or) {
+        let (col, values) = match disjunct {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Eq,
+                right,
+            }) => match (*left, *right) {
+                (col @ Expr::Column(_), lit @ Expr::Literal(..))
+                | (lit @ Expr::Literal(..), col @ Expr::Column(_)) => (col, vec![lit]),
+                (left, right) => {
+                    others.push(left.eq(right));
+                    continue;
+                }
+            },
+            Expr::InList(InList {
+                expr,
+                list,
+                negated: false,
+            }) if matches!(expr.as_ref(), Expr::Column(_))
+                && list.iter().all(|e| matches!(e, Expr::Literal(..))) =>
+            {
+                (*expr, list)
+            }
+            other => {
+                others.push(other);
+                continue;
+            }
+        };
+        match lists.iter_mut().find(|(c, _)| c == &col) {
+            Some((_, existing)) => {
+                for value in values {
+                    if !existing.contains(&value) {
+                        existing.push(value);
+                    }
+                }
+            }
+            None => lists.push((col, values)),
+        }
+    }
+    let collapsed = lists.into_iter().map(|(col, values)| {
+        if values.len() == 1 {
+            col.eq(values.into_iter().next().unwrap())
+        } else {
+            col.in_list(values, false)
+        }
+    });
+    disjunction(others.into_iter().chain(collapsed))
+        .expect("a disjunction has at least one branch")
+}
+
+/// Whether `predicate` is already applied directly below, so a later optimizer
+/// pass does not push the same weakened predicate again.
+fn is_applied_below(input: &LogicalPlan, predicate: &Expr) -> bool {
+    match input {
+        LogicalPlan::Filter(filter) => {
+            split_conjunction(&filter.predicate).contains(&predicate)
+        }
+        LogicalPlan::TableScan(scan) => scan.filters.contains(predicate),
+        _ => false,
+    }
+}
+
 /// Attempts to push `predicate` into a `FilterExec` below `projection
 ///
 /// # Returns
@@ -1674,11 +1854,18 @@ fn rewrite_projection(
         }
     }
 
-    let push_predicates = partition_bloated_predicates(
+    let bloated_from = keep_predicates.len();
+    let mut push_predicates = partition_bloated_predicates(
         candidate_predicates,
         &pushable_map,
         &mut keep_predicates,
     );
+    push_predicates.extend(weaken_bloated_predicates(
+        &keep_predicates[bloated_from..],
+        &keep_predicates,
+        &projection,
+        &pushable_map,
+    )?);
 
     let projection = if let Some(expr) = conjunction(push_predicates) {
         // re-write all filters based on this projection
@@ -5716,8 +5903,56 @@ mod tests {
             .filter(predicate)?
             .build()?;
 
+        // The OR stays above the projection; the weaker `u IN (..)` and
+        // `v IN (..)` it implies are pushed with one copy of each expression.
+        let values = (0..30u32).map(lit).collect::<Vec<_>>();
         let optimized = optimize_push_down_filter(plan)?;
-        assert_filter_over_projection_scan(&optimized, &[]);
+        assert_filter_over_projection_scan(
+            &optimized,
+            &[
+                (col("test.a") + lit(1u32)).in_list(values.clone(), false),
+                (col("test.b") + lit(1u32)).in_list(values, false),
+            ],
+        );
+        Ok(())
+    }
+
+    /// The weaker predicates pushed below the projection must not change on
+    /// later optimizer passes, with and without a branch on a plain column.
+    #[test]
+    fn weakened_filter_reaches_fixed_point() -> Result<()> {
+        for plain_branch in [false, true] {
+            let branches = (0..30i32)
+                .map(|i| {
+                    col("u")
+                        .eq(lit(i))
+                        .and(col("v").eq(lit(i)).or(col("v").eq(lit(i + 1))))
+                })
+                .collect();
+            let mut predicate = balanced_or(branches);
+            if plain_branch {
+                predicate = col("b").eq(lit(999i32)).or(predicate);
+            }
+            let plan = table_scan_with_pushdown_provider_builder(
+                TableProviderFilterPushDown::Unsupported,
+                vec![],
+                None,
+            )?
+            .project(vec![
+                (col("a") + lit(1i32)).alias("u"),
+                (col("b") + lit(1i32)).alias("v"),
+                col("b"),
+            ])?
+            .filter(predicate)?
+            .project(vec![col("u"), col("v")])?
+            .build()?;
+
+            let passes = rules_that_changed_plan_per_pass(plan)?;
+            assert!(
+                passes.last().is_some_and(|p| p.is_empty()),
+                "expected optimizer to reach a fixed point (plain_branch = {plain_branch}), passes: {passes:?}"
+            );
+        }
         Ok(())
     }
 
@@ -5762,8 +5997,16 @@ mod tests {
             .filter(bloated_or.and(col("c").eq(lit(5u32))))?
             .build()?;
 
+        let values = (0..30u32).map(lit).collect::<Vec<_>>();
         let optimized = optimize_push_down_filter(plan)?;
-        assert_filter_over_projection_scan(&optimized, &[col("test.c").eq(lit(5u32))]);
+        assert_filter_over_projection_scan(
+            &optimized,
+            &[
+                col("test.c").eq(lit(5u32)),
+                (col("test.a") + lit(1u32)).in_list(values.clone(), false),
+                (col("test.b") + lit(1u32)).in_list(values, false),
+            ],
+        );
         Ok(())
     }
 
