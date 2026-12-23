@@ -6694,6 +6694,62 @@ DROP TABLE shj_month_lhs;
 statement ok
 DROP TABLE shj_month_rhs;
 
+# Opposite sort directions give the solver an upper bound on l.d and a
+# lower bound on r.d. It cannot recover a calendar interval by subtracting dates.
+statement ok
+COPY (SELECT 1 AS k, DATE '2023-01-31' AS d)
+TO 'test_files/scratch/joins/shj_date_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (SELECT 1 AS k, DATE '2023-03-01' AS d)
+TO 'test_files/scratch/joins/shj_date_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_lhs (k INT, d DATE)
+STORED AS CSV WITH ORDER (d DESC)
+LOCATION 'test_files/scratch/joins/shj_date_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_rhs (k INT, d DATE)
+STORED AS CSV WITH ORDER (d ASC)
+LOCATION 'test_files/scratch/joins/shj_date_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k
+ AND arrow_cast(l.d, 'Date64') + INTERVAL '1 month' <= arrow_cast(r.d, 'Date64');
+----
+2023-01-31 2023-03-01
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k
+ AND arrow_cast(l.d, 'Date64') + INTERVAL '1 month' >= arrow_cast(r.d, 'Date64');
+----
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k
+ AND arrow_cast(r.d, 'Date64') - INTERVAL '2 months' <= arrow_cast(l.d, 'Date64');
+----
+2023-01-31 2023-03-01
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k AND INTERVAL '2 months' + l.d >= r.d;
+----
+2023-01-31 2023-03-01
+
+statement ok
+DROP TABLE shj_date_lhs;
+
+statement ok
+DROP TABLE shj_date_rhs;
+
 statement ok
 RESET datafusion.execution.batch_size;
 

@@ -245,6 +245,14 @@ pub fn propagate_arithmetic(
 ) -> Result<Option<(Interval, Interval)>> {
     let inverse_op = get_inverse_op(*op)?;
     match (left_child.data_type(), right_child.data_type()) {
+        // Subtracting two dates gives a day count, which cannot recover a
+        // calendar interval. Month-end clamping also makes the date ambiguous.
+        (DataType::Date32 | DataType::Date64, DataType::Interval(_))
+        | (DataType::Interval(_), DataType::Date32 | DataType::Date64)
+            if matches!(op, Operator::Plus | Operator::Minus) =>
+        {
+            Ok(Some((left_child.clone(), right_child.clone())))
+        }
         // If we have a child whose type is a time interval (i.e. DataType::Interval),
         // we need special handling since timestamp differencing results in a
         // Duration type.
