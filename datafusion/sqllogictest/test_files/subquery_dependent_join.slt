@@ -37,3 +37,46 @@ datafusion.optimizer.dependent_join_decorrelation off
 
 statement ok
 RESET datafusion.catalog.information_schema;
+
+statement ok
+CREATE TABLE t(a INT) AS VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE u(b INT) AS VALUES (1), (10);
+
+# With `after_existing`, the existing rules still decorrelate the subqueries
+# they handle.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+# With `exclusive`, the existing rules leave every subquery in the plan.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query error Physical plan does not support logical expression Exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+
+query error Physical plan does not support logical expression Exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+
+query error Physical plan does not support logical expression OuterReferenceColumn
+SELECT a, s.b FROM t, LATERAL (SELECT b FROM u WHERE u.b = t.a) AS s;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE u;

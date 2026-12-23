@@ -150,6 +150,7 @@ strings.slt
 struct.slt
 subquery.slt
 subquery_decorrelation.slt
+subquery_dependent_join.slt
 subquery_projection.slt
 table_functions.slt
 to_timestamp_timezone.slt
