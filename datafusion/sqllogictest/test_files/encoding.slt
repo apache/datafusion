@@ -241,5 +241,8 @@ select decode('invalid', 'base64');
 query error DataFusion error: Execution error: Failed to decode value using base64pad
 select decode('invalid', 'base64pad');
 
-query error DataFusion error: Execution error: Failed to decode value using hex
+query error DataFusion error: Execution error: Failed to decode value using hex: Odd number of digits
 select decode('invalid', 'hex');
+
+query error DataFusion error: Execution error: Failed to decode from hex: Invalid character 'g' at position 1
+select decode(column1, 'hex') from values ('0g');
