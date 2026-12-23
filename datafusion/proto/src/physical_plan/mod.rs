@@ -40,11 +40,6 @@ use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::analyze::AnalyzeExec;
 use datafusion_physical_plan::async_func::AsyncFuncExec;
 use datafusion_physical_plan::buffer::BufferExec;
-#[expect(
-    deprecated,
-    reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
-)]
-use datafusion_physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::empty::EmptyExec;
@@ -1244,13 +1239,6 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::DataSource(node) => decode_data_source(node, &decode_ctx),
             PhysicalPlanType::DataSink(node) => decode_data_sink(node, &decode_ctx),
-            #[expect(
-                deprecated,
-                reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
-            )]
-            PhysicalPlanType::CoalesceBatches(_) => {
-                CoalesceBatchesExec::try_from_proto(self.node(), &decode_ctx)
-            }
             PhysicalPlanType::Merge(_) => {
                 CoalescePartitionsExec::try_from_proto(self.node(), &decode_ctx)
             }

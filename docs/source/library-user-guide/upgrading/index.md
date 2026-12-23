@@ -26,6 +26,25 @@ If your application uses URLs with usernames, register each object store with
 the same username used in its file URLs. For example, a registration for
 `https://host/` no longer matches a lookup for `https://user@host/file.parquet`.
 
+### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
+
+Remove any explicit setting of `datafusion.execution.coalesce_batches`
+([#28058]). The option has had no effect since 53.0.0.
+
+```sql
+-- Delete statements like this from your session setup.
+SET datafusion.execution.coalesce_batches = false;
+```
+
+In Rust, remove uses of `ExecutionOptions::coalesce_batches`,
+`SessionConfig::with_coalesce_batches`, and `SessionConfig::coalesce_batches`.
+If your plan used `CoalesceBatchesExec`, coalesce batches inside your operators
+using [`BatchCoalescer`] or [`LimitedBatchCoalescer`].
+
+[#28058]: https://github.com/apache/datafusion/pull/28058
+[`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
+[`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
+
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
 `MemoryPool` has a new provided method, `transfer`, that moves bytes between
@@ -83,6 +102,14 @@ If your code relied on these functions returning an error for duplicate split
 points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
+
+### Parquet write buffer capacity must be nonzero
+
+`ParquetOptions::maximum_buffered_record_batches_per_stream` now has type
+`ConfigNonZeroUsize` instead of `usize`. Even for nonzero capacities, Rust
+callers must replace direct assignments of `n` with
+`ConfigNonZeroUsize::try_new(n)?` and use `.get()` to read the value as a `usize`.
+The default remains `2`.
 
 ### Substrait consumers use explicit scope context
 
@@ -653,6 +680,52 @@ SELECT make_array(CAST(first_ext AS VARCHAR), CAST(second_ext AS VARCHAR)) FROM 
 ```
 
 [#27502]: https://github.com/apache/datafusion/pull/27502
+
+### Decimal `avg` rounds instead of truncating
+
+`avg` over decimals now rounds its result to the output scale, half away from
+zero, instead of truncating it ([#27786]). Update expected results that relied
+on truncation. Only the last digit of an inexact average changes.
+
+```txt
+SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2)))) AS t(x);
+-- Before
+1.666666
+-- After
+1.666667
+```
+
+[#27786]: https://github.com/apache/datafusion/pull/27786
+
+### `FFI_ScalarUDF` passes scalar arguments as scalars
+
+`FFI_ScalarUDF::invoke_with_args` now takes its arguments as
+`FFI_ColumnarValue` instead of `WrappedArray`. A scalar argument reaches the
+producer as `ColumnarValue::Scalar` instead of an array repeated to
+`number_rows`. Both sides of the FFI boundary must be rebuilt against 57.0.0.
+See [#28408] for details.
+
+[#28408]: https://github.com/apache/datafusion/pull/28408
+
+### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+
+`SessionStateBuilder::new_from_existing` now keeps every function registered under the
+same names as in the existing `SessionState`. Previously it registered the functions again
+in a random order, so a built-in function could replace one that had overridden it.
+
+The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
+`window_functions()` no longer return the existing functions, only those added to the
+builder. Read the existing functions from the `SessionState` instead:
+
+```rust,ignore
+// Before
+let mut builder = SessionStateBuilder::new_from_existing(state);
+let functions = builder.scalar_functions().clone().unwrap_or_default();
+
+// After
+let functions = state.scalar_functions().clone();
+let builder = SessionStateBuilder::new_from_existing(state);
+```
 
 ## Past Upgrade Guides
 

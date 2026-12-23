@@ -199,7 +199,11 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Infallibly grow the provided `reservation` by `additional` bytes
     ///
-    /// This must always succeed
+    /// Note: This always succeeds, and may cause a pool to go above its limit.
+    ///
+    /// Callers should use [`Self::try_grow`] to respect the pool's limit when
+    /// possible. Only use `grow` where the memory is already allocated,
+    /// or the operator has no fallback path.
     fn grow(&self, reservation: &MemoryReservation, additional: usize);
 
     /// Infallibly shrink the provided `reservation` by `shrink` bytes
@@ -207,7 +211,11 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Attempt to grow the provided `reservation` by `additional` bytes
     ///
-    /// On error the `allocation` will not be increased in size
+    /// Unlike [`Self::grow`], returns an error if granting `additional` bytes
+    /// would exceed what the pool allows this `reservation` to use.
+    ///
+    /// On error the pool must not record the `additional` bytes, and the
+    /// size of `reservation` is not increased
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
     /// Infallibly move `bytes` from `from` to `to`, two reservations in this
@@ -457,6 +465,10 @@ impl MemoryReservation {
     }
 
     /// Sets the size of this reservation to `capacity`
+    ///
+    /// If this increases the size it uses [`Self::grow`], which always
+    /// succeeds even if it exceeds the pool's limit. Use [`Self::try_resize`]
+    /// to respect the limit.
     pub fn resize(&self, capacity: usize) {
         let size = self.size.load(atomic::Ordering::Relaxed);
         match capacity.cmp(&size) {
@@ -466,7 +478,9 @@ impl MemoryReservation {
         }
     }
 
-    /// Try to set the size of this reservation to `capacity`
+    /// Try to set the size of this reservation to `capacity`, returning an
+    /// error if this increases the size by more than the pool allows this
+    /// reservation to use. See [`MemoryPool::try_grow`].
     pub fn try_resize(&self, capacity: usize) -> Result<()> {
         let size = self.size.load(atomic::Ordering::Relaxed);
         match capacity.cmp(&size) {
@@ -480,6 +494,34 @@ impl MemoryReservation {
     }
 
     /// Increase the size of this reservation by `capacity` bytes
+    ///
+    /// This always succeeds, even if the pool has a limit and this call
+    /// exceeds it: the limit is only enforced by [`Self::try_grow`] and
+    /// [`Self::try_resize`]. See [`MemoryPool::grow`] for details.
+    ///
+    /// Use this method to account for memory that has already been allocated
+    /// or that can not be avoided. Use [`Self::try_grow`] to respect the
+    /// pool's limit.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+    /// let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+    /// let reservation = MemoryConsumer::new("example").register(&pool);
+    ///
+    /// // `try_grow` errors rather than exceed the 100 byte limit
+    /// reservation.try_grow(150).unwrap_err();
+    /// assert_eq!(pool.reserved(), 0);
+    ///
+    /// // `grow` succeeds, leaving the pool over its limit
+    /// reservation.grow(150);
+    /// assert_eq!(pool.reserved(), 150);
+    ///
+    /// // Subsequent calls to `try_grow` fail until memory is freed
+    /// reservation.try_grow(1).unwrap_err();
+    /// reservation.shrink(100);
+    /// reservation.try_grow(1).unwrap();
+    /// ```
     pub fn grow(&self, capacity: usize) {
         self.registration.pool.grow(self, capacity);
         self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
