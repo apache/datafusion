@@ -1584,7 +1584,7 @@ WHERE CAST(d64 AS TIMESTAMP(9)) > TIMESTAMP '1970-01-01 00:00:00';
 statement ok
 DROP TABLE cast_preimage_date_overflow;
 
-# Timestamp -> Date32: floor day bucket over source units.
+# Timestamp to Date32 casts.
 statement ok
 CREATE TABLE cast_preimage_ts_date32 AS
 SELECT
@@ -1601,7 +1601,6 @@ FROM (VALUES
   (7, NULL, NULL)
 ) AS t(id, v_ns, v_us);
 
-# Pre-epoch microsecond TRY_CAST rewrites to the adjacent day bucket through 0.
 query TT
 EXPLAIN SELECT * FROM cast_preimage_ts_date32
 WHERE TRY_CAST(ts_us AS DATE) = DATE '1969-12-31';
@@ -1613,7 +1612,7 @@ physical_plan
 01)FilterExec: ts_us@2 >= -86400000000 AND ts_us@2 < 0
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
-# Overflowing day bucket keeps the cast.
+# The next midnight exceeds i64 nanoseconds, so the cast is kept.
 query TT
 EXPLAIN SELECT * FROM cast_preimage_ts_date32
 WHERE CAST(ts_ns AS DATE) = DATE '2262-04-11';
@@ -1625,7 +1624,6 @@ physical_plan
 01)FilterExec: CAST(ts_ns@1 AS Date32) = 2262-04-11
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
-# Floor boundaries, negative epoch, swapped comparison and NULL-safe semantics.
 query IBBBBBBB
 SELECT id,
   CAST(ts_ns AS DATE) = DATE '1969-12-31',

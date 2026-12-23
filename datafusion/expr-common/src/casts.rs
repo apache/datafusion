@@ -528,17 +528,11 @@ fn date64_to_timestamp_preimage(
     }
 }
 
-/// Computes the source-domain preimage of a timezone-naive timestamp to
-/// `Date32` cast. Arrow rounds a timestamp down to the start of its day, so a
-/// `Date32` literal `day` matches
-/// `[day * units_per_day, (day + 1) * units_per_day)`.
+/// Arrow floors to the start of the day: -1 µs falls on `1969-12-31`,
+/// whose microsecond range is `[-86_400_000_000, 0)`.
 ///
-/// Only microsecond and nanosecond sources are supported: every value in those
-/// units fits in the `Date32` range, while seconds and milliseconds can
-/// overflow it. Timezone-aware sources convert in the timestamp timezone, which
-/// this day arithmetic does not model, so they keep the cast. Dictionary
-/// targets are rejected because re-encoding their keys can fail independently
-/// of the day bucket.
+/// Seconds and milliseconds can overflow `Date32`. Local days need timezone
+/// rules, and dictionary re-encoding can fail independently of the date.
 fn timestamp_to_date32_preimage(
     source_type: &DataType,
     source: &DataType,
