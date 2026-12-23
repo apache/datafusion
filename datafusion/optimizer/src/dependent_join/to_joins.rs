@@ -90,10 +90,7 @@ pub(super) fn remove_dependent_join(
 
     // Build D from the left input. Each binding gets a column with a fresh
     // name, which no column of the right input has.
-    let left = SharedLeft::new(
-        Arc::unwrap_or_clone(Arc::clone(&join.left)),
-        names.next("left"),
-    );
+    let left = SharedLeft::new(Arc::unwrap_or_clone(Arc::clone(&join.left)), names)?;
     let bindings = join
         .bindings
         .iter()
@@ -188,29 +185,81 @@ fn join_on_pulled_up_predicates(
 
 /// How the rule reads the left input of a dependent join twice: once to build
 /// $D$, and once for the join that replaces the dependent join.
-///
-/// The rule materializes the left input, so that it is evaluated once.
-struct SharedLeft {
-    cte: MaterializedCteBuilder,
+enum SharedLeft {
+    /// The left input is evaluated twice. It's cheap to evaluate again and
+    /// returns the same rows each time.
+    EvaluatedTwice(LogicalPlan),
+    /// The left input is materialized, so that it is evaluated once.
+    Materialized(MaterializedCteBuilder),
 }
 
 impl SharedLeft {
-    fn new(left: LogicalPlan, name: String) -> Self {
-        Self {
-            cte: MaterializedCteBuilder::new(name, left),
+    /// Evaluates `left` twice if it consists only of scans, filters,
+    /// projections and aliases whose expressions are deterministic, and
+    /// materializes it otherwise.
+    fn new(left: LogicalPlan, names: &Names) -> Result<Self> {
+        if can_evaluate_twice(&left)? {
+            Ok(Self::EvaluatedTwice(left))
+        } else {
+            Ok(Self::Materialized(MaterializedCteBuilder::new(
+                names.next("left"),
+                left,
+            )))
         }
     }
 
     /// A plan that returns the rows of the left input.
     fn read(&self) -> LogicalPlan {
-        self.cte.scan().into()
+        match self {
+            Self::EvaluatedTwice(left) => left.clone(),
+            Self::Materialized(cte) => cte.scan().into(),
+        }
     }
 
     /// Wraps `plan`, which reads the left input through [`Self::read`], so
     /// that the left input is evaluated for it.
     fn wrap(self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        Ok(self.cte.build(plan)?.into())
+        match self {
+            Self::EvaluatedTwice(_) => Ok(plan),
+            Self::Materialized(cte) => Ok(cte.build(plan)?.into()),
+        }
     }
+}
+
+/// Returns true if `plan` is cheap to evaluate a second time and returns the
+/// same rows each time.
+///
+/// A scan with a `fetch` returns any rows up to the limit, and a subquery
+/// expression can be expensive or volatile itself, so neither qualifies.
+fn can_evaluate_twice(plan: &LogicalPlan) -> Result<bool> {
+    let disqualified = plan.exists(|node| {
+        let shape_qualifies = match node {
+            LogicalPlan::TableScan(scan) => scan.fetch.is_none(),
+            LogicalPlan::Filter(_)
+            | LogicalPlan::Projection(_)
+            | LogicalPlan::SubqueryAlias(_) => true,
+            _ => false,
+        };
+        if !shape_qualifies {
+            return Ok(true);
+        }
+        let mut has_subquery = false;
+        node.apply_subqueries(|_| {
+            has_subquery = true;
+            Ok(TreeNodeRecursion::Stop)
+        })?;
+        let mut has_volatile_expression = false;
+        node.apply_expressions(|expr| {
+            has_volatile_expression = expr.is_volatile();
+            Ok(if has_volatile_expression {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(has_subquery || has_volatile_expression)
+    })?;
+    Ok(!disqualified)
 }
 
 /// Returns a column of the left input of `join` that a subquery inside its
