@@ -7,6 +7,7 @@
 
 mod from_subqueries;
 mod node;
+mod pull_up;
 mod push_down;
 mod to_joins;
 

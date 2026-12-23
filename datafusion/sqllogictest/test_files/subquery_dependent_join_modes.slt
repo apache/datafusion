@@ -68,9 +68,8 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
 ----
 1
 
-# DecorrelateDependentJoins declines this subquery in the first optimizer
-# pass, and with `after_existing`, DecorrelatePredicateSubquery still
-# decorrelates it in the second.
+# The existing rules decline this subquery in the first optimizer pass, and
+# with `after_existing`, DecorrelateDependentJoins takes it there.
 
 statement ok
 CREATE TABLE v(c INT, d INT) AS VALUES (1, 1), (2, 3);
