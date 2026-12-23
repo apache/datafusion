@@ -1292,13 +1292,27 @@ impl RecordBatchStore {
     /// out of the store needs both. The batches are borrowed; a caller that
     /// needs them to outlive the store clones them itself.
     fn positional(&self) -> (Vec<&RecordBatch>, HashMap<u32, usize>) {
-        let mut batches = Vec::with_capacity(self.batches.len());
-        let mut positions = HashMap::with_capacity(self.batches.len());
-        for (pos, (batch_id, entry)) in self.batches.iter().enumerate() {
+        Self::positional_of(&self.batches)
+    }
+
+    /// [`Self::positional`] over the `batches` field alone, so a caller can
+    /// hold it while updating the store's other fields.
+    fn positional_of(
+        entries: &HashMap<u32, RecordBatchEntry>,
+    ) -> (Vec<&RecordBatch>, HashMap<u32, usize>) {
+        let mut batches = Vec::with_capacity(entries.len());
+        let mut positions = HashMap::with_capacity(entries.len());
+        for (pos, (batch_id, entry)) in entries.iter().enumerate() {
             batches.push(&entry.batch);
             positions.insert(*batch_id, pos);
         }
         (batches, positions)
+    }
+
+    /// Whether the store holds more than [`STORE_COMPACTION_RATIO`]× the
+    /// `live_slots` rows still referenced, so [`Self::compact`] would run.
+    fn needs_compaction(&self, live_slots: usize) -> bool {
+        self.total_rows > live_slots * STORE_COMPACTION_RATIO
     }
 
     /// returns true if the store has nothing stored
@@ -1373,72 +1387,97 @@ impl RecordBatchStore {
     /// released only when its last slot is evicted, so a single batch of every
     /// live row would free nothing until every partition has churned.
     ///
-    /// Peak residency is the old store plus the new one — chunks are built
-    /// before the old entries drop, and the reservation is not resized until
-    /// `insert_batch` returns — so a pool sized at the steady-state bound can be
-    /// exceeded transiently without erroring.
+    /// Peak residency is the old store plus the new one, since chunks are
+    /// built before the old entries drop. Each chunk is reserved in
+    /// `reservation` as it is built, for what it adds beyond buffers the old
+    /// store already holds (a view or shared-dictionary payload shares them),
+    /// so a pool that cannot hold both fails the batch rather than being
+    /// exceeded. The caller resizes the reservation down once this returns.
+    /// Coordinates are resolved one chunk at a time, so the bookkeeping is
+    /// bounded by `batch_size`, not by the live rows.
     ///
-    /// All-or-nothing: plan the move and interleave, which is the only fallible
-    /// step, before rewriting the slots and the store. A failing interleave
-    /// leaves the operator as it was rather than holding slots pointing at ids
-    /// the store never got.
+    /// All-or-nothing: plan the move, interleave and reserve, the fallible
+    /// steps, before rewriting the slots and the store. A failure releases
+    /// what was reserved and leaves the operator as it was rather than holding
+    /// slots pointing at ids the store never got.
     fn compact<P: StoreSlots>(
         &mut self,
         partitions: &mut HashMap<Vec<u8>, P>,
+        reservation: &mut MemoryReservation,
         live_slots: usize,
         batch_size: usize,
     ) -> Result<()> {
-        if self.total_rows <= live_slots * STORE_COMPACTION_RATIO {
+        if !self.needs_compaction(live_slots) {
             return Ok(());
         }
 
-        // Scoped so the borrows of the old batches end before the store is
-        // rewritten.
         let first_id = self.next_batch_id();
         // The slot's old place in walk order, so debug builds can check the
         // repoint walk below visits the slots in the same order.
         #[cfg(debug_assertions)]
         let mut walked: Vec<StoreRef> = Vec::with_capacity(live_slots);
-        let chunks = {
-            let (old, array_pos) = self.positional();
-
+        let mut chunks: Vec<RecordBatch> =
+            Vec::with_capacity(live_slots.div_ceil(batch_size));
+        // How many of `chunks` the store's memory tracker has counted, and how
+        // much of that the reservation has grown by, to undo on failure.
+        let (mut counted, mut grown) = (0usize, 0usize);
+        let built = (|| -> Result<()> {
+            let (old, array_pos) = Self::positional_of(&self.batches);
+            let mut remap = vec![usize::MAX; old.len()];
+            let mut coords: Vec<(usize, usize)> =
+                Vec::with_capacity(batch_size.min(live_slots));
             // The `n`th slot this walk visits moves to the `n`th row of the
             // compacted store. The repoint walk below finds each slot's new
             // place by counting, which holds because an unmodified map yields
             // `values()` and `values_mut()` in the same order, and
             // `StoreSlots` requires `store_rows` and `repoint` to agree.
-            let mut coords: Vec<(usize, usize)> = Vec::with_capacity(live_slots);
-            for at in partitions.values().flat_map(P::store_rows) {
-                let pos = *array_pos
-                    .get(&at.batch_id)
-                    .expect("a live slot's batch_id is present in the store");
-                coords.push((pos, at.row as usize));
-                #[cfg(debug_assertions)]
-                walked.push(at);
+            let mut slots = partitions.values().flat_map(P::store_rows);
+            loop {
+                coords.clear();
+                for at in slots.by_ref().take(batch_size) {
+                    let pos = *array_pos
+                        .get(&at.batch_id)
+                        .expect("a live slot's batch_id is present in the store");
+                    coords.push((pos, at.row as usize));
+                    #[cfg(debug_assertions)]
+                    walked.push(at);
+                }
+                if coords.is_empty() {
+                    return Ok(());
+                }
+                interleave_fitting(&old, &coords, &mut remap, &mut chunks)?;
+                // Counted against the old store's buffers, so what a chunk
+                // shares with it adds nothing.
+                for chunk in &chunks[counted..] {
+                    let bytes = self.batch_memory.count_batch(chunk);
+                    counted += 1;
+                    reservation.try_grow(bytes)?;
+                    grown += bytes;
+                }
             }
-            debug_assert_eq!(
-                coords.len(),
-                live_slots,
-                "live_slots must count exactly the slots that reference the store"
-            );
-            #[cfg(debug_assertions)]
-            debug_assert_eq!(
-                walked
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len(),
-                walked.len(),
-                "two slots must not share a store row"
-            );
-
-            let mut chunks: Vec<RecordBatch> =
-                Vec::with_capacity(coords.len().div_ceil(batch_size));
-            let mut remap = vec![usize::MAX; old.len()];
-            for chunk in coords.chunks(batch_size) {
-                interleave_fitting(&old, chunk, &mut remap, &mut chunks)?;
+        })();
+        if let Err(e) = built {
+            // Uncounted before the chunks drop, as the tracker requires.
+            for chunk in &chunks[..counted] {
+                self.batch_memory.uncount_batch(chunk);
             }
-            chunks
-        };
+            reservation.shrink(grown);
+            return Err(e);
+        }
+        debug_assert_eq!(
+            chunks.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            live_slots,
+            "live_slots must count exactly the slots that reference the store"
+        );
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            walked
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            walked.len(),
+            "two slots must not share a store row"
+        );
 
         // A chunk split to fit a dictionary key holds fewer than `batch_size`
         // rows, so the slots are counted off chunk by chunk.
@@ -2173,8 +2212,18 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         if replacements > 0 {
             self.metrics.row_replacements.add(replacements);
         }
-        self.store
-            .compact(&mut self.partitions, self.live_slots, self.batch_size)
+        if !self.store.needs_compaction(self.live_slots) {
+            return Ok(());
+        }
+        // Compaction reserves its new chunks on top of the reservation, so
+        // first bring it up to date with this batch's gather and state.
+        self.reservation.try_resize(self.allocated_size())?;
+        self.store.compact(
+            &mut self.partitions,
+            &mut self.reservation,
+            self.live_slots,
+            self.batch_size,
+        )
     }
 
     /// Drain every partition in partition-key order, each through `drain` into
@@ -5405,6 +5454,25 @@ mod tests {
         slots: &[StoreRef],
         label: &str,
     ) {
+        assert_store_refs_exact(store, live_slots, slots, label);
+
+        // 4. The bound compaction exists to enforce. Without it, what stays
+        //    pinned tracks the *input* rather than `partitions × K`.
+        assert!(
+            store.total_rows <= live_slots * STORE_COMPACTION_RATIO,
+            "{label}: {} rows pinned to retain {live_slots}",
+            store.total_rows
+        );
+    }
+
+    /// Sections 1–3 of [`assert_store_matches_slots`]: every slot resolves and
+    /// the store's counts are exact, whether or not it has compacted.
+    fn assert_store_refs_exact(
+        store: &RecordBatchStore,
+        live_slots: usize,
+        slots: &[StoreRef],
+        label: &str,
+    ) {
         // 1. `live_slots` is the number of slots actually held.
         assert_eq!(
             slots.len(),
@@ -5459,14 +5527,6 @@ mod tests {
         assert_eq!(
             bytes, store.batches_size,
             "{label}: store.batches_size drifted"
-        );
-
-        // 4. The bound compaction exists to enforce. Without it, what stays
-        //    pinned tracks the *input* rather than `partitions × K`.
-        assert!(
-            store.total_rows <= live_slots * STORE_COMPACTION_RATIO,
-            "{label}: {} rows pinned to retain {live_slots}",
-            store.total_rows
         );
     }
 
@@ -9073,6 +9133,181 @@ mod tests {
             })
             .collect();
         assert_eq!(int8_dictionary_rows(state.emit()?).await?, expected);
+        Ok(())
+    }
+
+    /// `DENSE_RANK` with `K = 1` over `(pk Int32, ob Int32, s Utf8)`, in
+    /// `batch_size` 16 chunks so a compaction builds several, accounted in
+    /// `runtime`'s pool.
+    fn build_wide_payload_dense_rank(
+        runtime: &Arc<RuntimeEnv>,
+    ) -> Result<(SchemaRef, PartitionedTopKDenseRank)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, false),
+            Field::new("ob", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let sort_expr = |name: &str| -> Result<PhysicalSortExpr> {
+            Ok(PhysicalSortExpr {
+                expr: col(name, schema.as_ref())?,
+                options: SortOptions::default(),
+            })
+        };
+        let state = PartitionedTopKDenseRank::try_new(
+            0,
+            &schema,
+            vec![col("pk", schema.as_ref())?],
+            build_sort_fields(&[sort_expr("pk")?], &schema)?,
+            LexOrdering::from([sort_expr("ob")?]),
+            1,
+            16,
+            runtime,
+            &ExecutionPlanMetricsSet::new(),
+            None,
+        )?;
+        Ok((schema, state))
+    }
+
+    const WIDE_PAYLOAD_PARTITIONS: i32 = 64;
+
+    /// Batch `j` of the survivors-spread shape: one row per partition `p` with
+    /// `ob = |j - p|`, so every batch keeps a few winners and pins the rest of
+    /// its rows, and the store compacts every few batches. Each row carries a
+    /// 1 KB string, so the store's bytes dwarf the per-partition state.
+    fn wide_payload_batch(schema: &SchemaRef, j: i32) -> Result<RecordBatch> {
+        let pks: Vec<i32> = (0..WIDE_PAYLOAD_PARTITIONS).collect();
+        let obs: Vec<i32> = pks.iter().map(|p| (j - p).abs()).collect();
+        let s = StringArray::from_iter_values(pks.iter().map(|_| "x".repeat(1024)));
+        Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int32Array::from(pks)),
+                Arc::new(Int32Array::from(obs)),
+                Arc::new(s),
+            ],
+        )?)
+    }
+
+    /// Compaction builds the new store while the old one is still held, so
+    /// the pool must see both at once rather than only the store before and
+    /// the store after: at every compacting insert, the peak reservation
+    /// covers the store as it was plus the chunks that replace it.
+    #[tokio::test]
+    async fn test_partitioned_topk_compaction_reserves_old_and_new_store() -> Result<()> {
+        use datafusion_execution::memory_pool::{MemoryPool, PeakRecordingPool};
+
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            usize::MAX,
+        ))));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let (schema, mut state) = build_wide_payload_dense_rank(&runtime)?;
+        let mut compactions = 0;
+        for j in 0..WIDE_PAYLOAD_PARTITIONS {
+            let store_before = state.core.store.size();
+            let next_id_before = state.core.store.next_id;
+            pool.reset_peak();
+            state.insert_batch(&wide_payload_batch(&schema, j)?)?;
+            // The gather takes one id; any more went to compacted chunks.
+            if state.core.store.next_id > next_id_before + 1 {
+                compactions += 1;
+                let new_store = state.core.store.batches_size;
+                assert!(
+                    pool.peak_reserved() >= store_before + new_store,
+                    "batch {j}: peak {} below the old store {store_before} plus \
+                     the new one {new_store}",
+                    pool.peak_reserved()
+                );
+            }
+        }
+        assert!(compactions > 0, "the store never compacted");
+        Ok(())
+    }
+
+    /// A pool that holds the store before and after a compaction but not both
+    /// at once fails the compacting insert, rather than being exceeded
+    /// unseen. The failure releases what the new chunks reserved and leaves
+    /// the store as it was: every slot still resolves, its byte count matches
+    /// a recount, and the operator still emits.
+    #[tokio::test]
+    async fn test_partitioned_topk_compaction_fails_cleanly_when_pool_is_short()
+    -> Result<()> {
+        use datafusion_execution::memory_pool::{MemoryPool, PeakRecordingPool};
+
+        // A run with room to spare finds the first compacting insert, what
+        // was reserved around it, and its peak.
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            usize::MAX,
+        ))));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let (schema, mut state) = build_wide_payload_dense_rank(&runtime)?;
+        let (mut steady, mut found) = (0, None);
+        for j in 0..WIDE_PAYLOAD_PARTITIONS {
+            let next_id_before = state.core.store.next_id;
+            steady = steady.max(pool.reserved());
+            pool.reset_peak();
+            state.insert_batch(&wide_payload_batch(&schema, j)?)?;
+            steady = steady.max(pool.reserved());
+            if state.core.store.next_id > next_id_before + 1 {
+                // The gather's id plus at least two chunks.
+                assert!(state.core.store.next_id > next_id_before + 2);
+                found = Some((j, pool.peak_reserved()));
+                break;
+            }
+            steady = steady.max(pool.peak_reserved());
+        }
+        let (compacting, peak) = found.expect("the store never compacted");
+        // Short by less than any chunk (each holds at least one 1 KB row), so
+        // only the last chunk is refused, after the others were reserved.
+        let limit = peak - 512;
+        assert!(
+            limit > steady,
+            "compaction must reserve above the steady state"
+        );
+
+        let pool = Arc::new(GreedyMemoryPool::new(limit));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let (schema, mut state) = build_wide_payload_dense_rank(&runtime)?;
+        for j in 0..compacting {
+            state.insert_batch(&wide_payload_batch(&schema, j)?)?;
+        }
+        let err = state
+            .insert_batch(&wide_payload_batch(&schema, compacting)?)
+            .expect_err("the pool cannot hold the old and new store together");
+        assert!(
+            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+            "{err}"
+        );
+
+        // The store as it was before compacting: exact, and still over the
+        // bound compaction would have restored.
+        assert_store_refs_exact(
+            &state.core.store,
+            state.core.live_slots,
+            &dense_rank_slots(&state),
+            "failed compaction",
+        );
+        assert!(state.core.store.needs_compaction(state.core.live_slots));
+        assert_eq!(
+            pool.reserved(),
+            state.core.allocated_size(),
+            "what the new chunks reserved must be released"
+        );
+
+        let live = state.core.live_slots;
+        let emitted: usize = state
+            .emit()?
+            .try_collect::<Vec<_>>()
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(emitted, live);
         Ok(())
     }
 }
