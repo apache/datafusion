@@ -109,6 +109,7 @@ pub(super) fn remove_dependent_join(
     let domain = Domain {
         cte: &domain_cte,
         bindings: &bindings,
+        names,
     };
     let right = match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&join.right)))? {
         Removal::Removed(right) => right,

@@ -253,6 +253,61 @@ SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND EXISTS 
 1 10
 1 11
 
+# DecorrelateDependentJoins pushes a dependent join through an aggregate by
+# grouping by the columns of the binding domain as well. Without `GROUP BY`, a
+# binding without input rows still gets the aggregate's row, with the value on
+# empty input. Expected rows from DuckDB.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) = 0);
+----
+2 20
+3 30
+NULL 40
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT sum(t2.b) FROM t2 WHERE t2.a = t1.a HAVING sum(t2.b) IS NULL);
+----
+2 20
+3 30
+NULL 40
+
+# Wrong today with `off`: the existing rules return only the rows with a match.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING t1.a > 1);
+----
+2 20
+3 30
+4 NULL
+
+# An aggregate argument that reads a binding and a column of the subquery.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT sum(t2.b + t1.b) FROM t2 WHERE t2.a = t1.a HAVING sum(t2.b + t1.b) > 20);
+----
+1 11
+
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT t2.b FROM t2 WHERE t2.a = t1.a GROUP BY t2.b HAVING count(*) > 0);
+----
+2 20
+3 30
+NULL 40
+
+# The aggregate groups by a column of the outer query, which has one value for
+# each binding.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.b < t1.b GROUP BY t1.a HAVING count(*) > 1);
+----
+1 11
+2 20
+3 30
+NULL 40
+
+# SQL evaluates an aggregate over columns of the outer query only in the outer
+# query, where this one is not allowed. DuckDB: "WHERE clause cannot contain
+# aggregates". The rule declines it.
+query error Physical plan does not support logical expression Exists
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b FROM t2 GROUP BY t2.b HAVING t2.b > min(t1.b));
+
 statement ok
 DROP TABLE t1;
 
