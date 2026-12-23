@@ -3075,3 +3075,27 @@ DROP TABLE leaf_split;
 
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;
+
+#####################
+# A projection swapped below a FilterExec that has its own projection must
+# reference the filter's input columns, not its output columns.
+#####################
+
+statement ok
+CREATE TABLE swap_a(x INT, y INT) AS VALUES (3, 4);
+
+statement ok
+CREATE TABLE swap_b(y INT, f INT) AS VALUES (NULL, 3);
+
+query II
+SELECT swap_a.x + swap_b.f, swap_a.y
+FROM swap_a LEFT JOIN swap_b ON swap_a.x = swap_b.f
+WHERE swap_b.y IS NULL;
+----
+6 4
+
+statement ok
+DROP TABLE swap_a;
+
+statement ok
+DROP TABLE swap_b;

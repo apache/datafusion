@@ -1867,6 +1867,68 @@ fn test_filter_with_embedded_projection_after_renaming_projection() -> Result<()
     Ok(())
 }
 
+/// The FilterExec's embedded projection reorders columns, so the outer projection's
+/// column indices differ from the filter input's.
+#[test]
+fn test_filter_with_reordering_embedded_projection_after_projection() -> Result<()> {
+    let csv = create_simple_csv_exec();
+
+    // FilterExec: b > 10, projection=[0, 2, 1] → output: [a, c, b]
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("b", 1)),
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+    ));
+    let filter: Arc<dyn ExecutionPlan> = Arc::new(
+        FilterExecBuilder::new(predicate, csv)
+            .apply_projection(Some(vec![0, 2, 1]))?
+            .build()?,
+    );
+
+    // ProjectionExec: [a + c as s, b] — narrows [a, c, b]
+    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("a", 0)),
+                    Operator::Plus,
+                    Arc::new(Column::new("c", 1)),
+                )),
+                "s",
+            ),
+            ProjectionExpr::new(Arc::new(Column::new("b", 2)), "b"),
+        ],
+        filter,
+    )?);
+
+    let initial = displayable(projection.as_ref()).indent(true).to_string();
+    let actual = initial.trim();
+    assert_snapshot!(
+        actual,
+        @r"
+    ProjectionExec: expr=[a@0 + c@1 as s, b@2 as b]
+      FilterExec: b@1 > 10, projection=[a@0, c@2, b@1]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
+    "
+    );
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+    let after_optimize_string = displayable(after_optimize.as_ref())
+        .indent(true)
+        .to_string();
+    let actual = after_optimize_string.trim();
+    assert_snapshot!(
+        actual,
+        @r"
+    FilterExec: b@1 > 10
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a@0 + c@2 as s, b], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
 #[test]
 fn test_sort_merge_join_interleaved_projection_embeds() -> Result<()> {
     // SELECT t1.c, t2.c, t1.a FROM t1 JOIN t2 ON t1.b = t2.c
