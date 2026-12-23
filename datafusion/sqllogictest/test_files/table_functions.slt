@@ -818,7 +818,7 @@ LIMIT 10;
 # rather than being silently dropped (which previously caused a misleading
 # "requires 1 to 3 arguments" error instead)
 
-statement error DataFusion error: Error during planning: Unsupported function argument type: start => 1
+statement error DataFusion error: Error during planning: generate_series does not support named arguments, got 'start'
 SELECT * FROM generate_series(start => 1, stop => 5)
 
 statement error

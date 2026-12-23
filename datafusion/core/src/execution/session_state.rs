@@ -4,6 +4,7 @@
 
 //! [`SessionState`]: information required to run queries in a session
 
+use indexmap::IndexMap;
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -42,6 +43,8 @@ use datafusion_execution::config::SessionConfig;
 use datafusion_execution::runtime_env::RuntimeEnv;
 #[cfg(feature = "sql")]
 use datafusion_expr::TableSource;
+#[cfg(feature = "sql")]
+use datafusion_expr::arguments::ArgumentName;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr_rewriter::FunctionRewrite;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -2274,6 +2277,47 @@ struct SessionContextProvider<'a> {
 }
 
 #[cfg(feature = "sql")]
+impl SessionContextProvider<'_> {
+    fn plan_table_function_source(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        arg_names: &IndexMap<ArgumentName, usize>,
+    ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+        use datafusion_catalog::TableFunctionArgs;
+
+        let tbl_func = self
+            .state
+            .inner
+            .table_functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| plan_datafusion_err!("table function '{name}' not found"))?;
+        let simplify_context = SimplifyContext::builder()
+            .with_config_options(Arc::clone(self.state.config_options()))
+            .with_query_execution_start_time(
+                self.state.execution_props().query_execution_start_time,
+            )
+            .build();
+        let simplifier = ExprSimplifier::new(simplify_context);
+        let schema = DFSchema::empty();
+        let args = args
+            .into_iter()
+            .map(|arg| {
+                simplifier
+                    .coerce(arg, &schema)
+                    .and_then(|e| simplifier.simplify(e))
+            })
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let table_args =
+            TableFunctionArgs::new(&args, self.state).with_arg_names(arg_names);
+        let provider = tbl_func.create_table_provider_with_args(table_args)?;
+
+        Ok(provider_as_source(provider))
+    }
+}
+
+#[cfg(feature = "sql")]
 impl ContextProvider for SessionContextProvider<'_> {
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
         self.state.expr_planners()
@@ -2307,35 +2351,16 @@ impl ContextProvider for SessionContextProvider<'_> {
         name: &str,
         args: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
-        use datafusion_catalog::TableFunctionArgs;
+        self.plan_table_function_source(name, args, &IndexMap::new())
+    }
 
-        let tbl_func = self
-            .state
-            .inner
-            .table_functions
-            .get(name)
-            .cloned()
-            .ok_or_else(|| plan_datafusion_err!("table function '{name}' not found"))?;
-        let simplify_context = SimplifyContext::builder()
-            .with_config_options(Arc::clone(self.state.config_options()))
-            .with_query_execution_start_time(
-                self.state.execution_props().query_execution_start_time,
-            )
-            .build();
-        let simplifier = ExprSimplifier::new(simplify_context);
-        let schema = DFSchema::empty();
-        let args = args
-            .into_iter()
-            .map(|arg| {
-                simplifier
-                    .coerce(arg, &schema)
-                    .and_then(|e| simplifier.simplify(e))
-            })
-            .collect::<datafusion_common::Result<Vec<_>>>()?;
-        let provider = tbl_func
-            .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
-
-        Ok(provider_as_source(provider))
+    fn get_table_function_source_with_names(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        arg_names: IndexMap<ArgumentName, usize>,
+    ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+        self.plan_table_function_source(name, args, &arg_names)
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan
