@@ -12,7 +12,7 @@ use arrow_schema::FieldRef;
 use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::physical_exprs_equal;
+use datafusion_physical_expr::{AcrossPartitions, physical_exprs_equal};
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use itertools::Itertools;
 
@@ -197,6 +197,56 @@ impl AggregateExec {
                             allow_subset,
                         )
                 })
+    }
+
+    /// Returns whether this aggregate has a non-empty, non-grouping-set `GROUP BY`
+    /// where every grouping expression is proven constant with the same value across
+    /// all input partitions (`AcrossPartitions::Uniform`).
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn has_uniform_constant_group_keys(&self) -> bool {
+        let group_by = self.group_by();
+        if group_by.is_empty() || group_by.has_grouping_set() {
+            return false;
+        }
+        let eq_properties = self.input.equivalence_properties();
+        group_by.input_exprs().iter().all(|expr| {
+            matches!(
+                eq_properties.is_expr_constant(expr),
+                Some(AcrossPartitions::Uniform(_))
+            )
+        })
+    }
+
+    /// Downgrades `FinalPartitioned` / `SinglePartitioned` to `Final` / `Single` when
+    /// [`Self::has_uniform_constant_group_keys`] holds, avoiding hash repartitioning
+    /// into a single bucket while preserving grouped empty-input semantics.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_downgrade_constant_key_mode(&self) -> Option<Self> {
+        let new_mode = match self.mode {
+            AggregateMode::FinalPartitioned => AggregateMode::Final,
+            AggregateMode::SinglePartitioned => AggregateMode::Single,
+            _ => return None,
+        };
+        if !self.has_uniform_constant_group_keys() {
+            return None;
+        }
+        Some(Self {
+            mode: new_mode,
+            metrics: ExecutionPlanMetricsSet::new(),
+            ..self.clone()
+        })
     }
 
     // ========================================================================
