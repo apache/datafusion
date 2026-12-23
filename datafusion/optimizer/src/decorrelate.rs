@@ -8,9 +8,14 @@
 //!
 //! ## Background
 //!
+//! Subqueries in SQL (TODO link to reference)
+//!
+//!
 //! What makes a subquery correlated, and why decorrelate it?
 //!
 //! ## Representation in logical plans
+//!
+//! * Locations where subquery expressions can appear in a logical plan
 //!
 //! * How do subquery expressions and `LATERAL` joins represent outer references?
 //! * What makes a join dependent?
