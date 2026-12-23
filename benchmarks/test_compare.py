@@ -130,6 +130,23 @@ class CompareTest(unittest.TestCase):
         self.assertIn("1.07x slower", out)
         self.assertIn("[1.004, 1.148]", out)
 
+    def test_failed_side_is_named(self):
+        for base_ok, comp_ok, verdict in [
+            (False, True, "incomparable (baseline failed)"),
+            (True, False, "incomparable (comparison failed)"),
+            (False, False, "incomparable (both failed)"),
+        ]:
+            for show_times in (True, False):
+                with self.subTest(verdict=verdict, show_times=show_times):
+                    # A failed query can have no iterations.
+                    out = run_compare(
+                        fixed_run([100.0] * 3 if base_ok else [], success=base_ok),
+                        fixed_run([100.0] * 3 if comp_ok else [], success=comp_ok),
+                        show_times=show_times,
+                    )
+                    self.assertIn(verdict, out)
+                    self.assertRegex(out, r"Queries with Failure +│ +1 │")
+
     def test_hide_times_drops_time_columns(self):
         rng = random.Random(5)
         base, comp = noisy_run(rng, 1.0), noisy_run(rng, 2.0)

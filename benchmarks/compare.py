@@ -257,7 +257,11 @@ def compare(
         comp_failed = not comparison_result.success
         # If a query fails, its execution time is excluded from the performance comparison
         if base_failed or comp_failed:
-            change_text = "incomparable"
+            if base_failed and comp_failed:
+                failed_side = "both"
+            else:
+                failed_side = "baseline" if base_failed else "comparison"
+            change_text = f"incomparable ({failed_side} failed)"
             failure_count += 1
             times = [
                 "FAIL" if base_failed else baseline_result.execution_time_report(detailed)[1],
