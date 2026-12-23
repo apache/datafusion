@@ -124,6 +124,43 @@ SELECT a FROM t1 WHERE a > 1 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNIO
 3
 4
 
+# A left input with a volatile expression could return different rows each
+# time it is evaluated, so it is materialized.
+query II rowsort
+SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+
+query TT
+EXPLAIN SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
+----
+logical_plan
+01)MaterializedCte: name=__dj_left_1
+02)--SubqueryAlias: s
+03)----Projection: t1.a, t1.b
+04)------Filter: r >= Float64(0)
+05)--------Projection: t1.a, t1.b, random() AS r
+06)----------TableScan: t1 projection=[a, b]
+07)--MaterializedCte: name=__dj_domain_3
+08)----Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+09)------Projection: s.a AS __dj_binding_2
+10)--------MaterializedCteScan: name=__dj_left_1 projection=[a]
+11)----LeftSemi Join: s.a = __dj_right_4.__dj_binding_2
+12)------MaterializedCteScan: name=__dj_left_1
+13)------SubqueryAlias: __dj_right_4
+14)--------Union
+15)----------Projection: __dj_binding_2
+16)------------Inner Join: t2.a = __dj_binding_2
+17)--------------TableScan: t2 projection=[a]
+18)--------------MaterializedCteScan: name=__dj_domain_3
+19)----------Projection: __dj_binding_2
+20)------------Inner Join: t3.a = __dj_binding_2
+21)--------------TableScan: t3 projection=[a]
+22)--------------MaterializedCteScan: name=__dj_domain_3
+
 # The other conjuncts of the filter go below the dependent join. The left input
 # is then the comma join with its join condition, which push_down_filter turns
 # into an inner join inside the materialized left input, not a cross join.
