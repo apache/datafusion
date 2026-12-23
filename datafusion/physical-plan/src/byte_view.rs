@@ -3,7 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Rewriting the data buffer list of `Utf8View` / `BinaryView` arrays without
-//! copying bytes, shared by spilling and by `BoundedWindowAggExec`.
+//! copying bytes, shared by spilling, `BoundedWindowAggExec`, and hash join
+//! `IN` list pushdown.
 
 use std::sync::Arc;
 
@@ -121,4 +122,69 @@ pub(crate) fn referenced_buffers<T: ByteViewType>(
 ) -> Option<GenericByteViewArray<T>> {
     let referenced = ReferencedBuffers::of(array);
     (!referenced.is_unchanged()).then(|| referenced.apply())
+}
+
+/// Packs an array with multiple data buffers into a single contiguous buffer
+/// and shifts non-inline view offsets, without duplicating bytes shared by
+/// multiple views. Returns `None` if `array` already has at most one data
+/// buffer or if combined buffer bytes exceed `u32::MAX`.
+///
+/// Assumes unreferenced/duplicate buffers were already stripped (e.g., via
+/// `spill::gc_array`).
+pub(crate) fn merge_view_buffers<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+) -> Option<GenericByteViewArray<T>> {
+    let buffers = array.data_buffers();
+    if buffers.len() <= 1 {
+        return None;
+    }
+
+    let total_len = buffers
+        .iter()
+        .try_fold(0usize, |acc, b| acc.checked_add(b.len()))?;
+    if u32::try_from(total_len).is_err() {
+        return None;
+    }
+
+    let mut buffer_offsets = Vec::with_capacity(buffers.len());
+    let mut merged = Vec::with_capacity(total_len);
+    for buf in buffers.iter() {
+        buffer_offsets.push(merged.len() as u32);
+        merged.extend_from_slice(buf.as_slice());
+    }
+
+    let views: Vec<u128> = array
+        .views()
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            if !is_referenced(array, index, raw) {
+                return if (*raw as u32) <= MAX_INLINE_VIEW_LEN {
+                    *raw
+                } else {
+                    0
+                };
+            }
+            let view = ByteView::from(*raw);
+            ByteView {
+                buffer_index: 0,
+                offset: view.offset + buffer_offsets[view.buffer_index as usize],
+                ..view
+            }
+            .as_u128()
+        })
+        .collect();
+    let views = ScalarBuffer::from(views);
+    let merged_buffers: Arc<[Buffer]> = vec![Buffer::from_vec(merged)].into();
+
+    #[cfg(debug_assertions)]
+    T::validate(&views, &merged_buffers).expect("merged views stay valid");
+
+    // SAFETY: every non-null, non-inline view keeps its length and prefix and
+    // points to the same bytes at `buffer_offsets[old_idx] + old_offset` in the
+    // single merged buffer; inline views are unchanged and non-inline null views
+    // are zeroed. The null buffer is the array's own, of the same length.
+    Some(unsafe {
+        GenericByteViewArray::new_unchecked(views, merged_buffers, array.nulls().cloned())
+    })
 }
