@@ -480,6 +480,37 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <p><strong>Note:</strong> DataFusion <code class="docutils literal notranslate"><span class="pre">57.0.0</span></code> has not been released yet. The information provided
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.</p>
+<section id="stateful-function-serialization-moved-to-decoder-registries">
+<h3>Stateful function serialization moved to decoder registries<a class="headerlink" href="#stateful-function-serialization-moved-to-decoder-registries" title="Link to this heading">#</a></h3>
+<p>A scalar, aggregate, window, or higher-order function with per-instance state
+can serialize itself and no longer needs a <code class="docutils literal notranslate"><span class="pre">PhysicalExtensionCodec</span></code>
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/28009">#28009</a>). Existing codecs keep working. We recommend these changes:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>If your code</p></th>
+<th class="head"><p>Change it to</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Serializes a stateful function in <code class="docutils literal notranslate"><span class="pre">PhysicalExtensionCodec::try_encode_udf</span></code></p></td>
+<td><p>Implement <code class="docutils literal notranslate"><span class="pre">try_encode_state</span></code> on the function and <a class="reference external" href="https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html"><code class="docutils literal notranslate"><span class="pre">ScalarUdfFromProto</span></code></a>, then register it with <code class="docutils literal notranslate"><span class="pre">config.update_extension(MyUdf::register_proto)?</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>Calls <code class="docutils literal notranslate"><span class="pre">ExecutionPlanEncodeCtx::encode_udaf</span></code> or <code class="docutils literal notranslate"><span class="pre">encode_udwf</span></code> (deprecated)</p></td>
+<td><p>Call <code class="docutils literal notranslate"><span class="pre">encode_udaf_definition</span></code> or <code class="docutils literal notranslate"><span class="pre">encode_udwf_definition</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>Calls <code class="docutils literal notranslate"><span class="pre">ExecutionPlanEncodeCtx::encode_udf</span></code> (deprecated)</p></td>
+<td><p>Call <code class="docutils literal notranslate"><span class="pre">encode_expr</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>Builds <code class="docutils literal notranslate"><span class="pre">PhysicalScalarUdfNode</span></code> or <code class="docutils literal notranslate"><span class="pre">PhysicalHigherOrderUdfNode</span></code> with <code class="docutils literal notranslate"><span class="pre">name:</span> <span class="pre">...</span></code></p></td>
+<td><p>Set <code class="docutils literal notranslate"><span class="pre">function:</span> <span class="pre">Some(Function::Name(...))</span></code>. The <code class="docutils literal notranslate"><span class="pre">name</span></code> field moved into a <code class="docutils literal notranslate"><span class="pre">oneof</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The first row applies in the same way to <code class="docutils literal notranslate"><span class="pre">try_encode_udaf</span></code>, <code class="docutils literal notranslate"><span class="pre">try_encode_udwf</span></code>,
+and <code class="docutils literal notranslate"><span class="pre">try_encode_higher_order_function</span></code>, with the matching <code class="docutils literal notranslate"><span class="pre">*UdfFromProto</span></code>
+trait.</p>
+</section>
 <section id="removed-coalescebatchesexec-and-the-coalesce-batches-option">
 <span id="removed-coalescebatchesexec-and-the-coalesce_batches-option"></span><h3>Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option<a class="headerlink" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option" title="Link to this heading">#</a></h3>
 <p>Remove any explicit setting of <code class="docutils literal notranslate"><span class="pre">datafusion.execution.coalesce_batches</span></code>
@@ -1120,6 +1151,7 @@ builder. Read the existing functions from the <code class="docutils literal notr
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-57-0-0">DataFusion 57.0.0</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#stateful-function-serialization-moved-to-decoder-registries">Stateful function serialization moved to decoder registries</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option">Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#custom-memorypools-should-override-memorypool-transfer">Custom <code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code>s should override <code class="docutils literal notranslate"><span class="pre">MemoryPool::transfer</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
