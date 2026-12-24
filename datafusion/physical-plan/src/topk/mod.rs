@@ -1393,18 +1393,19 @@ impl RecordBatchStore {
     /// live row would free nothing until every partition has churned.
     ///
     /// Peak residency is the old store plus the new one, since chunks are
-    /// built before the old entries drop. Each chunk is reserved in
+    /// built before the old entries drop. Each chunk is reported to
     /// `reservation` as it is built, for what it adds beyond buffers the old
     /// store already holds (a view or shared-dictionary payload shares them),
-    /// so a pool that cannot hold both fails the batch rather than being
-    /// exceeded. The caller resizes the reservation down once this returns.
-    /// Coordinates are resolved one chunk at a time, so the bookkeeping is
-    /// bounded by `batch_size`, not by the live rows.
+    /// so the pool sees that peak, but does not refuse it: compaction frees
+    /// memory, and refusing its peak would fail a query that fits once it is
+    /// done. The caller puts the reservation back afterwards and checks the
+    /// compacted size. Coordinates are resolved one chunk at a time, so the
+    /// bookkeeping is bounded by `batch_size`, not by the live rows.
     ///
-    /// All-or-nothing: plan the move, interleave and reserve, the fallible
-    /// steps, before rewriting the slots and the store. A failure releases
-    /// what was reserved and leaves the operator as it was rather than holding
-    /// slots pointing at ids the store never got.
+    /// All-or-nothing: plan the move and interleave, the fallible steps,
+    /// before rewriting the slots and the store. A failure leaves the
+    /// operator as it was rather than holding slots pointing at ids the store
+    /// never got.
     fn compact<P: StoreSlots>(
         &mut self,
         partitions: &mut HashMap<Vec<u8>, P>,
@@ -1423,9 +1424,9 @@ impl RecordBatchStore {
         let mut walked: Vec<StoreRef> = Vec::with_capacity(live_slots);
         let mut chunks: Vec<RecordBatch> =
             Vec::with_capacity(live_slots.div_ceil(batch_size));
-        // How many of `chunks` the store's memory tracker has counted, and how
-        // much of that the reservation has grown by, to undo on failure.
-        let (mut counted, mut grown) = (0usize, 0usize);
+        // How many of `chunks` the store's memory tracker has counted, to undo
+        // on failure.
+        let mut counted = 0usize;
         let built = (|| -> Result<()> {
             let (old, array_pos) = Self::positional_of(&self.batches);
             let mut remap = vec![usize::MAX; old.len()];
@@ -1492,8 +1493,9 @@ impl RecordBatchStore {
                 for chunk in &chunks[counted..] {
                     let bytes = self.batch_memory.count_batch(chunk);
                     counted += 1;
-                    reservation.try_grow(bytes)?;
-                    grown += bytes;
+                    // Infallible: compaction frees memory, so refusing its peak
+                    // would fail a query that fits once it is done.
+                    reservation.grow(bytes);
                 }
             }
         })();
@@ -1502,7 +1504,6 @@ impl RecordBatchStore {
             for chunk in &chunks[..counted] {
                 self.batch_memory.uncount_batch(chunk);
             }
-            reservation.shrink(grown);
             return Err(e);
         }
         debug_assert_eq!(
@@ -2277,12 +2278,22 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         // every row a new best that displaces one. Back to front, the first K
         // per partition fill the state and the boundary check drops the rest,
         // which only saves work when partitions get more than K rows each.
-        // [`falls_at_end`] judges the trend by the last row's partition.
-        let backwards = S::ORDER_FREE
+        // [`falls_at_end`] only guesses the trend, from the last row's partition,
+        // so a batch that keeps displacing rows takes its rest back to front.
+        const MISJUDGED_AFTER: usize = 64;
+        let mut backwards = S::ORDER_FREE
             && num_rows > self.k.saturating_mul(self.partitions.len())
             && falls_at_end(&self.partition_scratch_rows, &self.scratch_rows);
-        for i in 0..num_rows {
-            let row = if backwards { num_rows - 1 - i } else { i };
+        let (mut front, mut back) = (0, num_rows);
+        while front < back {
+            backwards |= S::ORDER_FREE && admission.replacements > MISJUDGED_AFTER;
+            let row = if backwards {
+                back -= 1;
+                back
+            } else {
+                front += 1;
+                front - 1
+            };
             let pk = self.partition_scratch_rows.row(row);
             // One probe per row, and `entry_ref` owns the key only on Vacant, so
             // a key is allocated once per partition for the operator's lifetime
@@ -2367,15 +2378,19 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         if !self.store.needs_compaction(self.live_slots) {
             return Ok(());
         }
-        // Compaction reserves its new chunks on top of the reservation, so
-        // first bring it up to date with this batch's gather and state.
-        self.reservation.try_resize(self.allocated_size())?;
-        self.store.compact(
+        // Compaction's transient peak is reported to the pool, not refused.
+        // Going back to what was reserved leaves the compacted size for the
+        // caller's `try_resize` to check.
+        let reserved = self.reservation.size();
+        self.reservation.resize(self.allocated_size());
+        let compacted = self.store.compact(
             &mut self.partitions,
             &mut self.reservation,
             self.live_slots,
             self.batch_size,
-        )
+        );
+        self.reservation.resize(reserved);
+        compacted
     }
 
     /// Drain every partition in partition-key order, each through `drain` into
@@ -9190,38 +9205,6 @@ mod tests {
         Ok(())
     }
 
-    /// `DENSE_RANK` with `K = 1` over `(pk Int32, ob Int32, s Utf8)`, in
-    /// `batch_size` 16 chunks so a compaction builds several, accounted in
-    /// `runtime`'s pool.
-    fn build_wide_payload_dense_rank(
-        runtime: &Arc<RuntimeEnv>,
-    ) -> Result<(SchemaRef, PartitionedTopKDenseRank)> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("pk", DataType::Int32, false),
-            Field::new("ob", DataType::Int32, false),
-            Field::new("s", DataType::Utf8, false),
-        ]));
-        let sort_expr = |name: &str| -> Result<PhysicalSortExpr> {
-            Ok(PhysicalSortExpr {
-                expr: col(name, schema.as_ref())?,
-                options: SortOptions::default(),
-            })
-        };
-        let state = PartitionedTopKDenseRank::try_new(
-            0,
-            &schema,
-            vec![col("pk", schema.as_ref())?],
-            build_sort_fields(&[sort_expr("pk")?], &schema)?,
-            LexOrdering::from([sort_expr("ob")?]),
-            1,
-            16,
-            runtime,
-            &ExecutionPlanMetricsSet::new(),
-            None,
-        )?;
-        Ok((schema, state))
-    }
-
     const WIDE_PAYLOAD_PARTITIONS: i32 = 64;
 
     /// Batch `j` of the survivors-spread shape: one row per partition `p` with
@@ -9267,101 +9250,17 @@ mod tests {
             if state.core.store.next_id > next_id_before + 1 {
                 compactions += 1;
                 let new_store = state.core.store.batches_size;
+                // This batch's gather joined the old store before it compacted.
+                let gathered = state.core.admitted_rows.len() * 1024;
                 assert!(
-                    pool.peak_reserved() >= store_before + new_store,
-                    "batch {j}: peak {} below the old store {store_before} plus \
-                     the new one {new_store}",
+                    pool.peak_reserved() >= store_before + gathered + new_store,
+                    "batch {j}: peak {} below the old store {store_before} and \
+                     {gathered} gathered plus the new one {new_store}",
                     pool.peak_reserved()
                 );
             }
         }
         assert!(compactions > 0, "the store never compacted");
-        Ok(())
-    }
-
-    /// A pool that holds the store before and after a compaction but not both
-    /// at once fails the compacting insert, rather than being exceeded
-    /// unseen. The failure releases what the new chunks reserved and leaves
-    /// the store as it was: every slot still resolves, its byte count matches
-    /// a recount, and the operator still emits.
-    #[tokio::test]
-    async fn test_partitioned_topk_compaction_fails_cleanly_when_pool_is_short()
-    -> Result<()> {
-        use datafusion_execution::memory_pool::{MemoryPool, PeakRecordingPool};
-
-        // A run with room to spare finds the first compacting insert, what
-        // was reserved around it, and its peak.
-        let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
-            usize::MAX,
-        ))));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
-            .build_arc()?;
-        let (schema, mut state) = build_wide_payload_dense_rank(&runtime)?;
-        let (mut steady, mut found) = (0, None);
-        for j in 0..WIDE_PAYLOAD_PARTITIONS {
-            let next_id_before = state.core.store.next_id;
-            steady = steady.max(pool.reserved());
-            pool.reset_peak();
-            state.insert_batch(&wide_payload_batch(&schema, j)?)?;
-            steady = steady.max(pool.reserved());
-            if state.core.store.next_id > next_id_before + 1 {
-                // The gather's id plus at least two chunks.
-                assert!(state.core.store.next_id > next_id_before + 2);
-                found = Some((j, pool.peak_reserved()));
-                break;
-            }
-            steady = steady.max(pool.peak_reserved());
-        }
-        let (compacting, peak) = found.expect("the store never compacted");
-        // Short by less than any chunk (each holds at least one 1 KB row), so
-        // only the last chunk is refused, after the others were reserved.
-        let limit = peak - 512;
-        assert!(
-            limit > steady,
-            "compaction must reserve above the steady state"
-        );
-
-        let pool = Arc::new(GreedyMemoryPool::new(limit));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
-            .build_arc()?;
-        let (schema, mut state) = build_wide_payload_dense_rank(&runtime)?;
-        for j in 0..compacting {
-            state.insert_batch(&wide_payload_batch(&schema, j)?)?;
-        }
-        let err = state
-            .insert_batch(&wide_payload_batch(&schema, compacting)?)
-            .expect_err("the pool cannot hold the old and new store together");
-        assert!(
-            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{err}"
-        );
-
-        // The store as it was before compacting: exact, and still over the
-        // bound compaction would have restored.
-        assert_store_refs_exact(
-            &state.core.store,
-            state.core.live_slots,
-            &dense_rank_slots(&state),
-            "failed compaction",
-        );
-        assert!(state.core.store.needs_compaction(state.core.live_slots));
-        assert_eq!(
-            pool.reserved(),
-            state.core.allocated_size(),
-            "what the new chunks reserved must be released"
-        );
-
-        let live = state.core.live_slots;
-        let emitted: usize = state
-            .emit()?
-            .try_collect::<Vec<_>>()
-            .await?
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum();
-        assert_eq!(emitted, live);
         Ok(())
     }
 
@@ -9422,13 +9321,18 @@ mod tests {
         Ok((schema, state))
     }
 
-    /// Rows `0..n` of the `i / 8` shape from #27136: `pk = i / 8`, `ob = i`.
+    /// Rows `start..start + n`: `ob = i`, and `pk` pseudo-random in `0..4096`, so
+    /// that later batches thin earlier ones out and the store compacts.
     fn payload_rows(start: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
         let ob: Vec<i32> = (start..start + n).collect();
-        (ob.iter().map(|i| i / 8).collect(), ob)
+        let pk = ob.iter().map(|&i| {
+            let i = i64::from(i);
+            (i * i % 1_000_003 * 48_271 % 1_000_003 % 4096) as i32
+        });
+        (pk.collect(), ob)
     }
 
-    /// A 1,024-row batch of the `i / 8` shape whose payload is `payload` over
+    /// A 1,024-row batch of [`payload_rows`] whose payload is `payload` over
     /// the values `value-number-{i}`, the values a fresh array each batch, or
     /// `shared` if given.
     fn dictionary_payload_batch(
@@ -9482,8 +9386,8 @@ mod tests {
     /// where `interleave` concatenates its inputs' whole dictionaries, as it
     /// does for `Utf8View` values (apache/arrow-rs#10925) and for a dictionary
     /// inside a list. Otherwise each compaction concatenates the last one's
-    /// chunks again: on this input the store held 26 M dictionary values,
-    /// 423 MB, for 5,120 live rows. Every stored batch must hold no more than
+    /// chunks again, so the store grows with every compaction rather than with
+    /// the rows it holds. Every stored batch must hold no more than
     /// one input batch's 1,024 values, and every row must keep its own value.
     macro_rules! compaction_keeps_dictionaries_to_their_rows {
         ($name:ident, $payload:expr, $shared:expr) => {
@@ -9629,5 +9533,184 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A falling batch the walk's guess misses is turned around once it has
+    /// displaced enough rows: interleaved partitions whose rows tie in runs,
+    /// and one hot partition after more partitions than K rows each would fill.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_turns_a_misjudged_batch_around()
+    -> Result<()> {
+        // Rows 0..1000 fall in runs of 8 over partitions 1 and 2.
+        let tied = (
+            (0..1000).map(|i| 1 + i % 2).collect::<Vec<i32>>(),
+            (0..1000).rev().map(|i| i / 8).collect::<Vec<i32>>(),
+        );
+        // 1000 one-row partitions are already held when partition 0 falls.
+        let hot = (vec![0; 1000], (0..1000).rev().collect::<Vec<i32>>());
+        for (held, (pks, vals), best) in [(0, tied, 8), (1000, hot, 1)] {
+            let (schema, mut state) = build_partitioned_topk_dense_rank(1)?;
+            let ones: Vec<i32> = (10..10 + held).collect();
+            state.insert_batch(&pk_val_batch(&schema, ones.clone(), ones)?)?;
+            state.insert_batch(&pk_val_batch(&schema, pks, vals)?)?;
+            // 64 rows, the group that crosses it, and one more per partition.
+            let replaced = state.core.metrics.row_replacements.value();
+            assert!((65..=80).contains(&replaced), "{held}: {replaced}");
+
+            let rows = pk_val_rows(state.emit()?).await?;
+            let zeros = rows.iter().filter(|(pk, val)| *pk < 10 && *val == 0);
+            assert_eq!(zeros.count(), best, "{held}");
+            assert_eq!(rows.len(), best + held as usize, "{held}");
+        }
+        Ok(())
+    }
+
+    /// A pool that holds the store before and after a compaction, but not both
+    /// at once, does not fail the insert: compaction frees memory, so its
+    /// transient peak is reserved without being refused.
+    #[tokio::test]
+    async fn test_partitioned_topk_compaction_fits_pool_of_steady_state() -> Result<()> {
+        use datafusion_execution::memory_pool::{MemoryPool, PeakRecordingPool};
+
+        let run = |limit: usize| -> Result<(usize, usize)> {
+            let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+                limit,
+            ))));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+                .build_arc()?;
+            let (schema, mut state) = build_wide_payload_dense_rank(&runtime)?;
+            let mut steady = 0;
+            for j in 0..WIDE_PAYLOAD_PARTITIONS {
+                state.insert_batch(&wide_payload_batch(&schema, j)?)?;
+                steady = steady.max(pool.reserved());
+            }
+            Ok((steady, pool.peak_reserved()))
+        };
+        let (steady, peak) = run(usize::MAX)?;
+        assert!(peak > steady, "compaction must peak above the steady state");
+        assert_eq!(run(steady)?, (steady, peak));
+        Ok(())
+    }
+
+    /// The size a compaction leaves is checked against the pool, even when the
+    /// batch that compacts is the first to reserve anything.
+    #[tokio::test]
+    async fn test_partitioned_topk_compacted_size_is_checked() -> Result<()> {
+        use datafusion_execution::memory_pool::MemoryPool;
+
+        let insert = |limit: usize| -> Result<usize> {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()?;
+            let (schema, mut state) =
+                build_wide_payload(PartitionedTopK::try_new, &runtime)?;
+            // Three rows per partition, nearly all better than the one before,
+            // so they are admitted, one is kept, and the first batch compacts.
+            let batches = [0, 1, 2]
+                .map(|ob| wide_payload_batch(&schema, ob))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            state.insert_batch(&arrow::compute::concat_batches(&schema, &batches)?)?;
+            assert!(state.core.store.next_id > 1, "the store never compacted");
+            Ok(pool.reserved())
+        };
+        let compacted = insert(usize::MAX)?;
+        assert_eq!(insert(compacted)?, compacted);
+        let err = insert(compacted - 1).expect_err("does not fit once compacted");
+        assert!(matches!(
+            err.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        Ok(())
+    }
+
+    fn build_wide_payload_dense_rank(
+        runtime: &Arc<RuntimeEnv>,
+    ) -> Result<(SchemaRef, PartitionedTopKDenseRank)> {
+        build_wide_payload(PartitionedTopKDenseRank::try_new, runtime)
+    }
+
+    /// `ctor` with `K = 1` over `(pk Int32, ob Int32, s Utf8)`, in `batch_size`
+    /// 16 chunks so a compaction builds several, accounted in `runtime`'s pool.
+    fn build_wide_payload<T>(
+        ctor: StateCtor<T>,
+        runtime: &Arc<RuntimeEnv>,
+    ) -> Result<(SchemaRef, T)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, false),
+            Field::new("ob", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let sort_expr = |name: &str| -> Result<PhysicalSortExpr> {
+            Ok(PhysicalSortExpr {
+                expr: col(name, schema.as_ref())?,
+                options: SortOptions::default(),
+            })
+        };
+        let state = ctor(
+            0,
+            &schema,
+            vec![col("pk", schema.as_ref())?],
+            build_sort_fields(&[sort_expr("pk")?], &schema)?,
+            LexOrdering::from([sort_expr("ob")?]),
+            1,
+            16,
+            runtime,
+            &ExecutionPlanMetricsSet::new(),
+            None,
+        )?;
+        Ok((schema, state))
+    }
+
+    /// Every type `interleave` concatenates whole dictionaries in is found, and
+    /// its values counted, however the dictionary is nested. A missed one is
+    /// never compacted, so the store grows with every compaction.
+    #[test]
+    fn test_dictionary_values_held_counts_every_nesting() -> Result<()> {
+        use arrow::array::{DictionaryArray, MapArray, StringViewArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::compute::cast;
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::try_new(
+            Int32Array::from(vec![0, 1, 2]),
+            Arc::new(StringViewArray::from(vec!["a", "b", "c", "d", "e"])),
+        )?);
+        let list = list_of_view_dictionary(Arc::clone(&dictionary));
+        let DataType::List(item) = list.data_type() else {
+            unreachable!("a list")
+        };
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", DataType::Int32, false)),
+                Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("values", dictionary.data_type().clone(), true)),
+                Arc::clone(&dictionary),
+            ),
+        ]);
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([1, 1, 1]),
+            entries,
+            None,
+            false,
+        );
+        for array in [
+            Arc::clone(&dictionary),
+            struct_of_view_dictionary(Arc::clone(&dictionary)),
+            cast(&list, &DataType::LargeList(Arc::clone(item)))?,
+            cast(&list, &DataType::ListView(Arc::clone(item)))?,
+            cast(&list, &DataType::LargeListView(Arc::clone(item)))?,
+            cast(&list, &DataType::FixedSizeList(Arc::clone(item), 1))?,
+            Arc::new(map),
+            Arc::clone(&list),
+        ] {
+            let data_type = array.data_type();
+            assert!(has_dictionary(data_type), "{data_type}");
+            assert_eq!(dictionary_values_held(&array.to_data()), 5, "{data_type}");
+        }
+        Ok(())
     }
 }
