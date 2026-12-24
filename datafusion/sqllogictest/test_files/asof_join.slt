@@ -91,6 +91,26 @@ ORDER BY l.id;
 6 2024-01-01T09:00:03 NULL NULL
 7 NULL NULL NULL
 
+query I?
+SELECT l.id, r.ts
+FROM (VALUES (1, [1]), (2, [3])) l(id, ts)
+ASOF JOIN (VALUES ([2]), ([NULL, 1])) r(ts)
+MATCH_CONDITION (l.ts < r.ts)
+ORDER BY l.id;
+----
+1 [2]
+2 NULL
+
+query I?
+SELECT l.id, r.ts
+FROM (VALUES (1, [1]), (2, [2])) l(id, ts)
+ASOF JOIN (VALUES ([2]), ([NULL, 1])) r(ts)
+MATCH_CONDITION (l.ts <= r.ts)
+ORDER BY l.id;
+----
+1 [2]
+2 [2]
+
 # Keep each left input in two batches of two rows.
 statement ok
 SET datafusion.execution.target_partitions = 1;
