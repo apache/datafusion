@@ -9,26 +9,32 @@
 //! serializer in `datafusion-proto` and by the per-source `try_to_proto` hooks,
 //! so the format cannot drift between them.
 //!
-//! None of these conversions need a codec or an encode/decode context: every
-//! field is plain data or goes through `datafusion-proto-common`. That is why
-//! they are plain [`TryFrom`] impls rather than the `try_to_proto(ctx)` /
-//! `try_from_proto(node, ctx)` hooks used for plans, expressions and scan
-//! configs: the standard trait can express a conversion that takes nothing but
-//! the value, and the orphan rule allows it here because one side of each
-//! conversion is a type this crate owns.
+//! Apart from [`PartitionedFile::extensions`], none of these conversions need a
+//! codec or an encode/decode context: every field is plain data or goes through
+//! `datafusion-proto-common`. That is why they are plain [`TryFrom`] impls rather
+//! than the `try_to_proto(ctx)` / `try_from_proto(node, ctx)` hooks used for
+//! plans, expressions and scan configs: the standard trait can express a
+//! conversion that takes nothing but the value, and the orphan rule allows it
+//! here because one side of each conversion is a type this crate owns.
+//!
+//! The [`TryFrom`] impls return an error for a file with extensions. Only
+//! [`FileScanConfig`](crate::file_scan_config::FileScanConfig) converts those.
 
 pub(crate) mod registry;
 
 use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
-use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
+use datafusion_common::{
+    DataFusionError, Result, internal_datafusion_err, not_impl_err, plan_err,
+};
+use datafusion_physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion_proto_models::protobuf;
 use object_store::ObjectMeta;
 use object_store::path::Path;
 
 use crate::file_groups::FileGroup;
-use crate::{FileExtensions, FileRange, PartitionedFile};
+use crate::{FileExtension, FileExtensions, FileRange, PartitionedFile};
 
 impl TryFrom<&FileRange> for protobuf::FileRange {
     type Error = DataFusionError;
@@ -58,6 +64,14 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &PartitionedFile) -> Result<Self> {
+        if let Some(extension) = file.extensions.iter().next() {
+            return not_impl_err!(
+                "PartitionedFile '{}' has the extension {}, which can only be \
+                 serialized as part of a FileScanConfig",
+                file.path(),
+                extension.type_name()
+            );
+        }
         encode_without_extensions(file)
     }
 }
@@ -77,9 +91,10 @@ fn encode_without_extensions(
         partition_values,
         range,
         statistics,
+        // The caller encodes these.
+        extensions: _,
         // Not carried in `protobuf::PartitionedFile`.
         ordering: _,
-        extensions: _,
         metadata_size_hint,
         table_reference: _,
         arrow_schema,
@@ -121,6 +136,13 @@ impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &protobuf::PartitionedFile) -> Result<Self> {
+        if !file.extensions.is_empty() {
+            return not_impl_err!(
+                "PartitionedFile '{}' has extensions, which can only be deserialized as \
+                 part of a FileScanConfig",
+                file.path
+            );
+        }
         decode_without_extensions(file)
     }
 }
@@ -137,6 +159,7 @@ fn decode_without_extensions(
         statistics,
         arrow_schema,
         metadata_size_hint,
+        // The caller decodes these.
         extensions: _,
     } = file;
 
@@ -184,6 +207,79 @@ fn decode_without_extensions(
             })
             .transpose()?,
     })
+}
+
+fn encode_extensions(
+    file: &PartitionedFile,
+    ctx: &ExecutionPlanEncodeCtx<'_>,
+) -> Result<Vec<protobuf::FileExtensionNode>> {
+    let mut extensions: Vec<_> = file.extensions.iter().collect();
+    // The map has no order, and the same plan must encode to the same bytes.
+    extensions.sort_unstable_by_key(|extension| extension.type_name());
+
+    extensions
+        .into_iter()
+        .filter_map(|extension| extension.try_to_proto(ctx).transpose())
+        .collect::<Result<_>>()
+        .map_err(|e| {
+            e.context(format!(
+                "Cannot serialize the extensions of file '{}'",
+                file.path()
+            ))
+        })
+}
+
+fn decode_extension(
+    node: &protobuf::FileExtensionNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn FileExtension>> {
+    ctx.decode_file_extension(node)?
+        .downcast::<Arc<dyn FileExtension>>()
+        .map(|extension| *extension)
+        .map_err(|_| internal_datafusion_err!("expected an Arc<dyn FileExtension>"))
+}
+
+/// Encode a file group of a scan, with the extensions of its files.
+pub(crate) fn encode_file_group(
+    group: &FileGroup,
+    ctx: &ExecutionPlanEncodeCtx<'_>,
+) -> Result<protobuf::FileGroup> {
+    let files = group
+        .iter()
+        .map(|file| {
+            Ok(protobuf::PartitionedFile {
+                extensions: encode_extensions(file, ctx)?,
+                ..encode_without_extensions(file)?
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(protobuf::FileGroup { files })
+}
+
+/// Decode a file group of a scan, with the extensions of its files.
+pub(crate) fn decode_file_group(
+    group: &protobuf::FileGroup,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<FileGroup> {
+    let files = group
+        .files
+        .iter()
+        .map(|file| {
+            let mut decoded = decode_without_extensions(file)?;
+            for node in &file.extensions {
+                let extension = decode_extension(node, ctx)?;
+                if let Some(previous) = decoded.extensions.insert_dyn(extension) {
+                    return plan_err!(
+                        "PartitionedFile '{}' has the extension {} more than once",
+                        file.path,
+                        previous.type_name()
+                    );
+                }
+            }
+            Ok(decoded)
+        })
+        .collect::<Result<_>>()?;
+    Ok(FileGroup::new(files))
 }
 
 impl TryFrom<&FileGroup> for protobuf::FileGroup {

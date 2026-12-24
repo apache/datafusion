@@ -132,6 +132,9 @@ pub struct PartitionedFile {
     /// DataFusion relies on these statistics for planning (in particular to sort file groups),
     /// so if they are incorrect, incorrect answers may result.
     ///
+    /// If an extension such as a `ParquetAccessPlan` selects only some of the rows,
+    /// exact statistics must describe the selected rows.
+    ///
     /// These statistics cover the full table schema: file columns plus partition columns.
     /// When set via [`Self::with_statistics`], partition column statistics are automatically
     /// computed from [`Self::partition_values`] with exact min/max/null_count/distinct_count.

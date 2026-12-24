@@ -12,9 +12,15 @@ use std::sync::Arc;
 
 use datafusion_common::extensions::IdHasher;
 
+#[cfg(feature = "proto")]
+use datafusion_common::{Result, not_impl_err};
+
 /// Data that a caller attaches to a file with
 /// [`PartitionedFile::with_extension`](crate::PartitionedFile::with_extension),
 /// for the reader of that file.
+///
+/// Serializing a scan is an error unless each extension of its files implements
+/// `try_to_proto`, because an extension can change the rows that the scan returns.
 ///
 /// ```
 /// # use datafusion_datasource::PartitionedFile;
@@ -29,7 +35,25 @@ use datafusion_common::extensions::IdHasher;
 /// assert_eq!(file.extension::<DeletedRows>().unwrap().0, [3, 7]);
 /// ```
 #[expect(private_bounds)]
-pub trait FileExtension: private::TypeName + Any + Send + Sync {}
+pub trait FileExtension: private::TypeName + Any + Send + Sync {
+    /// Serialize this extension.
+    ///
+    /// * `Ok(Some(node))`: the decoded scan has this extension.
+    /// * `Ok(None)`: the decoded scan does not have this extension. Return it only
+    ///   if the rows are the same without it, for example because it is a cache.
+    /// * `Err(_)`, the default: the scan cannot be serialized.
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileExtensionNode>> {
+        not_impl_err!(
+            "{} does not implement FileExtension::try_to_proto. Return Ok(None) from it \
+             if a scan without the extension returns the same rows",
+            self.type_name()
+        )
+    }
+}
 
 mod private {
     /// The name of the concrete type of an extension, for error messages, `Debug`

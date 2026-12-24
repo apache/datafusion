@@ -763,6 +763,11 @@ impl FileExtension for MyMetadata {}
 let file = file.with_extension(MyMetadata("my metadata".into()));
 ```
 
+`datafusion-proto` now serializes `ParquetAccessPlan` and `ParquetRowSelection`.
+Any other extension is an error unless it implements `FileExtension::try_to_proto`.
+Return `Ok(None)` from it if the scan returns the same rows without the extension,
+for example because it is a cache.
+
 See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
 
 ## Past Upgrade Guides

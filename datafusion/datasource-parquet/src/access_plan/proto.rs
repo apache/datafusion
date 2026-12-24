@@ -9,13 +9,27 @@ use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion_proto_models::datafusion_common::EmptyMessage;
 use datafusion_proto_models::protobuf::{
-    ParquetAccessPlanNode, ParquetRowGroupAccessNode, ParquetRowMask, ParquetRowRuns,
-    ParquetRowSelectionNode, parquet_row_group_access_node::Access,
-    parquet_row_selection_node::Selection,
+    FileExtensionNode, ParquetAccessPlanNode, ParquetRowGroupAccessNode, ParquetRowMask,
+    ParquetRowRuns, ParquetRowSelectionNode, file_extension_node::ExtensionType,
+    parquet_row_group_access_node::Access, parquet_row_selection_node::Selection,
 };
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 
 use super::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
+
+pub(super) fn encode_access_plan(plan: &ParquetAccessPlan) -> Result<FileExtensionNode> {
+    Ok(FileExtensionNode {
+        extension_type: Some(ExtensionType::ParquetAccessPlan(plan.try_into()?)),
+    })
+}
+
+pub(super) fn encode_row_selection(
+    selection: &ParquetRowSelection,
+) -> Result<FileExtensionNode> {
+    Ok(FileExtensionNode {
+        extension_type: Some(ExtensionType::ParquetRowSelection(selection.try_into()?)),
+    })
+}
 
 impl TryFrom<&ParquetRowSelection> for ParquetRowSelectionNode {
     type Error = DataFusionError;

@@ -131,9 +131,25 @@ impl From<RowSelection> for ParquetRowSelection {
     }
 }
 
-impl FileExtension for ParquetAccessPlan {}
+impl FileExtension for ParquetAccessPlan {
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileExtensionNode>> {
+        proto::encode_access_plan(self).map(Some)
+    }
+}
 
-impl FileExtension for ParquetRowSelection {}
+impl FileExtension for ParquetRowSelection {
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileExtensionNode>> {
+        proto::encode_row_selection(self).map(Some)
+    }
+}
 
 /// Describes how the parquet reader will access a row group
 #[derive(Debug, Clone, PartialEq)]
