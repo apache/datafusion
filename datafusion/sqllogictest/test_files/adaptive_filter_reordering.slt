@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for `datafusion.execution.adaptive_filter_reordering`. The decision to
+# reorder depends on measured time, thus these tests only check that the
+# results do not change. The decision is tested with a mock clock in
+# `datafusion/physical-plan/src/filter/conjunct_order.rs`.
+
+statement ok
+set datafusion.execution.batch_size = 64;
+
+statement ok
+CREATE TABLE t AS
+SELECT value AS a, value % 7 AS b, CAST(value AS VARCHAR) AS s
+FROM generate_series(1, 10000);
+
+# The most selective conjunct is last.
+query IIT rowsort
+SELECT a, b, s FROM t WHERE b <> 3 AND s LIKE '%1%' AND a < 20;
+----
+1 1 1
+11 4 11
+12 5 12
+13 6 13
+14 0 14
+15 1 15
+16 2 16
+18 4 18
+19 5 19
+
+statement ok
+set datafusion.execution.adaptive_filter_reordering = true;
+
+query IIT rowsort
+SELECT a, b, s FROM t WHERE b <> 3 AND s LIKE '%1%' AND a < 20;
+----
+1 1 1
+11 4 11
+12 5 12
+13 6 13
+14 0 14
+15 1 15
+16 2 16
+18 4 18
+19 5 19
+
+# Nullable conjuncts
+query I
+SELECT count(*) FROM t
+WHERE CASE WHEN b = 0 THEN NULL ELSE a END > 5000 AND s LIKE '%9%' AND b < 3;
+----
+596
+
+# The guard and the division do not change places. `a < 20` is the most selective
+# conjunct, but it does not move before the division.
+query I
+SELECT count(*) FROM t WHERE a > 0 AND b <> 0 AND 6 / b > 2 AND a < 20;
+----
+6
+
+# The division fails with every order of the other conjuncts
+query error Arrow error: Divide by zero error
+SELECT count(*) FROM t WHERE 6 / b > 2 AND a > 0 AND s LIKE '%1%' AND b <> 0;
+
+# Volatile conjuncts keep the written order
+query I
+SELECT count(*) FROM t WHERE a > 0 AND random() >= 0 AND a < 20;
+----
+19
+
+statement ok
+set datafusion.execution.adaptive_filter_reordering = false;
+
+query I
+SELECT count(*) FROM t WHERE a > 0 AND b <> 0 AND 6 / b > 2 AND a < 20;
+----
+6
+
+query error Arrow error: Divide by zero error
+SELECT count(*) FROM t WHERE 6 / b > 2 AND a > 0 AND s LIKE '%1%' AND b <> 0;
+
+query I
+SELECT count(*) FROM t
+WHERE CASE WHEN b = 0 THEN NULL ELSE a END > 5000 AND s LIKE '%9%' AND b < 3;
+----
+596
+
+statement ok
+DROP TABLE t;
+
+statement ok
+set datafusion.execution.batch_size = 8192;
