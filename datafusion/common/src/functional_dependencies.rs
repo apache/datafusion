@@ -12,7 +12,7 @@ use std::vec::IntoIter;
 use arrow::datatypes::Schema;
 
 use crate::utils::{merge_and_order_indices, set_difference};
-use crate::{DFSchema, HashSet, JoinType, NullEquality};
+use crate::{DFSchema, HashMap, HashSet, JoinType, NullEquality};
 
 /// This object defines a constraint on a table.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
@@ -221,12 +221,27 @@ impl FunctionalDependence {
     /// NULLs-are-equal semantics, have a non-nullable determinant (e.g. a
     /// `PRIMARY KEY`), or have no nullable source field in the given `schema`.
     pub fn is_valid_across_nulls(&self, schema: &DFSchema) -> bool {
+        self.is_valid_across_nulls_with(|idx| !schema.field(idx).is_nullable())
+    }
+
+    /// Whether the dependency holds when nulls compare equal.
+    ///
+    /// The callback checks whether a column is non-nullable.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_valid_across_nulls_with(
+        &self,
+        is_non_nullable: impl Fn(usize) -> bool,
+    ) -> bool {
         self.null_equality == NullEquality::NullEqualsNull
             || !self.nullable
-            || self
-                .source_indices
-                .iter()
-                .all(|&source_idx| !schema.field(source_idx).is_nullable())
+            || self.source_indices.iter().copied().all(is_non_nullable)
     }
 }
 
@@ -294,6 +309,39 @@ impl FunctionalDependencies {
         self.deps.extend(other.deps);
     }
 
+    /// Extends the dependencies without adding duplicates.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn extend_unique(&mut self, other: Self) {
+        for dependency in other.deps {
+            if !self.deps.contains(&dependency) {
+                self.deps.push(dependency);
+            }
+        }
+    }
+
+    /// Maps dependencies, dropping those that return `None`.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn filter_map(
+        self,
+        transform: impl FnMut(FunctionalDependence) -> Option<FunctionalDependence>,
+    ) -> Self {
+        Self::new(self.deps.into_iter().filter_map(transform).collect())
+    }
+
     /// Sanity checks if functional dependencies are valid. For example, if
     /// there are 10 fields, we cannot receive any index further than 9.
     pub fn is_valid(&self, n_field: usize) -> bool {
@@ -343,42 +391,71 @@ impl FunctionalDependencies {
     pub fn project_functional_dependencies(
         &self,
         proj_indices: &[usize],
-        // The argument `n_out` denotes the schema field length, which is needed
-        // to correctly associate a `Single`-mode dependence with the whole table.
         n_out: usize,
     ) -> FunctionalDependencies {
-        let mut projected_func_dependencies = Vec::with_capacity(self.deps.len());
-        for FunctionalDependence {
-            source_indices,
-            target_indices,
-            nullable,
-            null_equality,
-            mode,
-        } in &self.deps
-        {
-            let new_source_indices =
-                update_elements_with_matching_indices(source_indices, proj_indices);
-            let new_target_indices = if *mode == Dependency::Single {
-                // Associate with all of the fields in the schema:
+        self.project_with(n_out, |idx| {
+            proj_indices.iter().position(|&input| input == idx)
+        })
+    }
+
+    /// Projects dependencies, allowing equivalent columns to be substituted.
+    /// Drops dependencies with no remaining targets.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn project_functional_dependencies_with_mapping(
+        &self,
+        output_indices: &HashMap<usize, usize>,
+        n_out: usize,
+    ) -> FunctionalDependencies {
+        let mut projected =
+            self.project_with(n_out, |idx| output_indices.get(&idx).copied());
+        projected.deps.retain(|dep| !dep.target_indices.is_empty());
+        projected
+    }
+
+    fn project_with(
+        &self,
+        n_out: usize,
+        resolve: impl Fn(usize) -> Option<usize>,
+    ) -> FunctionalDependencies {
+        let mut projected = Vec::with_capacity(self.deps.len());
+
+        for dependency in &self.deps {
+            let Some(source_indices) = dependency
+                .source_indices
+                .iter()
+                .map(|&idx| resolve(idx))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+
+            let target_indices = if dependency.mode == Dependency::Single {
                 (0..n_out).collect()
             } else {
-                // Update associations according to projection:
-                update_elements_with_matching_indices(target_indices, proj_indices)
+                dependency
+                    .target_indices
+                    .iter()
+                    .filter_map(|&idx| resolve(idx))
+                    .collect()
             };
-            // All of the composite indices should still be valid after projection;
-            // otherwise, functional dependency cannot be propagated.
-            if new_source_indices.len() == source_indices.len() {
-                let new_func_dependence = FunctionalDependence::new(
-                    new_source_indices,
-                    new_target_indices,
-                    *nullable,
-                )
-                .with_mode(*mode)
-                .with_null_equality(*null_equality);
-                projected_func_dependencies.push(new_func_dependence);
-            }
+
+            projected.push(FunctionalDependence {
+                source_indices,
+                target_indices,
+                nullable: dependency.nullable,
+                null_equality: dependency.null_equality,
+                mode: dependency.mode,
+            });
         }
-        FunctionalDependencies::new(projected_func_dependencies)
+
+        FunctionalDependencies::new(projected)
     }
 
     /// This function joins this set of functional dependencies with the `other`
@@ -389,9 +466,27 @@ impl FunctionalDependencies {
         join_type: &JoinType,
         left_cols_len: usize,
     ) -> FunctionalDependencies {
-        // Get mutable copies of left and right side dependencies:
-        let mut right_func_dependencies = other.clone();
-        let mut left_func_dependencies = self.clone();
+        self.clone()
+            .join_owned(other.clone(), join_type, left_cols_len)
+    }
+
+    /// Like `join`, but takes ownership of both inputs.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn join_owned(
+        self,
+        other: Self,
+        join_type: &JoinType,
+        left_cols_len: usize,
+    ) -> Self {
+        let mut left_func_dependencies = self;
+        let mut right_func_dependencies = other;
 
         match join_type {
             JoinType::Inner | JoinType::Left | JoinType::Right => {
@@ -956,5 +1051,143 @@ mod tests {
             true,
         )]);
         assert_eq!(res, expected);
+    }
+
+    #[test]
+    fn test_project_functional_dependencies_with_mapping() {
+        let dependencies = FunctionalDependencies::new(vec![
+            FunctionalDependence::new(vec![1], vec![0, 1, 2], true)
+                .with_mode(Dependency::Multi)
+                .with_null_equality(NullEquality::NullEqualsNull),
+            FunctionalDependence::new(vec![1], vec![0, 1, 2], false)
+                .with_mode(Dependency::Single),
+            FunctionalDependence::new(vec![3], vec![0], false),
+        ]);
+
+        let mapping = [(1, 0), (2, 1)].into_iter().collect();
+
+        let projected =
+            dependencies.project_functional_dependencies_with_mapping(&mapping, 2);
+
+        let expected = FunctionalDependencies::new(vec![
+            FunctionalDependence::new(vec![0], vec![0, 1], true)
+                .with_mode(Dependency::Multi)
+                .with_null_equality(NullEquality::NullEqualsNull),
+            FunctionalDependence::new(vec![0], vec![0, 1], false)
+                .with_mode(Dependency::Single),
+        ]);
+
+        assert_eq!(projected, expected);
+    }
+
+    #[test]
+    fn projection_requires_all_determinants() {
+        let dependencies = FunctionalDependencies::new(vec![FunctionalDependence::new(
+            vec![0, 1],
+            vec![2],
+            false,
+        )]);
+
+        assert!(
+            dependencies
+                .project_functional_dependencies(&[0, 2], 2)
+                .is_empty()
+        );
+
+        let mapping = [(0, 0), (2, 1)].into_iter().collect();
+
+        assert!(
+            dependencies
+                .project_functional_dependencies_with_mapping(&mapping, 2)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn projection_preserves_first_matching_index() {
+        let dependencies = FunctionalDependencies::new(vec![FunctionalDependence::new(
+            vec![0],
+            vec![1],
+            false,
+        )]);
+
+        assert_eq!(
+            dependencies.project_functional_dependencies(&[0, 0, 1], 3),
+            FunctionalDependencies::new(vec![FunctionalDependence::new(
+                vec![0],
+                vec![2],
+                false
+            ),])
+        );
+    }
+
+    #[test]
+    fn projection_empty_targets() {
+        let dependencies = FunctionalDependencies::new(vec![FunctionalDependence::new(
+            vec![0],
+            vec![1],
+            false,
+        )]);
+
+        assert_eq!(
+            dependencies.project_functional_dependencies(&[0], 1),
+            FunctionalDependencies::new(vec![FunctionalDependence::new(
+                vec![0],
+                vec![],
+                false
+            ),])
+        );
+
+        let mapping = std::iter::once((0, 0)).collect();
+
+        assert!(
+            dependencies
+                .project_functional_dependencies_with_mapping(&mapping, 1)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn projection_preserves_dependency_modes() {
+        let dependencies = FunctionalDependencies::new(vec![
+            FunctionalDependence::new(vec![0], vec![1], false)
+                .with_mode(Dependency::Single),
+            FunctionalDependence::new(vec![0], vec![1], true)
+                .with_null_equality(NullEquality::NullEqualsNull),
+        ]);
+
+        let mapping = [(0, 0), (1, 1)].into_iter().collect();
+
+        let projected =
+            dependencies.project_functional_dependencies_with_mapping(&mapping, 3);
+
+        assert_eq!(
+            projected,
+            FunctionalDependencies::new(vec![
+                FunctionalDependence::new(vec![0], vec![0, 1, 2], false,)
+                    .with_mode(Dependency::Single),
+                FunctionalDependence::new(vec![0], vec![1], true)
+                    .with_null_equality(NullEquality::NullEqualsNull),
+            ])
+        );
+    }
+
+    #[test]
+    fn extend_unique_preserves_distinct_dependencies() {
+        let first = FunctionalDependence::new(vec![0], vec![1], false);
+        let second = FunctionalDependence::new(vec![1], vec![2], false);
+
+        let mut dependencies = FunctionalDependencies::new(vec![first.clone()]);
+
+        dependencies.extend_unique(FunctionalDependencies::new(vec![
+            first.clone(),
+            second.clone(),
+            second.clone(),
+        ]));
+
+        assert_eq!(
+            dependencies,
+            FunctionalDependencies::new(vec![first, second])
+        );
     }
 }
