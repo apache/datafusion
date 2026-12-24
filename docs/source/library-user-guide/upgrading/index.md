@@ -74,6 +74,16 @@ fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usiz
 
 [#28316]: https://github.com/apache/datafusion/pull/28316
 
+### `WindowAggExec` reserves memory
+
+`WindowAggExec` now reserves the memory of the rows it buffers, their
+concatenation and the window results ([#27868]). It cannot spill, so with a
+memory limit, a window query that needs more than the limit now fails with
+`ResourcesExhausted`. The results of each `PARTITION BY` partition, before they
+are concatenated, are not reserved yet.
+
+[#27868]: https://github.com/apache/datafusion/pull/27868
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
