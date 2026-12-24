@@ -5,6 +5,7 @@
 use arrow::array::BooleanBufferBuilder;
 use arrow::datatypes::Schema;
 use datafusion_common::{Result, assert_eq_or_internal_err, exec_err};
+use datafusion_datasource::FileExtension;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use log::debug;
@@ -126,6 +127,10 @@ impl From<RowSelection> for ParquetRowSelection {
         Self::new(selection)
     }
 }
+
+impl FileExtension for ParquetAccessPlan {}
+
+impl FileExtension for ParquetRowSelection {}
 
 /// Describes how the parquet reader will access a row group
 #[derive(Debug, Clone, PartialEq)]

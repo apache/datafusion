@@ -22,6 +22,7 @@ use datafusion_common::Result;
 use datafusion_common::test_util::batches_to_sort_string;
 
 use bytes::Bytes;
+use datafusion_datasource::FileExtension;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource_parquet::metadata::DFParquetMetadata;
@@ -42,6 +43,8 @@ use parquet::file::properties::WriterProperties;
 const EXPECTED_USER_DEFINED_METADATA: &str = "some-user-defined-metadata";
 
 struct UserDefinedMetadata(String);
+
+impl FileExtension for UserDefinedMetadata {}
 
 #[tokio::test]
 async fn route_data_access_ops_to_parquet_file_reader_factory() {

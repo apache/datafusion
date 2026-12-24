@@ -745,6 +745,26 @@ let functions = state.scalar_functions().clone();
 let builder = SessionStateBuilder::new_from_existing(state);
 ```
 
+### `PartitionedFile` extensions implement `FileExtension`
+
+`PartitionedFile::with_extension` and `PartitionedFile::extension` accept only
+types that implement the new `FileExtension` trait. `FileExtensions` is no longer
+an alias of `datafusion_common::extensions::Extensions`. Implement the trait for
+the types that you attach, and wrap a type from another crate:
+
+```rust,ignore
+// Before
+let file = file.with_extension(String::from("my metadata"));
+
+// After
+struct MyMetadata(String);
+impl FileExtension for MyMetadata {}
+
+let file = file.with_extension(MyMetadata("my metadata".into()));
+```
+
+See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
