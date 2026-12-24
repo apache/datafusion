@@ -25,10 +25,12 @@ use super::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     RecordOutput,
 };
+use crate::spill::gc_columns;
 use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
+use arrow::array::ArrayData;
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
-use arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
@@ -1427,6 +1429,25 @@ impl RecordBatchStore {
         let built = (|| -> Result<()> {
             let (old, array_pos) = Self::positional_of(&self.batches);
             let mut remap = vec![usize::MAX; old.len()];
+            // The columns that can hold a dictionary, and how many dictionary
+            // values each old batch holds in each, for `gc_grown_dictionaries`.
+            let dictionary_columns: Vec<usize> = old.first().map_or(vec![], |batch| {
+                (0..batch.num_columns())
+                    .filter(|&c| has_dictionary(batch.schema_ref().field(c).data_type()))
+                    .collect()
+            });
+            let held: Vec<Vec<usize>> = if dictionary_columns.is_empty() {
+                vec![]
+            } else {
+                old.iter()
+                    .map(|batch| {
+                        dictionary_columns
+                            .iter()
+                            .map(|&c| dictionary_values_held(&batch.column(c).to_data()))
+                            .collect()
+                    })
+                    .collect()
+            };
             let mut coords: Vec<(usize, usize)> =
                 Vec::with_capacity(batch_size.min(live_slots));
             // The `n`th slot this walk visits moves to the `n`th row of the
@@ -1449,6 +1470,23 @@ impl RecordBatchStore {
                     return Ok(());
                 }
                 interleave_fitting(&old, &coords, &mut remap, &mut chunks)?;
+                if !dictionary_columns.is_empty() {
+                    // The most each column held in any batch this chunk drew
+                    // from, which bounds a chunk the kernel did not inflate.
+                    let mut most = vec![0usize; dictionary_columns.len()];
+                    for &(pos, _) in &coords {
+                        for (m, &h) in most.iter_mut().zip(&held[pos]) {
+                            *m = (*m).max(h);
+                        }
+                    }
+                    for chunk in &mut chunks[counted..] {
+                        if let Some(gc) =
+                            gc_grown_dictionaries(chunk, &dictionary_columns, &most)?
+                        {
+                            *chunk = gc;
+                        }
+                    }
+                }
                 // Counted against the old store's buffers, so what a chunk
                 // shares with it adds nothing.
                 for chunk in &chunks[counted..] {
@@ -1590,6 +1628,69 @@ fn interleave_fitting<B: Borrow<RecordBatch>>(
         Err(e) => return Err(e.into()),
     }
     Ok(())
+}
+
+/// `chunk` with each of its `columns` that holds more dictionary values than
+/// `most[i]`, the most any batch it was interleaved from held there,
+/// compacted to the values its rows reference; or `None` if none does.
+///
+/// The kernel keeps an input's dictionary when every row comes from batches
+/// that share it, and otherwise merges just the values the rows use, except
+/// where it cannot merge them, as for `Utf8View` values
+/// (apache/arrow-rs#10925) or a dictionary inside a list. There it
+/// concatenates every input's whole dictionary, and the next compaction
+/// concatenates those chunks' dictionaries again, so the store grows with
+/// every compaction rather than with the rows it holds. A column that holds
+/// no more than its largest input is left as it is: a shared dictionary
+/// stays shared, where compacting every chunk would give each one its own
+/// copy.
+fn gc_grown_dictionaries(
+    chunk: &RecordBatch,
+    columns: &[usize],
+    most: &[usize],
+) -> Result<Option<RecordBatch>> {
+    let grown: Vec<usize> = columns
+        .iter()
+        .zip(most)
+        .filter(|&(&c, &most)| dictionary_values_held(&chunk.column(c).to_data()) > most)
+        .map(|(&c, _)| c)
+        .collect();
+    if grown.is_empty() {
+        return Ok(None);
+    }
+    gc_columns(chunk, &grown).map(Some)
+}
+
+/// Whether a column of `data_type` can hold a dictionary, at any depth.
+fn has_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(..) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => has_dictionary(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| has_dictionary(f.data_type())),
+        DataType::Union(fields, _) => {
+            fields.iter().any(|(_, f)| has_dictionary(f.data_type()))
+        }
+        DataType::RunEndEncoded(_, values) => has_dictionary(values.data_type()),
+        _ => false,
+    }
+}
+
+/// How many dictionary values `data` holds, nested dictionaries included.
+fn dictionary_values_held(data: &ArrayData) -> usize {
+    let own = match data.data_type() {
+        DataType::Dictionary(..) => data.child_data()[0].len(),
+        _ => 0,
+    };
+    own + data
+        .child_data()
+        .iter()
+        .map(dictionary_values_held)
+        .sum::<usize>()
 }
 
 /// A partition's retained rows as [`RecordBatchStore`] coordinates: what
@@ -2122,16 +2223,20 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         // Only rows of one partition compete, so the last row is compared with
         // the nearest earlier row of its own partition: in input sorted by the
         // partition key, the batch's first row belongs to another partition.
+        // If those two tie, as in falling input with repeated values, the
+        // partition's first row in the batch decides.
         let last = num_rows - 1;
         let last_pk = self.partition_scratch_rows.row(last);
+        let same_pk = |row: &usize| self.partition_scratch_rows.row(*row) == last_pk;
+        let cmp_last = |row| self.scratch_rows.row(last).cmp(&self.scratch_rows.row(row));
         let backwards = S::ORDER_FREE
             && num_rows > self.k.saturating_mul(self.partitions.len())
-            && (0..last)
-                .rev()
-                .find(|&row| self.partition_scratch_rows.row(row) == last_pk)
-                .is_some_and(|prev| {
-                    self.scratch_rows.row(last) < self.scratch_rows.row(prev)
-                });
+            && match (0..last).rev().find(same_pk).map(cmp_last) {
+                Some(Ordering::Equal) => {
+                    (0..last).find(same_pk).map(cmp_last) == Some(Ordering::Less)
+                }
+                nearest => nearest == Some(Ordering::Less),
+            };
         for i in 0..num_rows {
             let row = if backwards { num_rows - 1 - i } else { i };
             let pk = self.partition_scratch_rows.row(row);
@@ -9346,6 +9451,239 @@ mod tests {
             .map(RecordBatch::num_rows)
             .sum();
         assert_eq!(emitted, live);
+        Ok(())
+    }
+
+    /// Repeated values at the end of a falling batch do not hide that it falls.
+    /// A partition whose values all tie does not fall, so it keeps its order.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_falling_batch_ends_in_tie() -> Result<()> {
+        let (schema, mut state) = build_partitioned_topk_dense_rank(2)?;
+        let vals: Vec<i32> = (0..1000).rev().map(|i| i / 2).collect();
+        state.insert_batch(&pk_val_batch(&schema, vec![1; 1000], vals)?)?;
+        assert_eq!(state.core.metrics.row_replacements.value(), 0);
+        assert_eq!(
+            pk_val_rows(state.emit()?).await?,
+            vec![(1, 0), (1, 0), (1, 1), (1, 1)]
+        );
+
+        let (schema, mut state) = build_partitioned_topk_dense_rank(2)?;
+        state.insert_batch(&pk_val_batch(&schema, vec![1; 1000], vec![7; 1000])?)?;
+        assert_eq!(state.core.admitted_rows, (0..1000).collect::<Vec<u32>>());
+        Ok(())
+    }
+
+    /// `DENSE_RANK` with `K = 1`, partitioned by `pk` and ordered by `ob DESC`,
+    /// over `(pk Int32, ob Int32, s)` with `s` of type `payload`, in
+    /// `batch_size` 256 chunks.
+    fn build_payload_dense_rank(
+        payload: DataType,
+    ) -> Result<(SchemaRef, PartitionedTopKDenseRank)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, false),
+            Field::new("ob", DataType::Int32, false),
+            Field::new("s", payload, true),
+        ]));
+        let state = PartitionedTopKDenseRank::try_new(
+            0,
+            &schema,
+            vec![col("pk", schema.as_ref())?],
+            build_sort_fields(
+                &[PhysicalSortExpr {
+                    expr: col("pk", schema.as_ref())?,
+                    options: SortOptions::default(),
+                }],
+                &schema,
+            )?,
+            LexOrdering::from([PhysicalSortExpr {
+                expr: col("ob", schema.as_ref())?,
+                options: SortOptions {
+                    descending: true,
+                    nulls_first: true,
+                },
+            }]),
+            1,
+            256,
+            &Arc::new(RuntimeEnv::default()),
+            &ExecutionPlanMetricsSet::new(),
+            None,
+        )?;
+        Ok((schema, state))
+    }
+
+    /// Rows `0..n` of the `i / 8` shape from #27136: `pk = i / 8`, `ob = i`.
+    fn payload_rows(start: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
+        let ob: Vec<i32> = (start..start + n).collect();
+        (ob.iter().map(|i| i / 8).collect(), ob)
+    }
+
+    /// A 1,024-row batch of the `i / 8` shape whose payload is `payload` over
+    /// the values `value-number-{i}`, the values a fresh array each batch, or
+    /// `shared` if given.
+    fn dictionary_payload_batch(
+        schema: &SchemaRef,
+        start: i32,
+        payload: fn(ArrayRef) -> ArrayRef,
+        shared: Option<&ArrayRef>,
+    ) -> Result<RecordBatch> {
+        use arrow::array::{DictionaryArray, StringViewArray};
+        let (pk, ob) = payload_rows(start, 1024);
+        let values: ArrayRef = match shared {
+            Some(values) => Arc::clone(values),
+            None => Arc::new(StringViewArray::from_iter_values(
+                ob.iter().map(|i| format!("value-number-{i}")),
+            )),
+        };
+        let keys = Int32Array::from_iter_values(0..1024);
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::try_new(keys, values)?);
+        Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int32Array::from(pk)),
+                Arc::new(Int32Array::from(ob)),
+                payload(dictionary),
+            ],
+        )?)
+    }
+
+    fn view_dictionary(dictionary: ArrayRef) -> ArrayRef {
+        dictionary
+    }
+
+    fn struct_of_view_dictionary(dictionary: ArrayRef) -> ArrayRef {
+        let field = Arc::new(Field::new("d", dictionary.data_type().clone(), true));
+        Arc::new(arrow::array::StructArray::from(vec![(field, dictionary)]))
+    }
+
+    /// A one-element list per row.
+    fn list_of_view_dictionary(dictionary: ArrayRef) -> ArrayRef {
+        let field = Arc::new(Field::new_list_field(dictionary.data_type().clone(), true));
+        let offsets = arrow::buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(
+            1,
+            dictionary.len(),
+        ));
+        Arc::new(arrow::array::ListArray::new(
+            field, offsets, dictionary, None,
+        ))
+    }
+
+    /// Compaction must keep a chunk's dictionaries to the values its rows use
+    /// where `interleave` concatenates its inputs' whole dictionaries, as it
+    /// does for `Utf8View` values (apache/arrow-rs#10925) and for a dictionary
+    /// inside a list. Otherwise each compaction concatenates the last one's
+    /// chunks again: on this input the store held 26 M dictionary values,
+    /// 423 MB, for 5,120 live rows. Every stored batch must hold no more than
+    /// one input batch's 1,024 values, and every row must keep its own value.
+    macro_rules! compaction_keeps_dictionaries_to_their_rows {
+        ($name:ident, $payload:expr, $shared:expr) => {
+            #[tokio::test]
+            async fn $name() -> Result<()> {
+                use arrow::array::StringViewArray;
+                use arrow::util::display::array_value_to_string;
+                let shared: Option<ArrayRef> = $shared.then(|| {
+                    Arc::new(StringViewArray::from_iter_values(
+                        (0..1024).map(|i| format!("value-number-{i}")),
+                    )) as ArrayRef
+                });
+                // The payload's type, read off a one-row example.
+                let payload_type =
+                    $payload(Arc::new(arrow::array::DictionaryArray::try_new(
+                        Int32Array::from(vec![0]),
+                        Arc::new(StringViewArray::from(vec!["x"])) as ArrayRef,
+                    )?))
+                    .data_type()
+                    .clone();
+                let (schema, mut state) = build_payload_dense_rank(payload_type)?;
+                let mut expected = HashMap::new();
+                for b in 0..40 {
+                    let batch = dictionary_payload_batch(
+                        &schema,
+                        b * 1024,
+                        $payload,
+                        shared.as_ref(),
+                    )?;
+                    let ob = batch.column(1).as_primitive::<Int32Type>();
+                    for row in 0..batch.num_rows() {
+                        expected.insert(
+                            ob.value(row),
+                            array_value_to_string(batch.column(2), row)?,
+                        );
+                    }
+                    state.insert_batch(&batch)?;
+                    for entry in state.core.store.batches.values() {
+                        let held =
+                            dictionary_values_held(&entry.batch.column(2).to_data());
+                        assert!(
+                            held <= 1024,
+                            "batch {b}: a stored batch holds {held} values"
+                        );
+                    }
+                }
+                assert!(state.core.store.next_id > 40, "the store never compacted");
+
+                let live = state.core.live_slots;
+                let mut emitted = 0;
+                for batch in state.emit()?.try_collect::<Vec<_>>().await? {
+                    let ob = batch.column(1).as_primitive::<Int32Type>();
+                    for row in 0..batch.num_rows() {
+                        assert_eq!(
+                            array_value_to_string(batch.column(2), row)?,
+                            expected[&ob.value(row)]
+                        );
+                    }
+                    emitted += batch.num_rows();
+                }
+                assert_eq!(emitted, live);
+                Ok(())
+            }
+        };
+    }
+    compaction_keeps_dictionaries_to_their_rows!(
+        test_partitioned_topk_compaction_keeps_view_dictionaries_to_their_rows,
+        view_dictionary,
+        false
+    );
+    compaction_keeps_dictionaries_to_their_rows!(
+        test_partitioned_topk_compaction_keeps_shared_view_dictionary_to_its_rows,
+        view_dictionary,
+        true
+    );
+    compaction_keeps_dictionaries_to_their_rows!(
+        test_partitioned_topk_compaction_keeps_struct_dictionaries_to_their_rows,
+        struct_of_view_dictionary,
+        false
+    );
+    compaction_keeps_dictionaries_to_their_rows!(
+        test_partitioned_topk_compaction_keeps_list_dictionaries_to_their_rows,
+        list_of_view_dictionary,
+        false
+    );
+
+    /// `gc_grown_dictionaries` compacts only a column that holds more
+    /// dictionary values than the most its inputs held, so a chunk that kept
+    /// an input's dictionary keeps sharing it.
+    #[test]
+    fn test_gc_grown_dictionaries_leaves_kept_dictionaries_shared() -> Result<()> {
+        use arrow::array::{DictionaryArray, StringViewArray};
+        let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..100).map(|i| format!("v{i}")),
+        ));
+        let dictionary = DictionaryArray::try_new(
+            Int32Array::from_iter_values(0..10),
+            Arc::clone(&values),
+        )?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            dictionary.data_type().clone(),
+            false,
+        )]));
+        let chunk = RecordBatch::try_new(schema, vec![Arc::new(dictionary)])?;
+
+        // As many values as its largest input: left as it is.
+        assert!(gc_grown_dictionaries(&chunk, &[0], &[100])?.is_none());
+        // More: compacted to the 10 values its rows use.
+        let gc = gc_grown_dictionaries(&chunk, &[0], &[99])?.expect("compacted");
+        assert_eq!(gc.column(0).as_any_dictionary().values().len(), 10);
         Ok(())
     }
 }
