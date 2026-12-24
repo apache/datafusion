@@ -14,11 +14,14 @@ use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_expr::Distribution;
 use datafusion_physical_expr_common::metrics::MetricsSet;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
+use datafusion_physical_plan::proto::ExecutionPlanEncodeCtx;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     InputDistributionRequirements, PlanProperties, ReplaceChildrenOptions,
     StatisticsArgs, StatisticsContext,
 };
+use datafusion_proto::protobuf::PhysicalPlanNode;
+use prost::Message;
 use stabby::string::String as SString;
 use stabby::vec::Vec as SVec;
 use tokio::runtime::Handle;
@@ -30,6 +33,9 @@ use crate::physical_expr::metrics::FFI_MetricsSet;
 use crate::physical_expr::partitioning::FFI_InputDistributionRequirements;
 use crate::physical_expr::sort::FFI_OrderingRequirements;
 use crate::plan_properties::FFI_PlanProperties;
+use crate::proto::execution_plan::{
+    FFI_ExecutionPlanEncodeCtx, ForeignExecutionPlanEncode,
+};
 use crate::record_batch_stream::FFI_RecordBatchStream;
 use crate::statistics::{deserialize_statistics, serialize_statistics};
 use crate::util::{FFI_Option, FFI_Result};
@@ -104,6 +110,14 @@ pub struct FFI_ExecutionPlan {
     /// Return whether the plan benefits from partitioning each child. See
     /// [`ExecutionPlan::benefits_from_input_partitioning`].
     pub benefits_from_input_partitioning: unsafe extern "C" fn(plan: &Self) -> SVec<bool>,
+
+    /// Serialize the plan to prost-encoded [`PhysicalPlanNode`] bytes, if the
+    /// plan supports self-serialization. Returns `None` when
+    /// [`ExecutionPlan::try_to_proto`] returns `Ok(None)`.
+    pub try_to_proto: unsafe extern "C" fn(
+        plan: &Self,
+        ctx: &FFI_ExecutionPlanEncodeCtx,
+    ) -> FFI_Result<FFI_Option<SVec<u8>>>,
 
     /// Used to create a clone on the provider of the execution plan. This should
     /// only need to be called by the receiver of the plan.
@@ -298,6 +312,19 @@ unsafe extern "C" fn benefits_from_input_partitioning_fn_wrapper(
         .collect()
 }
 
+unsafe extern "C" fn try_to_proto_fn_wrapper(
+    plan: &FFI_ExecutionPlan,
+    ctx: &FFI_ExecutionPlanEncodeCtx,
+) -> FFI_Result<FFI_Option<SVec<u8>>> {
+    let encoder = ForeignExecutionPlanEncode::new(ctx, plan.runtime());
+    let encode_ctx = ExecutionPlanEncodeCtx::new(&encoder);
+    sresult!(plan.inner().try_to_proto(&encode_ctx).map(|maybe_node| {
+        maybe_node
+            .map(|node| SVec::from(node.encode_to_vec().as_slice()))
+            .into()
+    }))
+}
+
 unsafe extern "C" fn release_fn_wrapper(plan: &mut FFI_ExecutionPlan) {
     unsafe {
         debug_assert!(!plan.private_data.is_null());
@@ -415,6 +442,7 @@ impl FFI_ExecutionPlan {
             required_input_ordering: required_input_ordering_fn_wrapper,
             maintains_input_order: maintains_input_order_fn_wrapper,
             benefits_from_input_partitioning: benefits_from_input_partitioning_fn_wrapper,
+            try_to_proto: try_to_proto_fn_wrapper,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: crate::version,
@@ -666,6 +694,27 @@ impl ExecutionPlan for ForeignExecutionPlan {
             (self.plan.partition_statistics)(&self.plan, partition.into())
         })?;
         Ok(Arc::new(deserialize_statistics(bytes.as_slice())?))
+    }
+
+    fn try_to_proto(
+        &self,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalPlanNode>> {
+        let maybe_bytes: Option<SVec<u8>> =
+            FFI_ExecutionPlanEncodeCtx::with_ctx(ctx, |ffi_ctx| {
+                df_result!(unsafe { (self.plan.try_to_proto)(&self.plan, ffi_ctx) })
+            })?
+            .into();
+
+        maybe_bytes
+            .map(|bytes| {
+                PhysicalPlanNode::decode(bytes.as_slice()).map_err(|e| {
+                    DataFusionError::Plan(format!(
+                        "failed to decode PhysicalPlanNode from FFI: {e}"
+                    ))
+                })
+            })
+            .transpose()
     }
 }
 
