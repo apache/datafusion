@@ -56,8 +56,10 @@ optimizer rules or run the rules yourself:
   properties.
 - Do not position rules relative to the removal rule, which is gone from the
   list.
-- If you run the rules without the physical planner and serialize the plan with
-  `datafusion-proto`, run `OutputRequirements::new_remove_mode()` first.
+- If you run the rules without the physical planner, run
+  `OutputRequirements::new_remove_mode()` and then `ProjectionPushdown` after
+  them to get the plan the planner produces. The removal is required before
+  serializing the plan with `datafusion-proto`.
 
 [#26481]: https://github.com/apache/datafusion/issues/26481
 

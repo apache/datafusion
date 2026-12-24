@@ -84,10 +84,15 @@ use datafusion_physical_plan::{
 /// `SortPreservingMergeExec` to take the requirements from, it is placed at the
 /// root with no ordering requirement and an unspecified distribution.
 ///
-/// After [`EnsureRequirements`] has made the plan satisfy the requirements, the
-/// rule runs in **remove** mode to take the [`OutputRequirementExec`] out. Rules
-/// that run after remove mode can no longer see the requirements, so they must
-/// keep the plan's output ordering and partitioning themselves.
+/// The node stays in the plan for all later rules. After the last one, the
+/// physical planner checks that the plan satisfies the requirements and then
+/// removes the node.
+///
+/// **Remove** mode is for running the rules without the physical planner. Run it
+/// after the last rule that must keep the requirements, then run
+/// [`ProjectionPushdown`] to push down projections that the node was blocking.
+///
+/// [`ProjectionPushdown`]: crate::projection_pushdown::ProjectionPushdown
 #[derive(Debug)]
 pub struct OutputRequirements {
     mode: RuleMode,
@@ -120,8 +125,9 @@ enum RuleMode {
 
 /// A temporary [`ExecutionPlan`] that encodes a query's output requirements
 ///
-/// See [`OutputRequirements`] for details. This operator is only used during
-/// optimization and is removed before execution.
+/// See [`OutputRequirements`] for details. The physical planner removes this
+/// operator after its final check. In a plan optimized without the planner, it
+/// can remain, and then it passes its input's rows through.
 #[derive(Debug)]
 pub struct OutputRequirementExec {
     input: Arc<dyn ExecutionPlan>,
@@ -282,9 +288,6 @@ impl ExecutionPlan for OutputRequirementExec {
         )
     }
 
-    /// Passes its input's rows through. The marker only carries requirements
-    /// between rules, but a plan optimized outside the physical planner, which
-    /// removes it, can still hold one.
     fn execute(
         &self,
         partition: usize,
@@ -367,6 +370,9 @@ impl ExecutionPlan for OutputRequirementExec {
         self.fetch
     }
 
+    /// This node outputs exactly its input's rows: `fetch` records the limit of
+    /// the sort or merge below, which applies it. `EnsureRequirements` reads this
+    /// too, to decide whether a sort's fetch can move below this node.
     fn limit_behavior(&self) -> LimitBehavior {
         LimitBehavior::MoveToInput
     }
