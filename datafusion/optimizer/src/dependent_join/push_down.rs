@@ -8,13 +8,15 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
+use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result, internal_err};
 use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
-use datafusion_expr::logical_plan::{FetchType, Limit, SkipType, Sort, Window};
+use datafusion_expr::logical_plan::{FetchType, Join, Limit, SkipType, Sort, Window};
 use datafusion_expr::registry::FunctionRegistry;
+use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Projection, Union, WindowFunctionDefinition, lit, when,
+    MaterializedCteBuilder, Operator, Projection, Union, WindowFunctionDefinition,
+    binary_expr, lit, when,
 };
 
 use super::{Names, Removal};
@@ -58,6 +60,7 @@ impl Domain<'_> {
             LogicalPlan::Limit(limit) => self.push_through_limit(limit),
             LogicalPlan::Sort(sort) => self.push_through_sort(sort),
             LogicalPlan::Window(window) => self.push_through_window(window),
+            LogicalPlan::Join(join) => self.push_through_join(join),
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -277,6 +280,191 @@ impl Domain<'_> {
             .chain(self.columns())
             .collect::<Vec<_>>();
         let projection = Projection::try_new(expr, Arc::new(windowed))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
+    }
+
+    /// Pushes the dependent join into the inputs of a join that need $D$
+    /// (Neumann and Kemper 2015, §3.3): each input that reads a binding, and
+    /// each input whose rows the join keeps without a match, so that those
+    /// rows are kept for each binding. When both inputs get $D$, the join
+    /// also matches their columns of $D$, with NULL equal to NULL.
+    fn push_through_join(&self, join: Join) -> Result<Removal> {
+        let Join {
+            left,
+            right,
+            on,
+            filter,
+            join_type,
+            join_constraint,
+            schema,
+            null_equality,
+            null_aware,
+            ..
+        } = join;
+        if null_aware {
+            return Ok(Removal::Declined(
+                "the dependent join can't be pushed through a null-aware join"
+                    .to_string(),
+            ));
+        }
+
+        // Decide which inputs get D.
+        let (keeps_left, keeps_right) = match join_type {
+            JoinType::Inner => (false, false),
+            JoinType::Left
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+            | JoinType::LeftMark => (true, false),
+            JoinType::Right
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+            | JoinType::RightMark => (false, true),
+            JoinType::Full => (true, true),
+        };
+        let condition_reads_binding = on
+            .iter()
+            .flat_map(|(left_key, right_key)| [left_key, right_key])
+            .chain(filter.as_ref())
+            .map(|expr| self.reads_binding(expr))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .any(|reads| reads);
+        let mut left_gets = keeps_left || self.is_read_by(&left)?;
+        let right_gets = keeps_right || self.is_read_by(&right)?;
+        if condition_reads_binding && !left_gets && !right_gets {
+            left_gets = true;
+        }
+
+        // Push down into those inputs. When both get D, rename the columns of
+        // D in the right input, so that the join's output has both.
+        let left_width = left.schema().fields().len();
+        let right_width = right.schema().fields().len();
+        let left = if left_gets {
+            match self.push_down(Arc::unwrap_or_clone(left))? {
+                Removal::Removed(left) => left,
+                declined @ Removal::Declined(_) => return Ok(declined),
+            }
+        } else {
+            Arc::unwrap_or_clone(left)
+        };
+        let mut right_domain_names = vec![];
+        let right = if right_gets {
+            let right = match self.push_down(Arc::unwrap_or_clone(right))? {
+                Removal::Removed(right) => right,
+                declined @ Removal::Declined(_) => return Ok(declined),
+            };
+            if left_gets {
+                let columns = right.schema().columns();
+                let (own, domain) = columns.split_at(right_width);
+                right_domain_names =
+                    domain.iter().map(|_| self.names.next("binding")).collect();
+                let expr = own.iter().cloned().map(Expr::Column).chain(
+                    domain
+                        .iter()
+                        .zip(&right_domain_names)
+                        .map(|(column, name)| Expr::Column(column.clone()).alias(name)),
+                );
+                LogicalPlanBuilder::from(right).project(expr)?.build()?
+            } else {
+                right
+            }
+        } else {
+            Arc::unwrap_or_clone(right)
+        };
+
+        // The condition reads the columns of D of the left input, if it has
+        // them, and otherwise those of the right input, which then has the
+        // original names.
+        let on = on
+            .into_iter()
+            .map(|(left_key, right_key)| {
+                Ok((
+                    self.replace_outer_references(left_key)?,
+                    self.replace_outer_references(right_key)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let domains_match = right_domain_names.iter().zip(self.columns()).map(
+            |(right_name, left_column)| {
+                binary_expr(
+                    left_column,
+                    Operator::IsNotDistinctFrom,
+                    Expr::Column(Column::new_unqualified(right_name)),
+                )
+            },
+        );
+        let filter = conjunction(
+            filter
+                .map(|filter| self.replace_outer_references(filter))
+                .transpose()?
+                .into_iter()
+                .chain(domains_match),
+        );
+        let joined = LogicalPlan::Join(Join::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            on,
+            filter,
+            join_type,
+            join_constraint,
+            null_equality,
+            false,
+        )?);
+
+        // Return the columns of the original join, under their original names,
+        // followed by those of D. The join returns the columns of the left
+        // input, then those of the right input, or one of them, or one of
+        // them and a mark column; an input that got D returns its columns of
+        // D after its own.
+        let domain_width = self.bindings.len();
+        let new_left_width = left_width + if left_gets { domain_width } else { 0 };
+        let new_right_width = right_width + if right_gets { domain_width } else { 0 };
+        let positions: Vec<usize> = match join_type {
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => (0
+                ..left_width)
+                .chain(new_left_width..new_left_width + right_width)
+                .collect(),
+            JoinType::LeftSemi | JoinType::LeftAnti => (0..left_width).collect(),
+            JoinType::RightSemi | JoinType::RightAnti => (0..right_width).collect(),
+            JoinType::LeftMark => (0..left_width).chain([new_left_width]).collect(),
+            JoinType::RightMark => (0..right_width).chain([new_right_width]).collect(),
+        };
+        let right_offset = match join_type {
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => 0,
+            _ => new_left_width,
+        };
+        let joined_schema = Arc::clone(joined.schema());
+        let column_at = |position: usize| {
+            Expr::Column(Column::from(joined_schema.qualified_field(position)))
+        };
+        let domain = (0..domain_width).map(|index| -> Result<Expr> {
+            let name = &self.bindings[index].1;
+            let from_left = left_gets.then(|| column_at(left_width + index));
+            let from_right =
+                right_gets.then(|| column_at(right_offset + right_width + index));
+            let column = match (from_left, from_right) {
+                // A row of a full join without a match has NULL in the
+                // columns of D of the input without the row.
+                (Some(left), Some(right)) if join_type == JoinType::Full => {
+                    when(left.clone().is_null(), right).otherwise(left)?
+                }
+                (Some(left), _) => left,
+                (None, Some(right)) => right,
+                (None, None) => {
+                    return internal_err!("no input of the join got the columns of D");
+                }
+            };
+            Ok(column.alias(name))
+        });
+        let expr = positions
+            .into_iter()
+            .zip(schema.iter())
+            .map(|(position, (qualifier, field))| {
+                Ok(column_at(position).alias_qualified(qualifier.cloned(), field.name()))
+            })
+            .chain(domain)
+            .collect::<Result<Vec<_>>>()?;
+        let projection = Projection::try_new(expr, Arc::new(joined))?;
         Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
 
