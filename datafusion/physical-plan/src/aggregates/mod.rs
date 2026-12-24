@@ -221,6 +221,12 @@ const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
 /// Below this size a batch is never charged, whatever its row count.
 const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
 
+/// Bytes to reserve for a batch that waits between operators: the bytes its rows
+/// reference, or 0 unless they exceed both [`MAX_IN_FLIGHT_STATE_BYTES_PER_ROW`]
+/// per row and [`MIN_CHARGED_STATE_BATCH_BYTES`]. [`CoalescePartitionsExec`] applies
+/// it to every queued batch, not only aggregate states.
+///
+/// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
 pub(crate) fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
     let in_flight_bytes = batch
         .num_rows()

@@ -267,8 +267,6 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 let (spill_writer, spill_stream) =
                     spill_pool::mpsc_channel(max_file_size, Arc::new(spill_manager));
 
-                let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
-
                 // Not marked as spillable: a fair pool splits its memory between the
                 // spillable consumers, so that would shrink the share of every other
                 // operator even when nothing is queued.
@@ -338,24 +336,22 @@ impl ExecutionPlan for CoalescePartitionsExec {
                                         },
                                         size,
                                     ),
-                                    Err(_) if !can_spill => (
-                                        CoalesceBatch::Memory {
-                                            batch,
-                                            reserved_bytes: 0,
-                                        },
-                                        0,
-                                    ),
                                     Err(_) => match spill_sink.push_batch(&batch) {
                                         Ok(()) => {
                                             // `send` can wait for room in the channel
                                             drop(batch);
                                             (CoalesceBatch::Spilled, 0)
                                         }
-                                        Err(e) => {
-                                            // Don't read the rest of the input
-                                            let _ = tx.send(Err(e)).await;
-                                            return Ok(());
-                                        }
+                                        // With no disk manager or no disk quota left, keep
+                                        // the batch in memory unreserved, as before this
+                                        // operator reserved its queue
+                                        Err(_) => (
+                                            CoalesceBatch::Memory {
+                                                batch,
+                                                reserved_bytes: 0,
+                                            },
+                                            0,
+                                        ),
                                     },
                                 };
 
@@ -1010,8 +1006,9 @@ mod tests {
         // Release the finish barrier so input streams can terminate cleanly
         input.wait_finish().await;
 
-        // Read all batches from the stream
-        let mut row_count = 0;
+        // Reading a batch frees its reservation while the other stays queued
+        let mut row_count = stream.next().await.unwrap()?.num_rows();
+        assert_eq!(pool.reserved(), LARGE_STATE_BYTES);
         while let Some(b) = stream.next().await {
             row_count += b?.num_rows();
         }
@@ -1285,6 +1282,32 @@ mod tests {
         .expect("the reader must not wait for a batch that was never spilled");
         let rows: usize = batches?.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 64 + 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_disk_quota_exceeded() -> Result<()> {
+        use datafusion_execution::disk_manager::DiskManagerBuilder;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(1, 1.0)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_max_temp_directory_size(1),
+            )
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let batch = large_state_batch();
+        let schema = batch.schema();
+        let input =
+            test::TestMemoryExec::try_new_exec(&vec![vec![batch; 4]; 2], schema, None)?;
+        let stream = CoalescePartitionsExec::new(input).execute(0, task_ctx)?;
+        let rows: usize = common::collect(stream)
+            .await?
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 8 * 64);
         Ok(())
     }
 }
