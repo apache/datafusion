@@ -358,10 +358,9 @@ impl From<std::fmt::Error> for DataFusionError {
 
 impl From<io::Error> for DataFusionError {
     fn from(e: io::Error) -> Self {
-        match e.downcast::<Self>() {
-            Ok(error) => error,
-            Err(error) => Self::IoError(error),
-        }
+        // `io::Error::source` skips the error it wraps, so `find_root` can't see a
+        // `DataFusionError` left inside an `IoError`.
+        e.downcast().unwrap_or_else(Self::IoError)
     }
 }
 
