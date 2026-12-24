@@ -145,3 +145,86 @@ fn decode_selection(node: &ParquetRowSelectionNode) -> Result<RowSelection> {
         None => plan_err!("ParquetRowSelectionNode is missing its selection"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selectors() -> RowSelection {
+        vec![
+            RowSelector::select(3),
+            RowSelector::skip(2),
+            RowSelector::select(1),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn selection_keeps_its_representation() -> Result<()> {
+        // The slice starts inside a byte.
+        let mask = BooleanBuffer::from(vec![
+            false, true, false, true, true, false, false, true, true, false, true, true,
+        ])
+        .slice(3, 9);
+        for selection in [
+            selectors(),
+            vec![RowSelector::skip(4), RowSelector::select(1)].into(),
+            RowSelection::default(),
+            mask.into(),
+        ] {
+            let decoded = decode_selection(&encode_selection(&selection)?)?;
+            assert_eq!(decoded, selection);
+            assert_eq!(decoded.as_mask().is_some(), selection.as_mask().is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selectors_alternate_from_a_skipped_run() -> Result<()> {
+        let node = encode_selection(&selectors())?;
+        assert_eq!(
+            node.selection,
+            Some(Selection::Runs(ParquetRowRuns {
+                lengths: vec![0, 3, 2, 1]
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn access_plan_round_trips() -> Result<()> {
+        let mut plan = ParquetAccessPlan::new(vec![
+            RowGroupAccess::Skip,
+            RowGroupAccess::Scan,
+            RowGroupAccess::Selection(selectors()),
+        ]);
+        plan.mark_fully_matched(1);
+        let node = ParquetAccessPlanNode::try_from(&plan)?;
+        assert_eq!(ParquetAccessPlan::try_from(&node)?, plan);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_selections_are_errors() {
+        for (selection, expected) in [
+            (
+                Selection::Runs(ParquetRowRuns {
+                    lengths: vec![u64::MAX, 1],
+                }),
+                "too many rows",
+            ),
+            (
+                Selection::Mask(ParquetRowMask {
+                    row_count: 9,
+                    bits: vec![0xff],
+                }),
+                "1 bytes for 9 rows",
+            ),
+        ] {
+            let selection = Some(selection);
+            let err =
+                decode_selection(&ParquetRowSelectionNode { selection }).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+}
