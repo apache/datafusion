@@ -12,7 +12,8 @@ use datafusion_common::tree_node::{
 use datafusion_common::{Column, DFSchemaRef, NullEquality, Result, internal_err};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::expr_rewriter::strip_outer_reference;
-use datafusion_expr::logical_plan::{Projection, SubqueryAlias};
+use datafusion_expr::logical_plan::{FetchType, Projection, SubqueryAlias};
+use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
@@ -39,6 +40,7 @@ use super::{Names, Removal};
 pub(super) fn remove_dependent_join(
     join: &DependentJoin,
     names: &Names,
+    registry: Option<&dyn FunctionRegistry>,
 ) -> Result<Removal> {
     let join_type = match &join.kind {
         DependentJoinKind::Semi => JoinType::LeftSemi,
@@ -53,7 +55,7 @@ pub(super) fn remove_dependent_join(
         }
         DependentJoinKind::Single => {
             return Ok(Removal::Declined(format!(
-                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY",
+                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY or a limit of one row",
                 join.right.display()
             )));
         }
@@ -129,6 +131,7 @@ pub(super) fn remove_dependent_join(
         cte: &domain_cte,
         bindings: &bindings,
         names,
+        registry,
     };
     let right = match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&join.right)))? {
         Removal::Removed(right) => right,
@@ -441,9 +444,9 @@ fn restore_schema(
         .build()
 }
 
-/// Returns true if `plan` ends in an aggregate without `GROUP BY`, through
-/// operators that return at most as many rows as their input, so that it
-/// returns at most one row for each binding.
+/// Returns true if `plan` ends in an aggregate without `GROUP BY` or in a
+/// limit of at most one row, through operators that return at most as many
+/// rows as their input, so that it returns at most one row for each binding.
 fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Projection(Projection { input, .. })
@@ -452,6 +455,10 @@ fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
             returns_one_row_per_binding(input)
         }
         LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        LogicalPlan::Limit(limit) => {
+            matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1))))
+        }
+        LogicalPlan::Sort(sort) => matches!(sort.fetch, Some(0 | 1)),
         _ => false,
     }
 }

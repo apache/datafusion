@@ -9,9 +9,12 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
+use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
+use datafusion_expr::logical_plan::{FetchType, Limit, SkipType, Sort};
+use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::{
-    Aggregate, Expr, Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder,
-    Projection, Union, lit, when,
+    Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCteBuilder, Projection, Union, WindowFunctionDefinition, lit, when,
 };
 
 use super::{Names, Removal};
@@ -26,6 +29,9 @@ pub(super) struct Domain<'a> {
     pub(super) bindings: &'a [(Column, String)],
     /// The generator of the names of the aliases the push-down adds.
     pub(super) names: &'a Names,
+    /// The session's functions, in which the push-down looks up the window
+    /// function `row_number`.
+    pub(super) registry: Option<&'a dyn FunctionRegistry>,
 }
 
 impl Domain<'_> {
@@ -49,6 +55,8 @@ impl Domain<'_> {
             }
             LogicalPlan::Union(union) => self.push_through_union(union),
             LogicalPlan::Aggregate(aggregate) => self.push_through_aggregate(aggregate),
+            LogicalPlan::Limit(limit) => self.push_through_limit(limit),
+            LogicalPlan::Sort(sort) => self.push_through_sort(sort),
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -111,6 +119,115 @@ impl Domain<'_> {
         Ok(Removal::Removed(LogicalPlan::Union(Union::try_new(
             inputs,
         )?)))
+    }
+
+    /// Keeps the first rows for each binding rather than the first rows of all
+    /// bindings together. A limit directly above a sort keeps the first rows
+    /// in the sort's order.
+    fn push_through_limit(&self, limit: Limit) -> Result<Removal> {
+        let (SkipType::Literal(skip), FetchType::Literal(fetch)) =
+            (limit.get_skip_type()?, limit.get_fetch_type()?)
+        else {
+            return Ok(Removal::Declined(format!(
+                "the dependent join can't be pushed through a limit that isn't a literal: `{}`",
+                LogicalPlan::Limit(limit).display()
+            )));
+        };
+        let (input, order_by) = match Arc::unwrap_or_clone(limit.input) {
+            LogicalPlan::Sort(Sort {
+                expr,
+                input,
+                fetch: None,
+            }) => (input, expr),
+            // The SQL planner puts the projection between the limit and the
+            // sort, and the sort can read columns that the projection drops.
+            // The projection evaluates each row on its own, so the limit can
+            // go below it.
+            LogicalPlan::Projection(projection) => {
+                let limit = LogicalPlan::Limit(Limit {
+                    input: projection.input,
+                    ..limit
+                });
+                let projection = Projection::try_new_with_schema(
+                    projection.expr,
+                    Arc::new(limit),
+                    projection.schema,
+                )?;
+                return self.push_down(LogicalPlan::Projection(projection));
+            }
+            input => (Arc::new(input), vec![]),
+        };
+        self.keep_first_rows(input, order_by, skip, fetch)
+    }
+
+    /// A sort with a fetch keeps the first rows for each binding. A sort
+    /// without one sorts the rows of all bindings together, as it would
+    /// for one binding.
+    fn push_through_sort(&self, sort: Sort) -> Result<Removal> {
+        let Sort { expr, input, fetch } = sort;
+        if fetch.is_some() {
+            return self.keep_first_rows(input, expr, 0, fetch);
+        }
+        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+            Removal::Removed(input) => input,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let expr = self.replace_outer_references_in_sort(expr)?;
+        Ok(Removal::Removed(LogicalPlan::Sort(Sort {
+            expr,
+            input: Arc::new(input),
+            fetch: None,
+        })))
+    }
+
+    /// Returns the rows of `input` after the first `skip`, and at most `fetch`
+    /// of them, for each binding, in the order of `order_by`. The rows are
+    /// numbered for each binding, as Neumann 2025, §4.4 describes.
+    fn keep_first_rows(
+        &self,
+        input: Arc<LogicalPlan>,
+        order_by: Vec<SortExpr>,
+        skip: usize,
+        fetch: Option<usize>,
+    ) -> Result<Removal> {
+        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+            Removal::Removed(input) => input,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        if skip == 0 && fetch.is_none() {
+            return Ok(Removal::Removed(input));
+        }
+        let columns = input.schema().columns().into_iter().map(Expr::Column);
+        let columns = columns.collect::<Vec<_>>();
+
+        let Some(row_number_udwf) = self
+            .registry
+            .and_then(|registry| registry.udwf("row_number").ok())
+        else {
+            return Ok(Removal::Declined(
+                "the session has no window function `row_number`".to_string(),
+            ));
+        };
+        let row_number = self.names.next("row_number");
+        let window = Expr::from(WindowFunction::new(
+            WindowFunctionDefinition::WindowUDF(row_number_udwf),
+            vec![],
+        ))
+        .partition_by(self.columns().collect())
+        .order_by(self.replace_outer_references_in_sort(order_by)?)
+        .build()?
+        .alias(&row_number);
+        let row_number = Expr::Column(Column::new_unqualified(row_number));
+        let mut keep = row_number.clone().gt(lit(skip as u64));
+        if let Some(fetch) = fetch {
+            keep = keep.and(row_number.lt_eq(lit((skip + fetch) as u64)));
+        }
+        let plan = LogicalPlanBuilder::from(input)
+            .window(vec![window])?
+            .filter(keep)?
+            .project(columns)?
+            .build()?;
+        Ok(Removal::Removed(plan))
     }
 
     /// Groups by the columns of $D$ as well, so that the aggregate computes its
@@ -294,6 +411,19 @@ impl Domain<'_> {
             _ => Ok(Transformed::no(expr)),
         })
         .map(|transformed| transformed.data)
+    }
+
+    fn replace_outer_references_in_sort(
+        &self,
+        order_by: Vec<SortExpr>,
+    ) -> Result<Vec<SortExpr>> {
+        order_by
+            .into_iter()
+            .map(|sort| {
+                let expr = self.replace_outer_references(sort.expr)?;
+                Ok(SortExpr { expr, ..sort })
+            })
+            .collect()
     }
 
     /// Returns true if an expression of `plan` or of one of its inputs reads a
