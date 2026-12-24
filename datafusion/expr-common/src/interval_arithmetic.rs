@@ -59,17 +59,17 @@ macro_rules! get_extreme_value {
             DataType::Duration(TimeUnit::Nanosecond) => {
                 ScalarValue::DurationNanosecond(Some(i64::$extreme))
             }
-            DataType::Timestamp(TimeUnit::Second, _) => {
-                ScalarValue::TimestampSecond(Some(i64::$extreme), None)
+            DataType::Timestamp(TimeUnit::Second, tz) => {
+                ScalarValue::TimestampSecond(Some(i64::$extreme), tz.clone())
             }
-            DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                ScalarValue::TimestampMillisecond(Some(i64::$extreme), None)
+            DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+                ScalarValue::TimestampMillisecond(Some(i64::$extreme), tz.clone())
             }
-            DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                ScalarValue::TimestampMicrosecond(Some(i64::$extreme), None)
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+                ScalarValue::TimestampMicrosecond(Some(i64::$extreme), tz.clone())
             }
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                ScalarValue::TimestampNanosecond(Some(i64::$extreme), None)
+            DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+                ScalarValue::TimestampNanosecond(Some(i64::$extreme), tz.clone())
             }
             DataType::Interval(IntervalUnit::YearMonth) => {
                 ScalarValue::IntervalYearMonth(Some(i32::$extreme))
@@ -5806,5 +5806,55 @@ mod tests {
                 "Failed for interval: {interval} and value {value:?}",
             );
         }
+    }
+
+    #[test]
+    fn timestamp_with_timezone_overflow_preserves_timezone() -> Result<()> {
+        use arrow::datatypes::{IntervalDayTime, TimeUnit};
+
+        let tz: Option<std::sync::Arc<str>> = Some("America/New_York".into());
+        let one_day: Interval =
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0))).into();
+        let neg_one_day: Interval =
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(-1, 0))).into();
+
+        let cases = [
+            (
+                ScalarValue::TimestampSecond(Some(i64::MAX), tz.clone()),
+                ScalarValue::TimestampSecond(Some(i64::MIN), tz.clone()),
+                DataType::Timestamp(TimeUnit::Second, tz.clone()),
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(i64::MAX), tz.clone()),
+                ScalarValue::TimestampMillisecond(Some(i64::MIN), tz.clone()),
+                DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
+            ),
+            (
+                ScalarValue::TimestampMicrosecond(Some(i64::MAX), tz.clone()),
+                ScalarValue::TimestampMicrosecond(Some(i64::MIN), tz.clone()),
+                DataType::Timestamp(TimeUnit::Microsecond, tz.clone()),
+            ),
+            (
+                ScalarValue::TimestampNanosecond(Some(i64::MAX), tz.clone()),
+                ScalarValue::TimestampNanosecond(Some(i64::MIN), tz.clone()),
+                DataType::Timestamp(TimeUnit::Nanosecond, tz.clone()),
+            ),
+        ];
+
+        for (max_val, min_val, expected_dt) in cases {
+            let high: Interval = max_val.clone().into();
+            let added = high.add(&one_day)?;
+            assert_eq!(added.data_type(), expected_dt);
+            assert_eq!(added.lower(), &max_val);
+            assert!(added.upper().is_null());
+
+            let low: Interval = min_val.clone().into();
+            let subbed = low.add(&neg_one_day)?;
+            assert_eq!(subbed.data_type(), expected_dt);
+            assert!(subbed.lower().is_null());
+            assert_eq!(subbed.upper(), &min_val);
+        }
+
+        Ok(())
     }
 }
