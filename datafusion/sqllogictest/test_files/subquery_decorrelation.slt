@@ -773,10 +773,19 @@ statement ok
 CREATE TABLE i(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 5);
 
 # lateral_with_having
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1 2
-query error Physical plan does not support logical expression OuterReferenceColumn
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query II
 SELECT o.k, s.c FROM o, LATERAL (SELECT count(*) AS c FROM i WHERE i.k = o.k HAVING count(*) > 1) s ORDER BY 1;
+----
+1 2
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE o;
@@ -792,11 +801,21 @@ statement ok
 CREATE TABLE i(k INT, v INT) AS VALUES (1, 10), (2, 20);
 
 # lateral_with_outer_column_in_select_list
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1 11
 # 2 22
-query error Physical plan does not support logical expression OuterReferenceColumn
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query II
 SELECT o.k, s.w FROM o, LATERAL (SELECT i.v + o.k AS w FROM i WHERE i.k = o.k) s ORDER BY 1;
+----
+1 11
+2 22
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE o;
@@ -1380,18 +1399,33 @@ statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 
 # lateral_with_order_by_limit
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1 1 1
 # 1 1 1
 # 1 2 1
 # 2 2 2
 # 2 NULL 2
 # 3 1 NULL
-query error Physical plan does not support logical expression OuterReferenceColumn
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query III rowsort
 SELECT t1.a, t1.b, s.x FROM t1 CROSS JOIN LATERAL (SELECT t2.b AS x FROM t2 WHERE t2.a = t1.a ORDER BY t2.b NULLS LAST LIMIT 1) s;
+----
+1 1 1
+1 1 1
+1 2 1
+2 2 2
+2 NULL 2
+3 1 NULL
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 # left_lateral_count_with_correlated_inequality
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1 1 0
 # 1 1 0
 # 1 2 0
@@ -1400,8 +1434,23 @@ SELECT t1.a, t1.b, s.x FROM t1 CROSS JOIN LATERAL (SELECT t2.b AS x FROM t2 WHER
 # 3 1 5
 # 4 4 6
 # NULL 2 0
-query error Physical plan does not support logical expression OuterReferenceColumn
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query III rowsort
 SELECT t1.a, t1.b, s.x FROM t1 LEFT JOIN LATERAL (SELECT count(*) AS x FROM t2 WHERE t2.a < t1.a) s ON TRUE;
+----
+1 1 0
+1 1 0
+1 2 0
+2 2 3
+2 NULL 3
+3 1 5
+4 4 6
+NULL 2 0
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t1;
