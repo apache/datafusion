@@ -1698,6 +1698,53 @@ message PartitionedFile {
   datafusion_common.Statistics statistics = 6;
   datafusion_common.Schema arrow_schema = 7;
   optional uint64 metadata_size_hint = 8;
+  repeated FileExtensionNode extensions = 9;
+}
+
+// An entry of `PartitionedFile::extensions`.
+message FileExtensionNode {
+  oneof extension_type {
+    ParquetAccessPlanNode parquet_access_plan = 1;
+    ParquetRowSelectionNode parquet_row_selection = 2;
+    CustomFileExtensionNode custom = 15;
+  }
+}
+
+message CustomFileExtensionNode {
+  string name = 1;
+  bytes payload = 2;
+}
+
+message ParquetAccessPlanNode {
+  repeated ParquetRowGroupAccessNode row_groups = 1;
+}
+
+message ParquetRowGroupAccessNode {
+  oneof access {
+    datafusion_common.EmptyMessage skip = 1;
+    datafusion_common.EmptyMessage scan = 2;
+    ParquetRowSelectionNode selection = 3;
+  }
+  bool fully_matched = 4;
+}
+
+message ParquetRowSelectionNode {
+  oneof selection {
+    ParquetRowRuns runs = 1;
+    ParquetRowMask mask = 2;
+  }
+}
+
+// Lengths of alternating runs of skipped and selected rows. The first run is
+// skipped rows, so it is 0 when the selection starts with a selected row.
+message ParquetRowRuns {
+  repeated uint64 lengths = 1;
+}
+
+// One bit per row, least significant bit first. A set bit selects the row.
+message ParquetRowMask {
+  uint64 row_count = 1;
+  bytes bits = 2;
 }
 
 message FileRange {
