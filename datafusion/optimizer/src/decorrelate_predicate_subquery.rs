@@ -720,7 +720,7 @@ fn type_may_hide_null(data_type: &DataType) -> bool {
 /// outer key only if it names outer columns alone. A subquery column can have
 /// the same qualified name as an outer column (`FROM t AS a` inside a query
 /// over `a`), and it must not be read as the outer key.
-fn key_may_be_null_in_scope(
+pub(crate) fn key_may_be_null_in_scope(
     nullable: bool,
     key: &Expr,
     key_is_outer: bool,

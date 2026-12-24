@@ -774,6 +774,257 @@ DROP TABLE t2;
 statement ok
 DROP TABLE t3;
 
+# Mark joins and IN. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE mo(id INT, k INT, p INT) AS VALUES (1, 1, 10), (2, NULL, 10), (3, 3, 30), (4, 2, 10), (5, NULL, NULL), (6, 1, NULL), (7, 4, 40), (8, 1, 99);
+
+statement ok
+CREATE TABLE mi(k INT, v INT) AS VALUES (1, 10), (NULL, 10), (NULL, NULL), (2, 20), (3, NULL), (3, 31), (4, 40);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# `EXISTS` under `OR` becomes a dependent join of kind mark.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 1 OR EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+3
+4
+6
+7
+8
+
+# `EXISTS` and `NOT EXISTS` in a projection.
+query IBB
+SELECT mo.id, EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) AS e, NOT EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k AND mi.v > 15) AS ne FROM mo ORDER BY mo.id;
+----
+1 true true
+2 false true
+3 true false
+4 true false
+5 false true
+6 true true
+7 true false
+8 true true
+
+# `IN` under `OR`. Row 5 has a NULL `IN` value, which the `OR` keeps.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+5
+7
+
+# `IN` in a projection follows three-valued logic: NULL when the value is
+# NULL and the subquery returns rows (row 6), or when the subquery returns
+# NULL and no match (row 3). FALSE when the subquery returns no rows, also
+# for a NULL value (row 5).
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a projection.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 true
+6 NULL
+7 false
+8 true
+
+# `NOT IN` in a `WHERE` conjunct drops the rows whose result is NULL.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+# An uncorrelated `NOT IN` whose subquery returns NULL returns no rows.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi) ORDER BY mo.id;
+----
+
+# Without the NULL, the rows whose value is not NULL and matches nothing.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.v IS NOT NULL) ORDER BY mo.id;
+----
+3
+8
+
+# A binding compared with `IS NOT DISTINCT FROM`: a NULL binding (rows 2, 5)
+# reads the subquery's rows with NULL keys.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k IS NOT DISTINCT FROM mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 false
+3 NULL
+4 true
+5 NULL
+6 NULL
+7 false
+8 true
+
+# The right input reads a binding in its projection, so the rule builds D.
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a `WHERE` conjunct, through D.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+query TT
+EXPLAIN SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+logical_plan
+01)Sort: mo.id ASC NULLS LAST
+02)--Projection: mo.id
+03)----Filter: NOT __dj_right_2.mark
+04)------Projection: mo.id, __dj_right_2.mark
+05)--------LeftMark Join: mo.p = __dj_right_2.v, mo.k = __dj_right_2.k null_aware
+06)----------TableScan: mo projection=[id, k, p]
+07)----------SubqueryAlias: __dj_right_2
+08)------------Projection: mi.v, mi.k
+09)--------------TableScan: mi projection=[k, v]
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----FilterExec: NOT mark@1, projection=[id@0]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(p@2, v@0), (k@1, k@1)], projection=[id@0, mark@3], null_aware
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT mo.id, mo.p IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+logical_plan
+01)Sort: mo.id ASC NULLS LAST
+02)--Projection: mo.id, __dj_mark_1 AS r
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: mo.k AS __dj_binding_2
+06)----------TableScan: mo projection=[k]
+07)------Projection: mo.id, __dj_right_4.mark AS __dj_mark_1
+08)--------LeftMark Join: mo.p = __dj_right_4.mi.v + outer_ref(mo.k) - outer_ref(mo.k) Filter: mo.k IS NOT DISTINCT FROM __dj_right_4.__dj_binding_2 null_aware
+09)----------TableScan: mo projection=[id, k, p]
+10)----------SubqueryAlias: __dj_right_4
+11)------------Projection: mi.v + __dj_binding_2 - __dj_binding_2 AS mi.v + outer_ref(mo.k) - outer_ref(mo.k), __dj_binding_2
+12)--------------Inner Join: mi.k = __dj_binding_2
+13)----------------TableScan: mi projection=[k, v]
+14)----------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[id@0 as id, __dj_mark_1@1 as r]
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+04)------MaterializedCteExec: name=__dj_domain_3
+05)--------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+06)----------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+07)------------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+08)--------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+10)--------ProjectionExec: expr=[id@0 as id, mark@1 as __dj_mark_1]
+11)----------HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(p@2, mi.v + outer_ref(mo.k) - outer_ref(mo.k)@0)], filter=k@0 IS NOT DISTINCT FROM __dj_binding_2@1, projection=[id@0, mark@3], null_aware
+12)------------DataSourceExec: partitions=1, partition_sizes=[1]
+13)------------ProjectionExec: expr=[v@1 + __dj_binding_2@2 - __dj_binding_2@2 as mi.v + outer_ref(mo.k) - outer_ref(mo.k), __dj_binding_2@2 as __dj_binding_2]
+14)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+15)----------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@0)], projection=[k@1, v@2, __dj_binding_2@0]
+16)------------------CoalescePartitionsExec
+17)--------------------MaterializedCteScanExec: name=__dj_domain_3
+18)------------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The null-aware mark join reads its first join key as the `IN` value. Here
+# the `IN` comparison is also the correlation, so after the pull-up it is the
+# only key. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na1(id INT) AS VALUES (1), (2), (NULL), (4);
+
+statement ok
+CREATE TABLE na2(id INT) AS VALUES (1), (NULL), (5);
+
+query I
+SELECT id FROM na1 WHERE id NOT IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) ORDER BY id;
+----
+2
+4
+NULL
+
+query IB
+SELECT id, id IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) AS m FROM na1 ORDER BY id;
+----
+1 true
+2 false
+4 false
+NULL false
+
+# A constant `IN` value can't be a join key, so the rule projects it as a
+# column of the left input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na_in(id INT, g INT) AS VALUES (1, 1), (NULL, 2);
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in WHERE na_in.g = o.g) ORDER BY g;
+----
+1
+
+query IB
+SELECT g, 3 IN (SELECT id FROM na_in WHERE na_in.g = o.g) AS m FROM (VALUES (1), (2)) AS o(g) ORDER BY g;
+----
+1 false
+2 NULL
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in) ORDER BY g;
+----
+
+statement ok
+DROP TABLE na1;
+
+statement ok
+DROP TABLE na2;
+
+statement ok
+DROP TABLE na_in;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE mo;
+
+statement ok
+DROP TABLE mi;
+
 # Inner joins whose condition reads a binding. Expected rows from DuckDB.
 
 statement ok
@@ -801,6 +1052,12 @@ query I
 SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
 ----
 2
+
+# An inner join in an `IN` subquery.
+query I
+SELECT o.id FROM lo o WHERE o.id IN (SELECT i.id FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+4
 
 # Two inner joins, the outer one with a conjunct that reads a binding.
 query I

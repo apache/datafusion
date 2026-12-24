@@ -6,12 +6,21 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchemaRef, NullEquality, Result};
-use datafusion_expr::logical_plan::{Projection, SubqueryAlias};
-use datafusion_expr::{
-    Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion_common::{Column, DFSchemaRef, NullEquality, Result, internal_err};
+use datafusion_expr::expr::BinaryExpr;
+use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::logical_plan::{Projection, SubqueryAlias};
+use datafusion_expr::utils::conjunction;
+use datafusion_expr::{
+    Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCteBuilder, Operator, binary_expr, lit,
+};
+
+use crate::decorrelate_predicate_subquery::key_may_be_null_in_scope;
+use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 
 use super::node::{DependentJoin, DependentJoinKind};
 use super::pull_up::{PulledUp, pull_up};
@@ -31,9 +40,10 @@ pub(super) fn remove_dependent_join(
     join: &DependentJoin,
     names: &Names,
 ) -> Result<Removal> {
-    let join_type = match join.kind {
+    let join_type = match &join.kind {
         DependentJoinKind::Semi => JoinType::LeftSemi,
         DependentJoinKind::Anti => JoinType::LeftAnti,
+        DependentJoinKind::Mark { .. } => JoinType::LeftMark,
         // DataFusion has no join that fails when a row of the left input finds
         // a second match. Until it has one, the rule accepts only a right input
         // that returns at most one row for each binding, for which a left join
@@ -47,9 +57,7 @@ pub(super) fn remove_dependent_join(
                 join.right.display()
             )));
         }
-        kind @ (DependentJoinKind::Inner
-        | DependentJoinKind::Left
-        | DependentJoinKind::Mark) => {
+        kind @ (DependentJoinKind::Inner | DependentJoinKind::Left) => {
             return Ok(Removal::Declined(format!(
                 "dependent joins of kind {kind} are not supported"
             )));
@@ -89,9 +97,7 @@ pub(super) fn remove_dependent_join(
         Arc::unwrap_or_clone(Arc::clone(&join.right)),
         &join.bindings,
     )? {
-        return Ok(Removal::Removed(join_on_pulled_up_predicates(
-            join, join_type, pulled_up, names,
-        )?));
+        return join_on_pulled_up_predicates(join, join_type, pulled_up, names);
     }
 
     if let Some(subquery) = find_correlated_subquery(&join.right)? {
@@ -130,27 +136,21 @@ pub(super) fn remove_dependent_join(
     };
 
     // Match each row of the left input with the results for its bindings.
-    // NULL equals NULL here: a row of D stands for one combination of binding
-    // values, including combinations that contain NULL.
     let right = AliasedRight::new(right, &names.next("right"))?;
-    let left_keys = bindings
+    let keys = bindings
         .iter()
-        .map(|(column, _)| column.clone())
-        .collect::<Vec<_>>();
-    let right_keys = bindings
-        .iter()
-        .map(|(_, name)| right.column(&Column::new_unqualified(name)))
+        .map(|(column, name)| {
+            Ok((
+                column.clone(),
+                right.column(&Column::new_unqualified(name))?,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
-    let joined = LogicalPlanBuilder::from(left.read())
-        .join_detailed(
-            right.plan.clone(),
-            join_type,
-            (left_keys, right_keys),
-            None,
-            NullEquality::NullEqualsNull,
-        )?
-        .build()?;
-    let joined = restore_schema(joined, join, &right)?;
+    let joined =
+        match join_inputs(left.read(), &right, join, join_type, keys, vec![], names)? {
+            Removal::Removed(joined) => joined,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
 
     let plan = domain_cte.build(joined)?.into();
     Ok(Removal::Removed(left.wrap(plan)?))
@@ -163,35 +163,195 @@ fn join_on_pulled_up_predicates(
     join_type: JoinType,
     pulled_up: PulledUp,
     names: &Names,
-) -> Result<LogicalPlan> {
+) -> Result<Removal> {
     let PulledUp { plan, predicates } = pulled_up;
-
-    // The predicates read columns of the right input as columns of `plan`,
-    // and the bindings as outer references to columns of the left input.
     let right = AliasedRight::new(plan, &names.next("right"))?;
-    let mut condition = vec![];
-    for predicate in predicates {
-        let predicate = predicate.transform_up(|expr| match expr {
-            Expr::Column(column) => {
-                Ok(Transformed::yes(Expr::Column(right.column(&column)?)))
-            }
-            Expr::OuterReferenceColumn(_, column) => {
-                Ok(Transformed::yes(Expr::Column(column)))
-            }
-            other => Ok(Transformed::no(other)),
-        })?;
-        condition.push(predicate.data);
-    }
-    // The builder refuses a semi or anti join without a condition, so an
-    // empty condition is `true`, as in `DecorrelatePredicateSubquery`.
-    if condition.is_empty() {
-        condition.push(lit(true));
+    join_inputs(
+        Arc::unwrap_or_clone(Arc::clone(&join.left)),
+        &right,
+        join,
+        join_type,
+        vec![],
+        predicates,
+        names,
+    )
+}
+
+/// Builds the join that replaces `join`, with the schema of `join`.
+///
+/// The join matches each row of `left` with the rows of `right` whose `keys`
+/// are equal, and for which the condition of `join` and the `predicates` are
+/// true. The condition and the predicates read the columns of `left` as outer
+/// references, and those of the right input as columns of the plan before
+/// the alias.
+///
+/// In `keys`, NULL equals NULL: a row of D stands for one combination of
+/// binding values, including combinations that contain NULL.
+///
+/// Declines if `join` needs a null-aware mark join and its `IN` comparison
+/// wouldn't become the first join key, which that join reads as the `IN`
+/// value.
+fn join_inputs(
+    left: LogicalPlan,
+    right: &AliasedRight,
+    join: &DependentJoin,
+    join_type: JoinType,
+    keys: Vec<(Column, Column)>,
+    predicates: Vec<Expr>,
+    names: &Names,
+) -> Result<Removal> {
+    // The comparison of `IN` needs a null-aware mark join only if its value or
+    // the subquery's column can be NULL for a row in the scope of an outer row,
+    // as in `DecorrelatePredicateSubquery`: `x IN (SELECT y FROM t WHERE y = x)`
+    // can't be UNKNOWN.
+    let in_comparison = match (&join.kind, &join.condition) {
+        (DependentJoinKind::Mark { .. }, Some(condition)) => {
+            let Expr::BinaryExpr(BinaryExpr {
+                left: value,
+                op: Operator::Eq,
+                right: subquery_column,
+            }) = condition
+            else {
+                return internal_err!(
+                    "the condition of a mark join is not `value = column`"
+                );
+            };
+            let value = strip_outer_reference(value.as_ref().clone());
+            let null_aware = key_may_be_null_in_scope(
+                value.nullable(join.left.schema())?,
+                &value,
+                true,
+                &predicates,
+            ) || key_may_be_null_in_scope(
+                subquery_column.nullable(&right.unaliased)?,
+                subquery_column,
+                false,
+                &predicates,
+            );
+            null_aware.then_some((value, subquery_column.as_ref().clone()))
+        }
+        _ => None,
+    };
+
+    let Some((value, subquery_column)) = in_comparison else {
+        let mut filter = join
+            .condition
+            .iter()
+            .cloned()
+            .chain(predicates)
+            .map(|expr| right.read_in(expr))
+            .collect::<Result<Vec<_>>>()?;
+        // The builder refuses a semi or anti join without a condition, so an
+        // empty condition is `true`, as in `DecorrelatePredicateSubquery`.
+        if keys.is_empty() && filter.is_empty() {
+            filter.push(lit(true));
+        }
+        // `ExtractEquijoinPredicate` moves the equalities of the filter to the
+        // keys only if the join compares keys with NULL equal to nothing.
+        let null_equality = if keys.is_empty() {
+            NullEquality::NullEqualsNothing
+        } else {
+            NullEquality::NullEqualsNull
+        };
+        let (left_keys, right_keys): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+        let joined = LogicalPlanBuilder::from(left)
+            .join_detailed(
+                right.plan.clone(),
+                join_type,
+                (left_keys, right_keys),
+                conjunction(filter),
+                null_equality,
+            )?
+            .build()?;
+        return Ok(Removal::Removed(restore_schema(joined, join, right)?));
+    };
+
+    // A null-aware mark join gives the three-valued result of the comparison.
+    // It reads its first key as the `IN` value and compares its other keys with
+    // NULL equal to nothing, so the keys of D go in the filter.
+    //
+    // A constant value can't be a join key, so it becomes a column of the left
+    // input, as in `DecorrelatePredicateSubquery`.
+    let (left, value) = if value.column_refs().is_empty() {
+        let name = names.next("value");
+        let projected = LogicalPlanBuilder::from(left)
+            .project(
+                join.left
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .map(Expr::Column)
+                    .chain([value.alias(&name)]),
+            )?
+            .build()?;
+        (projected, Expr::Column(Column::new_unqualified(name)))
+    } else {
+        (left, value)
+    };
+    let comparison = value.eq(Expr::Column(right.column(match &subquery_column {
+        Expr::Column(column) => column,
+        _ => return internal_err!("the subquery column of `IN` is not a column"),
+    })?));
+    let filter = std::iter::once(comparison.clone())
+        .chain(
+            predicates
+                .into_iter()
+                .map(|expr| right.read_in(expr))
+                .collect::<Result<Vec<_>>>()?,
+        )
+        .chain(keys.into_iter().map(|(left_key, right_key)| {
+            binary_expr(
+                Expr::Column(left_key),
+                Operator::IsNotDistinctFrom,
+                Expr::Column(right_key),
+            )
+        }))
+        .collect::<Vec<_>>();
+
+    // `ExtractEquijoinPredicate` takes the keys from the equalities of the
+    // filter in order, and leaves an equality over types it can't hash in the
+    // filter. If the comparison wouldn't be the first key, the join would read
+    // another key as the `IN` value.
+    let filter = conjunction(filter);
+    let (equijoin_keys, _) = split_eq_and_noneq_join_predicate(
+        filter.clone().unwrap_or_else(|| lit(true)),
+        left.schema(),
+        right.plan.schema(),
+    )?;
+    let Expr::BinaryExpr(BinaryExpr {
+        left: comparison_value,
+        right: comparison_column,
+        ..
+    }) = &comparison
+    else {
+        return internal_err!("the comparison of `IN` is not an equality");
+    };
+    if equijoin_keys.first()
+        != Some(&(
+            comparison_value.as_ref().clone(),
+            comparison_column.as_ref().clone(),
+        ))
+    {
+        return Ok(Removal::Declined(format!(
+            "the comparison {comparison} of the IN subquery doesn't become the first key of its null-aware join"
+        )));
     }
 
-    let joined = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
-        .join_on(right.plan.clone(), join_type, condition)?
+    let joined = LogicalPlanBuilder::from(left)
+        .join_detailed_with_options(
+            right.plan.clone(),
+            join_type,
+            (Vec::<Column>::new(), Vec::<Column>::new()),
+            filter,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?
         .build()?;
-    restore_schema(joined, join, &right)
+    let LogicalPlan::Join(joined) = joined else {
+        return internal_err!("the builder returned a plan that is not a join");
+    };
+    let joined = LogicalPlan::Join(joined.with_null_aware_value_keys(1));
+    Ok(Removal::Removed(restore_schema(joined, join, right)?))
 }
 
 /// The right input of the join that replaces a dependent join, under an alias
@@ -202,6 +362,7 @@ fn join_on_pulled_up_predicates(
 /// of the aliased plan is found by its position in the plan before the alias.
 struct AliasedRight {
     plan: LogicalPlan,
+    alias: String,
     unaliased: DFSchemaRef,
 }
 
@@ -209,7 +370,11 @@ impl AliasedRight {
     fn new(plan: LogicalPlan, alias: &str) -> Result<Self> {
         let unaliased = Arc::clone(plan.schema());
         let plan = LogicalPlanBuilder::from(plan).alias(alias)?.build()?;
-        Ok(Self { plan, unaliased })
+        Ok(Self {
+            plan,
+            alias: alias.to_string(),
+            unaliased,
+        })
     }
 
     /// Returns the column of the aliased plan that is `column` of the plan
@@ -217,6 +382,22 @@ impl AliasedRight {
     fn column(&self, column: &Column) -> Result<Column> {
         let index = self.unaliased.index_of_column(column)?;
         Ok(Column::from(self.plan.schema().qualified_field(index)))
+    }
+
+    /// Rewrites `expr`, which reads the columns of the left input as outer
+    /// references and those of the plan before the alias as columns, to read
+    /// both as columns of the join.
+    fn read_in(&self, expr: Expr) -> Result<Expr> {
+        expr.transform_up(|expr| match expr {
+            Expr::Column(column) => {
+                Ok(Transformed::yes(Expr::Column(self.column(&column)?)))
+            }
+            Expr::OuterReferenceColumn(_, column) => {
+                Ok(Transformed::yes(Expr::Column(column)))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .data()
     }
 }
 
@@ -230,23 +411,31 @@ fn restore_schema(
     join: &DependentJoin,
     right: &AliasedRight,
 ) -> Result<LogicalPlan> {
-    match join.kind {
+    let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
+    let right_columns = match &join.kind {
         DependentJoinKind::Semi | DependentJoinKind::Anti => return Ok(joined),
+        // `LeftMark` names its column `mark` and qualifies it with the alias
+        // of the right input.
+        DependentJoinKind::Mark { column } => {
+            vec![
+                Expr::Column(Column::new(Some(right.alias.as_str()), "mark"))
+                    .alias(column),
+            ]
+        }
         DependentJoinKind::Inner
         | DependentJoinKind::Left
-        | DependentJoinKind::Mark
-        | DependentJoinKind::Single => {}
-    }
-    let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
-    let right_columns = join
-        .right
-        .schema()
-        .iter()
-        .map(|(qualifier, field)| {
-            let column = right.column(&Column::from((qualifier, field)))?;
-            Ok(Expr::Column(column).alias_qualified(qualifier.cloned(), field.name()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        | DependentJoinKind::Single => {
+            join.right
+                .schema()
+                .iter()
+                .map(|(qualifier, field)| {
+                    let column = right.column(&Column::from((qualifier, field)))?;
+                    Ok(Expr::Column(column)
+                        .alias_qualified(qualifier.cloned(), field.name()))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
     LogicalPlanBuilder::from(joined)
         .project(left_columns.chain(right_columns))?
         .build()

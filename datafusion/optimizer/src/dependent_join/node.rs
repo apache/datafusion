@@ -9,8 +9,11 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
+use arrow::datatypes::{DataType, Field};
 use datafusion_common::{
-    Column, DFSchemaRef, Result, assert_eq_or_internal_err, internal_err,
+    Column, DFSchema, DFSchemaRef, Result, assert_eq_or_internal_err, internal_err,
 };
 use datafusion_expr::logical_plan::builder::build_join_schema;
 use datafusion_expr::{
@@ -19,34 +22,51 @@ use datafusion_expr::{
 
 /// How a [`DependentJoin`] combines each row of its left input with the rows
 /// its right input returns for that row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 #[expect(
     dead_code,
-    reason = "the spike creates inner, left and mark joins in later steps"
+    reason = "the spike creates inner and left joins in later steps"
 )]
 pub(crate) enum DependentJoinKind {
     Inner,
     Left,
     Semi,
     Anti,
-    Mark,
+    /// Adds a Boolean column with the given name to each row of the left
+    /// input. Without a condition, the column is TRUE if the right input
+    /// returns a row and FALSE otherwise. With a condition, the column follows
+    /// SQL three-valued logic, as `IN` does: TRUE if the condition is TRUE for
+    /// a row of the right input, otherwise NULL if it is NULL for a row, and
+    /// FALSE otherwise.
+    Mark {
+        column: String,
+    },
     Single,
 }
 
 impl DependentJoinKind {
-    /// The join type whose output schema is the output schema of this kind.
-    fn join_type_for_schema(self) -> JoinType {
-        match self {
+    /// The output schema of a dependent join of this kind.
+    fn schema(&self, left: &DFSchema, right: &DFSchema) -> Result<DFSchema> {
+        let join_type = match self {
             Self::Inner => JoinType::Inner,
             Self::Left => JoinType::Left,
             Self::Semi => JoinType::LeftSemi,
             Self::Anti => JoinType::LeftAnti,
-            Self::Mark => JoinType::LeftMark,
+            // The join type `LeftMark` names its column `mark`, which two mark
+            // joins over the same table would both add.
+            Self::Mark { column } => {
+                let mark = Field::new(column, DataType::Boolean, true);
+                return left.join(&DFSchema::from_unqualified_fields(
+                    vec![mark].into(),
+                    HashMap::new(),
+                )?);
+            }
             // A single join adds the one column of its right input, which is
             // NULL for a row of the left input without a match, as in a left
             // join.
             Self::Single => JoinType::Left,
-        }
+        };
+        build_join_schema(left, right, &join_type)
     }
 }
 
@@ -57,7 +77,7 @@ impl fmt::Display for DependentJoinKind {
             Self::Left => "left",
             Self::Semi => "semi",
             Self::Anti => "anti",
-            Self::Mark => "mark",
+            Self::Mark { .. } => "mark",
             Self::Single => "single",
         };
         f.write_str(name)
@@ -78,7 +98,8 @@ pub(crate) struct DependentJoin {
     /// The columns of `left` that `right` reads as outer references.
     pub(crate) bindings: Vec<Column>,
     /// The join condition. It reads the columns of `left` as outer
-    /// references and those of `right` as columns.
+    /// references and those of `right` as columns. For `IN`, it is
+    /// `probe = value`, where `value` is the subquery's column.
     pub(crate) condition: Option<Expr>,
     /// A predicate on `left`: `right` must be evaluated only for the rows of
     /// `left` for which it is true.
@@ -95,11 +116,7 @@ impl DependentJoin {
         condition: Option<Expr>,
         guard: Option<Expr>,
     ) -> Result<Self> {
-        let schema = build_join_schema(
-            left.schema(),
-            right.schema(),
-            &kind.join_type_for_schema(),
-        )?;
+        let schema = kind.schema(left.schema(), right.schema())?;
         Ok(Self {
             left,
             right,
@@ -240,7 +257,7 @@ impl UserDefinedLogicalNodeCore for DependentJoin {
         Self::try_new(
             Arc::new(left),
             Arc::new(right),
-            self.kind,
+            self.kind.clone(),
             bindings,
             condition,
             guard,

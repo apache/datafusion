@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result, internal_err};
-use datafusion_expr::expr::{Case, Exists};
+use datafusion_common::{Column, DFSchema, Result, internal_err};
+use datafusion_expr::expr::{Case, Exists, InSubquery};
 use datafusion_expr::logical_plan::{Projection, Subquery};
 use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
-use datafusion_expr::{Expr, Filter, LogicalPlan, LogicalPlanBuilder};
+use datafusion_expr::{Expr, Filter, LogicalPlan, LogicalPlanBuilder, not};
 
 use super::Names;
 use super::node::{DependentJoin, DependentJoinKind};
@@ -29,25 +29,26 @@ pub(super) fn create_dependent_joins(
     }
 }
 
-/// Replaces each `EXISTS` and `NOT EXISTS` conjunct of a filter with a dependent
-/// join of kind semi or anti, and each correlated scalar subquery with a
-/// dependent join of kind single.
+/// Replaces the subqueries of a filter with dependent joins below it.
+///
+/// An `EXISTS`, `NOT EXISTS` or `IN` conjunct becomes a dependent join of kind
+/// semi or anti. A NULL `IN` result drops the row as FALSE does, so a semi
+/// join with the `IN` comparison as its condition returns the same rows.
+/// `NOT IN` doesn't have that property, so it stays in the filter above, like
+/// each other conjunct that contains a subquery: its subqueries become
+/// dependent joins of kind single or mark, and the conjunct reads their
+/// columns.
 ///
 /// The conjuncts without a subquery go below the dependent joins, so that they
-/// filter the left input. Each semi, anti or single join keeps or drops a row
-/// of its left input on its own, so the order gives the same rows. A
-/// comma-separated `FROM` is a cross join below the filter until
-/// `push_down_filter` turns it into joins, and the left input must contain the
-/// join conditions for that. The conjuncts that read the result of a scalar
-/// subquery stay in a filter above the dependent joins.
+/// filter the left input. Each dependent join keeps or drops a row of its left
+/// input on its own, so the order gives the same rows. A comma-separated
+/// `FROM` is a cross join below the filter until `push_down_filter` turns it
+/// into joins, and the left input must contain the join conditions for that.
 fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<LogicalPlan>> {
-    let has_supported_subquery =
-        split_conjunction(&filter.predicate)
-            .into_iter()
-            .any(|expr| {
-                matches!(expr, Expr::Exists(_)) || has_correlated_scalar_subquery(expr)
-            });
-    if !has_supported_subquery {
+    if !split_conjunction(&filter.predicate)
+        .into_iter()
+        .any(has_supported_subquery)
+    {
         return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     }
 
@@ -55,21 +56,38 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
         predicate, input, ..
     } = filter;
     let input_schema = Arc::clone(input.schema());
-    let mut exists = vec![];
+    let mut semi_joins = vec![];
     let mut below = vec![];
     let mut above = vec![];
-    let mut scalars = vec![];
+    let mut extracted = vec![];
     for conjunct in split_conjunction_owned(predicate) {
-        if matches!(conjunct, Expr::Exists(_)) {
-            exists.push(conjunct);
-            continue;
-        }
-        let (conjunct, found) = extract_scalar_subqueries(conjunct, names)?;
-        if found.is_empty() {
-            below.push(conjunct);
-        } else {
-            above.push(conjunct);
-            scalars.extend(found);
+        match conjunct {
+            Expr::Exists(Exists { subquery, negated }) => {
+                let kind = if negated {
+                    DependentJoinKind::Anti
+                } else {
+                    DependentJoinKind::Semi
+                };
+                semi_joins.push((subquery, kind, None));
+            }
+            Expr::InSubquery(InSubquery {
+                expr,
+                subquery,
+                negated: false,
+            }) if in_condition(&expr, &subquery, &input_schema).is_some() => {
+                let condition = in_condition(&expr, &subquery, &input_schema);
+                semi_joins.push((subquery, DependentJoinKind::Semi, condition));
+            }
+            conjunct => {
+                let (conjunct, found) =
+                    extract_subqueries(conjunct, &input_schema, names)?;
+                if found.is_empty() {
+                    below.push(conjunct);
+                } else {
+                    above.push(conjunct);
+                    extracted.extend(found);
+                }
+            }
         }
     }
 
@@ -77,33 +95,25 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
         Some(predicate) => LogicalPlan::Filter(Filter::try_new(predicate, input)?),
         None => Arc::unwrap_or_clone(input),
     };
-    for expr in exists {
-        let Expr::Exists(Exists { subquery, negated }) = expr else {
-            return internal_err!("expected an EXISTS conjunct, got {expr}");
-        };
-        let kind = if negated {
-            DependentJoinKind::Anti
-        } else {
-            DependentJoinKind::Semi
-        };
+    for (subquery, kind, condition) in semi_joins {
         let bindings = bindings_of(&subquery)?;
         input = DependentJoin::try_new(
             Arc::new(input),
             subquery.subquery,
             kind,
             bindings,
-            None,
+            condition,
             None,
         )?
         .into_plan();
     }
-    if scalars.is_empty() {
+    if extracted.is_empty() {
         return Ok(Transformed::yes(input));
     }
 
-    // The single joins add a column for each scalar subquery, which the
+    // The single and mark joins add a column for each subquery, which the
     // filter's output must not have.
-    let input = add_single_joins(input, scalars)?;
+    let input = add_dependent_joins(input, extracted)?;
     let filtered = match conjunction(above) {
         Some(predicate) => {
             LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(input))?)
@@ -116,13 +126,13 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
     Ok(Transformed::yes(plan))
 }
 
-/// Replaces each correlated scalar subquery of a projection with a dependent
-/// join of kind single below it.
+/// Replaces the subqueries of a projection with dependent joins of kind single
+/// or mark below it.
 fn create_for_projection(
     projection: Projection,
     names: &Names,
 ) -> Result<Transformed<LogicalPlan>> {
-    if !projection.expr.iter().any(has_correlated_scalar_subquery) {
+    if !projection.expr.iter().any(has_supported_subquery) {
         return Ok(Transformed::no(LogicalPlan::Projection(projection)));
     }
 
@@ -132,10 +142,10 @@ fn create_for_projection(
         schema,
         ..
     } = projection;
-    let mut scalars = vec![];
+    let mut extracted = vec![];
     let mut new_expr = Vec::with_capacity(expr.len());
     for (expr, (qualifier, field)) in expr.into_iter().zip(schema.iter()) {
-        let (expr, found) = extract_scalar_subqueries(expr, names)?;
+        let (expr, found) = extract_subqueries(expr, input.schema(), names)?;
         if found.is_empty() {
             new_expr.push(expr);
         } else {
@@ -144,41 +154,40 @@ fn create_for_projection(
                 expr.unalias()
                     .alias_qualified(qualifier.cloned(), field.name()),
             );
-            scalars.extend(found);
+            extracted.extend(found);
         }
     }
-    let input = add_single_joins(Arc::unwrap_or_clone(input), scalars)?;
+    let input = add_dependent_joins(Arc::unwrap_or_clone(input), extracted)?;
     let projection = Projection::try_new(new_expr, Arc::new(input))?;
     Ok(Transformed::yes(LogicalPlan::Projection(projection)))
 }
 
-/// Returns true if `expr` has a correlated scalar subquery that the rule
-/// replaces.
+/// Returns true if `expr` contains a subquery that the rule tries to replace:
+/// an `EXISTS` or `IN` subquery, or a correlated scalar subquery.
 ///
 /// A `CASE` evaluates its operand and its first condition for every row, and
 /// its other parts only for some rows. A dependent join below the operator
 /// would evaluate a subquery in those other parts for every row, and could
 /// raise an error that the query doesn't raise, so those subqueries stay in
 /// the plan.
-fn has_correlated_scalar_subquery(expr: &Expr) -> bool {
+fn has_supported_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Case(Case {
             expr: operand,
             when_then_expr,
             ..
         }) => {
-            operand
-                .as_deref()
-                .is_some_and(has_correlated_scalar_subquery)
+            operand.as_deref().is_some_and(has_supported_subquery)
                 || when_then_expr
                     .first()
-                    .is_some_and(|(when, _)| has_correlated_scalar_subquery(when))
+                    .is_some_and(|(when, _)| has_supported_subquery(when))
         }
+        Expr::Exists(_) | Expr::InSubquery(_) => true,
         Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
         _ => {
             let mut found = false;
             let _ = expr.apply_children(|child| {
-                found = has_correlated_scalar_subquery(child);
+                found = has_supported_subquery(child);
                 Ok(if found {
                     TreeNodeRecursion::Stop
                 } else {
@@ -190,22 +199,36 @@ fn has_correlated_scalar_subquery(expr: &Expr) -> bool {
     }
 }
 
-/// Replaces each correlated scalar subquery in `expr` that
-/// [`has_correlated_scalar_subquery`] counts with a column with a fresh name,
-/// and returns the subqueries with the names of their columns.
-fn extract_scalar_subqueries(
+/// A subquery that [`extract_subqueries`] replaced with a column, and the name
+/// of that column.
+enum Extracted {
+    /// A correlated scalar subquery, replaced by its value.
+    Scalar(Subquery, String),
+    /// An `EXISTS` or `IN` subquery, replaced by the column of a mark join,
+    /// with the `IN` comparison as the join's condition.
+    Mark(Subquery, Option<Expr>, String),
+}
+
+/// Replaces each `EXISTS` and `IN` subquery and each correlated scalar
+/// subquery in `expr`, an expression over `input_schema`, with a column with a
+/// fresh name.
+///
+/// An `IN` subquery stays if [`in_condition`] can't build its comparison.
+fn extract_subqueries(
     expr: Expr,
+    input_schema: &DFSchema,
     names: &Names,
-) -> Result<(Expr, Vec<(Subquery, String)>)> {
+) -> Result<(Expr, Vec<Extracted>)> {
     let mut found = vec![];
-    let expr = extract_scalar_subqueries_into(expr, names, &mut found)?;
+    let expr = extract_subqueries_into(expr, input_schema, names, &mut found)?;
     Ok((expr, found))
 }
 
-fn extract_scalar_subqueries_into(
+fn extract_subqueries_into(
     expr: Expr,
+    input_schema: &DFSchema,
     names: &Names,
-    found: &mut Vec<(Subquery, String)>,
+    found: &mut Vec<Extracted>,
 ) -> Result<Expr> {
     if let Expr::Case(Case {
         expr: operand,
@@ -214,13 +237,13 @@ fn extract_scalar_subqueries_into(
     }) = expr
     {
         let operand = operand
-            .map(|operand| extract_scalar_subqueries_into(*operand, names, found))
+            .map(|operand| extract_subqueries_into(*operand, input_schema, names, found))
             .transpose()?
             .map(Box::new);
         let mut when_then = when_then_expr.into_iter();
         let first = match when_then.next() {
             Some((when, then)) => Some((
-                Box::new(extract_scalar_subqueries_into(*when, names, found)?),
+                Box::new(extract_subqueries_into(*when, input_schema, names, found)?),
                 then,
             )),
             None => None,
@@ -233,39 +256,134 @@ fn extract_scalar_subqueries_into(
     }
     let expr = expr
         .map_children(|child| {
-            extract_scalar_subqueries_into(child, names, found).map(Transformed::yes)
+            extract_subqueries_into(child, input_schema, names, found)
+                .map(Transformed::yes)
         })?
         .data;
-    match expr {
+    let (replacement, negated) = match expr {
         Expr::ScalarSubquery(subquery) if !subquery.outer_ref_columns.is_empty() => {
             let name = names.next("scalar");
-            found.push((subquery, name.clone()));
-            Ok(Expr::Column(Column::new_unqualified(name)))
+            found.push(Extracted::Scalar(subquery, name.clone()));
+            (name, false)
         }
-        other => Ok(other),
-    }
+        Expr::Exists(Exists { subquery, negated }) => {
+            let name = names.next("mark");
+            found.push(Extracted::Mark(subquery, None, name.clone()));
+            (name, negated)
+        }
+        Expr::InSubquery(InSubquery {
+            expr,
+            subquery,
+            negated,
+        }) => match in_condition(&expr, &subquery, input_schema) {
+            Some(condition) => {
+                let name = names.next("mark");
+                found.push(Extracted::Mark(subquery, Some(condition), name.clone()));
+                (name, negated)
+            }
+            None => {
+                return Ok(Expr::InSubquery(InSubquery {
+                    expr,
+                    subquery,
+                    negated,
+                }));
+            }
+        },
+        other => return Ok(other),
+    };
+    let column = Expr::Column(Column::new_unqualified(replacement));
+    Ok(if negated { not(column) } else { column })
 }
 
-/// Adds a dependent join of kind single above `input` for each scalar
-/// subquery. The right input of each returns the subquery's value in a column
-/// with the given name.
-fn add_single_joins(
+/// Returns the condition of the dependent join that replaces `probe IN
+/// (subquery)`: `probe = value`, where `value` is the subquery's column. The
+/// condition reads the columns of the left input as outer references, as the
+/// predicates of the right input do.
+///
+/// Returns `None` if the subquery returns more than one column, or if `probe`
+/// reads anything but columns of `input_schema`, the left input's schema.
+fn in_condition(
+    probe: &Expr,
+    subquery: &Subquery,
+    input_schema: &DFSchema,
+) -> Option<Expr> {
+    let [_] = subquery.subquery.schema().fields().as_ref() else {
+        return None;
+    };
+    // Unlike `has_supported_subquery`, this also finds the subqueries inside a
+    // `CASE`, which would stay in the condition of the join.
+    let has_subquery = probe
+        .exists(|expr| {
+            Ok(match expr {
+                Expr::Exists(_) | Expr::InSubquery(_) => true,
+                Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
+                _ => false,
+            })
+        })
+        .unwrap_or(false);
+    if has_subquery
+        || probe
+            .column_refs()
+            .iter()
+            .any(|column| !input_schema.has_column(column))
+    {
+        return None;
+    }
+    let probe = probe
+        .clone()
+        .transform_up(|expr| match expr {
+            Expr::Column(column) => {
+                let (_, field) = input_schema.qualified_field_from_column(&column)?;
+                Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                    Arc::clone(field),
+                    column,
+                )))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .ok()?
+        .data;
+    let value = Expr::Column(Column::from(subquery.subquery.schema().qualified_field(0)));
+    Some(probe.eq(value))
+}
+
+/// Adds a dependent join above `input` for each extracted subquery: of kind
+/// single, whose right input returns the subquery's value in a column with
+/// the given name, or of kind mark, with a mark column with the given name.
+fn add_dependent_joins(
     mut input: LogicalPlan,
-    scalars: Vec<(Subquery, String)>,
+    extracted: Vec<Extracted>,
 ) -> Result<LogicalPlan> {
-    for (subquery, name) in scalars {
+    for extracted in extracted {
+        let (subquery, right, kind, condition) = match extracted {
+            Extracted::Scalar(subquery, name) => {
+                let value = Expr::Column(Column::from(
+                    subquery.subquery.schema().qualified_field(0),
+                ));
+                let right = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(
+                    &subquery.subquery,
+                )))
+                .project([value.alias(name)])?
+                .build()?;
+                (subquery, Arc::new(right), DependentJoinKind::Single, None)
+            }
+            Extracted::Mark(subquery, condition, column) => {
+                let right = Arc::clone(&subquery.subquery);
+                (
+                    subquery,
+                    right,
+                    DependentJoinKind::Mark { column },
+                    condition,
+                )
+            }
+        };
         let bindings = bindings_of(&subquery)?;
-        let value =
-            Expr::Column(Column::from(subquery.subquery.schema().qualified_field(0)));
-        let right = LogicalPlanBuilder::from(Arc::unwrap_or_clone(subquery.subquery))
-            .project([value.alias(name)])?
-            .build()?;
         input = DependentJoin::try_new(
             Arc::new(input),
-            Arc::new(right),
-            DependentJoinKind::Single,
+            right,
+            kind,
             bindings,
-            None,
+            condition,
             None,
         )?
         .into_plan();
