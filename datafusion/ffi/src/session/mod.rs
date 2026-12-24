@@ -60,6 +60,7 @@ use tokio::runtime::Handle;
 
 use crate::arrow_wrappers::WrappedSchema;
 use crate::catalog_provider_list::FFI_CatalogProviderList;
+use crate::config::extension_options::FFI_ExtensionOptions;
 use crate::execution::FFI_TaskContext;
 use crate::execution_plan::FFI_ExecutionPlan;
 use crate::physical_expr::FFI_PhysicalExpr;
@@ -664,6 +665,9 @@ fn table_options_from_rhashmap(options: SVec<(SString, SString)>) -> TableOption
         .collect();
     if !extension_options.is_empty() {
         table_options
+            .extensions
+            .insert(FFI_ExtensionOptions::default());
+        table_options
             .alter_with_string_hash_map(&extension_options)
             .unwrap_or_else(|err| log::warn!("Error parsing table options: {err}"));
     }
@@ -867,6 +871,31 @@ mod tests {
     ) -> SVec<FFI_PhysicalOptimizerRule> {
         PHYSICAL_OPTIMIZER_CALLS.fetch_add(1, Ordering::Relaxed);
         unsafe { physical_optimizers_fn_wrapper(session) }
+    }
+
+    datafusion_common::extensions_options! {
+        struct TableExtension {
+            batch_limit: usize, default = 1
+        }
+    }
+
+    impl datafusion_common::config::ConfigExtension for TableExtension {
+        const PREFIX: &'static str = "table_ext";
+    }
+
+    #[test]
+    fn table_options_extension_crosses_the_boundary() {
+        use crate::config::ExtensionOptionsFFIProvider;
+
+        let mut options = TableOptions::default();
+        options.extensions.insert(TableExtension { batch_limit: 7 });
+
+        let foreign = table_options_from_rhashmap(table_options_to_rhash(options));
+
+        let returned: TableExtension = foreign
+            .local_or_ffi_extension()
+            .expect("foreign table options have the extension");
+        assert_eq!(returned.batch_limit, 7);
     }
 
     #[test]
