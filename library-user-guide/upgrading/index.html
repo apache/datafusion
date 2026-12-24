@@ -542,6 +542,14 @@ when it wraps another pool. A pool that wraps another should forward it:</p>
 </pre></div>
 </div>
 </section>
+<section id="windowaggexec-reserves-memory">
+<h3><code class="docutils literal notranslate"><span class="pre">WindowAggExec</span></code> reserves memory<a class="headerlink" href="#windowaggexec-reserves-memory" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">WindowAggExec</span></code> now reserves the memory of the rows it buffers, their
+concatenation and the window results (<a class="reference external" href="https://github.com/apache/datafusion/pull/27868">#27868</a>). It cannot spill, so with a
+memory limit, a window query that needs more than the limit now fails with
+<code class="docutils literal notranslate"><span class="pre">ResourcesExhausted</span></code>. The results of each <code class="docutils literal notranslate"><span class="pre">PARTITION</span> <span class="pre">BY</span></code> partition, before they
+are concatenated, are not reserved yet.</p>
+</section>
 <section id="removed-temporary-aggregation-migration-flag">
 <h3>Removed temporary aggregation migration flag<a class="headerlink" href="#removed-temporary-aggregation-migration-flag" title="Link to this heading">#</a></h3>
 <p>The <code class="docutils literal notranslate"><span class="pre">datafusion.execution.enable_migration_aggregate</span></code> flag and the old
@@ -1154,6 +1162,7 @@ builder. Read the existing functions from the <code class="docutils literal notr
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#stateful-function-serialization-moved-to-decoder-registries">Stateful function serialization moved to decoder registries</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option">Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#custom-memorypools-should-override-memorypool-transfer">Custom <code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code>s should override <code class="docutils literal notranslate"><span class="pre">MemoryPool::transfer</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#windowaggexec-reserves-memory"><code class="docutils literal notranslate"><span class="pre">WindowAggExec</span></code> reserves memory</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata"><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#range-partitioning-accepts-equal-split-points">Range partitioning accepts equal split points</a></li>
