@@ -1156,6 +1156,118 @@ DROP TABLE lo;
 statement ok
 DROP TABLE li;
 
+# Windows. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The window numbers the rows of each binding separately.
+query II
+SELECT o.id, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.k = o.k)) AS n FROM lo o ORDER BY o.id;
+----
+1 3
+2 1
+3 NULL
+4 NULL
+
+# A filter on a window's result.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT i.v, rank() OVER (ORDER BY i.v DESC) AS r FROM li i WHERE i.k = o.k) WHERE r = 1 AND v > 25) ORDER BY o.id;
+----
+1
+2
+
+# A window with a partitioning of its own, and a binding compared with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, (SELECT max(s) FROM (SELECT sum(i.v) OVER (PARTITION BY i.v > 15 ORDER BY i.id) AS s FROM li i WHERE i.k IS NOT DISTINCT FROM o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 50
+2 40
+3 NULL
+4 110
+
+# A window over all rows of a binding.
+query II
+SELECT o.id, (SELECT sum(c) FROM (SELECT count(*) OVER () AS c FROM li i WHERE i.k = o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 9
+2 1
+3 NULL
+4 NULL
+
+query TT
+EXPLAIN SELECT o.id, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.k = o.k)) AS n FROM lo o ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id, __dj_scalar_1 AS n
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: o.k AS __dj_binding_2
+06)----------SubqueryAlias: o
+07)------------TableScan: lo projection=[k]
+08)------Projection: o.id, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: o.k = __dj_right_7.__dj_binding_2
+10)----------SubqueryAlias: o
+11)------------TableScan: lo projection=[id, k]
+12)----------SubqueryAlias: __dj_right_7
+13)------------Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN UInt64(NULL) ELSE __dj_grouped_5.max(rn) END AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+14)--------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+15)----------------SubqueryAlias: __dj_domain_scan_4
+16)------------------MaterializedCteScan: name=__dj_domain_3
+17)----------------SubqueryAlias: __dj_grouped_5
+18)------------------Projection: __dj_binding_2, max(rn) AS max(rn), Boolean(true) AS __dj_present_6
+19)--------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(rn)]]
+20)----------------------Projection: row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, __dj_binding_2
+21)------------------------WindowAggr: windowExpr=[[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+22)--------------------------Projection: i.id, __dj_binding_2
+23)----------------------------Inner Join: i.k = __dj_binding_2
+24)------------------------------SubqueryAlias: i
+25)--------------------------------TableScan: li projection=[id, k]
+26)------------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __dj_scalar_1@1 as n]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MaterializedCteExec: name=__dj_domain_3
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, k@1)], projection=[id@2, __dj_scalar_1@0], NullsEqual: true
+10)--------CoalescePartitionsExec
+11)----------ProjectionExec: expr=[CASE WHEN __dj_present_6@0 IS NULL THEN NULL ELSE max(rn)@1 END as __dj_scalar_1, __dj_binding_2@2 as __dj_binding_2]
+12)------------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_present_6@3, max(rn)@2, __dj_binding_2@0], NullsEqual: true
+13)--------------CoalescePartitionsExec
+14)----------------MaterializedCteScanExec: name=__dj_domain_3
+15)--------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, max(rn)@1 as max(rn), true as __dj_present_6]
+16)----------------AggregateExec: mode=SinglePartitioned, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[max(rn)], group_clustering_mode=Full
+17)------------------ProjectionExec: expr=[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn, __dj_binding_2@1 as __dj_binding_2]
+18)--------------------BoundedWindowAggExec: wdw=[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+19)----------------------SortExec: expr=[__dj_binding_2@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[true]
+20)------------------------RepartitionExec: partitioning=Hash([__dj_binding_2@1], 4), input_partitions=1
+21)--------------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@1)], projection=[id@1, __dj_binding_2@0]
+22)----------------------------CoalescePartitionsExec
+23)------------------------------MaterializedCteScanExec: name=__dj_domain_3
+24)----------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+25)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
 # Inner joins whose condition reads a binding. Expected rows from DuckDB.
 
 statement ok

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
 use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
-use datafusion_expr::logical_plan::{FetchType, Limit, SkipType, Sort};
+use datafusion_expr::logical_plan::{FetchType, Limit, SkipType, Sort, Window};
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
@@ -57,6 +57,7 @@ impl Domain<'_> {
             LogicalPlan::Aggregate(aggregate) => self.push_through_aggregate(aggregate),
             LogicalPlan::Limit(limit) => self.push_through_limit(limit),
             LogicalPlan::Sort(sort) => self.push_through_sort(sort),
+            LogicalPlan::Window(window) => self.push_through_window(window),
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -228,6 +229,55 @@ impl Domain<'_> {
             .project(columns)?
             .build()?;
         Ok(Removal::Removed(plan))
+    }
+
+    /// Partitions each window by the columns of $D$ as well, so that it
+    /// computes its partitions for each binding separately.
+    fn push_through_window(&self, window: Window) -> Result<Removal> {
+        let Window {
+            input,
+            window_expr,
+            schema,
+        } = window;
+        let input_width = input.schema().fields().len();
+        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+            Removal::Removed(input) => input,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let window_expr = window_expr
+            .into_iter()
+            .map(|expr| {
+                let expr = self.replace_outer_references(expr)?;
+                expr.transform_up(|expr| match expr {
+                    Expr::WindowFunction(mut function) => {
+                        function.params.partition_by.extend(self.columns());
+                        Ok(Transformed::yes(Expr::WindowFunction(function)))
+                    }
+                    other => Ok(Transformed::no(other)),
+                })
+                .map(|transformed| transformed.data)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let windowed =
+            LogicalPlan::Window(Window::try_new(window_expr, Arc::new(input))?);
+
+        // The window returns the columns of its input, those of D among them,
+        // then the window functions, whose names change when they read
+        // bindings. Return the columns of the original window, under their
+        // original names, followed by those of D.
+        let windowed_schema = Arc::clone(windowed.schema());
+        let original_positions = (0..input_width)
+            .chain(input_width + self.bindings.len()..windowed_schema.fields().len());
+        let expr = original_positions
+            .zip(schema.iter())
+            .map(|(position, (qualifier, field))| {
+                Expr::Column(Column::from(windowed_schema.qualified_field(position)))
+                    .alias_qualified(qualifier.cloned(), field.name())
+            })
+            .chain(self.columns())
+            .collect::<Vec<_>>();
+        let projection = Projection::try_new(expr, Arc::new(windowed))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
 
     /// Groups by the columns of $D$ as well, so that the aggregate computes its
