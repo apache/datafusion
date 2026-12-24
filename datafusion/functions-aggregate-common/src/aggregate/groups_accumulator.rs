@@ -421,15 +421,9 @@ impl GroupsAccumulatorAdapter {
         offsets.clear();
         offsets.push(0);
 
-        let mut offset_so_far = 0;
         for &group_index in groups_with_rows.iter() {
-            let indices = &mut states[group_index].indices;
-            batch_indices.extend_from_slice(indices);
-            offset_so_far += indices.len();
-            offsets.push(offset_so_far);
-            // The rows are in batch_indices now, so the group is left empty
-            // for the next batch even if this one fails below.
-            indices.clear();
+            batch_indices.append(&mut states[group_index].indices);
+            offsets.push(batch_indices.len());
         }
 
         // Move the buffer into an array without a copy, for the take kernels.
