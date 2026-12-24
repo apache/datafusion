@@ -2153,8 +2153,9 @@ config_namespace! {
         pub null: String, default = "".into()
         /// Date format for date arrays
         pub date_format: Option<String>, default = Some("%Y-%m-%d".to_string())
-        /// Format for DateTime arrays
-        pub datetime_format: Option<String>, default = Some("%Y-%m-%dT%H:%M:%S%.f".to_string())
+        /// Chrono format for Arrow Date64 output. For example, `%F` is valid
+        /// while `%z` is incompatible with timezone-naive values.
+        pub datetime_format: Option<DateTimeFormat>, default = Some(DateTimeFormat("%Y-%m-%dT%H:%M:%S%.f".to_string()))
         /// Timestamp format for timestamp arrays
         pub timestamp_format: Option<String>, default = Some("%Y-%m-%dT%H:%M:%S%.f".to_string())
         /// Timestamp format for timestamp with timezone arrays. When `None`, ISO 8601 format is used.
@@ -2167,13 +2168,98 @@ config_namespace! {
         pub types_info: bool, default = false
     }
 }
+/// A validated Chrono format string for Arrow Date64 output.
+///
+/// Construct a value by parsing a string. Parsing fails if the string contains
+/// invalid Chrono directives or directives incompatible with a timezone-naive
+/// datetime.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DateTimeFormat(String);
+
+impl std::ops::Deref for DateTimeFormat {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromStr for DateTimeFormat {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        validate_datetime_format(s)?;
+        Ok(DateTimeFormat(s.to_owned()))
+    }
+}
+
+impl Display for DateTimeFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let DateTimeFormat(x) = self;
+        write!(f, "{x}")
+    }
+}
+
+impl ConfigField for Option<DateTimeFormat> {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        match self {
+            Some(time_zone) => v.some(key, time_zone, description),
+            None => v.none(key, description),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        if !key.is_empty() {
+            return _config_err!(
+                "Config field is a scalar Option<DateTimeFormat> and does not have nested field \"{}\"",
+                key
+            );
+        }
+
+        *self = Some(DateTimeFormat::from_str(value)?);
+        Ok(())
+    }
+
+    fn reset(&mut self, key: &str) -> Result<()> {
+        if key.is_empty() {
+            *self = None;
+            Ok(())
+        } else {
+            _config_err!(
+                "Config field is a scalar Option<DateTimeFormat> and does not have nested field \"{}\"",
+                key
+            )
+        }
+    }
+}
+
+fn validate_datetime_format(s: &str) -> Result<(), DataFusionError> {
+    let items = chrono::format::StrftimeItems::new(s)
+        .parse()
+        .map_err(|error| {
+            DataFusionError::Configuration(format!("Invalid format: {error}"))
+        })?;
+
+    let mut rendered = String::new();
+    let result = chrono::NaiveDate::from_ymd_opt(2001, 2, 3)
+        .expect("valid sample date")
+        .and_hms_opt(4, 5, 6)
+        .expect("valid sample time")
+        .format_with_items(items.iter())
+        .write_to(&mut rendered);
+    if result.is_err() {
+        return _config_err!(
+            "Invalid format {s:?}: contains directives incompatible with a timezone-naive datetime"
+        );
+    }
+    Ok(())
+}
 
 impl<'a> TryFrom<&'a FormatOptions> for arrow::util::display::FormatOptions<'a> {
     type Error = DataFusionError;
     fn try_from(options: &'a FormatOptions) -> Result<Self> {
         for (name, format) in [
             ("date_format", options.date_format.as_deref()),
-            ("datetime_format", options.datetime_format.as_deref()),
             ("timestamp_format", options.timestamp_format.as_deref()),
             (
                 "timestamp_tz_format",
@@ -2199,14 +2285,12 @@ impl<'a> TryFrom<&'a FormatOptions> for arrow::util::display::FormatOptions<'a> 
                         .expect("valid sample date")
                         .format_with_items(items.iter())
                         .write_to(&mut rendered),
-                    "datetime_format" | "timestamp_format" => {
-                        chrono::NaiveDate::from_ymd_opt(2001, 2, 3)
-                            .expect("valid sample date")
-                            .and_hms_opt(4, 5, 6)
-                            .expect("valid sample time")
-                            .format_with_items(items.iter())
-                            .write_to(&mut rendered)
-                    }
+                    "timestamp_format" => chrono::NaiveDate::from_ymd_opt(2001, 2, 3)
+                        .expect("valid sample date")
+                        .and_hms_opt(4, 5, 6)
+                        .expect("valid sample time")
+                        .format_with_items(items.iter())
+                        .write_to(&mut rendered),
                     "timestamp_tz_format" => {
                         chrono::DateTime::from_timestamp(981_173_106, 0)
                             .expect("valid sample timestamp")
@@ -4356,6 +4440,25 @@ mod tests {
     };
 
     #[test]
+    fn invalid_datetime_format_is_rejected_at_set_time() {
+        use crate::config::FormatOptions;
+
+        let mut options = FormatOptions::default();
+        for (format, expected_err) in [
+            ("%", "Invalid format: bad or unsupported format string"),
+            ("%Q", "Invalid format: bad or unsupported format string"),
+            (
+                "%z",
+                r#"Invalid format "%z": contains directives incompatible with a timezone-naive datetime"#,
+            ),
+        ] {
+            let err = options.set("datetime_format", format).unwrap_err();
+
+            assert!(err.to_string().contains(expected_err));
+        }
+    }
+
+    #[test]
     fn invalid_temporal_format_is_rejected_before_rendering() {
         use crate::config::FormatOptions;
 
@@ -4364,13 +4467,6 @@ mod tests {
                 "date_format",
                 FormatOptions {
                     date_format: Some("%".to_owned()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "datetime_format",
-                FormatOptions {
-                    datetime_format: Some("%".to_owned()),
                     ..Default::default()
                 },
             ),

@@ -74,6 +74,32 @@ fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usiz
 
 [#28316]: https://github.com/apache/datafusion/pull/28316
 
+### `FormatOptions::datetime_format` is now a validated `DateTimeFormat`
+
+`FormatOptions::datetime_format` changed from `Option<String>` to
+`Option<DateTimeFormat>`. Invalid formats are now rejected when set through SQL
+`SET` or `ConfigOptions::set`, rather than later when formatting output. For
+example, `%F` is valid, while `%z` is incompatible with timezone-naive values.
+
+**Who is affected:**
+
+- Code that reads or assigns `FormatOptions::datetime_format` directly.
+- SQL `SET` and `ConfigOptions::set` callers that provide invalid formats.
+
+**Migration guide:**
+
+```rust,ignore
+// Before
+options.format.datetime_format = Some("%F".to_string());
+let format: Option<&str> = options.format.datetime_format.as_deref();
+
+// After
+options.format.datetime_format = Some("%F".parse()?);
+let format: Option<&str> = options.format.datetime_format.as_deref();
+```
+
+See [#27845](https://github.com/apache/datafusion/pull/27845).
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
