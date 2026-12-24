@@ -11,8 +11,7 @@
 //! return compact successful matches with their probe-row indices; only row IDs
 //! are grouped.
 
-use arrow::array::{ArrayRef, BooleanArray};
-use arrow::buffer::BooleanBuffer;
+use arrow::array::ArrayRef;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::{NullEquality, Result, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -161,35 +160,6 @@ impl IndexWidth {
         match self {
             IndexWidth::U32(index) => index.len(),
             IndexWidth::U64(index) => index.len(),
-        }
-    }
-
-    pub(super) fn contain_hashes(
-        &self,
-        hashes: &[u64],
-        random_state: &RandomState,
-    ) -> BooleanArray {
-        let values = BooleanBuffer::collect_bool(hashes.len(), |row| match self {
-            IndexWidth::U32(index) => index.contains_hash(hashes[row], random_state),
-            IndexWidth::U64(index) => index.contains_hash(hashes[row], random_state),
-        });
-        BooleanArray::new(values, None)
-    }
-
-    pub(super) fn contain_keys(&self, keys: &[ArrayRef]) -> Result<BooleanArray> {
-        if keys.len() != 1 {
-            return internal_err!("Dense join index lookup requires one integer key");
-        }
-        match self {
-            IndexWidth::U32(JoinHashIndex {
-                directory: KeyDirectory::Dense(dense),
-                ..
-            }) => dense.contain_keys(&keys[0]),
-            IndexWidth::U64(JoinHashIndex {
-                directory: KeyDirectory::Dense(dense),
-                ..
-            }) => dense.contain_keys(&keys[0]),
-            _ => internal_err!("Dense join index lookup requires an integer directory"),
         }
     }
 
@@ -362,15 +332,6 @@ impl<T: RowId> JoinHashIndex<T> {
             KeyDirectory::General(general) => general.len(),
             KeyDirectory::Integer(integer) => integer.len(),
             KeyDirectory::Dense(dense) => dense.len(),
-        }
-    }
-
-    fn contains_hash(&self, hash: u64, random_state: &RandomState) -> bool {
-        match &self.directory {
-            KeyDirectory::General(general) => general.contains_hash(hash),
-            KeyDirectory::Integer(integer) => integer.contains_hash(hash, random_state),
-            // A hash-only filter cannot reject values from an integer directory.
-            KeyDirectory::Dense(_) => true,
         }
     }
 

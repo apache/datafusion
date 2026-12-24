@@ -18,7 +18,7 @@ mod matches;
 
 use std::ops::Deref;
 
-use arrow::array::{ArrayRef, BooleanArray};
+use arrow::array::ArrayRef;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::{NullEquality, Result};
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -43,7 +43,7 @@ pub(crate) struct JoinIndexMap {
     null_equality: NullEquality,
 }
 
-/// Keeps the index charged while processors or dynamic filters retain it.
+/// Keeps the index charged while processors retain it.
 pub(crate) struct ReservedJoinIndex {
     index: JoinIndexMap,
     // Drop the index before releasing its reservation.
@@ -148,22 +148,6 @@ impl JoinIndexMap {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.num_of_distinct_key() == 0
-    }
-
-    /// Hash-based counterpart to [`Self::contain_keys`]; collisions may produce
-    /// false positives.
-    pub(crate) fn contain_hashes(&self, hashes: &[u64]) -> BooleanArray {
-        self.index.contain_hashes(hashes, &self.random_state)
-    }
-
-    /// Return a mask indicating which keys exist in the dense integer directory.
-    ///
-    /// Dynamic filters call this through [`HashTableLookupExpr`] to discard
-    /// unmatched probe rows before the join.
-    ///
-    /// [`HashTableLookupExpr`]: crate::joins::hash_join::HashTableLookupExpr
-    pub(crate) fn contain_keys(&self, keys: &[ArrayRef]) -> Result<BooleanArray> {
-        self.index.contain_keys(keys)
     }
 
     /// Calls `f` with the hash of each distinct build key.

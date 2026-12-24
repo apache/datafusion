@@ -9,8 +9,7 @@ use std::mem::size_of;
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
-use arrow::buffer::BooleanBuffer;
+use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::ArrowNumericType;
 use datafusion_common::{Result, ScalarValue, internal_err};
 
@@ -385,43 +384,6 @@ impl ArrayMap {
         }
         Ok(None)
     }
-
-    pub fn contain_keys(&self, probe_side_keys: &[ArrayRef]) -> Result<BooleanArray> {
-        if probe_side_keys.len() != 1 {
-            return internal_err!(
-                "ArrayMap join expects 1 join key, but got {}",
-                probe_side_keys.len()
-            );
-        }
-        let array = &probe_side_keys[0];
-
-        downcast_supported_integer!(
-            array.data_type() => (
-                contain_keys_helper,
-                self,
-                array
-            )
-        )
-    }
-
-    fn contain_keys_helper<T: ArrowNumericType>(
-        &self,
-        array: &ArrayRef,
-    ) -> Result<BooleanArray>
-    where
-        T::Native: AsPrimitive<u64>,
-    {
-        let arr = array.as_primitive::<T>();
-        let buffer = BooleanBuffer::collect_bool(arr.len(), |i| {
-            if arr.is_null(i) {
-                return false;
-            }
-            // SAFETY: i is within bounds [0, arr.len())
-            let key: u64 = unsafe { arr.value_unchecked(i) }.as_();
-            self.get_value(key).is_some()
-        });
-        Ok(BooleanArray::new(buffer, None))
-    }
 }
 
 #[cfg(test)]
@@ -589,12 +551,6 @@ mod tests {
         assert_eq!(matched_probe_indices, vec![0]);
         assert_eq!(matched_build_indices, vec![3]);
         assert!(next.is_none());
-
-        let contains = map.contain_keys(&probe)?;
-        assert!(contains.value(0));
-        assert!(!contains.value(1));
-        assert!(!contains.value(2));
-        assert!(!contains.value(3));
 
         Ok(())
     }
