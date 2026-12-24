@@ -140,3 +140,53 @@ impl Debug for FileExtensions {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    struct A(u32);
+    impl FileExtension for A {}
+
+    #[derive(Debug, PartialEq)]
+    struct B(u32);
+    impl FileExtension for B {}
+
+    #[test]
+    fn values_are_keyed_by_their_concrete_type() {
+        let mut extensions = FileExtensions::new();
+        assert_eq!(extensions.insert(A(1)), None);
+        let erased: Arc<dyn FileExtension> = Arc::new(B(2));
+        assert!(extensions.insert_dyn(erased).is_none());
+        assert_eq!(extensions.len(), 2);
+        assert_eq!(extensions.get::<B>(), Some(&B(2)));
+
+        assert_eq!(extensions.insert(A(3)).as_deref(), Some(&A(1)));
+        assert_eq!(extensions.get_arc::<A>().as_deref(), Some(&A(3)));
+        assert_eq!(extensions.len(), 2);
+    }
+
+    #[test]
+    fn debug_shows_the_concrete_type() {
+        let mut extensions = FileExtensions::new();
+        extensions.insert(A(1));
+        assert_eq!(
+            format!("{extensions:?}"),
+            format!("{{{:?}}}", std::any::type_name::<A>())
+        );
+    }
+
+    #[test]
+    fn merge_prefers_the_other_map() {
+        let mut left = FileExtensions::new();
+        left.insert(A(1));
+        left.insert(B(1));
+        let mut right = FileExtensions::new();
+        right.insert(B(2));
+        left.merge(&right);
+        assert_eq!(left.get::<A>(), Some(&A(1)));
+        assert_eq!(left.get::<B>(), Some(&B(2)));
+        assert_eq!(left.len(), 2);
+    }
+}
