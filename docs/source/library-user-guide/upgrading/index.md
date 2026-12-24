@@ -14,6 +14,26 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Stateful function serialization moved to decoder registries
+
+A scalar, aggregate, window, or higher-order function with per-instance state
+can serialize itself and no longer needs a `PhysicalExtensionCodec`
+([#28009]). Existing codecs keep working. We recommend these changes:
+
+| If your code                                                                    | Change it to                                                                                                                                     |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Serializes a stateful function in `PhysicalExtensionCodec::try_encode_udf`      | Implement `try_encode_state` on the function and [`ScalarUdfFromProto`], then register it with `config.update_extension(MyUdf::register_proto)?` |
+| Calls `ExecutionPlanEncodeCtx::encode_udaf` or `encode_udwf` (deprecated)       | Call `encode_udaf_definition` or `encode_udwf_definition`                                                                                        |
+| Calls `ExecutionPlanEncodeCtx::encode_udf` (deprecated)                         | Call `encode_expr`                                                                                                                               |
+| Builds `PhysicalScalarUdfNode` or `PhysicalHigherOrderUdfNode` with `name: ...` | Set `function: Some(Function::Name(...))`. The `name` field moved into a `oneof`                                                                 |
+
+The first row applies in the same way to `try_encode_udaf`, `try_encode_udwf`,
+and `try_encode_higher_order_function`, with the matching `*UdfFromProto`
+trait.
+
+[#28009]: https://github.com/apache/datafusion/pull/28009
+[`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
+
 ### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 
 Remove any explicit setting of `datafusion.execution.coalesce_batches`

@@ -30,6 +30,7 @@ mod expr_registry;
 mod exprs;
 mod extensions;
 mod filters;
+mod function_registry;
 mod joins;
 mod lazy_memory;
 mod leaves;
