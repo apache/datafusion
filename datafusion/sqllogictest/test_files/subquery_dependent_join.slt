@@ -48,8 +48,36 @@ SELECT a FROM t WHERE EXISTS (SELECT a FROM t WHERE a = 2);
 2
 NULL
 
-query error Physical plan does not support logical expression ScalarSubquery
+# A correlated scalar subquery over an aggregate without GROUP BY. Expected
+# rows from DuckDB.
+query II rowsort
 SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+----
+1 1
+2 NULL
+NULL NULL
+
+# correlated_count_with_having_on_outer_column in subquery_decorrelation.slt.
+# With `after_existing`, ScalarSubqueryToJoin raises an error for it before
+# DecorrelateDependentJoins runs. Expected rows from DuckDB.
+query III
+SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d) ORDER BY x.d, x.a;
+----
+1 1 1
+2 1 NULL
+1 9 NULL
+
+# A `CASE` evaluates its results only for some rows, so a subquery in one
+# stays in the plan. Its first condition is evaluated for every row.
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, CASE WHEN a > 1 THEN (SELECT max(b) FROM u WHERE u.b = t.a) END FROM t;
+
+query IB rowsort
+SELECT a, CASE WHEN (SELECT max(b) FROM u WHERE u.b = t.a) IS NULL THEN true ELSE false END FROM t;
+----
+1 false
+2 true
+NULL true
 
 statement ok
 DROP TABLE t;
@@ -307,6 +335,15 @@ NULL 40
 # aggregates". The rule declines it.
 query error Physical plan does not support logical expression Exists
 SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b FROM t2 GROUP BY t2.b HAVING t2.b > min(t1.b));
+
+# The pulled-up predicates read two columns named `a` of the right input. The
+# alias that the rule gives the right input renames the second one. Expected
+# rows from DuckDB.
+query II
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 x, t2 y WHERE x.a = t1.a AND y.a = t1.a + 3) ORDER BY a, b;
+----
+1 10
+1 11
 
 statement ok
 DROP TABLE t1;
