@@ -3,6 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::sorts::cursor::{ArrayValues, CursorArray, RowValues};
+use crate::spill::gc_columns;
+use crate::spill::spilled_row_sizes::SpilledRowSizes;
 use crate::{EmptyRecordBatchStream, SendableRecordBatchStream};
 use crate::{PhysicalExpr, PhysicalSortExpr};
 use arrow::array::{Array, UInt32Array};
@@ -13,6 +15,7 @@ use arrow::row::{RowConverter, Rows, SortField};
 use arrow_ord::sort::lexsort_to_indices;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::stream::{Fuse, StreamExt};
@@ -259,8 +262,9 @@ pub struct FieldCursorStream<T: CursorArray> {
     sort: PhysicalSortExpr,
     /// Input streams
     streams: FusedStreams,
-    /// Create new reservations for each array
-    reservation: MemoryReservation,
+    /// Tracks the memory used by each partition's computed sort key, see
+    /// [`Self::convert_batch`]
+    key_reservations: Vec<MemoryReservation>,
     phantom: PhantomData<fn(T) -> T>,
 }
 
@@ -276,29 +280,39 @@ impl<T: CursorArray> FieldCursorStream<T> {
     pub fn new(
         sort: PhysicalSortExpr,
         streams: Vec<SendableRecordBatchStream>,
-        reservation: MemoryReservation,
+        reservation: &MemoryReservation,
     ) -> Self {
-        let streams = streams.into_iter().map(|s| s.fuse()).collect();
+        let streams: Vec<_> = streams.into_iter().map(|s| s.fuse()).collect();
+        let key_reservations = streams.iter().map(|_| reservation.new_empty()).collect();
         Self {
             sort,
             streams: FusedStreams(streams),
-            reservation,
+            key_reservations,
             phantom: Default::default(),
         }
     }
 
-    fn convert_batch(&mut self, batch: &RecordBatch) -> Result<ArrayValues<T::Values>> {
+    fn convert_batch(
+        &mut self,
+        batch: &RecordBatch,
+        stream_idx: usize,
+    ) -> Result<ArrayValues<T::Values>> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
-        let size_in_mem = array.get_buffer_memory_size();
+        // A column key is part of `batch`, so only a computed key needs memory
+        // of its own. The merge reserves `batch` until an output batch takes
+        // its last row. When that row fills the output batch, the merge emits
+        // it before dropping this cursor, so one column key is unreserved
+        // during that emit.
+        // A computed key stays reserved for its partition until the next
+        // batch's key replaces it, as `RowCursorStream` keeps its `Rows`, so
+        // the merge does not free the key and reserve it again for every batch.
+        if self.sort.expr.downcast_ref::<Column>().is_none() {
+            self.key_reservations[stream_idx]
+                .try_resize(array.get_buffer_memory_size())?;
+        }
         let array = array.as_any().downcast_ref::<T>().expect("field values");
-        let array_reservation = self.reservation.new_empty();
-        array_reservation.try_grow(size_in_mem)?;
-        Ok(ArrayValues::new(
-            self.sort.options,
-            array,
-            array_reservation,
-        ))
+        Ok(ArrayValues::new(self.sort.options, array))
     }
 }
 
@@ -314,9 +328,14 @@ impl<T: CursorArray> PartitionedStream for FieldCursorStream<T> {
         cx: &mut Context<'_>,
         stream_idx: usize,
     ) -> Poll<Option<Self::Output>> {
-        Poll::Ready(ready!(self.streams.poll_next(cx, stream_idx)).map(|r| {
+        let polled = ready!(self.streams.poll_next(cx, stream_idx));
+        if polled.is_none() {
+            // The partition is finished, so it computes no more keys
+            self.key_reservations[stream_idx].free();
+        }
+        Poll::Ready(polled.map(|r| {
             r.and_then(|batch| {
-                let cursor = self.convert_batch(&batch)?;
+                let cursor = self.convert_batch(&batch, stream_idx)?;
                 Ok((cursor, batch))
             })
         }))
@@ -328,12 +347,13 @@ impl<T: CursorArray> PartitionedStream for FieldCursorStream<T> {
 /// peak memory to hold both the unsorted and sorted copies simultaneously).
 ///
 /// On the first call to `next()`, a sorted index array (`UInt32Array`) is
-/// computed via `lexsort_to_indices`. Subsequent calls yield chunks of
-/// `batch_size` rows by `take`-ing from the original batch using slices of
-/// this index array. Each `take` copies data for the chunk (not zero-copy),
-/// but only one chunk is live at a time since the caller consumes it before
-/// requesting the next. Once all rows have been yielded, the original batch
-/// and index array are dropped to free memory.
+/// computed via `lexsort_to_indices`. Subsequent calls yield chunks of up to
+/// `batch_size` rows, fewer if [`Self::with_max_batch_bytes`] is set, by
+/// `take`-ing from the original batch using slices of this index array. Each
+/// `take` copies data for the chunk (not zero-copy), but only one chunk is
+/// live at a time since the caller consumes it before requesting the next.
+/// Once all rows have been yielded, the original batch and index array are
+/// dropped to free memory.
 ///
 /// The caller must reserve `sizeof(batch) + sizeof(one chunk)` for this iterator,
 /// and free the reservation once the iterator is depleted.
@@ -341,7 +361,11 @@ pub(crate) struct IncrementalSortIterator {
     batch: RecordBatch,
     expressions: LexOrdering,
     batch_size: usize,
+    /// See [`Self::with_max_batch_bytes`].
+    max_batch_bytes: Option<usize>,
     indices: Option<UInt32Array>,
+    /// Row sizes of `batch`, measured with `indices` when `max_batch_bytes` is set
+    row_sizes: Option<SpilledRowSizes>,
     cursor: usize,
 }
 
@@ -355,9 +379,46 @@ impl IncrementalSortIterator {
             batch,
             expressions,
             batch_size,
+            max_batch_bytes: None,
             cursor: 0,
             indices: None,
+            row_sizes: None,
         }
+    }
+
+    /// Also limits each chunk to `max_batch_bytes`, by the size its rows take
+    /// once spilled (see [`SpilledRowSizes`]). A row larger than that is
+    /// returned on its own. Chunks hold only the dictionary values of their
+    /// own rows in the columns where that size counts them (see
+    /// [`SpilledRowSizes::compacted_columns`]).
+    pub(crate) fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
+        self.max_batch_bytes = Some(max_batch_bytes);
+        self
+    }
+
+    /// Returns how many of the rows at `indices` fit in `max_batch_bytes`.
+    fn rows_within(&self, indices: &[u32]) -> usize {
+        let (Some(max_batch_bytes), Some(row_sizes)) =
+            (self.max_batch_bytes, &self.row_sizes)
+        else {
+            return indices.len();
+        };
+        if let Some(row_bytes) = row_sizes.fixed() {
+            return (max_batch_bytes / row_bytes.max(1))
+                .max(1)
+                .min(indices.len());
+        }
+        if row_sizes.max_row().saturating_mul(indices.len()) <= max_batch_bytes {
+            return indices.len();
+        }
+        let mut bytes = 0;
+        for (rows, &row) in indices.iter().enumerate() {
+            bytes += row_sizes.row(row as usize);
+            if rows > 0 && bytes > max_batch_bytes {
+                return rows;
+            }
+        }
+        indices.len()
     }
 }
 
@@ -386,18 +447,35 @@ impl Iterator for IncrementalSortIterator {
                     Err(e) => return Some(Err(e.into())),
                 };
                 self.indices = Some(indices);
+                if self.max_batch_bytes.is_some() {
+                    self.row_sizes = Some(SpilledRowSizes::new(&self.batch));
+                }
 
                 // Call again, this time it will hit the Some(indices) branch and return the first batch
                 self.next()
             }
             Some(indices) => {
                 let batch_size = self.batch_size.min(self.batch.num_rows() - self.cursor);
+                let batch_size = self.rows_within(
+                    &indices.values()[self.cursor..self.cursor + batch_size],
+                );
 
                 // Perform the take to produce the next batch
                 let new_batch_indices = indices.slice(self.cursor, batch_size);
                 let new_batch = match take_record_batch(&self.batch, &new_batch_indices) {
                     Ok(batch) => batch,
                     Err(e) => return Some(Err(e.into())),
+                };
+                // `take` keeps every dictionary value, while the row sizes
+                // count only the values of the rows of `compacted_columns`
+                let new_batch = match &self.row_sizes {
+                    Some(row_sizes) if !row_sizes.compacted_columns().is_empty() => {
+                        match gc_columns(&new_batch, row_sizes.compacted_columns()) {
+                            Ok(batch) => batch,
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    _ => new_batch,
                 };
 
                 self.cursor += batch_size;
@@ -407,6 +485,7 @@ impl Iterator for IncrementalSortIterator {
                     let schema = self.batch.schema();
                     let _ = mem::replace(&mut self.batch, RecordBatch::new_empty(schema));
                     self.indices = None;
+                    self.row_sizes = None;
                 }
 
                 // Return the new batch
@@ -421,7 +500,13 @@ impl Iterator for IncrementalSortIterator {
         let num_rows = self.batch.num_rows().saturating_sub(self.cursor);
         let batch_size = self.batch_size;
         let num_batches = num_rows.div_ceil(batch_size);
-        (num_batches, Some(num_batches))
+        // Limiting bytes can leave as few as one row per batch
+        let max_batches = if self.max_batch_bytes.is_some() {
+            num_rows
+        } else {
+            num_batches
+        };
+        (num_batches, Some(max_batches))
     }
 }
 
@@ -431,7 +516,7 @@ impl FusedIterator for IncrementalSortIterator {}
 mod tests {
     use super::*;
     use crate::memory::MemoryStream;
-    use arrow::array::{AsArray, Int32Array, StringArray};
+    use arrow::array::{ArrayRef, AsArray, DictionaryArray, Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Int32Type};
     use arrow_schema::SchemaRef;
     use datafusion_common::DataFusionError;
@@ -589,6 +674,99 @@ mod tests {
             assert!(matches!(poll, Poll::Ready(None)));
             assert_eq!(Arc::strong_count(&hold_ref), 1);
         }
+    }
+
+    #[test]
+    fn incremental_sort_iterator_limits_batch_bytes() -> Result<()> {
+        // Keys 100 down to 0. Keys 0..5 have 1000 byte values, the others 10
+        // bytes, so a row takes 1008 or 18 bytes with the Int32 key and the
+        // 4 byte offset.
+        let keys: Vec<i32> = (0..=100).rev().collect();
+        let values: Vec<String> = keys
+            .iter()
+            .map(|&key| "x".repeat(if key < 5 { 1000 } else { 10 }))
+            .collect();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("key", Arc::new(Int32Array::from(keys)) as ArrayRef),
+            ("value", Arc::new(StringArray::from(values)) as ArrayRef),
+        ])?;
+        let expressions = LexOrdering::new(vec![PhysicalSortExpr::new_default(col(
+            "key",
+            &batch.schema(),
+        )?)])
+        .unwrap();
+
+        let chunk_lens = |iter: IncrementalSortIterator| -> Result<Vec<usize>> {
+            let mut next_key = 0;
+            iter.map(|chunk| {
+                let chunk = chunk?;
+                let keys = chunk.column(0).as_primitive::<Int32Type>();
+                for key in keys.values() {
+                    assert_eq!(*key, next_key, "rows must stay sorted");
+                    next_key += 1;
+                }
+                Ok(chunk.num_rows())
+            })
+            .collect()
+        };
+
+        let iter = IncrementalSortIterator::new(batch.clone(), expressions.clone(), 50);
+        assert_eq!(chunk_lens(iter)?, vec![50, 50, 1]);
+
+        // Two large rows fit in 2500 bytes. The last large row leaves room for
+        // many small rows, up to 50 rows per batch.
+        let iter = IncrementalSortIterator::new(batch.clone(), expressions.clone(), 50)
+            .with_max_batch_bytes(2500);
+        assert_eq!(chunk_lens(iter)?, vec![2, 2, 50, 47]);
+
+        // Without the values, every row takes the 4 bytes of its key
+        let keys = batch.project(&[0])?;
+        let iter =
+            IncrementalSortIterator::new(keys, expressions, 50).with_max_batch_bytes(100);
+        assert_eq!(chunk_lens(iter)?, vec![25, 25, 25, 25, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_sort_iterator_compacts_unique_dictionaries() -> Result<()> {
+        // Keys 99 down to 0, each with its own 100 byte value in `unique`, and
+        // one of four values, each of 25 keys, in `shared`
+        let keys: Vec<i32> = (0..100).rev().collect();
+        let values: Vec<String> = keys.iter().map(|key| format!("{key:0>100}")).collect();
+        let unique: DictionaryArray<Int32Type> =
+            values.iter().map(String::as_str).collect();
+        let shared: DictionaryArray<Int32Type> = keys
+            .iter()
+            .map(|key| ["a", "b", "c", "d"][*key as usize / 25])
+            .collect();
+        let shared_values = shared.values().to_data();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("key", Arc::new(Int32Array::from(keys)) as ArrayRef),
+            ("unique", Arc::new(unique) as ArrayRef),
+            ("shared", Arc::new(shared) as ArrayRef),
+        ])?;
+        let expressions = LexOrdering::new(vec![PhysicalSortExpr::new_default(col(
+            "key",
+            &batch.schema(),
+        )?)])
+        .unwrap();
+
+        // A row takes 4 bytes of key and 4 of `shared` key, plus a 4 byte key,
+        // a 4 byte offset and 100 bytes of value in `unique`, so 10 rows fit
+        // in 1200 bytes
+        let chunks = IncrementalSortIterator::new(batch, expressions, 50)
+            .with_max_batch_bytes(1200)
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(chunks.len(), 10);
+        for chunk in &chunks {
+            // Each chunk holds the unique values of its own rows, and shares
+            // the values of the other dictionary
+            let unique = chunk.column(1).as_any_dictionary();
+            assert_eq!(unique.values().len(), chunk.num_rows());
+            let shared = chunk.column(2).as_any_dictionary();
+            assert!(shared.values().to_data().ptr_eq(&shared_values));
+        }
+        Ok(())
     }
 
     fn assert_iterator_size_hint(iter: &IncrementalSortIterator, expected_len: usize) {
@@ -932,6 +1110,81 @@ mod tests {
 
         // Only stream 1's buffer and the shared converter remain reserved.
         assert_eq!(harness.reserved(), expected_remaining);
+        Ok(())
+    }
+
+    /// A column key is part of its batch, which the merge reserves, so it needs
+    /// no reservation. A computed key is a new array, which stays reserved for
+    /// its partition after the merge drops its cursor, until the next batch's
+    /// key replaces it or the partition is finished. A key that does not fit
+    /// in the pool is an error.
+    #[test]
+    fn field_cursor_reserves_only_computed_keys() -> Result<()> {
+        use arrow::array::PrimitiveArray;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{BinaryExpr, lit};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let column = col("a", &schema)?;
+        let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&column),
+            Operator::Plus,
+            lit(1i32),
+        ));
+        for (expr, key_bytes_per_row) in [(column, 0), (computed, size_of::<i32>())] {
+            // Two partitions, with the rows of each of their batches
+            let streams = [[1024, 4096], [2048, 512]]
+                .into_iter()
+                .map(|partition| {
+                    let batches = partition
+                        .into_iter()
+                        .map(|rows| {
+                            RecordBatch::try_new(
+                                Arc::clone(&schema),
+                                vec![Arc::new(Int32Array::from_iter_values(0..rows))],
+                            )
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let stream =
+                        MemoryStream::try_new(batches, Arc::clone(&schema), None)?;
+                    Ok(Box::pin(stream) as SendableRecordBatchStream)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Fits the first key of both partitions
+            let pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new((1024 + 2048) * size_of::<i32>()));
+            let mut cursors = FieldCursorStream::<PrimitiveArray<Int32Type>>::new(
+                PhysicalSortExpr::new_default(Arc::clone(&expr)),
+                streams,
+                &MemoryConsumer::new("cursor").register(&pool),
+            );
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            for (stream_idx, reserved_rows) in
+                [(0, 1024), (1, 1024 + 2048), (1, 1024 + 512)]
+            {
+                let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, stream_idx)
+                else {
+                    panic!("expected a cursor");
+                };
+                // The merge drops a finished cursor before it polls the next batch
+                drop(polled?);
+                let expected = reserved_rows * key_bytes_per_row;
+                assert_eq!(pool.reserved(), expected, "sort key {expr}");
+            }
+            // Partition 0's second key does not fit next to partition 1's
+            let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
+                panic!("expected a cursor");
+            };
+            let exhausted = matches!(polled, Err(DataFusionError::ResourcesExhausted(_)));
+            assert_eq!(exhausted, key_bytes_per_row > 0, "sort key {expr}");
+            // Finished partitions free their keys
+            for stream_idx in [0, 1] {
+                let polled = cursors.poll_next(&mut cx, stream_idx);
+                assert!(matches!(polled, Poll::Ready(None)));
+            }
+            assert_eq!(pool.reserved(), 0, "sort key {expr}");
+        }
         Ok(())
     }
 }

@@ -7,20 +7,23 @@
 
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
+use crate::schema_coercion::{dictionary_reads_enabled, promote_dictionary_columns};
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow::compute::kernels::cmp::eq;
-use arrow::compute::{and, sum};
+use arrow::compute::{SortOptions, and, nullif, sum};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
-    ColumnStatistics, DataFusionError, HashMap, HashSet, Result, ScalarValue, Statistics,
+    ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
     internal_datafusion_err,
 };
+use datafusion_datasource::MinMaxStatistics;
 use datafusion_execution::cache::cache_manager::{
-    CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
+    CachedFileMetadataEntry, FileMetadata, FileMetadataCache, FileMetadataCacheKey,
 };
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -30,15 +33,16 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::parquet_to_arrow_schema;
+use parquet::arrow::{ArrowSchemaConverter, parquet_column, parquet_to_arrow_schema};
 use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
-    RowGroupMetaData, SortingColumn,
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    ParquetMetaDataReader, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Minimum fraction of row groups that must report NDV statistics for the
@@ -46,11 +50,98 @@ use std::sync::Arc;
 /// would be too unreliable otherwise.
 const PARTIAL_NDV_THRESHOLD: f64 = 0.75;
 
+fn dictionary_promotion_candidates(
+    metadata: &ParquetMetaData,
+    schema_descr: &SchemaDescriptor,
+    max_distinct_values: Option<usize>,
+) -> HashSet<String> {
+    (0..schema_descr.num_columns())
+        .filter_map(|col_idx| {
+            let column = schema_descr.column(col_idx);
+            let parts = column.path().parts();
+            if parts.len() != 1 {
+                return None;
+            }
+
+            let row_groups = metadata.row_groups();
+            let eligible = match max_distinct_values {
+                None => row_groups
+                    .iter()
+                    .any(|rg| rg.column(col_idx).dictionary_page_offset().is_some()),
+                Some(max) => row_groups
+                    .iter()
+                    .try_fold(0_u128, |upper_bound, row_group| {
+                        let row_count = u64::try_from(row_group.num_rows()).ok()?;
+                        let column = row_group.column(col_idx);
+                        // A chunk whose dictionary outgrew the writer's page limit
+                        // continues in PLAIN pages, and reads slower as a dictionary
+                        // than as plain values.
+                        let all_dictionary_pages = column
+                            .dictionary_page_offset()
+                            .is_some()
+                            && column.page_encoding_stats_mask().is_some_and(|mask| {
+                                mask.is_only(parquet::basic::Encoding::RLE_DICTIONARY)
+                                    || mask.is_only(
+                                        parquet::basic::Encoding::PLAIN_DICTIONARY,
+                                    )
+                            });
+                        if row_count > 0 && !all_dictionary_pages {
+                            return None;
+                        }
+                        // Non-null row counts bound missing NDVs when available,
+                        // and summing deliberately counts values repeated across
+                        // row groups more than once.
+                        let estimate = column
+                            .statistics()
+                            .and_then(|stats| {
+                                stats.distinct_count_opt().or_else(|| {
+                                    stats
+                                        .null_count_opt()
+                                        .and_then(|nulls| row_count.checked_sub(nulls))
+                                })
+                            })
+                            .unwrap_or(row_count);
+                        Some(upper_bound.saturating_add(estimate as u128))
+                    })
+                    .is_some_and(|upper_bound| upper_bound <= max as u128),
+            };
+            eligible.then(|| parts[0].clone())
+        })
+        .collect()
+}
+
 fn requires_unsigned_byte_array_order(column: &ColumnDescriptor) -> bool {
     matches!(
         column.physical_type(),
         PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
     ) && column.sort_order() != SortOrder::SIGNED
+}
+
+/// Whether a row group statistics entry without a `null_count` means zero.
+///
+/// parquet-rs before 53.1.0 left out `null_count` when it was zero
+/// (<https://github.com/apache/arrow-rs/pull/6490>), so for those writers a
+/// missing count is zero. For any other writer, or an unparsable `created_by`,
+/// it is unknown.
+pub(crate) fn missing_null_counts_are_zero(file_metadata: &FileMetaData) -> bool {
+    let Some((writer, version)) = file_metadata
+        .created_by()
+        .and_then(|created_by| created_by.split_once(" version "))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', ' ', '-']).map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match writer {
+        "parquet-rs" => (major, minor) < (53, 1),
+        // DataFusion 42.1.0 was the first release to require parquet >= 53.1.0.
+        // A 42.0.x build may have resolved a newer parquet, but such a writer
+        // never omits a count, so a missing count still means zero.
+        "datafusion" => (major, minor) < (42, 1),
+        _ => false,
+    }
 }
 
 /// Whether a column's min/max bounds lack a comparison order matching Arrow's.
@@ -126,9 +217,10 @@ pub struct DFParquetMetadata<'a> {
     /// Modular Encryption, mirroring
     /// [`ParquetMetaDataReader::with_decryption_properties`].
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
-    /// Optional cache of previously fetched [`ParquetMetaData`], keyed by
-    /// file location.
-    file_metadata_cache: Option<Arc<FileMetadataCache>>,
+    /// Optional cache of previously fetched [`ParquetMetaData`], together
+    /// with the URL of the object store `store`, which is part of the cache
+    /// key.
+    file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     /// Policy controlling whether the Parquet page index (column and offset
     /// indexes) is fetched, mirroring
     /// [`ParquetMetaDataReader::with_page_index_policy`].
@@ -142,6 +234,8 @@ pub struct DFParquetMetadata<'a> {
     pub coerce_int96_tz: Option<Arc<str>>,
     /// If true, promote string/binary columns with dictionary pages to `Dictionary(Int32, ...)`.
     enable_rle_to_dictionary: bool,
+    /// Optional upper estimate for dictionary column cardinality.
+    dictionary_read_max_distinct_values: Option<usize>,
 }
 
 impl<'a> DFParquetMetadata<'a> {
@@ -160,12 +254,22 @@ impl<'a> DFParquetMetadata<'a> {
             coerce_int96: None,
             coerce_int96_tz: None,
             enable_rle_to_dictionary: false,
+            dictionary_read_max_distinct_values: None,
         }
     }
 
     /// Promote string/binary columns with dictionary pages to `Dictionary(Int32, ...)`.
     pub fn with_enable_rle_to_dictionary(mut self, enable: bool) -> Self {
         self.enable_rle_to_dictionary = enable;
+        self
+    }
+
+    /// Set the estimated dictionary cardinality cap; `None` preserves legacy behavior.
+    pub fn with_dictionary_read_max_distinct_values(
+        mut self,
+        max_distinct_values: Option<usize>,
+    ) -> Self {
+        self.dictionary_read_max_distinct_values = max_distinct_values;
         self
     }
 
@@ -195,10 +299,16 @@ impl<'a> DFParquetMetadata<'a> {
     }
 
     /// Set an optional [`FileMetadataCache`] used to avoid re-fetching
-    /// [`ParquetMetaData`] for files that have already been read.
+    /// [`ParquetMetaData`] for files that have already been read, together
+    /// with the [`ObjectStoreUrl`] of the store this file is read from.
+    ///
+    /// The cache is shared by all object stores, so the URL and the file's
+    /// location together form the [`FileMetadataCacheKey`]. This way files
+    /// with the same path in different object stores do not share a cache
+    /// entry.
     pub fn with_file_metadata_cache(
         mut self,
-        file_metadata_cache: Option<Arc<FileMetadataCache>>,
+        file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     ) -> Self {
         self.file_metadata_cache = file_metadata_cache;
         self
@@ -267,8 +377,11 @@ impl<'a> DFParquetMetadata<'a> {
         let page_index_policy = self.effective_page_index_policy(cache_metadata);
 
         if cache_metadata
-            && let Some(file_metadata_cache) = self.file_metadata_cache.as_ref()
-            && let Some(cached) = file_metadata_cache.get(&self.object_meta.location)
+            && let Some((file_metadata_cache, url)) = &self.file_metadata_cache
+            && let Some(cached) = file_metadata_cache.get(&FileMetadataCacheKey::new(
+                url,
+                self.object_meta.location.clone(),
+            ))
             && cached.is_valid_for(self.object_meta)
             && let Some(cached_parquet) = cached
                 .file_metadata
@@ -326,14 +439,14 @@ impl<'a> DFParquetMetadata<'a> {
     }
 
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
-    /// the file's location.
+    /// the object store URL and the file's location.
     ///
     /// This is a no-op unless a cache has been configured via
     /// [`Self::with_file_metadata_cache`].
     fn cache_metadata(&self, metadata: Arc<ParquetMetaData>) -> Result<()> {
-        if let Some(file_metadata_cache) = &self.file_metadata_cache {
+        if let Some((file_metadata_cache, url)) = &self.file_metadata_cache {
             file_metadata_cache.put(
-                &self.object_meta.location,
+                &FileMetadataCacheKey::new(url, self.object_meta.location.clone()),
                 CachedFileMetadataEntry::new(
                     self.object_meta.clone(),
                     Arc::new(CachedParquetMetaData::new(metadata)),
@@ -447,63 +560,17 @@ impl<'a> DFParquetMetadata<'a> {
             })
             .unwrap_or(schema);
 
-        let schema = if self.enable_rle_to_dictionary {
+        let schema = if dictionary_reads_enabled(
+            self.enable_rle_to_dictionary,
+            self.dictionary_read_max_distinct_values,
+        ) {
             let schema_descr = file_metadata.schema_descr();
-            // Top-level columns that have a dictionary page in at least one row group.
-            let dict_cols: HashSet<String> = metadata
-                .row_groups()
-                .iter()
-                .flat_map(|rg| {
-                    rg.columns()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(col_idx, col)| {
-                            col.dictionary_page_offset()?;
-                            let col_desc = schema_descr.column(col_idx);
-                            let parts = col_desc.path().parts();
-                            // Skip nested columns: their leaf name doesn't match the
-                            // Arrow top-level field name.
-                            (parts.len() == 1).then(|| parts[0].clone())
-                        })
-                })
-                .collect();
-            if dict_cols.is_empty() {
-                schema
-            } else {
-                let promoted: Vec<_> = schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        if !dict_cols.contains(field.name()) {
-                            return Arc::clone(field);
-                        }
-                        let dict_value_type = match field.data_type() {
-                            DataType::Utf8 => Some(DataType::Utf8),
-                            DataType::LargeUtf8 => Some(DataType::LargeUtf8),
-                            DataType::Binary => Some(DataType::Binary),
-                            DataType::LargeBinary => Some(DataType::LargeBinary),
-                            _ => None,
-                        };
-                        dict_value_type.map_or_else(
-                            || Arc::clone(field),
-                            |value_type| {
-                                Arc::new(
-                                    Field::new(
-                                        field.name(),
-                                        DataType::Dictionary(
-                                            Box::new(DataType::Int32),
-                                            Box::new(value_type),
-                                        ),
-                                        field.is_nullable(),
-                                    )
-                                    .with_metadata(field.metadata().clone()),
-                                )
-                            },
-                        )
-                    })
-                    .collect();
-                Schema::new_with_metadata(promoted, schema.metadata().clone())
-            }
+            let dict_cols = dictionary_promotion_candidates(
+                &metadata,
+                schema_descr,
+                self.dictionary_read_max_distinct_values,
+            );
+            promote_dictionary_columns(&schema, &dict_cols).unwrap_or(schema)
         } else {
             schema
         };
@@ -588,6 +655,7 @@ impl<'a> DFParquetMetadata<'a> {
         statistics.num_rows = Precision::Exact(num_rows);
 
         let file_metadata = metadata.file_metadata();
+        let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
         let mut physical_file_schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
@@ -621,10 +689,13 @@ impl<'a> DFParquetMetadata<'a> {
                 .for_each(|(idx, field)| {
                     match leaf_resolver.converter(field.name()) {
                         Ok(stats_converter) => {
-                            // An omitted count must not become an exact zero in
-                            // file statistics used for pruning and aggregates.
-                            let stats_converter =
-                                stats_converter.with_missing_null_counts_as_zero(false);
+                            // A missing count is zero only for writers that omitted
+                            // zero counts; otherwise it stays unknown, so file
+                            // statistics never report a guessed exact zero.
+                            let stats_converter = stats_converter
+                                .with_missing_null_counts_as_zero(
+                                    missing_null_counts_as_zero,
+                                );
                             let parquet_index = stats_converter.parquet_column_index();
                             if parquet_index.is_some_and(|index| {
                                 has_untrusted_min_max_order(
@@ -1121,12 +1192,13 @@ impl FileMetadata for CachedParquetMetaData {
 ///
 /// Returns `Ok(None)` if the referenced column is not in `writer_schema`, such as a
 /// hive partition column that is removed before writing the Parquet file. Returns
-/// `Err` if the expression is not a simple column reference or references a column
-/// outside `input_schema`.
+/// `Err` if the expression is not a simple column reference, references a column
+/// outside `input_schema`, or references a nested column.
 pub(crate) fn sort_expr_to_sorting_column(
     sort_expr: &PhysicalSortExpr,
     input_schema: &Schema,
     writer_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
 ) -> Result<Option<SortingColumn>> {
     let column = sort_expr.expr.downcast_ref::<Column>().ok_or_else(|| {
         DataFusionError::Plan(format!(
@@ -1144,14 +1216,25 @@ pub(crate) fn sort_expr_to_sorting_column(
             input_schema.fields().len()
         )
     })?;
-    let Some((writer_index, _)) = writer_schema.column_with_name(input_field.name())
-    else {
+    if writer_schema.column_with_name(input_field.name()).is_none() {
         return Ok(None);
+    }
+
+    // `column_idx` is a Parquet leaf column index, which differs from the Arrow
+    // field index when an earlier field is nested, such as a struct.
+    let Some((leaf_index, _)) =
+        parquet_column(parquet_schema, writer_schema, input_field.name())
+    else {
+        return Err(DataFusionError::Plan(format!(
+            "Parquet sorting_columns only supports primitive columns, \
+                 but got nested column: {}",
+            input_field.name()
+        )));
     };
 
-    let column_idx: i32 = writer_index.try_into().map_err(|_| {
+    let column_idx: i32 = leaf_index.try_into().map_err(|_| {
         DataFusionError::Plan(format!(
-            "Column index {writer_index} is too large to be represented as i32"
+            "Column index {leaf_index} is too large to be represented as i32"
         ))
     })?;
 
@@ -1165,26 +1248,38 @@ pub(crate) fn sort_expr_to_sorting_column(
 /// Convert a [`LexOrdering`] to `Vec<SortingColumn>` for Parquet.
 ///
 /// Columns that are not present in `writer_schema` are omitted from the resulting
-/// metadata. Returns `Err` if any expression is not a simple column reference or
-/// references a column outside `input_schema`.
+/// metadata. Returns `Err` if any expression is not a simple column reference,
+/// references a column outside `input_schema`, or references a nested column.
 pub(crate) fn lex_ordering_to_sorting_columns(
     ordering: &LexOrdering,
     input_schema: &Schema,
     writer_schema: &Schema,
 ) -> Result<Vec<SortingColumn>> {
+    let parquet_schema = ArrowSchemaConverter::new().convert(writer_schema)?;
     ordering
         .iter()
         .filter_map(|sort_expr| {
-            sort_expr_to_sorting_column(sort_expr, input_schema, writer_schema)
-                .transpose()
+            sort_expr_to_sorting_column(
+                sort_expr,
+                input_schema,
+                writer_schema,
+                &parquet_schema,
+            )
+            .transpose()
         })
         .collect()
 }
 
 /// Extracts ordering information from Parquet metadata.
 ///
-/// This function reads the sorting_columns from the first row group's metadata
+/// This function reads the sorting_columns from the row group metadata
 /// and converts them into a [`LexOrdering`] that can be used by the query engine.
+///
+/// Parquet declares sorting_columns per row group, so they only describe the
+/// order of rows within one row group. The ordering is returned for the file
+/// only if all row groups declare the same sorting_columns. It is limited to
+/// the leading columns that the row group statistics show to be ordered from
+/// one row group to the next.
 ///
 /// # Arguments
 /// * `metadata` - The Parquet metadata containing sorting_columns information
@@ -1199,8 +1294,8 @@ pub fn ordering_from_parquet_metadata(
 ) -> Result<Option<LexOrdering>> {
     // Get the sorting columns from the first row group metadata.
     // If no row groups exist or no sorting columns are specified, return None.
-    let sorting_columns = metadata
-        .row_groups()
+    let row_groups = metadata.row_groups();
+    let sorting_columns = row_groups
         .first()
         .and_then(|rg| rg.sorting_columns())
         .filter(|cols| !cols.is_empty());
@@ -1208,6 +1303,19 @@ pub fn ordering_from_parquet_metadata(
     let Some(sorting_columns) = sorting_columns else {
         return Ok(None);
     };
+
+    // In case sorting_columns differ across row_groups, we return early
+    // Typically, writers add the same sorting_column to all row_groups
+    // Could be improved by finding a shared prefix across all sorting_columns
+    if row_groups
+        .iter()
+        .any(|rg| rg.sorting_columns() != Some(sorting_columns))
+    {
+        return Ok(None);
+    }
+
+    let num_ordered = num_columns_ordered_across_row_groups(metadata, sorting_columns);
+    let sorting_columns = &sorting_columns[..num_ordered];
 
     let parquet_schema = metadata.file_metadata().schema_descr();
 
@@ -1227,8 +1335,6 @@ fn sorting_columns_to_physical_exprs(
     parquet_schema: &SchemaDescriptor,
     arrow_schema: &SchemaRef,
 ) -> Vec<PhysicalSortExpr> {
-    use arrow::compute::SortOptions;
-
     sorting_columns
         .iter()
         .filter_map(|sc| {
@@ -1248,12 +1354,156 @@ fn sorting_columns_to_physical_exprs(
         .collect()
 }
 
+/// Returns how many leading `sorting_columns` are ordered across the whole
+/// file, given that every row group is sorted by all of them.
+///
+/// The row group statistics give the values that sort first and last in each
+/// row group. The file is ordered if the value that sorts last in each row
+/// group is not after the value that sorts first in the next row group. For
+/// `a ASC`:
+///
+/// ```text
+/// row groups [1, 2] [3, 4]: ordered, because 2 <= 3
+/// row groups [1, 4] [2, 3]: not ordered, because 4 > 2
+/// ```
+///
+/// A later column must be ordered only where all earlier columns are equal.
+/// For `a ASC, b ASC`:
+///
+/// ```text
+/// row groups [(1, 8), (1, 9)] [(2, 0), (2, 1)]: ordered by (a, b), because a increases
+/// row groups [(1, 8), (1, 9)] [(1, 0), (1, 1)]: ordered by (a) only, because a is equal and 9 > 0
+/// ```
+///
+/// A column whose order cannot be proved, for example because it has no
+/// usable statistics, counts as not ordered. Ordering is optional information,
+/// so this never fails the query.
+///
+/// NaN values are not covered. The statistics exclude NaN, so a float column
+/// with NaN values can be reported as ordered when it is not, see
+/// <https://github.com/apache/datafusion/issues/15812>.
+fn num_columns_ordered_across_row_groups(
+    metadata: &ParquetMetaData,
+    sorting_columns: &[SortingColumn],
+) -> usize {
+    let row_groups = metadata.row_groups();
+    if row_groups.len() < 2 {
+        return sorting_columns.len();
+    }
+    let file_metadata = metadata.file_metadata();
+    let parquet_schema = file_metadata.schema_descr();
+    let Ok(arrow_schema) =
+        parquet_to_arrow_schema(parquet_schema, file_metadata.key_value_metadata())
+    else {
+        return 0;
+    };
+    let resolver = LeafResolver::new(parquet_schema, &arrow_schema);
+
+    let mut sort_exprs = vec![];
+    let mut fields = vec![];
+    let mut mins = vec![];
+    let mut maxes = vec![];
+    for (num_ordered, sorting_column) in sorting_columns.iter().enumerate() {
+        let Some((min, max)) = row_group_min_max(metadata, &resolver, sorting_column)
+        else {
+            return num_ordered;
+        };
+        // `MinMaxStatistics` finds a column by name, so name it by its position
+        let name = num_ordered.to_string();
+        sort_exprs.push(PhysicalSortExpr::new(
+            Arc::new(Column::new(&name, num_ordered)),
+            SortOptions::new(sorting_column.descending, sorting_column.nulls_first),
+        ));
+        fields.push(Field::new(name, min.data_type().clone(), true));
+        mins.push(min);
+        maxes.push(max);
+
+        let statistics = || {
+            let schema = Arc::new(Schema::new(fields.clone()));
+            let mins = RecordBatch::try_new(Arc::clone(&schema), mins.clone()).ok()?;
+            let maxes = RecordBatch::try_new(Arc::clone(&schema), maxes.clone()).ok()?;
+            let sort_order = LexOrdering::new(sort_exprs.iter().cloned())?;
+            MinMaxStatistics::new(&sort_order, &schema, mins, maxes).ok()
+        };
+        let Some(statistics) = statistics().filter(|statistics| statistics.is_sorted())
+        else {
+            return num_ordered;
+        };
+        // Each row group ends before the next one starts, so the later sorting
+        // columns cannot change the order
+        if (1..row_groups.len()).all(|i| statistics.max(i - 1) < statistics.min(i)) {
+            break;
+        }
+    }
+    sorting_columns.len()
+}
+
+/// Returns the min and the max of `sorting_column` in each row group, as two
+/// arrays with one entry per row group. Where a row group has NULLs, the entry
+/// on the side where NULLs sort is NULL. Returns `None` if the statistics do
+/// not provide the values.
+fn row_group_min_max(
+    metadata: &ParquetMetaData,
+    resolver: &LeafResolver,
+    sorting_column: &SortingColumn,
+) -> Option<(ArrayRef, ArrayRef)> {
+    let row_groups = metadata.row_groups();
+    let file_metadata = metadata.file_metadata();
+    let parquet_schema = file_metadata.schema_descr();
+    let column_orders = file_metadata.column_orders().map(Vec::as_slice);
+    let column_index = usize::try_from(sorting_column.column_idx).ok()?;
+    let name = parquet_schema.columns().get(column_index)?.name();
+    // The statistics must belong to the sorting column
+    if resolver.leaf_index(name) != Some(column_index) {
+        return None;
+    }
+    // Bounds written in another order than Arrow's, such as the deprecated
+    // signed byte order, do not bound the rows
+    if has_untrusted_min_max_order(parquet_schema, column_orders, column_index)
+        || has_untrusted_byte_array_stats(parquet_schema, Some(column_index), row_groups)
+    {
+        return None;
+    }
+    let converter = resolver
+        .converter(name)
+        .ok()?
+        .with_missing_null_counts_as_zero(false);
+    let mins = converter.row_group_mins(row_groups).ok()?;
+    let maxes = converter.row_group_maxes(row_groups).ok()?;
+    let null_counts = converter.row_group_null_counts(row_groups).ok()?;
+
+    let bounds_are_known = null_counts.null_count() == 0
+        && row_groups.iter().enumerate().all(|(i, row_group)| {
+            // A row group with only NULLs has no min and max
+            null_counts.value(i) == row_group.num_rows() as u64
+                || (mins.is_valid(i) && maxes.is_valid(i))
+        });
+    if !bounds_are_known {
+        return None;
+    }
+
+    // Statistics exclude nulls, which sort before or after all values. In a
+    // descending column the values that sort first are the maxes.
+    let has_nulls = BooleanArray::from_unary(&null_counts, |count| count > 0);
+    let nulls_on_min = sorting_column.nulls_first != sorting_column.descending;
+    if nulls_on_min {
+        Some((nullif(&mins, &has_nulls).ok()?, maxes))
+    } else {
+        Some((mins, nullif(&maxes, &has_nulls).ok()?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Int32Array;
+    use arrow::array::{Int32Array, RecordBatch};
     use arrow::compute::SortOptions;
-    use arrow::datatypes::Field;
+    use arrow::datatypes::{Field, Fields};
+    use chrono::DateTime;
+    use datafusion_execution::cache::default_cache::DefaultCache;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use parquet::arrow::ArrowWriter;
 
     #[test]
     fn test_lex_ordering_to_sorting_columns_uses_writer_schema() -> Result<()> {
@@ -1300,6 +1550,49 @@ mod tests {
                 },
             ]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_lex_ordering_to_sorting_columns_uses_leaf_index() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new(
+                "st",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("y", DataType::Int32, true),
+                ])),
+                true,
+            ),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+
+        // The struct takes leaves 0 and 1, so `b` is leaf 3, not field 2
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("b", 2)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let sorting_columns =
+            lex_ordering_to_sorting_columns(&ordering, &schema, &schema)?;
+        assert_eq!(
+            sorting_columns,
+            vec![SortingColumn {
+                column_idx: 3,
+                descending: false,
+                nulls_first: true,
+            }]
+        );
+
+        // A nested column can't be a Parquet sorting column
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("st", 0)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        assert!(lex_ordering_to_sorting_columns(&ordering, &schema, &schema).is_err());
 
         Ok(())
     }
@@ -1420,6 +1713,20 @@ mod tests {
             column_stats: Vec<Option<ParquetStatistics>>,
             num_rows: i64,
         ) -> RowGroupMetaData {
+            create_row_group_with_stats_and_dictionary_page(
+                schema_descr,
+                column_stats,
+                num_rows,
+                None,
+            )
+        }
+
+        fn create_row_group_with_stats_and_dictionary_page(
+            schema_descr: &Arc<SchemaDescriptor>,
+            column_stats: Vec<Option<ParquetStatistics>>,
+            num_rows: i64,
+            dictionary_page_offset: Option<i64>,
+        ) -> RowGroupMetaData {
             let columns: Vec<ColumnChunkMetaData> = column_stats
                 .into_iter()
                 .enumerate()
@@ -1429,7 +1736,18 @@ mod tests {
                     if let Some(s) = stats {
                         builder = builder.set_statistics(s);
                     }
-                    builder.set_num_values(num_rows).build().unwrap()
+                    if dictionary_page_offset.is_some() {
+                        builder = builder.set_page_encoding_stats_mask(
+                            parquet::basic::EncodingMask::new_from_encodings(
+                                [parquet::basic::Encoding::RLE_DICTIONARY].iter(),
+                            ),
+                        );
+                    }
+                    builder
+                        .set_num_values(num_rows)
+                        .set_dictionary_page_offset(dictionary_page_offset)
+                        .build()
+                        .unwrap()
                 })
                 .collect();
 
@@ -1458,6 +1776,233 @@ mod tests {
             );
 
             ParquetMetaData::new(file_meta, row_groups)
+        }
+
+        #[test]
+        fn test_ordering_across_row_groups() -> Result<()> {
+            let descriptor = create_schema_descr(1);
+            let schema = create_arrow_schema(1);
+            let sorted = Some(vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: false,
+            }]);
+            let stats = |min, max| {
+                Some(ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    false,
+                ))
+            };
+            let stats_without_null_count = |min, max| {
+                Some(ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    None,
+                    false,
+                ))
+            };
+            let row_group = |stats, sorting_columns: &Option<Vec<SortingColumn>>| {
+                create_row_group_with_stats(&descriptor, vec![stats], 2)
+                    .into_builder()
+                    .set_sorting_columns(sorting_columns.clone())
+                    .build()
+                    .unwrap()
+            };
+            let cases = [
+                (
+                    "ordered",
+                    vec![
+                        row_group(stats(1, 2), &sorted),
+                        row_group(stats(3, 4), &sorted),
+                    ],
+                    true,
+                ),
+                (
+                    "not ordered",
+                    vec![
+                        row_group(stats(1, 4), &sorted),
+                        row_group(stats(2, 3), &sorted),
+                    ],
+                    false,
+                ),
+                (
+                    "sorting columns differ",
+                    vec![
+                        row_group(stats(1, 2), &sorted),
+                        row_group(stats(3, 4), &None),
+                    ],
+                    false,
+                ),
+                (
+                    "statistics missing",
+                    vec![row_group(None, &sorted), row_group(None, &sorted)],
+                    false,
+                ),
+                (
+                    "null counts missing",
+                    vec![
+                        row_group(stats_without_null_count(1, 2), &sorted),
+                        row_group(stats_without_null_count(3, 4), &sorted),
+                    ],
+                    false,
+                ),
+                (
+                    "one row group without statistics",
+                    vec![row_group(None, &sorted)],
+                    true,
+                ),
+            ];
+
+            for (name, row_groups, expected) in cases {
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&descriptor), row_groups);
+
+                let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+
+                assert_eq!(ordering.is_some(), expected, "{name}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_ordering_across_row_groups_with_nulls_first() -> Result<()> {
+            let descriptor = create_schema_descr(1);
+            let schema = create_arrow_schema(1);
+            for (descending, first, second) in
+                [(false, (1, 2), (3, 4)), (true, (3, 4), (1, 2))]
+            {
+                let row_group = |(min, max), null_count| {
+                    let stats = ParquetStatistics::int32(
+                        Some(min),
+                        Some(max),
+                        None,
+                        Some(null_count),
+                        false,
+                    );
+                    create_row_group_with_stats(&descriptor, vec![Some(stats)], 3)
+                        .into_builder()
+                        .set_sorting_columns(Some(vec![SortingColumn {
+                            column_idx: 0,
+                            descending,
+                            nulls_first: true,
+                        }]))
+                        .build()
+                        .unwrap()
+                };
+                for (null_count, expected) in [(0, true), (1, false)] {
+                    let metadata = create_parquet_metadata(
+                        Arc::clone(&descriptor),
+                        vec![row_group(first, 0), row_group(second, null_count)],
+                    );
+                    let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+                    assert_eq!(
+                        ordering.is_some(),
+                        expected,
+                        "descending: {descending}, null_count: {null_count}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// String bounds prove the order of rows only when the footer
+        /// declares the unsigned byte order and the bounds use it.
+        #[test]
+        fn test_ordering_across_row_groups_needs_trusted_byte_order() -> Result<()> {
+            use parquet::file::metadata::FileMetaData;
+            use parquet::schema::parser::parse_message_type;
+
+            let descriptor = Arc::new(SchemaDescriptor::new(Arc::new(
+                parse_message_type("message schema { optional binary s (STRING); }")?,
+            )));
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+            let row_group = |min: &str, max: &str, deprecated| {
+                let stats = ParquetStatistics::byte_array(
+                    Some(min.into()),
+                    Some(max.into()),
+                    None,
+                    Some(0),
+                    deprecated,
+                );
+                create_row_group_with_stats(&descriptor, vec![Some(stats)], 2)
+                    .into_builder()
+                    .set_sorting_columns(Some(vec![SortingColumn {
+                        column_idx: 0,
+                        descending: false,
+                        nulls_first: false,
+                    }]))
+                    .build()
+                    .unwrap()
+            };
+            let unsigned = ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED);
+
+            for (name, column_order, deprecated, expected) in [
+                ("unsigned order", Some(unsigned), false, true),
+                ("deprecated signed bounds", Some(unsigned), true, false),
+                ("column order missing", None, false, false),
+            ] {
+                let metadata = ParquetMetaData::new(
+                    FileMetaData::new(
+                        1,
+                        4,
+                        None,
+                        None,
+                        Arc::clone(&descriptor),
+                        column_order.map(|order| vec![order]),
+                    ),
+                    vec![
+                        row_group("a", "b", deprecated),
+                        row_group("c", "d", deprecated),
+                    ],
+                );
+
+                let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+
+                assert_eq!(ordering.is_some(), expected, "{name}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn dictionary_promotion_uses_non_null_count_for_missing_ndv() {
+            let schema_descr = create_schema_descr(1);
+            let row_groups = vec![
+                create_row_group_with_stats_and_dictionary_page(
+                    &schema_descr,
+                    vec![Some(ParquetStatistics::int32(
+                        Some(1),
+                        Some(2),
+                        Some(2),
+                        Some(0),
+                        false,
+                    ))],
+                    2,
+                    Some(0),
+                ),
+                create_row_group_with_stats_and_dictionary_page(
+                    &schema_descr,
+                    vec![Some(ParquetStatistics::int32(
+                        None,
+                        None,
+                        None,
+                        Some(2),
+                        false,
+                    ))],
+                    2,
+                    Some(0),
+                ),
+            ];
+            let metadata = create_parquet_metadata(Arc::clone(&schema_descr), row_groups);
+
+            assert_eq!(
+                dictionary_promotion_candidates(&metadata, &schema_descr, Some(2)),
+                HashSet::from(["col_0".to_string()])
+            );
         }
 
         #[test]
@@ -1494,6 +2039,43 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(statistics.column_statistics[0].null_count, expected);
+            }
+        }
+
+        #[test]
+        fn test_missing_null_counts_are_zero_by_writer() {
+            for (created_by, expected) in [
+                (Some("parquet-rs version 53.0.0"), true),
+                (Some("parquet-rs version 52.2.0"), true),
+                (Some("parquet-rs version 53.0.0-SNAPSHOT"), true),
+                (Some("parquet-rs version 53.1.0"), false),
+                (Some("parquet-rs version 54.0.0"), false),
+                (Some("datafusion version 42.0.0"), true),
+                (Some("datafusion version 42.1.0"), false),
+                (Some("datafusion version 56.0.0"), false),
+                (Some("parquet-mr version 1.13.1 (build abc)"), false),
+                (Some("parquet-cpp-arrow version 53.0.0"), false),
+                (Some("impala version 4.0.0"), false),
+                (Some("parquet-rs 53.0.0"), false),
+                (Some("parquet-rs version unknown"), false),
+                (Some("parquet-rs version 53"), false),
+                (Some("custom writer"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let file_metadata = FileMetaData::new(
+                    1,
+                    0,
+                    created_by.map(str::to_owned),
+                    None,
+                    create_schema_descr(1),
+                    None,
+                );
+                assert_eq!(
+                    missing_null_counts_are_zero(&file_metadata),
+                    expected,
+                    "created_by: {created_by:?}"
+                );
             }
         }
 
@@ -1985,5 +2567,102 @@ mod tests {
                 "name column should have Inexact(5) distinct_count"
             );
         }
+    }
+
+    /// Writes a one row Parquet file with column `a` = `value` to `store`.
+    async fn put_single_value_file(
+        store: &dyn ObjectStore,
+        path: &Path,
+        value: i32,
+    ) -> u64 {
+        let batch = RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(Int32Array::from(vec![value])) as _,
+        )])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let size = data.len() as u64;
+        store.put(path, data.into()).await.unwrap();
+        size
+    }
+
+    /// Files with the same path, size and last modified time in two object
+    /// stores must not share an entry in the (shared) file metadata cache.
+    #[tokio::test]
+    async fn test_file_metadata_cache_is_keyed_by_object_store() -> Result<()> {
+        let store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store_b: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url_a = ObjectStoreUrl::parse("memory://bucket-a")?;
+        let url_b = ObjectStoreUrl::parse("memory://bucket-b")?;
+        let path = Path::from("t/x.parquet");
+        let size_a = put_single_value_file(store_a.as_ref(), &path, 1).await;
+        let size_b = put_single_value_file(store_b.as_ref(), &path, 2).await;
+        assert_eq!(size_a, size_b);
+
+        // The same `ObjectMeta` is valid for both files
+        let object_meta = ObjectMeta {
+            location: path.clone(),
+            last_modified: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            size: size_a,
+            e_tag: None,
+            version: None,
+        };
+
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+        let fetch = |store: &Arc<dyn ObjectStore>, url: &ObjectStoreUrl| {
+            let store = Arc::clone(store);
+            let url = url.clone();
+            let cache = Arc::clone(&cache);
+            let object_meta = object_meta.clone();
+            async move {
+                DFParquetMetadata::new(store.as_ref(), &object_meta)
+                    .with_file_metadata_cache(Some((cache, url)))
+                    .fetch_metadata()
+                    .await
+            }
+        };
+
+        let max_value_of_a = |metadata: &ParquetMetaData| match metadata
+            .row_group(0)
+            .column(0)
+            .statistics()
+        {
+            Some(ParquetStatistics::Int32(stats)) => *stats.max_opt().unwrap(),
+            other => panic!("unexpected statistics {other:?}"),
+        };
+
+        let metadata_a = fetch(&store_a, &url_a).await?;
+        assert_eq!(max_value_of_a(&metadata_a), 1);
+        assert_eq!(cache.len(), 1);
+
+        // Store B's file is read from store B, not served from store A's entry
+        let metadata_b = fetch(&store_b, &url_b).await?;
+        assert_eq!(max_value_of_a(&metadata_b), 2);
+        assert_eq!(cache.len(), 2);
+
+        // Both stores now hit their own entries
+        let metadata_a_again = fetch(&store_a, &url_a).await?;
+        assert!(Arc::ptr_eq(&metadata_a, &metadata_a_again));
+        let metadata_b_again = fetch(&store_b, &url_b).await?;
+        assert!(Arc::ptr_eq(&metadata_b, &metadata_b_again));
+
+        // The cache keys identify the object store
+        let mut keys: Vec<String> = cache
+            .list_entries()
+            .keys()
+            .map(|key| key.to_string())
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "memory://bucket-a/t/x.parquet",
+                "memory://bucket-b/t/x.parquet"
+            ]
+        );
+        Ok(())
     }
 }

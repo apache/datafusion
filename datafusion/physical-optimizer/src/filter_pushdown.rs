@@ -51,11 +51,6 @@ use itertools::{Itertools, izip};
 ///
 /// ```text
 /// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///             │
-///             ▼
-/// ┌──────────────────────┐
 /// │      FilterExec      │
 /// │  filters = [ id=1]   │
 /// └──────────────────────┘
@@ -77,11 +72,6 @@ use itertools::{Itertools, izip};
 ///
 /// ```text
 /// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///           │
-///           ▼
-/// ┌──────────────────────┐
 /// │    DataSourceExec    │
 /// │    projection = *    │
 /// │   filters = [ id=1]  │
@@ -95,11 +85,6 @@ use itertools::{Itertools, izip};
 /// creates a new column that the filter depends on.
 ///
 /// ```text
-/// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///             │
-///             ▼
 /// ┌──────────────────────┐
 /// │      FilterExec      │
 /// │    filters =         │
@@ -126,11 +111,6 @@ use itertools::{Itertools, izip};
 ///
 /// ```text
 /// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///             │
-///             ▼
-/// ┌──────────────────────┐
 /// │      FilterExec      │
 /// │    filters =         │
 /// │     [cost>50]        │
@@ -154,11 +134,6 @@ use itertools::{Itertools, izip};
 /// instead of `cost > 50`:
 ///
 /// ```text
-/// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///            │
-///            ▼
 /// ┌──────────────────────┐
 /// │    ProjectionExec    │
 /// │ cost = price * 1.2   │
@@ -430,6 +405,16 @@ fn push_down_filters(
     config: &ConfigOptions,
     phase: FilterPushdownPhase,
 ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+    // A node with a fetch picks its rows before a filter from above applies, so
+    // that filter can't move below or into it. The node's own filters still can.
+    if node.fetch().is_some() && !parent_predicates.is_empty() {
+        let result = push_down_filters(node, vec![], config, phase)?;
+        return Ok(FilterPushdownPropagation {
+            filters: vec![PushedDown::No; parent_predicates.len()],
+            updated_node: result.updated_node,
+        });
+    }
+
     let mut parent_filter_pushdown_supports: Vec<Vec<PushedDown>> =
         vec![vec![]; parent_predicates.len()];
 

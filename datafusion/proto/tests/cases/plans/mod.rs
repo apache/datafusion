@@ -21,16 +21,21 @@ use datafusion_proto::physical_plan::{
 use std::sync::Arc;
 
 mod aggregates;
+mod data_sink_registry;
+mod data_source_layers;
+mod data_source_registry;
 mod dispatch;
 mod dynamic_filters;
 mod expr_registry;
 mod exprs;
 mod extensions;
 mod filters;
+mod function_registry;
 mod joins;
 mod lazy_memory;
 mod leaves;
 mod limits;
+mod materialized_cte;
 mod misc;
 mod scalar_subquery;
 mod sinks;

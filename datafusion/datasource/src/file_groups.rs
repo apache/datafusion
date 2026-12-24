@@ -358,9 +358,12 @@ impl FileGroupPartitioner {
 /// in the group for the **full table schema** (file columns + partition columns).
 ///
 /// Partition column statistics are derived from the individual file partition values:
-/// - `min` = minimum partition value across all files in the group
-/// - `max` = maximum partition value across all files in the group
-/// - `null_count` = 0 (partition values are never null)
+/// - `min` / `max` = minimum / maximum partition value across all files in the group.
+///   When merging multiple files, only files whose counts prove them empty or all-null
+///   are skipped (see #26748); bounds may stay absent when the counts cannot rule out
+///   non-null values. A single-file group keeps that file's statistics unchanged, so an
+///   empty file may still carry bounds derived from its partition value.
+/// - `null_count` = the number of rows in files with a null partition value
 ///
 /// This allows query optimizers to prune entire file groups based on partition bounds.
 #[derive(Debug, Clone)]
@@ -491,7 +494,6 @@ impl FileGroup {
     /// Values are sorted with [`SortOptions::default()`] and cut into at most
     /// `max_target_partitions` contiguous chunks so routing a file's `partition_values`
     /// through the split points yields the group it was placed in.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
     pub fn group_by_partition_values_with_split_points(
         self,
         max_target_partitions: usize,

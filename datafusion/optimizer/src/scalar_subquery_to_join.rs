@@ -22,7 +22,7 @@ use datafusion_common::tree_node::{
 use datafusion_common::{Column, Result, ScalarValue, assert_or_internal_err, plan_err};
 use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit, not, when};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit, when};
 
 /// Optimizer rule that rewrites scalar subquery filters to joins and places an
 /// additional projection on top of the filter to preserve the original schema.
@@ -345,15 +345,52 @@ fn build_join(
         .collected_count_expr_map
         .get(&decorrelated_subquery)
         .cloned();
-    let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)
-        .alias(subquery_alias.to_string())?
-        .build()?;
-
     let join_filter_opt = build_join_filter(
         pull_up.join_filters,
         pull_up.correlated_subquery_cols_map.values().flatten(),
+        decorrelated_subquery.schema(),
         subquery_alias,
     )?;
+
+    // A HAVING or outer-only filter recorded from above the aggregate cannot
+    // be rewritten into the join when the output column gets a compensation
+    // CASE below. Kept in the ON, a row the condition rejects looks unmatched
+    // and falls back to the empty-input default, which is the issue's wrong 0. Checked
+    // in the compensation CASE instead, the condition would have to be
+    // evaluated twice, against the defaults for an unmatched row and against
+    // the actual output for a matched one, and neither evaluation is right
+    // for the rows the other one covers. The gate looks at the output column
+    // alone because the map also holds aggregates that appear only in the
+    // HAVING, whose NULL defaults need no CASE; an output whose own default
+    // is NULL (the subquery projects `max`, say) keeps filtering in the ON as
+    // before, which is correct there because an unmatched row is NULL either
+    // way. Rather than guess, reject the query.
+    let output_name = subquery_plan.schema().field(0).name();
+    let output_needs_compensation = match collected_count_expr_map
+        .as_ref()
+        .and_then(|expr_map| expr_map.get(output_name))
+    {
+        Some(default_expr) => {
+            !evaluates_to_null(default_expr.clone(), default_expr.column_refs())?
+        }
+        None => false,
+    };
+    // A pulled up `HAVING` is only applied through the count bug compensation
+    // below, which skips the expressions that are NULL on empty input. Keep
+    // the subquery correlated rather than drop the `HAVING` for its output.
+    // <https://github.com/apache/datafusion/issues/26505>
+    if pull_up.pull_up_having_expr.is_some() && !output_needs_compensation {
+        return Ok(None);
+    }
+    if output_needs_compensation && !pull_up.having_like_join_filters.is_empty() {
+        return plan_err!(
+            "Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns, and this rewrite cannot evaluate it against both the group and the empty input without risking wrong results. Move the condition outside the subquery"
+        );
+    }
+
+    let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)
+        .alias(subquery_alias.to_string())?
+        .build()?;
 
     // When pull-up did not extract any usable join keys (a correlated subquery
     // whose predicate references only outer columns), fall back to `ON true`:
@@ -378,11 +415,11 @@ fn build_join(
         // `CASE expr WHEN` comparison rule never applies, and the only type
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
-        let mut expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
+        let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
         let having_arm = pull_up
             .pull_up_having_expr
             .as_ref()
-            .map(|f| (not(f.clone()), lit(ScalarValue::Null)));
+            .map(|f| (f.clone().is_not_true(), lit(ScalarValue::Null)));
         for (name, result) in expr_map {
             if evaluates_to_null(result.clone(), result.column_refs())? {
                 // Aggregates whose empty-input value is NULL (max/min/sum/…)
@@ -402,10 +439,8 @@ fn build_join(
                 builder = builder.when(when_expr.clone(), then_expr.clone());
             }
             let compensation_expr = builder.otherwise(Expr::Column(value_col.clone()))?;
-            compensation_exprs.insert(
-                value_col,
-                compensation_expr.rewrite(&mut expr_rewrite).data()?,
-            );
+            compensation_exprs
+                .insert(value_col, expr_rewrite.coerce_expr(compensation_expr)?);
         }
     }
 

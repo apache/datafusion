@@ -24,7 +24,8 @@
 //! # Architecture
 //!
 //! `optimize` runs several tree traversals. The defining property of this
-//! rule is **Phase 2**: a single combined bottom-up pass that resolves
+//! rule is **Phase 2**: a combined bottom-up pass, after a top-down step that
+//! marks the inputs of limits, that resolves
 //! distribution *and* sorting for each node together. The surrounding phases
 //! are independent traversals (top-down join-key reorder, then several
 //! follow-up sort/order rewrites). Some of those could be consolidated
@@ -34,10 +35,12 @@
 //! EnsureRequirements::optimize(plan)
 //! │
 //! ├─ Phase 0: top-down Interleave → Union      (replace_interleave_with_union)
+//! │           and Auto join modes resolved     (resolve_auto_join_mode)
 //! │
 //! ├─ Phase 1: top-down join-key reorder        (adjust_input_keys_ordering)
 //! │
-//! ├─ Phase 2: combined distribution + sorting  (single bottom-up pass)
+//! ├─ Phase 2: combined distribution + sorting  (limit inputs marked top-down,
+//! │   then one bottom-up pass)
 //! │   └─ For each node (bottom-up), for each child:
 //! │       Step 1: ensure distribution requirement
 //! │         └─ insert RepartitionExec / CoalescePartitionsExec /
@@ -144,6 +147,7 @@ use crate::PhysicalOptimizerRule;
 use crate::optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
 };
+use enforce_distribution::{replace_interleave_with_union, resolve_auto_join_mode};
 
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
@@ -187,8 +191,16 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         // Interleaves are distribution artifacts of Phase 2, which re-derives
         // them from the children's final partitioning. Keeping them would
         // fail as soon as a child loses the partitioning they depend on.
-        use super::enforce_distribution::replace_interleave_with_union;
-        let plan = plan.transform_down(replace_interleave_with_union).data()?;
+        //
+        // A hash join still in `Auto` mode declares no distribution, so it would
+        // get no repartitioning. `JoinSelection` normally picks the mode earlier;
+        // when it hasn't, pick one here that enforcement can satisfy.
+        let plan = plan
+            .transform_down(|plan| {
+                replace_interleave_with_union(plan)?
+                    .transform_data(|plan| resolve_auto_join_mode(plan, config))
+            })
+            .data()?;
 
         // Phase 1: Join key reordering (top-down, from EnforceDistribution)
         use super::enforce_distribution::{
@@ -204,10 +216,11 @@ impl PhysicalOptimizerRule for EnsureRequirements {
                 .data()?
         };
 
-        // Phase 2: Combined distribution + sorting enforcement (single bottom-up pass)
+        // Phase 2: Combined distribution + sorting enforcement. The inputs of
+        // limits are marked top-down, then one pass runs bottom-up.
         // For each node: distribution first, then sorting.
         use super::enforce_distribution::{
-            DistributionContext, ensure_distribution_with_stats,
+            DistributionContext, ensure_distribution_with_stats, mark_limit_inputs,
         };
         use super::enforce_sorting::{PlanWithCorrespondingSort, ensure_sorting};
 
@@ -215,7 +228,7 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         let dist_ctx = DistributionContext::new_default(plan);
         let dist_ctx = with_statistics_context(context, |stats_ctx| {
             dist_ctx
-                .transform_up(|ctx| {
+                .transform_down_up(mark_limit_inputs, |ctx| {
                     ensure_distribution_with_stats(ctx, config, stats_ctx)
                 })
                 .data()

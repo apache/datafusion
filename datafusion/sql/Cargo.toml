@@ -40,7 +40,6 @@ recursive_protection = ["dep:recursive", "dep:stacker"]
 [dependencies]
 arrow = { workspace = true }
 arrow-schema = { workspace = true }
-bigdecimal = { workspace = true }
 chrono = { workspace = true }
 datafusion-common = { workspace = true, features = ["sql"] }
 datafusion-expr = { workspace = true, features = ["sql"] }

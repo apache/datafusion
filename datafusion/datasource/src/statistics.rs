@@ -27,7 +27,14 @@ use datafusion_physical_plan::Statistics;
 /// A normalized representation of file min/max statistics that allows for efficient sorting & comparison.
 /// The min/max values are ordered by [`Self::sort_order`].
 /// Furthermore, any columns that are reversed in the sort order have their min/max values swapped.
-pub(crate) struct MinMaxStatistics {
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub struct MinMaxStatistics {
     min_by_sort_order: Rows,
     max_by_sort_order: Rows,
     sort_order: LexOrdering,
@@ -35,13 +42,11 @@ pub(crate) struct MinMaxStatistics {
 
 impl MinMaxStatistics {
     /// Sort order used to sort the statistics
-    #[expect(unused)]
     pub fn sort_order(&self) -> &LexOrdering {
         &self.sort_order
     }
 
     /// Min value at index
-    #[expect(unused)]
     pub fn min(&'_ self, idx: usize) -> Row<'_> {
         self.min_by_sort_order.row(idx)
     }
@@ -405,7 +410,6 @@ mod tests {
     use crate::PartitionedFile;
     use crate::file_groups::FileGroup;
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::stats::Precision;
     use datafusion_physical_plan::ColumnStatistics;
 
     fn test_schema() -> SchemaRef {
@@ -519,6 +523,58 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("statistics not found for partition"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn min_max_statistics_null_partition_value() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("d", DataType::Date32, true),
+        ]));
+        let sort_order =
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("d", 1)))].into();
+        let file = |path: &str, d: Option<i32>| {
+            let mut pf = PartitionedFile::new(path, 1);
+            pf.partition_values = vec![ScalarValue::Date32(d)];
+            pf.with_statistics(Arc::new(
+                Statistics::new_unknown(&test_schema())
+                    .with_num_rows(Precision::Exact(1)),
+            ))
+        };
+        let files = [file("d=1/f.parquet", Some(1)), file("null/f.parquet", None)];
+
+        let stats =
+            MinMaxStatistics::new_from_files(&sort_order, &schema, None, files.iter())?;
+
+        let sorted = stats.min_values_sorted();
+        assert_eq!(sorted.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 0]);
+        assert!(!stats.is_sorted());
+
+        Ok(())
+    }
+
+    #[test]
+    fn min_max_statistics_null_partition_value_unknown_num_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("d", DataType::Date32, true),
+        ]));
+        let sort_order =
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("d", 1)))].into();
+        let mut pf = PartitionedFile::new("null/f.parquet", 1);
+        pf.partition_values = vec![ScalarValue::Date32(None)];
+        let files =
+            [pf.with_statistics(Arc::new(Statistics::new_unknown(&test_schema())))];
+
+        let Err(err) =
+            MinMaxStatistics::new_from_files(&sort_order, &schema, None, files.iter())
+        else {
+            panic!("expected missing statistics error")
+        };
+        assert!(
+            err.to_string().contains("statistics not found"),
             "unexpected error: {err:?}"
         );
     }

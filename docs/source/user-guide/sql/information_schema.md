@@ -57,7 +57,6 @@ select * from information_schema.df_settings;
 | name                                            | setting |
 +-------------------------------------------------+---------+
 | datafusion.execution.batch_size                 | 8192    |
-| datafusion.execution.coalesce_batches           | true    |
 | datafusion.execution.time_zone                  | UTC     |
 | datafusion.explain.logical_plan_only            | false   |
 | datafusion.explain.physical_plan_only           | false   |

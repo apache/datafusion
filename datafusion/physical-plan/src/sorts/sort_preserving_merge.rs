@@ -164,7 +164,6 @@ impl SortPreservingMergeExec {
         // Other input orderings hold only within each partition:
         if input_partitions > 1 {
             eq_properties.clear_orderings();
-            eq_properties.clear_groupings();
         }
         eq_properties.clear_per_partition_constants();
         eq_properties.add_ordering(ordering);
@@ -405,6 +404,10 @@ impl ExecutionPlan for SortPreservingMergeExec {
     ) -> Result<Arc<Statistics>> {
         let stats = input_stats[0].as_ref().clone();
         Ok(Arc::new(stats.with_fetch(self.fetch, 0, 1)?))
+    }
+
+    fn only_changes_distribution(&self) -> bool {
+        true
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
