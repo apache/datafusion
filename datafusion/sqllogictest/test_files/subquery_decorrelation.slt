@@ -429,11 +429,21 @@ statement ok
 CREATE TABLE b(id INT, y INT) AS VALUES (1, 1), (2, 2);
 
 # correlated_filter_below_nullable_side_of_left_join
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1 true
 # 5 true
-query error Physical plan does not support logical expression Exists
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query IB
 SELECT o.k, EXISTS (SELECT 1 FROM a LEFT JOIN (SELECT * FROM b WHERE b.y = o.k) AS b ON a.id = b.id WHERE b.y IS NULL) AS e FROM o ORDER BY k;
+----
+1 true
+5 true
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE o;
@@ -670,9 +680,17 @@ statement ok
 CREATE TABLE b(k INT, v INT) AS VALUES (1, 100), (1, 200), (2, 300);
 
 # exists_with_limit_below_having
-# Fails today. Expected (DuckDB): no rows
-query error Physical plan does not support logical expression Exists
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB): no rows
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
 SELECT a.k FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.k, b.v FROM b WHERE b.k = a.k LIMIT 1) sub HAVING COUNT(*) > 1) ORDER BY 1;
+----
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE a;

@@ -1047,6 +1047,65 @@ DROP TABLE lo;
 statement ok
 DROP TABLE li;
 
+# Derived tables below operators that the predicate pull-up doesn't go
+# through. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+# An aggregate over a derived table: the dependent join is pushed below the
+# alias, and the columns of D keep their own names above it.
+query II
+SELECT o.id, (SELECT sum(x.v) FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x) AS s FROM lo o ORDER BY o.id;
+----
+1 60
+2 40
+3 NULL
+4 110
+
+# Two nested derived tables below an aggregate.
+query II
+SELECT o.id, (SELECT max(y.w) FROM (SELECT x.v AS w FROM (SELECT li.v FROM li WHERE li.k = o.k) AS x) AS y) AS s FROM lo o ORDER BY o.id;
+----
+1 30
+2 40
+3 NULL
+4 NULL
+
+# A derived table that renames its columns, below a filter that reads a
+# binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT * FROM li WHERE li.k = o.k) AS x(a, b, c) WHERE x.c > o.t) AS s FROM lo o ORDER BY o.id;
+----
+1 2
+2 0
+3 0
+4 0
+
+# A full join of two derived tables that each read a binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT * FROM li WHERE li.k = o.k) i FULL JOIN (SELECT * FROM lj WHERE lj.w > o.t) j ON i.id = j.id) AS s FROM lo o ORDER BY o.id;
+----
+1 6
+2 1
+3 5
+4 5
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 
