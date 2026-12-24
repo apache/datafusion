@@ -651,9 +651,6 @@ impl serde::Serialize for AggregateUdfExprNode {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.fun_name.is_empty() {
-            len += 1;
-        }
         if !self.args.is_empty() {
             len += 1;
         }
@@ -672,10 +669,10 @@ impl serde::Serialize for AggregateUdfExprNode {
         if self.null_treatment.is_some() {
             len += 1;
         }
-        let mut struct_ser = serializer.serialize_struct("datafusion.AggregateUDFExprNode", len)?;
-        if !self.fun_name.is_empty() {
-            struct_ser.serialize_field("funName", &self.fun_name)?;
+        if self.function.is_some() {
+            len += 1;
         }
+        let mut struct_ser = serializer.serialize_struct("datafusion.AggregateUDFExprNode", len)?;
         if !self.args.is_empty() {
             struct_ser.serialize_field("args", &self.args)?;
         }
@@ -698,6 +695,16 @@ impl serde::Serialize for AggregateUdfExprNode {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
             struct_ser.serialize_field("nullTreatment", &v)?;
         }
+        if let Some(v) = self.function.as_ref() {
+            match v {
+                aggregate_udf_expr_node::Function::FunName(v) => {
+                    struct_ser.serialize_field("funName", v)?;
+                }
+                aggregate_udf_expr_node::Function::Extension(v) => {
+                    struct_ser.serialize_field("extension", v)?;
+                }
+            }
+        }
         struct_ser.end()
     }
 }
@@ -708,8 +715,6 @@ impl<'de> serde::Deserialize<'de> for AggregateUdfExprNode {
         D: serde::Deserializer<'de>,
     {
         const FIELDS: &[&str] = &[
-            "fun_name",
-            "funName",
             "args",
             "distinct",
             "filter",
@@ -719,17 +724,21 @@ impl<'de> serde::Deserialize<'de> for AggregateUdfExprNode {
             "funDefinition",
             "null_treatment",
             "nullTreatment",
+            "fun_name",
+            "funName",
+            "extension",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            FunName,
             Args,
             Distinct,
             Filter,
             OrderBy,
             FunDefinition,
             NullTreatment,
+            FunName,
+            Extension,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -751,13 +760,14 @@ impl<'de> serde::Deserialize<'de> for AggregateUdfExprNode {
                         E: serde::de::Error,
                     {
                         match value {
-                            "funName" | "fun_name" => Ok(GeneratedField::FunName),
                             "args" => Ok(GeneratedField::Args),
                             "distinct" => Ok(GeneratedField::Distinct),
                             "filter" => Ok(GeneratedField::Filter),
                             "orderBy" | "order_by" => Ok(GeneratedField::OrderBy),
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
                             "nullTreatment" | "null_treatment" => Ok(GeneratedField::NullTreatment),
+                            "funName" | "fun_name" => Ok(GeneratedField::FunName),
+                            "extension" => Ok(GeneratedField::Extension),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -777,21 +787,15 @@ impl<'de> serde::Deserialize<'de> for AggregateUdfExprNode {
                 where
                     V: serde::de::MapAccess<'de>,
             {
-                let mut fun_name__ = None;
                 let mut args__ = None;
                 let mut distinct__ = None;
                 let mut filter__ = None;
                 let mut order_by__ = None;
                 let mut fun_definition__ = None;
                 let mut null_treatment__ = None;
+                let mut function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
-                        GeneratedField::FunName => {
-                            if fun_name__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("funName"));
-                            }
-                            fun_name__ = Some(map_.next_value()?);
-                        }
                         GeneratedField::Args => {
                             if args__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("args"));
@@ -830,16 +834,29 @@ impl<'de> serde::Deserialize<'de> for AggregateUdfExprNode {
                             }
                             null_treatment__ = map_.next_value::<::std::option::Option<NullTreatment>>()?.map(|x| x as i32);
                         }
+                        GeneratedField::FunName => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funName"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(aggregate_udf_expr_node::Function::FunName);
+                        }
+                        GeneratedField::Extension => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extension"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(aggregate_udf_expr_node::Function::Extension)
+;
+                        }
                     }
                 }
                 Ok(AggregateUdfExprNode {
-                    fun_name: fun_name__.unwrap_or_default(),
                     args: args__.unwrap_or_default(),
                     distinct: distinct__.unwrap_or_default(),
                     filter: filter__,
                     order_by: order_by__.unwrap_or_default(),
                     fun_definition: fun_definition__,
                     null_treatment: null_treatment__,
+                    function: function__,
                 })
             }
         }
@@ -11314,19 +11331,16 @@ impl serde::Serialize for HigherOrderUdfExprNode {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.fun_name.is_empty() {
-            len += 1;
-        }
         if !self.args.is_empty() {
             len += 1;
         }
         if self.fun_definition.is_some() {
             len += 1;
         }
-        let mut struct_ser = serializer.serialize_struct("datafusion.HigherOrderUDFExprNode", len)?;
-        if !self.fun_name.is_empty() {
-            struct_ser.serialize_field("funName", &self.fun_name)?;
+        if self.function.is_some() {
+            len += 1;
         }
+        let mut struct_ser = serializer.serialize_struct("datafusion.HigherOrderUDFExprNode", len)?;
         if !self.args.is_empty() {
             struct_ser.serialize_field("args", &self.args)?;
         }
@@ -11334,6 +11348,16 @@ impl serde::Serialize for HigherOrderUdfExprNode {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("funDefinition", pbjson::private::base64::encode(&v).as_str())?;
+        }
+        if let Some(v) = self.function.as_ref() {
+            match v {
+                higher_order_udf_expr_node::Function::FunName(v) => {
+                    struct_ser.serialize_field("funName", v)?;
+                }
+                higher_order_udf_expr_node::Function::Extension(v) => {
+                    struct_ser.serialize_field("extension", v)?;
+                }
+            }
         }
         struct_ser.end()
     }
@@ -11345,18 +11369,20 @@ impl<'de> serde::Deserialize<'de> for HigherOrderUdfExprNode {
         D: serde::Deserializer<'de>,
     {
         const FIELDS: &[&str] = &[
-            "fun_name",
-            "funName",
             "args",
             "fun_definition",
             "funDefinition",
+            "fun_name",
+            "funName",
+            "extension",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            FunName,
             Args,
             FunDefinition,
+            FunName,
+            Extension,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -11378,9 +11404,10 @@ impl<'de> serde::Deserialize<'de> for HigherOrderUdfExprNode {
                         E: serde::de::Error,
                     {
                         match value {
-                            "funName" | "fun_name" => Ok(GeneratedField::FunName),
                             "args" => Ok(GeneratedField::Args),
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
+                            "funName" | "fun_name" => Ok(GeneratedField::FunName),
+                            "extension" => Ok(GeneratedField::Extension),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -11400,17 +11427,11 @@ impl<'de> serde::Deserialize<'de> for HigherOrderUdfExprNode {
                 where
                     V: serde::de::MapAccess<'de>,
             {
-                let mut fun_name__ = None;
                 let mut args__ = None;
                 let mut fun_definition__ = None;
+                let mut function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
-                        GeneratedField::FunName => {
-                            if fun_name__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("funName"));
-                            }
-                            fun_name__ = Some(map_.next_value()?);
-                        }
                         GeneratedField::Args => {
                             if args__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("args"));
@@ -11425,12 +11446,25 @@ impl<'de> serde::Deserialize<'de> for HigherOrderUdfExprNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::FunName => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funName"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(higher_order_udf_expr_node::Function::FunName);
+                        }
+                        GeneratedField::Extension => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extension"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(higher_order_udf_expr_node::Function::Extension)
+;
+                        }
                     }
                 }
                 Ok(HigherOrderUdfExprNode {
-                    fun_name: fun_name__.unwrap_or_default(),
                     args: args__.unwrap_or_default(),
                     fun_definition: fun_definition__,
+                    function: function__,
                 })
             }
         }
@@ -28446,19 +28480,16 @@ impl serde::Serialize for ScalarUdfExprNode {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.fun_name.is_empty() {
-            len += 1;
-        }
         if !self.args.is_empty() {
             len += 1;
         }
         if self.fun_definition.is_some() {
             len += 1;
         }
-        let mut struct_ser = serializer.serialize_struct("datafusion.ScalarUDFExprNode", len)?;
-        if !self.fun_name.is_empty() {
-            struct_ser.serialize_field("funName", &self.fun_name)?;
+        if self.function.is_some() {
+            len += 1;
         }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ScalarUDFExprNode", len)?;
         if !self.args.is_empty() {
             struct_ser.serialize_field("args", &self.args)?;
         }
@@ -28466,6 +28497,16 @@ impl serde::Serialize for ScalarUdfExprNode {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("funDefinition", pbjson::private::base64::encode(&v).as_str())?;
+        }
+        if let Some(v) = self.function.as_ref() {
+            match v {
+                scalar_udf_expr_node::Function::FunName(v) => {
+                    struct_ser.serialize_field("funName", v)?;
+                }
+                scalar_udf_expr_node::Function::Extension(v) => {
+                    struct_ser.serialize_field("extension", v)?;
+                }
+            }
         }
         struct_ser.end()
     }
@@ -28477,18 +28518,20 @@ impl<'de> serde::Deserialize<'de> for ScalarUdfExprNode {
         D: serde::Deserializer<'de>,
     {
         const FIELDS: &[&str] = &[
-            "fun_name",
-            "funName",
             "args",
             "fun_definition",
             "funDefinition",
+            "fun_name",
+            "funName",
+            "extension",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            FunName,
             Args,
             FunDefinition,
+            FunName,
+            Extension,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -28510,9 +28553,10 @@ impl<'de> serde::Deserialize<'de> for ScalarUdfExprNode {
                         E: serde::de::Error,
                     {
                         match value {
-                            "funName" | "fun_name" => Ok(GeneratedField::FunName),
                             "args" => Ok(GeneratedField::Args),
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
+                            "funName" | "fun_name" => Ok(GeneratedField::FunName),
+                            "extension" => Ok(GeneratedField::Extension),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -28532,17 +28576,11 @@ impl<'de> serde::Deserialize<'de> for ScalarUdfExprNode {
                 where
                     V: serde::de::MapAccess<'de>,
             {
-                let mut fun_name__ = None;
                 let mut args__ = None;
                 let mut fun_definition__ = None;
+                let mut function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
-                        GeneratedField::FunName => {
-                            if fun_name__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("funName"));
-                            }
-                            fun_name__ = Some(map_.next_value()?);
-                        }
                         GeneratedField::Args => {
                             if args__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("args"));
@@ -28557,12 +28595,25 @@ impl<'de> serde::Deserialize<'de> for ScalarUdfExprNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::FunName => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("funName"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(scalar_udf_expr_node::Function::FunName);
+                        }
+                        GeneratedField::Extension => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extension"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(scalar_udf_expr_node::Function::Extension)
+;
+                        }
                     }
                 }
                 Ok(ScalarUdfExprNode {
-                    fun_name: fun_name__.unwrap_or_default(),
                     args: args__.unwrap_or_default(),
                     fun_definition: fun_definition__,
+                    function: function__,
                 })
             }
         }
@@ -32410,6 +32461,12 @@ impl serde::Serialize for WindowExprNode {
                 window_expr_node::WindowFunction::Udwf(v) => {
                     struct_ser.serialize_field("udwf", v)?;
                 }
+                window_expr_node::WindowFunction::ExtensionUdaf(v) => {
+                    struct_ser.serialize_field("extensionUdaf", v)?;
+                }
+                window_expr_node::WindowFunction::ExtensionUdwf(v) => {
+                    struct_ser.serialize_field("extensionUdwf", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -32437,6 +32494,10 @@ impl<'de> serde::Deserialize<'de> for WindowExprNode {
             "filter",
             "udaf",
             "udwf",
+            "extension_udaf",
+            "extensionUdaf",
+            "extension_udwf",
+            "extensionUdwf",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -32451,6 +32512,8 @@ impl<'de> serde::Deserialize<'de> for WindowExprNode {
             Filter,
             Udaf,
             Udwf,
+            ExtensionUdaf,
+            ExtensionUdwf,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -32482,6 +32545,8 @@ impl<'de> serde::Deserialize<'de> for WindowExprNode {
                             "filter" => Ok(GeneratedField::Filter),
                             "udaf" => Ok(GeneratedField::Udaf),
                             "udwf" => Ok(GeneratedField::Udwf),
+                            "extensionUdaf" | "extension_udaf" => Ok(GeneratedField::ExtensionUdaf),
+                            "extensionUdwf" | "extension_udwf" => Ok(GeneratedField::ExtensionUdwf),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -32573,6 +32638,20 @@ impl<'de> serde::Deserialize<'de> for WindowExprNode {
                                 return Err(serde::de::Error::duplicate_field("udwf"));
                             }
                             window_function__ = map_.next_value::<::std::option::Option<_>>()?.map(window_expr_node::WindowFunction::Udwf);
+                        }
+                        GeneratedField::ExtensionUdaf => {
+                            if window_function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extensionUdaf"));
+                            }
+                            window_function__ = map_.next_value::<::std::option::Option<_>>()?.map(window_expr_node::WindowFunction::ExtensionUdaf)
+;
+                        }
+                        GeneratedField::ExtensionUdwf => {
+                            if window_function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extensionUdwf"));
+                            }
+                            window_function__ = map_.next_value::<::std::option::Option<_>>()?.map(window_expr_node::WindowFunction::ExtensionUdwf)
+;
                         }
                     }
                 }
