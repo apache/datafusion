@@ -11,12 +11,12 @@ use arrow::error::ArrowError;
 use bytes::Buf;
 use bytes::Bytes;
 use datafusion_common::Result;
+use futures::Stream;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
-use futures::{Stream, ready};
 use std::collections::VecDeque;
 use std::fmt;
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 /// Possible outputs of a [`BatchDeserializer`].
 #[derive(Debug, PartialEq)]

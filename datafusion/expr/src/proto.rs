@@ -13,6 +13,9 @@
 //!
 //! [`ScalarValue`]: datafusion_common::ScalarValue
 
+use std::borrow::Cow;
+use std::marker::PhantomData;
+
 use datafusion_common::ScalarValue;
 use datafusion_proto_common::{FromProtoError, ToProtoError};
 use datafusion_proto_models::protobuf;
@@ -20,6 +23,97 @@ use datafusion_proto_models::protobuf;
 use crate::dml::MergeIntoClauseKind;
 use crate::expr::NullTreatment;
 use crate::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+
+/// Serialized state of a stateful function instance, returned by
+/// `try_encode_state` on [`ScalarUDFImpl`], [`AggregateUDFImpl`],
+/// [`WindowUDFImpl`] and [`HigherOrderUDFImpl`].
+///
+/// [`ScalarUDFImpl`]: crate::ScalarUDFImpl::try_encode_state
+/// [`AggregateUDFImpl`]: crate::AggregateUDFImpl::try_encode_state
+/// [`WindowUDFImpl`]: crate::WindowUDFImpl::try_encode_state
+/// [`HigherOrderUDFImpl`]: crate::HigherOrderUDFImpl::try_encode_state
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UDFState {
+    /// Registry key of the decoder that rebuilds the function.
+    ///
+    /// This names the implementing type, not the SQL name of one instance.
+    pub type_name: Cow<'static, str>,
+    /// Serialized state of this instance.
+    pub payload: Vec<u8>,
+}
+
+/// Serialized function definition for a plan or expression protobuf node.
+///
+/// [`Self::ByName`] resolves through `FunctionRegistry` or the legacy
+/// `PhysicalExtensionCodec`. [`Self::Extension`] resolves through
+/// `ProtoDecoderRegistry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedFunction {
+    /// Resolve the function by SQL name from `FunctionRegistry`, with an
+    /// optional legacy `PhysicalExtensionCodec` payload.
+    ByName(Option<Vec<u8>>),
+    /// Resolve the function through `ProtoDecoderRegistry` using the
+    /// self-encoded state returned by `try_encode_state`.
+    Extension(protobuf::ExtensionFunctionNode),
+}
+
+impl From<UDFState> for protobuf::ExtensionFunctionNode {
+    fn from(state: UDFState) -> Self {
+        Self {
+            name: state.type_name.into_owned(),
+            payload: state.payload,
+        }
+    }
+}
+
+impl From<UDFState> for EncodedFunction {
+    /// Preserves `payload` even when empty, because the `Extension` variant
+    /// records that the function wrote its own state.
+    fn from(state: UDFState) -> Self {
+        Self::Extension(state.into())
+    }
+}
+
+/// Context passed to `try_encode_state` on [`ScalarUDFImpl`],
+/// [`AggregateUDFImpl`], [`WindowUDFImpl`] and [`HigherOrderUDFImpl`].
+///
+/// Wrapping encode state in a context struct lets DataFusion add new encoding
+/// capabilities without changing every function's hook signature.
+///
+/// [`ScalarUDFImpl`]: crate::ScalarUDFImpl::try_encode_state
+/// [`AggregateUDFImpl`]: crate::AggregateUDFImpl::try_encode_state
+/// [`WindowUDFImpl`]: crate::WindowUDFImpl::try_encode_state
+/// [`HigherOrderUDFImpl`]: crate::HigherOrderUDFImpl::try_encode_state
+#[derive(Debug, Clone, Default)]
+pub struct FunctionEncodeCtx<'a> {
+    is_async: bool,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl FunctionEncodeCtx<'_> {
+    /// Create a new encode context.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when `try_encode_state` runs through
+    /// [`AsyncScalarUDF`](crate::async_udf::AsyncScalarUDF).
+    ///
+    /// A type that implements both [`ScalarUDFImpl`](crate::ScalarUDFImpl) and
+    /// [`AsyncScalarUDFImpl`](crate::async_udf::AsyncScalarUDFImpl) can check
+    /// this flag so its decoder knows whether to re-wrap the result in
+    /// `AsyncScalarUDF`.
+    pub fn is_async(&self) -> bool {
+        self.is_async
+    }
+
+    pub(crate) fn with_async(&self) -> Self {
+        Self {
+            is_async: true,
+            _marker: PhantomData,
+        }
+    }
+}
 
 impl From<protobuf::WindowFrameUnits> for WindowFrameUnits {
     fn from(units: protobuf::WindowFrameUnits) -> Self {

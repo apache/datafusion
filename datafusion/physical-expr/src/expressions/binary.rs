@@ -6889,7 +6889,10 @@ mod tests {
             outcomes.push((result, rows));
         }
         // Tree shape must not change results or row counts.
-        assert!(outcomes.windows(2).all(|w| w[0] == w[1]), "{outcomes:?}");
+        assert!(
+            outcomes.array_windows().all(|[a, b]| a == b),
+            "{outcomes:?}"
+        );
         Ok(outcomes.swap_remove(0))
     }
 

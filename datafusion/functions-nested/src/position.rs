@@ -256,9 +256,9 @@ fn array_position_scalar<O: OffsetSizeTrait>(
 
     // Match positions are relative to visible_values (0-based), so
     // subtract first_offset from each offset when comparing.
-    for (i, window) in offsets.windows(2).enumerate() {
-        let start = window[0].as_usize() - first_offset;
-        let end = window[1].as_usize() - first_offset;
+    for (i, &[start, end]) in offsets.array_windows().enumerate() {
+        let start = start.as_usize() - first_offset;
+        let end = end.as_usize() - first_offset;
 
         if validity.is_some_and(|v| v.is_null(i)) {
             // Null row -> null output; advance past matches in range
@@ -555,9 +555,9 @@ fn array_positions_scalar<O: OffsetSizeTrait>(
 
     // Match positions are relative to visible_values (0-based), so
     // subtract first_offset from each offset when comparing.
-    for (i, window) in offsets.windows(2).enumerate() {
-        let start = window[0].as_usize() - first_offset;
-        let end = window[1].as_usize() - first_offset;
+    for (i, &[start, end]) in offsets.array_windows().enumerate() {
+        let start = start.as_usize() - first_offset;
+        let end = end.as_usize() - first_offset;
 
         if validity.is_some_and(|v| v.is_null(i)) {
             // Null row -> null output; advance past matches in range.
