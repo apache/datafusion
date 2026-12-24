@@ -106,7 +106,7 @@ logical_plan
 01)Sort: t.a ASC NULLS LAST, t.b ASC NULLS FIRST
 02)--Projection: t.a, t.b
 03)----Aggregate: groupBy=[[GROUPING SETS ((t.a, t.b), (t.a))]], aggr=[[]]
-04)------SubqueryAlias: t
+04)------Subquery: t
 05)--------Projection: column1 AS a, column2 AS b
 06)----------Filter: column2 = column1
 07)------------Values: (Int64(1), Int64(1)), (Int64(2), Int64(2))

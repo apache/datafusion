@@ -182,7 +182,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.sum(t2.t2_int) AS t2_sum
 02)--Left Join: t1.t1_id = __scalar_sq_1.t2_id
 03)----TableScan: t1 projection=[t1_id]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: sum(t2.t2_int), t2.t2_id
 06)--------Aggregate: groupBy=[[t2.t2_id]], aggr=[[sum(CAST(t2.t2_int AS Int64))]]
 07)----------TableScan: t2 projection=[t2_id, t2_int]
@@ -215,7 +215,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.sum(t2.t2_int * Float64(1)) + Int64(1) AS t2_sum
 02)--Left Join: t1.t1_id = __scalar_sq_1.t2_id
 03)----TableScan: t1 projection=[t1_id]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: sum(t2.t2_int * Float64(1)) + Float64(1) AS sum(t2.t2_int * Float64(1)) + Int64(1), t2.t2_id
 06)--------Aggregate: groupBy=[[t2.t2_id]], aggr=[[sum(CAST(t2.t2_int AS Float64)) AS sum(t2.t2_int * Float64(1))]]
 07)----------TableScan: t2 projection=[t2_id, t2_int]
@@ -248,7 +248,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.sum(t2.t2_int) AS t2_sum
 02)--Left Join: t1.t1_id = __scalar_sq_1.t2_id
 03)----TableScan: t1 projection=[t1_id]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: sum(t2.t2_int), t2.t2_id
 06)--------Aggregate: groupBy=[[t2.t2_id]], aggr=[[sum(CAST(t2.t2_int AS Int64))]]
 07)----------TableScan: t2 projection=[t2_id, t2_int]
@@ -281,7 +281,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.sum(t2.t2_int) AS t2_sum
 02)--Left Join: t1.t1_id = __scalar_sq_1.t2_id
 03)----TableScan: t1 projection=[t1_id]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: sum(t2.t2_int), t2.t2_id
 06)--------Filter: sum(t2.t2_int) < Int64(3)
 07)----------Aggregate: groupBy=[[t2.t2_id]], aggr=[[sum(CAST(t2.t2_int AS Int64))]]
@@ -327,13 +327,13 @@ logical_plan
 02)--Projection: customer.c_custkey
 03)----LeftSemi Join: customer.c_custkey = __scalar_sq_1.o_custkey Filter: CAST(customer.c_acctbal AS Decimal128(25, 2)) < __scalar_sq_1.sum(orders.o_totalprice)
 04)------TableScan: customer projection=[c_custkey, c_acctbal]
-05)------SubqueryAlias: __scalar_sq_1
+05)------Subquery: __scalar_sq_1
 06)--------Projection: sum(orders.o_totalprice), orders.o_custkey
 07)----------Aggregate: groupBy=[[orders.o_custkey]], aggr=[[sum(orders.o_totalprice)]]
 08)------------Projection: orders.o_custkey, orders.o_totalprice
 09)--------------LeftSemi Join: orders.o_orderkey = __scalar_sq_2.l_orderkey Filter: CAST(orders.o_totalprice AS Decimal128(25, 2)) < __scalar_sq_2.price
 10)----------------TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
-11)----------------SubqueryAlias: __scalar_sq_2
+11)----------------Subquery: __scalar_sq_2
 12)------------------Projection: sum(lineitem.l_extendedprice) AS price, lineitem.l_orderkey
 13)--------------------Aggregate: groupBy=[[lineitem.l_orderkey]], aggr=[[sum(lineitem.l_extendedprice)]]
 14)----------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
@@ -349,7 +349,7 @@ logical_plan
 01)Projection: orders.o_orderkey
 02)--LeftSemi Join: orders.o_orderstatus = __correlated_sq_1.l_linestatus, orders.o_orderkey = __correlated_sq_1.l_orderkey
 03)----TableScan: orders projection=[o_orderkey, o_orderstatus]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------Projection: lineitem.l_linestatus, lineitem.l_orderkey
 06)--------TableScan: lineitem projection=[l_orderkey, l_linestatus]
 
@@ -376,7 +376,7 @@ explain SELECT t1_id, t1_name, t1_int FROM t1 WHERE EXISTS(SELECT t1_int FROM t1
 logical_plan
 01)LeftSemi Join:
 02)--TableScan: t1 projection=[t1_id, t1_name, t1_int]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection:
 05)------Filter: t1.t1_int < t1.t1_id
 06)--------TableScan: t1 projection=[t1_id, t1_int]
@@ -391,7 +391,7 @@ explain SELECT t1_id, t1_name, t1_int FROM t1 WHERE t1_id IN(SELECT t1_int FROM 
 logical_plan
 01)LeftSemi Join: t1.t1_id = __correlated_sq_1.t1_int
 02)--TableScan: t1 projection=[t1_id, t1_name, t1_int]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: t1.t1_int
 05)------Filter: t1.t1_int < t1.t1_id
 06)--------TableScan: t1 projection=[t1_id, t1_int]
@@ -403,11 +403,11 @@ explain SELECT t1_id, t1_name, t1_int FROM t1 WHERE t1_id IN(SELECT t2_id FROM t
 logical_plan
 01)LeftSemi Join: t1.t1_id = __correlated_sq_2.t2_id
 02)--TableScan: t1 projection=[t1_id, t1_name, t1_int]
-03)--SubqueryAlias: __correlated_sq_2
+03)--Subquery: __correlated_sq_2
 04)----Projection: t2.t2_id
 05)------LeftSemi Join:  Filter: __correlated_sq_1.t1_int > t2.t2_int
 06)--------TableScan: t2 projection=[t2_id, t2_int]
-07)--------SubqueryAlias: __correlated_sq_1
+07)--------Subquery: __correlated_sq_1
 08)----------TableScan: t1 projection=[t1_int]
 
 #invalid_scalar_subquery
@@ -498,7 +498,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.a AS t2_int
 02)--Left Join: CAST(t1.t1_int AS Int64) = __scalar_sq_1.a
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: Int64(1) AS a
 06)--------EmptyRelation: rows=1
 
@@ -570,7 +570,7 @@ explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (SELECT 1 FROM t1 INNER JOIN 
 logical_plan
 01)LeftSemi Join: t0.t0_name = __correlated_sq_2.t1_name
 02)--TableScan: t0 projection=[t0_id, t0_name]
-03)--SubqueryAlias: __correlated_sq_2
+03)--Subquery: __correlated_sq_2
 04)----Projection: t1.t1_name
 05)------LeftSemi Join: t1.t1_id = t2.t2_id
 06)--------TableScan: t1 projection=[t1_id, t1_name]
@@ -583,11 +583,11 @@ explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (SELECT 1 FROM t1 INNER JOIN 
 logical_plan
 01)LeftSemi Join: t0.t0_name = __correlated_sq_1.t2_name
 02)--TableScan: t0 projection=[t0_id, t0_name]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: t2.t2_name
 05)------RightSemi Join: t1.t1_id = t2.t2_id
 06)--------TableScan: t1 projection=[t1_id]
-07)--------SubqueryAlias: t2
+07)--------Subquery: t2
 08)----------TableScan: t2 projection=[t2_id, t2_name]
 
 #subquery_contains_join_contains_sub_query_alias_correlated_columns
@@ -597,12 +597,12 @@ explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (select 1 from (SELECT * FROM
 logical_plan
 01)LeftSemi Join: t0.t0_id = __correlated_sq_1.t1_id, t0.t0_name = __correlated_sq_1.t2_name
 02)--TableScan: t0 projection=[t0_id, t0_name]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: x.t1_id, y.t2_name
 05)------Inner Join: x.t1_id = y.t2_id
-06)--------SubqueryAlias: x
+06)--------Subquery: x
 07)----------TableScan: t1 projection=[t1_id]
-08)--------SubqueryAlias: y
+08)--------Subquery: y
 09)----------TableScan: t2 projection=[t2_id, t2_name]
 
 #support_order_by_correlated_columns
@@ -625,7 +625,7 @@ explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT NULL)
 logical_plan
 01)LeftSemi Join:
 02)--TableScan: t1 projection=[t1_id, t1_name]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----EmptyRelation: rows=1
 
 #exists_subquery_with_limit
@@ -636,7 +636,7 @@ explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id
 logical_plan
 01)LeftSemi Join: t1.t1_id = __correlated_sq_1.t2_id
 02)--TableScan: t1 projection=[t1_id, t1_name]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: t2 projection=[t2_id]
 
 query IT rowsort
@@ -681,7 +681,7 @@ explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id
 logical_plan
 01)LeftSemi Join: t1.t1_id = __correlated_sq_1.t2_id
 02)--TableScan: t1 projection=[t1_id, t1_name]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: t2 projection=[t2_id]
 
 query IT rowsort
@@ -786,12 +786,12 @@ explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 WHERE
 logical_plan
 01)LeftSemi Join: t1.t1_id = __correlated_sq_1.t2_id
 02)--TableScan: t1 projection=[t1_id]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: a.t2_id
 05)------LeftSemi Join: a.t2_int = b.t3_int
-06)--------SubqueryAlias: a
+06)--------Subquery: a
 07)----------TableScan: t2 projection=[t2_id, t2_int]
-08)--------SubqueryAlias: b
+08)--------Subquery: b
 09)----------Projection: t3.t3_int
 10)------------Sort: t3.t3_id ASC NULLS LAST, fetch=1
 11)--------------TableScan: t3 projection=[t3_id, t3_int]
@@ -824,7 +824,7 @@ logical_plan
 04)------Projection: Int64(1)
 05)--------Filter: count(Int64(1)) > Int64(1)
 06)----------Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-07)------------SubqueryAlias: s
+07)------------Subquery: s
 08)--------------Projection: t2.t2_id
 09)----------------Limit: skip=0, fetch=1
 10)------------------Filter: t2.t2_int = outer_ref(t1.t1_int)
@@ -900,7 +900,7 @@ explain SELECT t1_id, t1_name FROM t1 WHERE t1_id in (SELECT t2_id FROM t2 limit
 logical_plan
 01)LeftSemi Join: t1.t1_id = __correlated_sq_1.t2_id
 02)--TableScan: t1 projection=[t1_id, t1_name]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Limit: skip=0, fetch=10
 05)------TableScan: t2 projection=[t2_id], fetch=10
 
@@ -1079,7 +1079,7 @@ logical_plan
 01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END AS count(*)
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: count(Int64(1)) AS count(*), t2.t2_int, Boolean(true) AS __always_true
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 07)----------TableScan: t2 projection=[t2_int]
@@ -1117,7 +1117,7 @@ logical_plan
 01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END AS cnt
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: count(Int64(1)) AS count(*), t2.t2_int, Boolean(true) AS __always_true
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 07)----------TableScan: t2 projection=[t2_int]
@@ -1200,7 +1200,7 @@ logical_plan
 01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1._cnt END AS cnt
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: count(Int64(1)) AS _cnt, t2.t2_int, Boolean(true) AS __always_true
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 07)----------TableScan: t2 projection=[t2_int]
@@ -1221,7 +1221,7 @@ logical_plan
 01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(2) ELSE __scalar_sq_1._cnt END AS _cnt
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: count(Int64(1)) + Int64(2) AS _cnt, t2.t2_int, Boolean(true) AS __always_true
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 07)----------TableScan: t2 projection=[t2_int]
@@ -1244,7 +1244,7 @@ logical_plan
 03)----Projection: t1.t1_int, __scalar_sq_1.count(*), __scalar_sq_1.__always_true
 04)------Left Join: t1.t1_id = __scalar_sq_1.t2_id
 05)--------TableScan: t1 projection=[t1_id, t1_int]
-06)--------SubqueryAlias: __scalar_sq_1
+06)--------Subquery: __scalar_sq_1
 07)----------Projection: count(Int64(1)) AS count(*), t2.t2_id, Boolean(true) AS __always_true
 08)------------Aggregate: groupBy=[[t2.t2_id]], aggr=[[count(Int64(1))]]
 09)--------------TableScan: t2 projection=[t2_id]
@@ -1265,7 +1265,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.cnt_plus_2 AS cnt_plus_2
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: count(Int64(1)) AS count(*) + Int64(2) AS cnt_plus_2, t2.t2_int
 06)--------Filter: count(Int64(1)) > Int64(1)
 07)----------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
@@ -1288,7 +1288,7 @@ logical_plan
 01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(2) WHEN __scalar_sq_1.count(Int64(1)) = Int64(0) IS NOT TRUE THEN Int64(NULL) ELSE __scalar_sq_1.cnt_plus_2 END AS cnt_plus_2
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: count(Int64(1)) + Int64(2) AS cnt_plus_2, t2.t2_int, count(Int64(1)), Boolean(true) AS __always_true
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 07)----------TableScan: t2 projection=[t2_int]
@@ -1312,7 +1312,7 @@ logical_plan
 04)------Left Join: t1.t1_int = __scalar_sq_1.t2_int
 05)--------Aggregate: groupBy=[[t1.t1_int]], aggr=[[]]
 06)----------TableScan: t1 projection=[t1_int]
-07)--------SubqueryAlias: __scalar_sq_1
+07)--------Subquery: __scalar_sq_1
 08)----------Projection: count(Int64(1)) AS count(*), t2.t2_int, Boolean(true) AS __always_true
 09)------------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 10)--------------TableScan: t2 projection=[t2_int]
@@ -1333,7 +1333,7 @@ logical_plan
 03)----Projection: t1.t1_int, __scalar_sq_1.cnt, __scalar_sq_1.__always_true
 04)------Left Join: t1.t1_int = __scalar_sq_1.t2_int
 05)--------TableScan: t1 projection=[t1_int]
-06)--------SubqueryAlias: __scalar_sq_1
+06)--------Subquery: __scalar_sq_1
 07)----------Projection: count(Int64(1)) AS cnt, t2.t2_int, Boolean(true) AS __always_true
 08)------------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 09)--------------TableScan: t2 projection=[t2_int]
@@ -1363,7 +1363,7 @@ logical_plan
 03)----Projection: t1.t1_int, __scalar_sq_1.cnt_plus_two, __scalar_sq_1.count(Int64(1)), __scalar_sq_1.__always_true
 04)------Left Join: t1.t1_int = __scalar_sq_1.t2_int
 05)--------TableScan: t1 projection=[t1_int]
-06)--------SubqueryAlias: __scalar_sq_1
+06)--------Subquery: __scalar_sq_1
 07)----------Projection: count(Int64(1)) + Int64(1) + Int64(1) AS cnt_plus_two, t2.t2_int, count(Int64(1)), Boolean(true) AS __always_true
 08)------------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 09)--------------TableScan: t2 projection=[t2_int]
@@ -1455,7 +1455,7 @@ logical_plan
 03)----Projection: t1.t1_int, __scalar_sq_1.cnt, __scalar_sq_1.__always_true
 04)------Left Join: t1.t1_int = __scalar_sq_1.t2_int
 05)--------TableScan: t1 projection=[t1_int]
-06)--------SubqueryAlias: __scalar_sq_1
+06)--------Subquery: __scalar_sq_1
 07)----------Projection: CASE WHEN count(Int64(1)) = Int64(1) THEN Int64(NULL) ELSE count(Int64(1)) END AS cnt, t2.t2_int, Boolean(true) AS __always_true
 08)------------Aggregate: groupBy=[[t2.t2_int]], aggr=[[count(Int64(1))]]
 09)--------------TableScan: t2 projection=[t2_int]
@@ -1499,7 +1499,7 @@ logical_plan
 01)Projection: t1.t1_id, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Boolean(true) ELSE __scalar_sq_1.max(t2.t2_id) IS NULL END AS x
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: max(t2.t2_id) IS NULL, t2.t2_int, Boolean(true) AS __always_true
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[max(t2.t2_id)]]
 07)----------TableScan: t2 projection=[t2_id, t2_int]
@@ -1524,7 +1524,7 @@ logical_plan
 01)Projection: t1.t1_id, __scalar_sq_1.max(t2.t2_id) AS x
 02)--Left Join: t1.t1_int = __scalar_sq_1.t2_int
 03)----TableScan: t1 projection=[t1_id, t1_int]
-04)----SubqueryAlias: __scalar_sq_1
+04)----Subquery: __scalar_sq_1
 05)------Projection: max(t2.t2_id), t2.t2_int
 06)--------Aggregate: groupBy=[[t2.t2_int]], aggr=[[max(t2.t2_id)]]
 07)----------TableScan: t2 projection=[t2_id, t2_int]
@@ -1542,7 +1542,7 @@ logical_plan
 02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark
 03)----LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id Filter: t1.t1_int > Int32(0)
 04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
@@ -1569,7 +1569,7 @@ logical_plan
 02)--Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark
 03)----LeftMark Join: CAST(t1.t1_id AS Int64) + Int64(12) = __correlated_sq_1.t2.t2_id + Int64(1) Filter: t1.t1_int > Int32(0) null_aware
 04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------Projection: CAST(t2.t2_id AS Int64) + Int64(1)
 07)----------TableScan: t2 projection=[t2_id]
 
@@ -1596,7 +1596,7 @@ logical_plan
 02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark
 03)----LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id
 04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
@@ -1626,7 +1626,7 @@ logical_plan
 02)--Filter: t1.t1_id > Int32(40) OR NOT __correlated_sq_1.mark
 03)----LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id
 04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: t2 projection=[t2_id]
 physical_plan
 01)FilterExec: t1_id@0 > 40 OR NOT mark@3, projection=[t1_id@0, t1_name@1, t1_int@2]
@@ -1645,7 +1645,7 @@ logical_plan
 03)----Projection: t1.t1_id, __correlated_sq_1.mark
 04)------LeftMark Join: t1.t1_int = __correlated_sq_1.t2_int
 05)--------TableScan: t1 projection=[t1_id, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: t2 projection=[t2_int]
 physical_plan
 01)FilterExec: t1_id@0 > 40 OR mark@1, projection=[t1_id@0]
@@ -1672,7 +1672,7 @@ logical_plan
 03)----Projection: t1.t1_id, __correlated_sq_1.mark
 04)------LeftMark Join:  Filter: __correlated_sq_1.t2_int > t1.t1_int
 05)--------TableScan: t1 projection=[t1_id, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: t2 projection=[t2_int]
 physical_plan
 01)FilterExec: t1_id@0 > 40 OR NOT mark@1, projection=[t1_id@0]
@@ -1709,7 +1709,7 @@ logical_plan
 03)----Projection: t1.t1_id, t1.t1_name, __correlated_sq_1.mark
 04)------LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id Filter: t1.t1_int > Int32(0)
 05)--------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: t2 projection=[t2_id]
 physical_plan
 01)FilterExec: t1_id@0 > 40 OR mark@2, projection=[t1_name@1, t1_id@0]
@@ -1735,7 +1735,7 @@ logical_plan
 02)--Filter: t1.t1_id < Int32(20) OR NOT __correlated_sq_1.mark
 03)----LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id
 04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: t2 projection=[t2_id]
 physical_plan
 01)FilterExec: t1_id@0 < 20 OR NOT mark@3, projection=[t1_int@2, t1_name@1]
@@ -1761,7 +1761,7 @@ logical_plan
 03)----Projection: t1.t1_id, t1.t1_name, __correlated_sq_1.mark
 04)------LeftMark Join:  Filter: t1.t1_int > __correlated_sq_1.t2_int
 05)--------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: t2 projection=[t2_int]
 physical_plan
 01)FilterExec: t1_id@0 > 40 OR mark@2, projection=[t1_name@1]
@@ -1805,9 +1805,9 @@ logical_plan
 03)----LeftMark Join: t1.t1_id = __correlated_sq_2.t2_id Filter: t1.t1_int > Int32(0)
 04)------LeftSemi Join: t1.t1_id = __correlated_sq_1.t3_id
 05)--------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: t3 projection=[t3_id]
-08)------SubqueryAlias: __correlated_sq_2
+08)------Subquery: __correlated_sq_2
 09)--------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
@@ -2027,7 +2027,7 @@ logical_plan
 03)----Projection: t1.t1_id, t1.t1_int, __correlated_sq_1.count(Int64(1)), __correlated_sq_1.__always_true
 04)------Left Join: t1.t1_id = __correlated_sq_1.t2_id
 05)--------TableScan: t1 projection=[t1_id, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------Projection: t2.t2_id, count(Int64(1)), Boolean(true) AS __always_true
 08)------------Aggregate: groupBy=[[t2.t2_id]], aggr=[[count(Int64(1))]]
 09)--------------TableScan: t2 projection=[t2_id]
@@ -2397,7 +2397,7 @@ explain SELECT a FROM t1 WHERE EXISTS (SELECT count(*) FROM t2)
 logical_plan
 01)LeftSemi Join:
 02)--TableScan: t1 projection=[a]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----EmptyRelation: rows=1
 
 statement count 0
@@ -2418,9 +2418,9 @@ explain SELECT id FROM person p WHERE EXISTS
 logical_plan
 01)Projection: p.id
 02)--LeftSemi Join: p.last_name = __correlated_sq_1.last_name, p.state = __correlated_sq_1.state
-03)----SubqueryAlias: p
+03)----Subquery: p
 04)------TableScan: person projection=[id, last_name, state]
-05)----SubqueryAlias: __correlated_sq_1
+05)----Subquery: __correlated_sq_1
 06)------TableScan: person projection=[last_name, state]
 
 statement count 0
@@ -2467,15 +2467,15 @@ logical_plan
 03)----Projection: set_cmp_t.v
 04)------Filter: __correlated_sq_1.mark IS NOT DISTINCT FROM Boolean(true)
 05)--------LeftMark Join:  Filter: set_cmp_t.v > __correlated_sq_1.v IS TRUE
-06)----------SubqueryAlias: set_cmp_t
+06)----------Subquery: set_cmp_t
 07)------------Projection: column1 AS v
 08)--------------Values: (Int64(1)), (Int64(6)), (Int64(10))
-09)----------SubqueryAlias: __correlated_sq_1
-10)------------SubqueryAlias: set_cmp_s
+09)----------Subquery: __correlated_sq_1
+10)------------Subquery: set_cmp_s
 11)--------------Projection: column1 AS v
 12)----------------Values: (Int64(5)), (Int64(NULL))
-13)----SubqueryAlias: __correlated_sq_2
-14)------SubqueryAlias: set_cmp_s
+13)----Subquery: __correlated_sq_2
+14)------Subquery: set_cmp_s
 15)--------Projection: column1 AS v
 16)----------Values: (Int64(5)), (Int64(NULL))
 
@@ -2515,13 +2515,13 @@ logical_plan
 02)--Projection: customer.c_custkey
 03)----LeftSemi Join: customer.c_custkey = __scalar_sq_2.o_custkey Filter: CAST(customer.c_acctbal AS Decimal128(25, 2)) < __scalar_sq_2.sum(orders.o_totalprice)
 04)------TableScan: customer projection=[c_custkey, c_acctbal]
-05)------SubqueryAlias: __scalar_sq_2
+05)------Subquery: __scalar_sq_2
 06)--------Projection: sum(orders.o_totalprice), orders.o_custkey
 07)----------Aggregate: groupBy=[[orders.o_custkey]], aggr=[[sum(orders.o_totalprice)]]
 08)------------Projection: orders.o_custkey, orders.o_totalprice
 09)--------------LeftSemi Join: orders.o_orderkey = __correlated_sq_1.l_orderkey Filter: __correlated_sq_1.l_extendedprice < customer.c_acctbal
 10)----------------TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
-11)----------------SubqueryAlias: __correlated_sq_1
+11)----------------Subquery: __correlated_sq_1
 12)------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
 
 # correlated_recursive_scalar_subquery_with_level_3_in_subquery_referencing_level1_relation
@@ -2541,13 +2541,13 @@ logical_plan
 02)--Projection: customer.c_custkey
 03)----LeftSemi Join: customer.c_custkey = __scalar_sq_2.o_custkey Filter: CAST(customer.c_acctbal AS Decimal128(25, 2)) < __scalar_sq_2.sum(orders.o_totalprice)
 04)------TableScan: customer projection=[c_custkey, c_acctbal]
-05)------SubqueryAlias: __scalar_sq_2
+05)------Subquery: __scalar_sq_2
 06)--------Projection: sum(orders.o_totalprice), orders.o_custkey
 07)----------Aggregate: groupBy=[[orders.o_custkey]], aggr=[[sum(orders.o_totalprice)]]
 08)------------Projection: orders.o_custkey, orders.o_totalprice
 09)--------------LeftSemi Join: orders.o_totalprice = __correlated_sq_1.price, orders.o_orderkey = __correlated_sq_1.l_orderkey Filter: __correlated_sq_1.l_extendedprice < customer.c_acctbal
 10)----------------TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
-11)----------------SubqueryAlias: __correlated_sq_1
+11)----------------Subquery: __correlated_sq_1
 12)------------------Projection: lineitem.l_extendedprice AS price, lineitem.l_extendedprice, lineitem.l_orderkey
 13)--------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
 
@@ -2585,19 +2585,19 @@ WHERE e1.salary > (
 logical_plan
 01)Projection: e1.employee_name, e1.salary
 02)--LeftSemi Join: e1.dept_id = __scalar_sq_1.dept_id Filter: CAST(e1.salary AS Decimal256(42, 14)) > __scalar_sq_1.avg(e2.salary)
-03)----SubqueryAlias: e1
+03)----Subquery: e1
 04)------TableScan: employees projection=[employee_name, dept_id, salary]
-05)----SubqueryAlias: __scalar_sq_1
+05)----Subquery: __scalar_sq_1
 06)------Projection: avg(e2.salary), e2.dept_id
 07)--------Aggregate: groupBy=[[e2.dept_id]], aggr=[[avg(e2.salary)]]
 08)----------Projection: e2.dept_id, e2.salary
 09)------------Inner Join:  Filter: CAST(e2.salary AS Decimal256(42, 14)) > __scalar_sq_2.avg(e3.salary) AND __scalar_sq_2.dept_id = e1.dept_id
-10)--------------SubqueryAlias: e2
+10)--------------Subquery: e2
 11)----------------TableScan: employees projection=[dept_id, salary]
-12)--------------SubqueryAlias: __scalar_sq_2
+12)--------------Subquery: __scalar_sq_2
 13)----------------Projection: avg(e3.salary), e3.dept_id
 14)------------------Aggregate: groupBy=[[e3.dept_id]], aggr=[[avg(e3.salary)]]
-15)--------------------SubqueryAlias: e3
+15)--------------------Subquery: e3
 16)----------------------TableScan: employees projection=[dept_id, salary]
 
 # Check shadowing: `dept_id` should resolve to the nearest outer relation (`e2`)
@@ -2617,15 +2617,15 @@ WHERE EXISTS (
 ----
 logical_plan
 01)LeftSemi Join:
-02)--SubqueryAlias: e1
+02)--Subquery: e1
 03)----TableScan: employees projection=[employee_id]
-04)--SubqueryAlias: __correlated_sq_2
+04)--Subquery: __correlated_sq_2
 05)----Projection:
 06)------LeftSemi Join: e2.dept_id = __correlated_sq_1.project_id
-07)--------SubqueryAlias: e2
+07)--------Subquery: e2
 08)----------TableScan: employees projection=[dept_id]
-09)--------SubqueryAlias: __correlated_sq_1
-10)----------SubqueryAlias: p
+09)--------Subquery: __correlated_sq_1
+10)----------Subquery: p
 11)------------TableScan: project_assignments projection=[project_id]
 
 # Config reset
@@ -2789,12 +2789,12 @@ ORDER BY i;
 ----
 logical_plan
 01)Sort: t.i ASC NULLS LAST
-02)--SubqueryAlias: t
+02)--Subquery: t
 03)----Projection: generate_series().value AS i
 04)------Filter: CAST(generate_series().value AS Float64) > (<subquery>)
 05)--------Subquery:
 06)----------Aggregate: groupBy=[[]], aggr=[[avg(CAST(u.j AS Float64))]]
-07)------------SubqueryAlias: u
+07)------------Subquery: u
 08)--------------Projection: generate_series().value AS j
 09)----------------TableScan: generate_series() projection=[value]
 10)--------TableScan: generate_series() projection=[value]
@@ -3406,7 +3406,7 @@ EXPLAIN SELECT x FROM nia_left WHERE x NOT IN (SELECT y FROM nia_right_with_null
 logical_plan
 01)LeftAnti Join: nia_left.x = __correlated_sq_1.y null_aware
 02)--TableScan: nia_left projection=[x]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: nia_right_with_null projection=[y]
 physical_plan
 01)SortMergeJoinExec: join_type=LeftAnti, on=[(x@0, y@0)], null_aware
@@ -3511,7 +3511,7 @@ EXPLAIN SELECT x FROM nia_mp_left WHERE x NOT IN (SELECT y FROM nia_mp_right);
 logical_plan
 01)LeftAnti Join: nia_mp_left.x = __correlated_sq_1.y null_aware
 02)--TableScan: nia_mp_left projection=[x]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: nia_mp_right projection=[y]
 physical_plan
 01)SortMergeJoinExec: join_type=LeftAnti, on=[(x@0, y@0)], null_aware
@@ -3539,7 +3539,7 @@ EXPLAIN SELECT x FROM nia_mp_left WHERE x NOT IN (SELECT y FROM nia_mp_right);
 logical_plan
 01)LeftAnti Join: nia_mp_left.x = __correlated_sq_1.y null_aware
 02)--TableScan: nia_mp_left projection=[x]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: nia_mp_right projection=[y]
 physical_plan
 01)SortMergeJoinExec: join_type=LeftAnti, on=[(x@0, y@0)], null_aware
@@ -3569,7 +3569,7 @@ WHERE x NOT IN (SELECT y FROM nia_mp_right);
 logical_plan
 01)LeftAnti Join: nia_mp_left.x = __correlated_sq_1.y null_aware
 02)--TableScan: nia_mp_left projection=[x]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: nia_mp_right projection=[y]
 physical_plan
 01)SortMergeJoinExec: join_type=LeftAnti, on=[(x@0, y@0)], null_aware
@@ -3918,7 +3918,7 @@ WHERE (a, b) IN (SELECT x, y FROM multi_in_right);
 logical_plan
 01)LeftSemi Join: multi_in_left.a = __correlated_sq_1.x, multi_in_left.b = __correlated_sq_1.y
 02)--TableScan: multi_in_left projection=[a, b, value]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: multi_in_right projection=[x, y]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(x@0, a@0), (y@1, b@1)]
@@ -4011,7 +4011,7 @@ logical_plan
 04)------Filter: b.y IS NULL
 05)--------Left Join: oj_a.id = b.id
 06)----------TableScan: oj_a
-07)----------SubqueryAlias: b
+07)----------Subquery: b
 08)------------Projection: oj_b.id, oj_b.y
 09)--------------Filter: oj_b.y = outer_ref(oj_outer.k)
 10)----------------TableScan: oj_b
@@ -4060,12 +4060,12 @@ logical_plan
 01)Projection: oj_outer.k, __correlated_sq_1.mark AS e
 02)--LeftMark Join: oj_outer.k = __correlated_sq_1.id
 03)----TableScan: oj_outer projection=[k]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------Projection: a.id
 06)--------Filter: oj_b.y IS NULL
 07)----------Projection: a.id, oj_b.y
 08)------------Left Join: a.id = oj_b.id
-09)--------------SubqueryAlias: a
+09)--------------Subquery: a
 10)----------------TableScan: oj_a projection=[id]
 11)--------------TableScan: oj_b projection=[id, y]
 
@@ -4090,11 +4090,11 @@ logical_plan
 01)Projection: oj_outer.k, __correlated_sq_1.mark AS e
 02)--LeftMark Join: oj_outer.k = __correlated_sq_1.y
 03)----TableScan: oj_outer projection=[k]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------Projection: b.y
 06)--------RightSemi Join: oj_a.id = b.id
 07)----------TableScan: oj_a projection=[id]
-08)----------SubqueryAlias: b
+08)----------Subquery: b
 09)------------TableScan: oj_b projection=[id, y]
 
 query IB
@@ -4111,7 +4111,7 @@ EXPLAIN SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JO
 logical_plan
 01)LeftSemi Join: oj_outer.k = __correlated_sq_1.y
 02)--TableScan: oj_outer projection=[k]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: oj_b.y
 05)------Left Join: oj_a.id = oj_b.id
 06)--------TableScan: oj_a projection=[id]
@@ -4131,11 +4131,11 @@ logical_plan
 01)Projection: oj_outer.k, __correlated_sq_2.mark AS e
 02)--LeftMark Join: oj_outer.k = __correlated_sq_2.y
 03)----TableScan: oj_outer projection=[k]
-04)----SubqueryAlias: __correlated_sq_2
+04)----Subquery: __correlated_sq_2
 05)------Projection: b.y
 06)--------RightSemi Join: oj_a.id = b.id
 07)----------TableScan: oj_a projection=[id]
-08)----------SubqueryAlias: b
+08)----------Subquery: b
 09)------------Filter: oj_b.y > Int32(0)
 10)--------------TableScan: oj_b projection=[id, y]
 
@@ -4176,13 +4176,13 @@ EXPLAIN SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT b.
 logical_plan
 01)LeftSemi Join: win_outer.k = __correlated_sq_1.y
 02)--TableScan: win_outer projection=[k]
-03)--SubqueryAlias: __correlated_sq_1
-04)----SubqueryAlias: w
+03)--Subquery: __correlated_sq_1
+04)----Subquery: w
 05)------Projection: b.y
 06)--------Filter: row_number() ORDER BY [b.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(1)
 07)----------Projection: b.y, row_number() ORDER BY [b.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
 08)------------WindowAggr: windowExpr=[[row_number() PARTITION BY [b.y] ORDER BY [b.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS row_number() ORDER BY [b.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-09)--------------SubqueryAlias: b
+09)--------------Subquery: b
 10)----------------TableScan: win_inner projection=[id, y]
 
 # The right answer is `1, 2`.
@@ -4221,8 +4221,8 @@ EXPLAIN SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT wi
 logical_plan
 01)LeftSemi Join: win_outer.k = __correlated_sq_1.id
 02)--TableScan: win_outer projection=[k]
-03)--SubqueryAlias: __correlated_sq_1
-04)----SubqueryAlias: w
+03)--Subquery: __correlated_sq_1
+04)----Subquery: w
 05)------Projection: win_inner.id
 06)--------Filter: row_number() ORDER BY [win_inner.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(2)
 07)----------WindowAggr: windowExpr=[[row_number() ORDER BY [win_inner.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
@@ -4385,13 +4385,13 @@ EXPLAIN SELECT unnest_outer.k FROM unnest_outer WHERE EXISTS (SELECT 1 FROM (SEL
 logical_plan
 01)LeftSemi Join: unnest_outer.k = __correlated_sq_1.id
 02)--TableScan: unnest_outer projection=[k]
-03)--SubqueryAlias: __correlated_sq_1
-04)----SubqueryAlias: x
+03)--Subquery: __correlated_sq_1
+04)----Subquery: x
 05)------Projection: t.id
 06)--------Filter: __unnest_placeholder(t.arr,depth=1) = Int32(3)
 07)----------Unnest: lists[__unnest_placeholder(t.arr)|depth=1] structs[]
 08)------------Projection: t.arr AS __unnest_placeholder(t.arr), t.id
-09)--------------SubqueryAlias: t
+09)--------------Subquery: t
 10)----------------TableScan: unnest_inner projection=[id, arr]
 
 query I
@@ -4413,11 +4413,11 @@ logical_plan
 02)--Projection: unnest_outer.k, s.u
 03)----Inner Join: unnest_outer.k = s.id
 04)------TableScan: unnest_outer projection=[k]
-05)------SubqueryAlias: s
+05)------Subquery: s
 06)--------Projection: i.id, __unnest_placeholder(i.arr,depth=1) AS UNNEST(i.arr) AS u
 07)----------Unnest: lists[__unnest_placeholder(i.arr)|depth=1] structs[]
 08)------------Projection: i.id, i.arr AS __unnest_placeholder(i.arr)
-09)--------------SubqueryAlias: i
+09)--------------Subquery: i
 10)----------------TableScan: unnest_inner projection=[id, arr]
 
 query II
@@ -4605,11 +4605,11 @@ logical_plan
 04)------Filter: __correlated_sq_1.mark IS NOT DISTINCT FROM Boolean(true)
 05)--------LeftMark Join:  Filter: emp.salary > __correlated_sq_1.salary IS TRUE
 06)----------TableScan: emp projection=[id, salary]
-07)----------SubqueryAlias: __correlated_sq_1
+07)----------Subquery: __correlated_sq_1
 08)------------Projection: emp.salary
 09)--------------Filter: emp.id <= Int32(3)
 10)----------------TableScan: emp projection=[id, salary]
-11)----SubqueryAlias: __correlated_sq_2
+11)----Subquery: __correlated_sq_2
 12)------Projection: emp.salary
 13)--------Filter: emp.id <= Int32(3)
 14)----------TableScan: emp projection=[id, salary]
@@ -4638,11 +4638,11 @@ logical_plan
 06)----------Filter: __correlated_sq_1.mark IS DISTINCT FROM Boolean(true)
 07)------------LeftMark Join:  Filter: emp.salary > __correlated_sq_1.salary IS FALSE
 08)--------------TableScan: emp projection=[id, salary]
-09)--------------SubqueryAlias: __correlated_sq_1
+09)--------------Subquery: __correlated_sq_1
 10)----------------Projection: emp.salary
 11)------------------Filter: emp.id <= Int32(2)
 12)--------------------TableScan: emp projection=[id, salary]
-13)--------SubqueryAlias: __correlated_sq_2
+13)--------Subquery: __correlated_sq_2
 14)----------Projection: emp.salary
 15)------------Filter: emp.id <= Int32(2)
 16)--------------TableScan: emp projection=[id, salary]
@@ -4667,11 +4667,11 @@ logical_plan
 04)------Filter: __correlated_sq_1.mark IS NOT DISTINCT FROM Boolean(true)
 05)--------LeftMark Join:  Filter: emp.salary = __correlated_sq_1.salary IS TRUE
 06)----------TableScan: emp projection=[id, salary]
-07)----------SubqueryAlias: __correlated_sq_1
+07)----------Subquery: __correlated_sq_1
 08)------------Projection: emp.salary
 09)--------------Filter: emp.id <= Int32(2)
 10)----------------TableScan: emp projection=[id, salary]
-11)----SubqueryAlias: __correlated_sq_2
+11)----Subquery: __correlated_sq_2
 12)------Projection: emp.salary
 13)--------Filter: emp.id <= Int32(2)
 14)----------TableScan: emp projection=[id, salary]

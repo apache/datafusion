@@ -5,10 +5,11 @@
 use crate::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_named_struct,
 };
+use datafusion::common::not_impl_err;
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::LogicalPlan;
 #[expect(deprecated)]
 use datafusion::logical_expr::SubqueryAlias;
+use datafusion::logical_expr::{LogicalPlan, Subquery};
 use substrait::proto::{Plan, PlanRel, Rel, RelRoot, plan_rel};
 use substrait::version;
 
@@ -43,6 +44,21 @@ pub fn to_substrait_plan(
     }))
 }
 
+/// Convert a [`LogicalPlan::Subquery`] plan node to a Substrait [`Rel`].
+///
+/// Uncorrelated subqueries pass through to their inner plan because Substrait
+/// has no corresponding alias relation. Correlated subqueries return an error.
+pub fn from_subquery(
+    producer: &mut impl SubstraitProducer,
+    subquery: &Subquery,
+) -> datafusion::common::Result<Box<Rel>> {
+    if subquery.is_correlated() {
+        return not_impl_err!("Unsupported plan type: {subquery:?}");
+    }
+    producer.handle_plan(subquery.subquery.as_ref())
+}
+
+#[deprecated(since = "57.0.0", note = "Use `from_subquery` instead.")]
 #[expect(deprecated)]
 pub fn from_subquery_alias(
     producer: &mut impl SubstraitProducer,
@@ -51,4 +67,34 @@ pub fn from_subquery_alias(
     // Do nothing if encounters SubqueryAlias
     // since there is no corresponding relation type in Substrait
     producer.handle_plan(alias.input.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::{Column, Result};
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, lit};
+    use datafusion::prelude::SessionContext;
+    use std::sync::Arc;
+
+    #[test]
+    fn to_substrait_plan_correlated_subquery_rejected() -> Result<()> {
+        let state = SessionContext::new().state();
+        let inner = LogicalPlanBuilder::empty(false)
+            .project(vec![lit(1_i32).alias("a")])?
+            .build()?;
+        let outer_ref = Expr::OuterReferenceColumn(
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Column::from_name("x"),
+        );
+        let correlated = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+            Arc::new(inner),
+            vec![outer_ref],
+            "s",
+        )?);
+        let err = to_substrait_plan(&correlated, &state).unwrap_err();
+        assert!(err.to_string().contains("Unsupported plan type"), "{err}");
+        Ok(())
+    }
 }

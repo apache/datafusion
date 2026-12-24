@@ -739,17 +739,19 @@ impl<'a> TypeCoercionRewriter<'a> {
         let alias = subquery.alias().cloned();
         let outer_ref_columns = subquery.outer_ref_columns;
         let spans = subquery.spans;
-        let plan = analyze_internal(
-            self.schema,
-            Arc::unwrap_or_clone(subquery.subquery),
-            self.session_time_zone,
-        )?
-        .data;
-        let subquery = Subquery::new(Arc::new(plan), outer_ref_columns).with_spans(spans);
-        match alias {
-            Some(alias) => subquery.try_with_alias(alias),
-            None => Ok(subquery),
-        }
+        let plan = Arc::new(
+            analyze_internal(
+                self.schema,
+                Arc::unwrap_or_clone(subquery.subquery),
+                self.session_time_zone,
+            )?
+            .data,
+        );
+        let subquery = match alias {
+            Some(alias) => Subquery::try_new_with_alias(plan, outer_ref_columns, alias)?,
+            None => Subquery::new(plan, outer_ref_columns),
+        };
+        Ok(subquery.with_spans(spans))
     }
 
     /// Casts the operand of `NOT` or `IS [NOT] {TRUE,FALSE,UNKNOWN}` to

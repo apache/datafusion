@@ -541,7 +541,7 @@ from (
 where s.ry > 150.0;
 ----
 logical_plan
-01)SubqueryAlias: s
+01)Subquery: s
 02)--Projection: t1.a
 03)----Filter: ry > Float64(150)
 04)------Projection: t1.a, random() + CAST(t2.y AS Float64) AS ry
@@ -612,7 +612,7 @@ with s as (
 select s.a from s where s.y > 150;
 ----
 logical_plan
-01)SubqueryAlias: s
+01)Subquery: s
 02)--Projection: t1.a
 03)----Inner Join: t1.a = t2.x
 04)------TableScan: t1 projection=[a]

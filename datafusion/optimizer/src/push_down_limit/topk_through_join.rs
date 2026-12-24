@@ -32,7 +32,7 @@ use std::sync::Arc;
 use crate::utils::{has_all_column_refs, schema_columns};
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, Result, internal_err};
+use datafusion_common::{Column, DFSchema, Result, internal_err};
 #[expect(deprecated)]
 use datafusion_expr::logical_plan::SubqueryAlias;
 use datafusion_expr::logical_plan::{
@@ -63,6 +63,18 @@ fn peel_transparent_layer<'a>(
         LogicalPlan::Projection(proj) => Ok(Some((
             proj.input.as_ref(),
             resolve_sort_exprs_through_projection(exprs, proj)?,
+        ))),
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() => Ok(Some((
+            sq.subquery.as_ref(),
+            if sq.alias().is_some() {
+                resolve_sort_exprs_through_schema_remap(
+                    exprs,
+                    sq.schema(),
+                    sq.subquery.schema(),
+                )?
+            } else {
+                exprs.to_vec()
+            },
         ))),
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(sq) => Ok(Some((
@@ -278,6 +290,9 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
                 new_proj.input = new_sort_input;
                 LogicalPlan::Projection(new_proj)
             }
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => {
+                LogicalPlan::Subquery(sq.try_with_plan(new_sort_input)?)
+            }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(sq) => LogicalPlan::SubqueryAlias(
                 SubqueryAlias::try_new(new_sort_input, sq.alias.clone())?,
@@ -361,10 +376,23 @@ fn resolve_sort_exprs_through_subquery_alias(
     sort_exprs: &[SortExpr],
     subquery_alias: &SubqueryAlias,
 ) -> Result<Vec<SortExpr>> {
-    let replace_map: HashMap<Column, Expr> = subquery_alias
-        .schema
+    resolve_sort_exprs_through_schema_remap(
+        sort_exprs,
+        &subquery_alias.schema,
+        subquery_alias.input.schema(),
+    )
+}
+
+/// Resolve sort expressions across a 1:1 schema-remapping layer by replacing
+/// output qualifiers with input qualifiers.
+fn resolve_sort_exprs_through_schema_remap(
+    sort_exprs: &[SortExpr],
+    output_schema: &DFSchema,
+    input_schema: &DFSchema,
+) -> Result<Vec<SortExpr>> {
+    let replace_map: HashMap<Column, Expr> = output_schema
         .iter()
-        .zip(subquery_alias.input.schema().iter())
+        .zip(input_schema.iter())
         .map(|((alias_qual, alias_field), (input_qual, input_field))| {
             let alias_col = Column::from((alias_qual, alias_field));
             let input_col = Column::from((input_qual, input_field));
@@ -399,6 +427,16 @@ fn rebuild_with_tightened_sort(
             let mut new_proj = proj.clone();
             new_proj.input = new_input;
             Ok(Arc::new(LogicalPlan::Projection(new_proj)))
+        }
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() => {
+            let new_input = rebuild_with_tightened_sort(
+                sq.subquery.as_ref(),
+                target_exprs,
+                new_fetch,
+            )?;
+            Ok(Arc::new(LogicalPlan::Subquery(
+                sq.try_with_plan(new_input)?,
+            )))
         }
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(sq) => {
@@ -1101,7 +1139,7 @@ mod test {
         Ok(())
     }
 
-    /// Stacked Projection + SubqueryAlias: resolve through both layers.
+    /// Stacked Projection + aliased Subquery: resolve through both layers.
     #[test]
     fn resolve_through_projection_and_subquery_alias() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
@@ -1115,31 +1153,37 @@ mod test {
         let LogicalPlan::Projection(proj) = &plan else {
             panic!("expected Projection");
         };
-        #[expect(deprecated)]
-        let LogicalPlan::SubqueryAlias(sq) = proj.input.as_ref() else {
-            panic!("expected SubqueryAlias");
+        let LogicalPlan::Subquery(sq) = proj.input.as_ref() else {
+            panic!("expected Subquery");
         };
         let sort_exprs = vec![col("neg_b").sort(true, false)];
         let after_proj = resolve_sort_exprs_through_projection(&sort_exprs, proj)?;
         assert_eq!(after_proj[0].expr.to_string(), "(- sub.b)");
-        let after_sq = resolve_sort_exprs_through_subquery_alias(&after_proj, sq)?;
+        let after_sq = resolve_sort_exprs_through_schema_remap(
+            &after_proj,
+            sq.schema(),
+            sq.subquery.schema(),
+        )?;
         assert_eq!(after_sq[0].expr.to_string(), "(- t1.b)");
         assert!(after_sq[0].asc);
         assert!(!after_sq[0].nulls_first);
         Ok(())
     }
 
-    /// Simple SubqueryAlias resolution: sub.b → t1.b.
+    /// Simple aliased Subquery resolution: sub.b → t1.b.
     #[test]
     fn resolve_through_subquery_alias_simple() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("sub")?.build()?;
-        #[expect(deprecated)]
-        let LogicalPlan::SubqueryAlias(sq) = &plan else {
-            panic!("expected SubqueryAlias");
+        let LogicalPlan::Subquery(sq) = &plan else {
+            panic!("expected Subquery");
         };
         let sort_exprs = vec![col("sub.b").sort(true, false)];
-        let resolved = resolve_sort_exprs_through_subquery_alias(&sort_exprs, sq)?;
+        let resolved = resolve_sort_exprs_through_schema_remap(
+            &sort_exprs,
+            sq.schema(),
+            sq.subquery.schema(),
+        )?;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].expr.to_string(), "t1.b");
         assert!(resolved[0].asc);
@@ -1147,20 +1191,23 @@ mod test {
         Ok(())
     }
 
-    /// Multi-column SubqueryAlias resolution preserves direction per column.
+    /// Multi-column aliased Subquery resolution preserves direction per column.
     #[test]
     fn resolve_through_subquery_alias_multi_column() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("sub")?.build()?;
-        #[expect(deprecated)]
-        let LogicalPlan::SubqueryAlias(sq) = &plan else {
-            panic!("expected SubqueryAlias");
+        let LogicalPlan::Subquery(sq) = &plan else {
+            panic!("expected Subquery");
         };
         let sort_exprs = vec![
             col("sub.a").sort(true, false),
             col("sub.b").sort(false, true),
         ];
-        let resolved = resolve_sort_exprs_through_subquery_alias(&sort_exprs, sq)?;
+        let resolved = resolve_sort_exprs_through_schema_remap(
+            &sort_exprs,
+            sq.schema(),
+            sq.subquery.schema(),
+        )?;
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].expr.to_string(), "t1.a");
         assert!(resolved[0].asc);
@@ -1170,33 +1217,39 @@ mod test {
         Ok(())
     }
 
-    /// SubqueryAlias with a different alias name (foo ≠ t1).
+    /// Aliased Subquery with a different alias name (foo ≠ t1).
     #[test]
     fn resolve_through_subquery_alias_different_name() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("foo")?.build()?;
-        #[expect(deprecated)]
-        let LogicalPlan::SubqueryAlias(sq) = &plan else {
-            panic!("expected SubqueryAlias");
+        let LogicalPlan::Subquery(sq) = &plan else {
+            panic!("expected Subquery");
         };
         let sort_exprs = vec![col("foo.b").sort(true, false)];
-        let resolved = resolve_sort_exprs_through_subquery_alias(&sort_exprs, sq)?;
+        let resolved = resolve_sort_exprs_through_schema_remap(
+            &sort_exprs,
+            sq.schema(),
+            sq.subquery.schema(),
+        )?;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].expr.to_string(), "t1.b");
         Ok(())
     }
 
-    /// SubqueryAlias with nested expression: (- sub.b) → (- t1.b).
+    /// Aliased Subquery with nested expression: (- sub.b) → (- t1.b).
     #[test]
     fn resolve_through_subquery_alias_nested_expr() -> Result<()> {
         let t1 = test_table_scan_with_name("t1")?;
         let plan = LogicalPlanBuilder::from(t1).alias("sub")?.build()?;
-        #[expect(deprecated)]
-        let LogicalPlan::SubqueryAlias(sq) = &plan else {
-            panic!("expected SubqueryAlias");
+        let LogicalPlan::Subquery(sq) = &plan else {
+            panic!("expected Subquery");
         };
         let sort_exprs = vec![Expr::Negative(Box::new(col("sub.b"))).sort(true, false)];
-        let resolved = resolve_sort_exprs_through_subquery_alias(&sort_exprs, sq)?;
+        let resolved = resolve_sort_exprs_through_schema_remap(
+            &sort_exprs,
+            sq.schema(),
+            sq.subquery.schema(),
+        )?;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].expr.to_string(), "(- t1.b)");
         assert!(resolved[0].asc);

@@ -137,9 +137,9 @@ INNER JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Inner Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -159,9 +159,9 @@ INNER JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Inner Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -183,9 +183,9 @@ LEFT JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Left Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Right, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -215,9 +215,9 @@ RIGHT JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Right Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Left, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -244,9 +244,9 @@ FULL JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, r.id AS rid, l.data, r.info
 02)--Full Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)ProjectionExec: expr=[id@2 as id, id@0 as rid, data@3 as data, info@1 as info]
@@ -263,10 +263,10 @@ WHERE l.id IN (SELECT r.id FROM right_parquet r);
 ----
 logical_plan
 01)LeftSemi Join: l.id = __correlated_sq_1.id
-02)--SubqueryAlias: l
+02)--Subquery: l
 03)----TableScan: left_parquet projection=[id, data]
-04)--SubqueryAlias: __correlated_sq_1
-05)----SubqueryAlias: r
+04)--Subquery: __correlated_sq_1
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(id@0, id@0)]
@@ -283,10 +283,10 @@ WHERE r.id IN (SELECT l.id FROM left_parquet l);
 ----
 logical_plan
 01)LeftSemi Join: r.id = __correlated_sq_1.id
-02)--SubqueryAlias: r
+02)--Subquery: r
 03)----TableScan: right_parquet projection=[id, info]
-04)--SubqueryAlias: __correlated_sq_1
-05)----SubqueryAlias: l
+04)--Subquery: __correlated_sq_1
+05)----Subquery: l
 06)------TableScan: left_parquet projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(id@0, id@0)]
@@ -315,10 +315,10 @@ ORDER BY l.data DESC;
 logical_plan
 01)Sort: l.data DESC NULLS FIRST
 02)--LeftSemi Join: l.id = __correlated_sq_1.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: __correlated_sq_1
-06)------SubqueryAlias: r
+05)----Subquery: __correlated_sq_1
+06)------Subquery: r
 07)--------TableScan: right_parquet projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(id@0, id@0)]
@@ -339,10 +339,10 @@ ORDER BY l.data DESC;
 logical_plan
 01)Sort: l.data DESC NULLS FIRST
 02)--LeftSemi Join: l.id = __correlated_sq_1.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: __correlated_sq_1
-06)------SubqueryAlias: r
+05)----Subquery: __correlated_sq_1
+06)------Subquery: r
 07)--------TableScan: right_parquet projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(id@0, id@0)]
@@ -362,10 +362,10 @@ WHERE l.id NOT IN (SELECT r.id FROM right_parquet r);
 ----
 logical_plan
 01)LeftAnti Join: l.id = __correlated_sq_1.id null_aware
-02)--SubqueryAlias: l
+02)--Subquery: l
 03)----TableScan: left_parquet projection=[id, data]
-04)--SubqueryAlias: __correlated_sq_1
-05)----SubqueryAlias: r
+04)--Subquery: __correlated_sq_1
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)], null_aware
@@ -384,10 +384,10 @@ logical_plan
 01)Projection: r.id, r.info
 02)--Filter: __correlated_sq_1.mark OR r.id = Int32(999)
 03)----LeftMark Join: r.id = __correlated_sq_1.id
-04)------SubqueryAlias: r
+04)------Subquery: r
 05)--------TableScan: right_parquet projection=[id, info]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: l
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: l
 08)----------TableScan: left_parquet projection=[id]
 physical_plan
 01)FilterExec: mark@2 OR id@0 = 999, projection=[id@0, info@1]
@@ -423,10 +423,10 @@ ORDER BY l.id LIMIT 2;
 logical_plan
 01)Sort: l.id ASC NULLS LAST, fetch=2
 02)--LeftSemi Join: l.id = __correlated_sq_1.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: __correlated_sq_1
-06)------SubqueryAlias: r
+05)----Subquery: __correlated_sq_1
+06)------Subquery: r
 07)--------TableScan: right_parquet projection=[id]
 physical_plan
 01)SortExec: TopK(fetch=2), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -457,10 +457,10 @@ ORDER BY l.id LIMIT 2;
 logical_plan
 01)Sort: l.id ASC NULLS LAST, fetch=2
 02)--LeftAnti Join: l.id = __correlated_sq_1.id null_aware
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: __correlated_sq_1
-06)------SubqueryAlias: r
+05)----Subquery: __correlated_sq_1
+06)------Subquery: r
 07)--------TableScan: right_parquet projection=[id]
 physical_plan
 01)SortExec: TopK(fetch=2), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -530,9 +530,9 @@ INNER JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Inner Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -555,9 +555,9 @@ INNER JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Inner Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -703,9 +703,9 @@ INNER JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Inner Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]
@@ -750,9 +750,9 @@ INNER JOIN right_parquet r ON l.id = r.id;
 logical_plan
 01)Projection: l.id, l.data, r.info
 02)--Inner Join: l.id = r.id
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: left_parquet projection=[id, data]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: right_parquet projection=[id, info]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@2, data@3, info@1]

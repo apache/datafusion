@@ -689,22 +689,22 @@ mod tests {
             @r#"
         Projection: left.count(Int64(1)) AS count_first, left.category, left.count(Int64(1)):1 AS count_second, right.count(Int64(1)) AS count_third
           Left Join: left.id = right.id
-            SubqueryAlias: left
+            Subquery: left
               Projection: left.id, left.count(Int64(1)), left.id:1, left.category, right.id AS id:2, right.count(Int64(1)) AS count(Int64(1)):1
                 Left Join: left.id = right.id
-                  SubqueryAlias: left
+                  Subquery: left
                     Projection: left.id, left.count(Int64(1)), right.id AS id:1, right.category
                       Left Join: left.id = right.id
-                        SubqueryAlias: left
+                        Subquery: left
                           Aggregate: groupBy=[[id]], aggr=[[count(Int64(1))]]
                             Values: (Int64(1)), (Int64(2))
-                        SubqueryAlias: right
+                        Subquery: right
                           Aggregate: groupBy=[[id, category]], aggr=[[]]
                             Values: (Int64(1), Utf8("info")), (Int64(2), Utf8("low"))
-                  SubqueryAlias: right
+                  Subquery: right
                     Aggregate: groupBy=[[id]], aggr=[[count(Int64(1))]]
                       Values: (Int64(1)), (Int64(2))
-            SubqueryAlias: right
+            Subquery: right
               Aggregate: groupBy=[[id]], aggr=[[count(Int64(1))]]
                 Values: (Int64(1)), (Int64(2))
         "#
@@ -759,12 +759,12 @@ mod tests {
         @r#"
         Projection: left.index_name AS index, right.upper(host) AS host, left.max(size_bytes) AS idx_size, right.max(total_bytes) AS db_size, CAST(left.max(size_bytes) AS Float64) / CAST(right.max(total_bytes) AS Float64) * Float64(100) AS pct_of_db
           Inner Join: left.upper(host) = right.upper(host)
-            SubqueryAlias: left
+            Subquery: left
               Aggregate: groupBy=[[index_name, upper(host)]], aggr=[[max(size_bytes)]]
                 Projection: size_bytes, index_name, upper(host)
                   Filter: index_name = Utf8("aaa")
                     Values: (Utf8("aaa"), Utf8("host-a"), Int64(128)), (Utf8("bbb"), Utf8("host-b"), Int64(256))
-            SubqueryAlias: right
+            Subquery: right
               Aggregate: groupBy=[[upper(host)]], aggr=[[max(total_bytes)]]
                 Projection: total_bytes, upper(host)
                   Inner Join:  Filter: upper(host) = upper(host)
@@ -792,9 +792,9 @@ mod tests {
             @r#"
         Projection: left.id, left.val, left.comment, right.id AS id0, right.val AS val0, right.comment AS comment0
           Inner Join: left.id = right.id Filter: left.val IS NOT DISTINCT FROM right.val
-            SubqueryAlias: left
+            Subquery: left
               Values: (Utf8("1"), Utf8("a"), Utf8("c1")), (Utf8("2"), Utf8("b"), Utf8("c2")), (Utf8("3"), Utf8(NULL), Utf8("c3")), (Utf8("4"), Utf8(NULL), Utf8("c4")), (Utf8("5"), Utf8("e"), Utf8("c5"))...
-            SubqueryAlias: right
+            Subquery: right
               Values: (Utf8("1"), Utf8("a"), Utf8("c1")), (Utf8("2"), Utf8("b"), Utf8("c2")), (Utf8("3"), Utf8(NULL), Utf8("c3")), (Utf8("4"), Utf8(NULL), Utf8("c4")), (Utf8("5"), Utf8("e"), Utf8("c5"))...
         "#
         );
@@ -830,9 +830,9 @@ mod tests {
             @r#"
         Projection: left.id, left.val, left.comment, right.id AS id0, right.val AS val0, right.comment AS comment0
           Left Join: left.id = right.id Filter: left.val IS NOT DISTINCT FROM right.val
-            SubqueryAlias: left
+            Subquery: left
               Values: (Utf8("1"), Utf8("a"), Utf8("c1")), (Utf8("2"), Utf8("b"), Utf8("c2")), (Utf8("3"), Utf8(NULL), Utf8("c3")), (Utf8("4"), Utf8(NULL), Utf8("c4")), (Utf8("5"), Utf8("e"), Utf8("c5"))...
-            SubqueryAlias: right
+            Subquery: right
               Values: (Utf8("1"), Utf8("a"), Utf8("c1")), (Utf8("2"), Utf8("b"), Utf8("c2")), (Utf8("3"), Utf8(NULL), Utf8("c3")), (Utf8("4"), Utf8(NULL), Utf8("c4")), (Utf8("5"), Utf8("e"), Utf8("c5"))...
         "#
         );

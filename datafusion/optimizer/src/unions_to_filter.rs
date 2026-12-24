@@ -17,7 +17,7 @@ use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::utils::disjunction;
 use datafusion_expr::{
-    Distinct, Expr, Filter, LogicalPlan, Projection, TableSource, Union,
+    Distinct, Expr, Filter, LogicalPlan, Projection, Subquery, TableSource, Union,
 };
 use log::debug;
 use std::sync::Arc;
@@ -241,6 +241,11 @@ enum Wrapper {
         expr: Vec<Expr>,
         schema: datafusion_common::DFSchemaRef,
     },
+    Subquery {
+        alias: Option<datafusion_common::TableReference>,
+        spans: datafusion_common::Spans,
+        schema: datafusion_common::DFSchemaRef,
+    },
     SubqueryAlias {
         alias: datafusion_common::TableReference,
         schema: datafusion_common::DFSchemaRef,
@@ -259,6 +264,17 @@ fn peel_wrappers(mut plan: LogicalPlan) -> (Vec<Wrapper>, LogicalPlan) {
             }) => {
                 wrappers.push(Wrapper::Projection { expr, schema });
                 plan = Arc::unwrap_or_clone(input);
+            }
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => {
+                let alias = sq.alias().cloned();
+                let schema = Arc::clone(sq.schema());
+                let spans = sq.spans;
+                wrappers.push(Wrapper::Subquery {
+                    alias,
+                    spans,
+                    schema,
+                });
+                plan = Arc::unwrap_or_clone(sq.subquery);
             }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias {
@@ -284,6 +300,18 @@ fn wrap_branch(mut plan: LogicalPlan, wrappers: &[Wrapper]) -> Result<LogicalPla
                     Arc::new(plan),
                     Arc::clone(schema),
                 )?)
+            }
+            Wrapper::Subquery { alias, spans, .. } => {
+                let subquery = match alias {
+                    Some(alias) => Subquery::try_new_with_alias(
+                        Arc::new(plan),
+                        vec![],
+                        alias.clone(),
+                    )?,
+                    None => Subquery::new(Arc::new(plan), vec![]),
+                }
+                .with_spans(spans.clone());
+                LogicalPlan::Subquery(subquery)
             }
             // SubqueryAlias::try_new recomputes the schema from the new input.
             // This is safe because the source table is unchanged; only the
@@ -363,7 +391,7 @@ fn collect_table_sources(source: &LogicalPlan) -> Result<Vec<Arc<dyn TableSource
 fn wrapper_projections_are_safe(wrappers: &[Wrapper]) -> bool {
     wrappers.iter().all(|w| match w {
         Wrapper::Projection { expr, .. } => expr.iter().all(is_repeatable),
-        Wrapper::SubqueryAlias { .. } => true,
+        Wrapper::Subquery { .. } | Wrapper::SubqueryAlias { .. } => true,
     })
 }
 
@@ -471,12 +499,12 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_optimized_plan_equal!(plan, @r"
+        assert_optimized_plan_equal!(plan, @"
         Distinct:
           Projection: x.a
             Projection: x.a
               Filter: x.a = Int32(1) OR x.a = Int32(2)
-                SubqueryAlias: x
+                Subquery: x
                   TableScan: t
         ")
         .unwrap();
@@ -520,12 +548,12 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_optimized_plan_equal!(plan, @r"
+        assert_optimized_plan_equal!(plan, @"
         Distinct:
           Projection: prices.amount
             Projection: prices.amount
               Filter: prices.amount > Int32(0) OR prices.amount > Int32(1)
-                SubqueryAlias: prices
+                Subquery: prices
                   Projection: prices.a + Int32(100) AS amount
                     TableScan: prices
         ")
@@ -823,17 +851,17 @@ mod tests {
             .union_distinct(right)?
             .build()?;
 
-        assert_optimized_plan_equal!(plan, @r"
+        assert_optimized_plan_equal!(plan, @"
         Distinct:
           Union
             Projection: prices.amount
               Filter: prices.amount > Int32(0)
-                SubqueryAlias: prices
+                Subquery: prices
                   Projection: prices.a + Int32(100) AS amount
                     TableScan: prices
             Projection: prices.amount
               Filter: prices.amount > Int32(1)
-                SubqueryAlias: prices
+                Subquery: prices
                   Projection: prices.a + Int32(200) AS amount
                     TableScan: prices
         ")?;

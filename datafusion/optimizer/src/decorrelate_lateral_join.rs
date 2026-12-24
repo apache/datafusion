@@ -142,11 +142,9 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     let (right_plan, correlation_filter, original_join_filter) =
         if let Some(ref alias) = alias {
             let inner_schema = Arc::clone(rewritten_subquery.schema());
-            #[expect(deprecated)]
-            let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                Arc::new(rewritten_subquery),
-                alias.clone(),
-            )?);
+            let right = LogicalPlanBuilder::from(rewritten_subquery)
+                .alias(alias.clone())?
+                .build()?;
             let corr = correlation_filter
                 .map(|f| requalify_filter(f, &inner_schema, alias))
                 .transpose()?;
@@ -345,6 +343,9 @@ fn having_over_ungrouped_aggregate(plan: &LogicalPlan) -> Option<&Filter> {
         LogicalPlan::Projection(projection) => {
             having_over_ungrouped_aggregate(&projection.input)
         }
+        LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+            having_over_ungrouped_aggregate(&subquery.subquery)
+        }
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(alias) => {
             having_over_ungrouped_aggregate(&alias.input)
@@ -364,6 +365,9 @@ fn feeds_ungrouped_aggregate(plan: &LogicalPlan) -> bool {
         LogicalPlan::Projection(projection) => {
             feeds_ungrouped_aggregate(&projection.input)
         }
+        LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+            feeds_ungrouped_aggregate(&subquery.subquery)
+        }
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(alias) => feeds_ungrouped_aggregate(&alias.input),
         LogicalPlan::Filter(filter) => feeds_ungrouped_aggregate(&filter.input),
@@ -376,7 +380,18 @@ fn extract_lateral_subquery(
     plan: &LogicalPlan,
 ) -> Option<(Subquery, Option<TableReference>)> {
     match plan {
-        LogicalPlan::Subquery(sq) => Some((sq.clone(), None)),
+        LogicalPlan::Subquery(sq) if sq.is_correlated() => {
+            Some((sq.clone(), sq.alias().cloned()))
+        }
+        LogicalPlan::Subquery(outer) if outer.alias().is_some() => {
+            if let LogicalPlan::Subquery(sq) = outer.subquery.as_ref()
+                && sq.is_correlated()
+            {
+                Some((sq.clone(), outer.alias().cloned()))
+            } else {
+                None
+            }
+        }
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
             if let LogicalPlan::Subquery(sq) = input.as_ref() {
@@ -414,4 +429,63 @@ fn requalify_filter(
             Ok(Transformed::no(expr))
         })
         .data()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::test_table_scan_with_name;
+    use crate::{Optimizer, OptimizerContext};
+    use arrow::datatypes::DataType;
+    use datafusion_expr::{col, out_ref_col};
+
+    #[test]
+    fn decorrelate_lateral_join_aliased_subquery() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let outer_ref = out_ref_col(DataType::UInt32, "t1.a");
+        let lateral_body = LogicalPlanBuilder::from(t2)
+            .filter(col("t2.a").eq(outer_ref.clone()))?
+            .build()?;
+        let right = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+            Arc::new(lateral_body),
+            vec![outer_ref],
+            "sub",
+        )?);
+        let plan = LogicalPlanBuilder::from(t1)
+            .join_on(right, JoinType::Inner, Vec::<Expr>::new())?
+            .build()?;
+
+        let optimizer =
+            Optimizer::with_rules(vec![Arc::new(DecorrelateLateralJoin::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), |_, _| {})?;
+
+        insta::assert_snapshot!(format!("{optimized}"), @"
+        Inner Join:  Filter: sub.a = t1.a
+          TableScan: t1
+          Subquery: sub
+            TableScan: t2
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn decorrelate_lateral_join_ignores_uncorrelated_aliased_subquery() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let right = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+            Arc::new(t2),
+            vec![],
+            "sub",
+        )?);
+        let plan = LogicalPlanBuilder::from(t1)
+            .join_on(right, JoinType::Inner, Vec::<Expr>::new())?
+            .build()?;
+
+        let rule = DecorrelateLateralJoin::new();
+        let rewritten = rule.rewrite(plan.clone(), &OptimizerContext::new())?;
+        assert!(!rewritten.transformed);
+        assert_eq!(rewritten.data, plan);
+        Ok(())
+    }
 }

@@ -341,6 +341,14 @@ fn rewrite_node(
                 Ok(LogicalPlan::Limit(Limit { skip, fetch, input }))
             })
         }
+        LogicalPlan::Subquery(mut sq) if !sq.is_correlated() => {
+            // Re-aliases columns 1:1 (or passes through), so `live` and
+            // duplicate-sensitivity pass through unchanged.
+            let input = std::mem::take(&mut sq.subquery);
+            rewrite_single_input(input, live, duplicate_insensitive, |input| {
+                sq.try_with_plan(input).map(LogicalPlan::Subquery)
+            })
+        }
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
             // Re-aliases columns 1:1, so `live` and duplicate-sensitivity pass through unchanged.

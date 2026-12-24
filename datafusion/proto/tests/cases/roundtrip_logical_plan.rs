@@ -4392,3 +4392,38 @@ async fn roundtrip_range_partitioning_desc_nulls_last() -> Result<()> {
     assert_eq!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
     Ok(())
 }
+
+#[test]
+fn roundtrip_aliased_subquery() -> Result<()> {
+    use datafusion_expr::Subquery;
+    use protobuf::logical_plan_node::LogicalPlanType;
+
+    let ctx = SessionContext::new();
+    let input = LogicalPlanBuilder::empty(false)
+        .project(vec![lit(1_i32).alias("a")])?
+        .build()?;
+    let alias = TableReference::bare("my_alias");
+    let aliased_plan = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+        Arc::new(input.clone()),
+        vec![],
+        alias.clone(),
+    )?);
+
+    let bytes = logical_plan_to_bytes(&aliased_plan)?;
+    let proto_node = protobuf::LogicalPlanNode::decode(bytes.as_ref()).unwrap();
+    assert!(matches!(
+        proto_node.logical_plan_type,
+        Some(LogicalPlanType::SubqueryAlias(ref node))
+            if node.alias == Some(protobuf::TableReference::from(alias.clone()))
+    ));
+    let round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(round_trip, aliased_plan);
+
+    let unaliased = LogicalPlan::Subquery(Subquery::new(Arc::new(input.clone()), vec![]));
+    let unaliased_bytes = logical_plan_to_bytes(&unaliased)?;
+    assert_eq!(
+        logical_plan_from_bytes(&unaliased_bytes, &ctx.task_ctx())?,
+        input
+    );
+    Ok(())
+}

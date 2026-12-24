@@ -43,6 +43,14 @@ impl OptimizerRule for PropagateEmptyRelation {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::EmptyRelation(_) => Ok(Transformed::no(plan)),
+            LogicalPlan::Subquery(ref sq)
+                if !sq.is_correlated() && sq.alias().is_some() =>
+            {
+                if let Some(empty_plan) = empty_child(&plan)? {
+                    return Ok(Transformed::yes(empty_plan));
+                }
+                Ok(Transformed::no(plan))
+            }
             #[expect(deprecated)]
             LogicalPlan::Projection(_)
             | LogicalPlan::Filter(_)

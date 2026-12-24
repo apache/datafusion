@@ -12,8 +12,6 @@ use datafusion_common::{
 };
 #[expect(deprecated)]
 use datafusion_expr::SubqueryAlias;
-#[expect(deprecated)]
-use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlannerContext, RelationPlanning,
 };
@@ -345,13 +343,25 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         match plan {
             #[expect(deprecated)]
-            LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) =>
-            {
-                #[expect(deprecated)]
-                subquery_alias(
-                    LogicalPlan::Subquery(Subquery::new(input, outer_ref_columns)),
+            LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
+                Ok(LogicalPlan::Subquery(Subquery::try_new_with_alias(
+                    input,
+                    outer_ref_columns,
                     alias,
-                )
+                )?))
+            }
+            LogicalPlan::Subquery(subquery)
+                if !subquery.is_correlated() && subquery.alias().is_some() =>
+            {
+                let alias = subquery.alias().cloned().unwrap();
+                Ok(LogicalPlan::Subquery(
+                    Subquery::try_new_with_alias(
+                        subquery.subquery,
+                        outer_ref_columns,
+                        alias,
+                    )?
+                    .with_spans(subquery.spans),
+                ))
             }
             plan => Ok(LogicalPlan::Subquery(Subquery::new(
                 Arc::new(plan),

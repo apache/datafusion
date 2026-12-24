@@ -935,7 +935,7 @@ explain select * from unnest_table u, unnest(u.column1);
 ----
 logical_plan
 01)Cross Join:
-02)--SubqueryAlias: u
+02)--Subquery: u
 03)----TableScan: unnest_table projection=[column1, column2, column3, column4, column5]
 04)--Subquery:
 05)----Projection: __unnest_placeholder(outer_ref(u.column1),depth=1) AS UNNEST(outer_ref(u.column1))
@@ -950,14 +950,13 @@ explain select * from unnest_table u INNER JOIN unnest(u.column1) AS t(column1) 
 ----
 logical_plan
 01)Inner Join: u.column3 = t.column1
-02)--SubqueryAlias: u
+02)--Subquery: u
 03)----TableScan: unnest_table projection=[column1, column2, column3, column4, column5]
-04)--SubqueryAlias: t
-05)----Subquery:
-06)------Projection: __unnest_placeholder(outer_ref(u.column1),depth=1) AS column1
-07)--------Unnest: lists[__unnest_placeholder(outer_ref(u.column1))|depth=1] structs[]
-08)----------Projection: outer_ref(u.column1) AS __unnest_placeholder(outer_ref(u.column1))
-09)------------EmptyRelation: rows=1
+04)--Subquery: t
+05)----Projection: __unnest_placeholder(outer_ref(u.column1),depth=1) AS column1
+06)------Unnest: lists[__unnest_placeholder(outer_ref(u.column1))|depth=1] structs[]
+07)--------Projection: outer_ref(u.column1) AS __unnest_placeholder(outer_ref(u.column1))
+08)----------EmptyRelation: rows=1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "column1", data_type: List(Field { data_type: Int64, nullable: true }), nullable: true }, Column { relation: Some(Bare { table: "u" }), name: "column1" })
 
 # uncorrelated EXISTS with unnest
@@ -1011,7 +1010,7 @@ EXPLAIN WITH unnested AS (SELECT
 logical_plan
 01)Projection: array_agg(unnested.ar)
 02)--Aggregate: groupBy=[[unnested.generated_id]], aggr=[[array_agg(unnested.ar)]]
-03)----SubqueryAlias: unnested
+03)----Subquery: unnested
 04)------Projection: generated_id, __unnest_placeholder(make_array(range().value),depth=1) AS UNNEST(make_array(range().value)) AS ar
 05)--------Unnest: lists[__unnest_placeholder(make_array(range().value))|depth=1] structs[]
 06)----------Projection: row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS generated_id, make_array(range().value) AS __unnest_placeholder(make_array(range().value))
@@ -1132,7 +1131,7 @@ EXPLAIN WITH unnested AS (
 ----
 logical_plan
 01)Sort: unnested.struct(t.column1,t.column2,t.column3).c0 ASC NULLS LAST
-02)--SubqueryAlias: unnested
+02)--Subquery: unnested
 03)----Projection: __unnest_placeholder(struct(t.column1,t.column2,t.column3)).c0 AS struct(t.column1,t.column2,t.column3).c0, __unnest_placeholder(struct(t.column1,t.column2,t.column3)).c1 AS struct(t.column1,t.column2,t.column3).c1, __unnest_placeholder(struct(t.column1,t.column2,t.column3)).c2 AS struct(t.column1,t.column2,t.column3).c2
 04)------Unnest: lists[] structs[__unnest_placeholder(struct(t.column1,t.column2,t.column3))]
 05)--------Projection: struct(t.column1, t.column2, t.column3) AS __unnest_placeholder(struct(t.column1,t.column2,t.column3))

@@ -858,9 +858,9 @@ logical_plan
 02)--Projection: t1.id, sub.id, sub.rn
 03)----Inner Join: t1.id = sub.t1_id
 04)------TableScan: t1 projection=[id]
-05)------SubqueryAlias: sub
+05)------Subquery: sub
 06)--------Projection: w.id, w.rn, w.t1_id
-07)----------SubqueryAlias: w
+07)----------Subquery: w
 08)------------Projection: t2.id, t2.t1_id, row_number() ORDER BY [t2.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
 09)--------------WindowAggr: windowExpr=[[row_number() ORDER BY [t2.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 10)----------------TableScan: t2 projection=[id, t1_id]
@@ -901,7 +901,7 @@ logical_plan
 02)--Projection: t1.id, sub.id, sub.rn
 03)----Inner Join: t1.id = sub.t1_id
 04)------TableScan: t1 projection=[id]
-05)------SubqueryAlias: sub
+05)------Subquery: sub
 06)--------Projection: t2.id, row_number() PARTITION BY [t2.t1_id] ORDER BY [t2.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, t2.t1_id
 07)----------WindowAggr: windowExpr=[[row_number() PARTITION BY [t2.t1_id] ORDER BY [t2.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 08)------------TableScan: t2 projection=[id, t1_id]
@@ -964,7 +964,7 @@ logical_plan
 02)--Projection: t1.id, CASE WHEN sub.__always_true IS NULL THEN Int64(0) ELSE sub.cnt END AS cnt
 03)----Left Join: t1.id = sub.t1_id
 04)------TableScan: t1 projection=[id]
-05)------SubqueryAlias: sub
+05)------Subquery: sub
 06)--------Projection: count(Int64(1)) AS cnt, t2.t1_id, Boolean(true) AS __always_true
 07)----------Aggregate: groupBy=[[t2.t1_id]], aggr=[[count(Int64(1))]]
 08)------------TableScan: t2 projection=[t1_id]
@@ -990,7 +990,7 @@ logical_plan
 01)Projection: t1.id, sub.data
 02)--Left Join: t1.id = sub.t1_id
 03)----TableScan: t1 projection=[id]
-04)----SubqueryAlias: sub
+04)----Subquery: sub
 05)------Projection: t2.data, t2.t1_id
 06)--------TableScan: t2 projection=[t1_id, data]
 physical_plan
@@ -1007,7 +1007,7 @@ logical_plan
 01)Projection: t1.id, sub.data
 02)--Inner Join: t1.id = sub.t1_id
 03)----TableScan: t1 projection=[id]
-04)----SubqueryAlias: sub
+04)----Subquery: sub
 05)------Projection: t2.data, t2.t1_id
 06)--------TableScan: t2 projection=[t1_id, data]
 physical_plan

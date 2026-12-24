@@ -45,7 +45,7 @@ pub fn to_substrait_rel(
         LogicalPlan::Union(plan) => producer.handle_union(plan),
         LogicalPlan::TableScan(plan) => producer.handle_table_scan(plan),
         LogicalPlan::EmptyRelation(plan) => producer.handle_empty_relation(plan),
-        LogicalPlan::Subquery(plan) => not_impl_err!("Unsupported plan type: {plan:?}")?,
+        LogicalPlan::Subquery(plan) => producer.handle_subquery(plan),
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(plan) => producer.handle_subquery_alias(plan),
         LogicalPlan::Limit(plan) => producer.handle_limit(plan),

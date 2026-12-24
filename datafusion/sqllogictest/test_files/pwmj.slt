@@ -61,10 +61,10 @@ ORDER BY 1;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST
 02)--Inner Join:  Filter: t1.t1_id > t2.t2_id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------Filter: join_t1.t1_id > Int32(10)
 05)--------TableScan: join_t1 projection=[t1_id]
-06)----SubqueryAlias: t2
+06)----Subquery: t2
 07)------Projection: join_t2.t2_id
 08)--------Filter: join_t2.t2_int > Int32(1)
 09)----------TableScan: join_t2 projection=[t2_id, t2_int]
@@ -106,10 +106,10 @@ ORDER BY 1,2;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST, t2.t2_id ASC NULLS LAST
 02)--Inner Join:  Filter: t1.t1_id >= t2.t2_id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------Filter: join_t1.t1_id >= Int32(22)
 05)--------TableScan: join_t1 projection=[t1_id]
-06)----SubqueryAlias: t2
+06)----Subquery: t2
 07)------Projection: join_t2.t2_id
 08)--------Filter: join_t2.t2_int = Int32(3)
 09)----------TableScan: join_t2 projection=[t2_id, t2_int]
@@ -152,9 +152,9 @@ ORDER BY 1,2;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST, t2.t2_id ASC NULLS LAST
 02)--Inner Join:  Filter: t1.t1_id < t2.t2_id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------TableScan: join_t1 projection=[t1_id]
-05)----SubqueryAlias: t2
+05)----Subquery: t2
 06)------Projection: join_t2.t2_id
 07)--------Filter: join_t2.t2_int >= Int32(3)
 08)----------TableScan: join_t2 projection=[t2_id, t2_int]
@@ -199,9 +199,9 @@ ORDER BY 1,2;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST, t2.t2_id ASC NULLS LAST
 02)--Inner Join:  Filter: CAST(t1.t1_id AS Int64) < CAST(t2.t2_id AS Int64) + Int64(1)
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------TableScan: join_t1 projection=[t1_id]
-05)----SubqueryAlias: t2
+05)----Subquery: t2
 06)------Projection: join_t2.t2_id
 07)--------Filter: join_t2.t2_int >= Int32(3)
 08)----------TableScan: join_t2 projection=[t2_id, t2_int]
@@ -243,10 +243,10 @@ ORDER BY 1,2;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST, t2.t2_id ASC NULLS LAST
 02)--Inner Join:  Filter: t1.t1_id <= t2.t2_id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------Filter: join_t1.t1_id IN ([Int32(11), Int32(44)])
 05)--------TableScan: join_t1 projection=[t1_id]
-06)----SubqueryAlias: t2
+06)----Subquery: t2
 07)------Projection: join_t2.t2_id
 08)--------Filter: join_t2.t2_name != Utf8View("y")
 09)----------TableScan: join_t2 projection=[t2_id, t2_name]
@@ -307,9 +307,9 @@ logical_plan
 01)Sort: left_id ASC NULLS LAST, right_id ASC NULLS LAST
 02)--Projection: t1.id AS left_id, t2.id AS right_id
 03)----Inner Join:  Filter: t1.id < t1.id + t2.id
-04)------SubqueryAlias: t1
+04)------Subquery: t1
 05)--------TableScan: null_join_t1 projection=[id]
-06)------SubqueryAlias: t2
+06)------Subquery: t2
 07)--------TableScan: null_join_t2 projection=[id]
 physical_plan
 01)ProjectionExec: expr=[id@0 as left_id, id@1 as right_id]
@@ -427,10 +427,10 @@ ORDER BY 1;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST
 02)--LeftSemi Join:  Filter: t1.t1_id > __correlated_sq_1.t2_id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------TableScan: join_t1 projection=[t1_id]
-05)----SubqueryAlias: __correlated_sq_1
-06)------SubqueryAlias: t2
+05)----Subquery: __correlated_sq_1
+06)------Subquery: t2
 07)--------TableScan: join_t2 projection=[t2_id]
 physical_plan
 01)SortExec: expr=[t1_id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -458,10 +458,10 @@ ORDER BY 1;
 logical_plan
 01)Sort: t1.t1_id ASC NULLS LAST
 02)--LeftAnti Join:  Filter: t1.t1_id > __correlated_sq_1.t2_id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------TableScan: join_t1 projection=[t1_id]
-05)----SubqueryAlias: __correlated_sq_1
-06)------SubqueryAlias: t2
+05)----Subquery: __correlated_sq_1
+06)------Subquery: t2
 07)--------TableScan: join_t2 projection=[t2_id]
 physical_plan
 01)SortExec: expr=[t1_id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -522,10 +522,10 @@ logical_plan
 02)--Projection: t1.t1_id
 03)----Filter: t1.t1_id > Int32(100) OR __correlated_sq_1.mark
 04)------LeftMark Join:  Filter: t1.t1_id > __correlated_sq_1.t2_id
-05)--------SubqueryAlias: t1
+05)--------Subquery: t1
 06)----------TableScan: join_t1 projection=[t1_id]
-07)--------SubqueryAlias: __correlated_sq_1
-08)----------SubqueryAlias: t2
+07)--------Subquery: __correlated_sq_1
+08)----------Subquery: t2
 09)------------TableScan: join_t2 projection=[t2_id]
 physical_plan
 01)SortPreservingMergeExec: [t1_id@0 ASC NULLS LAST]
@@ -629,10 +629,10 @@ logical_plan
 01)Sort: l.id ASC NULLS LAST
 02)--Projection: l.id
 03)----LeftSemi Join:  Filter: __correlated_sq_1.v < l.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: ex_l projection=[id, v]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: r
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: r
 08)----------TableScan: ex_r projection=[v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -665,10 +665,10 @@ logical_plan
 01)Sort: l.id ASC NULLS LAST
 02)--Projection: l.id
 03)----LeftSemi Join:  Filter: l.v > __correlated_sq_1.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: ex_l projection=[id, v]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: r
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: r
 08)----------Filter: ex_r.v > Int32(0)
 09)------------TableScan: ex_r projection=[v]
 physical_plan
@@ -871,10 +871,10 @@ logical_plan
 01)Sort: l.id ASC NULLS LAST
 02)--Projection: l.id
 03)----LeftSemi Join:  Filter: l.v > __correlated_sq_1.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: ex_layout_l projection=[id, v]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: r
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: r
 08)----------TableScan: ex_layout_r projection=[v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -906,10 +906,10 @@ logical_plan
 01)Sort: l.id ASC NULLS LAST
 02)--Projection: l.id
 03)----LeftAnti Join:  Filter: l.v > __correlated_sq_1.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: ex_layout_l projection=[id, v]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: r
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: r
 08)----------Filter: ex_layout_r.v > Int32(0)
 09)------------TableScan: ex_layout_r projection=[v]
 physical_plan
@@ -1142,10 +1142,10 @@ logical_plan
 03)----Filter: l.id > Int32(100) OR __correlated_sq_1.mark
 04)------Projection: l.id, __correlated_sq_1.mark
 05)--------LeftMark Join:  Filter: l.v < __correlated_sq_1.v
-06)----------SubqueryAlias: l
+06)----------Subquery: l
 07)------------TableScan: ex_multinull_l projection=[id, v]
-08)----------SubqueryAlias: __correlated_sq_1
-09)------------SubqueryAlias: r
+08)----------Subquery: __correlated_sq_1
+09)------------Subquery: r
 10)--------------TableScan: ex_multinull_r projection=[v]
 physical_plan
 01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
@@ -1224,10 +1224,10 @@ logical_plan
 03)----Filter: l.id > Int32(100) OR __correlated_sq_1.mark
 04)------Projection: l.id, __correlated_sq_1.mark
 05)--------LeftMark Join:  Filter: l.v <= __correlated_sq_1.v
-06)----------SubqueryAlias: l
+06)----------Subquery: l
 07)------------TableScan: ex_fl projection=[id, v]
-08)----------SubqueryAlias: __correlated_sq_1
-09)------------SubqueryAlias: r
+08)----------Subquery: __correlated_sq_1
+09)------------Subquery: r
 10)--------------TableScan: ex_fr projection=[v]
 physical_plan
 01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
@@ -1281,9 +1281,9 @@ EXPLAIN SELECT l.x, r.y FROM pwmj_unmatched_l l LEFT JOIN pwmj_unmatched_r r ON 
 logical_plan
 01)Sort: l.x ASC NULLS LAST
 02)--Left Join:  Filter: l.x < r.y
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: pwmj_unmatched_l projection=[x]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: pwmj_unmatched_r projection=[y]
 physical_plan
 01)SortExec: expr=[x@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1345,10 +1345,10 @@ logical_plan
 01)Sort: l.id ASC NULLS LAST
 02)--Projection: l.id
 03)----LeftSemi Join:  Filter: l.v > __correlated_sq_1.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: ex_dict_l projection=[id, v]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: r
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: r
 08)----------TableScan: ex_dict_r projection=[v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1482,9 +1482,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1529,11 +1529,11 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------Union
 06)----------TableScan: rex_l projection=[v]
 07)----------TableScan: rex_l2 projection=[v]
-08)------SubqueryAlias: r
+08)------Subquery: r
 09)--------TableScan: rex_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1638,9 +1638,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightAnti Join:  Filter: r.id > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_gate_l projection=[]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_gate_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1665,9 +1665,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightAnti Join:  Filter: r.v < Int32(5)
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_gate_l projection=[]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_gate_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1743,9 +1743,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_f_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_f_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1845,9 +1845,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_list_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_list_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1890,9 +1890,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_largelist_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_largelist_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -1955,9 +1955,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_fsl_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_fsl_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -2027,9 +2027,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_struct_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: rex_struct_r projection=[id, v]
 physical_plan
 01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
@@ -2136,9 +2136,9 @@ logical_plan
 01)Sort: r.id ASC NULLS LAST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------Filter: rex_r.id > Int32(0)
 08)----------TableScan: rex_r projection=[id, v]
 physical_plan
@@ -2180,9 +2180,9 @@ logical_plan
 01)Sort: r.id DESC NULLS FIRST
 02)--Projection: r.id
 03)----RightSemi Join:  Filter: l.v > r.v
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: rex_l projection=[v]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------Sort: rex_r.id DESC NULLS FIRST, fetch=5
 08)----------TableScan: rex_r projection=[id, v]
 physical_plan
@@ -2202,10 +2202,10 @@ JOIN (SELECT named_struct('x', value) AS k FROM range(0, 3)) r ON l.k < r.k;
 ----
 logical_plan
 01)Inner Join:  Filter: l.k < r.k
-02)--SubqueryAlias: l
+02)--Subquery: l
 03)----Projection: named_struct(Utf8("x"), range().value) AS k
 04)------TableScan: range() projection=[value]
-05)--SubqueryAlias: r
+05)--Subquery: r
 06)----Projection: named_struct(Utf8("x"), range().value) AS k
 07)------TableScan: range() projection=[value]
 physical_plan
@@ -2227,10 +2227,10 @@ JOIN (SELECT make_array(make_array(value)) AS k FROM range(0, 3)) r ON l.k < r.k
 ----
 logical_plan
 01)Inner Join:  Filter: l.k < r.k
-02)--SubqueryAlias: l
+02)--Subquery: l
 03)----Projection: make_array(make_array(range().value)) AS k
 04)------TableScan: range() projection=[value]
-05)--SubqueryAlias: r
+05)--Subquery: r
 06)----Projection: make_array(make_array(range().value)) AS k
 07)------TableScan: range() projection=[value]
 physical_plan

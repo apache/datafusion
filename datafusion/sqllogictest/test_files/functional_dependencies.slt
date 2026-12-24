@@ -98,7 +98,7 @@ EXPLAIN SELECT DISTINCT p.x FROM t_pk p LEFT JOIN t_orders o ON p.x = o.x;
 ----
 logical_plan
 01)Aggregate: groupBy=[[p.x]], aggr=[[]]
-02)--SubqueryAlias: p
+02)--Subquery: p
 03)----TableScan: t_pk projection=[x]
 
 statement ok
@@ -235,9 +235,9 @@ EXPLAIN SELECT l.k, p.a, p.b FROM t_left l LEFT JOIN t_right_pk p ON l.k = p.a O
 logical_plan
 01)Sort: p.a ASC NULLS LAST
 02)--Left Join: l.k = p.a
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: t_left projection=[k]
-05)----SubqueryAlias: p
+05)----Subquery: p
 06)------TableScan: t_right_pk projection=[a, b]
 
 # 2.6 After `GROUP BY x, y` the pair `(x, y)` is unique (NULLs included), so
@@ -310,9 +310,9 @@ logical_plan
 01)Aggregate: groupBy=[[p.a]], aggr=[[]]
 02)--Projection: p.a
 03)----Left Join: l.k = p.a
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: t_left projection=[k]
-06)------SubqueryAlias: p
+06)------Subquery: p
 07)--------TableScan: t_right_pk projection=[a]
 
 # 3.5 The same grouping as 3.2, but with `y` selected so the parent needs it:
@@ -376,9 +376,9 @@ logical_plan
 01)Aggregate: groupBy=[[p.a, p.b]], aggr=[[]]
 02)--Projection: p.a, p.b
 03)----Left Join: l.k = p.a
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: t_left projection=[k]
-06)------SubqueryAlias: p
+06)------Subquery: p
 07)--------TableScan: t_right_pk projection=[a, b]
 
 
@@ -413,9 +413,9 @@ logical_plan
 02)--Aggregate: groupBy=[[g.x, g.cnt]], aggr=[[count(Int64(1))]]
 03)----Projection: g.x, g.cnt
 04)------Left Join: CAST(a.z AS Int64) = g.cnt
-05)--------SubqueryAlias: a
+05)--------Subquery: a
 06)----------TableScan: t_probe projection=[z]
-07)--------SubqueryAlias: g
+07)--------Subquery: g
 08)----------Projection: t_null.x, count(Int64(1)) AS count(*) AS cnt
 09)------------Aggregate: groupBy=[[t_null.x]], aggr=[[count(Int64(1))]]
 10)--------------TableScan: t_null projection=[x]
@@ -744,7 +744,7 @@ logical_plan
 02)--Projection: orders.o_amount
 03)----Inner Join: orders.o_item_sk = item_dates.i_item_sk
 04)------TableScan: orders projection=[o_item_sk, o_amount]
-05)------SubqueryAlias: item_dates
+05)------Subquery: item_dates
 06)--------Projection: item.i_item_sk
 07)----------Aggregate: groupBy=[[item.i_item_sk, sales.s_date]], aggr=[[]]
 08)------------Projection: item.i_item_sk, sales.s_date
@@ -771,7 +771,7 @@ logical_plan
 02)--Projection: orders.o_amount
 03)----LeftSemi Join: orders.o_item_sk = f.i_item_sk
 04)------TableScan: orders projection=[o_item_sk, o_amount]
-05)------SubqueryAlias: f
+05)------Subquery: f
 06)--------Aggregate: groupBy=[[item.i_item_sk]], aggr=[[]]
 07)----------LeftSemi Join: item.i_item_sk = sales.s_item_sk
 08)------------TableScan: item projection=[i_item_sk]
@@ -872,7 +872,7 @@ logical_plan
 02)--Projection: orders.o_amount
 03)----Inner Join: orders.o_item_sk = g.i_item_sk
 04)------TableScan: orders projection=[o_item_sk, o_amount]
-05)------SubqueryAlias: g
+05)------Subquery: g
 06)--------Projection: item.i_item_sk
 07)----------Aggregate: groupBy=[[item.i_item_sk, random() > Float64(0.5), item.i_desc]], aggr=[[]]
 08)------------Projection: item.i_item_sk, item.i_desc

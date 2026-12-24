@@ -43,7 +43,7 @@ EXPLAIN SELECT * FROM outer_table WHERE id NOT IN (SELECT id FROM inner_table_no
 logical_plan
 01)LeftAnti Join: outer_table.id = __correlated_sq_1.id null_aware
 02)--TableScan: outer_table projection=[id, value]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: inner_table_no_null projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)], null_aware
@@ -185,7 +185,7 @@ EXPLAIN SELECT * FROM outer_table WHERE id NOT IN (SELECT id FROM inner_table_wi
 logical_plan
 01)LeftAnti Join: outer_table.id = __correlated_sq_1.id null_aware
 02)--TableScan: outer_table projection=[id, value]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)], null_aware
@@ -273,10 +273,10 @@ WHERE NOT EXISTS (SELECT 1 FROM banned b WHERE c.id = b.id);
 ----
 logical_plan
 01)LeftAnti Join: c.id = __correlated_sq_1.id
-02)--SubqueryAlias: c
+02)--Subquery: c
 03)----TableScan: customers projection=[id, name]
-04)--SubqueryAlias: __correlated_sq_1
-05)----SubqueryAlias: b
+04)--Subquery: __correlated_sq_1
+05)----Subquery: b
 06)------TableScan: banned projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)]
@@ -419,11 +419,11 @@ WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner i WHERE i.k = o.k);
 ----
 logical_plan
 01)LeftAnti Join: o.a = __correlated_sq_1.x, o.b = __correlated_sq_1.y, o.k = __correlated_sq_1.k null_aware(value_keys=2)
-02)--SubqueryAlias: o
+02)--Subquery: o
 03)----TableScan: multi_col_outer projection=[k, a, b]
-04)--SubqueryAlias: __correlated_sq_1
+04)--Subquery: __correlated_sq_1
 05)----Projection: i.x, i.y, i.k
-06)------SubqueryAlias: i
+06)------Subquery: i
 07)--------TableScan: multi_col_inner projection=[k, x, y]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@0, a@1), (y@1, b@2), (k@2, k@0)], null_aware(value_keys=2)
@@ -441,7 +441,7 @@ logical_plan
 02)--LeftAnti Join: multi_col_outer.a = __correlated_sq_1.x, __correlated_sq_1_value_1 = __correlated_sq_1.multi_col_inner.y null_aware(value_keys=2)
 03)----Projection: multi_col_outer.k, multi_col_outer.a, multi_col_outer.b, Int64(2) AS __correlated_sq_1_value_1
 04)------TableScan: multi_col_outer projection=[k, a, b]
-05)----SubqueryAlias: __correlated_sq_1
+05)----Subquery: __correlated_sq_1
 06)------Projection: multi_col_inner.x, CAST(multi_col_inner.y AS Int64)
 07)--------TableScan: multi_col_inner projection=[x, y]
 physical_plan
@@ -460,7 +460,7 @@ logical_plan
 01)Projection: multi_col_outer.a, multi_col_outer.b, NOT __correlated_sq_1.mark AS r
 02)--LeftMark Join: multi_col_outer.a = __correlated_sq_1.x, multi_col_outer.b = __correlated_sq_1.y null_aware(value_keys=2)
 03)----TableScan: multi_col_outer projection=[a, b]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------TableScan: multi_col_inner projection=[x, y]
 physical_plan
 01)ProjectionExec: expr=[a@0 as a, b@1 as b, NOT mark@2 as r]
@@ -490,7 +490,7 @@ WHERE (b, a) NOT IN (SELECT y, x FROM multi_col_inner_nn);
 logical_plan
 01)LeftAnti Join: multi_col_outer_nn.a = __correlated_sq_1.x, multi_col_outer_nn.b = __correlated_sq_1.y null_aware
 02)--TableScan: multi_col_outer_nn projection=[k, a, b]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: multi_col_inner_nn.y, multi_col_inner_nn.x
 05)------TableScan: multi_col_inner_nn projection=[x, y]
 physical_plan
@@ -505,11 +505,11 @@ WHERE (b, a) NOT IN (SELECT y, x FROM multi_col_inner_nn i WHERE i.k = o.k);
 ----
 logical_plan
 01)LeftAnti Join: o.a = __correlated_sq_1.x, o.b = __correlated_sq_1.y, o.k = __correlated_sq_1.k null_aware
-02)--SubqueryAlias: o
+02)--Subquery: o
 03)----TableScan: multi_col_outer_nn projection=[k, a, b]
-04)--SubqueryAlias: __correlated_sq_1
+04)--Subquery: __correlated_sq_1
 05)----Projection: i.y, i.x, i.k
-06)------SubqueryAlias: i
+06)------Subquery: i
 07)--------TableScan: multi_col_inner_nn projection=[k, x, y]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@1, a@1), (y@0, b@2), (k@2, k@0)], null_aware
@@ -525,7 +525,7 @@ WHERE (b, a, k) NOT IN (SELECT y, x, NULLIF(k, 0) FROM multi_col_inner_nn);
 logical_plan
 01)LeftAnti Join: multi_col_outer_nn.a = __correlated_sq_1.x, CAST(multi_col_outer_nn.k AS Int64) = __correlated_sq_1.nullif(multi_col_inner_nn.k,Int64(0)), multi_col_outer_nn.b = __correlated_sq_1.y null_aware(value_keys=2)
 02)--TableScan: multi_col_outer_nn projection=[k, a, b]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: multi_col_inner_nn.y, multi_col_inner_nn.x, nullif(CAST(multi_col_inner_nn.k AS Int64), Int64(0))
 05)------TableScan: multi_col_inner_nn projection=[k, x, y]
 physical_plan
@@ -546,7 +546,7 @@ logical_plan
 02)--LeftAnti Join: multi_col_outer_nn.a = __correlated_sq_1.x, __correlated_sq_1_value_0 = __correlated_sq_1.multi_col_inner_nn.y null_aware
 03)----Projection: multi_col_outer_nn.k, multi_col_outer_nn.a, multi_col_outer_nn.b, Int64(2) AS __correlated_sq_1_value_0
 04)------TableScan: multi_col_outer_nn projection=[k, a, b]
-05)----SubqueryAlias: __correlated_sq_1
+05)----Subquery: __correlated_sq_1
 06)------Projection: CAST(multi_col_inner_nn.y AS Int64), multi_col_inner_nn.x
 07)--------TableScan: multi_col_inner_nn projection=[x, y]
 physical_plan
@@ -565,7 +565,7 @@ WHERE (b, a) NOT IN (SELECT y, x FROM multi_col_inner);
 logical_plan
 01)LeftAnti Join: multi_col_outer_nn.b = __correlated_sq_1.y, multi_col_outer_nn.a = __correlated_sq_1.x null_aware(value_keys=2)
 02)--TableScan: multi_col_outer_nn projection=[k, a, b]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: multi_col_inner.y, multi_col_inner.x
 05)------TableScan: multi_col_inner projection=[x, y]
 physical_plan
@@ -582,7 +582,7 @@ logical_plan
 01)Projection: multi_col_outer_nn.b, multi_col_outer_nn.a, NOT __correlated_sq_1.mark AS r
 02)--LeftMark Join: multi_col_outer_nn.a = __correlated_sq_1.x, multi_col_outer_nn.b = __correlated_sq_1.y null_aware
 03)----TableScan: multi_col_outer_nn projection=[a, b]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------Projection: multi_col_inner_nn.y, multi_col_inner_nn.x
 06)--------TableScan: multi_col_inner_nn projection=[x, y]
 physical_plan
@@ -601,10 +601,10 @@ WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner i WHERE i.y >= o.b);
 ----
 logical_plan
 01)LeftAnti Join: o.a = __correlated_sq_1.x, o.b = __correlated_sq_1.y Filter: __correlated_sq_1.y >= o.b null_aware
-02)--SubqueryAlias: o
+02)--Subquery: o
 03)----TableScan: multi_col_outer projection=[k, a, b]
-04)--SubqueryAlias: __correlated_sq_1
-05)----SubqueryAlias: i
+04)--Subquery: __correlated_sq_1
+05)----Subquery: i
 06)------TableScan: multi_col_inner projection=[x, y]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@0, a@1), (y@1, b@2)], filter=y@1 >= b@0, null_aware
@@ -630,7 +630,7 @@ WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner_i64);
 logical_plan
 01)LeftAnti Join: multi_col_outer_dict.a = __correlated_sq_1.x, CAST(multi_col_outer_dict.b AS Int64) = __correlated_sq_1.y null_aware(value_keys=2)
 02)--TableScan: multi_col_outer_dict projection=[k, a, b]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----TableScan: multi_col_inner_i64 projection=[x, y]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@0, a@1), (y@1, CAST(multi_col_outer_dict.b AS Int64)@3)], projection=[k@0, a@1, b@2], null_aware(value_keys=2)
@@ -653,7 +653,7 @@ WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner_dict);
 logical_plan
 01)LeftAnti Join: multi_col_outer_i64.a = __correlated_sq_1.x, multi_col_outer_i64.b = __correlated_sq_1.multi_col_inner_dict.y null_aware(value_keys=2)
 02)--TableScan: multi_col_outer_i64 projection=[k, a, b]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: multi_col_inner_dict.x, CAST(multi_col_inner_dict.y AS Int64)
 05)------TableScan: multi_col_inner_dict projection=[x, y]
 physical_plan
@@ -1007,7 +1007,7 @@ logical_plan
 02)--LeftAnti Join: __correlated_sq_1_value = __correlated_sq_1.naconst_corr_t4.id, naconst_corr_t3.z = __correlated_sq_1.z null_aware
 03)----Projection: naconst_corr_t3.z, Int64(1) AS __correlated_sq_1_value
 04)------TableScan: naconst_corr_t3 projection=[z]
-05)----SubqueryAlias: __correlated_sq_1
+05)----Subquery: __correlated_sq_1
 06)------Projection: CAST(naconst_corr_t4.id AS Int64), naconst_corr_t4.z
 07)--------TableScan: naconst_corr_t4 projection=[id, z]
 physical_plan
@@ -1218,8 +1218,8 @@ EXPLAIN SELECT id, g FROM nai_res_og WHERE nai_res_og.id NOT IN (SELECT i.id FRO
 logical_plan
 01)LeftAnti Join: nai_res_og.id = __correlated_sq_1.id Filter: nai_res_og.g > Int32(0) null_aware
 02)--TableScan: nai_res_og projection=[id, g]
-03)--SubqueryAlias: __correlated_sq_1
-04)----SubqueryAlias: i
+03)--Subquery: __correlated_sq_1
+04)----Subquery: i
 05)------TableScan: nai_res_ig projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)], filter=g@0 > 0, null_aware
@@ -1321,7 +1321,7 @@ logical_plan
 02)--LeftAnti Join: __correlated_sq_1_value = __correlated_sq_1.id null_aware
 03)----Projection: nanull_o.x, Int32(NULL) AS __correlated_sq_1_value
 04)------TableScan: nanull_o projection=[x]
-05)----SubqueryAlias: __correlated_sq_1
+05)----Subquery: __correlated_sq_1
 06)------TableScan: nanull_i projection=[id]
 
 # Nullable expressions over `NOT NULL` columns: NULL for every row, so no rows.
@@ -1359,7 +1359,7 @@ EXPLAIN SELECT x FROM nanull_o WHERE (CASE WHEN x > 100 THEN 1 END) NOT IN (SELE
 logical_plan
 01)LeftAnti Join: CASE WHEN nanull_o.x > Int32(100) THEN Int64(1) END = __correlated_sq_1.nanull_i.id null_aware
 02)--TableScan: nanull_o projection=[x]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: CAST(nanull_i.id AS Int64)
 05)------TableScan: nanull_i projection=[id]
 
@@ -1375,7 +1375,7 @@ EXPLAIN SELECT x FROM nanull_o WHERE x + 1 NOT IN (SELECT id FROM nanull_i);
 logical_plan
 01)LeftAnti Join: CAST(nanull_o.x AS Int64) + Int64(1) = __correlated_sq_1.nanull_i.id
 02)--TableScan: nanull_o projection=[x]
-03)--SubqueryAlias: __correlated_sq_1
+03)--Subquery: __correlated_sq_1
 04)----Projection: CAST(nanull_i.id AS Int64)
 05)------TableScan: nanull_i projection=[id]
 

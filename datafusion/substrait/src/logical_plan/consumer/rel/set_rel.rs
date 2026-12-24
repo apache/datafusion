@@ -151,6 +151,7 @@ fn columns_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
         LogicalPlan::Limit(Limit { input, .. })
         | LogicalPlan::Sort(Sort { input, .. })
         | LogicalPlan::Distinct(Distinct::All(input)) => Some(input),
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() => Some(&sq.subquery),
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => Some(input),
         LogicalPlan::Aggregate(aggregate) if removes_duplicates(aggregate) => {

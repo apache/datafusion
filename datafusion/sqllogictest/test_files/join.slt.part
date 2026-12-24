@@ -760,7 +760,7 @@ WHERE t1.a=t2.a;
 logical_plan
 01)Inner Join: t1.a = t2.a
 02)--TableScan: t1 projection=[a, b]
-03)--SubqueryAlias: t2
+03)--Subquery: t2
 04)----TableScan: t1 projection=[a, b]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)]
@@ -829,9 +829,9 @@ ON (e.name = 'Alice' OR e.name = 'Bob');
 ----
 logical_plan
 01)Left Join:  Filter: e.name = Utf8View("Alice") OR e.name = Utf8View("Bob")
-02)--SubqueryAlias: e
+02)--Subquery: e
 03)----TableScan: employees projection=[emp_id, name]
-04)--SubqueryAlias: d
+04)--Subquery: d
 05)----TableScan: department projection=[dept_name]
 physical_plan
 01)ProjectionExec: expr=[emp_id@1 as emp_id, name@2 as name, dept_name@0 as dept_name]
@@ -915,10 +915,10 @@ ON (e.name = 'Alice' OR e.name = 'Bob');
 ----
 logical_plan
 01)Cross Join: 
-02)--SubqueryAlias: e
+02)--Subquery: e
 03)----Filter: employees.name = Utf8View("Alice") OR employees.name = Utf8View("Bob")
 04)------TableScan: employees projection=[emp_id, name]
-05)--SubqueryAlias: d
+05)--Subquery: d
 06)----TableScan: department projection=[dept_name]
 physical_plan
 01)CrossJoinExec
@@ -963,10 +963,10 @@ logical_plan
 01)Filter: d.dept_name != Utf8View("Engineering") AND e.name = Utf8View("Alice") OR e.name = Utf8View("Carol")
 02)--Projection: e.emp_id, e.name, d.dept_name
 03)----Left Join: e.emp_id = d.emp_id
-04)------SubqueryAlias: e
+04)------Subquery: e
 05)--------Filter: employees.name = Utf8View("Alice") OR employees.name = Utf8View("Carol")
 06)----------TableScan: employees projection=[emp_id, name]
-07)------SubqueryAlias: d
+07)------Subquery: d
 08)--------TableScan: department projection=[emp_id, dept_name]
 physical_plan
 01)FilterExec: dept_name@2 != Engineering AND name@1 = Alice OR name@1 = Carol

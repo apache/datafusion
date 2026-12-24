@@ -83,7 +83,7 @@ pub async fn async_udf() -> Result<()> {
             "+---------------+------------------------------------------------------------------------------------------------------------------------------+",
             "| plan_type     | plan                                                                                                                         |",
             "+---------------+------------------------------------------------------------------------------------------------------------------------------+",
-            "| logical_plan  | SubqueryAlias: a                                                                                                             |",
+            "| logical_plan  | Subquery: a                                                                                                                  |",
             "|               |   Filter: ask_llm(CAST(animal.name AS Utf8View), Utf8View(\"Is this animal furry?\"))                                          |",
             "|               |     TableScan: animal projection=[id, name]                                                                                  |",
             "| physical_plan | FilterExec: __async_fn_0@2, projection=[id@0, name@1]                                                                        |",

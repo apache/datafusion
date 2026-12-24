@@ -180,16 +180,16 @@ mod tests {
 
         assert_snapshot!(
             plan,
-            @r"
+            @"
         Projection: left.A, left.Utf8(NULL) AS C, right.D, Utf8(NULL) AS Utf8(NULL)__temp__0 AS E
           Left Join: left.A = right.A
-            SubqueryAlias: left
+            Subquery: left
               Union
                 Projection: A.A, Utf8(NULL)
                   TableScan: A
                 Projection: B.A, CAST(B.C AS Utf8)
                   TableScan: B
-            SubqueryAlias: right
+            Subquery: right
               TableScan: C
         "
         );

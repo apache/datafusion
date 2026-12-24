@@ -9,9 +9,9 @@ use super::{
         SelectBuilder, TableRelationBuilder, TableWithJoinsBuilder,
     },
     rewrite::{
-        TableAliasRewriter, inject_column_aliases_into_subquery, normalize_union_schema,
-        rewrite_plan_for_sort_on_non_projected_fields,
-        subquery_alias_inner_query_and_columns,
+        TableAliasRewriter, find_unnest_column_alias,
+        inject_column_aliases_into_subquery, normalize_union_schema,
+        rewrite_plan_for_sort_on_non_projected_fields, subquery_inner_query_and_columns,
     },
     utils::{
         find_agg_node_within_select, find_unnest_node_within_select,
@@ -1667,115 +1667,13 @@ impl Unparser<'_> {
                 self.asof_join_to_sql(join, query, select, relation)
             }
             #[expect(deprecated)]
-            LogicalPlan::SubqueryAlias(plan_alias) => {
-                let (plan, mut columns) =
-                    subquery_alias_inner_query_and_columns(plan_alias);
-                let unparsed_table_scan = self.unparse_table_scan_pushdown(
-                    plan,
-                    Some(plan_alias.alias.clone()),
-                    select.already_projected(),
-                )?;
-
-                // If the (possibly rewritten) inner plan builds its own
-                // SELECT clauses (e.g. Aggregate adds GROUP BY, Window adds
-                // OVER, etc.) and unparse_table_scan_pushdown couldn't reduce it,
-                // we must emit a derived subquery: (SELECT ...) AS alias.
-                // Without this, the recursive handler would merge those clauses
-                // into the outer SELECT, losing the subquery structure entirely.
-                // Also, do not add a table alias past a Filter, as otherwise the predicates might
-                // refer to invalid tables.
-                if (unparsed_table_scan.is_none()
-                    && Self::requires_derived_subquery(plan))
-                    || matches!(plan, LogicalPlan::Filter(_))
-                {
-                    // When the dialect does not support column aliases in
-                    // table aliases (e.g. SQLite), inject the aliases into
-                    // the inner projection before wrapping as a derived
-                    // subquery.
-                    if !columns.is_empty()
-                        && !self.dialect.supports_column_alias_in_table_alias()
-                    {
-                        let Ok(rewritten_plan) =
-                            inject_column_aliases_into_subquery(plan.clone(), columns)
-                        else {
-                            return internal_err!(
-                                "Failed to transform SubqueryAlias plan"
-                            );
-                        };
-                        return self.derive(
-                            &rewritten_plan,
-                            relation,
-                            Some(self.new_table_alias(
-                                plan_alias.alias.table().to_string(),
-                                vec![],
-                            )),
-                            false,
-                        );
-                    }
-                    return self.derive(
-                        plan,
-                        relation,
-                        Some(self.new_table_alias(
-                            plan_alias.alias.table().to_string(),
-                            columns,
-                        )),
-                        false,
-                    );
-                }
-
-                // if the child plan is a TableScan with pushdown operations, we don't need to
-                // create an additional subquery for it
-                if !select.already_projected() && unparsed_table_scan.is_none() {
-                    select.projection(vec![ast::SelectItem::Wildcard(
-                        ast::WildcardAdditionalOptions::default(),
-                    )]);
-                }
-                let plan = unparsed_table_scan.unwrap_or_else(|| plan.clone());
-                select.enter_subquery_alias();
-                let recursive_result = if !columns.is_empty()
-                    && !self.dialect.supports_column_alias_in_table_alias()
-                {
-                    // Instead of specifying column aliases as part of the outer table, inject them directly into the inner projection
-                    let rewritten_plan =
-                        match inject_column_aliases_into_subquery(plan, columns) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                return internal_err!(
-                                    "Failed to transform SubqueryAlias plan: {e}"
-                                );
-                            }
-                        };
-
-                    columns = vec![];
-
-                    self.select_to_sql_recursively(
-                        &rewritten_plan,
-                        query,
-                        select,
-                        relation,
-                    )
-                } else {
-                    self.select_to_sql_recursively(&plan, query, select, relation)
-                };
-                select.exit_subquery_alias();
-                recursive_result?;
-
-                relation.alias(Some(
-                    self.new_table_alias(plan_alias.alias.table().to_string(), columns),
-                ));
-
-                // If this SubqueryAlias wraps a FLATTEN (Snowflake unnest),
-                // register the alias so the outer Projection can rewrite
-                // column references to use VALUE.
-                if self.dialect.unnest_as_lateral_flatten()
-                    && find_unnest_node_until_relation(plan_alias.input.as_ref())
-                        .is_some()
-                {
-                    select.add_flatten_table_alias(plan_alias.alias.table().to_string());
-                }
-
-                Ok(())
-            }
+            LogicalPlan::SubqueryAlias(plan_alias) => self.unparse_aliased_subquery(
+                plan_alias.input.as_ref(),
+                &plan_alias.alias,
+                query,
+                select,
+                relation,
+            ),
             LogicalPlan::Union(union) => {
                 // Covers cases where the UNION is a subquery and the projection is at the top level
                 if select.already_projected() {
@@ -1934,32 +1832,209 @@ impl Unparser<'_> {
                     internal_err!("Unnest input is not a Projection: {unnest:?}")
                 }
             }
-            LogicalPlan::Subquery(subquery)
-                if find_unnest_node_until_relation(subquery.subquery.as_ref())
-                    .is_some() =>
-            {
-                if self.dialect.unnest_as_table_factor()
-                    || self.dialect.unnest_as_lateral_flatten()
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+                if let Some(alias) = subquery.alias() {
+                    self.unparse_aliased_subquery(
+                        subquery.subquery.as_ref(),
+                        alias,
+                        query,
+                        select,
+                        relation,
+                    )
+                } else if find_unnest_node_until_relation(subquery.subquery.as_ref())
+                    .is_some()
                 {
-                    self.select_to_sql_recursively(
+                    self.unparse_unnest_subquery(
                         subquery.subquery.as_ref(),
                         query,
                         select,
                         relation,
                     )
                 } else {
-                    self.derive_with_dialect_alias(
-                        "derived_unnest",
-                        subquery.subquery.as_ref(),
-                        relation,
-                        true,
-                        vec![],
-                    )
+                    not_impl_err!("Unsupported operator: {plan:?}")
+                }
+            }
+            LogicalPlan::Subquery(subquery)
+                if find_unnest_node_until_relation(subquery.subquery.as_ref())
+                    .is_some() =>
+            {
+                let inner = subquery.subquery.as_ref();
+                if let Some(alias) = subquery.alias() {
+                    let (unnest_plan, column) = find_unnest_column_alias(inner);
+                    if let Some(column) = column {
+                        self.unparse_aliased_subquery_parts(
+                            inner,
+                            unnest_plan,
+                            vec![Ident::new(column)],
+                            alias,
+                            query,
+                            select,
+                            relation,
+                        )
+                    } else {
+                        if !select.already_projected() {
+                            select.projection(vec![ast::SelectItem::Wildcard(
+                                ast::WildcardAdditionalOptions::default(),
+                            )]);
+                        }
+                        select.enter_subquery_alias();
+                        let recursive_result =
+                            self.unparse_unnest_subquery(inner, query, select, relation);
+                        select.exit_subquery_alias();
+                        recursive_result?;
+
+                        relation.alias(Some(
+                            self.new_table_alias(alias.table().to_string(), vec![]),
+                        ));
+
+                        if self.dialect.unnest_as_lateral_flatten() {
+                            select.add_flatten_table_alias(alias.table().to_string());
+                        }
+                        Ok(())
+                    }
+                } else {
+                    self.unparse_unnest_subquery(inner, query, select, relation)
                 }
             }
             _ => {
                 not_impl_err!("Unsupported operator: {plan:?}")
             }
+        }
+    }
+
+    fn unparse_aliased_subquery(
+        &self,
+        input: &LogicalPlan,
+        alias: &TableReference,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        let (plan, columns) = subquery_inner_query_and_columns(input);
+        self.unparse_aliased_subquery_parts(
+            input, plan, columns, alias, query, select, relation,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn unparse_aliased_subquery_parts(
+        &self,
+        original_input: &LogicalPlan,
+        plan: &LogicalPlan,
+        mut columns: Vec<Ident>,
+        alias: &TableReference,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        let unparsed_table_scan = self.unparse_table_scan_pushdown(
+            plan,
+            Some(alias.clone()),
+            select.already_projected(),
+        )?;
+
+        // If the (possibly rewritten) inner plan builds its own
+        // SELECT clauses (e.g. Aggregate adds GROUP BY, Window adds
+        // OVER, etc.) and unparse_table_scan_pushdown couldn't reduce it,
+        // we must emit a derived subquery: (SELECT ...) AS alias.
+        // Without this, the recursive handler would merge those clauses
+        // into the outer SELECT, losing the subquery structure entirely.
+        // Also, do not add a table alias past a Filter, as otherwise the predicates might
+        // refer to invalid tables.
+        if (unparsed_table_scan.is_none() && Self::requires_derived_subquery(plan))
+            || matches!(plan, LogicalPlan::Filter(_))
+        {
+            // When the dialect does not support column aliases in
+            // table aliases (e.g. SQLite), inject the aliases into
+            // the inner projection before wrapping as a derived
+            // subquery.
+            if !columns.is_empty() && !self.dialect.supports_column_alias_in_table_alias()
+            {
+                let Ok(rewritten_plan) =
+                    inject_column_aliases_into_subquery(plan.clone(), columns)
+                else {
+                    return internal_err!("Failed to transform SubqueryAlias plan");
+                };
+                return self.derive(
+                    &rewritten_plan,
+                    relation,
+                    Some(self.new_table_alias(alias.table().to_string(), vec![])),
+                    false,
+                );
+            }
+            return self.derive(
+                plan,
+                relation,
+                Some(self.new_table_alias(alias.table().to_string(), columns)),
+                false,
+            );
+        }
+
+        // if the child plan is a TableScan with pushdown operations, we don't need to
+        // create an additional subquery for it
+        if !select.already_projected() && unparsed_table_scan.is_none() {
+            select.projection(vec![ast::SelectItem::Wildcard(
+                ast::WildcardAdditionalOptions::default(),
+            )]);
+        }
+        let plan = unparsed_table_scan.unwrap_or_else(|| plan.clone());
+        select.enter_subquery_alias();
+        let recursive_result = if !columns.is_empty()
+            && !self.dialect.supports_column_alias_in_table_alias()
+        {
+            // Instead of specifying column aliases as part of the outer table, inject them directly into the inner projection
+            let rewritten_plan = match inject_column_aliases_into_subquery(plan, columns)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return internal_err!("Failed to transform SubqueryAlias plan: {e}");
+                }
+            };
+
+            columns = vec![];
+
+            self.select_to_sql_recursively(&rewritten_plan, query, select, relation)
+        } else {
+            self.select_to_sql_recursively(&plan, query, select, relation)
+        };
+        select.exit_subquery_alias();
+        recursive_result?;
+
+        relation.alias(Some(
+            self.new_table_alias(alias.table().to_string(), columns),
+        ));
+
+        // If this aliased relation wraps a FLATTEN (Snowflake unnest),
+        // register the alias so the outer Projection can rewrite
+        // column references to use VALUE.
+        if self.dialect.unnest_as_lateral_flatten()
+            && find_unnest_node_until_relation(original_input).is_some()
+        {
+            select.add_flatten_table_alias(alias.table().to_string());
+        }
+
+        Ok(())
+    }
+
+    fn unparse_unnest_subquery(
+        &self,
+        input: &LogicalPlan,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        if self.dialect.unnest_as_table_factor()
+            || self.dialect.unnest_as_lateral_flatten()
+        {
+            self.select_to_sql_recursively(input, query, select, relation)
+        } else {
+            self.derive_with_dialect_alias(
+                "derived_unnest",
+                input,
+                relation,
+                true,
+                vec![],
+            )
         }
     }
 
@@ -2096,6 +2171,9 @@ impl Unparser<'_> {
     fn peel_to_inner_projection(plan: &LogicalPlan) -> Option<&Projection> {
         match plan {
             LogicalPlan::Projection(p) => Some(p),
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => {
+                Self::peel_to_inner_projection(sq.subquery.as_ref())
+            }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 Self::peel_to_inner_projection(alias.input.as_ref())
@@ -2278,6 +2356,11 @@ impl Unparser<'_> {
 
     fn collect_flatten_aliases(plan: &LogicalPlan, select: &mut SelectBuilder) {
         match plan {
+            LogicalPlan::Subquery(sq) if Self::contains_unnest(sq.subquery.as_ref()) => {
+                if let Some(alias) = sq.alias() {
+                    select.add_flatten_table_alias(alias.table().to_string());
+                }
+            }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias)
                 if Self::contains_unnest(alias.input.as_ref()) =>
@@ -2395,6 +2478,9 @@ impl Unparser<'_> {
             |scan: &TableScan| scan.filters.is_empty() && scan.fetch.is_none();
         match plan {
             LogicalPlan::TableScan(scan) => !simple_scan(scan),
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() && sq.alias().is_some() => {
+                !matches!(sq.subquery.as_ref(), LogicalPlan::TableScan(scan) if simple_scan(scan))
+            }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 !matches!(alias.input.as_ref(), LogicalPlan::TableScan(scan) if simple_scan(scan))
@@ -2408,10 +2494,19 @@ impl Unparser<'_> {
         plan: &LogicalPlan,
         relation: &mut RelationBuilder,
     ) -> Result<Option<TableReference>> {
-        #[expect(deprecated)]
-        if let LogicalPlan::SubqueryAlias(alias) = plan {
-            let (inner, columns) = subquery_alias_inner_query_and_columns(alias);
-            let table_alias = alias.alias.clone();
+        let aliased_input = match plan {
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => {
+                sq.alias().map(|alias| (sq.subquery.as_ref(), alias))
+            }
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(alias) => {
+                Some((alias.input.as_ref(), &alias.alias))
+            }
+            _ => None,
+        };
+        if let Some((input, table_alias)) = aliased_input {
+            let (inner, columns) = subquery_inner_query_and_columns(input);
+            let table_alias = table_alias.clone();
             if !columns.is_empty() && !self.dialect.supports_column_alias_in_table_alias()
             {
                 let rewritten =
@@ -2669,22 +2764,25 @@ impl Unparser<'_> {
 
                 Ok(Some(builder.build()?))
             }
+            LogicalPlan::Subquery(subquery)
+                if !subquery.is_correlated() && subquery.alias().is_some() =>
+            {
+                self.unparse_aliased_table_scan_pushdown(
+                    &subquery.subquery,
+                    subquery.alias().cloned(),
+                    alias,
+                    already_projected,
+                )
+            }
             #[expect(deprecated)]
-            LogicalPlan::SubqueryAlias(subquery_alias) => {
-                let ret = self.unparse_table_scan_pushdown(
+            LogicalPlan::SubqueryAlias(subquery_alias) => self
+                .unparse_aliased_table_scan_pushdown(
                     &subquery_alias.input,
                     Some(subquery_alias.alias.clone()),
+                    alias,
                     already_projected,
-                )?;
-                if let Some(alias) = alias
-                    && let Some(plan) = ret
-                {
-                    let plan = LogicalPlanBuilder::new(plan).alias(alias)?.build()?;
-                    return Ok(Some(plan));
-                }
-                Ok(ret)
-            }
-            // SubqueryAlias could be rewritten to a plan with a projection as the top node by [rewrite::subquery_alias_inner_query_and_columns].
+                ),
+            // An aliased subquery could be rewritten to a plan with a projection as the top node by [rewrite::subquery_inner_query_and_columns].
             // The inner table scan could be a scan with pushdown operations.
             LogicalPlan::Projection(projection) => {
                 if let Some(plan) = self.unparse_table_scan_pushdown(
@@ -2750,6 +2848,23 @@ impl Unparser<'_> {
             }
             _ => Ok(None),
         }
+    }
+
+    fn unparse_aliased_table_scan_pushdown(
+        &self,
+        input: &LogicalPlan,
+        inner_alias: Option<TableReference>,
+        outer_alias: Option<TableReference>,
+        already_projected: bool,
+    ) -> Result<Option<LogicalPlan>> {
+        let ret =
+            self.unparse_table_scan_pushdown(input, inner_alias, already_projected)?;
+        if let Some(alias) = outer_alias
+            && let Some(plan) = ret
+        {
+            return Ok(Some(LogicalPlanBuilder::new(plan).alias(alias)?.build()?));
+        }
+        Ok(ret)
     }
 
     fn select_item_to_sql(&self, expr: &Expr) -> Result<ast::SelectItem> {

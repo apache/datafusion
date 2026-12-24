@@ -9763,8 +9763,8 @@ explain with A as (
 logical_plan
 01)Projection: last_value(a.foo) ORDER BY [a.foo ASC NULLS LAST], sum(DISTINCT Int64(1))
 02)--Aggregate: groupBy=[[a.id]], aggr=[[last_value(a.foo) ORDER BY [a.foo ASC NULLS LAST], sum(DISTINCT Int64(1))]]
-03)----SubqueryAlias: a
-04)------SubqueryAlias: a
+03)----Subquery: a
+04)------Subquery: a
 05)--------Union
 06)----------Projection: Int64(1) AS id, Int64(2) AS foo
 07)------------EmptyRelation: rows=1

@@ -939,9 +939,9 @@ fn select_scalar_func_with_expr_planner() -> Result<()> {
     )?;
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: t.a
-      SubqueryAlias: t
+      Subquery: t
         Projection: Int64(42) AS a
           EmptyRelation: rows=1
     "
@@ -1106,11 +1106,11 @@ fn select_nested() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: b.fn2, b.last_name
-      SubqueryAlias: b
+      Subquery: b
         Projection: a.fn1 AS fn2, a.last_name, a.birth_date
-          SubqueryAlias: a
+          Subquery: a
             Projection: person.first_name AS fn1, person.last_name, person.birth_date, person.age
               TableScan: person
     "
@@ -1132,7 +1132,7 @@ fn select_nested_with_filters() {
         @r#"
     Projection: a.fn1, a.age
       Filter: a.fn1 = Utf8("X") AND a.age < Int64(30)
-        SubqueryAlias: a
+        Subquery: a
           Projection: person.first_name AS fn1, person.age
             Filter: person.age > Int64(20)
               TableScan: person
@@ -1147,9 +1147,9 @@ fn table_with_column_alias() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: l.a, l.b, l.c, l.d, l.e
-      SubqueryAlias: l
+      Subquery: l
         Projection: lineitem.l_orderkey AS a, lineitem.l_item_id AS b, lineitem.l_description AS c, lineitem.l_extendedprice AS d, lineitem.price AS e
           TableScan: lineitem
     "
@@ -1186,12 +1186,12 @@ fn join_with_ambiguous_column() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: a.id
       Inner Join: Using a.id = b.id
-        SubqueryAlias: a
+        Subquery: a
           TableScan: person
-        SubqueryAlias: b
+        Subquery: b
           TableScan: person
     "
     );
@@ -1203,12 +1203,12 @@ fn natural_left_join() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: a.l_item_id
       Left Join: Using a.l_orderkey = b.l_orderkey, a.l_item_id = b.l_item_id, a.l_description = b.l_description, a.l_extendedprice = b.l_extendedprice, a.price = b.price
-        SubqueryAlias: a
+        Subquery: a
           TableScan: lineitem
-        SubqueryAlias: b
+        Subquery: b
           TableScan: lineitem
     "
     );
@@ -1220,12 +1220,12 @@ fn natural_right_join() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: a.l_item_id
       Right Join: Using a.l_orderkey = b.l_orderkey, a.l_item_id = b.l_item_id, a.l_description = b.l_description, a.l_extendedprice = b.l_extendedprice, a.price = b.price
-        SubqueryAlias: a
+        Subquery: a
           TableScan: lineitem
-        SubqueryAlias: b
+        Subquery: b
           TableScan: lineitem
     "
     );
@@ -1829,7 +1829,7 @@ fn select_from_typed_string_values() {
         plan,
         @r#"
     Projection: t.col1, t.col2
-      SubqueryAlias: t
+      Subquery: t
         Projection: column1 AS col1, column2 AS col2
           Values: (CAST(Utf8("2021-06-10 17:01:00Z") AS Timestamp(ns)), CAST(Utf8("2004-04-09") AS Date32))
     "#
@@ -2136,12 +2136,12 @@ fn select_window_function_in_join_on() {
     .unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: p.id
       Inner Join:  Filter: p.id = q.id
-        SubqueryAlias: p
+        Subquery: p
           TableScan: person
-        SubqueryAlias: q
+        Subquery: q
           Projection: person.id
             Filter: sum(person.age) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING > Int64(0)
               WindowAggr: windowExpr=[[sum(person.age) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
@@ -3038,11 +3038,11 @@ fn join_with_using() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: person.first_name, person.id
       Inner Join: Using person.id = person2.id
         TableScan: person
-        SubqueryAlias: person2
+        Subquery: person2
           TableScan: person
     "
     );
@@ -3244,16 +3244,16 @@ fn intersect_with_duplicate_expressions() {
         @"
     LeftSemi Join: left.a = right.a, left.b = right.b
       Distinct:
-        SubqueryAlias: left
+        Subquery: left
           LeftSemi Join: left.a = right.a, left.b = right.b
             Distinct:
-              SubqueryAlias: left
+              Subquery: left
                 Projection: Int64(0) AS a, Int64(0) AS b
                   EmptyRelation: rows=1
-            SubqueryAlias: right
+            Subquery: right
               Projection: Int64(1) AS a, Int64(1) AS b
                 EmptyRelation: rows=1
-      SubqueryAlias: right
+      Subquery: right
         Projection: count(Int64(1)) AS a, count(Int64(1)) AS b
           Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
             TableScan: orders
@@ -3273,16 +3273,16 @@ fn except_with_duplicate_expressions() {
         @"
     LeftAnti Join: left.a = right.a, left.b = right.b
       Distinct:
-        SubqueryAlias: left
+        Subquery: left
           LeftAnti Join: left.a = right.a, left.b = right.b
             Distinct:
-              SubqueryAlias: left
+              Subquery: left
                 Projection: Int64(0) AS a, Int64(0) AS b
                   EmptyRelation: rows=1
-            SubqueryAlias: right
+            Subquery: right
               Projection: Int64(1) AS a, Int64(1) AS b
                 EmptyRelation: rows=1
-      SubqueryAlias: right
+      Subquery: right
         Projection: count(Int64(1)) AS a, count(Int64(1)) AS b
           Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
             TableScan: orders
@@ -4387,12 +4387,12 @@ fn join_with_aliases() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: peeps.id, folks.first_name
       Inner Join:  Filter: peeps.id = folks.id
-        SubqueryAlias: peeps
+        Subquery: peeps
           TableScan: person
-        SubqueryAlias: folks
+        Subquery: folks
           TableScan: person
     "
     );
@@ -4476,14 +4476,14 @@ fn exists_subquery() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: p.id
       Filter: EXISTS (<subquery>)
         Subquery:
           Projection: person.first_name
             Filter: person.last_name = outer_ref(p.last_name) AND person.state = outer_ref(p.state)
               TableScan: person
-        SubqueryAlias: p
+        Subquery: p
           TableScan: person
     "
     );
@@ -4501,7 +4501,7 @@ fn exists_subquery_schema_outer_schema_overlap() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: person.id
       Filter: person.id = p.id AND EXISTS (<subquery>)
         Subquery:
@@ -4509,11 +4509,11 @@ fn exists_subquery_schema_outer_schema_overlap() {
             Filter: person.id = p2.id AND person.last_name = outer_ref(p.last_name) AND person.state = outer_ref(p.state)
               Cross Join:
                 TableScan: person
-                SubqueryAlias: p2
+                Subquery: p2
                   TableScan: person
         Cross Join:
           TableScan: person
-          SubqueryAlias: p
+          Subquery: p
             TableScan: person
     "
     );
@@ -4526,13 +4526,13 @@ fn in_subquery_uncorrelated() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: p.id
       Filter: p.id IN (<subquery>)
         Subquery:
           Projection: person.id
             TableScan: person
-        SubqueryAlias: p
+        Subquery: p
           TableScan: person
     "
     );
@@ -4544,9 +4544,9 @@ fn subquery_order_by_is_eliminated_by_default() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan.display_indent_schema().to_string(),
-        @r"
+        @"
     Projection: x.id [id:UInt32]
-      SubqueryAlias: x [id:UInt32]
+      Subquery: x [id:UInt32]
         Projection: person.id [id:UInt32]
           TableScan: person [id:UInt32, first_name:Utf8, last_name:Utf8, age:Int32, state:Utf8, salary:Float64, birth_date:Timestamp(ns), 😀:Int32]
     "
@@ -4561,9 +4561,9 @@ fn subquery_order_by_can_be_preserved() {
     let plan = logical_plan_with_config(sql, config_options).unwrap();
     assert_snapshot!(
         plan.display_indent_schema().to_string(),
-        @r"
+        @"
     Projection: x.id [id:UInt32]
-      SubqueryAlias: x [id:UInt32]
+      Subquery: x [id:UInt32]
         Sort: person.id ASC NULLS LAST [id:UInt32]
           Projection: person.id [id:UInt32]
             TableScan: person [id:UInt32, first_name:Utf8, last_name:Utf8, age:Int32, state:Utf8, salary:Float64, birth_date:Timestamp(ns), 😀:Int32]
@@ -4585,7 +4585,7 @@ fn not_in_subquery_correlated() {
           Projection: person.id
             Filter: person.last_name = outer_ref(p.last_name) AND person.state = Utf8("CO")
               TableScan: person
-        SubqueryAlias: p
+        Subquery: p
           TableScan: person
     "#
     );
@@ -4597,14 +4597,14 @@ fn scalar_subquery() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: p.id, (<subquery>)
       Subquery:
         Projection: max(person.id)
           Aggregate: groupBy=[[]], aggr=[[max(person.id)]]
             Filter: person.last_name = outer_ref(p.last_name)
               TableScan: person
-      SubqueryAlias: p
+      Subquery: p
         TableScan: person
     "
     );
@@ -4800,11 +4800,11 @@ fn order_by_unaliased_name() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Sort: z ASC NULLS LAST
       Projection: p.state AS z, sum(p.age) AS q
         Aggregate: groupBy=[[p.state]], aggr=[[sum(p.age)]]
-          SubqueryAlias: p
+          Subquery: p
             TableScan: person
     "
     );
@@ -5406,12 +5406,12 @@ fn test_ambiguous_column_references_with_in_using_join() {
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
-        @r"
+        @"
     Projection: p1.id, p1.age, p2.id
       Inner Join: Using p1.id = p2.id
-        SubqueryAlias: p1
+        Subquery: p1
           TableScan: person
-        SubqueryAlias: p2
+        Subquery: p2
           TableScan: person
     "
     );
@@ -5968,23 +5968,21 @@ fn test_2_nested_lateral_join_with_the_deepest_join_referencing_the_outer_most_r
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
          plan,
-         @r#"
-Projection: j1_outer.j1_id, j1_outer.j1_string, j2.j1_id, j2.j1_string, j2.j2_id, j2.j2_string
-  Cross Join:
-    SubqueryAlias: j1_outer
-      TableScan: j1
-    SubqueryAlias: j2
-      Subquery:
-        Projection: j1_inner.j1_id, j1_inner.j1_string, j2.j2_id, j2.j2_string
-          Cross Join:
-            SubqueryAlias: j1_inner
-              TableScan: j1
-            SubqueryAlias: j2
-              Subquery:
+         @"
+    Projection: j1_outer.j1_id, j1_outer.j1_string, j2.j1_id, j2.j1_string, j2.j2_id, j2.j2_string
+      Cross Join:
+        Subquery: j1_outer
+          TableScan: j1
+        Subquery: j2
+          Projection: j1_inner.j1_id, j1_inner.j1_string, j2.j2_id, j2.j2_string
+            Cross Join:
+              Subquery: j1_inner
+                TableScan: j1
+              Subquery: j2
                 Projection: j2.j2_id, j2.j2_string
                   Filter: outer_ref(j1_inner.j1_id) = j2.j2_id AND outer_ref(j1_outer.j1_id) = j2.j2_id
                     TableScan: j2
-"#
+    "
     );
 }
 

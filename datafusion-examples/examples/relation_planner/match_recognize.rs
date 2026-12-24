@@ -107,9 +107,9 @@ async fn run_examples(ctx: &SessionContext) -> Result<()> {
            ) AS matches"#,
     )
     .await?;
-    assert_snapshot!(plan, @r"
+    assert_snapshot!(plan, @"
     Projection: matches.price
-      SubqueryAlias: matches
+      Subquery: matches
         MiniMatchRecognize measures=[total_price := sum(events.price), avg_price := avg(events.price)] define=[a := events.price > Int64(10)]
           TableScan: events
     ");
@@ -130,9 +130,9 @@ async fn run_examples(ctx: &SessionContext) -> Result<()> {
            ) AS trends"#,
     )
     .await?;
-    assert_snapshot!(plan, @r"
+    assert_snapshot!(plan, @"
     Projection: trends.symbol, trends.price
-      SubqueryAlias: trends
+      Subquery: trends
         MiniMatchRecognize measures=[min_price := min(stock_prices.price), max_price := max(stock_prices.price), avg_price := avg(stock_prices.price)] define=[high := stock_prices.price > Float64(151)]
           TableScan: stock_prices
     ");

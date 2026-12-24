@@ -246,9 +246,9 @@ logical_plan
 01)Filter: r.val != Utf8View("a6")
 02)--Projection: l.id, r.val
 03)----AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------TableScan: asof_left projection=[id, grp, ts]
-06)------SubqueryAlias: r
+06)------Subquery: r
 07)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)FilterExec: val@1 != a6
@@ -269,9 +269,9 @@ ON l.grp = r.grp;
 logical_plan
 01)Projection: l.id
 02)--AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: asof_left projection=[id, grp, ts]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: asof_right projection=[grp, ts]
 physical_plan
 01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0]
@@ -389,10 +389,10 @@ ON l.grp = r.grp;
 logical_plan
 01)Projection: l.id, r.payload
 02)--AsOf Join: match=[CAST(l.ts AS Int64) >= r.ts], constraint=On, on=[CAST(l.grp AS Int64) = r.grp]
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------Projection: column1 AS id, column2 AS grp, column3 AS ts
 05)--------Values: (Int64(1), Int16(5) AS Int64(5), Int32(10) AS Int64(10))
-06)----SubqueryAlias: r
+06)----Subquery: r
 07)------Projection: column1 AS grp, column2 AS ts, column3 AS payload
 08)--------Values: (Int64(5), Int64(9), Int64(90))
 physical_plan
@@ -427,9 +427,9 @@ ON l.grp = r.grp;
 logical_plan
 01)Projection: l.id, r.val
 02)--AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------TableScan: asof_left projection=[id, grp, ts]
-05)----SubqueryAlias: r
+05)----Subquery: r
 06)------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
@@ -452,10 +452,10 @@ logical_plan
 01)Filter: r.val != Utf8View("a2") AND l.id != character_length(r.val)
 02)--Projection: l.id, r.val
 03)----AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------Filter: asof_left.id > Int32(1)
 06)----------TableScan: asof_left projection=[id, grp, ts]
-07)------SubqueryAlias: r
+07)------Subquery: r
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)FilterExec: val@1 != a2 AND id@0 != character_length(val@1)
@@ -509,10 +509,10 @@ logical_plan
 01)Filter: CAST(l.id AS Float64) + random() > Float64(0)
 02)--Projection: l.id, r.val
 03)----AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-04)------SubqueryAlias: l
+04)------Subquery: l
 05)--------Filter: asof_left.id > Int32(1)
 06)----------TableScan: asof_left projection=[id, grp, ts]
-07)------SubqueryAlias: r
+07)------Subquery: r
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)FilterExec: CAST(id@0 AS Float64) + random() > 0
@@ -579,10 +579,10 @@ WHERE l.grp = 'A';
 logical_plan
 01)Projection: l.id, r.val
 02)--AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------Filter: asof_left.grp = Utf8View("A")
 05)--------TableScan: asof_left projection=[id, grp, ts]
-06)----SubqueryAlias: r
+06)----Subquery: r
 07)------Filter: asof_right.grp = Utf8View("A")
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
@@ -608,10 +608,10 @@ WHERE l.grp IN ('A', 'B') OR l.grp > 'C';
 logical_plan
 01)Projection: l.id, r.val
 02)--AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------Filter: asof_left.grp = Utf8View("A") OR asof_left.grp = Utf8View("B") OR asof_left.grp > Utf8View("C")
 05)--------TableScan: asof_left projection=[id, grp, ts]
-06)----SubqueryAlias: r
+06)----Subquery: r
 07)------Filter: asof_right.grp = Utf8View("A") OR asof_right.grp = Utf8View("B") OR asof_right.grp > Utf8View("C")
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
@@ -637,10 +637,10 @@ WHERE l.grp = 'A' OR l.id = 4;
 logical_plan
 01)Projection: l.id, r.val
 02)--AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.grp = r.grp]
-03)----SubqueryAlias: l
+03)----Subquery: l
 04)------Filter: asof_left.grp = Utf8View("A") OR asof_left.id = Int32(4)
 05)--------TableScan: asof_left projection=[id, grp, ts]
-06)----SubqueryAlias: r
+06)----Subquery: r
 07)------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
@@ -672,7 +672,7 @@ LEFT JOIN (
 ON p.id = matched.id;
 ----
 logical_plan
-01)SubqueryAlias: p
+01)Subquery: p
 02)--TableScan: asof_probe projection=[payload]
 physical_plan DataSourceExec: partitions=1, partition_sizes=[1]
 
@@ -800,18 +800,17 @@ EXPLAIN SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT asof_corr_r.ts AS 
 logical_plan
 01)Sort: o.k ASC NULLS LAST
 02)--Cross Join:
-03)----SubqueryAlias: o
+03)----Subquery: o
 04)------TableScan: asof_corr_o projection=[k]
-05)----SubqueryAlias: s
-06)------Subquery:
-07)--------Projection: asof_corr_r.ts AS rts
-08)----------AsOf Join: match=[l.ts >= asof_corr_r.ts], constraint=On
-09)------------SubqueryAlias: l
-10)--------------TableScan: asof_corr_l projection=[ts]
-11)------------SubqueryAlias: asof_corr_r
-12)--------------Projection: asof_corr_r.ts
-13)----------------Filter: asof_corr_r.val = outer_ref(o.k)
-14)------------------TableScan: asof_corr_r projection=[ts, val]
+05)----Subquery: s
+06)------Projection: asof_corr_r.ts AS rts
+07)--------AsOf Join: match=[l.ts >= asof_corr_r.ts], constraint=On
+08)----------Subquery: l
+09)------------TableScan: asof_corr_l projection=[ts]
+10)----------Subquery: asof_corr_r
+11)------------Projection: asof_corr_r.ts
+12)--------------Filter: asof_corr_r.val = outer_ref(o.k)
+13)----------------TableScan: asof_corr_r projection=[ts, val]
 
 # It errors rather than returning wrong results. The right answer is
 # `(1, 5), (2, 8)`.
@@ -829,14 +828,14 @@ EXPLAIN SELECT o.k FROM asof_corr_o o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM
 ----
 logical_plan
 01)LeftSemi Join: o.k = __correlated_sq_1.id
-02)--SubqueryAlias: o
+02)--Subquery: o
 03)----TableScan: asof_corr_o projection=[k]
-04)--SubqueryAlias: __correlated_sq_1
+04)--Subquery: __correlated_sq_1
 05)----Projection: l.id
 06)------AsOf Join: match=[l.ts >= r.ts], constraint=On
-07)--------SubqueryAlias: l
+07)--------Subquery: l
 08)----------TableScan: asof_corr_l projection=[id, ts]
-09)--------SubqueryAlias: r
+09)--------Subquery: r
 10)----------TableScan: asof_corr_r projection=[ts]
 
 query I
@@ -852,14 +851,14 @@ logical_plan
 01)Sort: o.k ASC NULLS LAST
 02)--Projection: o.k, s.rts
 03)----Inner Join: o.k = s.val
-04)------SubqueryAlias: o
+04)------Subquery: o
 05)--------TableScan: asof_corr_o projection=[k]
-06)------SubqueryAlias: s
+06)------Subquery: s
 07)--------Projection: r.ts AS rts, r.val
 08)----------AsOf Join: match=[l.ts >= r.ts], constraint=On
-09)------------SubqueryAlias: l
+09)------------Subquery: l
 10)--------------TableScan: asof_corr_l projection=[ts]
-11)------------SubqueryAlias: r
+11)------------Subquery: r
 12)--------------TableScan: asof_corr_r projection=[ts, val]
 
 query II

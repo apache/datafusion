@@ -13,8 +13,8 @@ query TT
 explain select * from ((select id from t1) cross join (select age from t2)) as f;
 ----
 logical_plan
-01)SubqueryAlias: f
-02)--Cross Join: 
+01)Subquery: f
+02)--Cross Join:
 03)----TableScan: t1 projection=[id]
 04)----TableScan: t2 projection=[age]
 physical_plan
@@ -26,9 +26,9 @@ query TT
 explain select * from ((select id from t1) cross join (select age from t2)) as f(c1, c2);
 ----
 logical_plan
-01)SubqueryAlias: f
+01)Subquery: f
 02)--Projection: t1.id AS c1, t2.age AS c2
-03)----Cross Join: 
+03)----Cross Join:
 04)------TableScan: t1 projection=[id]
 05)------TableScan: t2 projection=[age]
 physical_plan
@@ -58,7 +58,7 @@ query TT
 explain select * from (select * from t) t_(x, y);
 ----
 logical_plan
-01)SubqueryAlias: t_
+01)Subquery: t_
 02)--Projection: t.A AS x, t.B.C AS y
 03)----TableScan: t projection=[A, B.C]
 physical_plan
@@ -69,7 +69,7 @@ query TT
 explain select * from (select * from t) t_(X, Y);
 ----
 logical_plan
-01)SubqueryAlias: t_
+01)Subquery: t_
 02)--Projection: t.A AS x, t.B.C AS y
 03)----TableScan: t projection=[A, B.C]
 physical_plan
@@ -80,7 +80,7 @@ query TT
 explain select * from (select * from t) t_("X", "Y");
 ----
 logical_plan
-01)SubqueryAlias: t_
+01)Subquery: t_
 02)--Projection: t.A AS X, t.B.C AS Y
 03)----TableScan: t projection=[A, B.C]
 physical_plan

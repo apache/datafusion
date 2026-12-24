@@ -5204,22 +5204,6 @@ impl Subquery {
         self
     }
 
-    /// Applies `alias` to this [`Subquery`], requalifying its output schema.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the requalified schema or deduplicating
-    /// [`Projection`] cannot be built.
-    pub fn try_with_alias(self, alias: impl Into<TableReference>) -> Result<Self> {
-        let (subquery, alias) = SubqueryRelationAlias::try_new(self.subquery, alias)?;
-        Ok(Self {
-            subquery,
-            outer_ref_columns: self.outer_ref_columns,
-            spans: self.spans,
-            alias: Some(Box::new(alias)),
-        })
-    }
-
     /// Returns the optional alias for this subquery relation.
     pub fn alias(&self) -> Option<&TableReference> {
         self.alias.as_deref().map(|a| &a.alias)
@@ -8180,15 +8164,11 @@ mod tests {
             assert_eq!(deduped.schema(), &legacy_deduped.schema);
         }
 
-        // Unaliased subquery returns inner schema; `try_with_alias` preserves spans/outer refs.
+        // Unaliased subquery returns inner schema.
         let outer_ref = crate::out_ref_col(DataType::Int32, "outer_t.x");
-        let unaliased = Subquery::new(Arc::clone(&scan), vec![outer_ref.clone()]);
+        let unaliased = Subquery::new(Arc::clone(&scan), vec![outer_ref]);
         assert_eq!(unaliased.alias(), None);
         assert_eq!(unaliased.schema(), scan.schema());
-        let re_aliased = unaliased.try_with_alias("r")?;
-        assert_eq!(re_aliased.alias(), Some(&TableReference::bare("r")));
-        assert_eq!(re_aliased.schema().field_names(), vec!["r.id", "r.name"]);
-        assert_eq!(re_aliased.outer_ref_columns, vec![outer_ref]);
 
         Ok(())
     }

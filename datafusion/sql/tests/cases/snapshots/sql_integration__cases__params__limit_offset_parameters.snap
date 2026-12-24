@@ -33,25 +33,25 @@ SELECT $1 AS value FROM (VALUES (0), (0)) AS t(dummy) OFFSET $1
 ** Initial Plan:
 Limit: skip=$1, fetch=None
   Projection: $1 AS value
-    SubqueryAlias: t
+    Subquery: t
       Projection: column1 AS dummy
         Values: (Int64(0)), (Int64(0))
 ** Final Plan:
 Limit: skip=1, fetch=None
   Projection: Int64(1) AS value
-    SubqueryAlias: t
+    Subquery: t
       Projection: column1 AS dummy
         Values: (Int64(0)), (Int64(0))
 SELECT value FROM (SELECT 20 AS value LIMIT $1) AS t
 ** Initial Plan:
 Projection: t.value
-  SubqueryAlias: t
+  Subquery: t
     Limit: skip=0, fetch=$1
       Projection: Int64(20) AS value
         EmptyRelation: rows=1
 ** Final Plan:
 Projection: t.value
-  SubqueryAlias: t
+  Subquery: t
     Limit: skip=0, fetch=1
       Projection: Int64(20) AS value
         EmptyRelation: rows=1
@@ -62,7 +62,7 @@ Projection: (<subquery>) AS value
     Limit: skip=0, fetch=$1
       Sort: t.value ASC NULLS LAST
         Projection: t.value
-          SubqueryAlias: t
+          Subquery: t
             Projection: column1 AS value
               Values: (Int64(10)), (Int64(20))
   EmptyRelation: rows=1
@@ -72,7 +72,7 @@ Projection: (<subquery>) AS value
     Limit: skip=0, fetch=1
       Sort: t.value ASC NULLS LAST
         Projection: t.value
-          SubqueryAlias: t
+          Subquery: t
             Projection: column1 AS value
               Values: (Int64(10)), (Int64(20))
   EmptyRelation: rows=1
@@ -83,7 +83,7 @@ Projection: Int64(20) AS value
     Subquery:
       Limit: skip=$1, fetch=None
         Projection: t.value
-          SubqueryAlias: t
+          Subquery: t
             Projection: column1 AS value
               Values: (Int64(10)), (Int64(20))
     EmptyRelation: rows=1
@@ -93,19 +93,19 @@ Projection: Int64(20) AS value
     Subquery:
       Limit: skip=1, fetch=None
         Projection: t.value
-          SubqueryAlias: t
+          Subquery: t
             Projection: column1 AS value
               Values: (Int64(10)), (Int64(20))
     EmptyRelation: rows=1
 ** Initial Plan:
 Limit: skip=0, fetch=$1
   Projection: $1 + CAST(Int64(1) AS Int32) AS value
-    SubqueryAlias: t
+    Subquery: t
       Projection: $1
         EmptyRelation: rows=1
 ** Final Plan:
 Limit: skip=0, fetch=Int32(1)
   Projection: Int32(1) + CAST(Int64(1) AS Int32) AS value
-    SubqueryAlias: t
+    Subquery: t
       Projection: Int32(1) AS $1
         EmptyRelation: rows=1

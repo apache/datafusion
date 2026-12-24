@@ -234,7 +234,7 @@ logical_plan
 01)Sort: max_val DESC NULLS LAST, fetch=2
 02)--Projection: string_topk_view.category, max(string_topk_view.val) AS max_val
 03)----Aggregate: groupBy=[[string_topk_view.category]], aggr=[[max(string_topk_view.val)]]
-04)------SubqueryAlias: string_topk_view
+04)------Subquery: string_topk_view
 05)--------Projection: string_topk.category AS category, string_topk.val AS val
 06)----------TableScan: string_topk projection=[category, val]
 physical_plan
@@ -832,7 +832,7 @@ logical_plan
 02)--Aggregate: groupBy=[[topk_parquet.k]], aggr=[[max(topk_parquet.x)]]
 03)----LeftSemi Join: CAST(topk_parquet.k AS Int64) = __correlated_sq_1.column1
 04)------TableScan: topk_parquet projection=[k, x]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: topk_parquet_keys projection=[column1]
 physical_plan
 01)SortPreservingMergeExec: [max(topk_parquet.x)@1 DESC NULLS LAST], fetch=2

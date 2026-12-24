@@ -207,10 +207,10 @@ WHERE t1.int_col > 5
 logical_plan
 01)Projection: t1.int_col, t2.value
 02)--Inner Join: t1.int_col = t2.id
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------Filter: test_data.int_col > Int32(10)
 05)--------TableScan: test_data projection=[int_col]
-06)----SubqueryAlias: t2
+06)----Subquery: t2
 07)------Filter: test_data2.value < Int32(50) AND test_data2.id > Int32(10)
 08)--------TableScan: test_data2 projection=[id, value]
 

@@ -1332,8 +1332,11 @@ impl DefaultPhysicalPlanner {
                 let new_sort = SortExec::new(ordering, physical_input).with_fetch(*fetch);
                 Arc::new(new_sort)
             }
-            // The optimizer's decorrelation passes remove Subquery nodes
-            // for supported patterns. This error is hit for correlated
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+                children.one()?
+            }
+            // The optimizer's decorrelation passes remove correlated Subquery
+            // nodes for supported patterns. This error is hit for correlated
             // patterns that the optimizer cannot (yet) decorrelate.
             LogicalPlan::Subquery(_) => {
                 return not_impl_err!(
@@ -2621,13 +2624,20 @@ fn collect_dml_target_refs(
 ) -> Result<Vec<TableReference>> {
     let mut allowed_refs = vec![target.clone()];
     input.apply(|node| {
-        #[expect(deprecated)]
-        if let LogicalPlan::SubqueryAlias(alias) = node
-            // Check if this alias points to the target table
-            && let LogicalPlan::TableScan(scan) = alias.input.as_ref()
+        let aliased = match node {
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => subquery
+                .alias()
+                .map(|alias| (alias, subquery.subquery.as_ref())),
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(alias) => {
+                Some((&alias.alias, alias.input.as_ref()))
+            }
+            _ => None,
+        };
+        if let Some((alias, LogicalPlan::TableScan(scan))) = aliased
             && scan.table_name.resolved_eq(target)
         {
-            allowed_refs.push(TableReference::bare(alias.alias.to_string()));
+            allowed_refs.push(TableReference::bare(alias.to_string()));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -6440,5 +6450,33 @@ digraph {
 
         assert_eq!(plan.schema(), schema);
         assert!(plan.is::<EmptyExec>());
+    }
+
+    #[tokio::test]
+    async fn test_plan_correlated_aliased_subquery_rejected() -> Result<()> {
+        let state = make_session_state();
+        let planner = DefaultPhysicalPlanner::default();
+        let scan = LogicalPlanBuilder::empty(false)
+            .project(vec![lit(1_i32).alias("a")])?
+            .build()?;
+
+        let outer_ref = Expr::OuterReferenceColumn(
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Column::from_name("x"),
+        );
+        let correlated = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+            Arc::new(scan),
+            vec![outer_ref],
+            "s",
+        )?);
+        let err = planner
+            .create_physical_plan(&correlated, &state)
+            .await
+            .unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "Physical plan does not support undecorrelated Subquery"
+        );
+        Ok(())
     }
 }

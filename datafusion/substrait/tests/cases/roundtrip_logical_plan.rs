@@ -1542,12 +1542,12 @@ async fn self_join_introduces_aliases() -> Result<()> {
 
     assert_snapshot!(
     plan,
-    @r"
+    @"
     Projection: left.b, right.c
       Inner Join: left.b = right.b
-        SubqueryAlias: left
+        Subquery: left
           TableScan: data projection=[b]
-        SubqueryAlias: right
+        Subquery: right
           TableScan: data projection=[b, c]
     "
             );
@@ -1982,10 +1982,10 @@ async fn simple_intersect_table_reuse() -> Result<()> {
         \n  Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]\
         \n    Projection:\
         \n      LeftSemi Join: left.a = right.a\
-        \n        SubqueryAlias: left\
+        \n        Subquery: left\
         \n          Aggregate: groupBy=[[data.a]], aggr=[[]]\
         \n            TableScan: data projection=[a]\
-        \n        SubqueryAlias: right\
+        \n        Subquery: right\
         \n          TableScan: data projection=[a]"
         );
 
@@ -2001,10 +2001,10 @@ async fn simple_intersect_table_reuse() -> Result<()> {
             "Aggregate: groupBy=[[]], aggr=[[{plan_expr}]]\
         \n  Projection:\
         \n    LeftSemi Join: left.a = right.a\
-        \n      SubqueryAlias: left\
+        \n      Subquery: left\
         \n        Aggregate: groupBy=[[data.a]], aggr=[[]]\
         \n          TableScan: data projection=[a]\
-        \n      SubqueryAlias: right\
+        \n      Subquery: right\
         \n        TableScan: data projection=[a]"
         );
 
@@ -2041,11 +2041,11 @@ async fn self_referential_intersect() -> Result<()> {
     assert_expected_plan(
         "SELECT a FROM data WHERE a > 0 INTERSECT SELECT a FROM data WHERE a < 5",
         "LeftSemi Join: left.a = right.a\
-        \n  SubqueryAlias: left\
+        \n  Subquery: left\
         \n    Aggregate: groupBy=[[data.a]], aggr=[[]]\
         \n      Filter: data.a > Int64(0)\
         \n        TableScan: data projection=[a], partial_filters=[data.a > Int64(0)]\
-        \n  SubqueryAlias: right\
+        \n  Subquery: right\
         \n    Filter: data.a < Int64(5)\
         \n      TableScan: data projection=[a], partial_filters=[data.a < Int64(5)]",
         true,
@@ -2066,11 +2066,11 @@ async fn self_referential_except() -> Result<()> {
     assert_expected_plan(
         "SELECT a FROM data WHERE a > 0 EXCEPT SELECT a FROM data WHERE a < 5",
         "LeftAnti Join: left.a = right.a\
-        \n  SubqueryAlias: left\
+        \n  Subquery: left\
         \n    Aggregate: groupBy=[[data.a]], aggr=[[]]\
         \n      Filter: data.a > Int64(0)\
         \n        TableScan: data projection=[a], partial_filters=[data.a > Int64(0)]\
-        \n  SubqueryAlias: right\
+        \n  Subquery: right\
         \n    Filter: data.a < Int64(5)\
         \n      TableScan: data projection=[a], partial_filters=[data.a < Int64(5)]",
         true,
@@ -2087,10 +2087,10 @@ async fn self_referential_intersect_all() -> Result<()> {
     assert_expected_plan(
         "SELECT a FROM data WHERE a > 0 INTERSECT ALL SELECT a FROM data WHERE a < 5",
         "LeftSemi Join: left.a = right.a\
-        \n  SubqueryAlias: left\
+        \n  Subquery: left\
         \n    Filter: data.a > Int64(0)\
         \n      TableScan: data projection=[a], partial_filters=[data.a > Int64(0)]\
-        \n  SubqueryAlias: right\
+        \n  Subquery: right\
         \n    Filter: data.a < Int64(5)\
         \n      TableScan: data projection=[a], partial_filters=[data.a < Int64(5)]",
         true,
@@ -2107,10 +2107,10 @@ async fn self_referential_except_all() -> Result<()> {
     assert_expected_plan(
         "SELECT a FROM data WHERE a > 0 EXCEPT ALL SELECT a FROM data WHERE a < 5",
         "LeftAnti Join: left.a = right.a\
-        \n  SubqueryAlias: left\
+        \n  Subquery: left\
         \n    Filter: data.a > Int64(0)\
         \n      TableScan: data projection=[a], partial_filters=[data.a > Int64(0)]\
-        \n  SubqueryAlias: right\
+        \n  Subquery: right\
         \n    Filter: data.a < Int64(5)\
         \n      TableScan: data projection=[a], partial_filters=[data.a < Int64(5)]",
         true,

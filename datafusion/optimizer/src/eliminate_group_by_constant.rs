@@ -272,10 +272,10 @@ mod tests {
             vec![count(col("m.c"))],
         )?);
 
-        assert_optimized_plan_equal!(plan, @r"
+        assert_optimized_plan_equal!(plan, @"
         Projection: k, m.a, m.a + UInt32(1), count(m.c)
           Aggregate: groupBy=[[b AS k, m.a]], aggr=[[count(m.c)]]
-            SubqueryAlias: m
+            Subquery: m
               TableScan: test
         ")
     }

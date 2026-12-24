@@ -357,6 +357,10 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
 
     while let Some(current_plan) = plan_stack.pop() {
         match current_plan {
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() && sq.alias().is_some() => {
+                table_alias = sq.alias().cloned();
+                plan_stack.push(sq.subquery.as_ref());
+            }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(alias) => {
                 table_alias = Some(alias.alias.clone());

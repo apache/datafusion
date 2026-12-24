@@ -17,8 +17,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::has_float_leaf;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, assert_or_internal_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, TableReference,
+    assert_or_internal_err, plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
@@ -231,10 +231,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         // each new `LogicalPlan` variant to one of the groups below.
         match plan {
             LogicalPlan::Filter(_) => Ok(Transformed::no(plan)),
-            // Subquery nodes are scope boundaries for correlation. A nested
-            // Subquery's outer references belong to a different decorrelation
-            // level and must not be pulled up into the current scope.
-            LogicalPlan::Subquery(_) => {
+            // Correlated Subquery nodes are scope boundaries for correlation. A
+            // nested correlated Subquery's outer references belong to a
+            // different decorrelation level and must not be pulled up into the
+            // current scope.
+            LogicalPlan::Subquery(ref sq) if sq.is_correlated() => {
                 Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump))
             }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(ref cte))
@@ -377,6 +378,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             | LogicalPlan::Join(_)
             | LogicalPlan::AsOfJoin(_)
             | LogicalPlan::Repartition(_)
+            | LogicalPlan::Subquery(_)
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::TableScan(_)
             | LogicalPlan::EmptyRelation(_)
@@ -422,7 +424,12 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
 
         let transformed = self.pull_up(plan)?;
         #[expect(deprecated)]
-        if matches!(transformed.data, LogicalPlan::SubqueryAlias(_)) {
+        let track_alias_order = match &transformed.data {
+            LogicalPlan::SubqueryAlias(_) => true,
+            LogicalPlan::Subquery(sq) => !sq.is_correlated() && sq.alias().is_some(),
+            _ => false,
+        };
+        if track_alias_order {
             let has_facts = self.has_facts(&transformed.data);
             let next_order = self.alias_order.len();
             match self.alias_order.get_mut(&transformed.data) {
@@ -759,45 +766,44 @@ impl PullUpCorrelatedExpr {
                 }
                 Ok(Transformed::yes(new_plan))
             }
-            #[expect(deprecated)]
-            LogicalPlan::SubqueryAlias(alias) => {
-                let mut local_correlated_cols = BTreeSet::new();
-                collect_local_correlated_cols(
-                    &plan,
-                    &self.correlated_subquery_cols_map,
-                    &mut local_correlated_cols,
-                );
-                let mut new_correlated_cols = BTreeSet::new();
-                for col in local_correlated_cols.iter() {
-                    check_alias_keeps_column_name(alias.input.schema(), col)?;
-                    new_correlated_cols
-                        .insert(Column::new(Some(alias.alias.clone()), col.name.clone()));
-                }
-
-                let new_plan = if alias.input.schema().fields().len()
-                    != alias.schema.fields().len()
-                {
-                    LogicalPlanBuilder::from((*alias.input).clone())
-                        .alias(alias.alias.clone())?
-                        .build()?
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => {
+                if let Some(alias) = sq.alias() {
+                    self.pull_up_aliased(&plan, &sq.subquery, sq.schema(), alias, || {
+                        sq.try_with_plan(Arc::clone(&sq.subquery))
+                            .map(LogicalPlan::Subquery)
+                    })
                 } else {
-                    plan.clone()
-                };
-
-                self.correlated_subquery_cols_map
-                    .insert(new_plan.clone(), new_correlated_cols);
-                if let Some(input_map) = self.collected_count_expr_map.get(&*alias.input)
-                {
-                    self.collected_count_expr_map
-                        .insert(new_plan.clone(), input_map.clone());
-                }
-
-                if new_plan != plan {
-                    Ok(Transformed::yes(new_plan))
-                } else {
+                    let mut local_correlated_cols = BTreeSet::new();
+                    collect_local_correlated_cols(
+                        &plan,
+                        &self.correlated_subquery_cols_map,
+                        &mut local_correlated_cols,
+                    );
+                    if !local_correlated_cols.is_empty() {
+                        self.correlated_subquery_cols_map
+                            .insert(plan.clone(), local_correlated_cols);
+                    }
+                    if let Some(input_map) =
+                        self.collected_count_expr_map.get(&*sq.subquery)
+                    {
+                        self.collected_count_expr_map
+                            .insert(plan.clone(), input_map.clone());
+                    }
                     Ok(Transformed::no(plan))
                 }
             }
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(alias) => self.pull_up_aliased(
+                &plan,
+                &alias.input,
+                &alias.schema,
+                &alias.alias,
+                || {
+                    LogicalPlanBuilder::from((*alias.input).clone())
+                        .alias(alias.alias.clone())?
+                        .build()
+                },
+            ),
             LogicalPlan::Limit(limit) => {
                 if let Some(input_map) =
                     self.collected_count_expr_map.get(&*limit.input).cloned()
@@ -1012,6 +1018,47 @@ impl PullUpCorrelatedExpr {
         }
         Ok(missing_exprs)
     }
+
+    fn pull_up_aliased(
+        &mut self,
+        plan: &LogicalPlan,
+        input: &LogicalPlan,
+        schema: &DFSchema,
+        alias: &TableReference,
+        rebuild: impl FnOnce() -> Result<LogicalPlan>,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let mut local_correlated_cols = BTreeSet::new();
+        collect_local_correlated_cols(
+            plan,
+            &self.correlated_subquery_cols_map,
+            &mut local_correlated_cols,
+        );
+        let mut new_correlated_cols = BTreeSet::new();
+        for col in &local_correlated_cols {
+            check_alias_keeps_column_name(input.schema(), col)?;
+            new_correlated_cols
+                .insert(Column::new(Some(alias.clone()), col.name.clone()));
+        }
+
+        let new_plan = if input.schema().fields().len() != schema.fields().len() {
+            rebuild()?
+        } else {
+            plan.clone()
+        };
+
+        self.correlated_subquery_cols_map
+            .insert(new_plan.clone(), new_correlated_cols);
+        if let Some(input_map) = self.collected_count_expr_map.get(input) {
+            self.collected_count_expr_map
+                .insert(new_plan.clone(), input_map.clone());
+        }
+
+        if new_plan != *plan {
+            Ok(Transformed::yes(new_plan))
+        } else {
+            Ok(Transformed::no(plan.clone()))
+        }
+    }
 }
 
 /// Whether `plan` returns rows based only on whether its input has rows, and
@@ -1046,6 +1093,7 @@ fn depends_only_on_input_having_rows(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Distinct(Distinct::All(_))
         | LogicalPlan::Aggregate(_)
         | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_)) => true,
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() => true,
         #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(_) => true,
         _ => false,
@@ -1091,7 +1139,7 @@ fn holds_outer_reference(plan: &LogicalPlan) -> bool {
     let mut found = false;
     plan.apply(|node| {
         Ok(match node {
-            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Subquery(sq) if sq.is_correlated() => TreeNodeRecursion::Jump,
             _ if node.contains_outer_reference() => {
                 found = true;
                 TreeNodeRecursion::Stop
@@ -1105,12 +1153,12 @@ fn holds_outer_reference(plan: &LogicalPlan) -> bool {
 
 /// The columns that the correlated conjuncts of the Filters in `plan` read,
 /// in the scope being decorrelated. Like [`holds_outer_reference`], this does
-/// not descend into a [`LogicalPlan::Subquery`].
+/// not descend into a correlated [`LogicalPlan::Subquery`].
 fn correlated_filter_columns(plan: &LogicalPlan) -> Vec<Column> {
     let mut cols = vec![];
     plan.apply(|node| {
         Ok(match node {
-            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Subquery(sq) if sq.is_correlated() => TreeNodeRecursion::Jump,
             LogicalPlan::Filter(filter) => {
                 for expr in split_conjunction(&filter.predicate) {
                     if expr.contains_outer() {
@@ -1254,9 +1302,14 @@ fn collect_local_correlated_cols(
         if let Some(cols) = all_cols_map.get(child) {
             local_cols.extend(cols.iter().cloned());
         }
-        // SubqueryAlias is treated as the leaf node
+        // SubqueryAlias, aliased Subquery, and correlated Subquery are leaf nodes.
         #[expect(deprecated)]
-        if !matches!(child, LogicalPlan::SubqueryAlias(_)) {
+        let is_leaf = match child {
+            LogicalPlan::SubqueryAlias(_) => true,
+            LogicalPlan::Subquery(sq) => sq.is_correlated() || sq.alias().is_some(),
+            _ => false,
+        };
+        if !is_leaf {
             collect_local_correlated_cols(child, all_cols_map, local_cols);
         }
     }

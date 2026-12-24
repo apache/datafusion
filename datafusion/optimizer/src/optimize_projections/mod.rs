@@ -317,6 +317,13 @@ fn optimize_projections(
                 })
                 .collect::<Result<_>>()?
         }
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() && sq.alias().is_some() => {
+            vec![
+                indices
+                    .with_projection_beneficial()
+                    .with_plan_exprs(&plan, sq.subquery.schema())?,
+            ]
+        }
         LogicalPlan::Limit(_) => {
             // Pass index requirements from the parent as well as column indices
             // that appear in this plan's expressions to its child. These operators
@@ -2018,9 +2025,9 @@ mod tests {
 
         assert_optimized_plan_equal!(
             plan,
-            @r"
+            @"
         Aggregate: groupBy=[[a.c]], aggr=[[max(a.b)]]
-          SubqueryAlias: a
+          Subquery: a
             TableScan: test projection=[b, c]
         "
         )
@@ -2759,18 +2766,18 @@ mod tests {
 
         assert_optimized_plan_equal!(
             plan,
-            @r"
+            @"
         Projection: person.a
           Filter: (__correlated_sq_1.mark OR __correlated_sq_2.mark) AND NOT __correlated_sq_3.mark
             LeftMark Join:  Filter: Boolean(true)
               LeftMark Join:  Filter: Boolean(true)
                 LeftMark Join:  Filter: Boolean(true)
                   TableScan: person projection=[a]
-                  SubqueryAlias: __correlated_sq_1
+                  Subquery: __correlated_sq_1
                     TableScan: s1 projection=[a]
-                SubqueryAlias: __correlated_sq_2
+                Subquery: __correlated_sq_2
                   TableScan: s2 projection=[a]
-              SubqueryAlias: __correlated_sq_3
+              Subquery: __correlated_sq_3
                 TableScan: s3 projection=[a]
         "
         )

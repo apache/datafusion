@@ -28,10 +28,10 @@ logical_plan
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
 03)----Projection:
 04)------LeftSemi Join:  Filter: CAST(l.v AS Int64) > __correlated_sq_1.value
-05)--------SubqueryAlias: l
+05)--------Subquery: l
 06)----------TableScan: pb_l projection=[v]
-07)--------SubqueryAlias: __correlated_sq_1
-08)----------SubqueryAlias: r
+07)--------Subquery: __correlated_sq_1
+08)----------Subquery: r
 09)------------TableScan: range() projection=[value]
 physical_plan
 01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
@@ -61,9 +61,9 @@ logical_plan
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
 03)----Projection:
 04)------Inner Join:  Filter: CAST(l.v AS Int64) < r.value
-05)--------SubqueryAlias: l
+05)--------Subquery: l
 06)----------TableScan: pb_l projection=[v]
-07)--------SubqueryAlias: r
+07)--------Subquery: r
 08)----------TableScan: range() projection=[value]
 physical_plan
 01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]

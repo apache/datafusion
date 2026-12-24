@@ -780,11 +780,11 @@ logical_plan
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
 03)----Projection:
 04)------Inner Join: x.a = y.a Filter: random() < Float64(0.5) AND x.b > Float64(0) AND y.n > Int64(0) OR x.a < Int64(0) AND y.n < Int64(0)
-05)--------SubqueryAlias: x
+05)--------Subquery: x
 06)----------Projection: column1 AS a, column2 AS b
 07)------------Filter: column2 > Float64(0) OR column1 < Int64(0)
 08)--------------Values: (Int64(1), Float64(1.5))
-09)--------SubqueryAlias: y
+09)--------Subquery: y
 10)----------Projection: column1 AS a, column2 AS n
 11)------------Filter: column2 > Int64(0) OR column2 < Int64(0)
 12)--------------Values: (Int64(1), Int64(1))
@@ -924,7 +924,7 @@ logical_plan
 02)--Projection: window_expr_key.k, window_expr_key.v, sum(window_expr_key.v) PARTITION BY [nullif(window_expr_key.k,Utf8(""))] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS s
 03)----WindowAggr: windowExpr=[[sum(CAST(window_expr_key.v AS Int64)) PARTITION BY [nullif(window_expr_key.k, Utf8View(""))] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS sum(window_expr_key.v) PARTITION BY [nullif(window_expr_key.k,Utf8(""))] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
 04)------TableScan: window_expr_key projection=[k, v]
-05)--SubqueryAlias: __correlated_sq_1
+05)--Subquery: __correlated_sq_1
 06)----Projection: window_expr_key.k
 07)------Filter: window_expr_key.v > Int32(5)
 08)--------TableScan: window_expr_key projection=[k, v]

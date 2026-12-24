@@ -599,12 +599,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                     LogicalPlan::Projection(Projection::try_new(expr, Arc::new(input))?);
                 match projection.optional_alias.as_ref() {
                     Some(a) => match a {
-                        #[expect(deprecated)]
                         protobuf::projection_node::OptionalAlias::Alias(alias) => {
-                            Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                                Arc::new(new_proj),
-                                alias.clone(),
-                            )?))
+                            LogicalPlanBuilder::from(new_proj)
+                                .alias(alias.clone())?
+                                .build()
                         }
                     },
                     _ => Ok(new_proj),
@@ -2014,13 +2012,25 @@ impl AsLogicalPlan for LogicalPlanNode {
                 })
             }
             LogicalPlan::Subquery(subquery) => {
-                // Serialize the inner subquery plan directly — the
-                // LogicalPlan::Subquery wrapper is reconstructed during
-                // expression deserialization.
-                LogicalPlanNode::try_from_logical_plan(
+                let input = LogicalPlanNode::try_from_logical_plan(
                     &subquery.subquery,
                     extension_codec,
-                )
+                )?;
+                if let Some(alias) = subquery.alias() {
+                    // Reuse the SubqueryAliasNode wire format for backwards compatibility.
+                    Ok(LogicalPlanNode {
+                        logical_plan_type: Some(LogicalPlanType::SubqueryAlias(
+                            Box::new(protobuf::SubqueryAliasNode {
+                                input: Some(Box::new(input)),
+                                alias: Some(protobuf::TableReference::from(
+                                    alias.clone(),
+                                )),
+                            }),
+                        )),
+                    })
+                } else {
+                    Ok(input)
+                }
             }
             #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {

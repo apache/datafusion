@@ -69,7 +69,7 @@ logical_plan
 18)----------Projection: region.r_regionkey
 19)------------Filter: region.r_name = Utf8View("EUROPE")
 20)--------------TableScan: region projection=[r_regionkey, r_name], partial_filters=[region.r_name = Utf8View("EUROPE")]
-21)------SubqueryAlias: __scalar_sq_1
+21)------Subquery: __scalar_sq_1
 22)--------Projection: min(partsupp.ps_supplycost), partsupp.ps_partkey
 23)----------Aggregate: groupBy=[[partsupp.ps_partkey]], aggr=[[min(partsupp.ps_supplycost)]]
 24)------------Projection: partsupp.ps_partkey, partsupp.ps_supplycost
