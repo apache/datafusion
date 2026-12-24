@@ -525,6 +525,12 @@ impl ScalarUDFImpl for GetFieldFunc {
         self.doc()
     }
 
+    /// A NULL struct, map or dictionary gives a NULL field, and a NULL map key
+    /// matches no entry. A NULL struct field name fails at planning time.
+    fn is_strict(&self) -> bool {
+        true
+    }
+
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
         // get_field can be pushed to leaves if:
         // 1. The base (first arg) is a column or already placeable at leaves
