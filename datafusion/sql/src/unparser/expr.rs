@@ -1429,7 +1429,11 @@ impl Unparser<'_> {
                 if let Some(expr) = self.dialect.string_literal_to_sql(str) {
                     return Ok(expr);
                 }
-                Ok(ast::Expr::value(SingleQuotedString(str.to_string())))
+                // sqlparser prints `''` and `\'` unchanged, because it takes them for
+                // quotes that are already escaped. So double each quote here.
+                Ok(ast::Expr::value(SingleQuotedString(
+                    str.replace('\'', "''"),
+                )))
             }
             ScalarValue::Utf8(None)
             | ScalarValue::Utf8View(None)
@@ -3652,6 +3656,39 @@ mod tests {
                 Unparser::new(dialect).expr_to_sql(&expr)?.to_string(),
                 r"named_struct('a\\nb', 1)"
             );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_quotes_in_string_literal_round_trip() -> Result<()> {
+        let dialects: [(&dyn Dialect, &dyn sqlparser::dialect::Dialect); 4] = [
+            (&DefaultDialect {}, &sqlparser::dialect::GenericDialect {}),
+            (
+                &PostgreSqlDialect {},
+                &sqlparser::dialect::PostgreSqlDialect {},
+            ),
+            (&SqliteDialect {}, &sqlparser::dialect::SQLiteDialect {}),
+            (&DuckDBDialect::new(), &sqlparser::dialect::DuckDbDialect {}),
+        ];
+
+        for (dialect, parser_dialect) in dialects {
+            for value in [
+                "it's", "a''b", "'abc", "abc'", r"a\'b", r"a\''b", r"\\''", r"a\",
+                r"a\nb",
+            ] {
+                let sql = Unparser::new(dialect).expr_to_sql(&lit(value))?.to_string();
+                let parsed = sqlparser::parser::Parser::new(parser_dialect)
+                    .try_with_sql(&sql)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(
+                    parsed,
+                    ast::Expr::value(SingleQuotedString(value.to_string())),
+                    "{sql}"
+                );
+            }
         }
 
         Ok(())
