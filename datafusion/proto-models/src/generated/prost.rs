@@ -2083,6 +2083,12 @@ pub struct FilterExecNode {
     pub batch_size: u32,
     #[prost(uint32, optional, tag = "11")]
     pub fetch: ::core::option::Option<u32>,
+    /// One flag for each term of the root AND chain of `expr`: true if the term
+    /// is optional (a consumer can skip it without an effect on the result).
+    /// Empty means that all terms are required. A reader that does not know this
+    /// field applies all terms, which is correct.
+    #[prost(bool, repeated, tag = "12")]
+    pub optional_conjuncts: ::prost::alloc::vec::Vec<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FileGroup {
@@ -2962,6 +2968,11 @@ pub struct ParquetSourceNode {
     /// exactly ordered. Only meaningful with `reverse_row_groups`.
     #[prost(bool, tag = "6")]
     pub reverse_rows: bool,
+    /// One flag for each term of the root AND chain of `predicate`: true if the
+    /// term is optional. Empty means that all terms are required. A reader that
+    /// does not know this field applies all terms, which is correct.
+    #[prost(bool, repeated, tag = "7")]
+    pub optional_predicate_conjuncts: ::prost::alloc::vec::Vec<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CsvSourceNode {

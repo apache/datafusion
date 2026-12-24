@@ -1333,6 +1333,11 @@ message FilterExecNode {
   repeated uint32 projection = 9;
   uint32 batch_size = 10;
   optional uint32 fetch = 11;
+  // One flag for each term of the root AND chain of `expr`: true if the term
+  // is optional (a consumer can skip it without an effect on the result).
+  // Empty means that all terms are required. A reader that does not know this
+  // field applies all terms, which is correct.
+  repeated bool optional_conjuncts = 12;
 }
 
 message FileGroup {
@@ -1943,6 +1948,10 @@ message ParquetSourceNode {
   // Reverse the rows within each row group too, making a reversed scan
   // exactly ordered. Only meaningful with `reverse_row_groups`.
   bool reverse_rows = 6;
+  // One flag for each term of the root AND chain of `predicate`: true if the
+  // term is optional. Empty means that all terms are required. A reader that
+  // does not know this field applies all terms, which is correct.
+  repeated bool optional_predicate_conjuncts = 7;
 }
 
 message CsvSourceNode {
