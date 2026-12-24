@@ -1176,3 +1176,202 @@ DROP TABLE t1;
 
 statement ok
 DROP TABLE t2;
+
+# Correlated subqueries over a correlated derived table, mostly in LATERAL.
+# https://github.com/apache/datafusion/issues/27566
+
+statement ok
+CREATE TABLE t (a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL);
+
+statement ok
+CREATE TABLE t2 (a INT, b INT) AS VALUES (1, 1), (3, 30), (2, NULL);
+
+statement ok
+CREATE TABLE u (a INT) AS VALUES (1), (3), (2);
+
+statement ok
+CREATE TABLE v (a INT) AS VALUES (10), (20);
+
+# lateral_count_derived_table_cross_join_same_table
+# Wrong today. Expected (DuckDB):
+# 1 3
+# 2 3
+# 3 3
+query II rowsort
+SELECT t.a, l.c FROM t CROSS JOIN LATERAL (SELECT count(*) c FROM (SELECT * FROM t2 WHERE t2.a = t.a) x CROSS JOIN t2) l;
+----
+1 1
+1 1
+1 1
+2 1
+2 1
+2 1
+3 1
+3 1
+3 1
+
+# lateral_count_only_derived_table
+# Fails today. Expected (DuckDB):
+# 1 1
+# 2 1
+# 3 1
+query error
+SELECT t.a, l.c FROM t CROSS JOIN LATERAL (SELECT count(*) c FROM (SELECT * FROM t2 WHERE t2.a = t.a) x) l;
+----
+DataFusion error: Schema error: No field named t2.a. Did you mean 't.a'?
+Valid fields are t.a.
+
+
+# lateral_star_derived_table_cross_join_same_table
+# Wrong today. Expected (DuckDB):
+# 1 1 1 1
+# 1 1 1 2
+# 1 1 1 3
+# 2 2 2 1
+# 2 2 2 2
+# 2 2 2 3
+# 3 NULL 3 1
+# 3 NULL 3 2
+# 3 NULL 3 3
+query IIII rowsort
+SELECT * FROM t CROSS JOIN LATERAL (SELECT * FROM (SELECT * FROM u WHERE u.a = t.a) x CROSS JOIN u);
+----
+1 1 1 1
+1 1 2 1
+1 1 3 1
+2 2 1 2
+2 2 2 2
+2 2 3 2
+3 NULL 1 3
+3 NULL 2 3
+3 NULL 3 3
+
+# lateral_star_aliased_derived_table_cross_join_same_table
+# The same query as above with the LATERAL subquery aliased, which errors instead.
+# Fails today. Expected (DuckDB):
+# 1 1 1 1
+# 1 1 1 2
+# 1 1 1 3
+# 2 2 2 1
+# 2 2 2 2
+# 2 2 2 3
+# 3 NULL 3 1
+# 3 NULL 3 2
+# 3 NULL 3 3
+query error
+SELECT * FROM t CROSS JOIN LATERAL (SELECT * FROM (SELECT * FROM u WHERE u.a = t.a) x CROSS JOIN u) l;
+----
+DataFusion error: Optimizer rule 'decorrelate_lateral_join' failed
+caused by
+Error during planning: Unsupported correlated subquery: correlated column u.a has the same name as an earlier column of the subquery output
+
+
+# lateral_star_derived_table_cross_join_other_table
+# Fails today. Expected (DuckDB):
+# 1 1 1 10
+# 1 1 1 20
+# 2 2 2 10
+# 2 2 2 20
+# 3 NULL 3 10
+# 3 NULL 3 20
+query error
+SELECT * FROM t CROSS JOIN LATERAL (SELECT * FROM (SELECT * FROM u WHERE u.a = t.a) x CROSS JOIN v) l;
+----
+DataFusion error: Schema error: No field named u.a. Did you mean 't.a'?
+Valid fields are t.a.
+
+
+# lateral_count_cross_join_filter
+query II rowsort
+SELECT t.a, l.c FROM t CROSS JOIN LATERAL (SELECT count(*) c FROM v CROSS JOIN u WHERE u.a = t.a) l;
+----
+1 2
+2 2
+3 2
+
+# lateral_count_two_correlated_derived_tables
+# Fails today. Expected (DuckDB):
+# 1 1
+# 2 0
+# 3 0
+query error
+SELECT t.a, l.c FROM t CROSS JOIN LATERAL (SELECT count(*) c FROM (SELECT * FROM t2 WHERE t2.a = t.a) x CROSS JOIN (SELECT * FROM t2 WHERE t2.b = t.b) y) l;
+----
+DataFusion error: Schema error: No field named t2.a. Did you mean 't.a'?
+Valid fields are t.a, t.b.
+
+
+# lateral_star_same_table_then_derived_table
+# Wrong today. Expected (DuckDB):
+# 1 1 1 1 1
+# 1 2 NULL 1 1
+# 1 3 30 1 1
+# 2 1 1 2 NULL
+# 2 2 NULL 2 NULL
+# 2 3 30 2 NULL
+# 3 1 1 3 30
+# 3 2 NULL 3 30
+# 3 3 30 3 30
+query IIIII rowsort
+SELECT t.a, l.* FROM t CROSS JOIN LATERAL (SELECT * FROM t2 CROSS JOIN (SELECT * FROM t2 WHERE t2.a = t.a) x) l;
+----
+1 1 1 1 1
+1 1 1 2 NULL
+1 1 1 3 30
+2 2 NULL 1 1
+2 2 NULL 2 NULL
+2 2 NULL 3 30
+3 3 30 1 1
+3 3 30 2 NULL
+3 3 30 3 30
+
+# left_lateral_count_same_table_then_derived_table_no_match
+# Wrong today. Expected (DuckDB):
+# 1 3
+# 2 3
+# 3 0
+query II rowsort
+SELECT t.a, l.c FROM t LEFT JOIN LATERAL (SELECT count(*) c FROM t2 CROSS JOIN (SELECT * FROM t2 WHERE t2.a = t.a + 1) x) l ON true;
+----
+1 1
+1 1
+1 1
+2 1
+2 1
+2 1
+3 0
+
+# in_over_correlated_derived_table
+query I rowsort
+SELECT t.a FROM t WHERE t.b IN (SELECT x.a FROM (SELECT * FROM u WHERE u.a = t.a) x);
+----
+1
+2
+
+# scalar_count_derived_table_cross_join_other_table
+query II rowsort
+SELECT t.a, (SELECT count(*) FROM (SELECT * FROM u WHERE u.a = t.a) x CROSS JOIN v) FROM t;
+----
+1 2
+2 2
+3 2
+
+# scalar_max_over_correlated_derived_table
+query II rowsort
+SELECT t.a, (SELECT max(x.a) FROM (SELECT * FROM t2 WHERE t2.b = t.b) x) FROM t;
+----
+1 1
+2 NULL
+3 NULL
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE u;
+
+statement ok
+DROP TABLE v;
