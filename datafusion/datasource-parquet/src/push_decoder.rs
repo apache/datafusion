@@ -13,48 +13,58 @@
 //!   **single** [`ParquetPushDecoder`] plus an [`RgPlanEntry`] queue
 //!   (`rg_plan`) and uses arrow-rs's [`ParquetRecordBatchReader`] iterator
 //!   to pause at row-group boundaries. At each boundary the optional
-//!   [`RowGroupPruner`] is consulted; row groups it proves unwinnable are
-//!   dropped from the head of `rg_plan` and the decoder is rebuilt via
-//!   [`ParquetPushDecoder::into_builder`] +
-//!   [`ParquetPushDecoderBuilder::with_row_group_selections`] so the skipped RGs are
-//!   bypassed entirely — no decode, no row-filter eval.
+//!   [`RowGroupPruner`] is consulted, and
+//!   [`ParquetPushDecoder::retain_row_groups`] drops the row groups it proves
+//!   unwinnable from the decoder's queue, so they are bypassed entirely: no
+//!   fetch, no decode, no row-filter eval.
 //!
 //! The opener constructs both halves and hands the state off to
 //! [`PushDecoderStreamState::into_stream`] for consumption.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, UInt32Array};
 use arrow::compute::take_record_batch;
 use arrow::datatypes::SchemaRef;
-use futures::StreamExt;
+use bytes::Bytes;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use log::debug;
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelection,
-    RowSelectionPolicy,
+    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelectionPolicy,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
-    ParquetPushDecoder, ParquetPushDecoderBuilder, RowGroupSelection,
+    PageKind, ParquetPushDecoder, ParquetPushDecoderBuilder, PlannedRange,
+    RowGroupSelection, ScanPlan,
 };
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::pruning::ParquetPruningPredicate;
 use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
+use datafusion_physical_plan::metrics::{
+    BaselineMetrics, Count, Gauge, ScopedTimerGuard,
+};
 
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metadata::missing_null_counts_are_zero;
-use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
+use crate::metrics::{
+    ByteProgress, ReadAheadMetrics, RowFilterSkippedFullyMatchedMetric,
+};
+pub(crate) use crate::read_ahead::ReadAheadMemory;
+use crate::read_ahead::{
+    Fetch, Leaves, MAX_FETCHES_IN_FLIGHT, Plan, PlanItem, Scheduler, to_usize,
+};
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
 };
@@ -62,13 +72,16 @@ use crate::row_group_filter::RowGroupPruningStatistics;
 
 /// Shared options applied to the [`ParquetPushDecoderBuilder`] for a file
 /// scan, and to any later rebuilds performed via
-/// [`ParquetPushDecoder::into_builder`] at row-group boundaries (e.g. when
-/// the [`RowGroupPruner`] drops subsequent row groups).
+/// [`ParquetPushDecoder::into_builder`] at row-group boundaries (the
+/// `RowFilter` toggle for fully matched row groups).
 pub(crate) struct DecoderBuilderConfig<'a> {
     /// Projection mask installed on every decoder in the scan. Sourced from
     /// the file's [`DecoderProjection`].
     pub(crate) projection_mask: &'a ProjectionMask,
     pub(crate) batch_size: usize,
+    /// The byte limit of a batch, for a scan with read-ahead. See
+    /// [`max_batch_page_bytes`](crate::read_ahead::max_batch_page_bytes).
+    pub(crate) max_batch_page_bytes: Option<u64>,
     pub(crate) arrow_reader_metrics: &'a ArrowReaderMetrics,
     pub(crate) force_filter_selections: bool,
     pub(crate) decoder_limit: Option<usize>,
@@ -89,6 +102,9 @@ impl DecoderBuilderConfig<'_> {
             .with_projection(self.projection_mask.clone())
             .with_batch_size(self.batch_size)
             .with_metrics(self.arrow_reader_metrics.clone());
+        if let Some(max_batch_page_bytes) = self.max_batch_page_bytes {
+            builder = builder.with_max_batch_page_bytes(max_batch_page_bytes);
+        }
         if self.force_filter_selections {
             builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
         }
@@ -111,11 +127,6 @@ pub(crate) struct RgPlanEntry {
     ///
     /// [`ParquetFileMetrics`]: crate::ParquetFileMetrics
     pub(crate) bytes: u64,
-    /// The row-group-local selection the decoder was built with for this RG.
-    /// A runtime-pruning rebuild passes it back, because the decoder does not
-    /// expose the selections of the row groups it has not started. `None`
-    /// when the scan has no runtime pruner, because nothing reads it then.
-    pub(crate) selection: Option<RowSelection>,
 }
 
 /// The initial per-file decoder state the opener builds and hands off to the
@@ -128,8 +139,7 @@ pub(crate) struct InitialDecoderState {
     pub(crate) decoder: ParquetPushDecoder,
     /// The per-row-group plan, in the physical scan order the decoder reads.
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    /// Whether the scan builds a runtime row-group pruner. When it does not,
-    /// the `rg_plan` entries hold no selections.
+    /// Whether the scan builds a runtime row-group pruner.
     pub(crate) pruner_eligible: bool,
     /// Whether the freshly built decoder carries a real (non-empty)
     /// [`RowFilter`]. `false` when the first row group is fully matched and
@@ -287,7 +297,8 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) decoder: Option<ParquetPushDecoder>,
     pub(crate) active_reader: Option<ParquetRecordBatchReader>,
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    pub(crate) reader: Box<dyn AsyncFileReader>,
+    /// The file reader. `None` with read-ahead, which owns the readers.
+    pub(crate) reader: Option<Box<dyn AsyncFileReader>>,
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
     pub(crate) decoder_projection: DecoderProjection,
@@ -301,10 +312,8 @@ pub(crate) struct PushDecoderStreamState {
     /// (typically the threshold expression a `TopK` `SortExec` pushed down),
     /// we re-evaluate that predicate against the next pending RG's
     /// statistics and drop RGs the current threshold proves cannot
-    /// contribute. The decoder is rebuilt via
-    /// [`ParquetPushDecoder::into_builder`] +
-    /// [`ParquetPushDecoderBuilder::with_row_group_selections`] so the skipped RGs are
-    /// bypassed entirely. `None` when the scan has no watching dynamic
+    /// contribute, with [`ParquetPushDecoder::retain_row_groups`]. `None`
+    /// when the scan has no watching dynamic
     /// predicate or only one row group remains.
     pub(crate) row_group_pruner: Option<RowGroupPruner>,
     /// Count of row groups skipped at runtime by [`Self::row_group_pruner`].
@@ -328,6 +337,10 @@ pub(crate) struct PushDecoderStreamState {
     /// row group is decoded in full before any of it is returned, so one
     /// decoded row group is held in memory at a time.
     pub(crate) reverser: Option<RowGroupReverser>,
+    /// Read-ahead, set by `read_ahead_bytes`. It does all fetches of the
+    /// scan. Without [`Self::reverser`], [`Self::transition_streaming`]
+    /// drives the decoder a batch at a time.
+    pub(crate) read_ahead: Option<ReadAhead>,
 }
 
 /// A reusable, `Arc`-shared list of prebuilt row-filter candidates.
@@ -404,6 +417,19 @@ impl RowFilterContext {
             .any(|candidate| candidate.reads_leaf(leaf_idx))
     }
 
+    /// Whether read-ahead fetches the pages of the columns that only the
+    /// output reads: the decoder reads such a page only if one of its rows
+    /// passes the filter. `Some(true)` if the filter has passed at least one
+    /// row for each `batch_size` rows it has read in this file. At that rate,
+    /// more than half of the batches read such pages. `None` before the
+    /// filter has read a row. See [`Scheduler::set_output_read_ahead`].
+    pub(crate) fn output_read_ahead(&self, batch_size: usize) -> Option<bool> {
+        let matched = self.file_metrics.pushdown_rows_matched.value();
+        let pruned = self.file_metrics.pushdown_rows_pruned.value();
+        let read = matched + pruned;
+        (read > 0).then(|| matched.saturating_mul(batch_size) >= read)
+    }
+
     /// Build a fresh [`RowFilter`] for the next non-fully-matched run using
     /// the cached candidates. Cheap: no tree walks, only counter allocation
     /// and (optionally) a sort by `required_bytes`.
@@ -450,6 +476,9 @@ impl PushDecoderStreamState {
         // Cloning `Time` shares the underlying counter and keeps the guard
         // from borrowing `self`. The guard records on drop, which covers
         // every return.
+        if self.read_ahead.is_some() && self.reverser.is_none() {
+            return self.transition_streaming().await;
+        }
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let mut timer = elapsed_compute.timer();
         loop {
@@ -497,92 +526,40 @@ impl PushDecoderStreamState {
                 }
             }
 
-            // Step 2: when the decoder is sitting on a row-group boundary,
-            // scan the entire `rg_plan` and drop every RG the pruner proves
-            // cannot contribute — head, interior, and tail alike. Evaluating
-            // per-RG stats against the cached `PruningPredicate` is cheap;
-            // the expensive part is the `into_builder` rebuild, so we do at
-            // most one rebuild per boundary regardless of how many RGs were
-            // dropped. Buffered bytes for already-fetched RGs carry across
-            // the rebuild.
-            //
-            // `into_builder` errors out mid-row-group, so we gate the prune
-            // pass on `is_at_row_group_boundary()`. When the decoder is
-            // mid-RG (e.g. byte ranges have been pushed but no reader has
-            // been handed back yet), step 3 drives it forward and we get
-            // another chance at the next boundary — the pruner is stateful
-            // and idempotent, so deferring loses nothing.
-            let at_boundary = self
-                .decoder
-                .as_ref()
-                .expect("decoder present")
-                .is_at_row_group_boundary();
-            // Keep `rg_plan.front()` aligned with the row group the decoder will
-            // actually emit next: arrow-rs silently finishes row groups whose
-            // post-predicate selection is empty without handing back a reader, so
-            // without this sync `rg_plan` trails the decoder by one and a rebuild
-            // either re-reads an already-delivered row group (#24352) or toggles
-            // the per-RG filter for the wrong row group. Both the runtime pruner
-            // and the per-RG `RowFilter` toggle consume `rg_plan`, so sync when
-            // either is active; gating avoids the O(remaining row groups) cost of
-            // `peek_next_row_group()` on ordinary scans that never rebuild.
-            if at_boundary
-                && (self.row_group_pruner.is_some() || self.row_filter_context.is_some())
-                && let Err(e) = self.sync_rg_plan_to_decoder_frontier()
+            // Step 2: row-group boundary work (pruning, filter toggle), then
+            // read-ahead (after pruning).
+            if self.read_ahead.is_some()
+                && let Err(e) = self.land_ready()
             {
                 return Some((Err(e), self));
             }
-            if at_boundary && !self.rg_plan.is_empty() {
-                let pruned_count = self.prune_boundary_row_groups();
-                match self.rebuild_decoder_at_boundary(pruned_count) {
-                    Ok(true) => return None,
-                    Ok(false) => {}
-                    Err(e) => return Some((Err(e), self)),
-                }
+            match self.handle_row_group_boundary() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => return Some((Err(e), self)),
+            }
+            self.sync_memory();
+            if let Err(e) = self.start_read_ahead() {
+                return Some((Err(e), self));
             }
 
             // Step 3: drive the decoder.
             let decoder = self.decoder.as_mut().expect("decoder present");
-            match decoder.try_next_reader() {
+            let decoded = decoder.try_next_reader();
+            self.follow_decoder();
+            match decoded {
                 Ok(DecodeResult::NeedsData(ranges)) => {
-                    // I/O, not compute.
-                    timer.stop();
-                    let data = self
-                        .reader
-                        .get_byte_ranges(ranges.clone())
-                        .await
-                        .map_err(DataFusionError::from);
-                    timer.restart();
-                    match data {
-                        Ok(data) => {
-                            if let Err(e) = self
-                                .decoder
-                                .as_mut()
-                                .expect("decoder present")
-                                .push_ranges(ranges, data)
-                            {
-                                return Some((Err(DataFusionError::from(e)), self));
-                            }
-                        }
-                        Err(e) => return Some((Err(e), self)),
+                    if let Err(e) = self.fetch(ranges, &mut timer).await {
+                        return Some((Err(e), self));
                     }
                 }
                 Ok(DecodeResult::Data(reader)) => {
-                    // Pop the RG this reader is for (we already filtered
-                    // pruned ones in step 2, so `rg_plan.front()` is the RG
-                    // the decoder is about to read).
-                    //
-                    // Its bytes are credited here rather than once the reader
-                    // is drained: the decoder has already fetched them, and a
-                    // reader that is abandoned mid-row-group (`LIMIT`, early
-                    // stop) would otherwise never credit them until the file
-                    // closes.
-                    if let Some(entry) = self.rg_plan.pop_front() {
-                        self.byte_progress.credit(entry.bytes);
-                    }
                     self.active_reader = Some(reader);
                 }
-                Ok(DecodeResult::Finished) => return None,
+                Ok(DecodeResult::Finished) => {
+                    self.finish_row_groups();
+                    return None;
+                }
                 Err(e) => {
                     return Some((Err(DataFusionError::from(e)), self));
                 }
@@ -590,153 +567,212 @@ impl PushDecoderStreamState {
         }
     }
 
-    /// Keep `rg_plan.front()` aligned with the row group the decoder will emit
-    /// next. `try_next_reader` silently finishes row groups whose post-predicate
-    /// selection is empty (no reader handed back) — e.g. page-index pruning
-    /// removed every page — which would otherwise leave `rg_plan` trailing the
-    /// decoder by one: a later prune/rebuild would then re-include an
-    /// already-delivered row group (#24352) or toggle the filter for the wrong RG.
-    /// Row-group-local selections keep selections and match status aligned when
-    /// preparing or reordering the plan, but do not prevent this decoder-side
-    /// advancement, so frontier synchronization is still required.
-    fn sync_rg_plan_to_decoder_frontier(&mut self) -> Result<()> {
-        match self
-            .decoder
-            .as_ref()
-            .expect("decoder present")
-            .peek_next_row_group()
-            .map_err(DataFusionError::from)?
-        {
-            Some(actual) => Self::advance_rg_plan_to(
-                &mut self.rg_plan,
-                actual,
-                &mut self.byte_progress,
-            )?,
-            // Decoder has nothing left to emit — drain our plan so the stream
-            // finishes cleanly, crediting what it will now never read.
-            None => {
-                for entry in self.rg_plan.drain(..) {
-                    self.byte_progress.credit(entry.bytes);
-                }
-            }
+    /// Fetch `ranges` for the default driver and push them into the decoder,
+    /// through read-ahead if it is set. Pauses `compute` while it waits.
+    async fn fetch(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+        compute: &mut ScopedTimerGuard<'_>,
+    ) -> Result<()> {
+        if self.read_ahead.is_some() {
+            return self.fetch_needed(ranges, compute).await;
         }
+        compute.stop();
+        let data = self
+            .reader
+            .as_mut()
+            .expect("the reader is set without read-ahead")
+            .get_byte_ranges(ranges.clone())
+            .await;
+        compute.restart();
+        self.decoder
+            .as_mut()
+            .expect("decoder present")
+            .push_ranges(ranges, data?)?;
         Ok(())
     }
 
-    /// Pop entries off `rg_plan` until its front is `target`.
+    /// Row-group boundary work, shared by both drivers. Returns `Ok(true)`
+    /// when the stream should finish.
     ///
-    /// `target` is the RG the decoder will emit next and must still be in the
-    /// plan. A missing `target` means the decoder's frontier and `rg_plan` have
-    /// diverged; we surface that as an internal error rather than silently
-    /// draining the plan, which would truncate the scan. Kept free-standing on
-    /// `rg_plan` (rather than `&mut self`) so the pop/guard logic is
-    /// unit-testable without constructing a full stream state.
-    fn advance_rg_plan_to(
-        rg_plan: &mut VecDeque<RgPlanEntry>,
-        target: usize,
-        byte_progress: &mut ByteProgress,
-    ) -> Result<()> {
-        while let Some(front) = rg_plan.front() {
-            if front.rg_index == target {
-                return Ok(());
-            }
-            // Popped here means arrow-rs finished this row group without
-            // handing back a reader, so the scan is done with its bytes.
-            let popped = rg_plan.pop_front().expect("front present");
-            byte_progress.credit(popped.bytes);
+    /// At a row-group boundary, drop every queued row group that the pruner
+    /// proves cannot contribute, then toggle the per-row `RowFilter` for the
+    /// next row group. The toggle rebuilds the decoder, and
+    /// [`ParquetPushDecoder::into_builder`] errors mid-row-group. The pruner
+    /// is stateful and idempotent, so waiting for the next boundary loses
+    /// nothing.
+    fn handle_row_group_boundary(&mut self) -> Result<bool> {
+        let at_boundary = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .is_at_row_group_boundary();
+        if !at_boundary || self.rg_plan.is_empty() {
+            return Ok(false);
         }
-        internal_err!(
-            "push decoder frontier RG {target} is not in rg_plan; \
-             decoder and plan have diverged"
-        )
+        let pruned = self.prune_row_groups()?;
+        if self.rg_plan.is_empty() {
+            return Ok(true);
+        }
+        let toggled = self.toggle_row_filter()?;
+        if pruned > 0 || toggled {
+            self.reset_read_ahead_plan();
+        }
+        Ok(false)
     }
 
-    /// Drop every `rg_plan` entry the dynamic pruner proves cannot contribute,
-    /// returning how many were pruned. The single decoder rebuild that acts on
-    /// the survivors is left to the caller (at most one rebuild per boundary).
-    fn prune_boundary_row_groups(&mut self) -> usize {
-        let Some(pruner) = self.row_group_pruner.as_mut() else {
-            return 0;
+    /// Credit the row groups that the decoder is done with, after each call
+    /// that can start a row group: the row groups before its active row group,
+    /// which it skipped without a reader, and the active one.
+    ///
+    /// `rg_plan` then holds only row groups that the decoder has not started:
+    /// the row groups that [`ParquetPushDecoder::retain_row_groups`] can drop.
+    fn follow_decoder(&mut self) {
+        let Some(active) = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .active_row_group()
+        else {
+            return;
         };
-        let mut pruned_count = 0usize;
-        let mut kept = VecDeque::with_capacity(self.rg_plan.len());
-        while let Some(entry) = self.rg_plan.pop_front() {
-            if pruner.should_prune(&[entry.rg_index]) {
-                pruned_count += 1;
-                self.row_groups_pruned_dynamic.add(1);
-                // The scan is done with this row group's bytes.
-                self.byte_progress.credit(entry.bytes);
-            } else {
-                kept.push_back(entry);
-            }
+        let Some(idx) = self.rg_plan.iter().position(|e| e.rg_index == active) else {
+            return;
+        };
+        for entry in self.rg_plan.drain(..=idx) {
+            self.byte_progress.credit(entry.bytes);
         }
-        self.rg_plan = kept;
-        pruned_count
+        if let Some(read_ahead) = self.read_ahead.as_mut() {
+            let live: HashSet<usize> = self
+                .rg_plan
+                .iter()
+                .map(|entry| entry.rg_index)
+                .chain([active])
+                .collect();
+            read_ahead
+                .scheduler
+                .retain_row_groups(|rg| live.contains(&rg));
+        }
     }
 
-    /// At a row-group boundary, rebuild the decoder so it reads only the
-    /// surviving `rg_plan` and toggle the per-row `RowFilter` for the upcoming
-    /// RG. Rebuilds only when something changed (`pruned_count > 0` or the
-    /// filter status flips), doing at most one `into_builder` rebuild per
-    /// boundary. Returns `Ok(true)` when the plan is now empty (the stream
-    /// should finish).
-    fn rebuild_decoder_at_boundary(
-        &mut self,
-        pruned_count: usize,
-    ) -> Result<bool, DataFusionError> {
+    /// Credit the row groups that the decoder will not read: it has finished.
+    fn finish_row_groups(&mut self) {
+        for entry in self.rg_plan.drain(..) {
+            self.byte_progress.credit(entry.bytes);
+        }
+    }
+
+    /// The row group the decoder reads next, if it has not started it.
+    fn next_row_group(&self) -> Result<Option<&RgPlanEntry>> {
+        let next = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .peek_next_row_group()?;
+        Ok(next.and_then(|next| self.rg_plan.iter().find(|e| e.rg_index == next)))
+    }
+
+    /// Drop the queued row groups that the dynamic pruner proves cannot
+    /// contribute, and return how many were dropped.
+    fn prune_row_groups(&mut self) -> Result<usize> {
+        let Some(pruner) = self.row_group_pruner.as_mut() else {
+            return Ok(0);
+        };
+        let mut pruned = HashSet::new();
+        let dropped = self
+            .decoder
+            .as_mut()
+            .expect("decoder present")
+            .retain_row_groups(|queued| {
+                let row_group = queued.row_group_index();
+                let prune = pruner.should_prune(&[row_group]);
+                if prune {
+                    pruned.insert(row_group);
+                }
+                !prune
+            })?;
+        if dropped == 0 {
+            return Ok(0);
+        }
+        self.row_groups_pruned_dynamic.add(dropped);
+        let byte_progress = &mut self.byte_progress;
+        self.rg_plan.retain(|entry| {
+            let keep = !pruned.contains(&entry.rg_index);
+            if !keep {
+                // The scan is done with this row group's bytes.
+                byte_progress.credit(entry.bytes);
+            }
+            keep
+        });
+        Ok(dropped)
+    }
+
+    /// Install the per-row `RowFilter` for the next row group, or suppress it
+    /// if the row group is fully matched, by rebuilding the decoder. Returns
+    /// whether it rebuilt the decoder.
+    fn toggle_row_filter(&mut self) -> Result<bool> {
         // `desired_filter` is `Some(true)` when the next RG needs a real
         // filter, `Some(false)` when it is fully-matched (filter is a no-op, so
         // we suppress it), and `None` when there is no pushdown predicate at
         // all (toggling is meaningless).
-        let desired_filter: Option<bool> = self
-            .row_filter_context
-            .as_ref()
-            .and_then(|_| self.rg_plan.front().map(|e| !e.fully_matched));
-        let filter_needs_toggle =
-            desired_filter.is_some_and(|want| want != self.filter_installed);
-
-        if pruned_count == 0 && !filter_needs_toggle {
+        let desired_filter: Option<bool> = match self.row_filter_context {
+            Some(_) => self.next_row_group()?.map(|e| !e.fully_matched),
+            None => None,
+        };
+        let Some(want_filter) =
+            desired_filter.filter(|&want| want != self.filter_installed)
+        else {
             return Ok(false);
-        }
-        if self.rg_plan.is_empty() {
-            return Ok(true);
-        }
+        };
 
         let decoder = self.decoder.take().expect("decoder present");
         let mut builder = decoder.into_builder().map_err(DataFusionError::from)?;
-        // Filter-only rebuilds preserve the decoder's remaining selections.
-        // A pruning rebuild replaces the row-group list, so it passes each
-        // survivor's selection back. Rebuilds happen only at a row-group
-        // boundary, so no survivor has started and each selection is intact.
-        if pruned_count > 0 {
-            let selections = self
-                .rg_plan
-                .iter()
-                .map(|e| RowGroupSelection::new(e.rg_index, e.selection.clone()))
-                .collect();
-            builder = builder.with_row_group_selections(selections);
-        }
-        if filter_needs_toggle {
-            let want_filter = desired_filter.expect("filter_needs_toggle ⇒ desired Some");
-            if want_filter {
-                let ctx = self
-                    .row_filter_context
-                    .as_ref()
-                    .expect("filter_needs_toggle ⇒ context set");
-                builder = builder.with_row_filter(ctx.build_row_filter());
-                if let Some(cap) = ctx.max_predicate_cache_size {
-                    builder = builder.with_max_predicate_cache_size(cap);
-                }
-                self.filter_installed = true;
-            } else {
-                // Skip per-row filtering for the upcoming fully-matched RG.
-                builder = builder.with_row_filter(RowFilter::new(vec![]));
-                self.filter_installed = false;
-                self.row_filter_skipped_fully_matched.add_one();
+        if want_filter {
+            let ctx = self
+                .row_filter_context
+                .as_ref()
+                .expect("a desired filter implies a context");
+            builder = builder.with_row_filter(ctx.build_row_filter());
+            if let Some(cap) = ctx.max_predicate_cache_size {
+                builder = builder.with_max_predicate_cache_size(cap);
             }
+            self.filter_installed = true;
+        } else {
+            // Skip per-row filtering for the upcoming fully-matched RG.
+            builder = builder.with_row_filter(RowFilter::new(vec![]));
+            self.filter_installed = false;
+            self.row_filter_skipped_fully_matched.add_one();
         }
         self.decoder = Some(builder.build().map_err(DataFusionError::from)?);
-        Ok(false)
+        Ok(true)
+    }
+
+    /// Follow a decoder that dropped row groups or was rebuilt: a held
+    /// [`ScanPlan`] is a snapshot of the row groups queued when it was made.
+    fn reset_read_ahead_plan(&mut self) {
+        let Some(read_ahead) = self.read_ahead.as_mut() else {
+            return;
+        };
+        let decoder = self.decoder.as_ref().expect("decoder present");
+        let filter = self
+            .row_filter_context
+            .as_ref()
+            .filter(|_| self.filter_installed);
+        let leaves = Self::read_ahead_leaves(
+            self.decoder_projection.projection_mask(),
+            read_ahead.num_leaves,
+            self.reverser.is_some(),
+            filter,
+        );
+        let projection = self.decoder_projection.projection_mask();
+        read_ahead.scheduler.reset_plan(
+            plan_items(decoder.scan_plan()),
+            leaves,
+            |leaf| {
+                projection.leaf_included(leaf)
+                    || filter.is_some_and(|ctx| ctx.reads_leaf(leaf))
+            },
+        );
     }
 
     /// Copies metrics from ArrowReaderMetrics (the metrics collected by the
@@ -854,6 +890,463 @@ impl RowGroupReverser {
     }
 }
 
+// `datafusion.execution.parquet.read_ahead_bytes`: a batch-granular push
+// decoder (`RequestGranularity::Batch`) plus [`ReadAhead`], which fetches
+// [`ParquetPushDecoder::scan_plan`] ranges within a byte window.
+
+/// Creates a reader for the file, with the call that the opener makes. Each
+/// fetch in flight uses its own reader.
+pub(crate) type ReaderFactory = Box<dyn Fn() -> Result<Box<dyn AsyncFileReader>> + Send>;
+
+/// What a background fetch returns: the reader and the data.
+type FetchResult = (Box<dyn AsyncFileReader>, parquet::errors::Result<Bytes>);
+
+struct InFlight {
+    id: u64,
+    task: SpawnedTask<FetchResult>,
+}
+
+/// An allocation pushed into the decoder: the data of a fetch, or a copy of
+/// a part of it. The decoder holds slices of `data` until it releases them.
+struct Landed {
+    /// The id of the [`Held`](crate::read_ahead::Held) that charges it.
+    id: u64,
+    data: Bytes,
+}
+
+/// The decoder's plan as the [`Scheduler`] reads it.
+fn plan_items(plan: ScanPlan) -> Plan {
+    Box::new(plan.map(|planned: PlannedRange| PlanItem {
+        dictionary: planned.kind == PageKind::Dictionary,
+        range: planned.range,
+        row_group: planned.row_group,
+        column: planned.column,
+    }))
+}
+
+/// Read-ahead for a scan with `read_ahead_bytes`. It owns the fetching: the
+/// [`Scheduler`] chooses the byte ranges, and this type fetches each one
+/// with its own reader and pushes it into the decoder as one buffer. It also
+/// fetches the ranges that the decoder asks for.
+pub(crate) struct ReadAhead {
+    scheduler: Scheduler,
+    in_flight: Vec<InFlight>,
+    landed: Vec<Landed>,
+    /// Idle readers.
+    readers: Vec<Box<dyn AsyncFileReader>>,
+    new_reader: ReaderFactory,
+    metrics: ReadAheadMetrics,
+    /// Leaf columns of the file.
+    num_leaves: usize,
+    /// Rows of a batch of the decoder.
+    batch_size: usize,
+}
+
+impl ReadAhead {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        window: u64,
+        plan: ScanPlan,
+        metadata: &ParquetMetaData,
+        leaves: Leaves,
+        reader: Box<dyn AsyncFileReader>,
+        new_reader: ReaderFactory,
+        memory: ReadAheadMemory,
+        metrics: ReadAheadMetrics,
+        batch_size: usize,
+    ) -> Self {
+        let row_group_starts: Vec<(u64, usize)> = metadata
+            .row_groups()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row_group)| {
+                let start = row_group
+                    .columns()
+                    .iter()
+                    .map(|column| column.byte_range().0)
+                    .min()?;
+                Some((start, idx))
+            })
+            .collect();
+        Self {
+            scheduler: Scheduler::new(
+                window,
+                plan_items(plan),
+                row_group_starts,
+                leaves,
+                memory,
+            ),
+            in_flight: vec![],
+            landed: vec![],
+            readers: vec![reader],
+            new_reader,
+            metrics,
+            num_leaves: metadata.file_metadata().schema_descr().num_columns(),
+            batch_size,
+        }
+    }
+
+    /// Start read-ahead fetches while the window has room. See
+    /// [`Scheduler::start_fetches`].
+    fn start_fetches(&mut self, keep: impl FnMut(usize) -> bool) -> Result<()> {
+        for fetch in self.scheduler.start_fetches(keep) {
+            self.metrics.bytes_fetched.add(to_usize(fetch.len()));
+            self.spawn(fetch)?;
+        }
+        Ok(())
+    }
+
+    /// Start the fetches for a request of the decoder. Returns the fetches
+    /// to wait for. See [`Scheduler::fetch_required`].
+    fn fetch_required(
+        &mut self,
+        needed: Vec<Range<u64>>,
+        keep: impl FnMut(usize) -> bool,
+    ) -> Result<Vec<u64>> {
+        let required = self.scheduler.fetch_required(needed, keep);
+        for fetch in required.fetches {
+            if !fetch.required {
+                self.metrics.bytes_fetched.add(to_usize(fetch.len()));
+            }
+            self.spawn(fetch)?;
+        }
+        Ok(required.wait)
+    }
+
+    fn spawn(&mut self, fetch: Fetch) -> Result<()> {
+        let mut reader = match self.readers.pop() {
+            Some(reader) => reader,
+            None => (self.new_reader)()?,
+        };
+        let range = fetch.range;
+        let task = SpawnedTask::spawn(async move {
+            let data = reader.get_bytes(range).await;
+            (reader, data)
+        });
+        self.in_flight.push(InFlight { id: fetch.id, task });
+        Ok(())
+    }
+
+    fn return_reader(&mut self, reader: Box<dyn AsyncFileReader>) {
+        if self.readers.len() < MAX_FETCHES_IN_FLIGHT {
+            self.readers.push(reader);
+        }
+    }
+
+    /// Take the result of the finished fetch `id`: keep its reader, and push
+    /// the slices of its data into `decoder` if `push` accepts the fetch.
+    fn land(
+        &mut self,
+        decoder: &mut ParquetPushDecoder,
+        id: u64,
+        joined: std::result::Result<FetchResult, tokio::task::JoinError>,
+        push: impl FnOnce(&Fetch) -> bool,
+    ) -> Result<()> {
+        let fetch = self
+            .scheduler
+            .in_flight()
+            .iter()
+            .find(|fetch| fetch.id == id)
+            .expect("a fetch in flight")
+            .clone();
+        let data = joined
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+            .and_then(|(reader, data)| {
+                self.return_reader(reader);
+                Ok(data?)
+            })
+            .and_then(|data| {
+                if data.len() as u64 != fetch.len() {
+                    return internal_err!(
+                        "fetched {} bytes for the {} bytes of {:?}",
+                        data.len(),
+                        fetch.len(),
+                        fetch.range
+                    );
+                }
+                Ok(data)
+            });
+        let push = data.is_ok() && push(&fetch);
+        self.scheduler.land(id, push);
+        let data = data?;
+        if push {
+            for push in &fetch.pushes {
+                let start = to_usize(push.range.start - fetch.range.start);
+                let end = to_usize(push.range.end - fetch.range.start);
+                let slice = match push.copy {
+                    Some(id) => {
+                        let copy = Bytes::copy_from_slice(&data[start..end]);
+                        self.landed.push(Landed {
+                            id,
+                            data: copy.clone(),
+                        });
+                        copy
+                    }
+                    None => data.slice(start..end),
+                };
+                decoder.push_range(push.range.clone(), slice)?;
+            }
+            self.landed.push(Landed { id, data });
+        }
+        Ok(())
+    }
+
+    /// Set the reservation to the allocations the decoder still holds plus
+    /// the fetches in flight.
+    fn sync(&mut self, live: impl Fn(usize) -> bool) {
+        // `data` is unique once the decoder released all its slices. Data
+        // that the reader shares with others (a cache, an in-memory store) is
+        // never unique: it is released with its row group.
+        let landed = &mut self.landed;
+        self.scheduler.release(|held| {
+            let Some(idx) = landed.iter().position(|landed| landed.id == held.id) else {
+                return true;
+            };
+            let gone = landed[idx].data.is_unique() || !live(held.row_group);
+            if gone {
+                landed.swap_remove(idx);
+            }
+            gone
+        });
+        self.scheduler.sync_memory();
+    }
+}
+
+/// Whether read-ahead should fetch ranges of `row_group`: it is the row
+/// group being read, or it is still in the plan and the dynamic row-group
+/// pruner (whose predicate only tightens) does not already prune it.
+fn keep_row_group<'a>(
+    current_row_group: Option<usize>,
+    rg_plan: &'a VecDeque<RgPlanEntry>,
+    mut pruner: Option<&'a mut RowGroupPruner>,
+) -> impl FnMut(usize) -> bool + 'a {
+    move |row_group| {
+        current_row_group == Some(row_group)
+            || (rg_plan.iter().any(|entry| entry.rg_index == row_group)
+                && !pruner
+                    .as_deref_mut()
+                    .is_some_and(|pruner| pruner.should_prune(&[row_group])))
+    }
+}
+
+/// Whether the decoder still reads `row_group`.
+fn row_group_live(
+    current_row_group: Option<usize>,
+    rg_plan: &VecDeque<RgPlanEntry>,
+    row_group: usize,
+) -> bool {
+    current_row_group == Some(row_group)
+        || rg_plan.iter().any(|entry| entry.rg_index == row_group)
+}
+
+impl PushDecoderStreamState {
+    /// Driver for `read_ahead_bytes`: [`Self::transition`] with
+    /// `try_decode` and [`ReadAhead`].
+    async fn transition_streaming(mut self) -> Option<(Result<RecordBatch>, Self)> {
+        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+        let mut timer = elapsed_compute.timer();
+        loop {
+            // Step 1: push the read-ahead fetches that have landed. Does not
+            // wait.
+            if let Err(e) = self.land_ready() {
+                return Some((Err(e), self));
+            }
+
+            // Step 2: row-group boundary work, then read-ahead (after pruning).
+            match self.handle_row_group_boundary() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => return Some((Err(e), self)),
+            }
+            self.sync_memory();
+            if let Err(e) = self.start_read_ahead() {
+                return Some((Err(e), self));
+            }
+
+            // Step 3: decode the next batch, or fetch what it needs.
+            let decoded = self.decoder.as_mut().expect("decoder present").try_decode();
+            self.follow_decoder();
+            match decoded {
+                Ok(DecodeResult::Data(batch)) => {
+                    // Decoding can release buffered bytes.
+                    self.sync_memory();
+                    self.copy_arrow_reader_metrics();
+                    let result = self.project_batch(&batch);
+                    return Some((result, self));
+                }
+                Ok(DecodeResult::NeedsData(ranges)) => {
+                    if let Err(e) = self.fetch_needed(ranges, &mut timer).await {
+                        return Some((Err(e), self));
+                    }
+                }
+                Ok(DecodeResult::Finished) => {
+                    self.finish_row_groups();
+                    return None;
+                }
+                Err(e) => return Some((Err(DataFusionError::from(e)), self)),
+            }
+        }
+    }
+
+    /// Push the fetches that have landed into the decoder. Does not wait.
+    fn land_ready(&mut self) -> Result<()> {
+        let mut idx = 0;
+        loop {
+            let read_ahead = self.read_ahead.as_mut().expect("read-ahead is set");
+            let Some(fetch) = read_ahead.in_flight.get_mut(idx) else {
+                break;
+            };
+            match (&mut fetch.task).now_or_never() {
+                Some(joined) => {
+                    let fetch = read_ahead.in_flight.swap_remove(idx);
+                    self.land(fetch.id, joined)?;
+                }
+                None => idx += 1,
+            }
+        }
+        self.sync_memory();
+        Ok(())
+    }
+
+    /// Wait for the fetches `ids` and push them into the decoder.
+    async fn land_fetches(&mut self, ids: &[u64]) -> Result<()> {
+        for &id in ids {
+            let read_ahead = self.read_ahead.as_mut().expect("read-ahead is set");
+            let Some(idx) = read_ahead.in_flight.iter().position(|f| f.id == id) else {
+                continue;
+            };
+            let mut fetch = read_ahead.in_flight.swap_remove(idx);
+            let joined = (&mut fetch.task).await;
+            self.land(fetch.id, joined)?;
+        }
+        Ok(())
+    }
+
+    /// Push a finished fetch into the decoder, unless read-ahead fetched it
+    /// for a row group that the decoder does not read.
+    fn land(
+        &mut self,
+        id: u64,
+        joined: std::result::Result<FetchResult, tokio::task::JoinError>,
+    ) -> Result<()> {
+        let active = self.active_row_group();
+        let rg_plan = &self.rg_plan;
+        let decoder = self.decoder.as_mut().expect("decoder present");
+        let read_ahead = self.read_ahead.as_mut().expect("read-ahead is set");
+        read_ahead.land(decoder, id, joined, |fetch| {
+            fetch.required || row_group_live(active, rg_plan, fetch.row_group)
+        })
+    }
+
+    /// The row group the decoder reads. `rg_plan` does not hold it.
+    fn active_row_group(&self) -> Option<usize> {
+        self.decoder.as_ref().and_then(|d| d.active_row_group())
+    }
+
+    /// Tell read-ahead whether to fetch the pages of the columns that only
+    /// the output reads. See [`Scheduler::set_output_read_ahead`].
+    fn set_output_read_ahead(&mut self) {
+        let Some(read_ahead) = self.read_ahead.as_mut() else {
+            return;
+        };
+        if let Some(filter) = self
+            .row_filter_context
+            .as_ref()
+            .filter(|_| self.filter_installed)
+        {
+            let output = filter.output_read_ahead(read_ahead.batch_size);
+            read_ahead.scheduler.set_output_read_ahead(output);
+        }
+    }
+
+    /// Start read-ahead fetches while the window has room.
+    fn start_read_ahead(&mut self) -> Result<()> {
+        self.set_output_read_ahead();
+        let current = self.active_row_group();
+        let Some(read_ahead) = self.read_ahead.as_mut() else {
+            return Ok(());
+        };
+        read_ahead.start_fetches(keep_row_group(
+            current,
+            &self.rg_plan,
+            self.row_group_pruner.as_mut(),
+        ))
+    }
+
+    /// Fetch what the decoder asked for and wait for it, while read-ahead
+    /// fetches go on. A range that a read-ahead fetch in flight contains is
+    /// not fetched again.
+    ///
+    /// The wait is I/O: it pauses `compute` and counts as
+    /// `read_ahead_wait_time`.
+    async fn fetch_needed(
+        &mut self,
+        needed: Vec<Range<u64>>,
+        compute: &mut ScopedTimerGuard<'_>,
+    ) -> Result<()> {
+        // The decoder released bytes before it asked: a row group that
+        // ended, or the pages that the last batch passed.
+        self.sync_memory();
+        self.set_output_read_ahead();
+        let current = self.active_row_group();
+        let read_ahead = self.read_ahead.as_mut().expect("read-ahead is set");
+        let wait = read_ahead.fetch_required(
+            needed,
+            keep_row_group(current, &self.rg_plan, self.row_group_pruner.as_mut()),
+        )?;
+        let wait_time = self
+            .read_ahead
+            .as_ref()
+            .expect("read-ahead is set")
+            .metrics
+            .wait_time
+            .clone();
+        compute.stop();
+        let wait_timer = wait_time.timer();
+        let result = self.land_fetches(&wait).await;
+        wait_timer.done();
+        compute.restart();
+        self.sync_memory();
+        result
+    }
+
+    /// Set the read-ahead memory reservation to the landed fetches that the
+    /// decoder still holds plus the fetches in flight.
+    fn sync_memory(&mut self) {
+        let current = self.active_row_group();
+        let Some(read_ahead) = self.read_ahead.as_mut() else {
+            return;
+        };
+        let rg_plan = &self.rg_plan;
+        read_ahead.sync(|row_group| row_group_live(current, rg_plan, row_group));
+    }
+
+    /// How the scan reads each leaf column, for read-ahead.
+    ///
+    /// With [`RequestGranularity::RowGroup`] the decoder requests every
+    /// column chunk as one range. With [`RequestGranularity::Batch`] it
+    /// requests pages, also for the columns of a [`RowFilter`].
+    ///
+    /// [`RequestGranularity::RowGroup`]: parquet::arrow::push_decoder::RequestGranularity::RowGroup
+    /// [`RequestGranularity::Batch`]: parquet::arrow::push_decoder::RequestGranularity::Batch
+    pub(crate) fn read_ahead_leaves(
+        projection: &ProjectionMask,
+        num_leaves: usize,
+        row_group_granularity: bool,
+        filter: Option<&RowFilterContext>,
+    ) -> Leaves {
+        Leaves {
+            whole_chunks: vec![row_group_granularity; num_leaves],
+            filtered_output: (0..num_leaves)
+                .map(|leaf| {
+                    projection.leaf_included(leaf)
+                        && filter.is_some_and(|ctx| !ctx.reads_leaf(leaf))
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Returns `batch` with its rows in reverse order.
 fn reverse_batch_rows(batch: &RecordBatch) -> Result<RecordBatch> {
     let num_rows = u32::try_from(batch.num_rows()).map_err(|_| {
@@ -870,10 +1363,12 @@ fn reverse_batch_rows(batch: &RecordBatch) -> Result<RecordBatch> {
 mod tests {
     use super::*;
 
+    use crate::read_ahead::{KIB, MIB, gap_limit, target_part};
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
     use bytes::Bytes;
     use datafusion_common::ScalarValue;
+    use datafusion_execution::memory_pool::MemoryPool;
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{
         BinaryExpr, Column, DynamicFilterPhysicalExpr, lit,
@@ -1044,51 +1539,555 @@ mod tests {
         assert!(!pruner.should_prune(&[2]));
     }
 
-    /// A plan whose row group `i` is `100 * (i + 1)` bytes.
-    fn rg_plan(indexes: impl IntoIterator<Item = usize>) -> VecDeque<RgPlanEntry> {
-        indexes
-            .into_iter()
-            .map(|rg_index| RgPlanEntry {
-                rg_index,
-                fully_matched: false,
-                bytes: 100 * (rg_index as u64 + 1),
-                selection: None,
-            })
-            .collect()
+    #[test]
+    fn read_ahead_memory_tracks_held_and_in_flight() {
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let memory = ReadAheadMemory::new(Some(Arc::clone(&pool)), 0);
+        // Required bytes can exceed the limit; speculative bytes cannot.
+        memory.reserve_required(150);
+        assert_eq!(pool.reserved(), 150);
+        assert_eq!(memory.available(), 0);
+        assert!(!memory.try_reserve_speculative(1));
+        memory.sync(40, 20);
+        assert_eq!(pool.reserved(), 60);
+        assert_eq!(memory.available(), 40);
+        assert!(memory.try_reserve_speculative(40));
+        assert!(!memory.try_reserve_speculative(1));
+        assert_eq!(pool.reserved(), 100);
+        drop(memory);
+        assert_eq!(pool.reserved(), 0);
     }
 
-    #[test]
-    fn advance_rg_plan_to_pops_up_to_target() {
-        let mut plan = rg_plan([0usize, 1, 2, 3]);
-        let bytes_processed = Count::new();
-        let mut byte_progress = ByteProgress::new(1_000, Count::clone(&bytes_processed));
+    /// Read-ahead scheduling, fetching and accounting, on in-memory files.
+    mod read_ahead {
+        use super::*;
+        use std::sync::Mutex;
 
-        PushDecoderStreamState::advance_rg_plan_to(&mut plan, 2, &mut byte_progress)
-            .unwrap();
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+        use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+        use futures::future::BoxFuture;
+        use parquet::arrow::arrow_reader::ArrowReaderOptions;
+        use parquet::arrow::push_decoder::RequestGranularity;
+        use parquet::file::metadata::PageIndexPolicy;
+        use parquet::schema::types::ColumnPath;
 
-        assert_eq!(
-            plan.iter().map(|e| e.rg_index).collect::<Vec<_>>(),
-            vec![2, 3],
-            "must pop the entries before `target` and stop at it",
-        );
-        assert_eq!(
-            bytes_processed.value(),
-            300,
-            "row groups finished without a reader must still credit their bytes",
-        );
-    }
+        /// Serves a file from memory and records the range of every call.
+        struct MemoryReader {
+            file: Bytes,
+            gets: Arc<Mutex<Vec<Range<u64>>>>,
+            /// Return a copy, which the caller owns alone, or a slice of
+            /// `file`, which is never unique.
+            copy: bool,
+        }
 
-    #[test]
-    fn advance_rg_plan_to_errors_when_target_absent() {
-        let mut plan = rg_plan([0usize, 1, 2]);
-        let mut byte_progress = ByteProgress::new(1_000, Count::new());
+        impl AsyncFileReader for MemoryReader {
+            fn get_bytes(
+                &mut self,
+                range: Range<u64>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+                self.gets.lock().unwrap().push(range.clone());
+                let data = self.file.slice(range.start as usize..range.end as usize);
+                let data = if self.copy {
+                    Bytes::copy_from_slice(&data)
+                } else {
+                    data
+                };
+                async move { Ok(data) }.boxed()
+            }
 
-        let err =
-            PushDecoderStreamState::advance_rg_plan_to(&mut plan, 5, &mut byte_progress)
-                .expect_err("a target absent from the plan must be an internal error");
-        assert!(
-            err.to_string().contains("diverged"),
-            "expected a divergence internal error, got: {err}",
-        );
+            fn get_byte_ranges(
+                &mut self,
+                _ranges: Vec<Range<u64>>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+                panic!("read-ahead fetches one range per call")
+            }
+
+            fn get_metadata<'a>(
+                &'a mut self,
+                _options: Option<&'a ArrowReaderOptions>,
+            ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>>
+            {
+                panic!("read-ahead does not read metadata")
+            }
+        }
+
+        /// `rows` rows of the `Int64` columns `names`, in row groups of
+        /// `row_group_rows` rows and pages of 1024 rows. Only the columns in
+        /// `dictionary` are dictionary encoded.
+        fn file(
+            names: &[&str],
+            dictionary: &[&str],
+            rows: i64,
+            row_group_rows: usize,
+        ) -> (Bytes, ArrowReaderMetadata) {
+            let schema = Arc::new(Schema::new(
+                names
+                    .iter()
+                    .map(|name| Field::new(*name, DataType::Int64, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let columns = names
+                .iter()
+                .enumerate()
+                .map(|(idx, _)| {
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..rows).map(|v| v.wrapping_mul(idx as i64 + 7919)),
+                    )) as _
+                })
+                .collect();
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+            let mut props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_max_row_group_row_count(Some(row_group_rows))
+                .set_data_page_row_count_limit(1024)
+                .set_write_batch_size(1024);
+            for name in dictionary {
+                props =
+                    props.set_column_dictionary_enabled(ColumnPath::from(*name), true);
+            }
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut buf, schema, Some(props.build())).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let file = Bytes::from(buf);
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(PageIndexPolicy::Required);
+            let metadata = ArrowReaderMetadata::load(&file, options).unwrap();
+            (file, metadata)
+        }
+
+        struct Setup {
+            decoder: ParquetPushDecoder,
+            read_ahead: ReadAhead,
+            pool: Arc<dyn MemoryPool>,
+            gets: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        /// A batch-granular decoder of `leaves` and a read-ahead for it,
+        /// past its first fetch.
+        fn setup(
+            file: &Bytes,
+            metadata: &ArrowReaderMetadata,
+            leaves: &[usize],
+            window: u64,
+            copy: bool,
+        ) -> Setup {
+            let projection = ProjectionMask::leaves(
+                metadata.metadata().file_metadata().schema_descr(),
+                leaves.iter().copied(),
+            );
+            let decoder = ParquetPushDecoderBuilder::new_with_metadata(metadata.clone())
+                .with_projection(projection)
+                .with_request_granularity(RequestGranularity::Batch)
+                .build()
+                .unwrap();
+            let gets = Arc::new(Mutex::new(vec![]));
+            let new_reader: ReaderFactory = {
+                let (file, gets) = (file.clone(), Arc::clone(&gets));
+                Box::new(move || {
+                    Ok(Box::new(MemoryReader {
+                        file: file.clone(),
+                        gets: Arc::clone(&gets),
+                        copy,
+                    }))
+                })
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+            let num_leaves = metadata
+                .metadata()
+                .file_metadata()
+                .schema_descr()
+                .num_columns();
+            let read_ahead = ReadAhead::new(
+                window,
+                decoder.scan_plan(),
+                metadata.metadata(),
+                Leaves {
+                    whole_chunks: vec![false; num_leaves],
+                    filtered_output: vec![false; num_leaves],
+                },
+                new_reader().unwrap(),
+                new_reader,
+                ReadAheadMemory::new(Some(Arc::clone(&pool)), 0),
+                ReadAheadMetrics::new(&ExecutionPlanMetricsSet::new(), 0, "file"),
+                8192,
+            );
+            Setup {
+                decoder,
+                read_ahead,
+                pool,
+                gets,
+            }
+        }
+
+        impl Setup {
+            /// Start read-ahead, as the first request of the decoder does.
+            fn start(&mut self) {
+                self.read_ahead.fetch_required(vec![], |_| true).unwrap();
+            }
+
+            /// The ranges of the fetches in flight, sorted.
+            fn in_flight(&self) -> Vec<Range<u64>> {
+                self.in_flight_where(|_| true)
+            }
+
+            /// The ranges of the [`Fetch::required`] fetches in flight,
+            /// sorted.
+            fn required(&self) -> Vec<Range<u64>> {
+                self.in_flight_where(|fetch| fetch.required)
+            }
+
+            fn in_flight_where(&self, keep: impl Fn(&Fetch) -> bool) -> Vec<Range<u64>> {
+                let mut fetches: Vec<_> = self
+                    .read_ahead
+                    .scheduler
+                    .in_flight()
+                    .iter()
+                    .filter(|fetch| keep(fetch))
+                    .map(|fetch| fetch.range.clone())
+                    .collect();
+                fetches.sort_by_key(|range| range.start);
+                fetches
+            }
+
+            /// Wait for the fetches in flight and push them into the decoder.
+            async fn land_all(&mut self) {
+                for fetch in std::mem::take(&mut self.read_ahead.in_flight) {
+                    let joined = fetch.task.await;
+                    self.read_ahead
+                        .land(&mut self.decoder, fetch.id, joined, |_| true)
+                        .unwrap();
+                }
+            }
+
+            /// The ranges fetched so far, sorted.
+            fn gets(&self) -> Vec<Range<u64>> {
+                let mut gets = self.gets.lock().unwrap().clone();
+                gets.sort_by_key(|range| range.start);
+                gets
+            }
+        }
+
+        /// The byte range of column `column` of row group `row_group`.
+        fn chunk(
+            metadata: &ArrowReaderMetadata,
+            row_group: usize,
+            column: usize,
+        ) -> Range<u64> {
+            let (start, len) = metadata
+                .metadata()
+                .row_group(row_group)
+                .column(column)
+                .byte_range();
+            start..start + len
+        }
+
+        /// One row group of 400,000 rows of a dictionary-encoded column with
+        /// 1,000 distinct values, in pages of 1024 rows.
+        fn dictionary_file() -> (Bytes, ArrowReaderMetadata) {
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+            let a = Int64Array::from_iter_values((0..400_000).map(|v| v % 1000));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(a)]).unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(400_000))
+                .set_data_page_row_count_limit(1024)
+                .set_write_batch_size(1024)
+                .build();
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let file = Bytes::from(buf);
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(PageIndexPolicy::Required);
+            let metadata = ArrowReaderMetadata::load(&file, options).unwrap();
+            (file, metadata)
+        }
+
+        /// The dictionary page and the data pages of column 0 of row group 0.
+        fn dictionary_and_pages(
+            metadata: &ArrowReaderMetadata,
+        ) -> (Range<u64>, Vec<Range<u64>>) {
+            let pages: Vec<Range<u64>> = metadata
+                .metadata()
+                .page_index_for_row_group(0)
+                .page_locations(0)
+                .unwrap()
+                .iter()
+                .map(|page| {
+                    page.offset as u64
+                        ..page.offset as u64 + page.compressed_page_size as u64
+                })
+                .collect();
+            let dictionary = chunk(metadata, 0, 0).start..pages[0].start;
+            assert!(!dictionary.is_empty());
+            (dictionary, pages)
+        }
+
+        /// A dictionary page that shares a fetch with data pages is pushed
+        /// as a copy. The decoder holds the copy until the row group ends,
+        /// but it releases the fetch, and its charge, before that.
+        #[tokio::test]
+        async fn dictionary_page_is_copied() {
+            let (file, metadata) = dictionary_file();
+            let (dictionary, pages) = dictionary_and_pages(&metadata);
+            let whole = chunk(&metadata, 0, 0);
+            let len = |range: &Range<u64>| range.end - range.start;
+            // Three parts fit in the window, and the row group does not.
+            let window = len(&whole) / 2;
+            let mut setup = setup(&file, &metadata, &[0], window, true);
+            setup.start();
+            let parts = setup.in_flight();
+            assert_eq!(parts.len(), 3, "{parts:?}");
+            // The parts are whole pages, in order. The first one starts
+            // with the dictionary page.
+            assert_eq!(parts[0].start, dictionary.start);
+            assert_eq!(parts[1].start, parts[0].end);
+            assert_eq!(parts[2].start, parts[1].end);
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| pages.iter().any(|p| p.end == part.end))
+            );
+            // The copy is charged with the fetch.
+            let fetched: u64 = parts.iter().map(len).sum();
+            assert_eq!(setup.pool.reserved() as u64, fetched + len(&dictionary));
+            assert!(setup.pool.reserved() as u64 <= window);
+            setup.land_all().await;
+
+            // Decode up to the first page that was not fetched.
+            loop {
+                match setup.decoder.try_decode().unwrap() {
+                    DecodeResult::Data(_) => {}
+                    DecodeResult::NeedsData(ranges) => {
+                        assert_eq!(ranges[0].start, parts[2].end);
+                        break;
+                    }
+                    DecodeResult::Finished => panic!("the row group was not fetched"),
+                }
+            }
+            // The decoder holds the copy of the dictionary page and the
+            // last part, which has the page before the one it asked for.
+            setup.read_ahead.sync(|_| true);
+            let mut held: Vec<u64> = setup
+                .read_ahead
+                .scheduler
+                .held()
+                .iter()
+                .map(|held| held.bytes)
+                .collect();
+            held.sort_unstable();
+            let mut expected = vec![len(&dictionary), len(&parts[2])];
+            expected.sort_unstable();
+            assert_eq!(held, expected);
+            assert_eq!(setup.pool.reserved() as u64, held.iter().sum::<u64>());
+
+            // The pages that the decoder asks for are one fetch.
+            let mut first = self::setup(&file, &metadata, &[0], window, true);
+            let needed = vec![dictionary.clone(), pages[0].clone()];
+            first.read_ahead.fetch_required(needed, |_| true).unwrap();
+            assert_eq!(first.required(), vec![dictionary.start..pages[0].end]);
+        }
+
+        /// A row group larger than a part but within the free window is
+        /// fetched whole, one GET per column chunk, not in parts.
+        #[tokio::test]
+        async fn row_group_that_fits_the_window_is_fetched_whole() {
+            let (file, metadata) = file(&["a", "b", "c", "d", "e"], &[], 10_000, 10_000);
+            let window = 384 * KIB;
+            let target = target_part(window);
+            let (a, c, e) = (
+                chunk(&metadata, 0, 0),
+                chunk(&metadata, 0, 2),
+                chunk(&metadata, 0, 4),
+            );
+            let len = |range: &Range<u64>| range.end - range.start;
+            let projected = len(&a) + len(&c) + len(&e);
+            assert!(target < projected && projected <= window, "{projected}");
+            // `b` and `d` are gaps too large to read through.
+            assert!(len(&chunk(&metadata, 0, 1)) > gap_limit(window));
+            assert!(len(&chunk(&metadata, 0, 3)) > gap_limit(window));
+            let mut setup = setup(&file, &metadata, &[0, 2, 4], window, true);
+            setup.start();
+            let expected = vec![a, c, e];
+            assert_eq!(setup.in_flight(), expected);
+            setup.land_all().await;
+            assert_eq!(setup.gets(), expected);
+            assert_eq!(setup.pool.reserved() as u64, projected);
+        }
+
+        /// Row groups that fit in a part are fetched whole, one fetch each,
+        /// up to `MAX_FETCHES_IN_FLIGHT`.
+        #[tokio::test]
+        async fn small_row_groups_are_fetched_whole() {
+            let (file, metadata) = file(&["a"], &[], 10_000, 1_000);
+            let mut setup = setup(&file, &metadata, &[0], MIB, true);
+            setup.start();
+            let expected: Vec<_> = (0..MAX_FETCHES_IN_FLIGHT)
+                .map(|row_group| chunk(&metadata, row_group, 0))
+                .collect();
+            assert_eq!(setup.in_flight(), expected);
+            setup.land_all().await;
+            assert_eq!(setup.gets(), expected);
+
+            // The two row groups left start once fetches land.
+            setup.read_ahead.start_fetches(|_| true).unwrap();
+            assert_eq!(
+                setup.in_flight(),
+                vec![chunk(&metadata, 8, 0), chunk(&metadata, 9, 0)]
+            );
+        }
+
+        /// A row group larger than the window is fetched in parts of at most
+        /// `target_part` bytes. Three parts fill the window.
+        #[tokio::test]
+        async fn large_row_group_is_fetched_in_parts() {
+            let (file, metadata) = file(&["a"], &[], 200_000, 200_000);
+            let window = 256 * KIB;
+            let target = target_part(window);
+            assert_eq!(target, window / 3);
+            let mut setup = setup(&file, &metadata, &[0], window, true);
+            setup.start();
+
+            // The parts are whole pages, taken while they fit in the target.
+            let pages = metadata
+                .metadata()
+                .page_index_for_row_group(0)
+                .page_locations(0)
+                .unwrap()
+                .clone();
+            let mut parts: Vec<Range<u64>> = vec![];
+            let mut part: Option<Range<u64>> = None;
+            for page in &pages {
+                let range = page.offset as u64
+                    ..page.offset as u64 + page.compressed_page_size as u64;
+                part = match part {
+                    Some(p) if range.end - p.start <= target => Some(p.start..range.end),
+                    Some(p) => {
+                        parts.push(p);
+                        Some(range)
+                    }
+                    None => Some(range),
+                };
+            }
+            parts.extend(part);
+            let first = parts[..3].to_vec();
+            assert!(first.iter().all(|p| p.end - p.start <= target));
+            assert!(first[0].end - first[0].start > target - 16 * KIB);
+            assert_eq!(setup.in_flight(), first);
+            assert_eq!(
+                setup.pool.reserved() as u64,
+                first.iter().map(|p| p.end - p.start).sum::<u64>()
+            );
+            setup.land_all().await;
+            assert_eq!(setup.gets(), first);
+            // The decoder holds the parts, so the window is still full.
+            setup.read_ahead.sync(|_| true);
+            setup.read_ahead.start_fetches(|_| true).unwrap();
+            assert_eq!(setup.in_flight(), vec![]);
+        }
+
+        /// A column that is not read and is smaller than the gap limit is
+        /// fetched through, and its bytes are charged.
+        #[tokio::test]
+        async fn gap_is_fetched_and_charged() {
+            let (file, metadata) = file(&["a", "b", "c"], &["b"], 4_000, 4_000);
+            let (a, b, c) = (
+                chunk(&metadata, 0, 0),
+                chunk(&metadata, 0, 1),
+                chunk(&metadata, 0, 2),
+            );
+            assert_eq!((a.end, b.end), (b.start, c.start));
+            assert!(b.end - b.start < gap_limit(MIB));
+            let mut setup = setup(&file, &metadata, &[0, 2], MIB, true);
+            setup.start();
+            assert_eq!(setup.in_flight(), vec![a.start..c.end]);
+            assert_eq!(setup.pool.reserved() as u64, c.end - a.start);
+            setup.land_all().await;
+            assert_eq!(setup.gets(), vec![a.start..c.end]);
+        }
+
+        /// Decode `decoder` to the end.
+        fn decode_all(decoder: &mut ParquetPushDecoder) -> usize {
+            let mut rows = 0;
+            loop {
+                match decoder.try_decode().unwrap() {
+                    DecodeResult::Data(batch) => rows += batch.num_rows(),
+                    DecodeResult::NeedsData(ranges) => {
+                        panic!("read-ahead fetched the whole file, not {ranges:?}")
+                    }
+                    DecodeResult::Finished => return rows,
+                }
+            }
+        }
+
+        /// A landed fetch stays charged until the decoder releases it.
+        #[tokio::test]
+        async fn reservation_drops_after_the_decoder_releases() {
+            let (file, metadata) = file(&["a"], &[], 4_000, 4_000);
+            let whole = chunk(&metadata, 0, 0);
+            let mut setup = setup(&file, &metadata, &[0], MIB, true);
+            setup.start();
+            setup.land_all().await;
+            setup.read_ahead.sync(|_| true);
+            assert_eq!(setup.pool.reserved() as u64, whole.end - whole.start);
+            assert_eq!(decode_all(&mut setup.decoder), 4_000);
+            setup.read_ahead.sync(|_| true);
+            assert_eq!(setup.pool.reserved(), 0);
+        }
+
+        /// A reader that shares its data with others returns data that is
+        /// never unique. It stays charged until its row group is done.
+        #[tokio::test]
+        async fn shared_data_is_released_with_its_row_group() {
+            let (file, metadata) = file(&["a"], &[], 4_000, 4_000);
+            let whole = chunk(&metadata, 0, 0);
+            let mut setup = setup(&file, &metadata, &[0], MIB, false);
+            setup.start();
+            setup.land_all().await;
+            assert_eq!(decode_all(&mut setup.decoder), 4_000);
+            setup.read_ahead.sync(|_| true);
+            assert_eq!(setup.pool.reserved() as u64, whole.end - whole.start);
+            setup.read_ahead.sync(|_| false);
+            assert_eq!(setup.pool.reserved(), 0);
+        }
+
+        /// A requested range inside a fetch in flight waits for that fetch.
+        /// Other requested ranges are fetched, always reserved.
+        #[tokio::test]
+        async fn required_ranges_reuse_fetches_in_flight() {
+            let (file, metadata) = file(&["a"], &[], 10_000, 1_000);
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+            let mut setup = setup(&file, &metadata, &[0], MIB, true);
+            setup
+                .read_ahead
+                .scheduler
+                .set_memory(ReadAheadMemory::new(Some(Arc::clone(&pool)), 0));
+            let rg0 = chunk(&metadata, 0, 0);
+            let inner = rg0.start + 10..rg0.end - 10;
+            let wait = setup
+                .read_ahead
+                .fetch_required([inner.clone()].to_vec(), |_| true)
+                .unwrap();
+            assert_eq!(wait.len(), 1);
+            assert_eq!(setup.in_flight(), vec![inner.clone()]);
+            assert_eq!(pool.reserved() as u64, inner.end - inner.start);
+            // The pool has no room for speculative bytes.
+            setup.read_ahead.start_fetches(|_| true).unwrap();
+            assert_eq!(setup.in_flight(), vec![inner.clone()]);
+            let again = setup
+                .read_ahead
+                .fetch_required(
+                    std::iter::once(inner.start + 1..inner.end - 1).collect(),
+                    |_| true,
+                )
+                .unwrap();
+            assert_eq!(again, wait);
+            assert_eq!(setup.in_flight(), vec![inner]);
+        }
     }
 }

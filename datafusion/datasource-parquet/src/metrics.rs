@@ -176,6 +176,44 @@ impl Drop for ByteProgress {
     }
 }
 
+/// Metrics of a file that is read with read-ahead
+/// (`datafusion.execution.parquet.read_ahead_bytes`).
+///
+/// They are registered only for such a file, so a scan without read-ahead
+/// does not show them.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadAheadMetrics {
+    /// `read_ahead_bytes_fetched`: bytes of the fetches that read-ahead
+    /// started, including the gaps between ranges that a fetch reads
+    /// through. A read-ahead fetch that starts when the decoder asks for a
+    /// range of it counts. A fetch of only the ranges that the decoder asked
+    /// for does not. With the default reader, `bytes_scanned` counts both.
+    pub bytes_fetched: Count,
+    /// `read_ahead_wait_time`: time the scan waited for the fetches of byte
+    /// ranges that the decoder asked for. This includes the wait for a
+    /// read-ahead fetch in flight that holds such a range. Read-ahead that
+    /// keeps ahead of the decoder keeps this near zero.
+    pub wait_time: Time,
+}
+
+impl ReadAheadMetrics {
+    pub(crate) fn new(
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+        filename: &str,
+    ) -> Self {
+        let builder = MetricBuilder::new(metrics)
+            .with_new_label("filename", filename.to_string())
+            .with_type(MetricType::Summary);
+        Self {
+            bytes_fetched: builder
+                .clone()
+                .bytes_counter("read_ahead_bytes_fetched", partition),
+            wait_time: builder.subset_time("read_ahead_wait_time", partition),
+        }
+    }
+}
+
 impl ParquetFileMetrics {
     /// Create new metrics
     pub fn new(
