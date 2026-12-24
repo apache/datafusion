@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use super::is_row_constructor;
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_common::{DFSchema, Diagnostic, Result, Span, Spans, plan_err};
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
@@ -57,11 +58,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
         planner_context.pop_outer_query_schema();
 
-        // A tuple `(a, b) IN (SELECT x, y ...)` compares one subquery column per
-        // tuple element (the counts are checked once the tuple is planned, see
+        // A row `(a, b) IN (SELECT x, y ...)` compares one subquery column per
+        // row element (the counts are checked once the row is planned, see
         // `in_subquery_tuple_values`); anything else compares a single value,
         // so the subquery must return exactly one column.
-        if !matches!(expr, SQLExpr::Tuple(_)) {
+        let is_row = is_row_constructor(&expr);
+        if !is_row {
             self.validate_single_column(
                 &sub_plan,
                 &spans,
@@ -71,6 +73,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         let expr_obj = self.sql_to_expr(expr, input_schema, planner_context)?;
+        // `ROW(a, b)` plans to an aliased `struct` call, and `in_subquery_tuple_values` only
+        // recognizes the bare call.
+        let expr_obj = if is_row { expr_obj.unalias() } else { expr_obj };
 
         Ok(Expr::InSubquery(InSubquery::new(
             Box::new(expr_obj),

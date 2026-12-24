@@ -12,8 +12,10 @@ use datafusion_expr::planner::{
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CastFormat, CastKind, CeilFloorKind,
     DataType as SQLDataType, DateTimeField, DictionaryField, Expr as SQLExpr,
-    ExprWithAlias as SQLExprWithAlias, JsonPath, JsonPathElem, MapEntry, Spanned,
-    StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
+    ExprWithAlias as SQLExprWithAlias, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, JsonPath, JsonPathElem, MapEntry,
+    ObjectNamePart, Spanned, StructField, Subscript, TrimWhereField, TypedString, Value,
+    ValueWithSpan,
 };
 use sqlparser::ast::{Query, Visit, Visitor};
 
@@ -65,6 +67,79 @@ fn null_value_span(expr: &SQLExpr) -> Option<Option<Span>> {
         Some(Span::try_from_sqlparser_span(*span))
     } else {
         None
+    }
+}
+
+/// Whether `op` compares two row constructors element by element.
+fn is_row_comparison_operator(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    )
+}
+
+/// Whether `expr` is a row constructor, `(a, b)` or `ROW(a, b)`, possibly in parentheses.
+///
+/// Only an unquoted `ROW` is a row constructor: as in PostgreSQL, a quoted `"row"(a, b)` is a
+/// function call.
+pub(super) fn is_row_constructor(expr: &SQLExpr) -> bool {
+    match expr {
+        SQLExpr::Nested(expr) => is_row_constructor(expr),
+        SQLExpr::Tuple(_) => true,
+        SQLExpr::Function(Function {
+            name,
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args:
+                FunctionArguments::List(FunctionArgumentList {
+                    duplicate_treatment: None,
+                    args,
+                    clauses,
+                }),
+            within_group,
+            filter: None,
+            null_treatment: None,
+            over: None,
+        }) => {
+            matches!(
+                name.0.as_slice(),
+                [ObjectNamePart::Identifier(ident)]
+                    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("row")
+            ) && clauses.is_empty()
+                && within_group.is_empty()
+                && args.iter().all(|arg| {
+                    matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(_)))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The elements of a row constructor accepted by [`is_row_constructor`].
+fn into_row_elements(expr: SQLExpr) -> Vec<SQLExpr> {
+    match expr {
+        SQLExpr::Nested(expr) => into_row_elements(*expr),
+        SQLExpr::Tuple(elements) => elements,
+        SQLExpr::Function(Function {
+            args: FunctionArguments::List(FunctionArgumentList { args, .. }),
+            ..
+        }) => args
+            .into_iter()
+            .map(|arg| {
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+                    unreachable!(
+                        "is_row_constructor only accepts unnamed expression arguments"
+                    )
+                };
+                expr
+            })
+            .collect(),
+        _ => unreachable!("is_row_constructor only accepts tuples and ROW calls"),
     }
 }
 
@@ -267,6 +342,19 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             match entry {
                 StackEntry::SQLExpr(sql_expr) => {
                     match *sql_expr {
+                        SQLExpr::BinaryOp { left, op, right }
+                            if is_row_comparison_operator(&op)
+                                && is_row_constructor(&left)
+                                && is_row_constructor(&right) =>
+                        {
+                            eval_stack.push(self.plan_row_comparison(
+                                &op,
+                                into_row_elements(*left),
+                                into_row_elements(*right),
+                                schema,
+                                planner_context,
+                            )?);
+                        }
                         SQLExpr::BinaryOp { left, op, right } => {
                             // Note the order that we push the entries to the stack
                             // is important. We want to visit the left node first.
@@ -312,6 +400,72 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 self.build_binary_expr(&op, left, right)
             }
         }
+    }
+
+    /// Plans the comparison of two row constructors, `(a1, a2) < (b1, b2)` or
+    /// `ROW(a1, a2) < ROW(b1, b2)`, element by element, as the SQL standard and PostgreSQL do.
+    ///
+    /// The rows are equal if all their elements are equal. The ordering operators compare the
+    /// elements from left to right and stop at the first pair that is unequal or contains a
+    /// NULL: `(a1, a2) < (b1, b2)` is `a1 < b1 OR (a1 = b1 AND a2 < b2)`. This differs from
+    /// the comparison of struct values, that orders the NULL fields first.
+    fn plan_row_comparison(
+        &self,
+        op: &BinaryOperator,
+        left: Vec<SQLExpr>,
+        right: Vec<SQLExpr>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        if left.len() != right.len() {
+            return plan_err!(
+                "Unequal number of entries in row expressions: {} and {}",
+                left.len(),
+                right.len()
+            );
+        }
+        let mut pairs = left
+            .into_iter()
+            .zip(right)
+            .map(|(left, right)| {
+                Ok((
+                    self.sql_expr_to_logical_expr(left, schema, planner_context)?,
+                    self.sql_expr_to_logical_expr(right, schema, planner_context)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some((left, right)) = pairs.pop() else {
+            return not_impl_err!("Empty tuple not supported yet");
+        };
+        let mut comparison = self.build_logical_expr(op.clone(), left, right, schema)?;
+        for (left, right) in pairs.into_iter().rev() {
+            comparison = match op {
+                BinaryOperator::Eq => self
+                    .build_logical_expr(BinaryOperator::Eq, left, right, schema)?
+                    .and(comparison),
+                BinaryOperator::NotEq => self
+                    .build_logical_expr(BinaryOperator::NotEq, left, right, schema)?
+                    .or(comparison),
+                _ => {
+                    let strict_op =
+                        if matches!(op, BinaryOperator::Lt | BinaryOperator::LtEq) {
+                            BinaryOperator::Lt
+                        } else {
+                            BinaryOperator::Gt
+                        };
+                    let strict = self.build_logical_expr(
+                        strict_op,
+                        left.clone(),
+                        right.clone(),
+                        schema,
+                    )?;
+                    let equal =
+                        self.build_logical_expr(BinaryOperator::Eq, left, right, schema)?;
+                    strict.or(equal.and(comparison))
+                }
+            };
+        }
+        Ok(comparison)
     }
 
     fn try_plan_binary_op(
