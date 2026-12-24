@@ -3703,7 +3703,11 @@ fn tuple_err<T, R>(value: (Result<T>, Result<R>)) -> Result<(T, R)> {
 /// Removes every [`OutputRequirementExec`]. A projection right above one could
 /// not move below it if it drops a column the marker's requirement names, so
 /// it is pushed down now, as `ProjectionPushdown` would have pushed it without
-/// the marker.
+/// the marker. The rest of the plan is left as the rules produced it.
+///
+/// This runs after the final check, which needs the marker, so its result is not
+/// checked again. It is not a rule, so `EXPLAIN VERBOSE` shows its effect only in
+/// the final plan.
 fn remove_output_requirements(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -3721,11 +3725,16 @@ fn remove_output_requirements(
         let marker_input = marker.input();
         let unblocked =
             replace_children_if_necessary(Arc::clone(&plan), vec![marker_input])?;
-        Ok(Transformed::yes(
-            unblocked
-                .transform_down(remove_unnecessary_projections)
-                .data()?,
-        ))
+        let pushed = unblocked
+            .transform_down(|plan| {
+                let mut pushed = remove_unnecessary_projections(plan)?;
+                if !pushed.transformed {
+                    pushed.tnr = TreeNodeRecursion::Jump;
+                }
+                Ok(pushed)
+            })
+            .data()?;
+        Ok(Transformed::yes(pushed))
     })
     .data()
 }
