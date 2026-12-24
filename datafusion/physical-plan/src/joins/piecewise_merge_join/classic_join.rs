@@ -1390,6 +1390,111 @@ mod tests {
         Ok(())
     }
 
+    /// Buffered batches that share one dictionary, as the batches of a Parquet row group
+    /// do, hold it once, and the reservation charges it once. The pool fits the inputs
+    /// with the dictionary counted once plus the concatenation estimate, but not with it
+    /// counted once per input batch. Once built, the reservation and `build_mem_used` come
+    /// down to the projected batch and its keys: the dropped `x` column is not held.
+    #[tokio::test]
+    async fn buffered_reservation_with_shared_dictionary() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int64Array};
+        use arrow::compute::concat;
+        use arrow::datatypes::Int32Type;
+        use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let (num_batches, rows) = (4, 1000);
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..20_000).map(|i| format!("dictionary-value-{i:024}")),
+        ));
+        let dictionary_size = RecordBatchMemoryCounter::new().count_array(&values);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("x", DataType::Int64, false),
+        ]));
+        let left_batches = (0..num_batches)
+            .map(|b| {
+                let keys: Vec<i32> = (b * rows..(b + 1) * rows).collect();
+                let d = DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(keys.clone()),
+                    Arc::clone(&values),
+                )?;
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(keys.clone())),
+                        Arc::new(d),
+                        Arc::new(Int64Array::from_iter_values(
+                            keys.iter().map(|&k| k as i64),
+                        )),
+                    ],
+                )
+                .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // What the join holds once built: the kept `d` column and the `k` key array.
+        let mut counter = RecordBatchMemoryCounter::new();
+        let column = |i: usize| {
+            concat(
+                &left_batches
+                    .iter()
+                    .map(|b| b.column(i).as_ref())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let held = counter.count_array(column(1)?.as_ref())
+            + counter.count_array(column(0)?.as_ref());
+
+        let left =
+            TestMemoryExec::try_new_exec(&[left_batches], Arc::clone(&schema), None)?;
+        let right =
+            build_table(("a2", &vec![10]), ("b1", &vec![2000]), ("c2", &vec![70]));
+        let on = (
+            Arc::new(Column::new_with_schema("k", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        );
+        // Keep `d` and `a2`; `k` and `x` are dropped.
+        let join = join(left, right, on, Operator::Gt, JoinType::Inner)?
+            .with_projection(Some(vec![1, 3]))?;
+
+        // The inputs, then the copy estimate, which charges the dictionary per batch: with
+        // the dictionary counted once that is `num_batches + 1` dictionaries, with it
+        // counted per batch `2 * num_batches`.
+        let pool = Arc::new(GreedyMemoryPool::new(dictionary_size * 13 / 2));
+        let task_ctx = Arc::new(
+            TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&pool) as _)
+                    .build()?,
+            )),
+        );
+        let mut stream = join.execute(0, task_ctx)?;
+        let mut num_rows = 0;
+        let mut reserved_while_held = None;
+        while let Some(batch) = stream.try_next().await? {
+            num_rows += batch.num_rows();
+            reserved_while_held.get_or_insert_with(|| pool.reserved());
+        }
+
+        assert_eq!(num_rows, 1999);
+        assert_eq!(reserved_while_held, Some(held));
+        let build_mem_used = join
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .expect("build_mem_used metric")
+            .as_usize();
+        assert_eq!(build_mem_used, held);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn join_full_less_than_string_payloads() -> Result<()> {
         // The buffered side arrives sorted descending, as `<` requires. Both matched

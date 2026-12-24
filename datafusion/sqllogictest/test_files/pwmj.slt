@@ -2301,6 +2301,36 @@ SELECT l.p, l.p AS p2 FROM proj_l l LEFT JOIN proj_r r ON l.a < r.b ORDER BY 1;
 50 50
 70 70
 
+# The projection also remaps the streamed side's hash partitioning, so the outer
+# aggregate needs no second RepartitionExec.
+query TT
+EXPLAIN SELECT x.q, count(*)
+FROM proj_l l JOIN (SELECT q, max(b) AS b FROM proj_r GROUP BY q) x ON l.a < x.b
+GROUP BY x.q;
+----
+logical_plan
+01)Projection: x.q, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[x.q]], aggr=[[count(Int64(1))]]
+03)----Projection: x.q
+04)------Inner Join:  Filter: l.a < x.b
+05)--------SubqueryAlias: l
+06)----------TableScan: proj_l projection=[a]
+07)--------SubqueryAlias: x
+08)----------Projection: proj_r.q, max(proj_r.b) AS b
+09)------------Aggregate: groupBy=[[proj_r.q]], aggr=[[max(proj_r.b)]]
+10)--------------TableScan: proj_r projection=[b, q]
+physical_plan
+01)ProjectionExec: expr=[q@0 as q, count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=SinglePartitioned, gby=[q@0 as q], aggr=[count(Int64(1))]
+03)----PiecewiseMergeJoin: operator=Lt, join_type=Inner, on=(a < b), projection=[q@1]
+04)------SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+06)------ProjectionExec: expr=[q@0 as q, max(proj_r.b)@1 as b]
+07)--------AggregateExec: mode=FinalPartitioned, gby=[q@0 as q], aggr=[max(proj_r.b)]
+08)----------RepartitionExec: partitioning=Hash([q@0], 4), input_partitions=1
+09)------------AggregateExec: mode=Partial, gby=[q@1 as q], aggr=[max(proj_r.b)]
+10)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
 statement ok
 DROP TABLE proj_l;
 

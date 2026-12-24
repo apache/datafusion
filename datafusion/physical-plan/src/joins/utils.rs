@@ -3114,6 +3114,28 @@ fn estimate_offsets_concat_allocation<O: OffsetSizeTrait>(
     Ok(size_of_val(offsets) + nulls + estimate_concat_allocation(referenced.as_ref())?)
 }
 
+/// Reserves a build side `batch` the join is about to retain, and records it
+/// in `metrics`.
+///
+/// `counter` is shared by every batch of the build side, so buffers the batches
+/// share, such as a dictionary that all batches of a Parquet row group reference,
+/// are reserved once. The counter does not keep buffers alive, so the caller must
+/// retain every batch counted. On error `batch` is counted but not reserved, so the
+/// build cannot continue with this `counter`.
+pub(crate) fn charge_build_batch(
+    counter: &mut RecordBatchMemoryCounter,
+    reservation: &MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
+    batch: &RecordBatch,
+) -> Result<()> {
+    let batch_size = counter.count_batch(batch);
+    reservation.try_grow(batch_size)?;
+    metrics.build_mem_used.add(batch_size);
+    metrics.build_input_batches.add(1);
+    metrics.build_input_rows.add(batch.num_rows());
+    Ok(())
+}
+
 /// Concatenates the build side `batches` into a single batch, keeping
 /// `reservation` ahead of the actual memory usage.
 ///

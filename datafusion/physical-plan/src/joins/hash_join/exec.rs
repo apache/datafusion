@@ -60,7 +60,7 @@ use crate::{
     common::can_project,
     joins::utils::{
         BuildProbeJoinMetrics, ColumnIndex, JoinFilter, JoinHashMapType,
-        build_join_schema, check_join_is_valid, concat_build_batches,
+        build_join_schema, charge_build_batch, check_join_is_valid, concat_build_batches,
         estimate_join_statistics, need_produce_result_in_final,
         symmetric_join_output_partitioning,
     },
@@ -3252,11 +3252,12 @@ async fn collect_left_input(
                 accumulator.update_batch(&batch)?;
             }
         }
-        let batch_size = state.memory_counter.count_batch(&batch);
-        state.reservation.try_grow(batch_size)?;
-        state.metrics.build_mem_used.add(batch_size);
-        state.metrics.build_input_batches.add(1);
-        state.metrics.build_input_rows.add(batch.num_rows());
+        charge_build_batch(
+            &mut state.memory_counter,
+            &state.reservation,
+            &state.metrics,
+            &batch,
+        )?;
         state.num_rows += batch.num_rows();
         state.batches.push(batch);
     }

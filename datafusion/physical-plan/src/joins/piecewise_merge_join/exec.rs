@@ -45,8 +45,8 @@ use crate::joins::piecewise_merge_join::existence_join::{
 use crate::joins::piecewise_merge_join::right_existence_join::RightExistencePWMJStream;
 use crate::joins::piecewise_merge_join::utils::is_right_existence_join;
 use crate::joins::utils::{
-    JoinProjectionSplit, asymmetric_join_output_partitioning, concat_build_batches,
-    is_existence_join,
+    JoinProjectionSplit, asymmetric_join_output_partitioning, charge_build_batch,
+    concat_build_batches, is_existence_join,
 };
 use crate::metrics::MetricsSet;
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
@@ -58,7 +58,6 @@ use crate::{
     ExecutionPlan, PlanProperties,
     joins::utils::{BuildProbeJoinMetrics, OnceAsync, OnceFut, build_join_schema},
     metrics::ExecutionPlanMetricsSet,
-    spill::get_record_batch_memory_size,
 };
 
 /// `PiecewiseMergeJoinExec` is a join execution plan that only evaluates single range filter and show much
@@ -1170,19 +1169,22 @@ async fn build_buffered_data(
 ) -> Result<BufferedSideData> {
     let schema = buffered.schema();
 
-    // Combine batches and record number of rows
-    let initial = (Vec::new(), metrics, reservation);
-    let (mut batches, metrics, mut reservation) = buffered
-        .try_fold(initial, |mut acc, batch| async {
-            let batch_size = get_record_batch_memory_size(&batch);
-            acc.2.try_grow(batch_size)?;
-            acc.1.build_mem_used.add(batch_size);
-            acc.1.build_input_batches.add(1);
-            acc.1.build_input_rows.add(batch.num_rows());
-            // Push batch to output
-            acc.0.push(batch);
-            Ok(acc)
-        })
+    // Collect the batches, reserving each buffer they share only once
+    let initial = (
+        Vec::new(),
+        metrics,
+        reservation,
+        RecordBatchMemoryCounter::new(),
+    );
+    let (mut batches, metrics, mut reservation, _) = buffered
+        .try_fold(
+            initial,
+            |(mut batches, metrics, reservation, mut counter), batch| async move {
+                charge_build_batch(&mut counter, &reservation, &metrics, &batch)?;
+                batches.push(batch);
+                Ok((batches, metrics, reservation, counter))
+            },
+        )
         .await?;
 
     // The reservation holds only the inputs so far, and the copy is reserved before
