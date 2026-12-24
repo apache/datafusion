@@ -49,6 +49,43 @@ SELECT named_struct('a', x, 'b', y) FROM named_struct_values ORDER BY x;
 {a: 2, b: two}
 
 statement ok
+set datafusion.sql_parser.dialect = 'sqlite';
+
+query ?
+SELECT named_struct('a', x, 'b', y) FROM named_struct_values ORDER BY x;
+----
+{a: 1, b: one}
+{a: 2, b: two}
+
+statement ok
+set datafusion.sql_parser.dialect = 'bigquery';
+
+query ?
+SELECT named_struct('a', x, 'b', y) FROM named_struct_values ORDER BY x;
+----
+{a: 1, b: one}
+{a: 2, b: two}
+
+query I
+SELECT character_length('a\\nb');
+----
+4
+
+statement ok
+set datafusion.sql_parser.dialect = 'snowflake';
+
+query ?
+SELECT named_struct('a', x, 'b', y) FROM named_struct_values ORDER BY x;
+----
+{a: 1, b: one}
+{a: 2, b: two}
+
+query I
+SELECT character_length('a\\nb');
+----
+4
+
+statement ok
 reset datafusion.sql_parser.dialect;
 
 statement ok

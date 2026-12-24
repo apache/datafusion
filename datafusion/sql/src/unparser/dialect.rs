@@ -405,12 +405,12 @@ pub enum ArrayTypeStyle {
 }
 
 /// The string literal for a dialect that reads a backslash as an escape
-/// character. Returns `None` if the default literal is already correct.
+/// character. Returns `None` if the string has nothing to escape.
 ///
-/// This also escapes each quote. sqlparser does not double a quote that follows
-/// a backslash, so the quote in `\\'` would end the literal.
+/// This also escapes each quote. sqlparser prints `''` and `\'` unchanged because
+/// it takes them for quotes that are already escaped.
 fn backslash_escaped_string_literal(s: &str) -> Option<ast::Expr> {
-    s.contains('\\').then(|| {
+    s.contains(['\\', '\'']).then(|| {
         let escaped = s.replace('\\', r"\\").replace('\'', r"\'");
         ast::Expr::value(ast::Value::SingleQuotedString(escaped))
     })
@@ -996,6 +996,10 @@ impl Dialect for SnowflakeDialect {
 
     fn unnest_as_lateral_flatten(&self) -> bool {
         true
+    }
+
+    fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
+        backslash_escaped_string_literal(s)
     }
 }
 

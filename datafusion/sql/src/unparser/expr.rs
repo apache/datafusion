@@ -354,11 +354,7 @@ impl Unparser<'_> {
                     negated: *negated,
                     expr: Box::new(self.expr_to_sql_inner(expr)?),
                     pattern: Box::new(self.expr_to_sql_inner(pattern)?),
-                    escape_char: escape_char.map(|c| {
-                        Box::new(ast::Expr::Value(
-                            SingleQuotedString(c.to_string()).into(),
-                        ))
-                    }),
+                    escape_char: self.escape_char_to_sql(*escape_char)?,
                 })
             }
             Expr::Like(Like {
@@ -371,9 +367,7 @@ impl Unparser<'_> {
                 let negated = *negated;
                 let expr = Box::new(self.expr_to_sql_inner(expr)?);
                 let pattern = Box::new(self.expr_to_sql_inner(pattern)?);
-                let escape_char = escape_char.map(|c| {
-                    Box::new(ast::Expr::Value(SingleQuotedString(c.to_string()).into()))
-                });
+                let escape_char = self.escape_char_to_sql(*escape_char)?;
 
                 if *case_insensitive {
                     Ok(ast::Expr::ILike {
@@ -644,6 +638,18 @@ impl Unparser<'_> {
                 self.new_ident_quoted_if_needs(l.name.clone()),
             )),
         })
+    }
+
+    fn escape_char_to_sql(
+        &self,
+        escape_char: Option<char>,
+    ) -> Result<Option<Box<ast::Expr>>> {
+        escape_char
+            .map(|c| {
+                self.scalar_to_sql(&ScalarValue::from(c.to_string()))
+                    .map(Box::new)
+            })
+            .transpose()
     }
 
     pub fn scalar_function_to_sql(
@@ -3615,14 +3621,18 @@ mod tests {
     fn test_backslash_in_string_literal_round_trip() -> Result<()> {
         let mysql = MySqlDialect {};
         let bigquery = BigQueryDialect {};
-        let dialects: [(&dyn Dialect, &dyn sqlparser::dialect::Dialect); 2] = [
+        let snowflake = SnowflakeDialect {};
+        let dialects: [(&dyn Dialect, &dyn sqlparser::dialect::Dialect); 3] = [
             (&mysql, &sqlparser::dialect::MySqlDialect {}),
             (&bigquery, &sqlparser::dialect::BigQueryDialect {}),
+            (&snowflake, &sqlparser::dialect::SnowflakeDialect {}),
         ];
 
         for (dialect, parser_dialect) in dialects {
             let unparser = Unparser::new(dialect);
-            for value in [r"a\nb", r"a\", r"a\'b", r"\\''", r"100\%", "it's"] {
+            for value in [
+                r"a\nb", r"a\", r"a\'b", r"\\''", r"100\%", "it's", "a''b", "'abc",
+            ] {
                 let sql = unparser.expr_to_sql(&lit(value))?.to_string();
                 let parsed = sqlparser::parser::Parser::new(parser_dialect)
                     .try_with_sql(&sql)
@@ -3634,12 +3644,43 @@ mod tests {
                     "{sql}"
                 );
             }
+        }
 
+        for dialect in [&mysql as &dyn Dialect, &bigquery] {
             let expr = named_struct(vec![lit(r"a\nb"), lit(1)]);
             assert_eq!(
-                unparser.expr_to_sql(&expr)?.to_string(),
+                Unparser::new(dialect).expr_to_sql(&expr)?.to_string(),
                 r"named_struct('a\\nb', 1)"
             );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backslash_escape_char_to_sql() -> Result<()> {
+        let like = Like::new(
+            false,
+            Box::new(col("a")),
+            Box::new(lit(r"x\_y")),
+            Some('\\'),
+            false,
+        );
+        let ilike = Like {
+            case_insensitive: true,
+            ..like.clone()
+        };
+        let cases = [
+            (Expr::Like(like.clone()), "LIKE"),
+            (Expr::Like(ilike), "ILIKE"),
+            (Expr::SimilarTo(like), "SIMILAR TO"),
+        ];
+        for (expr, op) in cases {
+            let sql = Unparser::new(&MySqlDialect {}).expr_to_sql(&expr)?;
+            assert_eq!(sql.to_string(), format!(r"`a` {op} 'x\\_y' ESCAPE '\\'"));
+
+            let sql = Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?;
+            assert_eq!(sql.to_string(), format!(r#""a" {op} 'x\_y' ESCAPE '\'"#));
         }
 
         Ok(())
