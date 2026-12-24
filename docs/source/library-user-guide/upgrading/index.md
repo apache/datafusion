@@ -25,6 +25,7 @@ excluded from keys.
 If your application uses URLs with usernames, register each object store with
 the same username used in its file URLs. For example, a registration for
 `https://host/` no longer matches a lookup for `https://user@host/file.parquet`.
+
 ### Stateful function serialization moved to decoder registries
 
 A scalar, aggregate, window, or higher-order function with per-instance state
