@@ -6,10 +6,16 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{Column, DFSchema, NullEquality, Result};
-use datafusion_expr::expr::{Case, Exists, InSubquery};
-use datafusion_expr::logical_plan::{Join, Projection, Subquery, SubqueryAlias};
+use datafusion_expr::expr::{
+    AggregateFunction, AggregateFunctionParams, Case, Exists, InSubquery,
+};
+use datafusion_expr::logical_plan::{
+    Aggregate, Join, Projection, Subquery, SubqueryAlias,
+};
 use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion_expr::{
     Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, lit,
@@ -19,8 +25,9 @@ use datafusion_expr::{
 use super::node::{DependentJoin, DependentJoinKind};
 use super::{Names, free_outer_references};
 
-/// Replaces the supported subqueries of a `Filter` or a `Projection` with
-/// dependent joins below it.
+/// Replaces the supported subqueries of a `Filter`, a `Projection` or an
+/// `Aggregate` with dependent joins below it, and a lateral join with a
+/// dependent join.
 pub(super) fn create_dependent_joins(
     plan: LogicalPlan,
     names: &Names,
@@ -28,6 +35,7 @@ pub(super) fn create_dependent_joins(
     match plan {
         LogicalPlan::Filter(filter) => create_for_filter(filter, names),
         LogicalPlan::Projection(projection) => create_for_projection(projection, names),
+        LogicalPlan::Aggregate(aggregate) => create_for_aggregate(aggregate, names),
         LogicalPlan::Join(join) => create_for_lateral_join(join),
         other => Ok(Transformed::no(other)),
     }
@@ -164,6 +172,95 @@ fn create_for_projection(
     let input = add_dependent_joins(Arc::unwrap_or_clone(input), extracted)?;
     let projection = Projection::try_new(new_expr, Arc::new(input))?;
     Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+}
+
+/// Replaces the subqueries in the aggregate functions of an aggregate with
+/// dependent joins of kind single or mark below it.
+///
+/// An aggregate function evaluates its arguments and its `ORDER BY` only for
+/// the rows for which its `FILTER` is true, so the subqueries in them get the
+/// `FILTER` as their guard. Subqueries in the grouping expressions stay.
+fn create_for_aggregate(
+    aggregate: Aggregate,
+    names: &Names,
+) -> Result<Transformed<LogicalPlan>> {
+    if !aggregate.aggr_expr.iter().any(has_supported_subquery) {
+        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+    }
+
+    let Aggregate {
+        input,
+        group_expr,
+        aggr_expr,
+        schema,
+        ..
+    } = aggregate;
+    let input_schema = Arc::clone(input.schema());
+    let mut extractor = Extractor {
+        input_schema: &input_schema,
+        names,
+        found: vec![],
+    };
+    let aggr_fields = schema.iter().skip(schema.fields().len() - aggr_expr.len());
+    let mut new_aggr_expr = Vec::with_capacity(aggr_expr.len());
+    for (expr, (qualifier, field)) in aggr_expr.into_iter().zip(aggr_fields) {
+        if !has_supported_subquery(&expr) {
+            new_aggr_expr.push(expr);
+            continue;
+        }
+        let expr = expr
+            .transform_down(|expr| {
+                let Expr::AggregateFunction(AggregateFunction { func, params }) = expr
+                else {
+                    return Ok(Transformed::no(expr));
+                };
+                let AggregateFunctionParams {
+                    args,
+                    distinct,
+                    filter,
+                    order_by,
+                    null_treatment,
+                } = params;
+                let filter = filter
+                    .map(|filter| extractor.extract(*filter, None).map(Box::new))
+                    .transpose()?;
+                let guard = filter
+                    .as_ref()
+                    .map(|filter| filter.as_ref().clone().is_true());
+                let args = args
+                    .into_iter()
+                    .map(|arg| extractor.extract(arg, guard.as_ref()))
+                    .collect::<Result<_>>()?;
+                let order_by = order_by
+                    .into_iter()
+                    .map(|sort| {
+                        let expr =
+                            extractor.extract(sort.expr.clone(), guard.as_ref())?;
+                        Ok(sort.with_expr(expr))
+                    })
+                    .collect::<Result<_>>()?;
+                let function = Expr::AggregateFunction(AggregateFunction {
+                    func,
+                    params: AggregateFunctionParams {
+                        args,
+                        distinct,
+                        filter,
+                        order_by,
+                        null_treatment,
+                    },
+                });
+                Ok(Transformed::new(function, true, TreeNodeRecursion::Jump))
+            })?
+            .data;
+        // Keep the output column's name, which operators above read.
+        new_aggr_expr.push(
+            expr.unalias()
+                .alias_qualified(qualifier.cloned(), field.name()),
+        );
+    }
+    let input = add_dependent_joins(Arc::unwrap_or_clone(input), extractor.found)?;
+    let aggregate = Aggregate::try_new(Arc::new(input), group_expr, new_aggr_expr)?;
+    Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)))
 }
 
 /// Replaces a lateral join, an inner or left join whose right input is a

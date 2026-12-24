@@ -2487,3 +2487,112 @@ DROP TABLE gt;
 
 statement ok
 DROP TABLE gu;
+
+# Subqueries in aggregate functions: in an argument, in a `FILTER` and in an
+# `ORDER BY` within the function. Expected rows from DuckDB, unless a comment
+# says otherwise.
+statement ok
+CREATE TABLE ao(k INT, g VARCHAR, f BOOLEAN) AS VALUES (0, 'p', false), (1, 'p', true), (2, 'p', false), (2, 'q', true), (3, 'q', NULL), (NULL, 'q', true);
+
+statement ok
+CREATE TABLE ai(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 5), (3, NULL);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 25
+q 5
+
+# Without `GROUP BY`, and a count that is 0 for an outer row without a match.
+query II
+SELECT count((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS c, sum((SELECT count(*) FROM ai WHERE ai.k = ao.k)) AS n FROM ao;
+----
+3 5
+
+query TI
+SELECT g, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 2
+
+query TI
+SELECT g, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k AND ai.v > 6)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 3
+
+query TI
+SELECT g, count(*) FILTER (WHERE ao.k IN (SELECT ai.k FROM ai WHERE ai.v > ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 1
+
+query TI
+SELECT g, count(*) FILTER (WHERE ao.k NOT IN (SELECT ai.v FROM ai WHERE ai.k = ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 3
+q 2
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) FILTER (WHERE f) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 20
+q 5
+
+query I
+SELECT count(DISTINCT (SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS c FROM ao;
+----
+2
+
+# A `HAVING` reads the aggregate's output by its name.
+query T
+SELECT g FROM ao GROUP BY g HAVING sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) > 20 ORDER BY g;
+----
+p
+
+query TI
+SELECT g, max((SELECT max(v) FROM ai WHERE ai.k = ao.k)) - min((SELECT min(v) FROM ai WHERE ai.k = ao.k)) AS d FROM ao GROUP BY g ORDER BY g;
+----
+p 15
+q 0
+
+# The argument is evaluated only for the rows that pass the `FILTER`, as for
+# `sum(10 / k) FILTER (WHERE k <> 0)`, so the row with k = 0 doesn't divide by
+# zero. Rows by hand: DuckDB evaluates the argument for every row and fails.
+query TI
+SELECT g, sum((SELECT 10 / ao.k + max(v) FROM ai WHERE ai.k = ao.k)) FILTER (WHERE ao.k <> 0) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 40
+q 10
+
+# A subquery in the argument and one in the `FILTER`.
+query TI
+SELECT g, sum(CAST(EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k) AS INT)) FILTER (WHERE (SELECT max(v) FROM ai WHERE ai.k = ao.k) > 5) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 1
+q NULL
+
+query TT
+SELECT g, string_agg(CAST(k AS VARCHAR), ',' ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) DESC NULLS LAST, k) AS l FROM ao GROUP BY g ORDER BY g;
+----
+p 1,2,0
+q 2,3
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS s FROM ao GROUP BY ROLLUP(g) ORDER BY g NULLS LAST;
+----
+p 25
+q 5
+NULL 30
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE ao;
+
+statement ok
+DROP TABLE ai;

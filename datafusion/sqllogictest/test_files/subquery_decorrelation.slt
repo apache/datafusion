@@ -476,17 +476,36 @@ statement ok
 INSERT INTO t2 VALUES (2, 7), (2, 9), (3, 5), (NULL, 1);
 
 # exists_in_aggregate_filter
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 3
-query error Physical plan does not support logical expression Exists
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
 SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)) AS n FROM t1;
+----
+3
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 # correlated_scalar_subquery_in_aggregate_argument
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # p 9
 # q 14
-query error Physical plan does not support logical expression ScalarSubquery
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query TI
 SELECT t1.b, sum((SELECT max(t2.y) FROM t2 WHERE t2.a = t1.a)) AS s FROM t1 GROUP BY t1.b ORDER BY t1.b;
+----
+p 9
+q 14
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t1;
