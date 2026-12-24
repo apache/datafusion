@@ -9,6 +9,9 @@ run
 -- q05's, but max(b_all) can no longer come from statistics and has to be aggregated.
 -- Every non-NULL a still matches, so a join can stop reading r early; an aggregate
 -- over r reads all of it.
+-- At the default sizes r is one batch, so stopping early saves nothing. Run with
+-- --l-rows 1000 --r-rows 1000000 (RE_L_ROWS=1000 RE_R_ROWS=1000000) to measure it;
+-- the checked-in result holds for the defaults only, so skip --result-mode validate.
 SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
 FROM l
 WHERE EXISTS (SELECT 1 FROM r WHERE r.c >= 0 AND l.a < r.b_all);

@@ -1064,17 +1064,16 @@ run_projection_subquery() {
 #   RE_R_ROWS   rows in `r` (default 1_000)
 #   RE_RG_SIZE  Parquet row-group size of `l` (default 1_000_000)
 #   RE_PWMJ     enable_piecewise_merge_join (default false)
-# The checked-in result files hold the counts for the default sizes.
+# The checked-in result files hold the counts for the default sizes. q18-q21
+# need an `r` that spans many batches and a small `l` to show anything, for
+# example RE_L_ROWS=1000 RE_R_ROWS=1000000 (do not validate at those sizes).
 run_range_exists() {
     echo "Running range_exists benchmark (l_rows=${RE_L_ROWS:-10000000}, r_rows=${RE_R_ROWS:-1000}, pwmj=${RE_PWMJ:-false})..."
-    debug_run env BENCH_NAME=range_exists \
-      BENCH_RESULTS_FILE="$(sql_results_file range_exists)" \
-      RE_L_ROWS="${RE_L_ROWS:-10000000}" \
-      RE_R_ROWS="${RE_R_ROWS:-1000}" \
-      RE_RG_SIZE="${RE_RG_SIZE:-1000000}" \
-      RE_PWMJ="${RE_PWMJ:-false}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+     run_benchmark_runner range_exists range_exists \
+          --l-rows "${RE_L_ROWS:-10000000}" \
+          --r-rows "${RE_R_ROWS:-1000}" \
+          --rg-size "${RE_RG_SIZE:-1000000}" \
+          --pwmj "${RE_PWMJ:-false}"
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView
