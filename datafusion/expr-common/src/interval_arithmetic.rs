@@ -5993,6 +5993,7 @@ mod tests {
         let milli = |v| ScalarValue::TimestampMillisecond(Some(v), None);
         let micro = |v| ScalarValue::TimestampMicrosecond(Some(v), None);
         let nano = |v| ScalarValue::TimestampNanosecond(Some(v), None);
+        let date64 = |v: i64| ScalarValue::Date64(Some(v * 86_400_000));
         let mdn = |days, nanos| {
             ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
                 0, days, nanos,
@@ -6012,6 +6013,8 @@ mod tests {
             (micro(1), micro(2), mdn(1, 500), false),
             (micro(1), micro(2), mdn(1, 1_000), true),
             (nano(1), nano(2), mdn(1, 1), true),
+            (date64(1), date64(2), mdn(1, 0), true),
+            (date64(1), date64(2), day_time(1, 0), true),
         ] {
             let ts = Interval::try_new(lower, upper)?;
             let interval = Interval::from(interval);

@@ -193,12 +193,7 @@ impl BinaryExpr {
         if sort_properties == SortProperties::Singleton {
             return sort_properties;
         }
-        let monotonic_op = match self.op {
-            Operator::Plus | Operator::Minus => {
-                is_monotonic_temporal_interval_arithmetic(l_range, r_range)
-            }
-            _ => true,
-        };
+        let monotonic_op = is_monotonic_temporal_interval_arithmetic(l_range, r_range);
         let cannot_overflow = !range.is_unbounded()
             && !unsigned_subtraction_may_underflow(self.op, l_range, r_range, range);
         if monotonic_op && (self.fail_on_overflow || cannot_overflow) {
