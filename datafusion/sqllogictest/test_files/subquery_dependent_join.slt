@@ -72,7 +72,7 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a LIMIT 1);
 1
 
 query error Physical plan does not support logical expression Exists
-SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY GROUPING SETS ((u.b), ()));
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY u.b HAVING u.b > min(t.a));
 
 # The rule declines this subquery in the first optimizer pass, and
 # `push_down_filter` then moves the filter that holds it below the alias `o`.
@@ -80,7 +80,7 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY GROUPING 
 # filter's input doesn't have, so the rule declines again instead of leaving
 # the reference in the plan (#28407).
 query error Physical plan does not support logical expression Exists
-SELECT o.a FROM t AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.b = o.a GROUP BY GROUPING SETS ((u.b), ()));
+SELECT o.a FROM t AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.b = o.a GROUP BY u.b HAVING u.b > min(o.a));
 
 # DecorrelateDependentJoins removes a dependent join whose right input reads no
 # binding. Expected rows from DuckDB.
@@ -901,6 +901,108 @@ DROP TABLE go;
 
 statement ok
 DROP TABLE gi;
+
+# DecorrelateDependentJoins pushes a dependent join through grouping sets by
+# putting the columns of D in every set. An empty grouping set returns a row on
+# empty input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE gso(a INT, c INT) AS VALUES (1, 1), (2, 2), (3, 9), (4, NULL);
+
+statement ok
+CREATE TABLE gsi(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 2), (NULL, 2), (5, NULL);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# `IN`: the empty set's row has a NULL `b`, which matches nothing.
+query II
+SELECT a, c FROM gso WHERE c IN (SELECT gsi.b FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+1 1
+2 2
+
+# `NOT IN`: for an outer row without matching input rows, the empty set still
+# returns a row with a NULL `b`, so the result is NULL.
+query II
+SELECT a, c FROM gso WHERE c NOT IN (SELECT gsi.b FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+
+# `EXISTS`: the empty set returns a row even for an outer row without input
+# rows.
+query II
+SELECT a, c FROM gso WHERE EXISTS (SELECT 1 FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+1 1
+2 2
+3 9
+4 NULL
+
+# `NOT EXISTS` without an empty set.
+query II
+SELECT a, c FROM gso WHERE NOT EXISTS (SELECT 1 FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), (gsi.a))) ORDER BY a, c;
+----
+3 9
+4 NULL
+
+# The empty set's `count(*)` is 0 for an outer row without input rows.
+query IIB
+SELECT a, c, c IN (SELECT count(*) FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) AS m FROM gso ORDER BY a, c;
+----
+1 1 false
+2 2 true
+3 9 false
+4 NULL NULL
+
+# `ROLLUP`.
+query II
+SELECT a, c FROM gso WHERE 2 IN (SELECT count(*) FROM gsi WHERE gsi.a = gso.a GROUP BY ROLLUP (gsi.a, gsi.b)) ORDER BY a, c;
+----
+
+# `GROUPING()` over `CUBE` reads the grouping id, whose layout the push-down
+# keeps.
+query II
+SELECT a, (SELECT sum(g) FROM (SELECT GROUPING(gsi.a, gsi.b) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY CUBE (gsi.a, gsi.b)) s) AS v FROM gso ORDER BY a, v;
+----
+1 7
+2 7
+3 3
+4 3
+
+# Two empty sets give an outer row without input rows two rows.
+query II
+SELECT a, (SELECT count(*) FROM (SELECT GROUPING(gsi.b) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), (), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 3
+2 3
+3 2
+4 2
+
+# The empty set's `count(*)` on empty input.
+query II
+SELECT a, (SELECT max(n) FROM (SELECT count(*) AS n FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.a), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 2
+2 2
+3 0
+4 0
+
+# Identical sets differ only in the ordinal of the grouping id.
+query IT
+SELECT a, (SELECT string_agg(CAST(g AS VARCHAR), '|' ORDER BY g) FROM (SELECT GROUPING(gsi.a) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.a), (gsi.a), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 0|0|0|0|1
+2 0|0|0|0|1
+3 1
+4 1
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE gso;
+
+statement ok
+DROP TABLE gsi;
 
 # Mark joins and IN. Expected rows from DuckDB.
 

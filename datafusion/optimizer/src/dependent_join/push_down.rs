@@ -5,18 +5,22 @@
 //! Pushes a dependent join with the binding domain $D$ down its right input,
 //! one operator at a time.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result, internal_err};
-use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
+use datafusion_common::{
+    Column, DFSchema, JoinType, NullEquality, Result, TableReference, internal_err,
+};
+use datafusion_expr::expr::{GroupingSet, Sort as SortExpr, WindowFunction};
 use datafusion_expr::logical_plan::{FetchType, Join, Limit, SkipType, Sort, Window};
 use datafusion_expr::registry::FunctionRegistry;
-use datafusion_expr::utils::conjunction;
+use datafusion_expr::utils::{conjunction, powerset};
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
     MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union,
-    WindowFunctionDefinition, binary_expr, lit, when,
+    WindowFunctionDefinition, binary_expr, cast, lit, when,
 };
 
 use datafusion_expr::UserDefinedLogicalNodeCore;
@@ -601,14 +605,6 @@ impl Domain<'_> {
             schema,
             ..
         } = aggregate;
-        if group_expr
-            .iter()
-            .any(|expr| matches!(expr, Expr::GroupingSet(_)))
-        {
-            return Ok(Removal::Declined(
-                "the dependent join can't be pushed through grouping sets".to_string(),
-            ));
-        }
         // SQL evaluates an aggregate whose arguments read columns of the outer
         // query and none of the subquery in the outer query. The SQL planner
         // puts it in the subquery anyway.
@@ -623,6 +619,14 @@ impl Domain<'_> {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
+        if let [Expr::GroupingSet(grouping_set)] = group_expr.as_slice() {
+            return self.push_through_grouping_sets(
+                input,
+                grouping_set,
+                &aggr_expr,
+                &schema,
+            );
+        }
         let is_groupless = group_expr.is_empty();
         let grouping = group_expr
             .into_iter()
@@ -641,7 +645,27 @@ impl Domain<'_> {
         )?);
 
         if is_groupless {
-            return self.add_empty_groups(grouped, &aggr_expr, &schema);
+            let mut columns = Vec::with_capacity(aggr_expr.len());
+            let grouped_schema = Arc::clone(grouped.schema());
+            for (index, (expr, (qualifier, field))) in
+                aggr_expr.iter().zip(schema.iter()).enumerate()
+            {
+                let Some(value) = value_on_empty_input(expr, field.data_type())? else {
+                    return Ok(Removal::Declined(format!(
+                        "the value of `{expr}` on empty input is not known"
+                    )));
+                };
+                columns.push(OutputColumn {
+                    expr: Expr::Column(Column::from(
+                        grouped_schema.qualified_field(self.bindings.len() + index),
+                    )),
+                    inner_name: field.name().clone(),
+                    qualifier: qualifier.cloned(),
+                    name: field.name().clone(),
+                    on_empty: Some(lit(value)),
+                });
+            }
+            return self.add_empty_groups(grouped, columns, None);
         }
 
         // The grouped aggregate returns the grouping columns, then the columns
@@ -663,49 +687,213 @@ impl Domain<'_> {
         Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
 
-    /// Returns a row for each binding that `grouped`, an aggregate without
-    /// `GROUP BY` grouped by the columns of $D$, has no group for.
+    /// Pushes the dependent join through an aggregate with grouping sets, whose
+    /// input `input` the dependent join has been pushed through already.
+    ///
+    /// The columns of $D$ go first in every grouping set, so that the
+    /// aggregate computes the sets for each binding separately. The internal
+    /// grouping id, which `GROUPING()` reads, sets a bit for each grouping
+    /// expression that a set leaves out, the last expression in the lowest
+    /// bit, and puts an ordinal that tells identical sets apart in the bits
+    /// above those (see [`Aggregate::INTERNAL_GROUPING_ID`]). The columns of
+    /// $D$ are in every set, so their bits are zero, and only the ordinal moves
+    /// up. The projection above the aggregate moves it back.
+    ///
+    /// An empty grouping set returns a row on empty input, as an aggregate
+    /// without `GROUP BY` does, so a binding without input rows gets one row
+    /// for each empty set, see [`Self::add_empty_groups`].
+    fn push_through_grouping_sets(
+        &self,
+        input: LogicalPlan,
+        grouping_set: &GroupingSet,
+        aggr_expr: &[Expr],
+        schema: &DFSchema,
+    ) -> Result<Removal> {
+        let sets: Vec<Vec<Expr>> = match grouping_set {
+            GroupingSet::GroupingSets(sets) => sets.clone(),
+            GroupingSet::Rollup(exprs) => {
+                (0..=exprs.len()).map(|i| exprs[..i].to_vec()).collect()
+            }
+            GroupingSet::Cube(exprs) => powerset(exprs)?
+                .into_iter()
+                .map(|set| set.into_iter().cloned().collect())
+                .collect(),
+        };
+        let expr_count = grouping_set.distinct_expr().len();
+        let binding_count = self.bindings.len();
+
+        let new_sets = sets
+            .iter()
+            .map(|set| {
+                self.columns()
+                    .map(Ok)
+                    .chain(
+                        set.iter()
+                            .map(|expr| self.replace_outer_references(expr.clone())),
+                    )
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let aggregates = aggr_expr
+            .iter()
+            .cloned()
+            .map(|expr| self.replace_outer_references(expr))
+            .collect::<Result<Vec<_>>>()?;
+        let grouped = LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(input),
+            vec![Expr::GroupingSet(GroupingSet::GroupingSets(new_sets))],
+            aggregates,
+        )?);
+        // The grouped aggregate returns the columns of D, the original grouping
+        // expressions, the grouping id and the aggregates. Replacing outer
+        // references can make a grouping expression a column of D.
+        let grouped_schema = Arc::clone(grouped.schema());
+        if grouped_schema.fields().len()
+            != binding_count + expr_count + 1 + aggr_expr.len()
+        {
+            return Ok(Removal::Declined(
+                "a grouping expression reads only bindings".to_string(),
+            ));
+        }
+
+        // Move the ordinal of the grouping id back below the bits of the
+        // grouping expressions.
+        let id_type = schema.field(expr_count).data_type().clone();
+        let max_ordinal = sets
+            .iter()
+            .map(|set| sets.iter().filter(|other| *other == set).count() - 1)
+            .max()
+            .unwrap_or(0);
+        let new_id = Expr::Column(Column::from(
+            grouped_schema.qualified_field(binding_count + expr_count),
+        ));
+        let semantic_mask = 1u64
+            .checked_shl(expr_count as u32)
+            .map_or(u64::MAX, |bit| bit - 1);
+        let id = if max_ordinal == 0 {
+            cast(new_id, id_type.clone())
+        } else {
+            let new_id = cast(new_id, DataType::UInt64);
+            let ordinal = binary_expr(
+                new_id.clone(),
+                Operator::BitwiseShiftRight,
+                lit((expr_count + binding_count) as u64),
+            );
+            cast(
+                binary_expr(
+                    binary_expr(new_id, Operator::BitwiseAnd, lit(semantic_mask)),
+                    Operator::BitwiseOr,
+                    binary_expr(
+                        ordinal,
+                        Operator::BitwiseShiftLeft,
+                        lit(expr_count as u64),
+                    ),
+                ),
+                id_type.clone(),
+            )
+        };
+
+        // Each empty set has the grouping id of a set that leaves out every
+        // grouping expression, with the ordinal of its occurrence.
+        let empty_set_count = sets.iter().filter(|set| set.is_empty()).count();
+        let copies =
+            (empty_set_count > 1).then(|| (self.names.next("ordinal"), empty_set_count));
+        let empty_set_id = cast(
+            match &copies {
+                Some((ordinal_name, _)) => binary_expr(
+                    lit(semantic_mask),
+                    Operator::BitwiseOr,
+                    binary_expr(
+                        Expr::Column(Column::new_unqualified(ordinal_name)),
+                        Operator::BitwiseShiftLeft,
+                        lit(expr_count as u64),
+                    ),
+                ),
+                None => lit(semantic_mask),
+            },
+            id_type,
+        );
+
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for (index, (qualifier, field)) in schema.iter().enumerate() {
+            let position = binding_count + index;
+            let grouped_column =
+                Expr::Column(Column::from(grouped_schema.qualified_field(position)));
+            let (expr, on_empty) = match index.cmp(&expr_count) {
+                Ordering::Less => (grouped_column, None),
+                Ordering::Equal => (id.clone(), Some(empty_set_id.clone())),
+                Ordering::Greater => {
+                    let aggregate = &aggr_expr[index - expr_count - 1];
+                    let on_empty = if empty_set_count > 0 {
+                        let Some(value) =
+                            value_on_empty_input(aggregate, field.data_type())?
+                        else {
+                            return Ok(Removal::Declined(format!(
+                                "the value of `{aggregate}` on empty input is not known"
+                            )));
+                        };
+                        Some(lit(value))
+                    } else {
+                        None
+                    };
+                    (grouped_column, on_empty)
+                }
+            };
+            columns.push(OutputColumn {
+                expr,
+                inner_name: self.names.next("output"),
+                qualifier: qualifier.cloned(),
+                name: field.name().clone(),
+                on_empty,
+            });
+        }
+
+        if empty_set_count == 0 {
+            let expr = columns
+                .into_iter()
+                .map(|column| column.expr.alias_qualified(column.qualifier, column.name))
+                .chain(self.columns())
+                .collect::<Vec<_>>();
+            let projection = Projection::try_new(expr, Arc::new(grouped))?;
+            return Ok(Removal::Removed(LogicalPlan::Projection(projection)));
+        }
+        self.add_empty_groups(grouped, columns, copies.as_ref())
+    }
+
+    /// Returns a row for each binding that `grouped` has no group for, where
+    /// `grouped` is an aggregate without `GROUP BY` or with an empty grouping
+    /// set, grouped by the columns of $D$ as well.
     ///
     /// An aggregate without `GROUP BY` returns one row on empty input, but
     /// `grouped` returns no row for a binding without input rows. A left join
     /// of $D$ with `grouped` gives that binding a row, in which each aggregate
     /// takes its value on empty input, such as 0 for `count`. A marker column
     /// tells these rows apart from rows in which an aggregate is NULL.
+    ///
+    /// `columns` are the columns of the result, read from `grouped`. A column
+    /// with a value for an empty group takes that value in the row of a binding
+    /// without a group; the others are NULL there. With `copies`, the name of a
+    /// column and a number $k$, such a binding gets $k$ rows instead, in which
+    /// that column holds 0 to $k - 1$, for an aggregate with $k$ empty grouping
+    /// sets.
     fn add_empty_groups(
         &self,
         grouped: LogicalPlan,
-        aggr_expr: &[Expr],
-        schema: &DFSchema,
+        columns: Vec<OutputColumn>,
+        copies: Option<&(String, usize)>,
     ) -> Result<Removal> {
-        let mut values_on_empty_input = Vec::with_capacity(aggr_expr.len());
-        for (expr, field) in aggr_expr.iter().zip(schema.fields()) {
-            match value_on_empty_input(expr, field.data_type())? {
-                Some(value) => values_on_empty_input.push(value),
-                None => {
-                    return Ok(Removal::Declined(format!(
-                        "the value of `{expr}` on empty input is not known"
-                    )));
-                }
-            }
-        }
-
         // Alias both sides of the join, because both have the columns of D.
         let domain_alias = self.names.next("domain_scan");
         let grouped_alias = self.names.next("grouped");
         let marker = self.names.next("present");
-        // The grouped aggregate returns the columns of D, then the aggregates,
-        // whose names change when their arguments read bindings.
-        let grouped_schema = Arc::clone(grouped.schema());
-        let aggregates = schema.iter().enumerate().map(|(index, (_, field))| {
-            Expr::Column(Column::from(
-                grouped_schema.qualified_field(self.bindings.len() + index),
-            ))
-            .alias(field.name())
-        });
         let grouped = LogicalPlanBuilder::from(grouped)
             .project(
                 self.columns()
-                    .chain(aggregates)
+                    .chain(
+                        columns
+                            .iter()
+                            .map(|column| column.expr.clone().alias(&column.inner_name)),
+                    )
                     .chain([lit(true).alias(&marker)]),
             )?
             .alias(&grouped_alias)?
@@ -720,7 +908,7 @@ impl Domain<'_> {
                 )
             })
             .unzip::<_, _, Vec<_>, Vec<_>>();
-        let joined = LogicalPlanBuilder::from(LogicalPlan::from(self.cte.scan()))
+        let mut joined = LogicalPlanBuilder::from(LogicalPlan::from(self.cte.scan()))
             .alias(&domain_alias)?
             .join_detailed(
                 grouped,
@@ -733,15 +921,40 @@ impl Domain<'_> {
 
         let is_empty_group =
             Expr::Column(Column::new(Some(grouped_alias.as_str()), &marker)).is_null();
-        let expr = schema
-            .iter()
-            .zip(values_on_empty_input)
-            .map(|((qualifier, field), value)| {
-                let aggregate =
-                    Expr::Column(Column::new(Some(grouped_alias.as_str()), field.name()));
-                Ok(when(is_empty_group.clone(), lit(value))
-                    .otherwise(aggregate)?
-                    .alias_qualified(qualifier.cloned(), field.name()))
+        // Give a binding without a group one row for each copy, and keep one
+        // row of the others.
+        if let Some((name, count)) = copies {
+            let ordinals = LogicalPlanBuilder::values(
+                (0..*count)
+                    .map(|ordinal| vec![lit(ordinal as u64)])
+                    .collect(),
+            )?
+            .project([Expr::Column(Column::new_unqualified("column1")).alias(name)])?
+            .build()?;
+            let ordinal = Expr::Column(Column::new_unqualified(name));
+            joined = LogicalPlanBuilder::from(joined)
+                .join_on(
+                    ordinals,
+                    JoinType::Inner,
+                    [is_empty_group.clone().or(ordinal.eq(lit(0u64)))],
+                )?
+                .build()?;
+        }
+
+        let expr = columns
+            .into_iter()
+            .map(|column| {
+                let value = Expr::Column(Column::new(
+                    Some(grouped_alias.as_str()),
+                    &column.inner_name,
+                ));
+                let value = match column.on_empty {
+                    Some(on_empty) => {
+                        when(is_empty_group.clone(), on_empty).otherwise(value)?
+                    }
+                    None => value,
+                };
+                Ok(value.alias_qualified(column.qualifier, column.name))
             })
             .chain(self.bindings.iter().map(|(_, name)| {
                 Ok(Expr::Column(Column::new(Some(domain_alias.as_str()), name))
@@ -821,11 +1034,26 @@ impl Domain<'_> {
     }
 }
 
+/// A column of the result of an aggregate that the dependent join has been
+/// pushed through, see [`Domain::add_empty_groups`].
+struct OutputColumn {
+    /// The value of the column, read from the grouped aggregate.
+    expr: Expr,
+    /// The name of the column between the grouped aggregate and the join with
+    /// $D$.
+    inner_name: String,
+    qualifier: Option<TableReference>,
+    name: String,
+    /// The value of the column in the row of a binding without a group, or
+    /// `None` for NULL.
+    on_empty: Option<Expr>,
+}
+
 /// Returns the value of the aggregate expression `expr` on empty input, or
 /// `None` if `expr` is not an aggregate function.
 fn value_on_empty_input(
     expr: &Expr,
-    data_type: &arrow::datatypes::DataType,
+    data_type: &DataType,
 ) -> Result<Option<datafusion_common::ScalarValue>> {
     match expr {
         Expr::Alias(alias) => value_on_empty_input(&alias.expr, data_type),
