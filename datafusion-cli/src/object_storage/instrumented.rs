@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod multipart;
+
 use std::{
     cmp, fmt,
     ops::AddAssign,
@@ -193,22 +195,7 @@ impl InstrumentedObjectStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        let timestamp = Utc::now();
-        let start = Instant::now();
-        let ret = self.inner.put_multipart_opts(location, opts).await?;
-        let elapsed = start.elapsed();
-
-        self.requests.lock().push(RequestDetails {
-            op: Operation::Put,
-            path: location.clone(),
-            timestamp,
-            duration_nanos: Arc::new(AtomicU64::new(elapsed.as_nanos() as u64)),
-            size: None,
-            range: None,
-            extra_display: None,
-        });
-
-        Ok(ret)
+        multipart::initiate(self, location, opts).await
     }
 
     async fn instrumented_get_opts(
@@ -461,6 +448,10 @@ pub enum Operation {
     Get,
     Head,
     List,
+    MultipartAbort,
+    MultipartComplete,
+    MultipartInit,
+    MultipartPart,
     Put,
 }
 
@@ -475,7 +466,7 @@ pub struct RequestDetails {
     op: Operation,
     path: Path,
     timestamp: chrono::DateTime<Utc>,
-    /// Duration stored as nanoseconds in an AtomicU64. 0 means not yet set.
+    /// Observed nanoseconds; zero may mean not yet set for non-multipart operations.
     duration_nanos: Arc<AtomicU64>,
     size: Option<usize>,
     range: Option<GetRange>,
@@ -499,7 +490,17 @@ impl fmt::Debug for RequestDetails {
 impl RequestDetails {
     fn duration(&self) -> Option<Duration> {
         let nanos = self.duration_nanos.load(Ordering::Acquire);
-        if nanos == 0 {
+        // Multipart rows are recorded only after the SDK call succeeds. A
+        // genuinely immediate phase is a measured zero, not a pending value.
+        if nanos == 0
+            && !matches!(
+                self.op,
+                Operation::MultipartInit
+                    | Operation::MultipartPart
+                    | Operation::MultipartComplete
+                    | Operation::MultipartAbort
+            )
+        {
             None
         } else {
             Some(Duration::from_nanos(nanos))
@@ -1111,15 +1112,17 @@ mod tests {
         let mut write = WriteMultipart::new(mp);
         write.write(b"test_data");
         write.finish().await.unwrap();
-        assert_eq!(instrumented.requests.lock().len(), 1);
-
-        let request = instrumented.take_requests().pop().unwrap();
-        assert_eq!(request.op, Operation::Put);
-        assert_eq!(request.path, path);
-        assert!(request.duration().is_some());
-        assert!(request.size.is_none());
-        assert!(request.range.is_none());
-        assert!(request.extra_display.is_none());
+        let requests = instrumented.take_requests();
+        let phases: Vec<_> = requests.iter().map(|request| request.op).collect();
+        assert_eq!(
+            phases,
+            [
+                Operation::MultipartInit,
+                Operation::MultipartPart,
+                Operation::MultipartComplete,
+            ]
+        );
+        assert!(requests.iter().all(|r| r.path == path && r.size.is_none()));
     }
 
     #[tokio::test]

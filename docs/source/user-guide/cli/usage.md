@@ -117,6 +117,22 @@ Available commands inside DataFusion CLI are:
 When enabled, prints detailed information about object store (I/O) operations
 performed during query execution to STDOUT.
 
+A regular `Put` is one completed write. Multipart uploads instead report successful
+SDK calls as `MultipartInit`, `MultipartPart`, `MultipartComplete`, and
+`MultipartAbort`. Only `MultipartComplete` confirms that the store accepted
+completion. A failed or cancelled call is not a successful phase and has no row.
+
+Part duration includes the synchronous submission and the time from the first
+poll of its future until success is observed, not the caller's delay between
+those two steps. The sum for concurrent parts can exceed elapsed time. These
+are observed SDK latencies, not time on the wire. Multipart sizes are not
+reported; don't interpret part counts as bytes or committed objects.
+
+Profile records belong to the store wrapper; they are drained when the CLI prints
+a profile, not tagged by SQL statement. A failed or cancelled query can leave
+successful init, part, or abort records visible on a later successful query that
+reuses the same wrapper. Quiet output does not drain these records.
+
 ```sql
 > \object_store_profiling trace
 ObjectStore Profile mode set to Trace
