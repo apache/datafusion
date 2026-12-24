@@ -432,6 +432,10 @@ impl ExecutionPlan for CoalescePartitionsExec {
         LimitBehavior::Merge
     }
 
+    fn only_changes_distribution(&self) -> bool {
+        true
+    }
+
     fn cardinality_effect(&self) -> CardinalityEffect {
         if self.fetch.is_none() {
             CardinalityEffect::Equal
