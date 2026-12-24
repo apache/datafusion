@@ -15,9 +15,10 @@ use super::{
     },
     utils::{
         find_agg_node_within_select, find_unnest_node_within_select,
-        find_window_nodes_within_select, try_transform_to_simple_table_scan_with_filters,
-        unproject_sort_expr, unproject_unnest_expr,
-        unproject_unnest_expr_as_flatten_value, unproject_window_exprs,
+        find_window_nodes_within_select, is_distinct_over_limit,
+        try_transform_to_simple_table_scan_with_filters, unproject_sort_expr,
+        unproject_unnest_expr, unproject_unnest_expr_as_flatten_value,
+        unproject_window_exprs,
     },
 };
 use crate::unparser::utils::{find_unnest_node_until_relation, unproject_agg_exprs};
@@ -520,6 +521,14 @@ impl Unparser<'_> {
             }
             LogicalPlan::Filter(filter) => {
                 Self::derived_input_scope(filter.input.as_ref(), select)
+            }
+            LogicalPlan::Distinct(Distinct::All(input))
+                if is_distinct_over_limit(plan) =>
+            {
+                Some(DerivedInputScope {
+                    alias: "derived_limit",
+                    schema: input.schema().as_ref(),
+                })
             }
             LogicalPlan::Limit(limit) => {
                 Self::derived_input_scope(limit.input.as_ref(), select)
@@ -1479,6 +1488,15 @@ impl Unparser<'_> {
                     }
                 };
                 select.distinct(Some(select_distinct));
+                if is_distinct_over_limit(plan) {
+                    return self.derive_with_dialect_alias(
+                        "derived_limit",
+                        input,
+                        relation,
+                        false,
+                        vec![],
+                    );
+                }
                 self.select_to_sql_recursively(input, query, select, relation)
             }
             LogicalPlan::Join(join) => {

@@ -3658,6 +3658,92 @@ fn test_unparse_stacked_windows_without_projection() -> Result<()> {
 }
 
 #[test]
+fn test_unparse_distinct_over_limit() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let plan = table_scan(Some("x"), &schema, None)?
+        .limit(0, Some(2))?
+        .distinct()?
+        .build()?;
+
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT DISTINCT * FROM (SELECT * FROM x LIMIT 2)"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_sort_over_distinct_over_limit() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let plan = table_scan(Some("x"), &schema, None)?
+        .sort(vec![col("x.a").sort(false, true)])?
+        .limit(0, Some(2))?
+        .distinct()?
+        .sort(vec![col("x.a").sort(true, true)])?
+        .build()?;
+
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT DISTINCT * FROM (SELECT * FROM x ORDER BY x.a DESC NULLS FIRST LIMIT 2) ORDER BY a ASC NULLS FIRST"
+    );
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    assert_snapshot!(
+        unparser.plan_to_sql(&plan)?,
+        @r#"SELECT DISTINCT * FROM (SELECT * FROM "x" ORDER BY "x"."a" DESC NULLS FIRST LIMIT 2) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST"#
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_sort_over_distinct_over_limit_with_aggregate() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let plan = table_scan(Some("x"), &schema, None)?
+        .aggregate(vec![col("x.a")], vec![max(col("x.a")).alias("m")])?
+        .limit(0, Some(2))?
+        .distinct()?
+        .sort(vec![col("m").sort(true, true)])?
+        .build()?;
+
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT DISTINCT * FROM (SELECT max(x.a) AS m, x.a FROM x GROUP BY x.a LIMIT 2) ORDER BY m ASC NULLS FIRST"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_filter_over_distinct_over_limit_with_window() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let window_expr = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        params: WindowFunctionParams {
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![col("a").sort(true, true)],
+            window_frame: WindowFrame::new(None),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }))
+    .alias("row_idx");
+    let plan = table_scan(Some("x"), &schema, None)?
+        .window(vec![window_expr])?
+        .limit(0, Some(2))?
+        .distinct()?
+        .filter(col("row_idx").gt(lit(1)))?
+        .build()?;
+
+    let dialect = SnowflakeDialect::new();
+    let sql = Unparser::new(&dialect).plan_to_sql(&plan)?.to_string();
+    assert_snapshot!(
+        sql,
+        @r#"SELECT DISTINCT * FROM (SELECT *, row_number() OVER (ORDER BY "x"."a" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "row_idx" FROM "x" LIMIT 2) WHERE ("row_idx" > 1)"#
+    );
+    Ok(())
+}
+
+#[test]
 fn test_unparse_window_over_distinct_without_projection() -> Result<()> {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int32, false),
