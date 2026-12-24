@@ -598,18 +598,24 @@ FROM (
 
 # Each dictionary value repeats 10 times within one group, with no sharing across
 # groups. Spilled chunks must still compact the dictionary so replay fits in 24M.
+# Also verify decoded group membership and value multiplicity, not just cardinality.
 statement ok
 SET datafusion.runtime.memory_limit = '24M'
 
-query II
-SELECT count(*), sum(n)
+query IIIII
+SELECT
+  count(*),
+  sum(cardinality(arr)),
+  count(*) FILTER (WHERE array_has(arr, concat(CAST(k + 32 AS VARCHAR), repeat('x', 1000)))),
+  count(*) FILTER (WHERE array_has(arr, concat(CAST((k + 1) % 32 + 32 AS VARCHAR), repeat('x', 1000)))),
+  sum(cardinality(arr) - cardinality(array_remove_all(arr, concat('33', repeat('x', 1000)))))
 FROM (
-  SELECT (v / 10) % 32 AS k, cardinality(array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)'))) AS n
+  SELECT (v / 10) % 32 AS k, array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)')) AS arr
   FROM generate_series(1, 500000) AS t(v)
   GROUP BY (v / 10) % 32
 )
 ----
-32 500000
+32 500000 32 0 10
 
 # Assert spill happened, the `spilled_bytes` metric must be in MB
 query TT
@@ -628,15 +634,20 @@ FROM (
 statement ok
 SET datafusion.execution.target_partitions = 2
 
-query II
-SELECT count(*), sum(n)
+query IIIII
+SELECT
+  count(*),
+  sum(cardinality(arr)),
+  count(*) FILTER (WHERE array_has(arr, concat(CAST(k + 32 AS VARCHAR), repeat('x', 1000)))),
+  count(*) FILTER (WHERE array_has(arr, concat(CAST((k + 1) % 32 + 32 AS VARCHAR), repeat('x', 1000)))),
+  sum(cardinality(arr) - cardinality(array_remove_all(arr, concat('33', repeat('x', 1000)))))
 FROM (
-  SELECT (v / 10) % 32 AS k, cardinality(array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)'))) AS n
+  SELECT (v / 10) % 32 AS k, array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)')) AS arr
   FROM generate_series(1, 500000) AS t(v)
   GROUP BY (v / 10) % 32
 )
 ----
-32 500000
+32 500000 32 0 10
 
 # Restore settings to slt runner defaults
 statement ok

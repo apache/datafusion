@@ -232,11 +232,8 @@ fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
         return 0;
     }
     // A zero-copy slice of a larger output shares buffers that its producer
-    // still reserves, so charge only the bytes its rows reference.
-    let sizes = crate::spill::spilled_row_sizes::SpilledRowSizes::new(batch);
-    let bytes = (0..batch.num_rows())
-        .map(|row| sizes.row(row))
-        .fold(0usize, usize::saturating_add);
+    // still reserves, so charge only the distinct bytes its rows reference.
+    let bytes = crate::spill::spilled_row_sizes::referenced_batch_memory_size(batch);
     if bytes > in_flight_bytes { bytes } else { 0 }
 }
 

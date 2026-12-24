@@ -1929,6 +1929,110 @@ mod tests {
         Ok(())
     }
 
+    /// 127 rows referencing 64 shared 256 KiB dictionary values hold ~16 MiB
+    /// of live payload. Live batch admission must count each distinct
+    /// dictionary value once (~16 MiB) rather than summing per-row spill
+    /// estimates (~32 MiB), so a 24 MiB pool admits the batch while preserving
+    /// zero-copy slice accounting.
+    #[tokio::test]
+    async fn final_hash_admits_shared_list_dictionary_state_batch_under_bounded_pool()
+    -> Result<()> {
+        use arrow::array::{DictionaryArray, ListArray};
+        use arrow::buffer::OffsetBuffer;
+        use datafusion_functions_aggregate::array_agg::array_agg_udaf;
+
+        let dict_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", dict_type.clone(), true),
+        ]));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".into())]);
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(array_agg_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("arr")
+                .build()?,
+        );
+        let empty = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            empty,
+            Arc::clone(&schema),
+        )?;
+        let state_schema = partial.schema();
+
+        let value_len = 256 * 1024;
+        let num_values = 64usize;
+        let num_rows = 127usize;
+        let dict_values: Vec<String> = (0..num_values)
+            .map(|i| format!("{i:04}{}", "x".repeat(value_len - 4)))
+            .collect();
+        let keys: Vec<i32> = (0..num_rows).map(|r| (r % num_values) as i32).collect();
+        let offsets: Vec<i32> = (0..=num_rows as i32).collect();
+        let dict = DictionaryArray::new(
+            Int32Array::from(keys),
+            Arc::new(StringArray::from(dict_values)),
+        );
+        let state_field = match state_schema.field(1).data_type() {
+            DataType::List(field) => Arc::clone(field),
+            other => unreachable!("expected List state type, got {other}"),
+        };
+        let list: ArrayRef = Arc::new(ListArray::new(
+            state_field,
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(dict),
+            None,
+        ));
+        let group_keys: ArrayRef =
+            Arc::new(Int64Array::from_iter_values(0..num_rows as i64));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&state_schema), vec![group_keys, list])?;
+
+        // Live admission charges ~16 MiB (64 distinct values), not ~32 MiB (127 rows).
+        let reserved = incoming_state_batch_reservation_bytes(&batch);
+        assert!(
+            reserved > 16 * 1024 * 1024 && reserved < 17 * 1024 * 1024,
+            "expected ~16 MiB admission charge, got {reserved} bytes"
+        );
+        // Zero-copy slice only charges the distinct values referenced by that slice.
+        let slice_reserved = incoming_state_batch_reservation_bytes(&batch.slice(0, 1));
+        assert!(
+            slice_reserved > value_len && slice_reserved < value_len + 4096,
+            "expected ~256 KiB slice admission charge, got {slice_reserved} bytes"
+        );
+
+        let input = TestMemoryExec::try_new_exec(
+            &[vec![batch]],
+            Arc::clone(&state_schema),
+            None,
+        )?;
+        let final_aggregate = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![aggregate],
+            vec![None],
+            input,
+            state_schema,
+        )?);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(24 * 1024 * 1024)))
+            .build_arc()?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new())
+                .with_runtime(runtime),
+        );
+        let output = collect(final_aggregate.execute(0, context)?).await?;
+        let total_rows: usize = output.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, num_rows);
+        Ok(())
+    }
+
     /// Spilling the table makes room for a state batch that did not fit next to it.
     #[tokio::test]
     async fn final_hash_spills_to_admit_large_state_batch() -> Result<()> {
