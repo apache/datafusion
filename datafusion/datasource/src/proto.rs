@@ -28,15 +28,16 @@ use object_store::ObjectMeta;
 use object_store::path::Path;
 
 use crate::file_groups::FileGroup;
-use crate::{FileRange, PartitionedFile};
+use crate::{FileExtensions, FileRange, PartitionedFile};
 
 impl TryFrom<&FileRange> for protobuf::FileRange {
     type Error = DataFusionError;
 
     fn try_from(range: &FileRange) -> Result<Self> {
+        let FileRange { start, end } = range;
         Ok(protobuf::FileRange {
-            start: range.start,
-            end: range.end,
+            start: *start,
+            end: *end,
         })
     }
 }
@@ -45,9 +46,10 @@ impl TryFrom<&protobuf::FileRange> for FileRange {
     type Error = DataFusionError;
 
     fn try_from(range: &protobuf::FileRange) -> Result<Self> {
+        let protobuf::FileRange { start, end } = range;
         Ok(FileRange {
-            start: range.start,
-            end: range.end,
+            start: *start,
+            end: *end,
         })
     }
 }
@@ -56,30 +58,46 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &PartitionedFile) -> Result<Self> {
-        let last_modified = file.object_meta.last_modified;
+        let PartitionedFile {
+            object_meta:
+                ObjectMeta {
+                    location,
+                    last_modified,
+                    size,
+                    e_tag: _,
+                    version: _,
+                },
+            partition_values,
+            range,
+            statistics,
+            // Not carried in `protobuf::PartitionedFile`.
+            ordering: _,
+            extensions: _,
+            metadata_size_hint,
+            table_reference: _,
+            arrow_schema,
+        } = file;
+
         let last_modified_ns = last_modified.timestamp_nanos_opt().ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "Invalid timestamp on PartitionedFile::ObjectMeta: {last_modified}"
             ))
         })? as u64;
         Ok(protobuf::PartitionedFile {
-            arrow_schema: file
-                .arrow_schema
+            arrow_schema: arrow_schema
                 .as_ref()
                 .map(|s| s.as_ref().try_into())
                 .transpose()?,
-            path: file.object_meta.location.as_ref().to_owned(),
-            size: file.object_meta.size,
+            path: location.as_ref().to_owned(),
+            size: *size,
             last_modified_ns,
-            partition_values: file
-                .partition_values
+            partition_values: partition_values
                 .iter()
                 .map(|v| v.try_into())
                 .collect::<Result<Vec<_>, _>>()?,
-            range: file.range.as_ref().map(TryInto::try_into).transpose()?,
-            statistics: file.statistics.as_ref().map(|s| s.as_ref().into()),
-            metadata_size_hint: file
-                .metadata_size_hint
+            range: range.as_ref().map(TryInto::try_into).transpose()?,
+            statistics: statistics.as_ref().map(|s| s.as_ref().into()),
+            metadata_size_hint: metadata_size_hint
                 .map(|hint| {
                     u64::try_from(hint).map_err(|_| {
                         internal_datafusion_err!(
@@ -96,45 +114,61 @@ impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &protobuf::PartitionedFile) -> Result<Self> {
-        let mut pf = PartitionedFile::new_from_meta(ObjectMeta {
-            location: Path::parse(file.path.as_str()).map_err(|e| {
-                internal_datafusion_err!("Invalid object_store path: {e}")
-            })?,
-            last_modified: Utc.timestamp_nanos(file.last_modified_ns as i64),
-            size: file.size,
-            e_tag: None,
-            version: None,
-        })
-        .with_partition_values(
-            file.partition_values
+        let protobuf::PartitionedFile {
+            path,
+            size,
+            last_modified_ns,
+            partition_values,
+            range,
+            statistics,
+            arrow_schema,
+            metadata_size_hint,
+        } = file;
+
+        Ok(PartitionedFile {
+            object_meta: ObjectMeta {
+                location: Path::parse(path.as_str()).map_err(|e| {
+                    internal_datafusion_err!("Invalid object_store path: {e}")
+                })?,
+                last_modified: Utc.timestamp_nanos(*last_modified_ns as i64),
+                size: *size,
+                e_tag: None,
+                version: None,
+            },
+            partition_values: partition_values
                 .iter()
                 .map(|v| v.try_into())
                 .collect::<Result<Vec<_>, _>>()?,
-        );
-        if let Some(proto_schema) = file.arrow_schema.as_ref() {
-            pf = pf.with_arrow_schema(Arc::new(
-                proto_schema.try_into().map_err(DataFusionError::from)?,
-            ));
-        }
-        if let Some(range) = file.range.as_ref() {
-            let range = FileRange::try_from(range)?;
-            pf = pf.with_range(range.start, range.end);
-        }
-        if let Some(proto_stats) = file.statistics.as_ref() {
+            range: range.as_ref().map(FileRange::try_from).transpose()?,
             // The wire format carries statistics for the full table schema (file + partition
-            // columns), so assign directly — `with_statistics` would append the partition
-            // column stats a second time.
-            pf.statistics = Some(Arc::new(proto_stats.try_into()?));
-        }
-        if let Some(hint) = file.metadata_size_hint {
-            let hint = usize::try_from(hint).map_err(|_| {
-                internal_datafusion_err!(
-                    "PartitionedFile::metadata_size_hint {hint} overflows usize"
-                )
-            })?;
-            pf = pf.with_metadata_size_hint(hint);
-        }
-        Ok(pf)
+            // columns), so assign directly rather than calling `with_statistics`, which would
+            // append the partition column stats a second time.
+            statistics: statistics
+                .as_ref()
+                .map(|proto_stats| proto_stats.try_into().map(Arc::new))
+                .transpose()?,
+            ordering: None,
+            extensions: FileExtensions::new(),
+            metadata_size_hint: metadata_size_hint
+                .map(|hint| {
+                    usize::try_from(hint).map_err(|_| {
+                        internal_datafusion_err!(
+                            "PartitionedFile::metadata_size_hint {hint} overflows usize"
+                        )
+                    })
+                })
+                .transpose()?,
+            table_reference: None,
+            arrow_schema: arrow_schema
+                .as_ref()
+                .map(|proto_schema| {
+                    proto_schema
+                        .try_into()
+                        .map(Arc::new)
+                        .map_err(DataFusionError::from)
+                })
+                .transpose()?,
+        })
     }
 }
 
