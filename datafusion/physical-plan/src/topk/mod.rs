@@ -5158,7 +5158,7 @@ mod tests {
     async fn sorted_pk_val(stream: SendableRecordBatchStream) -> Result<Vec<(i32, i32)>> {
         let mut rows = pk_val_rows(stream).await?;
         assert!(
-            rows.windows(2).all(|w| w[0] <= w[1]),
+            rows.array_windows().all(|[a, b]| a <= b),
             "emitted rows are not in (pk, val) order: {rows:?}"
         );
         rows.sort_unstable();

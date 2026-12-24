@@ -1438,13 +1438,7 @@ enum RequestDetails {
 }
 
 fn display_range(range: &Range<u64>) -> impl Display + '_ {
-    struct Wrapper<'a>(&'a Range<u64>);
-    impl Display for Wrapper<'_> {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            write!(f, "{}-{}", self.0.start, self.0.end)
-        }
-    }
-    Wrapper(range)
+    fmt::from_fn(move |f| write!(f, "{}-{}", range.start, range.end))
 }
 impl Display for RequestDetails {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {

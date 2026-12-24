@@ -11,7 +11,7 @@ use std::future::Future;
 use std::iter::once;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::metrics::{
     self, BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
@@ -74,8 +74,8 @@ use datafusion_physical_expr::{
 };
 
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
+use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt, ready};
 use parking_lot::Mutex;
 
 /// Checks whether the schemas "left" and "right" and columns "on" represent a valid join.
@@ -1895,8 +1895,8 @@ where
     debug_assert!(
         input_indices
             .values()
-            .windows(2)
-            .all(|w| w[0].as_usize() <= w[1].as_usize()),
+            .array_windows()
+            .all(|[a, b]| a.as_usize() <= b.as_usize()),
         "get_anti_indices requires ascending input_indices"
     );
 
@@ -1947,8 +1947,8 @@ where
     debug_assert!(
         input_indices
             .values()
-            .windows(2)
-            .all(|w| w[0].as_usize() <= w[1].as_usize()),
+            .array_windows()
+            .all(|[a, b]| a.as_usize() <= b.as_usize()),
         "get_semi_indices requires ascending input_indices"
     );
 
