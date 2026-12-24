@@ -17,17 +17,41 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-use datafusion::physical_plan::proto::ExecutionPlanEncodeCtx;
+use datafusion::physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::Result;
-use datafusion_datasource::file_extension::FileExtension;
+use datafusion_datasource::file_extension::{FileExtension, FileExtensionFromProto};
 use datafusion_datasource_parquet::{
     ParquetAccessPlan, ParquetRowSelection, RowGroupAccess,
 };
 use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 use datafusion_proto::protobuf::{self, FileExtensionNode};
 use tempfile::TempDir;
+
+/// An extension of another crate.
+#[derive(Debug, PartialEq)]
+struct DeletedRows(Vec<u8>);
+
+impl FileExtension for DeletedRows {
+    fn try_to_proto(
+        &self,
+        _ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<FileExtensionNode>> {
+        Ok(Some(Self::custom_node(self.0.clone())))
+    }
+}
+
+impl FileExtensionFromProto for DeletedRows {
+    const NAME: &'static str = "test.DeletedRows";
+
+    fn try_from_proto(
+        payload: &[u8],
+        _ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn FileExtension>> {
+        Ok(Arc::new(Self(payload.to_vec())))
+    }
+}
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]))
@@ -112,6 +136,36 @@ async fn parquet_row_selection_selects_the_same_rows() -> Result<()> {
         assert_ids(file.clone().with_extension(extension), &[2, 3, 4]).await?;
     }
     Ok(())
+}
+
+#[test]
+fn registered_extension_round_trips() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.update_extension(DeletedRows::register_proto)?;
+    let file = PartitionedFile::new("t.parquet", 10)
+        .with_extension(first_row_group())
+        .with_extension(DeletedRows(vec![3, 7]));
+
+    let ctx = SessionContext::new_with_config(config);
+    let decoded = round_trip(parquet_scan(file), &ctx)?;
+    let extensions = &only_file(&decoded).extensions;
+    assert_eq!(extensions.len(), 2);
+    assert_eq!(extensions.get(), Some(&DeletedRows(vec![3, 7])));
+    assert_eq!(extensions.get(), Some(&first_row_group()));
+    Ok(())
+}
+
+#[test]
+fn unregistered_extension_is_a_decode_error() {
+    let file = PartitionedFile::new("t.parquet", 10).with_extension(DeletedRows(vec![3]));
+    let err = round_trip(parquet_scan(file), &SessionContext::new()).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains(
+            "No decoder is registered for the extension FileExtension 'test.DeletedRows'"
+        ),
+        "{message}"
+    );
 }
 
 #[test]
