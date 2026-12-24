@@ -715,25 +715,32 @@ See [#28408] for details.
 
 [#28408]: https://github.com/apache/datafusion/pull/28408
 
-### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+### `SessionStateBuilder` function getters return a `HashMap`
 
-`SessionStateBuilder::new_from_existing` now keeps every function registered under the
-same names as in the existing `SessionState`. Previously it registered the functions again
-in a random order, so a built-in function could replace one that had overridden it.
+`SessionStateBuilder::scalar_functions()`, `higher_order_functions()`,
+`aggregate_functions()` and `window_functions()` now return
+`&mut Option<HashMap<String, Arc<_>>>` instead of `&mut Option<Vec<Arc<_>>>` ([#28533]).
+The map has an entry for the name and for each alias of a function, so code that
+iterates over the values can see a function more than once. The `with_*_functions`
+setters still take a `Vec`.
 
-The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
-`window_functions()` no longer return the existing functions, only those added to the
-builder. Read the existing functions from the `SessionState` instead:
+To add a function, register it on the built `SessionState`, which also registers its
+aliases:
 
 ```rust,ignore
 // Before
 let mut builder = SessionStateBuilder::new_from_existing(state);
-let functions = builder.scalar_functions().clone().unwrap_or_default();
+builder.scalar_functions().get_or_insert_default().push(udf);
+let state = builder.build();
 
 // After
-let functions = state.scalar_functions().clone();
-let builder = SessionStateBuilder::new_from_existing(state);
+use datafusion::execution::FunctionRegistry;
+
+let mut state = SessionStateBuilder::new_from_existing(state).build();
+state.register_udf(udf)?;
 ```
+
+[#28533]: https://github.com/apache/datafusion/pull/28533
 
 ## Past Upgrade Guides
 
