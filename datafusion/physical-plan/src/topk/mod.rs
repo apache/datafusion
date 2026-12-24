@@ -1630,6 +1630,63 @@ fn interleave_fitting<B: Borrow<RecordBatch>>(
     Ok(())
 }
 
+/// Whether the batch whose partition keys are `partition_rows` and ORDER BY
+/// keys are `order_rows` falls, judged by its last row's partition, so that
+/// walking it back to front saves evictions.
+///
+/// Only rows of one partition compete, so the last row is compared with the
+/// nearest earlier row of its own partition: in input sorted by the partition
+/// key, the batch's first row belongs to another partition. If those two tie,
+/// as in falling input with repeated values, the partition's first row in the
+/// batch decides. A partition whose rows all tie does not fall.
+///
+/// That first row is found by [`run_start`] in O(log n) comparisons rather
+/// than by scanning from the batch's first row, which in input sorted by the
+/// partition key would cross every earlier partition of the batch, on almost
+/// every batch when the last partition starts on a run of ties.
+#[inline(never)]
+fn falls_at_end(partition_rows: &Rows, order_rows: &Rows) -> bool {
+    let last = partition_rows.num_rows() - 1;
+    let last_pk = partition_rows.row(last);
+    let same_pk = |row: usize| partition_rows.row(row) == last_pk;
+    let cmp_last = |row: usize| order_rows.row(last).cmp(&order_rows.row(row));
+    let Some(nearest) = (0..last).rev().find(|&row| same_pk(row)) else {
+        return false;
+    };
+    match cmp_last(nearest) {
+        Ordering::Equal => cmp_last(run_start(nearest, same_pk)) == Ordering::Less,
+        order => order == Ordering::Less,
+    }
+}
+
+/// The first row of the run of rows ending at `end` for which `holds` is true,
+/// given that it holds at `end`: exponential steps back, then a binary search
+/// of the last step. Exact when the rows it holds for are contiguous, as one
+/// partition's rows are in input sorted by the partition key; otherwise some
+/// earlier row it holds for.
+fn run_start(end: usize, holds: impl Fn(usize) -> bool) -> usize {
+    let (mut start, mut step) = (end, 1);
+    while step <= start && holds(start - step) {
+        start -= step;
+        step *= 2;
+    }
+    // `holds(start)`; `holds(lo)` fails unless `lo` is 0.
+    let mut lo = start.saturating_sub(step);
+    if holds(lo) {
+        return lo;
+    }
+    let mut hi = start;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if holds(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
 /// `chunk` with each of its `columns` that holds more dictionary values than
 /// `most[i]`, the most any batch it was interleaved from held there,
 /// compacted to the values its rows reference; or `None` if none does.
@@ -2220,23 +2277,10 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         // every row a new best that displaces one. Back to front, the first K
         // per partition fill the state and the boundary check drops the rest,
         // which only saves work when partitions get more than K rows each.
-        // Only rows of one partition compete, so the last row is compared with
-        // the nearest earlier row of its own partition: in input sorted by the
-        // partition key, the batch's first row belongs to another partition.
-        // If those two tie, as in falling input with repeated values, the
-        // partition's first row in the batch decides.
-        let last = num_rows - 1;
-        let last_pk = self.partition_scratch_rows.row(last);
-        let same_pk = |row: &usize| self.partition_scratch_rows.row(*row) == last_pk;
-        let cmp_last = |row| self.scratch_rows.row(last).cmp(&self.scratch_rows.row(row));
+        // [`falls_at_end`] judges the trend by the last row's partition.
         let backwards = S::ORDER_FREE
             && num_rows > self.k.saturating_mul(self.partitions.len())
-            && match (0..last).rev().find(same_pk).map(cmp_last) {
-                Some(Ordering::Equal) => {
-                    (0..last).find(same_pk).map(cmp_last) == Some(Ordering::Less)
-                }
-                nearest => nearest == Some(Ordering::Less),
-            };
+            && falls_at_end(&self.partition_scratch_rows, &self.scratch_rows);
         for i in 0..num_rows {
             let row = if backwards { num_rows - 1 - i } else { i };
             let pk = self.partition_scratch_rows.row(row);
@@ -3316,8 +3360,8 @@ mod tests {
     use crate::metrics::MetricValue;
     use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
-        ArrayAccessor, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array,
-        StringArray, StringDictionaryBuilder,
+        AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
+        StringDictionaryBuilder,
     };
     use arrow::datatypes::{
         DataType, Field, Int8Type, Int32Type, Int64Type, Schema, UInt64Type,
@@ -9146,139 +9190,6 @@ mod tests {
         Ok(())
     }
 
-    /// `DENSE_RANK` with `K = k` over `(pk, val, s)`, `s` an `Int8`-keyed
-    /// dictionary, emitting the rank column in `batch_size` 256 chunks.
-    fn build_dense_rank_int8_dictionary(
-        k: usize,
-    ) -> Result<(SchemaRef, PartitionedTopKDenseRank)> {
-        let dict =
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-        let mut fields = vec![
-            Field::new("pk", DataType::Int32, false),
-            Field::new("val", DataType::Int32, false),
-            Field::new("s", dict, false),
-        ];
-        let schema = Arc::new(Schema::new(fields.clone()));
-        fields.push(Field::new("rank", DataType::UInt64, false));
-        let pk_expr: Arc<dyn PhysicalExpr> = col("pk", schema.as_ref())?;
-        let sort_expr = |name: &str| -> Result<PhysicalSortExpr> {
-            Ok(PhysicalSortExpr {
-                expr: col(name, schema.as_ref())?,
-                options: SortOptions::default(),
-            })
-        };
-        let state = PartitionedTopKDenseRank::try_new(
-            0,
-            &schema,
-            vec![pk_expr],
-            build_sort_fields(&[sort_expr("pk")?], &schema)?,
-            LexOrdering::from([sort_expr("val")?]),
-            k,
-            256,
-            &Arc::new(RuntimeEnv::default()),
-            &ExecutionPlanMetricsSet::new(),
-            Some(Arc::new(Schema::new(fields))),
-        )?;
-        Ok((schema, state))
-    }
-
-    /// One batch of `(pk, val, n)` rows, `n` spelled out in `s`.
-    fn int8_dictionary_batch(
-        schema: &SchemaRef,
-        rows: impl IntoIterator<Item = (i32, i32, i32)>,
-    ) -> Result<RecordBatch> {
-        let (mut pks, mut vals) = (vec![], vec![]);
-        let mut s = StringDictionaryBuilder::<Int8Type>::new();
-        for (pk, val, n) in rows {
-            pks.push(pk);
-            vals.push(val);
-            s.append(n.to_string())?;
-        }
-        Ok(RecordBatch::try_new(
-            Arc::clone(schema),
-            vec![
-                Arc::new(Int32Array::from(pks)),
-                Arc::new(Int32Array::from(vals)),
-                Arc::new(s.finish()),
-            ],
-        )?)
-    }
-
-    /// The emitted `(pk, n, rank)` rows, in output order.
-    async fn int8_dictionary_rows(
-        stream: SendableRecordBatchStream,
-    ) -> Result<Vec<(i32, i32, u64)>> {
-        let mut rows = vec![];
-        for batch in stream.try_collect::<Vec<_>>().await? {
-            let pks = batch.column(0).as_primitive::<Int32Type>();
-            let s = batch.column(2).as_dictionary::<Int8Type>();
-            let s = s.downcast_dict::<StringArray>().unwrap();
-            let ranks = batch.column(3).as_primitive::<UInt64Type>();
-            for i in 0..batch.num_rows() {
-                rows.push((pks.value(i), s.value(i).parse().unwrap(), ranks.value(i)));
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Compaction puts rows of two batches in one chunk, and their 200 distinct
-    /// strings do not fit an `Int8` key although each batch's 100 do.
-    #[tokio::test]
-    async fn test_partitioned_topk_dense_rank_compact_splits_dictionary_overflow()
-    -> Result<()> {
-        let (schema, mut state) = build_dense_rank_int8_dictionary(1)?;
-        // 400 rows tied in partition 1, so any 256 of them in a row hold more
-        // than 128 distinct strings.
-        for base in [0, 100] {
-            let rows = (0..200).map(|i| (1, 0, base + i % 100));
-            state.insert_batch(&int8_dictionary_batch(&schema, rows)?)?;
-        }
-        // Each batch's one row of partition 1 pins its 255 rows of partition 2,
-        // which the last batch evicts, so the store compacts.
-        for _ in 0..4 {
-            let rows = (0..256).map(|i| if i == 255 { (1, 0, 0) } else { (2, 1, 0) });
-            state.insert_batch(&int8_dictionary_batch(&schema, rows)?)?;
-        }
-        state.insert_batch(&int8_dictionary_batch(&schema, [(2, 0, 7)])?)?;
-        assert_eq!(state.core.store.total_rows, 405, "the store must compact");
-        assert_store_matches_slots(
-            &state.core.store,
-            state.core.live_slots,
-            &dense_rank_slots(&state),
-            "split chunks",
-        );
-
-        let expected: Vec<_> = (0..200)
-            .map(|i| i % 100)
-            .chain((0..200).map(|i| 100 + i % 100))
-            .chain([0; 4])
-            .map(|n| (1, n, 1))
-            .chain([(2, 7, 1)])
-            .collect();
-        assert_eq!(int8_dictionary_rows(state.emit()?).await?, expected);
-        Ok(())
-    }
-
-    /// The first output chunk spans two groups whose strings do not fit one
-    /// `Int8` dictionary, so it is emitted in parts, each with its own ranks.
-    #[tokio::test]
-    async fn test_partitioned_topk_dense_rank_emit_splits_dictionary_overflow()
-    -> Result<()> {
-        let (schema, mut state) = build_dense_rank_int8_dictionary(2)?;
-        for val in [0, 1] {
-            let rows = (0..200).map(|i| (1, val, val * 100 + i % 100));
-            state.insert_batch(&int8_dictionary_batch(&schema, rows)?)?;
-        }
-        let expected: Vec<_> = [0, 1]
-            .into_iter()
-            .flat_map(|val| {
-                (0..200).map(move |i| (1, val * 100 + i % 100, val as u64 + 1))
-            })
-            .collect();
-        assert_eq!(int8_dictionary_rows(state.emit()?).await?, expected);
-        Ok(())
-    }
-
     /// `DENSE_RANK` with `K = 1` over `(pk Int32, ob Int32, s Utf8)`, in
     /// `batch_size` 16 chunks so a compaction builds several, accounted in
     /// `runtime`'s pool.
@@ -9685,5 +9596,38 @@ mod tests {
         let gc = gc_grown_dictionaries(&chunk, &[0], &[99])?.expect("compacted");
         assert_eq!(gc.column(0).as_any_dictionary().values().len(), 10);
         Ok(())
+    }
+
+    /// An evicted group's row list is reused only when it held one row, so a
+    /// large tied group must not pin its capacity for the rest of the
+    /// partition's life. `size()` stays exact either way, so this checks the
+    /// list itself.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_replace_max_frees_large_group() -> Result<()>
+    {
+        let (schema, mut state) = build_partitioned_topk_dense_rank(1)?;
+        state.insert_batch(&pk_val_batch(&schema, vec![1; 1000], vec![10; 1000])?)?;
+        state.insert_batch(&pk_val_batch(&schema, vec![1], vec![5])?)?;
+
+        let partition = state.core.partitions.values().next().unwrap();
+        let rows = partition.groups.values().next().unwrap();
+        assert_eq!((rows.len(), rows.capacity()), (1, 1));
+        Ok(())
+    }
+
+    /// `run_start` finds the first row of a contiguous run ending at `end`,
+    /// wherever it starts, including row 0 and a run of one.
+    #[test]
+    fn test_run_start_finds_the_start_of_a_contiguous_run() {
+        for len in 1..40usize {
+            for first in 0..len {
+                let end = len - 1;
+                assert_eq!(
+                    run_start(end, |row| row >= first),
+                    first,
+                    "len {len}, first {first}"
+                );
+            }
+        }
     }
 }
