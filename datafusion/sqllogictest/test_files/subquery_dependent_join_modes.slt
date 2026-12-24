@@ -93,11 +93,26 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d
 ----
 1
 
+# A subquery in `ORDER BY` that reads a column the select list leaves out.
+# The analyzer rule moves the subquery into the projection that the select
+# list makes, which reads `v.d` from its input. `ScalarSubqueryToJoin` then
+# decorrelates it. Expected rows from DuckDB.
+query I
+SELECT c FROM v ORDER BY (SELECT max(b) FROM u WHERE u.b = v.d) NULLS FIRST;
+----
+2
+1
+
 statement ok
 DROP TABLE v;
 
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
+
+# With the option off, the analyzer rejects a correlated scalar subquery in
+# `ORDER BY`, as it does on main.
+query error Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes
+SELECT a FROM t ORDER BY (SELECT max(b) FROM u WHERE u.b = t.a);
 
 statement ok
 DROP TABLE t;

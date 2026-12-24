@@ -9,6 +9,7 @@ mod from_subqueries;
 mod node;
 mod pull_up;
 mod push_down;
+mod sort;
 mod to_joins;
 
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::{OptimizerConfig, OptimizerRule};
 
 use from_subqueries::create_dependent_joins;
 use node::DependentJoin;
+pub(crate) use sort::MoveSubqueriesOutOfSort;
 use to_joins::remove_dependent_join;
 
 /// Decorrelates subqueries by replacing each with a [`DependentJoin`], then

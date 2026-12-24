@@ -1107,11 +1107,21 @@ statement ok
 CREATE TABLE t2(a INT, y INT) AS VALUES (1, 5), (2, 3);
 
 # correlated_scalar_subquery_in_order_by
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 2
 # 1
-query error Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
 SELECT a FROM t1 ORDER BY (SELECT max(y) FROM t2 WHERE t2.a = t1.a);
+----
+2
+1
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t1;
