@@ -14,6 +14,19 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `PhysicalExtensionCodec` is deprecated
+
+`PhysicalExtensionCodec`, `ComposedPhysicalExtensionCodec`,
+`DefaultPhysicalExtensionCodec`,
+`physical_plan_to_bytes_with_extension_codec`, and
+`physical_plan_from_bytes_with_extension_codec` are deprecated in favor of
+`ProtoDecoderRegistry` and the per-type traits (`ExtensionPlanFromProto`,
+`ExtensionExprFromProto`, `ExtensionDataSourceFromProto`,
+`ExtensionFileSourceFromProto`, `ExtensionDataSinkFromProto`, and
+`*UdfFromProto`). Existing codecs continue to work. Register extension decoders
+on `SessionConfig` via `config.update_extension(MyType::register_proto)?` and
+use `physical_plan_to_bytes` / `physical_plan_from_bytes` instead.
+
 ### Stateful function serialization moved to decoder registries
 
 A scalar, aggregate, window, or higher-order function with per-instance state

@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+#[expect(
+    deprecated,
+    reason = "FFI query planner integration tests exercise PhysicalExtensionCodec across FFI"
+)]
 mod tests {
     use std::sync::{Arc, OnceLock, Weak};
 

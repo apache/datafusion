@@ -308,6 +308,10 @@ mod file_scan_config_serde {
         )))
     }
 
+    #[expect(
+        deprecated,
+        reason = "FileScanSerdeHarness constructs DefaultPhysicalExtensionCodec for internal encoder/decoder adapters"
+    )]
     struct FileScanSerdeHarness {
         codec: DefaultPhysicalExtensionCodec,
         converter: DefaultPhysicalProtoConverter,
@@ -315,6 +319,10 @@ mod file_scan_config_serde {
     }
 
     impl FileScanSerdeHarness {
+        #[expect(
+            deprecated,
+            reason = "FileScanSerdeHarness constructs DefaultPhysicalExtensionCodec for internal encoder/decoder adapters"
+        )]
         fn new() -> Self {
             Self {
                 codec: DefaultPhysicalExtensionCodec {},
@@ -1167,6 +1175,10 @@ mod tests {
 #[derive(Clone)]
 pub struct PhysicalPlanDecodeContext<'a> {
     task_ctx: &'a TaskContext,
+    #[expect(
+        deprecated,
+        reason = "PhysicalPlanDecodeContext still carries a PhysicalExtensionCodec for backwards compatibility"
+    )]
     codec: &'a dyn PhysicalExtensionCodec,
     scalar_subquery_results: Option<ScalarSubqueryResults>,
     materialized_cte_buffers: Arc<DecodedMaterializedCteBuffers>,
@@ -1174,6 +1186,10 @@ pub struct PhysicalPlanDecodeContext<'a> {
 
 impl<'a> PhysicalPlanDecodeContext<'a> {
     /// Creates a new root decode context.
+    #[expect(
+        deprecated,
+        reason = "PhysicalPlanDecodeContext still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     pub fn new(task_ctx: &'a TaskContext, codec: &'a dyn PhysicalExtensionCodec) -> Self {
         Self {
             task_ctx,
@@ -1189,6 +1205,10 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
     }
 
     /// Returns the physical extension codec used for deserialization.
+    #[expect(
+        deprecated,
+        reason = "PhysicalPlanDecodeContext still exposes PhysicalExtensionCodec for backwards compatibility"
+    )]
     pub fn codec(&self) -> &'a dyn PhysicalExtensionCodec {
         self.codec
     }
@@ -1234,6 +1254,10 @@ impl AsExecutionPlan for protobuf::PhysicalPlanNode {
         })
     }
 
+    #[expect(
+        deprecated,
+        reason = "AsExecutionPlan still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn try_into_physical_plan(
         &self,
         ctx: &TaskContext,
@@ -1246,6 +1270,10 @@ impl AsExecutionPlan for protobuf::PhysicalPlanNode {
         )
     }
 
+    #[expect(
+        deprecated,
+        reason = "AsExecutionPlan still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn try_from_physical_plan(
         plan: Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
@@ -1310,6 +1338,10 @@ pub trait PhysicalPlanNodeExt: Sized {
     #[deprecated(
         note = "Use ExecutionPlan::try_to_proto or AsExecutionPlan::try_from_physical_plan instead"
     )]
+    #[expect(
+        deprecated,
+        reason = "Deprecated helper uses DefaultPhysicalExtensionCodec internally"
+    )]
     fn try_from_lazy_memory_exec(
         exec: &LazyMemoryExec,
     ) -> Result<Option<protobuf::PhysicalPlanNode>> {
@@ -1320,6 +1352,10 @@ pub trait PhysicalPlanNodeExt: Sized {
         exec.try_to_proto(&ExecutionPlanEncodeCtx::new(&encoder))
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalPlanNodeExt still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn try_into_physical_plan_with_converter(
         &self,
         ctx: &TaskContext,
@@ -1453,6 +1489,10 @@ pub trait PhysicalPlanNodeExt: Sized {
     }
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    #[expect(
+        deprecated,
+        reason = "PhysicalPlanNodeExt still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn try_from_physical_plan_with_converter(
         plan: Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
@@ -1551,6 +1591,10 @@ pub trait PhysicalPlanNodeExt: Sized {
             .map(|i| proto_converter.proto_to_execution_plan(i, ctx))
             .collect::<Result<_>>()?;
 
+        #[expect(
+            deprecated,
+            reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+        )]
         ctx.codec()
             .try_decode(
                 extension.node.as_slice(),
@@ -1586,6 +1630,10 @@ pub trait AsExecutionPlan: Debug + Send + Sync + Clone {
         B: BufMut,
         Self: Sized;
 
+    #[expect(
+        deprecated,
+        reason = "AsExecutionPlan still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn try_into_physical_plan(
         &self,
         ctx: &TaskContext,
@@ -1593,6 +1641,10 @@ pub trait AsExecutionPlan: Debug + Send + Sync + Clone {
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<Arc<dyn ExecutionPlan>>;
 
+    #[expect(
+        deprecated,
+        reason = "AsExecutionPlan still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn try_from_physical_plan(
         plan: Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
@@ -1601,6 +1653,10 @@ pub trait AsExecutionPlan: Debug + Send + Sync + Clone {
         Self: Sized;
 }
 
+#[deprecated(
+    since = "57.0.0",
+    note = "Use `ProtoDecoderRegistry` with per-type traits (`ExtensionPlanFromProto`, `ExtensionExprFromProto`, `ExtensionDataSourceFromProto`, `ExtensionFileSourceFromProto`, `ExtensionDataSinkFromProto`, and `*UdfFromProto`) instead"
+)]
 pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
     fn try_decode(
         &self,
@@ -1713,9 +1769,17 @@ pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
     }
 }
 
+#[deprecated(
+    since = "57.0.0",
+    note = "Use codec-free APIs such as `physical_plan_to_bytes` and `physical_plan_from_bytes` with `ProtoDecoderRegistry` instead"
+)]
 #[derive(Debug)]
 pub struct DefaultPhysicalExtensionCodec {}
 
+#[expect(
+    deprecated,
+    reason = "DefaultPhysicalExtensionCodec implements deprecated PhysicalExtensionCodec"
+)]
 impl PhysicalExtensionCodec for DefaultPhysicalExtensionCodec {
     fn try_decode(
         &self,
@@ -1758,6 +1822,10 @@ pub trait PhysicalProtoConverterExtension {
         proto.try_into_physical_plan_with_context(ctx, self)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn execution_plan_to_proto(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -1783,6 +1851,10 @@ pub trait PhysicalProtoConverterExtension {
         parse_physical_expr_with_converter(proto, input_schema, ctx, self)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn physical_expr_to_proto(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -1815,6 +1887,10 @@ impl PhysicalProtoConverterExtension for DefaultPhysicalProtoConverter {
         proto.try_into_physical_plan_with_context(ctx, self)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn execution_plan_to_proto(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -1843,6 +1919,10 @@ impl PhysicalProtoConverterExtension for DefaultPhysicalProtoConverter {
         parse_physical_expr_with_converter(proto, input_schema, ctx, self)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn physical_expr_to_proto(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -1869,6 +1949,10 @@ impl PhysicalProtoConverterExtension for DeduplicatingDeserializer {
         proto.try_into_physical_plan_with_context(ctx, self)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn execution_plan_to_proto(
         &self,
         _plan: &Arc<dyn ExecutionPlan>,
@@ -1915,6 +1999,10 @@ impl PhysicalProtoConverterExtension for DeduplicatingDeserializer {
         Ok(parsed)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn physical_expr_to_proto(
         &self,
         _expr: &Arc<dyn PhysicalExpr>,
@@ -1990,6 +2078,10 @@ impl PhysicalProtoConverterExtension for DeduplicatingProtoConverter {
         proto.try_into_physical_plan_with_context(ctx, &deserializer)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn execution_plan_to_proto(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -2018,6 +2110,10 @@ impl PhysicalProtoConverterExtension for DeduplicatingProtoConverter {
         deserializer.proto_to_physical_expr(proto, input_schema, ctx)
     }
 
+    #[expect(
+        deprecated,
+        reason = "PhysicalProtoConverterExtension still accepts a PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn physical_expr_to_proto(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -2029,11 +2125,23 @@ impl PhysicalProtoConverterExtension for DeduplicatingProtoConverter {
 
 /// A PhysicalExtensionCodec that tries one of multiple inner codecs
 /// until one works
+#[deprecated(
+    since = "57.0.0",
+    note = "Register per-type decoders in `ProtoDecoderRegistry` on `SessionConfig` instead of composing `PhysicalExtensionCodec`s"
+)]
 #[derive(Debug)]
 pub struct ComposedPhysicalExtensionCodec {
+    #[expect(
+        deprecated,
+        reason = "ComposedPhysicalExtensionCodec wraps deprecated PhysicalExtensionCodec"
+    )]
     codecs: Vec<Arc<dyn PhysicalExtensionCodec>>,
 }
 
+#[expect(
+    deprecated,
+    reason = "ComposedPhysicalExtensionCodec wraps deprecated PhysicalExtensionCodec"
+)]
 impl ComposedPhysicalExtensionCodec {
     // Position in this codecs list is important as it will be used for decoding.
     // If new codec is added it should go to last position.
@@ -2111,6 +2219,10 @@ impl ComposedPhysicalExtensionCodec {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "ComposedPhysicalExtensionCodec implements deprecated PhysicalExtensionCodec"
+)]
 impl PhysicalExtensionCodec for ComposedPhysicalExtensionCodec {
     fn try_decode(
         &self,
@@ -2186,6 +2298,10 @@ fn unregistered_extension_plan_context(
 /// `try_to_proto` hook (#22419). Routes child-plan and child-expr encoding back
 /// through the central converter so nested plans honor their own hooks.
 struct ConverterPlanEncoder<'a> {
+    #[expect(
+        deprecated,
+        reason = "Internal adapter still forwards deprecated PhysicalExtensionCodec for backwards compatibility"
+    )]
     codec: &'a dyn PhysicalExtensionCodec,
     proto_converter: &'a dyn PhysicalProtoConverterExtension,
 }
@@ -2296,6 +2412,10 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
     // Lookup-order policy, owned here so no plan re-derives it: an explicit
     // payload is decoded by the codec; otherwise resolve by name from the
     // registry, falling back to the codec with an empty buffer.
+    #[expect(
+        deprecated,
+        reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn decode_udf(&self, name: &str, payload: Option<&[u8]>) -> Result<Arc<ScalarUDF>> {
         match payload {
             Some(buf) => self.ctx.codec().try_decode_udf(name, buf),
@@ -2307,6 +2427,10 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
         }
     }
 
+    #[expect(
+        deprecated,
+        reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn decode_udaf(
         &self,
         name: &str,
@@ -2322,6 +2446,10 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
         }
     }
 
+    #[expect(
+        deprecated,
+        reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+    )]
     fn decode_udwf(&self, name: &str, payload: Option<&[u8]>) -> Result<Arc<WindowUDF>> {
         match payload {
             Some(buf) => self.ctx.codec().try_decode_udwf(name, buf),

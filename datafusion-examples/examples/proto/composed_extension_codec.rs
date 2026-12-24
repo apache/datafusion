@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+#![expect(
+    deprecated,
+    reason = "Demonstrates the deprecated ComposedPhysicalExtensionCodec and PhysicalExtensionCodec APIs"
+)]
+
 //! See `main.rs` for how to run it.
 //!
 //! This example demonstrates how to compose multiple PhysicalExtensionCodecs
