@@ -14,7 +14,9 @@ use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
 };
 use datafusion_datasource::file::{FileSource, decode_extension_file_source};
-use datafusion_datasource::file_extension::FileExtension;
+use datafusion_datasource::file_extension::{
+    FileExtension, decode_custom_file_extension,
+};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
 use datafusion_datasource::source::{
@@ -2352,7 +2354,8 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
         &self,
         node: &protobuf::FileExtensionNode,
     ) -> Result<Box<dyn Any>> {
-        decode_file_extension(node).map(|extension| Box::new(extension) as _)
+        decode_file_extension(node, &ExecutionPlanDecodeCtx::new(self))
+            .map(|extension| Box::new(extension) as _)
     }
 }
 
@@ -2365,6 +2368,7 @@ fn required<'a, T>(field: Option<&'a T>, message: &str, name: &str) -> Result<&'
 
 fn decode_file_extension(
     node: &protobuf::FileExtensionNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
 ) -> Result<Arc<dyn FileExtension>> {
     match required(
         node.extension_type.as_ref(),
@@ -2385,7 +2389,25 @@ fn decode_file_extension(
             not_impl_err!("Decoding a Parquet file extension needs the `parquet` feature")
         }
         FileExtensionType::Custom(ext) => {
-            not_impl_err!("Cannot decode the file extension '{}'", ext.name)
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            registry
+                .as_deref()
+                .and_then(|registry| {
+                    decode_custom_file_extension(registry, &ext.name, &ext.payload, ctx)
+                })
+                .unwrap_or_else(|| {
+                    Err(unregistered_extension_err(
+                        "FileExtension",
+                        &ext.name,
+                        registry
+                            .iter()
+                            .flat_map(|r| r.names::<dyn FileExtension>())
+                            .collect(),
+                    ))
+                })
         }
     }
 }

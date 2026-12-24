@@ -15,6 +15,12 @@ use datafusion_common::extensions::IdHasher;
 #[cfg(feature = "proto")]
 use datafusion_common::{Result, not_impl_err};
 
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::FileExtensionFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_custom_file_extension;
+
 /// Data that a caller attaches to a file with
 /// [`PartitionedFile::with_extension`](crate::PartitionedFile::with_extension),
 /// for the reader of that file.
@@ -37,6 +43,9 @@ use datafusion_common::{Result, not_impl_err};
 #[expect(private_bounds)]
 pub trait FileExtension: private::TypeName + Any + Send + Sync {
     /// Serialize this extension.
+    ///
+    /// A type that DataFusion does not define returns
+    /// [`FileExtensionFromProto::custom_node`].
     ///
     /// * `Ok(Some(node))`: the decoded scan has this extension.
     /// * `Ok(None)`: the decoded scan does not have this extension. Return it only
