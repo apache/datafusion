@@ -2581,6 +2581,87 @@ pub struct PartitionedFile {
     pub arrow_schema: ::core::option::Option<super::datafusion_common::Schema>,
     #[prost(uint64, optional, tag = "8")]
     pub metadata_size_hint: ::core::option::Option<u64>,
+    #[prost(message, repeated, tag = "9")]
+    pub extensions: ::prost::alloc::vec::Vec<FileExtensionNode>,
+}
+/// An entry of `PartitionedFile::extensions`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FileExtensionNode {
+    #[prost(oneof = "file_extension_node::ExtensionType", tags = "1, 2, 15")]
+    pub extension_type: ::core::option::Option<file_extension_node::ExtensionType>,
+}
+/// Nested message and enum types in `FileExtensionNode`.
+pub mod file_extension_node {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum ExtensionType {
+        #[prost(message, tag = "1")]
+        ParquetAccessPlan(super::ParquetAccessPlanNode),
+        #[prost(message, tag = "2")]
+        ParquetRowSelection(super::ParquetRowSelectionNode),
+        #[prost(message, tag = "15")]
+        Custom(super::CustomFileExtensionNode),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CustomFileExtensionNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ParquetAccessPlanNode {
+    #[prost(message, repeated, tag = "1")]
+    pub row_groups: ::prost::alloc::vec::Vec<ParquetRowGroupAccessNode>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowGroupAccessNode {
+    #[prost(bool, tag = "4")]
+    pub fully_matched: bool,
+    #[prost(oneof = "parquet_row_group_access_node::Access", tags = "1, 2, 3")]
+    pub access: ::core::option::Option<parquet_row_group_access_node::Access>,
+}
+/// Nested message and enum types in `ParquetRowGroupAccessNode`.
+pub mod parquet_row_group_access_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Access {
+        #[prost(message, tag = "1")]
+        Skip(super::super::datafusion_common::EmptyMessage),
+        #[prost(message, tag = "2")]
+        Scan(super::super::datafusion_common::EmptyMessage),
+        #[prost(message, tag = "3")]
+        Selection(super::ParquetRowSelectionNode),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowSelectionNode {
+    #[prost(oneof = "parquet_row_selection_node::Selection", tags = "1, 2")]
+    pub selection: ::core::option::Option<parquet_row_selection_node::Selection>,
+}
+/// Nested message and enum types in `ParquetRowSelectionNode`.
+pub mod parquet_row_selection_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Selection {
+        #[prost(message, tag = "1")]
+        Runs(super::ParquetRowRuns),
+        #[prost(message, tag = "2")]
+        Mask(super::ParquetRowMask),
+    }
+}
+/// Lengths of alternating runs of skipped and selected rows. The first run is
+/// skipped rows, so it is 0 when the selection starts with a selected row.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowRuns {
+    #[prost(uint64, repeated, tag = "1")]
+    pub lengths: ::prost::alloc::vec::Vec<u64>,
+}
+/// One bit per row, least significant bit first. A set bit selects the row.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowMask {
+    #[prost(uint64, tag = "1")]
+    pub row_count: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub bits: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FileRange {

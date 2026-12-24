@@ -113,6 +113,7 @@ fn encode_without_extensions(
                 })
             })
             .transpose()?,
+        extensions: vec![],
     })
 }
 
@@ -136,6 +137,7 @@ fn decode_without_extensions(
         statistics,
         arrow_schema,
         metadata_size_hint,
+        extensions: _,
     } = file;
 
     Ok(PartitionedFile {
