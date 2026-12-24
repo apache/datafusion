@@ -107,8 +107,11 @@ pub fn try_cast_literal_to_type(
 /// [`CastPredicatePreimage::Exact`] where moving the cast preserves comparison
 /// semantics subject to the documented family-level overflow exceptions, and a
 /// [`CastPredicatePreimage::Range`] for many-to-one casts with known preimages
-/// (timestamp precision narrowing) or for non-aligned timestamp widening and
-/// date-to-timestamp literals.
+/// (timestamp precision narrowing and decimal-to-integer truncation) or for
+/// non-aligned timestamp widening and date-to-timestamp literals. A
+/// decimal-to-signed-integer range is only returned when the full source domain
+/// fits the target integer type, so `CAST` and `TRY_CAST` keep their overflow
+/// behavior otherwise.
 pub fn cast_predicate_preimage(
     source_type: &DataType,
     target_type: &DataType,
@@ -119,6 +122,22 @@ pub fn cast_predicate_preimage(
         PreimageOutcome::NotApplicable => {}
         PreimageOutcome::NoRewrite => return Ok(None),
         PreimageOutcome::Preimage(preimage) => return Ok(Some(preimage)),
+    }
+
+    // A declined decimal-to-integer range must keep the cast instead of falling
+    // through to an exact rewrite that would drop truncation buckets.
+    if signed_integer_type_bounds(target_type).is_some()
+        && matches!(
+            unwrap_dictionary_type(source_type),
+            DataType::Decimal128(_, _)
+        )
+    {
+        return Ok(decimal_to_integer_range_preimage(
+            source_type,
+            target_type,
+            lit_value,
+        )
+        .map(CastPredicatePreimage::Range));
     }
 
     if let Some(value) =
@@ -232,6 +251,88 @@ fn wrap_dictionary_scalar(source_type: &DataType, scalar: ScalarValue) -> Scalar
         }
         _ => scalar,
     }
+}
+
+/// Casting `DECIMAL(5, 2)` to `INT` truncates toward zero:
+/// ` 1 → [ 1.00,  2.00)`, ` 0 → [-0.99,  1.00)`, and
+/// `-1 → [-1.99, -0.99)`.
+///
+/// The entire source domain must fit after truncation, or the rewrite could
+/// hide CAST errors or TRY_CAST nulls.
+fn decimal_to_integer_range_preimage(
+    source_type: &DataType,
+    target_type: &DataType,
+    lit_value: &ScalarValue,
+) -> Option<Interval> {
+    let DataType::Decimal128(precision, scale) = unwrap_dictionary_type(source_type)
+    else {
+        return None;
+    };
+    if *scale <= 0 {
+        return None;
+    }
+
+    let (target_min, target_max) = signed_integer_type_bounds(target_type)?;
+    let literal = match lit_value {
+        ScalarValue::Dictionary(_, inner) => inner.as_ref(),
+        other => other,
+    };
+    let target_value = integer_literal_value(literal)?;
+    if target_value < target_min || target_value > target_max {
+        return None;
+    }
+
+    let bucket_width = 10_i128.checked_pow(u32::try_from(*scale).ok()?)?;
+    let (min, max) = decimal128_value_bounds(*precision)?;
+    if min.checked_div(bucket_width)? < target_min
+        || max.checked_div(bucket_width)? > target_max
+    {
+        return None;
+    }
+
+    let (lower, upper) = trunc_toward_zero_bucket(target_value, bucket_width)?;
+    if lower < min || upper > max {
+        return None;
+    }
+
+    let bound = |value: i128| {
+        wrap_dictionary_scalar(
+            source_type,
+            ScalarValue::Decimal128(Some(value), *precision, *scale),
+        )
+    };
+    Interval::try_new(bound(lower), bound(upper)).ok()
+}
+
+fn signed_integer_type_bounds(int_type: &DataType) -> Option<(i128, i128)> {
+    let bounds: (i128, i128) = match int_type {
+        DataType::Int8 => (i8::MIN.into(), i8::MAX.into()),
+        DataType::Int16 => (i16::MIN.into(), i16::MAX.into()),
+        DataType::Int32 => (i32::MIN.into(), i32::MAX.into()),
+        DataType::Int64 => (i64::MIN.into(), i64::MAX.into()),
+        _ => return None,
+    };
+    Some(bounds)
+}
+
+fn integer_literal_value(lit_value: &ScalarValue) -> Option<i128> {
+    match lit_value {
+        ScalarValue::Int8(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::Int16(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::Int32(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::Int64(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt8(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt16(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt32(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt64(Some(value)) => Some(i128::from(*value)),
+        _ => None,
+    }
+}
+
+fn decimal128_value_bounds(precision: u8) -> Option<(i128, i128)> {
+    let min = *MIN_DECIMAL128_FOR_EACH_PRECISION.get(precision as usize)?;
+    let max = *MAX_DECIMAL128_FOR_EACH_PRECISION.get(precision as usize)?;
+    Some((min, max))
 }
 
 /// Returns `true` when casting `source_type` to `target_type` is exact and
@@ -514,7 +615,7 @@ fn date64_to_timestamp_preimage(
         }
         (TimeUnit::Second, ScalarValue::TimestampSecond(Some(value), _)) => {
             let (lower, upper) =
-                trunc_toward_zero_bucket(*value, i128::from(MILLISECONDS))?;
+                trunc_toward_zero_bucket(i128::from(*value), i128::from(MILLISECONDS))?;
             let lower = bound(Some(i64::try_from(lower).ok()?));
             let upper = bound(Some(i64::try_from(upper).ok()?));
             Interval::try_new(lower, upper)
@@ -595,7 +696,7 @@ fn timestamp_preimage(
     // same-unit cast maps the literal from one source value when it is aligned and
     // from none otherwise.
     let (lower, upper) = if source_scale > target_scale {
-        trunc_toward_zero_bucket(literal_value, source_scale / target_scale)?
+        trunc_toward_zero_bucket(i128::from(literal_value), source_scale / target_scale)?
     } else {
         let ratio = target_scale / source_scale;
         let literal_value = i128::from(literal_value);
@@ -632,10 +733,10 @@ fn timestamp_preimage(
 /// Returns the half-open source-domain bucket `[lower, upper)` that truncates
 /// toward zero to `value` when divided by `bucket_width`.
 ///
-/// Timestamp precision narrowing follows integer truncation toward zero rather
-/// than mathematical floor. For example, when `bucket_width = 1_000_000`, both
-/// `999_999` and `-999_999` truncate to `0`, while `-1_000_000` truncates to
-/// `-1`.
+/// Timestamp precision narrowing and decimal-to-integer casts both follow
+/// integer truncation toward zero rather than mathematical floor. For example,
+/// when `bucket_width = 1_000_000`, both `999_999` and `-999_999` truncate to
+/// `0`, while `-1_000_000` truncates to `-1`.
 ///
 /// This makes the inverse bucket depend on the sign of `value`:
 ///
@@ -646,8 +747,7 @@ fn timestamp_preimage(
 ///
 /// The arithmetic uses `checked_*` operations and returns `None` if an
 /// intermediate bound cannot be represented as `i128`.
-fn trunc_toward_zero_bucket(value: i64, bucket_width: i128) -> Option<(i128, i128)> {
-    let value = value as i128;
+fn trunc_toward_zero_bucket(value: i128, bucket_width: i128) -> Option<(i128, i128)> {
     match value.cmp(&0) {
         Ordering::Greater => {
             let lower = value.checked_mul(bucket_width)?;
@@ -2987,11 +3087,12 @@ mod tests {
             &ScalarValue::Int64(Some(10)),
         );
         // decimal → int
-        assert_preimage_none(
+        assert_decimal_to_integer_range(
             &DataType::Decimal128(18, 2),
             &DataType::Int64,
             Operator::Eq,
             &ScalarValue::Int64(Some(123)),
+            (12_300, 12_400),
         );
         // decimal scale narrowing
         assert_preimage_none(
@@ -3166,7 +3267,7 @@ mod tests {
         }
 
         // The scale-only rule still rejects reduced or negative target scales,
-        // nonaligned literals, decimal → integer and a Decimal256 target.
+        // nonaligned literals and a Decimal256 target.
         assert_preimage_none(
             &DataType::Decimal128(38, 1),
             &DataType::Decimal128(38, 0),
@@ -3208,11 +3309,12 @@ mod tests {
                 &literal,
             );
         }
-        assert_preimage_none(
+        assert_decimal_to_integer_range(
             &DataType::Decimal128(18, 2),
             &DataType::Int64,
             Operator::Eq,
             &ScalarValue::Int64(Some(123)),
+            (12_300, 12_400),
         );
         assert_preimage_none(
             &DataType::Decimal256(76, 1),
@@ -3481,6 +3583,215 @@ mod tests {
         );
     }
 
+    // ── Decimal → signed integer range preimages ───────────────────────
+
+    #[test]
+    fn test_decimal_to_integer_range_bucket_bounds() {
+        let source_type = DataType::Decimal128(15, 2);
+        let target_type = DataType::Int64;
+        for (literal, expected) in [
+            (173665, (17_366_500, 17_366_600)),
+            (0, (-99, 100)),
+            (-173665, (-17_366_599, -17_366_499)),
+        ] {
+            assert_decimal_to_integer_range(
+                &source_type,
+                &target_type,
+                Operator::Eq,
+                &ScalarValue::Int64(Some(literal)),
+                expected,
+            );
+        }
+
+        assert_eq!(
+            exact_preimage_cast(
+                &source_type,
+                &target_type,
+                &ScalarValue::Int64(Some(173665))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_decimal_to_integer_range_full_domain_gate() {
+        let literal = |target_type: &DataType| match target_type {
+            DataType::Int8 => ScalarValue::Int8(Some(0)),
+            DataType::Int16 => ScalarValue::Int16(Some(0)),
+            DataType::Int32 => ScalarValue::Int32(Some(0)),
+            DataType::Int64 => ScalarValue::Int64(Some(0)),
+            other => panic!("unexpected target type {other:?}"),
+        };
+        // The truncated source domain is 10^(p - s) - 1 in magnitude, so the
+        // gate admits only the pairs whose full domain fits the target.
+        for (source_type, target_type, rewritten) in [
+            (DataType::Decimal128(4, 2), DataType::Int8, true),
+            (DataType::Decimal128(5, 2), DataType::Int8, false),
+            (DataType::Decimal128(6, 2), DataType::Int16, true),
+            (DataType::Decimal128(7, 2), DataType::Int16, false),
+            (DataType::Decimal128(11, 2), DataType::Int32, true),
+            (DataType::Decimal128(12, 2), DataType::Int32, false),
+            (DataType::Decimal128(20, 2), DataType::Int64, true),
+            (DataType::Decimal128(21, 2), DataType::Int64, false),
+            (DataType::Decimal128(38, 20), DataType::Int64, true),
+            (DataType::Decimal128(38, 19), DataType::Int64, false),
+        ] {
+            let lit_value = literal(&target_type);
+            if rewritten {
+                let (_, scale) = decimal_precision_scale(&source_type);
+                let bucket_width = 10_i128.pow(u32::try_from(scale).unwrap());
+                assert_decimal_to_integer_range(
+                    &source_type,
+                    &target_type,
+                    Operator::Eq,
+                    &lit_value,
+                    (1 - bucket_width, bucket_width),
+                );
+            } else {
+                assert_preimage_none(
+                    &source_type,
+                    &target_type,
+                    Operator::Eq,
+                    &lit_value,
+                );
+                assert_eq!(
+                    exact_preimage_cast(&source_type, &target_type, &lit_value),
+                    None,
+                    "declined {source_type:?} -> {target_type:?} must not fall back"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_decimal_to_integer_range_rejects_unrepresentable_and_out_of_scope() {
+        // Literal range, source decimal precision, and half-open bucket bounds
+        // are checked rather than clamped: the largest Decimal128(20, 2)
+        // integer has an upper bound of 10^20, one past the raw maximum.
+        for (source_type, target_type, lit_value) in [
+            (
+                DataType::Decimal128(4, 2),
+                DataType::Int8,
+                ScalarValue::Int64(Some(300)),
+            ),
+            (
+                DataType::Decimal128(5, 2),
+                DataType::Int64,
+                ScalarValue::Int64(Some(99999)),
+            ),
+            (
+                DataType::Decimal128(38, 38),
+                DataType::Int8,
+                ScalarValue::Int8(Some(0)),
+            ),
+            (
+                DataType::Decimal128(20, 2),
+                DataType::Int64,
+                ScalarValue::Int64(Some(999_999_999_999_999_999)),
+            ),
+        ] {
+            assert_preimage_none(&source_type, &target_type, Operator::Eq, &lit_value);
+        }
+        assert_decimal_to_integer_range(
+            &DataType::Decimal128(20, 2),
+            &DataType::Int64,
+            Operator::Eq,
+            &ScalarValue::Int64(Some(999_999_999_999_999_998)),
+            (99_999_999_999_999_999_800, 99_999_999_999_999_999_900),
+        );
+        // Extreme Int64 literals overflow the checked bucket arithmetic for
+        // Decimal128(38, 20) and exceed the domain for Decimal128(20, 2).
+        for extreme in [i64::MIN, i64::MAX] {
+            for source_type in [DataType::Decimal128(20, 2), DataType::Decimal128(38, 20)]
+            {
+                assert_preimage_none(
+                    &source_type,
+                    &DataType::Int64,
+                    Operator::Eq,
+                    &ScalarValue::Int64(Some(extreme)),
+                );
+            }
+        }
+
+        for literal in [
+            ScalarValue::Int64(None),
+            ScalarValue::Decimal128(Some(12300), 15, 2),
+            ScalarValue::Float64(Some(5.0)),
+            ScalarValue::Utf8(Some("5".to_string())),
+        ] {
+            assert_preimage_none(
+                &DataType::Decimal128(15, 2),
+                &DataType::Int64,
+                Operator::Eq,
+                &literal,
+            );
+        }
+        for scale in [0_i8, -2] {
+            assert_preimage_none(
+                &DataType::Decimal128(15, scale),
+                &DataType::Int64,
+                Operator::Eq,
+                &ScalarValue::Int64(Some(173665)),
+            );
+        }
+        for source_type in [
+            DataType::Decimal32(9, 2),
+            DataType::Decimal64(18, 2),
+            DataType::Decimal256(76, 2),
+        ] {
+            assert_preimage_none(
+                &source_type,
+                &DataType::Int64,
+                Operator::Eq,
+                &ScalarValue::Int64(Some(173665)),
+            );
+        }
+        for target_type in [
+            DataType::UInt64,
+            DataType::UInt8,
+            DataType::Float64,
+            DataType::Utf8,
+        ] {
+            assert_preimage_none(
+                &DataType::Decimal128(15, 2),
+                &target_type,
+                Operator::Eq,
+                &ScalarValue::Int64(Some(173665)),
+            );
+        }
+    }
+
+    #[test]
+    fn test_decimal_to_integer_range_dictionary_source() {
+        let source_type = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Decimal128(15, 2)),
+        );
+        let bound = |value: i128| {
+            ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Decimal128(Some(value), 15, 2)),
+            )
+        };
+        let literal = ScalarValue::Int64(Some(173665));
+        let dict_literal =
+            ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(literal.clone()));
+        let expected = Some(CastPredicatePreimage::Range(
+            Interval::try_new(bound(17_366_500), bound(17_366_600)).unwrap(),
+        ));
+        for literal in [&literal, &dict_literal] {
+            let result = cast_predicate_preimage(
+                &source_type,
+                &DataType::Int64,
+                Operator::Eq,
+                literal,
+            )
+            .unwrap();
+            assert_preimage_data_type(result.as_ref(), &source_type);
+            assert_eq!(result, expected);
+        }
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────
 
     fn assert_preimage_exact(
@@ -3513,6 +3824,31 @@ mod tests {
         assert_eq!(
             result, None,
             "expected None preimage for {source_type:?} → {target_type:?} {op:?} {lit_value:?}"
+        );
+    }
+
+    fn assert_decimal_to_integer_range(
+        source_type: &DataType,
+        target_type: &DataType,
+        op: Operator,
+        lit_value: &ScalarValue,
+        expected: (i128, i128),
+    ) {
+        let (precision, scale) = decimal_precision_scale(source_type);
+        let (lower, upper) = expected;
+        let result =
+            cast_predicate_preimage(source_type, target_type, op, lit_value).unwrap();
+        assert_preimage_data_type(result.as_ref(), source_type);
+        assert_eq!(
+            result,
+            Some(CastPredicatePreimage::Range(
+                Interval::try_new(
+                    ScalarValue::Decimal128(Some(lower), precision, scale),
+                    ScalarValue::Decimal128(Some(upper), precision, scale),
+                )
+                .unwrap()
+            )),
+            "expected decimal bucket [{lower}, {upper}) for {source_type:?} → {target_type:?} {op:?} {lit_value:?}"
         );
     }
 
