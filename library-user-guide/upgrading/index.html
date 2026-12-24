@@ -1090,6 +1090,32 @@ builder. Read the existing functions from the <code class="docutils literal notr
 </pre></div>
 </div>
 </section>
+<section id="partitionedfile-extensions-implement-fileextension">
+<h3><code class="docutils literal notranslate"><span class="pre">PartitionedFile</span></code> extensions implement <code class="docutils literal notranslate"><span class="pre">FileExtension</span></code><a class="headerlink" href="#partitionedfile-extensions-implement-fileextension" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">PartitionedFile::with_extension</span></code> and <code class="docutils literal notranslate"><span class="pre">PartitionedFile::extension</span></code> accept only
+types that implement the new <code class="docutils literal notranslate"><span class="pre">FileExtension</span></code> trait. <code class="docutils literal notranslate"><span class="pre">FileExtensions</span></code> is no longer
+an alias of <code class="docutils literal notranslate"><span class="pre">datafusion_common::extensions::Extensions</span></code>. Implement the trait for
+the types that you attach, and wrap a type from another crate:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">file</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">file</span><span class="p">.</span><span class="n">with_extension</span><span class="p">(</span><span class="nb">String</span><span class="p">::</span><span class="n">from</span><span class="p">(</span><span class="s">&quot;my metadata&quot;</span><span class="p">));</span>
+
+<span class="c1">// After</span>
+<span class="k">struct</span><span class="w"> </span><span class="nc">MyMetadata</span><span class="p">(</span><span class="nb">String</span><span class="p">);</span>
+<span class="k">impl</span><span class="w"> </span><span class="n">FileExtension</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="n">MyMetadata</span><span class="w"> </span><span class="p">{}</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">file</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">file</span><span class="p">.</span><span class="n">with_extension</span><span class="p">(</span><span class="n">MyMetadata</span><span class="p">(</span><span class="s">&quot;my metadata&quot;</span><span class="p">.</span><span class="n">into</span><span class="p">()));</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">datafusion-proto</span></code> now serializes <code class="docutils literal notranslate"><span class="pre">ParquetAccessPlan</span></code> and <code class="docutils literal notranslate"><span class="pre">ParquetRowSelection</span></code>.
+Any other extension is an error unless it implements <code class="docutils literal notranslate"><span class="pre">FileExtension::try_to_proto</span></code>:</p>
+<ul class="simple">
+<li><p>To send the extension, also implement <code class="docutils literal notranslate"><span class="pre">FileExtensionFromProto</span></code>, and register the
+type on the session that decodes the plan.</p></li>
+<li><p>To leave it out, return <code class="docutils literal notranslate"><span class="pre">Ok(None)</span></code>. Do this only if the scan returns the same rows
+without the extension, for example because it is a cache.</p></li>
+</ul>
+<p>See <a class="reference external" href="https://github.com/apache/datafusion/issues/28615">#28615</a> for details.</p>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1191,6 +1217,7 @@ builder. Read the existing functions from the <code class="docutils literal notr
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#decimal-avg-rounds-instead-of-truncating">Decimal <code class="docutils literal notranslate"><span class="pre">avg</span></code> rounds instead of truncating</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#ffi-scalarudf-passes-scalar-arguments-as-scalars"><code class="docutils literal notranslate"><span class="pre">FFI_ScalarUDF</span></code> passes scalar arguments as scalars</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sessionstatebuilder-new-from-existing-keeps-the-existing-function-registries"><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::new_from_existing</span></code> keeps the existing function registries</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitionedfile-extensions-implement-fileextension"><code class="docutils literal notranslate"><span class="pre">PartitionedFile</span></code> extensions implement <code class="docutils literal notranslate"><span class="pre">FileExtension</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
