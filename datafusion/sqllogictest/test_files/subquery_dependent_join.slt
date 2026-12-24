@@ -67,18 +67,6 @@ SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVI
 2 1 NULL
 1 9 NULL
 
-# A `CASE` evaluates its results only for some rows, so a subquery in one
-# stays in the plan. Its first condition is evaluated for every row.
-query error Physical plan does not support logical expression ScalarSubquery
-SELECT a, CASE WHEN a > 1 THEN (SELECT max(b) FROM u WHERE u.b = t.a) END FROM t;
-
-query IB rowsort
-SELECT a, CASE WHEN (SELECT max(b) FROM u WHERE u.b = t.a) IS NULL THEN true ELSE false END FROM t;
-----
-1 false
-2 true
-NULL true
-
 statement ok
 DROP TABLE t;
 
@@ -1249,6 +1237,17 @@ SELECT nc.ck, s.ok, s.m FROM nc, LATERAL (SELECT no.ok, nc.bal / 10 IN (SELECT e
 2 12 true
 3 14 false
 
+# The `CASE` evaluates the inner subquery only if `nc.bal` of the outer query is
+# greater than 5, so the guard of the inner dependent join reads a binding of
+# the outer one.
+query III
+SELECT nc.ck, s.ok, s.m FROM nc, LATERAL (SELECT no.ok, CASE WHEN nc.bal > 5 THEN (SELECT max(ext) FROM nl WHERE nl.ok = no.ok) END AS m FROM no WHERE no.ck = nc.ck) s ORDER BY nc.ck, s.ok;
+----
+1 10 20
+1 11 100
+2 12 1
+3 14 NULL
+
 statement ok
 DROP TABLE nc;
 
@@ -1456,6 +1455,128 @@ DROP TABLE ljt2;
 
 statement ok
 DROP TABLE ljt3;
+
+# Subqueries in conditional branches. A subquery runs only for the rows that
+# reach it, so it must not raise an error for a binding that only other rows
+# have. DuckDB evaluates these subqueries for every row and raises the
+# errors, so the expected rows are derived by hand from the tables.
+
+statement ok
+CREATE TABLE gt(a INT, b INT) AS VALUES (0, NULL), (1, 1), (2, 1);
+
+statement ok
+CREATE TABLE gu(k INT, v INT) AS VALUES (0, 5), (1, 10), (2, 20);
+
+# The subquery divides by `gt.a`, which is 0 only in a row that doesn't take
+# the branch. D holds only the bindings of the rows that take it.
+query II
+SELECT a, CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# The predicate that divides by `gt.a` moves up to the join. The guard comes
+# first in the join's filter, so the join doesn't evaluate the division for
+# the row that doesn't take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 10 / gt.a > 1) ELSE false END AS x FROM gt ORDER BY a;
+----
+0 false
+1 true
+2 true
+
+# A subquery in a later `WHEN` condition. The guard evaluates `10 / a` only
+# for the rows for which `a = 0` isn't true, as the `CASE` does.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 WHEN 10 / a > 6 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -2 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 -2
+
+# The `IN` comparison becomes a join key, which the join evaluates for every
+# row, so it reads `10 / a` only for the rows that take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN 10 / a IN (SELECT v FROM gu WHERE gu.k >= gt.a) END AS x FROM gt ORDER BY a;
+----
+0 NULL
+1 true
+2 false
+
+# Each branch has a dependent join and a D of its own, so the binding 0 is in
+# the first subquery's D and not in the second's.
+query II
+SELECT a, CASE WHEN a = 0 THEN (SELECT count(*) FROM gu WHERE gu.k = gt.a) WHEN a > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 1
+1 20
+2 25
+
+# A subquery in `ELSE`.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# The `IN` in the condition compares the value of another subquery. The
+# guard of the subquery in `THEN` reads the mark of the `IN`. Expected rows
+# from DuckDB.
+query II
+SELECT a, CASE WHEN (SELECT max(v) FROM gu WHERE gu.k = gt.a) IN (SELECT v FROM gu AS x WHERE x.k >= gt.a AND x.v < 20) THEN (SELECT count(*) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 1
+1 1
+2 -1
+
+# A condition that is NULL isn't true, so the row with `b` NULL doesn't take
+# the branch.
+query II
+SELECT a, CASE WHEN b > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A subquery in a nested `CASE` gets the outer guard too.
+query II
+SELECT a, CASE WHEN a > 0 THEN CASE WHEN a < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE 0 END ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 0
+
+# A `CASE` with an operand compares it with each `WHEN` value.
+query II
+SELECT a, CASE a WHEN 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A `CASE` in a filter.
+query I
+SELECT a FROM gt WHERE CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) > 20 ELSE true END ORDER BY a;
+----
+0
+2
+
+# A row that takes the branch still gets the error.
+query error Divide by zero
+SELECT a, CASE WHEN a >= 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+# The guard would be evaluated twice, for D and in the `CASE`, and a volatile
+# guard can give two answers, so the rule declines it.
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, CASE WHEN random() < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+statement ok
+DROP TABLE gt;
+
+statement ok
+DROP TABLE gu;
 
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
