@@ -760,6 +760,55 @@ DROP TABLE lo;
 statement ok
 DROP TABLE li;
 
+# Windows. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+# The window numbers the rows of each binding separately.
+query II
+SELECT o.id, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.k = o.k)) AS n FROM lo o ORDER BY o.id;
+----
+1 3
+2 1
+3 NULL
+4 NULL
+
+# A filter on a window's result.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT i.v, rank() OVER (ORDER BY i.v DESC) AS r FROM li i WHERE i.k = o.k) WHERE r = 1 AND v > 25) ORDER BY o.id;
+----
+1
+2
+
+# A window with a partitioning of its own, and a binding compared with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, (SELECT max(s) FROM (SELECT sum(i.v) OVER (PARTITION BY i.v > 15 ORDER BY i.id) AS s FROM li i WHERE i.k IS NOT DISTINCT FROM o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 50
+2 40
+3 NULL
+4 110
+
+# A window over all rows of a binding.
+query II
+SELECT o.id, (SELECT sum(c) FROM (SELECT count(*) OVER () AS c FROM li i WHERE i.k = o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 9
+2 1
+3 NULL
+4 NULL
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
 # Inner joins whose condition reads a binding. Expected rows from DuckDB.
 
 statement ok
