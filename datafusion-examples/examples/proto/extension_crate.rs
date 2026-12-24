@@ -666,6 +666,9 @@ mod numbers_crate {
 
     /// The lines of one file that [`NumbersSource`] does not return, counted
     /// from 0.
+    ///
+    /// This is a simple form of the deletion vectors that table formats such as
+    /// Delta Lake and Apache Iceberg use to mark the deleted rows of a file.
     pub struct DeletedLines(Vec<u32>);
 
     impl FileExtension for DeletedLines {

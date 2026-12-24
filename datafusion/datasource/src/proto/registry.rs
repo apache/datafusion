@@ -257,10 +257,16 @@ pub trait ExtensionDataSinkFromProto: DataSink + Sized {
     }
 }
 
-/// The wire name of a [`FileExtension`], and the constructor that rebuilds it.
+/// Lets a custom [`FileExtension`] deserialize itself.
 ///
-/// [`FileExtension::try_to_proto`] returns [`Self::custom_node`]. The decoding
-/// session calls [`Self::register_proto`] once:
+/// The two traits together carry an extension through protobuf:
+///
+/// - To serialize, [`FileExtension::try_to_proto`] returns
+///   [`Self::custom_node`], which holds [`Self::NAME`] and the payload.
+/// - To deserialize, DataFusion finds the type registered under that name and
+///   calls [`Self::try_from_proto`] with the payload.
+///
+/// The decoding session registers the type once:
 /// `config.update_extension(DeletedRows::register_proto)?`.
 ///
 /// See the [`extension_crate` example] for a complete implementation.
