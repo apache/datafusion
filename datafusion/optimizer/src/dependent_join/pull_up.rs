@@ -8,11 +8,13 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, JoinType, NullEquality, Result};
 use datafusion_expr::logical_plan::Join;
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
-use datafusion_expr::{Expr, Filter, LogicalPlan, Operator, Projection, binary_expr};
+use datafusion_expr::{
+    Expr, Filter, LogicalPlan, Operator, Projection, SubqueryAlias, binary_expr,
+};
 
 /// The right input of a dependent join without the predicates that read
 /// bindings.
@@ -29,13 +31,13 @@ pub(super) struct PulledUp {
 /// from the conditions of its inner joins.
 ///
 /// Returns `None` if a binding is read anywhere else: by an operator other
-/// than a `Filter`, a `Projection` or an inner join, by a projection, or below
-/// such an operator. Bindings read in subqueries of `plan` are not considered: the
+/// than a `Filter`, a `Projection`, a `SubqueryAlias` or an inner join, by a
+/// projection, or below such an operator. Bindings read in subqueries of `plan` are not considered: the
 /// caller declines a dependent join whose right input has such a subquery.
 ///
 /// The path from each removed conjunct to the top of `plan` passes only
-/// through filters, projections and inner joins. Filters and projections
-/// evaluate each row on its own, and an inner join returns the same rows when a
+/// through filters, projections, aliases and inner joins. Filters, projections
+/// and aliases evaluate each row on its own, and an inner join returns the same rows when a
 /// conjunct of its condition or of a filter of its input is evaluated above it
 /// instead. So a join with the removed conjuncts as condition matches the same
 /// rows as the dependent join.
@@ -54,6 +56,9 @@ pub(super) fn pull_up(
         LogicalPlan::Filter(filter) => pull_up_from_filter(filter, bindings),
         LogicalPlan::Projection(projection) => {
             pull_up_through_projection(projection, bindings)
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            pull_up_through_subquery_alias(alias, bindings)
         }
         LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner && !join.null_aware =>
@@ -137,6 +142,46 @@ fn pull_up_through_projection(
     }
     let plan = LogicalPlan::Projection(Projection::try_new(expr, Arc::new(input))?);
     Ok(Some(PulledUp { plan, predicates }))
+}
+
+/// Pulls the predicates up through an alias, and makes them read the columns
+/// of the alias. The alias renames a column whose name an earlier column
+/// already has, so the predicates find their columns by position.
+fn pull_up_through_subquery_alias(
+    alias: SubqueryAlias,
+    bindings: &[Column],
+) -> Result<Option<PulledUp>> {
+    let SubqueryAlias { input, alias, .. } = alias;
+    let Some(PulledUp {
+        plan: input,
+        predicates,
+    }) = pull_up(Arc::unwrap_or_clone(input), bindings)?
+    else {
+        return Ok(None);
+    };
+
+    let input_schema = Arc::clone(input.schema());
+    let aliased = SubqueryAlias::try_new(Arc::new(input), alias)?;
+    let predicates = predicates
+        .into_iter()
+        .map(|predicate| {
+            predicate
+                .transform(|expr| match expr {
+                    Expr::Column(column) => {
+                        let position = input_schema.index_of_column(&column)?;
+                        let aliased_column =
+                            Column::from(aliased.schema.qualified_field(position));
+                        Ok(Transformed::yes(Expr::Column(aliased_column)))
+                    }
+                    other => Ok(Transformed::no(other)),
+                })
+                .map(|transformed| transformed.data)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(PulledUp {
+        plan: LogicalPlan::SubqueryAlias(aliased),
+        predicates,
+    }))
 }
 
 /// Pulls the predicates up out of both inputs of an inner join, and removes the

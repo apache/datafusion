@@ -1507,3 +1507,83 @@ DROP TABLE li;
 
 statement ok
 DROP TABLE lj;
+
+# Derived tables. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# A derived table with a filter that reads a binding. The rule pulls the
+# conjunct up through the alias.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k AND li.v > 25) x) ORDER BY o.id;
+----
+1
+2
+
+# A binding compared with `IS NOT DISTINCT FROM` inside the derived table, and
+# another above it.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x WHERE x.v > o.t) ORDER BY o.id;
+----
+2
+3
+
+# A derived table that renames its column.
+query I
+SELECT o.id FROM lo o WHERE o.t IN (SELECT x.a FROM (SELECT li.v + 2 FROM li WHERE li.k = o.k) AS x(a)) ORDER BY o.id;
+----
+1
+
+# Two nested derived tables, each with a filter that reads a binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT * FROM li WHERE li.k = o.k) y WHERE y.v < o.t) x) ORDER BY o.id;
+----
+1
+2
+
+# A derived table with two columns named `v`: the alias renames the second,
+# and the pulled-up conjunct reads the column of `b`.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT a.v, b.v FROM li a JOIN li b ON a.id = b.id + 1 WHERE b.k = o.k) x) ORDER BY o.id;
+----
+1
+2
+
+# The plan has no domain.
+query TT
+EXPLAIN SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k AND li.v > 25) x) ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id
+03)----LeftSemi Join: o.k = __dj_right_1.k
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k]
+06)------SubqueryAlias: __dj_right_1
+07)--------SubqueryAlias: x
+08)----------Projection: li.k
+09)------------Filter: li.v > Int32(25)
+10)--------------TableScan: li projection=[k, v]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(k@0, k@1)], projection=[id@0]
+02)--FilterExec: v@1 > 25, projection=[k@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)----FilterExec: DynamicFilter [ empty ]
+06)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;

@@ -953,11 +953,21 @@ statement ok
 CREATE TABLE t2(a INT, b INT) AS VALUES (1,1),(3,30);
 
 # exists_with_two_equal_subplans
-# Errors instead of the wrong single row. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1
 # 1
-query error This feature is not implemented: Physical plan does not support logical expression Exists
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
 SELECT t.a FROM t, t2 AS s WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 AS s WHERE s.a = t.a) x CROSS JOIN t2 AS s) ORDER BY 1;
+----
+1
+1
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t;
