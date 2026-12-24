@@ -8,7 +8,7 @@ use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 use std::vec;
 
-use crate::byte_view::concat_referenced;
+use crate::byte_view::concat_distinct_buffers;
 use crate::execution_plan::{
     EmissionType, boundedness_from_children, has_same_children_properties,
     plan_contains_expression_id, stub_properties,
@@ -3307,8 +3307,8 @@ fn concat_build_batches(
 }
 
 /// [`concat_batches`], but each `Utf8View` / `BinaryView` column of the result
-/// lists only the data buffers its views reference, each once. The views are
-/// copied once, as in `concat_batches`, and no data is copied.
+/// lists each distinct data buffer of its inputs once. The views are copied
+/// once, as in `concat_batches`, and no data is copied.
 ///
 /// `concat_batches` lists the buffers of every input batch again. Batches that
 /// come from one array, such as the output of another hash join, all list the
@@ -3326,7 +3326,7 @@ fn concat_sharing_view_buffers(
         let arrays: Vec<_> = arrays
             .map(|array| array.as_byte_view_opt::<T>())
             .collect::<Option<_>>()?;
-        Some(Arc::new(concat_referenced(&arrays)))
+        Some(Arc::new(concat_distinct_buffers(&arrays)))
     }
 
     let column = |index: usize| batches.iter().map(move |batch| batch.column(index));

@@ -77,7 +77,7 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     }
 }
 
-/// The buffers kept so far, each once, in order of first reference.
+/// The buffers kept so far, each once, in the order they were first kept.
 #[derive(Default)]
 struct KeptBuffers {
     buffers: Vec<Buffer>,
@@ -87,9 +87,9 @@ struct KeptBuffers {
 impl KeptBuffers {
     const UNREFERENCED: u32 = u32::MAX;
 
-    /// The new index of entry `entry` of `buffers`, which a view references.
-    /// The buffer is kept on its first reference. `remap` holds the new
-    /// indexes found so far for `buffers`, [`Self::UNREFERENCED`] otherwise.
+    /// The new index of entry `entry` of `buffers`. The buffer is kept the
+    /// first time it is asked for. `remap` holds the new indexes found so far
+    /// for `buffers`, [`Self::UNREFERENCED`] otherwise.
     fn new_index(&mut self, buffers: &[Buffer], remap: &mut [u32], entry: usize) -> u32 {
         if remap[entry] == Self::UNREFERENCED {
             let buffer = &buffers[entry];
@@ -227,14 +227,15 @@ pub(crate) fn merge_view_buffers<T: ByteViewType>(
     })
 }
 
-/// Concatenates `arrays` like arrow's `concat`, but the result lists only the
-/// data buffers its views reference, each once (see [`ReferencedBuffers`]).
-/// The views are read and written once, and no data is copied.
+/// Concatenates `arrays` like arrow's `concat`, but the result lists each
+/// distinct data buffer of the inputs once, whether or not a view references it.
+/// Buffers are the same when they have the same pointer and length. The views
+/// are read and written once, and no data is copied.
 ///
 /// `concat` lists the buffers of every input again. Inputs that share their
 /// buffers, such as the batches a hash join emits, all list the same buffers,
 /// so with `concat` the list grows by the number of inputs.
-pub(crate) fn concat_referenced<T: ByteViewType>(
+pub(crate) fn concat_distinct_buffers<T: ByteViewType>(
     arrays: &[&GenericByteViewArray<T>],
 ) -> GenericByteViewArray<T> {
     let len = arrays.iter().map(|array| array.len()).sum();
@@ -244,11 +245,24 @@ pub(crate) fn concat_referenced<T: ByteViewType>(
     for array in arrays {
         let buffers = array.data_buffers();
         let mut remap = vec![KeptBuffers::UNREFERENCED; buffers.len()];
-        views.extend(array.views().iter().enumerate().map(|(index, raw)| {
-            remapped_view(array, index, raw, |entry| {
-                kept.new_index(buffers, &mut remap, entry)
-            })
-        }));
+        for entry in 0..buffers.len() {
+            kept.new_index(buffers, &mut remap, entry);
+        }
+        let shift = remap.first().copied().unwrap_or(0);
+        if remap.iter().zip(shift..).all(|(new, entry)| *new == entry) {
+            // The indexes move by one constant (the list is new, or it repeats
+            // a run of the kept buffers): no branch per view, as in arrow's
+            // `concat`. The new index fits in 32 bits, so the sum never carries
+            // into the offset.
+            views.extend(array.views().iter().map(|raw| {
+                let is_long = (*raw as u32) > MAX_INLINE_VIEW_LEN;
+                raw + (u128::from(if is_long { shift } else { 0 }) << 64)
+            }));
+        } else {
+            views.extend(array.views().iter().enumerate().map(|(index, raw)| {
+                remapped_view(array, index, raw, |entry| remap[entry])
+            }));
+        }
         match array.nulls() {
             Some(array_nulls) => nulls.append_buffer(array_nulls),
             None => nulls.append_n_non_nulls(array.len()),
@@ -260,11 +274,11 @@ pub(crate) fn concat_referenced<T: ByteViewType>(
     #[cfg(debug_assertions)]
     T::validate(&views, &buffers).expect("remapped views stay valid");
 
-    // SAFETY: as in `ReferencedBuffers::apply`, for every input: each
-    // non-null, non-inline view keeps its offset and length and points at an
-    // entry of `buffers` that holds the same bytes as the entry it pointed at
-    // in its array; the other views are inline. The nulls are those of the
-    // inputs, in the order of the views.
+    // SAFETY: every entry the inputs list is kept, so each non-inline view
+    // keeps its offset and length and points at an entry of `buffers` that holds
+    // the same bytes as the entry it pointed at in its array, or is null and
+    // zeroed; inline views are unchanged. The nulls are those of the inputs, in
+    // the order of the views.
     unsafe { GenericByteViewArray::new_unchecked(views, buffers, nulls.finish()) }
 }
 
@@ -313,12 +327,12 @@ mod tests {
         GenericByteViewArray::try_new(ScalarBuffer::from(views), buffers, nulls).unwrap()
     }
 
-    /// Runs `concat_referenced`, checks the result against arrow's `concat`,
+    /// Runs `concat_distinct_buffers`, checks the result against arrow's `concat`,
     /// and returns it.
     fn concat_checked<T: ByteViewType>(
         arrays: &[&GenericByteViewArray<T>],
     ) -> GenericByteViewArray<T> {
-        let result = concat_referenced(arrays);
+        let result = concat_distinct_buffers(arrays);
         let dyn_arrays: Vec<&dyn Array> =
             arrays.iter().map(|array| *array as &dyn Array).collect();
         let plain = concat(&dyn_arrays).unwrap();
@@ -351,12 +365,12 @@ mod tests {
         let result = concat_checked(&[&head, &other, &middle, &tail]);
         assert_eq!(result.data_buffers().len(), 4);
 
-        // A slice references only the buffers of its own rows.
+        // A slice lists the buffers of the whole array.
         let result = concat_checked(&[&middle, &middle]);
-        assert_eq!(kept(&result), [LONG_B.as_bytes()]);
+        assert_eq!(kept(&result), [LONG_A, LONG_B, LONG_C].map(str::as_bytes));
     }
 
-    fn null_view_is_zeroed_and_its_buffer_dropped<T: ByteViewType>() {
+    fn null_view_keeps_its_buffer<T: ByteViewType>() {
         // The null slot holds a view into the second buffer, which no other
         // view references.
         let slots = [Slot(LONG_A, 0, true), Slot(LONG_B, 1, false)];
@@ -364,12 +378,10 @@ mod tests {
         assert_ne!(input.views()[1], 0);
 
         let result = concat_checked(&[&input, &input]);
-        assert_eq!(kept(&result), [LONG_A.as_bytes()]);
-        assert_eq!(result.views()[1], 0);
-        assert_eq!(result.views()[3], 0);
+        assert_eq!(kept(&result), [LONG_A, LONG_B].map(str::as_bytes));
     }
 
-    fn inline_views_keep_no_buffers<T: ByteViewType>() {
+    fn inline_views_are_unchanged<T: ByteViewType>() {
         let slots = [
             Slot("short", 0, true),
             Slot("", 0, false),
@@ -378,11 +390,51 @@ mod tests {
         let first = array::<T>(&[LONG_A, LONG_B], &slots);
         let second = array::<T>(&[LONG_C], &slots[..2]);
 
-        let result = concat_checked(&[&first, &second]);
-        assert!(result.data_buffers().is_empty());
+        let result = concat_checked(&[&first, &second, &first]);
+        assert_eq!(result.data_buffers().len(), 3);
     }
 
-    fn empty_input_adds_nothing<T: ByteViewType>() {
+    /// The second input lists the buffers of the first in reverse, so its
+    /// indexes do not all move by the same constant.
+    fn shared_buffers_in_another_order<T: ByteViewType>() {
+        let slots = [
+            Slot(LONG_A, 0, true),
+            Slot("short", 0, true),
+            Slot(LONG_B, 1, false),
+            Slot(LONG_B, 1, true),
+        ];
+        let first = array::<T>(&[LONG_A, LONG_B], &slots);
+        let reversed: Vec<Buffer> = first.data_buffers().iter().rev().cloned().collect();
+        let views = [(LONG_A, 1), ("short", 0), (LONG_B, 0), (LONG_B, 0)]
+            .map(|(value, buffer)| make_view(value.as_bytes(), buffer, 0));
+        let second = GenericByteViewArray::<T>::try_new(
+            views.to_vec().into(),
+            reversed,
+            first.nulls().cloned(),
+        )
+        .unwrap();
+
+        let result = concat_checked(&[&first, &second]);
+        assert_eq!(kept(&result), [LONG_A, LONG_B].map(str::as_bytes));
+    }
+
+    /// A buffer and a shorter slice of it start at the same address, but a view
+    /// into the longer one can end past the shorter one.
+    fn prefix_slice_is_another_buffer<T: ByteViewType>() {
+        let whole = Buffer::from([LONG_A, LONG_B].concat().as_bytes());
+        let prefix = whole.slice_with_length(0, LONG_A.len());
+        let array_of = |buffer: Buffer, value: &str, offset: usize| {
+            let views = vec![make_view(value.as_bytes(), 0, offset as u32)];
+            GenericByteViewArray::<T>::try_new(views.into(), vec![buffer], None).unwrap()
+        };
+        let short = array_of(prefix, LONG_A, 0);
+        let long = array_of(whole, LONG_B, LONG_A.len());
+
+        let result = concat_checked(&[&short, &long]);
+        assert_eq!(result.data_buffers().len(), 2);
+    }
+
+    fn empty_input_adds_no_rows<T: ByteViewType>() {
         let input =
             array::<T>(&[LONG_A], &[Slot(LONG_A, 0, true), Slot("short", 0, true)]);
         // Empty inputs that list buffers: one built empty, one an empty slice.
@@ -390,13 +442,12 @@ mod tests {
         let empty_slice = array::<T>(&[LONG_C], &[Slot(LONG_C, 0, true)]).slice(1, 0);
 
         let result = concat_checked(&[&empty, &input, &empty_slice, &input, &empty]);
-        assert_eq!(kept(&result), [LONG_A.as_bytes()]);
+        assert_eq!(result.data_buffers().len(), 4);
 
         let result = concat_checked(&[&empty, &empty_slice]);
         assert!(result.is_empty());
-        assert!(result.data_buffers().is_empty());
 
-        let result = concat_referenced::<T>(&[]);
+        let result = concat_distinct_buffers::<T>(&[]);
         assert!(result.is_empty());
         assert!(result.data_buffers().is_empty());
     }
@@ -420,8 +471,10 @@ mod tests {
 
     both_view_types!(
         sliced_inputs_share_buffers,
-        null_view_is_zeroed_and_its_buffer_dropped,
-        inline_views_keep_no_buffers,
-        empty_input_adds_nothing,
+        null_view_keeps_its_buffer,
+        inline_views_are_unchanged,
+        shared_buffers_in_another_order,
+        prefix_slice_is_another_buffer,
+        empty_input_adds_no_rows,
     );
 }
