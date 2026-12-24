@@ -11,6 +11,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_schema::{Field, FieldRef};
 use datafusion_common::{Result, ffi_err};
 use datafusion_expr::function::WindowUDFFieldArgs;
+use datafusion_expr::proto::{FunctionEncodeCtx, UDFState};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
     LimitEffect, PartitionEvaluator, Signature, WindowUDF, WindowUDFImpl,
@@ -29,6 +30,7 @@ mod partition_evaluator_args;
 mod range;
 
 use crate::arrow_wrappers::WrappedSchema;
+use crate::proto::udf_state::FFI_UDFState;
 use crate::util::{
     FFI_Option, FFI_Result, rvec_wrapped_to_vec_datatype, rvec_wrapped_to_vec_fieldref,
     vec_datatype_to_rvec_wrapped, vec_fieldref_to_rvec_wrapped,
@@ -87,6 +89,10 @@ pub struct FFI_WindowUDF {
     /// the foreign interface. See [`crate::get_library_marker_id`] and
     /// the crate's `README.md` for more information.
     pub library_marker_id: extern "C" fn() -> usize,
+
+    /// FFI equivalent to [`WindowUDFImpl::try_encode_state`].
+    pub try_encode_state:
+        unsafe extern "C" fn(udwf: &Self) -> FFI_Result<FFI_Option<FFI_UDFState>>,
 }
 
 unsafe impl Send for FFI_WindowUDF {}
@@ -165,6 +171,17 @@ unsafe extern "C" fn coerce_types_fn_wrapper(
     }
 }
 
+unsafe extern "C" fn try_encode_state_fn_wrapper(
+    udwf: &FFI_WindowUDF,
+) -> FFI_Result<FFI_Option<FFI_UDFState>> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = unsafe { udwf.inner() }
+        .try_encode_state(&ctx)
+        .map(|opt| opt.map(FFI_UDFState::from).into());
+
+    sresult!(state)
+}
+
 unsafe extern "C" fn release_fn_wrapper(udwf: &mut FFI_WindowUDF) {
     unsafe {
         debug_assert!(!udwf.private_data.is_null());
@@ -199,6 +216,7 @@ unsafe extern "C" fn clone_fn_wrapper(udwf: &FFI_WindowUDF) -> FFI_WindowUDF {
             release: release_fn_wrapper,
             private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
+            try_encode_state: try_encode_state_fn_wrapper,
         }
     }
 }
@@ -234,6 +252,7 @@ impl From<Arc<WindowUDF>> for FFI_WindowUDF {
             release: release_fn_wrapper,
             private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
+            try_encode_state: try_encode_state_fn_wrapper,
         }
     }
 }
@@ -353,6 +372,11 @@ impl WindowUDFImpl for ForeignWindowUDF {
 
     fn limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         LimitEffect::Unknown
+    }
+
+    fn try_encode_state(&self, _ctx: &FunctionEncodeCtx<'_>) -> Result<Option<UDFState>> {
+        let result = unsafe { (self.udf.try_encode_state)(&self.udf) };
+        df_result!(result).map(|opt| opt.into_option().map(UDFState::from))
     }
 }
 
