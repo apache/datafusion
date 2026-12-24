@@ -2247,6 +2247,7 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-proto",
  "datafusion-proto-common",
+ "datafusion-proto-models",
  "datafusion-session",
  "futures",
  "libloading",

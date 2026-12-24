@@ -38,19 +38,20 @@ chrono = { workspace = true }
 datafusion-catalog = { workspace = true }
 datafusion-common = { workspace = true }
 datafusion-datasource = { workspace = true }
-datafusion-execution = { workspace = true }
-datafusion-expr = { workspace = true }
+datafusion-execution = { workspace = true, features = ["proto"] }
+datafusion-expr = { workspace = true, features = ["proto"] }
 datafusion-functions = { workspace = true, optional = true }
 datafusion-functions-aggregate = { workspace = true, optional = true }
 datafusion-functions-aggregate-common = { workspace = true }
 datafusion-functions-table = { workspace = true, optional = true }
 datafusion-functions-window = { workspace = true, optional = true }
-datafusion-physical-expr = { workspace = true }
-datafusion-physical-expr-common = { workspace = true }
+datafusion-physical-expr = { workspace = true, features = ["proto"] }
+datafusion-physical-expr-common = { workspace = true, features = ["proto"] }
 datafusion-physical-optimizer = { workspace = true }
-datafusion-physical-plan = { workspace = true }
+datafusion-physical-plan = { workspace = true, features = ["proto"] }
 datafusion-proto = { workspace = true, default-features = false }
 datafusion-proto-common = { workspace = true }
+datafusion-proto-models = { workspace = true }
 datafusion-session = { workspace = true }
 futures = { workspace = true }
 libloading = "0.9"
