@@ -6,11 +6,15 @@
 //! dictionary-encoded `Decimal128(38, 24)` column, against the shape the
 //! unwrap-cast rewrite produces instead.
 //!
-//! `cast_on_column` is `CAST(c AS Decimal256(44, 24)) IN (4, 5)` — the form the
-//! planner emits for `c IN (4, 5)` before #27810, which casts every row to
-//! `Decimal256`. `literal_in_dict` is the rewritten `c IN (Dictionary(Int32,
-//! Decimal128(4)), Dictionary(Int32, Decimal128(5)))`, which compares under the
-//! dictionary and leaves no cast on the column.
+//! `cast_on_column` is `CAST(c AS Decimal256(44, 24)) IN (4, 5, 6, 7)` — the
+//! form the planner emits for `c IN (4, 5, 6, 7)` before #27810, which casts
+//! every row to `Decimal256`. `literal_in_dict` is the rewritten `c IN
+//! (Dictionary(Int32, Decimal128(4)), …)`, which compares under the dictionary
+//! and leaves no cast on the column.
+//!
+//! Four targets keep both sides an `InListExpr`: the planner expands a
+//! two-element `IN` into `OR`-ed equalities, so only a longer list exercises the
+//! set-membership path the rewrite actually changes.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -30,8 +34,8 @@ const CARDINALITIES: [usize; 3] = [10, 256, 8192];
 /// The decimal column's value type: matches `dict_prices` in `simplify_expr.slt`.
 const PRECISION: u8 = 38;
 const SCALE: i8 = 24;
-/// `IN (4, 5)`, matching two keys on the `0..cardinality` grid.
-const TARGETS: [i128; 2] = [4, 5];
+/// `IN (4, 5, 6, 7)`, matching four keys on the `0..cardinality` grid.
+const TARGETS: [i128; 4] = [4, 5, 6, 7];
 
 fn unit() -> i128 {
     10_i128.pow(SCALE as u32)
@@ -71,7 +75,7 @@ fn dict_batch(cardinality: usize, random: bool) -> (Schema, RecordBatch) {
     (schema, batch)
 }
 
-/// `CAST(c AS Decimal256(44, 24)) IN (4, 5)`.
+/// `CAST(c AS Decimal256(44, 24)) IN (4, 5, 6, 7)`.
 fn cast_on_column(schema: &Schema) -> Arc<dyn PhysicalExpr> {
     let column = Arc::new(Column::new("c", 0)) as Arc<dyn PhysicalExpr>;
     let casted = cast(column, schema, DataType::Decimal256(44, SCALE)).unwrap();
@@ -88,7 +92,7 @@ fn cast_on_column(schema: &Schema) -> Arc<dyn PhysicalExpr> {
     Arc::new(InListExpr::try_new(casted, list, false, schema).unwrap())
 }
 
-/// `c IN (Dictionary(Int32, Decimal128(4)), Dictionary(Int32, Decimal128(5)))`.
+/// `c IN (Dictionary(Int32, Decimal128(4)), …, Dictionary(Int32, Decimal128(7)))`.
 fn literal_in_dict(schema: &Schema) -> Arc<dyn PhysicalExpr> {
     let column = Arc::new(Column::new("c", 0)) as Arc<dyn PhysicalExpr>;
     let list = TARGETS

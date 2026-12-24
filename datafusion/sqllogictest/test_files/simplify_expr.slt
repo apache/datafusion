@@ -443,10 +443,15 @@ drop table dict_prices;
 # literal would have matched stays out of the answer
 statement ok
 create table dict_narrow as values
-  (arrow_cast(arrow_cast(1.2, 'Decimal128(38, 1)'), 'Dictionary(Int32, Decimal128(38, 1))')),
-  (arrow_cast(arrow_cast(1.3, 'Decimal128(38, 1)'), 'Dictionary(Int32, Decimal128(38, 1))'))
+  (arrow_cast(arrow_cast(1.2, 'Decimal128(10, 1)'), 'Dictionary(Int32, Decimal128(10, 1))')),
+  (arrow_cast(arrow_cast(1.3, 'Decimal128(10, 1)'), 'Dictionary(Int32, Decimal128(10, 1))'))
 ;
 
+# The value type has room for the whole column domain, so the whole-domain gate
+# admits the rewrite and it is the literal's own exactness that decides: 1.20 has
+# an exact preimage at scale 1 and the cast is removed, 1.25 does not so the cast
+# stays. A conversion that rounded instead of refusing 1.25 would unwrap it to
+# the 1.3 row, which the empty result below catches.
 query ?
 select * from dict_narrow where column1 = 1.25;
 ----
@@ -460,10 +465,20 @@ query TT
 explain select * from dict_narrow where column1 = 1.25;
 ----
 logical_plan
-01)Filter: CAST(dict_narrow.column1 AS Decimal128(38, 15)) = Decimal128(1.250000000000000,38,15)
+01)Filter: CAST(dict_narrow.column1 AS Decimal128(30, 15)) = Decimal128(1.250000000000000,30,15)
 02)--TableScan: dict_narrow projection=[column1]
 physical_plan
-01)FilterExec: CAST(column1@0 AS Decimal128(38, 15)) = 1.250000000000000
+01)FilterExec: CAST(column1@0 AS Decimal128(30, 15)) = 1.250000000000000
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+explain select * from dict_narrow where column1 = 1.20;
+----
+logical_plan
+01)Filter: dict_narrow.column1 = Dictionary(Int32, Decimal128(1.2,10,1))
+02)--TableScan: dict_narrow projection=[column1]
+physical_plan
+01)FilterExec: column1@0 = 1.2
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
@@ -617,8 +632,9 @@ statement ok
 create table int_prices_dict_enc as
   select arrow_cast(v, 'Dictionary(Int32, Int32)') as v from int_prices_dict;
 
-# strict CAST still overflows on the 100 row, because the cast is not unwrapped
-statement error
+# strict CAST still overflows on the 100 row, because the cast is not unwrapped:
+# the retained cast fails for the intended precision-overflow reason
+query error Arrow error: Invalid argument error: 100\.0 is too large to store in a Decimal128 of precision 2\. Max is 9\.9
 select v from int_prices_dict_enc where cast(v as decimal(2,1)) <> 1.0;
 
 # TRY_CAST renders the overflow row NULL, so the comparison filters it out: the
