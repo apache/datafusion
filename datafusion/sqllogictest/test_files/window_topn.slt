@@ -1688,7 +1688,7 @@ SET datafusion.explain.physical_plan_only = false;
 statement ok
 RESET datafusion.optimizer.enable_window_topn;
 
-statement error DataFusion error: SQL error: ParserError\("Expected: an SQL statement, found: \# at Line: 2, Column: 1"\)
+statement ok
 DROP TABLE window_topn_shift;
 
 # PartitionedTopKExec must not claim the input's longer ordering: rows that tie
