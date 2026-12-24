@@ -6,12 +6,16 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{Column, DFSchema, NullEquality, Result};
 use datafusion_expr::expr::{Case, Exists, InSubquery};
-use datafusion_expr::logical_plan::{Projection, Subquery};
+use datafusion_expr::logical_plan::{Join, Projection, Subquery, SubqueryAlias};
 use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
-use datafusion_expr::{Expr, Filter, LogicalPlan, LogicalPlanBuilder, not};
+use datafusion_expr::{
+    Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, not,
+};
 
 use super::node::{DependentJoin, DependentJoinKind};
 use super::{Names, free_outer_references};
@@ -25,6 +29,7 @@ pub(super) fn create_dependent_joins(
     match plan {
         LogicalPlan::Filter(filter) => create_for_filter(filter, names),
         LogicalPlan::Projection(projection) => create_for_projection(projection, names),
+        LogicalPlan::Join(join) => create_for_lateral_join(join),
         other => Ok(Transformed::no(other)),
     }
 }
@@ -160,6 +165,80 @@ fn create_for_projection(
     let input = add_dependent_joins(Arc::unwrap_or_clone(input), extracted)?;
     let projection = Projection::try_new(new_expr, Arc::new(input))?;
     Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+}
+
+/// Replaces a lateral join, an inner or left join whose right input is a
+/// correlated subquery, with a dependent join of the same kind.
+///
+/// The join's condition becomes the dependent join's condition. It reads the
+/// columns of the left input as outer references, as the right input does.
+fn create_for_lateral_join(join: Join) -> Result<Transformed<LogicalPlan>> {
+    let kind = match join.join_type {
+        JoinType::Inner => DependentJoinKind::Inner,
+        JoinType::Left => DependentJoinKind::Left,
+        _ => return Ok(Transformed::no(LogicalPlan::Join(join))),
+    };
+    let (subquery, alias) = match join.right.as_ref() {
+        LogicalPlan::Subquery(subquery) => (subquery.clone(), None),
+        LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => match input
+            .as_ref()
+        {
+            LogicalPlan::Subquery(subquery) => (subquery.clone(), Some(alias.clone())),
+            _ => return Ok(Transformed::no(LogicalPlan::Join(join))),
+        },
+        _ => return Ok(Transformed::no(LogicalPlan::Join(join))),
+    };
+    if !is_correlated(&subquery)? {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+
+    let right = match alias {
+        Some(alias) => LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::clone(&subquery.subquery),
+            alias,
+        )?),
+        None => Arc::unwrap_or_clone(Arc::clone(&subquery.subquery)),
+    };
+    let Join {
+        left,
+        on,
+        filter,
+        null_equality,
+        ..
+    } = join;
+    let operator = match null_equality {
+        NullEquality::NullEqualsNothing => Operator::Eq,
+        NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
+    };
+    let left_schema = Arc::clone(left.schema());
+    let right_schema = Arc::clone(right.schema());
+    let condition = conjunction(
+        on.into_iter()
+            .map(|(left_key, right_key)| binary_expr(left_key, operator, right_key))
+            .chain(filter),
+    )
+    .map(|condition| {
+        condition
+            .transform_up(|expr| match expr {
+                Expr::Column(column)
+                    if left_schema.has_column(&column)
+                        && !right_schema.has_column(&column) =>
+                {
+                    let (_, field) = left_schema.qualified_field_from_column(&column)?;
+                    Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                        Arc::clone(field),
+                        column,
+                    )))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .data()
+    })
+    .transpose()?;
+    let bindings = bindings_of(&subquery, &left_schema)?;
+    let join =
+        DependentJoin::try_new(left, Arc::new(right), kind, bindings, condition, None)?;
+    Ok(Transformed::yes(join.into_plan()))
 }
 
 /// Returns true if `expr` contains a subquery that the rule tries to replace:

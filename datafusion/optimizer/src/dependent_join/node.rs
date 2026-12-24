@@ -23,10 +23,6 @@ use datafusion_expr::{
 /// How a [`DependentJoin`] combines each row of its left input with the rows
 /// its right input returns for that row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
-#[expect(
-    dead_code,
-    reason = "the spike creates inner and left joins in later steps"
-)]
 pub(crate) enum DependentJoinKind {
     Inner,
     Left,

@@ -34,7 +34,8 @@ use to_joins::remove_dependent_join;
 /// unchanged.
 ///
 /// The rule creates dependent joins for the `EXISTS` and `IN` subqueries and the
-/// correlated scalar subqueries of filters and projections.
+/// correlated scalar subqueries of filters and projections, and for correlated
+/// `LATERAL` joins.
 #[derive(Default, Debug)]
 pub(crate) struct DecorrelateDependentJoins {}
 

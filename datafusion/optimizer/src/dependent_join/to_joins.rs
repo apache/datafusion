@@ -59,11 +59,8 @@ pub(super) fn remove_dependent_join(
                 join.right.display()
             )));
         }
-        kind @ (DependentJoinKind::Inner | DependentJoinKind::Left) => {
-            return Ok(Removal::Declined(format!(
-                "dependent joins of kind {kind} are not supported"
-            )));
-        }
+        DependentJoinKind::Inner => JoinType::Inner,
+        DependentJoinKind::Left => JoinType::Left,
     };
 
     // The bindings are the outer references of the right input's own
