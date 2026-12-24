@@ -938,13 +938,13 @@ mod map_lookup_tests {
         let cmp = make_comparator(map.keys().as_ref(), key, SortOptions::default())?;
         let matches: Vec<Vec<u32>> = map
             .value_offsets()
-            .windows(2)
+            .array_windows()
             .enumerate()
-            .map(|(row, offsets)| {
+            .map(|(row, &[start, end])| {
                 if map.is_null(row) {
                     vec![]
                 } else {
-                    (offsets[0]..offsets[1])
+                    (start..end)
                         .filter(|&entry| cmp(entry as usize, 0).is_eq())
                         .map(|entry| entry as u32)
                         .collect()

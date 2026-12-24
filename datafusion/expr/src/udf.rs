@@ -383,6 +383,15 @@ impl ScalarUDF {
         self.inner.documentation()
     }
 
+    /// See [`ScalarUDFImpl::try_encode_state`].
+    #[cfg(feature = "proto")]
+    pub fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
+    }
+
     /// Return true if this function is an async function
     pub fn as_async(&self) -> Option<&AsyncScalarUDF> {
         self.inner().downcast_ref::<AsyncScalarUDF>()
@@ -606,6 +615,26 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// * `None` - If this function does not change with new configuration settings (the default)
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
         None
+    }
+
+    /// Serializes per-instance state for protobuf transmission.
+    ///
+    /// `Ok(None)` (the default) means the function carries no instance state
+    /// and the decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// causes the decoding session to rebuild the instance from `state.payload`
+    /// with the decoder registered under `state.type_name` (see
+    /// [`ScalarUdfFromProto`]).
+    ///
+    /// Aliases added through [`ScalarUDF::with_aliases`] are not preserved
+    /// across physical plan serialization.
+    ///
+    /// [`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        _ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        Ok(None)
     }
 
     /// What type will be returned by this function, given the arguments?
@@ -1084,18 +1113,28 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
-    /// Returns placement information for this function.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`]. `args` holds the placement of each argument.
     ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
-    ///
-    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`],
-    /// meaning the expression should be kept where it is in the plan.
-    ///
-    /// Override this method to indicate that the function can be pushed down
-    /// closer to the data source.
+    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`].
     fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
         ExpressionPlacement::KeepInPlace
+    }
+
+    /// Mask of argument positions whose element metadata contributes to the
+    /// output of an [`ArraySignature`](crate::TypeSignature::ArraySignature)
+    /// function, or `None` to use the default `ArraySignature` element type
+    /// resolution without metadata reconciliation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        None
     }
 }
 
@@ -1176,6 +1215,14 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
         None
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
     }
 
     fn aliases(&self) -> &[String] {
@@ -1260,6 +1307,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
         self.inner.placement(args)
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        self.inner.array_value_arguments()
     }
 }
 

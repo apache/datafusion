@@ -17,8 +17,6 @@ use crate::parquet_config::{
 use crate::parsers::{CompressionTypeVariant, CsvQuoteStyle};
 use crate::utils::get_available_parallelism;
 use crate::{DataFusionError, Result};
-#[cfg(feature = "parquet_encryption")]
-use hex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -875,12 +873,6 @@ config_namespace! {
         /// Support for build_side.num_rows() >= u32::MAX will be added in the future.
         pub perfect_hash_join_min_key_density: f64, default = 0.15
 
-        /// When set to true, record batches will be examined between each operator and
-        /// small batches will be coalesced into larger batches. This is helpful when there
-        /// are highly selective filters or joins that could produce tiny output batches. The
-        /// target batch size is determined by the configuration setting
-        pub coalesce_batches: bool, default = true
-
         /// Should DataFusion collect statistics when first creating a table.
         /// Has no effect after the table is created. Defaults to true.
         pub collect_statistics: bool, default = true
@@ -1577,7 +1569,7 @@ config_namespace! {
         /// Boosting these values is likely worthwhile when
         /// writing out already in-memory data, such as from a cached
         /// data frame.
-        pub maximum_buffered_record_batches_per_stream: usize, default = 2
+        pub maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize, default = non_zero_usize_default(2)
 
         /// (writing) EXPERIMENTAL: Content-defined chunking (CDC) options when writing
         /// parquet files. Disabled by default; toggle with
@@ -1667,6 +1659,18 @@ config_namespace! {
         /// path is available; enabling it without that support can route wide
         /// payloads onto the slow per-group accumulator path.
         pub enable_row_number_to_aggregate: bool, default = false
+
+        /// When set to true, the optimizer will rewrite a semi, anti or mark join whose
+        /// filter compares the two inputs with a single range predicate, such as the
+        /// join an `EXISTS (SELECT 1 FROM r WHERE l.a < r.b)` subquery decorrelates to,
+        /// into a filter over the outer input against the `max` (or `min`) of the inner
+        /// input: `l.a < (SELECT max(b) FROM r)`. The inner input is aggregated instead
+        /// of joined, and for a semi join the outer input can prune on the filter.
+        /// Disabled by default because the rewrite can be slower when the outer input
+        /// is small, every row of it matches, and the inner input is large: the join
+        /// stops reading the inner input once every outer row has matched, while the
+        /// aggregate reads all of it.
+        pub enable_existence_join_to_aggregate: bool, default = false
 
         /// When set to true, the optimizer will push TopK (Sort with fetch)
         /// below hash repartition when the partition key is a prefix of the
@@ -4342,8 +4346,19 @@ impl Display for OutputFormat {
     }
 }
 
+#[cfg(feature = "parquet_encryption")]
+mod hex {
+    pub(crate) use crate::utils::hex::decode;
+
+    pub(crate) fn encode(bytes: impl AsRef<[u8]>) -> String {
+        crate::utils::hex::encode_bytes(bytes.as_ref(), crate::utils::hex::HexCase::Lower)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "parquet_encryption")]
+    use super::hex;
     use crate::assert_contains;
     #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;

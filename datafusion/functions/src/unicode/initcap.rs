@@ -194,9 +194,9 @@ fn initcap_ascii_array<T: OffsetSizeTrait>(
     // buffer.
     let mut out = Vec::with_capacity(offset_span_len(offsets));
 
-    for window in offsets.windows(2) {
-        let start = window[0].as_usize();
-        let end = window[1].as_usize();
+    for &[start, end] in offsets.array_windows() {
+        let start = start.as_usize();
+        let end = end.as_usize();
 
         let mut prev_is_alnum = false;
         for &b in &src[start..end] {

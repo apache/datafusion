@@ -618,8 +618,8 @@ fn array_has_dispatch_for_scalar(
 
     // Match positions are relative to visible_values (0-based), so
     // subtract first_offset from each offset when comparing.
-    for (i, window) in offsets.windows(2).enumerate() {
-        let end = window[1] - first_offset;
+    for (i, &[_, end]) in offsets.array_windows().enumerate() {
+        let end = end - first_offset;
 
         let has_match = matches.peek().is_some_and(|&p| p < end);
 

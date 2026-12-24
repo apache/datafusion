@@ -333,12 +333,12 @@ impl Range {
                         self.include_upper_bound,
                         &mut values,
                     )?;
-                    offsets.push(values.len() as i32);
+                    push_offset(&mut offsets, values.len())?;
                     valid.append_non_null();
                 }
                 // If any of the arguments is NULL, append a NULL value to the result.
                 None => {
-                    offsets.push(values.len() as i32);
+                    push_offset(&mut offsets, values.len())?;
                     valid.append_null();
                 }
             }
@@ -474,42 +474,38 @@ impl Range {
                         )
                     })?;
 
-            let mut current = start;
-            let mut current_dt =
-                as_datetime_with_timezone::<TimestampNanosecondType>(current, start_tz)
+            let start_dt =
+                as_datetime_with_timezone::<TimestampNanosecondType>(start, start_tz)
                     .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "Cannot generate timestamp for start: {}: {:?}",
-                        current,
-                        start_tz
-                    )
-                })?;
+                        exec_datafusion_err!(
+                            "Cannot generate timestamp for start: {}: {:?}",
+                            start,
+                            start_tz
+                        )
+                    })?;
+            let mut current = Some((start, start_dt));
 
             let values = from_fn(|| {
+                let (ts, dt) = current?;
                 let generate_series_should_end = self.include_upper_bound
-                    && ((neg && current_dt < stop_dt) || (!neg && current_dt > stop_dt));
+                    && ((neg && dt < stop_dt) || (!neg && dt > stop_dt));
                 let range_should_end = !self.include_upper_bound
-                    && ((neg && current_dt <= stop_dt)
-                        || (!neg && current_dt >= stop_dt));
+                    && ((neg && dt <= stop_dt) || (!neg && dt >= stop_dt));
                 if generate_series_should_end || range_should_end {
                     return None;
                 }
 
-                let prev_current = current;
+                // Advance for the next iteration so `ts` is still emitted even if
+                // `ts + step` overflows `TimestampNanosecondType`.
+                current = TimestampNanosecondType::add_month_day_nano(ts, step, start_tz)
+                    .and_then(|next_ts| {
+                        as_datetime_with_timezone::<TimestampNanosecondType>(
+                            next_ts, start_tz,
+                        )
+                        .map(|next_dt| (next_ts, next_dt))
+                    });
 
-                if let Some(ts) =
-                    TimestampNanosecondType::add_month_day_nano(current, step, start_tz)
-                {
-                    current = ts;
-                    current_dt = as_datetime_with_timezone::<TimestampNanosecondType>(
-                        current, start_tz,
-                    )?;
-
-                    Some(Some(prev_current))
-                } else {
-                    // we failed to parse the timestamp here so terminate the series
-                    None
-                }
+                Some(Some(ts))
             });
 
             list_builder.append_value(values);
@@ -519,6 +515,16 @@ impl Range {
 
         Ok(arr)
     }
+}
+
+fn push_offset(offsets: &mut Vec<i32>, len: usize) -> Result<()> {
+    let offset = i32::try_from(len).map_err(|_| {
+        exec_datafusion_err!(
+            "Range too large to materialize: total elements {len} exceeds i32::MAX"
+        )
+    })?;
+    offsets.push(offset);
+    Ok(())
 }
 
 /// Get the (start, stop, step) args for the range and generate_series function.
@@ -622,5 +628,20 @@ fn date32_to_string(value: i32) -> String {
         format!("{value} ({d})")
     } else {
         format!("{value} (unknown date)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_push_offset_rejects_i32_overflow() {
+        let mut offsets = vec![0];
+        push_offset(&mut offsets, i32::MAX as usize).unwrap();
+        assert_eq!(offsets, vec![0, i32::MAX]);
+
+        let err = push_offset(&mut offsets, i32::MAX as usize + 1).unwrap_err();
+        assert!(err.to_string().contains("exceeds i32::MAX"));
     }
 }

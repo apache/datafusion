@@ -511,6 +511,26 @@ pub trait HigherOrderUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
 
+    /// Serializes per-instance state for protobuf transmission.
+    ///
+    /// `Ok(None)` (the default) means the function carries no instance state
+    /// and the decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// causes the decoding session to rebuild the instance from `state.payload`
+    /// with the decoder registered under `state.type_name` (see
+    /// [`HigherOrderUdfFromProto`]).
+    ///
+    /// Aliases added through [`HigherOrderUDF::with_aliases`] are not preserved
+    /// across physical plan serialization.
+    ///
+    /// [`HigherOrderUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.HigherOrderUdfFromProto.html
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        _ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        Ok(None)
+    }
+
     /// Returns any aliases (alternate names) for this function.
     ///
     /// Aliases can be used to invoke the same function using different names.
@@ -965,6 +985,15 @@ impl HigherOrderUDF {
         self.inner.name()
     }
 
+    /// See [`HigherOrderUDFImpl::try_encode_state`].
+    #[cfg(feature = "proto")]
+    pub fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
+    }
+
     /// Returns the aliases for this function.
     ///
     /// See [`HigherOrderUDF::with_aliases`] for more details.
@@ -1097,6 +1126,14 @@ impl AliasedHigherOrderUDFImpl {
 impl HigherOrderUDFImpl for AliasedHigherOrderUDFImpl {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
     }
 
     fn aliases(&self) -> &[String] {

@@ -160,9 +160,7 @@ impl HigherOrderUDFImpl for ArrayFirst {
 fn first_match_indices(row_offsets: &[usize], predicate: &BooleanArray) -> UInt64Array {
     let mut builder = UInt64Builder::with_capacity(row_offsets.len() - 1);
 
-    for window in row_offsets.windows(2) {
-        let (start, end) = (window[0], window[1]);
-
+    for &[start, end] in row_offsets.array_windows() {
         match (start..end).find(|&j| predicate.is_valid(j) && predicate.value(j)) {
             Some(j) => builder.append_value(j as u64),
             None => builder.append_null(),

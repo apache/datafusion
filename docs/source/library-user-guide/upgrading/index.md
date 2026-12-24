@@ -14,6 +14,76 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Stateful function serialization moved to decoder registries
+
+A scalar, aggregate, window, or higher-order function with per-instance state
+can serialize itself and no longer needs a `PhysicalExtensionCodec`
+([#28009]). Existing codecs keep working. We recommend these changes:
+
+| If your code                                                                    | Change it to                                                                                                                                     |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Serializes a stateful function in `PhysicalExtensionCodec::try_encode_udf`      | Implement `try_encode_state` on the function and [`ScalarUdfFromProto`], then register it with `config.update_extension(MyUdf::register_proto)?` |
+| Calls `ExecutionPlanEncodeCtx::encode_udaf` or `encode_udwf` (deprecated)       | Call `encode_udaf_definition` or `encode_udwf_definition`                                                                                        |
+| Calls `ExecutionPlanEncodeCtx::encode_udf` (deprecated)                         | Call `encode_expr`                                                                                                                               |
+| Builds `PhysicalScalarUdfNode` or `PhysicalHigherOrderUdfNode` with `name: ...` | Set `function: Some(Function::Name(...))`. The `name` field moved into a `oneof`                                                                 |
+
+The first row applies in the same way to `try_encode_udaf`, `try_encode_udwf`,
+and `try_encode_higher_order_function`, with the matching `*UdfFromProto`
+trait.
+
+[#28009]: https://github.com/apache/datafusion/pull/28009
+[`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
+
+### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
+
+Remove any explicit setting of `datafusion.execution.coalesce_batches`
+([#28058]). The option has had no effect since 53.0.0.
+
+```sql
+-- Delete statements like this from your session setup.
+SET datafusion.execution.coalesce_batches = false;
+```
+
+In Rust, remove uses of `ExecutionOptions::coalesce_batches`,
+`SessionConfig::with_coalesce_batches`, and `SessionConfig::coalesce_batches`.
+If your plan used `CoalesceBatchesExec`, coalesce batches inside your operators
+using [`BatchCoalescer`] or [`LimitedBatchCoalescer`].
+
+[#28058]: https://github.com/apache/datafusion/pull/28058
+[`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
+[`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
+
+### Custom `MemoryPool`s should override `MemoryPool::transfer`
+
+`MemoryPool` has a new provided method, `transfer`, that moves bytes between
+the reservations of two consumers without making them free in between
+([#28316]). DataFusion calls it when a producer hands memory over to a
+`MergeMemoryPool`. The default grows the target reservation and then shrinks
+the source, so the bytes are counted twice in between, and a pool backed by
+another allocator acquires them there and releases them again. Override
+`transfer` to move the bytes in one step. A pool that tracks only a total can
+leave it empty, as `GreedyMemoryPool` does. A pool that keeps a count per
+consumer, or per `can_spill`, must move the bytes between those counts, also
+when it wraps another pool. A pool that wraps another should forward it:
+
+```rust,ignore
+fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+    self.inner.transfer(from, to, bytes);
+}
+```
+
+[#28316]: https://github.com/apache/datafusion/pull/28316
+
+### `WindowAggExec` reserves memory
+
+`WindowAggExec` now reserves the memory of the rows it buffers, their
+concatenation and the window results ([#27868]). It cannot spill, so with a
+memory limit, a window query that needs more than the limit now fails with
+`ResourcesExhausted`. The results of each `PARTITION BY` partition, before they
+are concatenated, are not reserved yet.
+
+[#27868]: https://github.com/apache/datafusion/pull/27868
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
@@ -50,6 +120,14 @@ If your code relied on these functions returning an error for duplicate split
 points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
+
+### Parquet write buffer capacity must be nonzero
+
+`ParquetOptions::maximum_buffered_record_batches_per_stream` now has type
+`ConfigNonZeroUsize` instead of `usize`. Even for nonzero capacities, Rust
+callers must replace direct assignments of `n` with
+`ConfigNonZeroUsize::try_new(n)?` and use `.get()` to read the value as a `usize`.
+The default remains `2`.
 
 ### Substrait consumers use explicit scope context
 
@@ -598,6 +676,74 @@ direct `TreeNodeRewriter::f_up` calls previously coerced only the outermost
 node.
 
 [#28114]: https://github.com/apache/datafusion/pull/28114
+
+### Array constructors reject conflicting Arrow extension types
+
+`make_array`, `array_append`, `array_prepend`, and `array_replace` (between the
+input array and replacement value, including `_n` / `_all` variants) now
+propagate element field metadata and fail during planning when inputs with the
+same storage type carry different `ARROW:extension:name` annotations ([#27502]).
+The same check applies recursively to nested `List`, `LargeList`,
+`FixedSizeList`, `Struct`, and `Map` fields (including in `coalesce`). Cast
+inputs to their storage type before combining values from different extension
+types:
+
+```sql
+-- Before: succeeded with List(Utf8) and dropped extension metadata
+SELECT make_array(first_ext, second_ext) FROM t;
+
+-- After: fails during planning with differing values of 'ARROW:extension:name';
+-- cast explicitly when plain storage values are intended
+SELECT make_array(CAST(first_ext AS VARCHAR), CAST(second_ext AS VARCHAR)) FROM t;
+```
+
+[#27502]: https://github.com/apache/datafusion/pull/27502
+
+### Decimal `avg` rounds instead of truncating
+
+`avg` over decimals now rounds its result to the output scale, half away from
+zero, instead of truncating it ([#27786]). Update expected results that relied
+on truncation. Only the last digit of an inexact average changes.
+
+```txt
+SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2)))) AS t(x);
+-- Before
+1.666666
+-- After
+1.666667
+```
+
+[#27786]: https://github.com/apache/datafusion/pull/27786
+
+### `FFI_ScalarUDF` passes scalar arguments as scalars
+
+`FFI_ScalarUDF::invoke_with_args` now takes its arguments as
+`FFI_ColumnarValue` instead of `WrappedArray`. A scalar argument reaches the
+producer as `ColumnarValue::Scalar` instead of an array repeated to
+`number_rows`. Both sides of the FFI boundary must be rebuilt against 57.0.0.
+See [#28408] for details.
+
+[#28408]: https://github.com/apache/datafusion/pull/28408
+
+### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+
+`SessionStateBuilder::new_from_existing` now keeps every function registered under the
+same names as in the existing `SessionState`. Previously it registered the functions again
+in a random order, so a built-in function could replace one that had overridden it.
+
+The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
+`window_functions()` no longer return the existing functions, only those added to the
+builder. Read the existing functions from the `SessionState` instead:
+
+```rust,ignore
+// Before
+let mut builder = SessionStateBuilder::new_from_existing(state);
+let functions = builder.scalar_functions().clone().unwrap_or_default();
+
+// After
+let functions = state.scalar_functions().clone();
+let builder = SessionStateBuilder::new_from_existing(state);
+```
 
 ## Past Upgrade Guides
 

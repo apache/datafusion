@@ -10,27 +10,42 @@ The [project introduction](../user-guide/introduction.md) explains the
 overview and goals of DataFusion, and our development efforts largely
 align to that vision.
 
+You can see what we have planned and request features for the next release on
+the relevant release ticket.
+
+- [57.0.0](https://github.com/apache/datafusion/issues/25901)
+
 ## Planning `EPIC`s
 
 DataFusion uses [GitHub issues] to track planned work. We collect related
-tickets using tracking issues marked with the `EPIC` label, containing
-discussion and links to more detailed items:
+tickets using [tracking issues marked with the `EPIC` label][all open epics], containing
+discussion and links to more detailed items.
 
 [github issues]: https://github.com/apache/datafusion/issues
-
-- [The current list of `EPIC`s can be found here.](https://github.com/apache/datafusion/issues?q=is%3Aissue%20state%3Aopen%20label%3AEPIC)
-
-- [The current list of `PROPOSAL EPIC` (that are not yet underway) can be found here.](https://github.com/apache/datafusion/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22PROPOSAL%20EPIC%22)
+[all open epics]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC
 
 Epics offer a high level roadmap of what the DataFusion community is thinking
-about. The epics are not meant to restrict possibilities, but rather help
+about. Epics are not meant to restrict possibilities, but rather help
 organize the community and make it easier to see where development is headed,
 align our work, and inspire additional contributions.
 
 We also welcome contributions for items not covered by epics. However, before
 submitting a large PR, we strongly suggest and request you start a conversation as described in [Discussing New Features](#discussing-new-features) below.
 
-[dev@arrow.apache.org]: mailto:dev@arrow.apache.org
+### Release-specific EPIC
+
+We try to mark active epics with a release-specific label, such as [`v57-EPIC`
+for DataFusion 57]. The label tells contributors which epics are likely to get
+maintainer attention during that release, but it does not imply a deadline for
+completion. Epics may span multiple releases, and we add a label for each
+release we have committers helping drive the work.
+
+Only committers can add the release EPIC label. When adding the label, they
+ensure the names and roles of the committer(s) who have volunteered to help with
+design and PR reviews are listed at the top of the epic, so others know whom to
+contact.
+
+[`v57-EPIC` for DataFusion 57]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC%20label%3Av57-EPIC
 
 ## Quarterly Roadmap
 
@@ -40,15 +55,15 @@ roadmap using GitHub issues, approximately quarterly, and invite you to join the
 discussion.
 
 The current roadmap discussion is
-[DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882).
+[DataFusion 2027 Q1 Roadmap](https://github.com/apache/datafusion/issues/28297).
 
 For more information:
 
 1. [Search for issues labeled `roadmap`](https://github.com/apache/datafusion/issues?q=is%3Aissue%20%20%20roadmap)
-2. [DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882)
-3. [DataFusion Road Map: Q1 2026](https://github.com/apache/datafusion/issues/18494)
-4. [DataFusion Road Map: Q3-Q4 2025](https://github.com/apache/datafusion/issues/15878)
-5. [2024 Q4 / 2025 Q1 Roadmap](https://github.com/apache/datafusion/issues/13274)
+2. [DataFusion 2027 Q1 Roadmap](https://github.com/apache/datafusion/issues/28297)
+3. [DataFusion 2026 Q4 Roadmap](https://github.com/apache/datafusion/issues/26684)
+4. [DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882)
+5. [DataFusion Road Map: Q1 2026](https://github.com/apache/datafusion/issues/18494)
 
 ## Improvement Proposals
 
@@ -59,10 +74,9 @@ a good idea to open one for discussion. Advanced discussion helps avoid wasted
 effort by determining if the feature is a good fit for DataFusion before too
 much time is invested. Discussion on a ticket can help gather feedback from the
 community and is likely easier to discuss than a 1000 line PR.
-
-Maintainers will mark major proposals as `PROPOSED EPIC` to make them more
-visible, but we are very limited on review bandwidth. If you open a ticket and it
-doesn't get any response, try `@`-mentioning recently active community members
+If you open a ticket and it
+doesn't get any response, try finding a related epic or
+try `@`-mentioning recently active community members
 in the ticket, or [posting to the mailing list or Discord](communication.md).
 
 ### Supervising Maintainers
@@ -75,8 +89,8 @@ recommend finding such maintainer upfront; otherwise, your PRs may
 remain unreviewed for a very long time.
 
 Supervising maintainers have no additional formal authority and there is
-currently no formal process for appointing, approving or tracking who has that
-role for a given epic. Instead, we rely on discussion on the ticket or PR.
+no formal appointment process. For example, a committer and a contributor can
+agree on their roles while reviewing a proof-of-concept PR.
 Helping complete an epic is a significant time commitment, so maintainers are
 more likely to help features they are particularly interested in or align with
 their own project's use of DataFusion.
