@@ -3775,6 +3775,79 @@ logical_plan
 statement ok
 drop table d64;
 
+# Date64 preserves sub-day milliseconds, so a sub-day granularity bucket is
+# the millisecond range starting at midnight, not the whole day. The noon
+# row must not match the midnight hour bucket. EXPLAIN only displays dates,
+# so the result checks verify the millisecond precision of the bounds.
+statement ok
+create table d64_subday as
+select id, arrow_cast(v, 'Date64') as d
+from (values (1, 1735689600000), (2, 1735689600001),
+             (3, 1735732800000), (4, 1735776000000),
+             (5, -1), (6, -3600000)) as t(id, v);
+
+query I
+select id from d64_subday
+where date_trunc('hour', d) = arrow_cast('2025-01-01T00:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+1
+2
+
+query I
+select id from d64_subday
+where date_trunc('millisecond', d) = arrow_cast('2025-01-01T00:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+1
+
+query I
+select id from d64_subday
+where date_trunc('hour', d) > arrow_cast('2025-01-01T00:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+3
+4
+
+query I
+select id from d64_subday
+where date_trunc('minute', d) = arrow_cast('2025-01-01T00:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+1
+2
+
+# Rows before the epoch keep their sub-day milliseconds too.
+query I
+select id from d64_subday
+where date_trunc('hour', d) < arrow_cast('2025-01-01T00:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+5
+6
+
+query I
+select id from d64_subday
+where date_trunc('hour', d) <> arrow_cast('2025-01-01T00:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+3
+4
+5
+6
+
+# Non-midnight literal: no rewrite, the original predicate still matches
+# the noon row.
+query I
+select id from d64_subday
+where date_trunc('hour', d) = arrow_cast('2025-01-01T12:00:00', 'Timestamp(Nanosecond, None)')
+order by id;
+----
+3
+
+statement ok
+drop table d64_subday;
+
 # Time column: signature accepts Time as exact match (no cast), so the column
 # arrives raw. All valid-for-Time granularities are fixed-width, so the
 # preimage is a half-open Time interval against the raw column.
