@@ -88,3 +88,7 @@ harness = false
 [[bench]]
 name = "type_coercion"
 harness = false
+
+[[bench]]
+name = "simplify_expr_chains"
+harness = false
