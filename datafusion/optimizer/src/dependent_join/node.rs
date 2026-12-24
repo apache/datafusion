@@ -22,7 +22,7 @@ use datafusion_expr::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 #[expect(
     dead_code,
-    reason = "the spike creates inner, left, mark and single joins in later steps"
+    reason = "the spike creates inner, left and mark joins in later steps"
 )]
 pub(crate) enum DependentJoinKind {
     Inner,

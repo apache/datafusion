@@ -64,14 +64,16 @@ impl OptimizerRule for DecorrelateDependentJoins {
         }
 
         // Replace each supported subquery with a dependent join.
-        let with_joins = plan.clone().transform_up(create_dependent_joins)?;
+        let names = Names::for_plan(&plan)?;
+        let with_joins = plan
+            .clone()
+            .transform_up(|plan| create_dependent_joins(plan, &names))?;
         if !with_joins.transformed {
             return Ok(Transformed::no(plan));
         }
 
         // Remove the dependent joins from the top down, and stop at the first
         // one that cannot be removed.
-        let names = Names::for_plan(&plan)?;
         let mut declined = None;
         let removed = with_joins.data.transform_down(|plan| {
             let Some(join) = DependentJoin::from_plan(&plan) else {

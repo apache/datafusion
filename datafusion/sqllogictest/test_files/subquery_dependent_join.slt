@@ -114,8 +114,84 @@ physical_plan
 05)----FilterExec: a@0 > 1
 06)------DataSourceExec: partitions=1, partition_sizes=[1]
 
-query error Physical plan does not support logical expression ScalarSubquery
+# A correlated scalar subquery over an aggregate without GROUP BY. Expected
+# rows from DuckDB.
+query II rowsort
 SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+----
+1 1
+2 NULL
+NULL NULL
+
+query TT
+EXPLAIN SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+----
+logical_plan
+01)Projection: t.a, __dj_scalar_1 AS max(u.b)
+02)--MaterializedCte: name=__dj_domain_3
+03)----Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+04)------Projection: t.a AS __dj_binding_2
+05)--------TableScan: t projection=[a]
+06)----Projection: t.a, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+07)------Left Join: t.a = __dj_right_7.__dj_binding_2
+08)--------TableScan: t projection=[a]
+09)--------SubqueryAlias: __dj_right_7
+10)----------Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int32(NULL) ELSE __dj_grouped_5.max(u.b) END AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+11)------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+12)--------------SubqueryAlias: __dj_domain_scan_4
+13)----------------MaterializedCteScan: name=__dj_domain_3
+14)--------------SubqueryAlias: __dj_grouped_5
+15)----------------Projection: __dj_binding_2, max(u.b) AS max(u.b), Boolean(true) AS __dj_present_6
+16)------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(u.b)]]
+17)--------------------Inner Join: u.b = __dj_binding_2
+18)----------------------TableScan: u projection=[b]
+19)----------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[a@0 as a, __dj_scalar_1@1 as max(u.b)]
+02)--MaterializedCteExec: name=__dj_domain_3
+03)----AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+04)------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+05)--------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+06)----------ProjectionExec: expr=[a@0 as __dj_binding_2]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+08)----HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, a@0)], projection=[a@2, __dj_scalar_1@0], NullsEqual: true
+09)------CoalescePartitionsExec
+10)--------ProjectionExec: expr=[CASE WHEN __dj_present_6@0 IS NULL THEN NULL ELSE max(u.b)@1 END as __dj_scalar_1, __dj_binding_2@2 as __dj_binding_2]
+11)----------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_present_6@3, max(u.b)@2, __dj_binding_2@0], NullsEqual: true
+12)------------CoalescePartitionsExec
+13)--------------MaterializedCteScanExec: name=__dj_domain_3
+14)------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, max(u.b)@1 as max(u.b), true as __dj_present_6]
+15)--------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[max(u.b)]
+16)----------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+17)------------------AggregateExec: mode=Partial, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[max(u.b)]
+18)--------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+19)----------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, b@0)], projection=[b@1, __dj_binding_2@0]
+20)------------------------CoalescePartitionsExec
+21)--------------------------MaterializedCteScanExec: name=__dj_domain_3
+22)------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+23)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# correlated_count_with_having_on_outer_column in subquery_decorrelation.slt.
+# With `after_existing`, ScalarSubqueryToJoin raises an error for it before
+# DecorrelateDependentJoins runs. Expected rows from DuckDB.
+query III
+SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d) ORDER BY x.d, x.a;
+----
+1 1 1
+2 1 NULL
+1 9 NULL
+
+# A `CASE` evaluates its results only for some rows, so a subquery in one
+# stays in the plan. Its first condition is evaluated for every row.
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, CASE WHEN a > 1 THEN (SELECT max(b) FROM u WHERE u.b = t.a) END FROM t;
+
+query IB rowsort
+SELECT a, CASE WHEN (SELECT max(b) FROM u WHERE u.b = t.a) IS NULL THEN true ELSE false END FROM t;
+----
+1 false
+2 true
+NULL true
 
 query error Physical plan does not support logical expression OuterReferenceColumn
 SELECT a, s.b FROM t, LATERAL (SELECT b FROM u WHERE u.b = t.a) AS s;
@@ -676,6 +752,15 @@ NULL 40
 # aggregates". The rule declines it.
 query error Physical plan does not support logical expression Exists
 SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b FROM t2 GROUP BY t2.b HAVING t2.b > min(t1.b));
+
+# The pulled-up predicates read two columns named `a` of the right input. The
+# alias that the rule gives the right input renames the second one. Expected
+# rows from DuckDB.
+query II
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 x, t2 y WHERE x.a = t1.a AND y.a = t1.a + 3) ORDER BY a, b;
+----
+1 10
+1 11
 
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;

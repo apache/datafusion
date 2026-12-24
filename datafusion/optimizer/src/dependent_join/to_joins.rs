@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, NullEquality, Result};
+use datafusion_common::{Column, DFSchemaRef, NullEquality, Result};
+use datafusion_expr::logical_plan::{Projection, SubqueryAlias};
 use datafusion_expr::{
-    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
+    Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
 };
 
 use super::node::{DependentJoin, DependentJoinKind};
@@ -33,10 +34,22 @@ pub(super) fn remove_dependent_join(
     let join_type = match join.kind {
         DependentJoinKind::Semi => JoinType::LeftSemi,
         DependentJoinKind::Anti => JoinType::LeftAnti,
+        // DataFusion has no join that fails when a row of the left input finds
+        // a second match. Until it has one, the rule accepts only a right input
+        // that returns at most one row for each binding, for which a left join
+        // gives the same rows.
+        DependentJoinKind::Single if returns_one_row_per_binding(&join.right) => {
+            JoinType::Left
+        }
+        DependentJoinKind::Single => {
+            return Ok(Removal::Declined(format!(
+                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY",
+                join.right.display()
+            )));
+        }
         kind @ (DependentJoinKind::Inner
         | DependentJoinKind::Left
-        | DependentJoinKind::Mark
-        | DependentJoinKind::Single) => {
+        | DependentJoinKind::Mark) => {
             return Ok(Removal::Declined(format!(
                 "dependent joins of kind {kind} are not supported"
             )));
@@ -119,25 +132,25 @@ pub(super) fn remove_dependent_join(
     // Match each row of the left input with the results for its bindings.
     // NULL equals NULL here: a row of D stands for one combination of binding
     // values, including combinations that contain NULL.
-    let alias = names.next("right");
+    let right = AliasedRight::new(right, &names.next("right"))?;
     let left_keys = bindings
         .iter()
         .map(|(column, _)| column.clone())
         .collect::<Vec<_>>();
     let right_keys = bindings
         .iter()
-        .map(|(_, name)| Column::new(Some(alias.as_str()), name))
-        .collect::<Vec<_>>();
-    let right = LogicalPlanBuilder::from(right).alias(alias)?.build()?;
+        .map(|(_, name)| right.column(&Column::new_unqualified(name)))
+        .collect::<Result<Vec<_>>>()?;
     let joined = LogicalPlanBuilder::from(left.read())
         .join_detailed(
-            right,
+            right.plan.clone(),
             join_type,
             (left_keys, right_keys),
             None,
             NullEquality::NullEqualsNull,
         )?
         .build()?;
+    let joined = restore_schema(joined, join, &right)?;
 
     let plan = domain_cte.build(joined)?.into();
     Ok(Removal::Removed(left.wrap(plan)?))
@@ -153,18 +166,15 @@ fn join_on_pulled_up_predicates(
 ) -> Result<LogicalPlan> {
     let PulledUp { plan, predicates } = pulled_up;
 
-    // The alias keeps the columns of the right input apart from those of the
-    // left input when both read the same table. The predicates read columns of
-    // the right input by their names under the alias, and the bindings as
-    // columns of the left input.
-    let alias = names.next("right");
+    // The predicates read columns of the right input as columns of `plan`,
+    // and the bindings as outer references to columns of the left input.
+    let right = AliasedRight::new(plan, &names.next("right"))?;
     let mut condition = vec![];
     for predicate in predicates {
         let predicate = predicate.transform_up(|expr| match expr {
-            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(Column::new(
-                Some(alias.as_str()),
-                column.name,
-            )))),
+            Expr::Column(column) => {
+                Ok(Transformed::yes(Expr::Column(right.column(&column)?)))
+            }
             Expr::OuterReferenceColumn(_, column) => {
                 Ok(Transformed::yes(Expr::Column(column)))
             }
@@ -178,10 +188,83 @@ fn join_on_pulled_up_predicates(
         condition.push(lit(true));
     }
 
-    let right = LogicalPlanBuilder::from(plan).alias(alias)?.build()?;
-    LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
-        .join_on(right, join_type, condition)?
+    let joined = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
+        .join_on(right.plan.clone(), join_type, condition)?
+        .build()?;
+    restore_schema(joined, join, &right)
+}
+
+/// The right input of the join that replaces a dependent join, under an alias
+/// that keeps its columns apart from those of the left input when both read
+/// the same table.
+///
+/// The alias renames the columns whose names repeat (`k`, `k:1`), so a column
+/// of the aliased plan is found by its position in the plan before the alias.
+struct AliasedRight {
+    plan: LogicalPlan,
+    unaliased: DFSchemaRef,
+}
+
+impl AliasedRight {
+    fn new(plan: LogicalPlan, alias: &str) -> Result<Self> {
+        let unaliased = Arc::clone(plan.schema());
+        let plan = LogicalPlanBuilder::from(plan).alias(alias)?.build()?;
+        Ok(Self { plan, unaliased })
+    }
+
+    /// Returns the column of the aliased plan that is `column` of the plan
+    /// before the alias.
+    fn column(&self, column: &Column) -> Result<Column> {
+        let index = self.unaliased.index_of_column(column)?;
+        Ok(Column::from(self.plan.schema().qualified_field(index)))
+    }
+}
+
+/// Returns `joined`, the join that replaces `join`, with the schema of `join`.
+///
+/// For a kind that returns the columns of the right input, `joined` also
+/// returns the columns that the rule added to the right input, and returns the
+/// right input's columns under the alias of `right`.
+fn restore_schema(
+    joined: LogicalPlan,
+    join: &DependentJoin,
+    right: &AliasedRight,
+) -> Result<LogicalPlan> {
+    match join.kind {
+        DependentJoinKind::Semi | DependentJoinKind::Anti => return Ok(joined),
+        DependentJoinKind::Inner
+        | DependentJoinKind::Left
+        | DependentJoinKind::Mark
+        | DependentJoinKind::Single => {}
+    }
+    let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
+    let right_columns = join
+        .right
+        .schema()
+        .iter()
+        .map(|(qualifier, field)| {
+            let column = right.column(&Column::from((qualifier, field)))?;
+            Ok(Expr::Column(column).alias_qualified(qualifier.cloned(), field.name()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    LogicalPlanBuilder::from(joined)
+        .project(left_columns.chain(right_columns))?
         .build()
+}
+
+/// Returns true if `plan` ends in an aggregate without `GROUP BY`, through
+/// operators that return at most as many rows as their input, so that it
+/// returns at most one row for each binding.
+fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(Projection { input, .. })
+        | LogicalPlan::Filter(Filter { input, .. })
+        | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => {
+            returns_one_row_per_binding(input)
+        }
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        _ => false,
+    }
 }
 
 /// How the rule reads the left input of a dependent join twice: once to build
