@@ -9,9 +9,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::PhysicalExpr;
-use crate::expressions::Literal;
+use crate::expressions::{DynamicFilterPhysicalExpr, Literal};
 use crate::physical_expr::physical_exprs_bag_equal;
-use crate::simplifier::const_evaluator::create_dummy_batch;
+use crate::simplifier::const_evaluator::{
+    create_dummy_batch, should_evaluate_const_expr,
+};
 
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -115,7 +117,10 @@ fn try_evaluate_constant_list(
     // batch, so require literal leaves before treating the list as constant.
     for expr in list {
         if expr.exists(|e| {
-            Ok(e.is_volatile_node() || (e.children().is_empty() && !e.is::<Literal>()))
+            Ok(e.is_volatile_node()
+                || e.is::<DynamicFilterPhysicalExpr>()
+                || (e.children().is_empty() && !e.is::<Literal>())
+                || !should_evaluate_const_expr(e))
         })? {
             return Ok(None);
         }
@@ -3219,6 +3224,43 @@ mod tests {
         let expr = InListExpr::try_new(lit(6i32), vec![item], false, batch.schema_ref())?;
 
         assert!(expr.static_filter.is_some());
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![true]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_dynamic_filter_item() -> Result<()> {
+        let batch = create_dummy_batch()?;
+        let item = Arc::new(DynamicFilterPhysicalExpr::new(vec![lit(0i32)], lit(5i32)));
+        let expr = InListExpr::try_new(
+            lit(5i32),
+            vec![Arc::clone(&item) as _],
+            false,
+            batch.schema_ref(),
+        )?;
+        item.update(lit(6i32))?;
+
+        assert!(expr.static_filter.is_none());
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![false]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_skips_expensive_constant_item() -> Result<()> {
+        // Valid at runtime but too large to compile during planning.
+        let batch = create_dummy_batch()?;
+        let item = binary(
+            lit("aaaaa"),
+            Operator::RegexMatch,
+            lit("a{5}{5}{5}{5}{5}{5}"),
+            batch.schema_ref(),
+        )?;
+        let expr =
+            InListExpr::try_new(lit(false), vec![item], false, batch.schema_ref())?;
+
+        assert!(expr.static_filter.is_none());
         let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
         assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![true]));
         Ok(())
