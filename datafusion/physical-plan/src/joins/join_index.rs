@@ -165,6 +165,17 @@ impl JoinIndexMap {
     pub(crate) fn contain_keys(&self, keys: &[ArrayRef]) -> Result<BooleanArray> {
         self.index.contain_keys(keys)
     }
+
+    /// Calls `f` with the hash of each distinct build key.
+    ///
+    /// The hashes are the ones that `create_hashes` gives for the key columns
+    /// with the `random_state` of this index. So a filter of these hashes keeps
+    /// every probe row that has a match, except a row with a NULL key: a single
+    /// NULL key has no hash here.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn for_each_distinct_hash(&self, f: &mut dyn FnMut(u64)) {
+        self.index.for_each_distinct_hash(&self.random_state, f)
+    }
 }
 
 #[cfg(test)]
@@ -182,11 +193,10 @@ mod tests {
     };
     use rstest::rstest;
 
-    /// The dynamic filter hashes probe keys with `create_hashes`, while
-    /// `IntegerDirectory` rehashes the key stored in each entry. If the two
-    /// disagree for a type, the filter silently drops matching probe rows.
+    /// The dynamic filter hashes the probe keys with `create_hashes`. If an index
+    /// gives other hashes, or misses a key, the filter drops matching probe rows.
     #[rstest]
-    fn contain_hashes_accepts_every_build_key(
+    fn distinct_hashes_hold_every_build_key(
         #[values(
             DataType::Int8,
             DataType::Int16,
@@ -195,27 +205,73 @@ mod tests {
             DataType::UInt8,
             DataType::UInt16,
             DataType::UInt32,
-            DataType::UInt64
+            DataType::UInt64,
+            DataType::Utf8,
+            DataType::Float64
         )]
         data_type: DataType,
+        #[values(NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull)]
+        null_equality: NullEquality,
+        #[values(false, true)] dense: bool,
+        #[values(false, true)] force_u64: bool,
     ) -> Result<()> {
-        // `-1` and the 33-bit value become NULL for the types they do not fit.
-        let values = Int64Array::from(vec![Some(-1), Some(7), Some((1 << 33) + 5), None]);
-        let keys = [cast(&values, &data_type)?];
+        let integer = data_type.is_integer();
+        if dense && (!integer || null_equality == NullEquality::NullEqualsNull) {
+            return Ok(());
+        }
+        let first = if data_type.is_signed_integer() { -3 } else { 3 };
+        let last = first + 90;
+        // Gaps, duplicates and NULLs. `-1` and the 33-bit value become NULL for
+        // the types that they do not fit.
+        let mut values: Vec<Option<i64>> = (first..=last)
+            .filter(|key: &i64| key % 3 == 0)
+            .flat_map(|key| vec![Some(key); 1 + key.rem_euclid(2) as usize])
+            .collect();
+        values.push(None);
+        if !dense {
+            values.extend([Some(-1), Some((1 << 33) + 5), None]);
+        }
+        let keys = [cast(&Int64Array::from(values), &data_type)?];
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let reservation = MemoryConsumer::new("join index test").register(&pool);
         let random_state = RandomState::default();
-        let index = JoinIndexMap::try_new(
-            &keys,
-            &random_state,
-            NullEquality::NullEqualsNull,
-            None,
-            keys[0].len(),
-            &reservation,
-        )?;
-        let mut hashes = vec![0; keys[0].len()];
-        create_hashes(&keys, &random_state, &mut hashes)?;
-        assert_eq!(index.contain_hashes(&hashes).true_count(), hashes.len());
+        let index = JoinIndexMap {
+            index: IndexWidth::build(
+                &keys,
+                &random_state,
+                null_equality,
+                dense.then_some((first as u64, last as u64)),
+                keys[0].len(),
+                &reservation,
+                force_u64,
+            )?,
+            random_state: random_state.clone(),
+            null_equality,
+        };
+        assert_eq!(index.is_dense(), dense);
+
+        let mut row_hashes = vec![0; keys[0].len()];
+        create_hashes(&keys, &random_state, &mut row_hashes)?;
+        let null_has_hash = !integer && null_equality == NullEquality::NullEqualsNull;
+        let mut expected: Vec<u64> = (0..keys[0].len())
+            .filter(|&row| keys[0].is_valid(row) || null_has_hash)
+            .map(|row| row_hashes[row])
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        let mut hashes = vec![];
+        index.for_each_distinct_hash(&mut |hash| hashes.push(hash));
+        // One hash per key, also when all hashes collide
+        let null_without_hash = integer
+            && null_equality == NullEquality::NullEqualsNull
+            && keys[0].null_count() > 0;
+        assert_eq!(
+            hashes.len() + usize::from(null_without_hash),
+            index.num_of_distinct_key()
+        );
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes, expected);
         Ok(())
     }
 

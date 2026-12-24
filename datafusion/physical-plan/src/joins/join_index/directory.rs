@@ -192,6 +192,18 @@ impl IndexWidth {
             _ => internal_err!("Dense join index lookup requires an integer directory"),
         }
     }
+
+    /// See [`JoinIndexMap::for_each_distinct_hash`](super::JoinIndexMap::for_each_distinct_hash).
+    pub(super) fn for_each_distinct_hash(
+        &self,
+        random_state: &RandomState,
+        f: &mut dyn FnMut(u64),
+    ) {
+        match self {
+            IndexWidth::U32(index) => index.for_each_distinct_hash(random_state, f),
+            IndexWidth::U64(index) => index.for_each_distinct_hash(random_state, f),
+        }
+    }
 }
 
 /// See [`JoinHashIndex`] for the design overview.
@@ -359,6 +371,16 @@ impl<T: RowId> JoinHashIndex<T> {
             KeyDirectory::Integer(integer) => integer.contains_hash(hash, random_state),
             // A hash-only filter cannot reject values from an integer directory.
             KeyDirectory::Dense(_) => true,
+        }
+    }
+
+    fn for_each_distinct_hash(&self, random_state: &RandomState, f: &mut dyn FnMut(u64)) {
+        match &self.directory {
+            KeyDirectory::General(general) => general.for_each_distinct_hash(f),
+            KeyDirectory::Integer(integer) => {
+                integer.for_each_distinct_hash(random_state, f)
+            }
+            KeyDirectory::Dense(dense) => dense.for_each_distinct_hash(random_state, f),
         }
     }
 }
