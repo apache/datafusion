@@ -911,10 +911,14 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// The nodes it adds are the three above, so a node that returns `true`
     /// here:
     ///
-    /// - must have exactly one child, and
+    /// - must have exactly one child,
     /// - must be safe to remove: without a fetch, it returns the rows of its
-    ///   input, and anything else it provides, such as an order across
-    ///   partitions, is added again when the plan requires it.
+    ///   input, and anything else it provides is added again when the plan
+    ///   requires it, and
+    /// - must not merge sorted partitions into one ordered partition, unless it
+    ///   is a [`SortPreservingMergeExec`]. A limit can depend on that order
+    ///   without declaring it, and `EnsureRequirements` does not recognize
+    ///   other merges there.
     ///
     /// The default follows [`Self::downcast_delegate`], and is `false` for a
     /// node without one.
