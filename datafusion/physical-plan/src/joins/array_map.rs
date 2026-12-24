@@ -229,7 +229,6 @@ impl ArrayMap {
     }
 
     /// The index of one build row for each distinct key.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn distinct_rows(&self) -> impl Iterator<Item = u32> + '_ {
         self.distinct_rows.iter().copied()
     }

@@ -31,7 +31,7 @@ use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
 use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
-    PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
+    PartitionBounds, PartitionBuildData, SharedBuildAccumulator, build_keys,
 };
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::AtRow;
@@ -678,17 +678,24 @@ impl HashJoinStream {
             .iter()
             .any(|array| array.logical_null_count() > 0);
 
+        let num_distinct = left_data.map().num_of_distinct_key();
+        let keys = build_keys(left_data.build());
+
         let build_data = match self.mode {
             PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                 partition_id: self.partition,
                 pushdown,
                 bounds,
                 keys_have_null,
+                num_distinct,
+                keys,
             },
             PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
                 pushdown,
                 bounds,
                 keys_have_null,
+                num_distinct,
+                keys,
             },
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
@@ -1283,6 +1290,8 @@ mod tests {
             pushdown: PushdownStrategy::Empty,
             bounds: PartitionBounds::new(vec![]),
             keys_have_null: false,
+            num_distinct: 0,
+            keys: Arc::new(|_| Ok(())),
         }
     }
 
