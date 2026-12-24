@@ -19837,6 +19837,9 @@ impl serde::Serialize for PartitionedFile {
         if self.arrow_schema.is_some() {
             len += 1;
         }
+        if self.metadata_size_hint.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PartitionedFile", len)?;
         if !self.path.is_empty() {
             struct_ser.serialize_field("path", &self.path)?;
@@ -19863,6 +19866,11 @@ impl serde::Serialize for PartitionedFile {
         if let Some(v) = self.arrow_schema.as_ref() {
             struct_ser.serialize_field("arrowSchema", v)?;
         }
+        if let Some(v) = self.metadata_size_hint.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("metadataSizeHint", ToString::to_string(&v).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -19883,6 +19891,8 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             "statistics",
             "arrow_schema",
             "arrowSchema",
+            "metadata_size_hint",
+            "metadataSizeHint",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -19894,6 +19904,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             Range,
             Statistics,
             ArrowSchema,
+            MetadataSizeHint,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -19922,6 +19933,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             "range" => Ok(GeneratedField::Range),
                             "statistics" => Ok(GeneratedField::Statistics),
                             "arrowSchema" | "arrow_schema" => Ok(GeneratedField::ArrowSchema),
+                            "metadataSizeHint" | "metadata_size_hint" => Ok(GeneratedField::MetadataSizeHint),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -19948,6 +19960,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                 let mut range__ = None;
                 let mut statistics__ = None;
                 let mut arrow_schema__ = None;
+                let mut metadata_size_hint__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Path => {
@@ -19996,6 +20009,14 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             }
                             arrow_schema__ = map_.next_value()?;
                         }
+                        GeneratedField::MetadataSizeHint => {
+                            if metadata_size_hint__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("metadataSizeHint"));
+                            }
+                            metadata_size_hint__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(PartitionedFile {
@@ -20006,6 +20027,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                     range: range__,
                     statistics: statistics__,
                     arrow_schema: arrow_schema__,
+                    metadata_size_hint: metadata_size_hint__,
                 })
             }
         }
