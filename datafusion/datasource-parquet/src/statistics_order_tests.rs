@@ -854,3 +854,43 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
     );
     assert!(pages.should_scan(0));
 }
+
+#[test]
+fn unknown_column_order_is_untrusted_for_every_physical_type() {
+    // parquet.thrift: if the reader does not support the column_orders value,
+    // it MUST ignore the statistics, for integers and floats as well as byte arrays.
+    for physical in [
+        PhysicalType::BOOLEAN,
+        PhysicalType::INT32,
+        PhysicalType::INT64,
+        PhysicalType::FLOAT,
+        PhysicalType::DOUBLE,
+    ] {
+        let schema = SchemaDescriptor::new(Arc::new(
+            ParquetType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    ParquetType::primitive_type_builder("c", physical)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap(),
+        ));
+        assert!(
+            has_untrusted_min_max_order(&schema, Some(&[ColumnOrder::UNKNOWN]), 0),
+            "{physical:?}"
+        );
+        assert!(
+            !has_untrusted_min_max_order(
+                &schema,
+                Some(&[ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
+                0
+            ),
+            "{physical:?}"
+        );
+        assert!(
+            !has_untrusted_min_max_order(&schema, None, 0),
+            "{physical:?}"
+        );
+    }
+}
