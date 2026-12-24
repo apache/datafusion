@@ -66,6 +66,7 @@ use crate::{
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 
+use arrow::array::downcast_run_array;
 use arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, OffsetSizeTrait,
 };
@@ -3183,74 +3184,156 @@ pub(super) fn new_join_hashmap(
     }
 }
 
-/// Estimates the memory newly allocated for `array`'s share of a concatenated
-/// array.
+/// Estimates the memory newly allocated when concatenating `arrays` of a single
+/// column into one array.
 ///
 /// Concatenating view arrays copies only the views and keeps sharing the data
 /// buffers of the inputs, which are already accounted for.
 ///
-/// A sliced list or map keeps its whole values array, but concatenating it
-/// copies only the values its offsets reference, so nested types are estimated
-/// recursively rather than with [`ArrayData::get_slice_memory_size`], which
-/// counts every child in full and would charge a build side made of many
-/// slices of one large list array for that array once per slice.
-fn estimate_concat_allocation(array: &dyn Array) -> Result<usize> {
-    let nulls = array
-        .nulls()
-        .map(|_| bit_util::ceil(array.len(), 8))
-        .unwrap_or_default();
-    match array.data_type() {
+/// A sliced list, map, or run-end encoded array keeps its whole values array,
+/// but concatenating it copies only the referenced slice, so nested types are
+/// estimated recursively across all input arrays rather than with
+/// [`ArrayData::get_slice_memory_size`], which counts every child in full.
+/// Similarly, when every dictionary array in `arrays` shares the same values
+/// buffer, Arrow's `concat` reuses it without copying.
+fn estimate_concat_allocation(arrays: &[&dyn Array]) -> Result<usize> {
+    let Some(first) = arrays.first() else {
+        return Ok(0);
+    };
+    let nulls: usize = arrays
+        .iter()
+        .map(|array| {
+            array
+                .nulls()
+                .map(|_| bit_util::ceil(array.len(), 8))
+                .unwrap_or_default()
+        })
+        .sum();
+    match first.data_type() {
         DataType::Utf8View | DataType::BinaryView => {
-            Ok(array.len() * size_of::<u128>() + nulls)
+            let views: usize = arrays.iter().map(|a| a.len() * size_of::<u128>()).sum();
+            Ok(views + nulls)
         }
         DataType::List(_) => {
-            let list = array.as_list::<i32>();
-            estimate_offsets_concat_allocation(
-                list.value_offsets(),
-                list.values().as_ref(),
-                nulls,
-            )
+            let mut offsets_size = 0;
+            let mut referenced = Vec::with_capacity(arrays.len());
+            for array in arrays {
+                let list = array.as_list::<i32>();
+                if let Some((size, values)) =
+                    referenced_slice(list.value_offsets(), list.values().as_ref())
+                {
+                    offsets_size += size;
+                    referenced.push(values);
+                }
+            }
+            let refs: Vec<_> = referenced.iter().map(|a| a.as_ref()).collect();
+            Ok(offsets_size + nulls + estimate_concat_allocation(&refs)?)
         }
         DataType::LargeList(_) => {
-            let list = array.as_list::<i64>();
-            estimate_offsets_concat_allocation(
-                list.value_offsets(),
-                list.values().as_ref(),
-                nulls,
-            )
+            let mut offsets_size = 0;
+            let mut referenced = Vec::with_capacity(arrays.len());
+            for array in arrays {
+                let list = array.as_list::<i64>();
+                if let Some((size, values)) =
+                    referenced_slice(list.value_offsets(), list.values().as_ref())
+                {
+                    offsets_size += size;
+                    referenced.push(values);
+                }
+            }
+            let refs: Vec<_> = referenced.iter().map(|a| a.as_ref()).collect();
+            Ok(offsets_size + nulls + estimate_concat_allocation(&refs)?)
         }
         DataType::Map(_, _) => {
-            let map = array.as_map();
-            estimate_offsets_concat_allocation(map.value_offsets(), map.entries(), nulls)
+            let mut offsets_size = 0;
+            let mut referenced = Vec::with_capacity(arrays.len());
+            for array in arrays {
+                let map = array.as_map();
+                if let Some((size, values)) =
+                    referenced_slice(map.value_offsets(), map.entries())
+                {
+                    offsets_size += size;
+                    referenced.push(values);
+                }
+            }
+            let refs: Vec<_> = referenced.iter().map(|a| a.as_ref()).collect();
+            Ok(offsets_size + nulls + estimate_concat_allocation(&refs)?)
         }
         // Slicing these slices their children as well
         DataType::FixedSizeList(_, _) => {
-            Ok(nulls + estimate_concat_allocation(array.as_fixed_size_list().values())?)
+            let values: Vec<_> = arrays
+                .iter()
+                .map(|a| a.as_fixed_size_list().values().as_ref())
+                .collect();
+            Ok(nulls + estimate_concat_allocation(&values)?)
         }
-        DataType::Struct(_) => array
-            .as_struct()
-            .columns()
-            .iter()
-            .try_fold(nulls, |size, column| {
-                Ok(size + estimate_concat_allocation(column.as_ref())?)
-            }),
-        _ => Ok(array.to_data().get_slice_memory_size()?),
+        DataType::Struct(_) => {
+            let num_fields = first.as_struct().num_columns();
+            (0..num_fields).try_fold(nulls, |size, i| {
+                let columns: Vec<_> = arrays
+                    .iter()
+                    .map(|a| a.as_struct().column(i).as_ref())
+                    .collect();
+                Ok(size + estimate_concat_allocation(&columns)?)
+            })
+        }
+        DataType::Dictionary(_, _) => {
+            let values: Vec<_> = arrays
+                .iter()
+                .map(|array| array.as_any_dictionary().values().to_data())
+                .collect();
+            // `concat` reuses the values only if every input has the same ones
+            let shared = values.iter().all(|data| data.ptr_eq(&values[0]));
+            arrays
+                .iter()
+                .zip(&values)
+                .try_fold(0, |size, (array, values)| {
+                    let keys = array.as_any_dictionary().keys().to_data();
+                    let values_size = if shared {
+                        0
+                    } else {
+                        values.get_slice_memory_size()?
+                    };
+                    Ok(size + keys.get_slice_memory_size()? + values_size)
+                })
+        }
+        DataType::RunEndEncoded(run_ends, _) => {
+            let values: Vec<_> = arrays
+                .iter()
+                .map(|array| {
+                    let array = *array;
+                    downcast_run_array!(
+                        array => array.values_slice(),
+                        _ => unreachable!("run-end encoded array"),
+                    )
+                })
+                .collect();
+            let refs: Vec<_> = values.iter().map(|array| array.as_ref()).collect();
+            let runs: usize = refs.iter().map(|array| array.len()).sum();
+            let run_end_width =
+                run_ends.data_type().primitive_width().unwrap_or_default();
+            Ok(runs * run_end_width + estimate_concat_allocation(&refs)?)
+        }
+        _ => arrays.iter().try_fold(0, |size, array| {
+            Ok(size + array.to_data().get_slice_memory_size()?)
+        }),
     }
 }
 
-/// Estimates the copy of an offsets-based nested array: its offsets, its
-/// nulls, and the range of `values` that `offsets` reference.
-fn estimate_offsets_concat_allocation<O: OffsetSizeTrait>(
+/// Returns the offsets buffer byte size and the range of `values` that
+/// `offsets` reference, or `None` when `offsets` is empty.
+fn referenced_slice<O: OffsetSizeTrait>(
     offsets: &[O],
     values: &dyn Array,
-    nulls: usize,
-) -> Result<usize> {
+) -> Option<(usize, ArrayRef)> {
     let (Some(first), Some(last)) = (offsets.first(), offsets.last()) else {
-        return Ok(nulls);
+        return None;
     };
     let start = first.as_usize();
-    let referenced = values.slice(start, last.as_usize() - start);
-    Ok(size_of_val(offsets) + nulls + estimate_concat_allocation(referenced.as_ref())?)
+    Some((
+        size_of_val(offsets),
+        values.slice(start, last.as_usize() - start),
+    ))
 }
 
 /// Concatenates the build side `batches` into a single batch, keeping
@@ -3270,10 +3353,12 @@ fn concat_build_batches(
     // Concatenating a single batch is zero-copy
     let copy_size = if batches.len() > 1 {
         let mut copy_size = 0;
-        for batch in batches.iter() {
-            for array in batch.columns() {
-                copy_size += estimate_concat_allocation(array.as_ref())?;
-            }
+        for col in 0..schema.fields().len() {
+            let arrays: Vec<_> = batches
+                .iter()
+                .map(|batch| batch.column(col).as_ref())
+                .collect();
+            copy_size += estimate_concat_allocation(&arrays)?;
         }
         copy_size
     } else {
@@ -9288,6 +9373,118 @@ mod tests {
         )?;
         assert_eq!(batch, expected);
         assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
+        Ok(())
+    }
+
+    /// Build batches that share one dictionary reuse its values buffer on
+    /// concat, so only the keys should be reserved.
+    #[test]
+    fn concat_build_batches_shared_dictionary_not_reserved_per_batch() -> Result<()> {
+        let num_batches = 32;
+        let batch_rows = 64;
+        let dict_len = 2000;
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..dict_len).map(|i| format!("a long dictionary value string {i:06}")),
+        ));
+        let keys = Int32Array::from_iter_values((0..batch_rows).map(|i| i % dict_len));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "name",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+
+        let mut batches = Vec::with_capacity(num_batches);
+        for _ in 0..num_batches {
+            let dict = DictionaryArray::new(keys.clone(), Arc::clone(&values));
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(dict)],
+            )?);
+        }
+
+        let col_refs: Vec<&dyn Array> =
+            batches.iter().map(|b| b.column(0).as_ref()).collect();
+        let estimated = estimate_concat_allocation(&col_refs)?;
+        let values_size = values.to_data().get_slice_memory_size()?;
+        assert!(
+            estimated < values_size,
+            "expected shared dict estimate ({estimated}) < values size ({values_size})"
+        );
+
+        let keys_size: usize = batches
+            .iter()
+            .map(|b| {
+                b.column(0)
+                    .as_any_dictionary()
+                    .keys()
+                    .to_data()
+                    .get_slice_memory_size()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(estimated, keys_size);
+
+        let inputs: usize = batches.iter().map(get_record_batch_memory_size).sum();
+        let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(inputs + estimated + 1024));
+        let (mut reservation, inputs_reserved) = reserve_inputs(&batches, &pool)?;
+        let expected = concat_batches(&schema, batches.iter())?;
+        let batch = concat_build_batches(
+            &schema,
+            &mut batches,
+            inputs_reserved,
+            &mut reservation,
+            &metrics,
+        )?;
+        assert_eq!(batch, expected);
+        assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
+        Ok(())
+    }
+
+    /// When build batches use distinct dictionary value buffers, concat must
+    /// copy values too, so their sizes are included in the estimate.
+    #[test]
+    fn concat_build_batches_distinct_dictionaries_reserve_values() -> Result<()> {
+        let keys = Int32Array::from_iter_values([0, 1, 2, 3]);
+        let v1: ArrayRef =
+            Arc::new(StringArray::from_iter_values(["aa", "bb", "cc", "dd"]));
+        let v2: ArrayRef =
+            Arc::new(StringArray::from_iter_values(["ee", "ff", "gg", "hh"]));
+        let d1 = DictionaryArray::new(keys.clone(), Arc::clone(&v1));
+        let d2 = DictionaryArray::new(keys, Arc::clone(&v2));
+        let col_refs: Vec<&dyn Array> = vec![&d1, &d2];
+
+        let estimated = estimate_concat_allocation(&col_refs)?;
+        let expected = d1.keys().to_data().get_slice_memory_size()?
+            + d2.keys().to_data().get_slice_memory_size()?
+            + v1.to_data().get_slice_memory_size()?
+            + v2.to_data().get_slice_memory_size()?;
+        assert_eq!(estimated, expected);
+        Ok(())
+    }
+
+    /// Slices of a run-end encoded array should charge only the referenced
+    /// runs and values slice rather than the entire backing buffer.
+    #[test]
+    fn concat_build_batches_run_end_encoded_reserves_sliced_values() -> Result<()> {
+        use arrow::array::RunArray;
+        let run_ends = Int32Array::from_iter_values((1..=64).map(|i| i * 4));
+        let values = StringArray::from_iter_values(
+            (0..64).map(|i| format!("run-encoded-value-{i:04}")),
+        );
+        let ree = RunArray::try_new(&run_ends, &values)?;
+        let s1 = ree.slice(0, 4);
+        let s2 = ree.slice(4, 4);
+        let col_refs: Vec<&dyn Array> = vec![&s1, &s2];
+
+        let estimated = estimate_concat_allocation(&col_refs)?;
+        let full_size = s1.to_data().get_slice_memory_size()?
+            + s2.to_data().get_slice_memory_size()?;
+        assert!(
+            estimated < full_size,
+            "expected REE estimate ({estimated}) < full slice sizes ({full_size})"
+        );
         Ok(())
     }
 
