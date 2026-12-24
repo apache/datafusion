@@ -1601,6 +1601,47 @@ pub trait AsExecutionPlan: Debug + Send + Sync + Clone {
         Self: Sized;
 }
 
+/// Codec for encoding and decoding custom physical plans, expressions, and
+/// stateful functions.
+///
+/// Prefer per-type decoder registries backed by [`ProtoDecoderRegistry`] for
+/// new extensions and when migrating existing codecs. Each extension type
+/// writes its own wire name and state, and the decoding session registers
+/// decoders in any order with
+/// [`SessionConfig::update_extension`]. Name collisions fail at registration
+/// instead of silently decoding the wrong type.
+///
+/// | `PhysicalExtensionCodec` method | Preferred `ProtoDecoderRegistry` API |
+/// | --- | --- |
+/// | [`try_encode`](Self::try_encode) / [`try_decode`](Self::try_decode) | [`ExecutionPlan::try_to_proto`] + [`ExtensionPlanFromProto`] |
+/// | [`try_encode_expr`](Self::try_encode_expr) / [`try_decode_expr`](Self::try_decode_expr) | [`PhysicalExpr::try_to_proto`] + [`ExtensionExprFromProto`] |
+/// | `DataSourceExec` custom source | [`DataSource::try_to_proto_source`] + [`ExtensionDataSourceFromProto`] |
+/// | `DataSourceExec` custom file source | [`FileSource::try_to_proto_file_source`] + [`ExtensionFileSourceFromProto`] |
+/// | `DataSinkExec` custom sink | [`DataSink::try_to_proto_sink`] + [`ExtensionDataSinkFromProto`] |
+/// | [`try_encode_udf`](Self::try_encode_udf) / [`try_decode_udf`](Self::try_decode_udf) | [`ScalarUDFImpl::try_encode_state`] + [`ScalarUdfFromProto`] |
+/// | [`try_encode_udaf`](Self::try_encode_udaf) / [`try_decode_udaf`](Self::try_decode_udaf) | [`AggregateUDFImpl::try_encode_state`] + [`AggregateUdfFromProto`] |
+/// | [`try_encode_udwf`](Self::try_encode_udwf) / [`try_decode_udwf`](Self::try_decode_udwf) | [`WindowUDFImpl::try_encode_state`] + [`WindowUdfFromProto`] |
+/// | [`try_encode_higher_order_function`](Self::try_encode_higher_order_function) / [`try_decode_higher_order_function`](Self::try_decode_higher_order_function) | [`HigherOrderUDFImpl::try_encode_state`] + [`HigherOrderUdfFromProto`] |
+///
+/// `PhysicalExtensionCodec` remains supported as a fallback for legacy unnamed
+/// payloads and third-party types that cannot implement the per-type traits.
+/// See the [`extension_crate` example] for a complete migration target.
+///
+/// [`SessionConfig::update_extension`]: datafusion_execution::config::SessionConfig::update_extension
+/// [`ExtensionPlanFromProto`]: datafusion_physical_plan::proto::ExtensionPlanFromProto
+/// [`ExtensionExprFromProto`]: datafusion_physical_plan::proto::ExtensionExprFromProto
+/// [`ExtensionDataSourceFromProto`]: datafusion_datasource::source::ExtensionDataSourceFromProto
+/// [`ExtensionFileSourceFromProto`]: datafusion_datasource::file::ExtensionFileSourceFromProto
+/// [`ExtensionDataSinkFromProto`]: datafusion_datasource::sink::ExtensionDataSinkFromProto
+/// [`ScalarUDFImpl::try_encode_state`]: datafusion_expr::ScalarUDFImpl::try_encode_state
+/// [`ScalarUdfFromProto`]: datafusion_execution::proto::ScalarUdfFromProto
+/// [`AggregateUDFImpl::try_encode_state`]: datafusion_expr::AggregateUDFImpl::try_encode_state
+/// [`AggregateUdfFromProto`]: datafusion_execution::proto::AggregateUdfFromProto
+/// [`WindowUDFImpl::try_encode_state`]: datafusion_expr::WindowUDFImpl::try_encode_state
+/// [`WindowUdfFromProto`]: datafusion_execution::proto::WindowUdfFromProto
+/// [`HigherOrderUDFImpl::try_encode_state`]: datafusion_expr::HigherOrderUDFImpl::try_encode_state
+/// [`HigherOrderUdfFromProto`]: datafusion_execution::proto::HigherOrderUdfFromProto
+/// [`extension_crate` example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs
 pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
     fn try_decode(
         &self,
@@ -2027,8 +2068,19 @@ impl PhysicalProtoConverterExtension for DeduplicatingProtoConverter {
     }
 }
 
-/// A PhysicalExtensionCodec that tries one of multiple inner codecs
-/// until one works
+/// A [`PhysicalExtensionCodec`] that tries each inner codec in list order until
+/// one succeeds.
+///
+/// The encoded payload records the winning codec's index in `codecs`, so the
+/// encoding and decoding sides must register codecs in the exact same order.
+///
+/// Prefer [`ProtoDecoderRegistry`] with [`SessionConfig::update_extension`] for
+/// combining extensions from multiple crates. The registry dispatches by wire
+/// name, accepts registrations in any order, and rejects name collisions at
+/// registration time. See the [`extension_plan_registry` example].
+///
+/// [`SessionConfig::update_extension`]: datafusion_execution::config::SessionConfig::update_extension
+/// [`extension_plan_registry` example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_plan_registry.rs
 #[derive(Debug)]
 pub struct ComposedPhysicalExtensionCodec {
     codecs: Vec<Arc<dyn PhysicalExtensionCodec>>,
