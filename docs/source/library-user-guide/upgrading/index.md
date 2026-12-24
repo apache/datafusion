@@ -25,6 +25,25 @@ excluded from keys.
 If your application uses URLs with usernames, register each object store with
 the same username used in its file URLs. For example, a registration for
 `https://host/` no longer matches a lookup for `https://user@host/file.parquet`.
+### Stateful function serialization moved to decoder registries
+
+A scalar, aggregate, window, or higher-order function with per-instance state
+can serialize itself and no longer needs a `PhysicalExtensionCodec`
+([#28009]). Existing codecs keep working. We recommend these changes:
+
+| If your code                                                                    | Change it to                                                                                                                                     |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Serializes a stateful function in `PhysicalExtensionCodec::try_encode_udf`      | Implement `try_encode_state` on the function and [`ScalarUdfFromProto`], then register it with `config.update_extension(MyUdf::register_proto)?` |
+| Calls `ExecutionPlanEncodeCtx::encode_udaf` or `encode_udwf` (deprecated)       | Call `encode_udaf_definition` or `encode_udwf_definition`                                                                                        |
+| Calls `ExecutionPlanEncodeCtx::encode_udf` (deprecated)                         | Call `encode_expr`                                                                                                                               |
+| Builds `PhysicalScalarUdfNode` or `PhysicalHigherOrderUdfNode` with `name: ...` | Set `function: Some(Function::Name(...))`. The `name` field moved into a `oneof`                                                                 |
+
+The first row applies in the same way to `try_encode_udaf`, `try_encode_udwf`,
+and `try_encode_higher_order_function`, with the matching `*UdfFromProto`
+trait.
+
+[#28009]: https://github.com/apache/datafusion/pull/28009
+[`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
 
 ### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 

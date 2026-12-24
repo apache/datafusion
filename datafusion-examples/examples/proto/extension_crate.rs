@@ -12,8 +12,9 @@
 //! 1. A custom `PhysicalExpr`: [`numbers_crate::ScaleExpr`]
 //! 2. A custom `ExecutionPlan`: [`numbers_crate::RepeatExec`]
 //! 3. A custom `FileSource`: [`numbers_crate::NumbersSource`]
-//! 4. A scalar UDF: `numbers_square`
-//! 5. One function, [`numbers_crate::register_all`], that registers all of
+//! 4. A stateless scalar UDF: `numbers_square`
+//! 5. A stateful scalar UDF: `numbers_add`, with an offset per instance
+//! 6. One function, [`numbers_crate::register_all`], that registers all of
 //!    the above in a session
 //!
 //! The coordinator builds this plan, serializes it, and sends the bytes to a
@@ -23,7 +24,8 @@
 //! RepeatExec: times=2                  <- custom ExecutionPlan
 //!   ProjectionExec                     <- built-in plan
 //!     ScaleExpr(value)                 <- custom PhysicalExpr
-//!     numbers_square(value)            <- scalar UDF
+//!     numbers_square(value)            <- stateless scalar UDF
+//!     numbers_add(value)               <- offset = 1
 //!     DataSourceExec, FileScanConfig   <- built-in, DataFusion serializes them
 //!       NumbersSource                  <- custom FileSource
 //! ```
@@ -31,13 +33,14 @@
 //! | Kind                                           | Encode                              | Decode                                        |
 //! |------------------------------------------------|-------------------------------------|-----------------------------------------------|
 //! | `PhysicalExpr`, `ExecutionPlan`, `FileSource`  | The type writes its name and state  | The decoder registered under that name        |
-//! | Scalar UDF                                     | DataFusion writes the function name | The function registered under that name       |
+//! | `numbers_square`                               | DataFusion writes the SQL name      | The function registered under that name       |
+//! | `numbers_add`                                  | The UDF writes its type and offset  | The decoder rebuilds the UDF with its offset  |
 //!
 //! Only the decoding side registers anything, so the worker calls
 //! `register_all` and the coordinator does not have to.
 //!
-//! This example covers physical plans. It does not cover logical plans, or
-//! functions that carry state of their own beyond their name.
+//! The offset is part of the UDF's serialized state, so the worker can
+//! reconstruct `numbers_add` without knowing the offset in advance.
 
 use std::sync::Arc;
 
@@ -61,16 +64,16 @@ pub async fn extension_crate() -> Result<()> {
 
     assert_batches_eq!(
         [
-            "+--------+---------+",
-            "| scaled | squared |",
-            "+--------+---------+",
-            "| 10     | 1       |",
-            "| 20     | 4       |",
-            "| 30     | 9       |",
-            "| 10     | 1       |",
-            "| 20     | 4       |",
-            "| 30     | 9       |",
-            "+--------+---------+",
+            "+--------+---------+--------+",
+            "| scaled | squared | plus_1 |",
+            "+--------+---------+--------+",
+            "| 10     | 1       | 2      |",
+            "| 20     | 4       | 3      |",
+            "| 30     | 9       | 4      |",
+            "| 10     | 1       | 2      |",
+            "| 20     | 4       | 3      |",
+            "| 30     | 9       | 4      |",
+            "+--------+---------+--------+",
         ],
         &batches
     );
@@ -79,8 +82,7 @@ pub async fn extension_crate() -> Result<()> {
 
 /// Builds a plan from the crate's types and serializes it.
 ///
-/// Each type encodes itself through its own `try_to_proto*` method, so the
-/// coordinator registers nothing.
+/// The coordinator can serialize the plan without registering any decoders.
 fn coordinator(path: &str, file_size: u64) -> Result<Bytes> {
     let plan = numbers_crate::scaled_squared_and_repeated(path, file_size)?;
     let bytes = physical_plan_to_bytes(Arc::clone(&plan))?;
@@ -117,10 +119,9 @@ mod numbers_crate {
     use std::fmt::{self, Display, Formatter};
     use std::hash::{Hash, Hasher};
 
-    use datafusion::arrow::compute::kernels::numeric::mul;
-    use datafusion::common::config::ConfigOptions;
+    use datafusion::arrow::compute::kernels::numeric::{add, mul};
     use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{exec_datafusion_err, internal_err};
+    use datafusion::common::{DFSchema, exec_datafusion_err, internal_err};
     use datafusion::datasource::file::ExtensionFileSourceFromProto;
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -130,12 +131,16 @@ mod numbers_crate {
     };
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::datasource::table_schema::TableSchema;
-    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-    use datafusion::logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
-    use datafusion::physical_expr::{
-        EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr,
+    use datafusion::execution::proto::{
+        FunctionDecodeCtx, FunctionEncodeCtx, ScalarUdfFromProto, UDFState,
     };
-    use datafusion::physical_plan::expressions::col;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility, create_udf,
+    };
+    use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+    use datafusion::physical_plan::expressions::col as physical_col;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::proto::{
@@ -148,6 +153,7 @@ mod numbers_crate {
         ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlanProperties,
         PlanProperties, ReplaceChildrenOptions,
     };
+    use datafusion::prelude::col;
     use datafusion_proto::protobuf::file_source_node::FileSourceType;
     use datafusion_proto::protobuf::physical_expr_node::ExprType;
     use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
@@ -164,13 +170,17 @@ mod numbers_crate {
     ///
     /// It adds to what other crates registered, in any order.
     pub fn register_all(ctx: &SessionContext) -> Result<()> {
-        // A scalar UDF is decoded by name from the session's functions.
+        // The SQL name fully identifies numbers_square, so
+        // we can use register_udf
         ctx.register_udf(square_udf());
 
         // The other types are decoded by name from the session's
         // `ProtoDecoderRegistry`. One registry holds every kind.
         ctx.state_ref().write().config_mut().update_extension(
             |registry: &mut ProtoDecoderRegistry| {
+                // AddOffset has an additional state/parameter
+                // so use `ScalarUdfFromProto`
+                AddOffset::register_proto(registry)?;
                 ScaleExpr::register_proto(registry)?;
                 RepeatExec::register_proto(registry)?;
                 NumbersSource::register_proto(registry)
@@ -178,8 +188,8 @@ mod numbers_crate {
         )
     }
 
-    /// Scans a numbers file, computes `value * 10` and `value * value`, and
-    /// emits the result twice.
+    /// Scans a numbers file, computes `value * 10`, `value * value`, and
+    /// `value + 1`, and emits the result twice.
     pub fn scaled_squared_and_repeated(
         path: &str,
         file_size: u64,
@@ -195,19 +205,22 @@ mod numbers_crate {
                 .build(),
         );
         let scaled: Arc<dyn PhysicalExpr> = Arc::new(ScaleExpr {
-            child: col("value", &schema)?,
+            child: physical_col("value", &schema)?,
             factor: 10,
         });
-        let squared: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-            Arc::new(square_udf()),
-            vec![col("value", &schema)?],
-            &schema,
-            Arc::new(ConfigOptions::default()),
-        )?);
+        let ctx = SessionContext::new();
+        let df_schema = DFSchema::try_from(schema)?;
+        let squared =
+            ctx.create_physical_expr(square_udf().call(vec![col("value")]), &df_schema)?;
+        // AddOffset is parameterized by 1
+        let add_offset_1 = AddOffset::udf(1);
+        let plus_1 =
+            ctx.create_physical_expr(add_offset_1.call(vec![col("value")]), &df_schema)?;
         let projection = ProjectionExec::try_new(
             vec![
                 (scaled, "scaled".to_string()),
                 (squared, "squared".to_string()),
+                (plus_1, "plus_1".to_string()),
             ],
             scan,
         )?;
@@ -215,7 +228,7 @@ mod numbers_crate {
     }
 
     // ---------------------------------------------------------------------
-    // A scalar UDF
+    // A stateless scalar UDF
     // ---------------------------------------------------------------------
 
     /// `numbers_square(x)` returns `x * x`.
@@ -233,6 +246,68 @@ mod numbers_crate {
                 Ok(ColumnarValue::Array(mul(&values[0], &values[0])?))
             }),
         )
+    }
+
+    // ---------------------------------------------------------------------
+    // A stateful scalar UDF
+    // ---------------------------------------------------------------------
+
+    /// `numbers_add(x)` returns `x + offset`. The coordinator chooses the
+    /// offset when it constructs the UDF.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct AddOffset {
+        offset: i64,
+        signature: Signature,
+    }
+
+    impl AddOffset {
+        fn udf(offset: i64) -> ScalarUDF {
+            ScalarUDF::new_from_impl(Self {
+                offset,
+                signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+            })
+        }
+    }
+
+    impl ScalarUDFImpl for AddOffset {
+        fn name(&self) -> &str {
+            "numbers_add"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let values = ColumnarValue::values_to_arrays(&args.args)?;
+            let result = add(&values[0], &Int64Array::new_scalar(self.offset))?;
+            Ok(ColumnarValue::Array(result))
+        }
+
+        fn try_encode_state(
+            &self,
+            _ctx: &FunctionEncodeCtx<'_>,
+        ) -> Result<Option<UDFState>> {
+            // encode_state pairs the payload with the decoder's NAME below.
+            Ok(Some(Self::encode_state(self.offset.to_le_bytes().to_vec())))
+        }
+    }
+
+    /// Implementation of [`ScalarUdfFromProto`] for serializing the UDF
+    impl ScalarUdfFromProto for AddOffset {
+        const NAME: &'static str = "numbers_crate.AddOffset";
+
+        fn try_from_proto(
+            bytes: &[u8],
+            _ctx: &FunctionDecodeCtx<'_>,
+        ) -> Result<Arc<ScalarUDF>> {
+            let offset = i64::from_le_bytes(payload(bytes)?);
+            Ok(Arc::new(Self::udf(offset)))
+        }
     }
 
     // ---------------------------------------------------------------------

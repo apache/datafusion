@@ -906,7 +906,7 @@ fn gc_arrays_of_columns(
 
 /// Compacts the view arrays in `array`, and its dictionary arrays if
 /// `dictionaries` is set. Also returns whether anything was compacted.
-fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
+pub(crate) fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
     match array.data_type() {
         DataType::Utf8View => {
             let string_view = array
