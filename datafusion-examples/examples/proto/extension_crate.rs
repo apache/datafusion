@@ -12,9 +12,10 @@
 //! 1. A custom `PhysicalExpr`: [`numbers_crate::ScaleExpr`]
 //! 2. A custom `ExecutionPlan`: [`numbers_crate::RepeatExec`]
 //! 3. A custom `FileSource`: [`numbers_crate::NumbersSource`]
-//! 4. A stateless scalar UDF: `numbers_square`
-//! 5. A stateful scalar UDF: `numbers_add`, with an offset per instance
-//! 6. One function, [`numbers_crate::register_all`], that registers all of
+//! 4. A custom extension of a file: [`numbers_crate::DeletedLines`]
+//! 5. A stateless scalar UDF: `numbers_square`
+//! 6. A stateful scalar UDF: `numbers_add`, with an offset per instance
+//! 7. One function, [`numbers_crate::register_all`], that registers all of
 //!    the above in a session
 //!
 //! The coordinator builds this plan, serializes it, and sends the bytes to a
@@ -27,12 +28,14 @@
 //!     numbers_square(value)            <- stateless scalar UDF
 //!     numbers_add(value)               <- offset = 1
 //!     DataSourceExec, FileScanConfig   <- built-in, DataFusion serializes them
+//!       PartitionedFile                <- built-in
+//!         DeletedLines                 <- custom extension of the file
 //!       NumbersSource                  <- custom FileSource
 //! ```
 //!
 //! | Kind                                           | Encode                              | Decode                                        |
 //! |------------------------------------------------|-------------------------------------|-----------------------------------------------|
-//! | `PhysicalExpr`, `ExecutionPlan`, `FileSource`  | The type writes its name and state  | The decoder registered under that name        |
+//! | Expression, plan, file source, file extension  | The type writes its name and state  | The decoder registered under that name        |
 //! | `numbers_square`                               | DataFusion writes the SQL name      | The function registered under that name       |
 //! | `numbers_add`                                  | The UDF writes its type and offset  | The decoder rebuilds the UDF with its offset  |
 //!
@@ -55,7 +58,8 @@ use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 pub async fn extension_crate() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("data.numbers");
-    std::fs::write(&path, "1\n2\n3\n")?;
+    // The plan marks the last line as deleted.
+    std::fs::write(&path, "1\n2\n3\n4\n")?;
     let file_size = std::fs::metadata(&path)?.len();
 
     // The bytes are the only thing that the coordinator and the worker share.
@@ -123,6 +127,7 @@ mod numbers_crate {
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::common::{DFSchema, exec_datafusion_err, internal_err};
     use datafusion::datasource::file::ExtensionFileSourceFromProto;
+    use datafusion::datasource::file_extension::{FileExtension, FileExtensionFromProto};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::object_store::ObjectStoreUrl;
     use datafusion::datasource::physical_plan::{
@@ -158,7 +163,8 @@ mod numbers_crate {
     use datafusion_proto::protobuf::physical_expr_node::ExprType;
     use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
     use datafusion_proto::protobuf::{
-        ExtensionFileSourceNode, FileSourceNode, PhysicalExprNode, PhysicalPlanNode,
+        ExtensionFileSourceNode, FileExtensionNode, FileSourceNode, PhysicalExprNode,
+        PhysicalPlanNode,
     };
     use futures::{FutureExt, StreamExt};
     use object_store::{ObjectStore, ObjectStoreExt};
@@ -183,25 +189,25 @@ mod numbers_crate {
                 AddOffset::register_proto(registry)?;
                 ScaleExpr::register_proto(registry)?;
                 RepeatExec::register_proto(registry)?;
-                NumbersSource::register_proto(registry)
+                NumbersSource::register_proto(registry)?;
+                DeletedLines::register_proto(registry)
             },
         )
     }
 
-    /// Scans a numbers file, computes `value * 10`, `value * value`, and
-    /// `value + 1`, and emits the result twice.
+    /// Scans a numbers file without its last line, computes `value * 10`,
+    /// `value * value`, and `value + 1`, and emits the result twice.
     pub fn scaled_squared_and_repeated(
         path: &str,
         file_size: u64,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = numbers_schema();
         let source = Arc::new(NumbersSource::new(TableSchema::from(&schema)));
+        let file = PartitionedFile::new(path.to_string(), file_size)
+            .with_extension(DeletedLines(vec![3]));
         let scan = DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
-                .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
-                    path.to_string(),
-                    file_size,
-                )])])
+                .with_file_groups(vec![FileGroup::new(vec![file])])
                 .build(),
         );
         let scaled: Arc<dyn PhysicalExpr> = Arc::new(ScaleExpr {
@@ -654,6 +660,39 @@ mod numbers_crate {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // A custom extension of a file
+    // ---------------------------------------------------------------------
+
+    /// The lines of one file that [`NumbersSource`] does not return, counted
+    /// from 0.
+    pub struct DeletedLines(Vec<u32>);
+
+    impl FileExtension for DeletedLines {
+        fn try_to_proto(
+            &self,
+            _ctx: &ExecutionPlanEncodeCtx<'_>,
+        ) -> Result<Option<FileExtensionNode>> {
+            let payload = self.0.iter().flat_map(|l| l.to_le_bytes()).collect();
+            Ok(Some(Self::custom_node(payload)))
+        }
+    }
+
+    impl FileExtensionFromProto for DeletedLines {
+        const NAME: &'static str = "numbers_crate.DeletedLines";
+
+        fn try_from_proto(
+            bytes: &[u8],
+            _ctx: &ExecutionPlanDecodeCtx<'_>,
+        ) -> Result<Arc<dyn FileExtension>> {
+            let lines = bytes
+                .chunks(size_of::<u32>())
+                .map(|line| Ok(u32::from_le_bytes(payload(line)?)))
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(Self(lines)))
+        }
+    }
+
     struct NumbersOpener {
         object_store: Arc<dyn ObjectStore>,
         schema: SchemaRef,
@@ -672,9 +711,12 @@ mod numbers_crate {
                 let text = std::str::from_utf8(&bytes).map_err(|e| {
                     exec_datafusion_err!("numbers file is not UTF-8: {e}")
                 })?;
+                let deleted = file.extension::<DeletedLines>();
                 let values = text
                     .lines()
-                    .map(|line| {
+                    .zip(0..)
+                    .filter(|(_, i)| !deleted.is_some_and(|d| d.0.contains(i)))
+                    .map(|(line, _)| {
                         line.trim().parse::<i64>().map_err(|e| {
                             exec_datafusion_err!("invalid number '{line}': {e}")
                         })
