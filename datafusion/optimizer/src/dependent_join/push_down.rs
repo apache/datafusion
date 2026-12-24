@@ -15,8 +15,8 @@ use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Operator, Projection, Union, WindowFunctionDefinition,
-    binary_expr, lit, when,
+    MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union,
+    WindowFunctionDefinition, binary_expr, lit, when,
 };
 
 use super::{Names, Removal};
@@ -61,6 +61,7 @@ impl Domain<'_> {
             LogicalPlan::Sort(sort) => self.push_through_sort(sort),
             LogicalPlan::Window(window) => self.push_through_window(window),
             LogicalPlan::Join(join) => self.push_through_join(join),
+            LogicalPlan::SubqueryAlias(alias) => self.push_through_subquery_alias(alias),
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -109,6 +110,35 @@ impl Domain<'_> {
             .chain(self.columns().map(Ok))
             .collect::<Result<Vec<_>>>()?;
         let projection = Projection::try_new(expr, Arc::new(input))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
+    }
+
+    /// Pushes the dependent join below the alias. The alias qualifies the
+    /// columns of $D$ too, so a projection returns them under their own names,
+    /// as every rewrite does.
+    fn push_through_subquery_alias(&self, alias: SubqueryAlias) -> Result<Removal> {
+        let SubqueryAlias { input, alias, .. } = alias;
+        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+            Removal::Removed(input) => input,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let aliased = SubqueryAlias::try_new(Arc::new(input), alias)?;
+        let schema = Arc::clone(&aliased.schema);
+        let width = schema.fields().len() - self.bindings.len();
+        let column_at = |position: usize| {
+            Expr::Column(Column::from(schema.qualified_field(position)))
+        };
+        let expr = (0..width)
+            .map(column_at)
+            .chain(
+                self.bindings
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, name))| column_at(width + index).alias(name)),
+            )
+            .collect::<Vec<_>>();
+        let projection =
+            Projection::try_new(expr, Arc::new(LogicalPlan::SubqueryAlias(aliased)))?;
         Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
 
