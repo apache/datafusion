@@ -38,7 +38,7 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// ```text
 /// LeftSemi Join: Filter: l.a < __correlated_sq_1.b
 ///   TableScan: l
-///   SubqueryAlias: __correlated_sq_1
+///   Subquery: __correlated_sq_1
 ///     TableScan: r
 /// ```
 ///
@@ -47,9 +47,9 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// ```text
 /// Filter: l.a < (<subquery>)
 ///   Subquery:
-///     SubqueryAlias: __existence_sq_2
+///     Subquery: __existence_sq_2
 ///       Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
-///         SubqueryAlias: __correlated_sq_1
+///         Subquery: __correlated_sq_1
 ///           TableScan: r
 ///   TableScan: l
 /// ```
@@ -520,6 +520,8 @@ fn plan_expressions_cannot_fail(plan: &LogicalPlan) -> Result<bool> {
                 .expr
                 .iter()
                 .all(|e| cannot_fail(e, projection.input.schema())),
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => true,
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(_) => true,
             _ => false,
         };
@@ -605,7 +607,7 @@ mod tests {
         insta::assert_snapshot!(optimized.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -619,7 +621,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a >= (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[min(r.a)]]
                 TableScan: r
           TableScan: l
@@ -634,7 +636,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -648,7 +650,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(plan)?.data, @"
         Filter: l.a < (<subquery>) IS NOT TRUE
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -664,7 +666,7 @@ mod tests {
         insta::assert_snapshot!(optimized, @"
         Projection: l.a, l.b, l.c, l.a < (<subquery>) IS TRUE AS mark
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -687,7 +689,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.b = UInt32(0) AND l.a < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -704,7 +706,7 @@ mod tests {
         insta::assert_snapshot!(optimized, @"
         Filter: l.b = UInt32(0) AND l.a < (<subquery>) IS NOT TRUE
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r
           TableScan: l
@@ -734,7 +736,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 Filter: r.b > UInt32(5)
                   TableScan: r
@@ -750,7 +752,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 Filter: r.b IN ([UInt32(1), UInt32(2)])
                   TableScan: r
@@ -766,7 +768,7 @@ mod tests {
         insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
         Filter: CAST(l.a AS UInt64) < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(CAST(r.a AS UInt64))]]
                 TableScan: r
           TableScan: l
@@ -795,9 +797,31 @@ mod tests {
         insta::assert_snapshot!(optimized.data, @"
         Filter: l.a < (<subquery>)
           Subquery:
-            SubqueryAlias: __existence_sq_1
+            Subquery: __existence_sq_1
               Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                 TableScan: r projection=[a], full_filters=[CAST(r.b AS UInt64) > UInt64(5)]
+          TableScan: l
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn aliased_inner_plan() -> Result<()> {
+        let right = LogicalPlanBuilder::from(test_table_scan_with_name("r")?)
+            .alias("sq")?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("l")?)
+            .join_on(right, JoinType::LeftSemi, vec![col("l.a").lt(col("sq.a"))])?
+            .build()?;
+        let optimized = rewrite(plan)?;
+        assert!(optimized.transformed);
+        insta::assert_snapshot!(optimized.data, @"
+        Filter: l.a < (<subquery>)
+          Subquery:
+            Subquery: __existence_sq_1
+              Aggregate: groupBy=[[]], aggr=[[max(sq.a)]]
+                Subquery: sq
+                  TableScan: r
           TableScan: l
         ");
         Ok(())
@@ -981,7 +1005,7 @@ mod tests {
         RecursiveQuery: is_distinct=false
           Filter: l.a < (<subquery>)
             Subquery:
-              SubqueryAlias: __existence_sq_1
+              Subquery: __existence_sq_1
                 Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                   TableScan: r
             TableScan: l
@@ -1007,7 +1031,7 @@ mod tests {
             Aggregate: groupBy=[[]], aggr=[[max(l.a)]]
               Filter: l.a < (<subquery>)
                 Subquery:
-                  SubqueryAlias: __existence_sq_1
+                  Subquery: __existence_sq_1
                     Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
                       TableScan: r
                 TableScan: l
@@ -1050,15 +1074,18 @@ mod tests {
 
     #[test]
     fn fallible_inner_plan() -> Result<()> {
-        // A filter on `r` alone that may fail, and a node other than a scan,
-        // filter, projection or alias.
+        // A filter on `r` alone that may fail, also below an alias, and a node
+        // other than a scan, filter, projection or alias.
         let filtered = LogicalPlanBuilder::from(test_table_scan_with_name("r")?)
             .filter((lit(10u32) / col("r.b")).gt(lit(0u32)))?
+            .build()?;
+        let aliased = LogicalPlanBuilder::from(filtered.clone())
+            .alias("r")?
             .build()?;
         let aggregated = LogicalPlanBuilder::from(test_table_scan_with_name("r")?)
             .aggregate(vec![col("r.a")], Vec::<Expr>::new())?
             .build()?;
-        for right in [filtered, aggregated] {
+        for right in [filtered, aliased, aggregated] {
             let plan = LogicalPlanBuilder::from(test_table_scan_with_name("l")?)
                 .join_on(right, JoinType::LeftSemi, vec![col("l.a").lt(col("r.a"))])?
                 .build()?;
