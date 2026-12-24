@@ -1204,7 +1204,7 @@ fn can_pullup_over_aggregation(expr: &Expr) -> bool {
 ///   keeps the two apart.
 /// - `col` is cast only by a cast that keeps distinct values distinct. A lossy
 ///   cast lets several `col` values match one outer row, see #26014.
-fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
+pub(crate) fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
     let Some((col_side, other)) = split_column_equality(expr) else {
         return false;
     };

@@ -4,6 +4,7 @@
 
 //! Replaces dependent joins with ordinary joins.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{
@@ -16,12 +17,13 @@ use datafusion_expr::expr::{BinaryExpr, Case};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
 use datafusion_expr::logical_plan::{FetchType, Projection, SubqueryAlias};
 use datafusion_expr::registry::FunctionRegistry;
-use datafusion_expr::utils::conjunction;
+use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
     Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
     MaterializedCteBuilder, Operator, binary_expr, lit,
 };
 
+use crate::decorrelate::is_partitionable_equality;
 use crate::decorrelate_predicate_subquery::key_may_be_null_in_scope;
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 
@@ -57,7 +59,7 @@ pub(super) fn remove_dependent_join(
         }
         DependentJoinKind::Single => {
             return Ok(Removal::Declined(format!(
-                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY or a limit of one row",
+                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY or grouped by columns fixed by outer references, or in a limit of one row",
                 join.right.display()
             )));
         }
@@ -517,9 +519,14 @@ fn restore_schema(
         .build()
 }
 
-/// Returns true if `plan` ends in an aggregate without `GROUP BY` or in a
-/// limit of at most one row, through operators that return at most as many
-/// rows as their input, so that it returns at most one row for each binding.
+/// Returns true if `plan` ends in an aggregate or in a limit of at most one
+/// row, through operators that return at most as many rows as their input, so
+/// that it returns at most one row for each binding.
+///
+/// The aggregate has no `GROUP BY`, or groups only by columns that filters
+/// directly below it fix for each binding, as in
+/// `WHERE t2.a = t1.a GROUP BY t2.a`: for one binding, all its input rows then
+/// have the same group key.
 fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Projection(Projection { input, .. })
@@ -527,13 +534,37 @@ fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
         | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => {
             returns_one_row_per_binding(input)
         }
-        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        LogicalPlan::Aggregate(aggregate) => {
+            let fixed = columns_fixed_by_outer_references(&aggregate.input);
+            aggregate.group_expr.iter().all(|expr| match expr {
+                Expr::Column(column) => fixed.contains(column),
+                _ => false,
+            })
+        }
         LogicalPlan::Limit(limit) => {
             matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1))))
         }
         LogicalPlan::Sort(sort) => matches!(sort.fetch, Some(0 | 1)),
         _ => false,
     }
+}
+
+/// Returns the columns that the filters at the top of `plan` fix for each
+/// binding: a column whose equality with an expression that reads no column
+/// of the subquery keeps the rows of one binding in one group, see
+/// [`is_partitionable_equality`].
+fn columns_fixed_by_outer_references(plan: &LogicalPlan) -> HashSet<Column> {
+    let mut fixed = HashSet::new();
+    let mut plan = plan;
+    while let LogicalPlan::Filter(filter) = plan {
+        for conjunct in split_conjunction(&filter.predicate) {
+            if is_partitionable_equality(conjunct, filter.input.schema()) {
+                fixed.extend(conjunct.column_refs().into_iter().cloned());
+            }
+        }
+        plan = &filter.input;
+    }
+    fixed
 }
 
 /// How the rule reads the left input of a dependent join twice: once to build

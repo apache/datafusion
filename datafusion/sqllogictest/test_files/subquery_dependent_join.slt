@@ -835,6 +835,73 @@ DROP TABLE si;
 statement ok
 DROP TABLE sj;
 
+# A scalar subquery whose aggregate groups only by a column that the
+# correlation compares with the outer row returns at most one row per outer
+# row. An outer row without a group gets NULL, also from `count`. Expected rows
+# from DuckDB.
+statement ok
+CREATE TABLE go(a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL), (NULL, 4);
+
+statement ok
+CREATE TABLE gi(a INT, b INT) AS VALUES (1, 10), (1, 11), (2, 20), (NULL, 30);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II
+SELECT go.a, (SELECT max(gi.b) FROM gi WHERE gi.a = go.a AND gi.b <> 11 GROUP BY gi.a) AS v FROM go ORDER BY go.a;
+----
+1 10
+2 20
+3 NULL
+NULL NULL
+
+query II
+SELECT go.a, (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.a) AS v FROM go ORDER BY go.a;
+----
+1 2
+2 1
+3 NULL
+NULL NULL
+
+# Type coercion casts `gi.a` to the type of `go.b - 1`. The cast keeps distinct
+# values distinct, so the comparison still fixes the group.
+
+query II
+SELECT go.b, (SELECT sum(gi.b) FROM gi WHERE gi.a = go.b - 1 GROUP BY gi.a) AS v FROM go ORDER BY go.b;
+----
+1 NULL
+2 21
+4 NULL
+NULL NULL
+
+# Grouped by a column that the correlation compares with `<`, the subquery can
+# return several rows per outer row, so the rule declines it. DuckDB: "More
+# than one row returned by a subquery used as an expression".
+statement error Physical plan does not support logical expression ScalarSubquery
+SELECT go.a, (SELECT max(gi.b) FROM gi WHERE gi.a < go.a GROUP BY gi.a) AS v FROM go;
+
+# '1' and '01' are one value after the cast but two groups, so the rule
+# declines. DuckDB: "More than one row returned by a subquery used as an
+# expression".
+statement ok
+CREATE TABLE gs(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20);
+
+statement error Physical plan does not support logical expression ScalarSubquery
+SELECT go.a, (SELECT max(gs.v) FROM gs WHERE CAST(gs.k AS INT) = go.a GROUP BY gs.k) AS v FROM go;
+
+statement ok
+DROP TABLE gs;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE go;
+
+statement ok
+DROP TABLE gi;
+
 # Mark joins and IN. Expected rows from DuckDB.
 
 statement ok
