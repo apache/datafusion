@@ -41,6 +41,8 @@ use parquet::file::properties::WriterProperties;
 
 const EXPECTED_USER_DEFINED_METADATA: &str = "some-user-defined-metadata";
 
+struct UserDefinedMetadata(String);
+
 #[tokio::test]
 async fn route_data_access_ops_to_parquet_file_reader_factory() {
     let c1: ArrayRef = Arc::new(StringArray::from(vec![Some("Foo"), None, Some("bar")]));
@@ -59,8 +61,9 @@ async fn route_data_access_ops_to_parquet_file_reader_factory() {
     let file_group = parquet_files_meta
         .into_iter()
         .map(|meta| {
-            PartitionedFile::new_from_meta(meta)
-                .with_extension(String::from(EXPECTED_USER_DEFINED_METADATA))
+            PartitionedFile::new_from_meta(meta).with_extension(UserDefinedMetadata(
+                EXPECTED_USER_DEFINED_METADATA.into(),
+            ))
         })
         .collect();
 
@@ -138,7 +141,7 @@ async fn custom_payload_and_access_plan_coexist() {
     let access_plan =
         ParquetAccessPlan::new(vec![RowGroupAccess::Skip, RowGroupAccess::Scan]);
     let pf = PartitionedFile::new_from_meta(meta)
-        .with_extension(String::from(EXPECTED_USER_DEFINED_METADATA))
+        .with_extension(UserDefinedMetadata(EXPECTED_USER_DEFINED_METADATA.into()))
         .with_extension(access_plan);
 
     let store: Arc<dyn ObjectStore> = Arc::new(in_memory);
@@ -184,10 +187,10 @@ impl ParquetFileReaderFactory for InMemoryParquetFileReaderFactory {
         metrics: &ExecutionPlanMetricsSet,
     ) -> Result<Box<dyn AsyncFileReader + Send>> {
         let metadata = partitioned_file
-            .extension::<String>()
+            .extension::<UserDefinedMetadata>()
             .expect("has user defined metadata");
 
-        assert_eq!(EXPECTED_USER_DEFINED_METADATA, &metadata[..]);
+        assert_eq!(EXPECTED_USER_DEFINED_METADATA, &metadata.0);
 
         let parquet_file_metrics = ParquetFileMetrics::new(
             partition_index,
