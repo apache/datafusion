@@ -166,28 +166,28 @@ query TT
 EXPLAIN SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
 ----
 logical_plan
-01)MaterializedCte: name=__dj_left_1
+01)MaterializedCte: name=__dj_left_2
 02)--SubqueryAlias: s
 03)----Projection: t1.a, t1.b
 04)------Filter: r >= Float64(0)
 05)--------Projection: t1.a, t1.b, random() AS r
 06)----------TableScan: t1 projection=[a, b]
-07)--MaterializedCte: name=__dj_domain_3
-08)----Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
-09)------Projection: s.a AS __dj_binding_2
-10)--------MaterializedCteScan: name=__dj_left_1 projection=[a]
-11)----LeftSemi Join: s.a = __dj_right_4.__dj_binding_2
-12)------MaterializedCteScan: name=__dj_left_1
-13)------SubqueryAlias: __dj_right_4
+07)--MaterializedCte: name=__dj_domain_4
+08)----Aggregate: groupBy=[[__dj_binding_3]], aggr=[[]]
+09)------Projection: s.a AS __dj_binding_3
+10)--------MaterializedCteScan: name=__dj_left_2 projection=[a]
+11)----LeftSemi Join: s.a = __dj_right_1.__dj_binding_3
+12)------MaterializedCteScan: name=__dj_left_2
+13)------SubqueryAlias: __dj_right_1
 14)--------Union
-15)----------Projection: __dj_binding_2
-16)------------Inner Join: t2.a = __dj_binding_2
+15)----------Projection: __dj_binding_3
+16)------------Inner Join: t2.a = __dj_binding_3
 17)--------------TableScan: t2 projection=[a]
-18)--------------MaterializedCteScan: name=__dj_domain_3
-19)----------Projection: __dj_binding_2
-20)------------Inner Join: t3.a = __dj_binding_2
+18)--------------MaterializedCteScan: name=__dj_domain_4
+19)----------Projection: __dj_binding_3
+20)------------Inner Join: t3.a = __dj_binding_3
 21)--------------TableScan: t3 projection=[a]
-22)--------------MaterializedCteScan: name=__dj_domain_3
+22)--------------MaterializedCteScan: name=__dj_domain_4
 
 # The other conjuncts of the filter go below the dependent join. The left input
 # is then the comma join with its join condition, which push_down_filter turns
@@ -354,6 +354,340 @@ DROP TABLE t2;
 statement ok
 DROP TABLE t3;
 
+# Mark joins and IN. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE mo(id INT, k INT, p INT) AS VALUES (1, 1, 10), (2, NULL, 10), (3, 3, 30), (4, 2, 10), (5, NULL, NULL), (6, 1, NULL), (7, 4, 40), (8, 1, 99);
+
+statement ok
+CREATE TABLE mi(k INT, v INT) AS VALUES (1, 10), (NULL, 10), (NULL, NULL), (2, 20), (3, NULL), (3, 31), (4, 40);
+
+# `EXISTS` under `OR` becomes a dependent join of kind mark.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 1 OR EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+3
+4
+6
+7
+8
+
+# `EXISTS` and `NOT EXISTS` in a projection.
+query IBB
+SELECT mo.id, EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) AS e, NOT EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k AND mi.v > 15) AS ne FROM mo ORDER BY mo.id;
+----
+1 true true
+2 false true
+3 true false
+4 true false
+5 false true
+6 true true
+7 true false
+8 true true
+
+# `IN` under `OR`. Row 5 has a NULL `IN` value, which the `OR` keeps.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+5
+7
+
+# `IN` in a projection follows three-valued logic: NULL when the value is
+# NULL and the subquery returns rows (row 6), or when the subquery returns
+# NULL and no match (row 3). FALSE when the subquery returns no rows, also
+# for a NULL value (row 5).
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a projection.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 true
+6 NULL
+7 false
+8 true
+
+# `NOT IN` in a `WHERE` conjunct drops the rows whose result is NULL.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+# An uncorrelated `NOT IN` whose subquery returns NULL returns no rows.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi) ORDER BY mo.id;
+----
+
+# Without the NULL, the rows whose value is not NULL and matches nothing.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.v IS NOT NULL) ORDER BY mo.id;
+----
+3
+8
+
+# A binding compared with `IS NOT DISTINCT FROM`: a NULL binding (rows 2, 5)
+# reads the subquery's rows with NULL keys.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k IS NOT DISTINCT FROM mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 false
+3 NULL
+4 true
+5 NULL
+6 NULL
+7 false
+8 true
+
+# The right input reads a binding in its projection, so the rule builds D.
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a `WHERE` conjunct, through D.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+query TT
+EXPLAIN SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+logical_plan
+01)Sort: mo.id ASC NULLS LAST
+02)--Projection: mo.id
+03)----LeftAnti Join: mo.p = __dj_right_1.v, mo.k = __dj_right_1.k null_aware
+04)------TableScan: mo projection=[id, k, p]
+05)------SubqueryAlias: __dj_right_1
+06)--------Projection: mi.v, mi.k
+07)----------TableScan: mi projection=[k, v]
+
+# The null-aware anti join builds on the subquery, so `NOT IN` over a large
+# outer table runs under a memory limit that only the subquery's side fits in.
+# The NULL row of the outer table makes the join null-aware; `NOT IN` is NULL
+# for it, so the filter drops it.
+statement ok
+CREATE TABLE na_big AS SELECT v AS a FROM generate_series(1, 200000) AS t(v) UNION ALL SELECT NULL;
+
+statement ok
+CREATE TABLE na_small AS SELECT v AS a FROM generate_series(1, 100) AS t(v);
+
+statement ok
+SET datafusion.runtime.memory_limit = '2M'
+
+query I
+SELECT count(*) FROM na_big WHERE a NOT IN (SELECT a FROM na_small);
+----
+199900
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+DROP TABLE na_big;
+
+statement ok
+DROP TABLE na_small;
+
+# Setting a runtime option rebuilds the session state from the existing one,
+# which turns this option off because the default catalog already exists.
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema
+
+# The null-aware mark join reads its first join key as the `IN` value. Here
+# the `IN` comparison is also the correlation, so after the pull-up it is the
+# only key. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na1(id INT) AS VALUES (1), (2), (NULL), (4);
+
+statement ok
+CREATE TABLE na2(id INT) AS VALUES (1), (NULL), (5);
+
+query I
+SELECT id FROM na1 WHERE id NOT IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) ORDER BY id;
+----
+2
+4
+NULL
+
+query IB
+SELECT id, id IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) AS m FROM na1 ORDER BY id;
+----
+1 true
+2 false
+4 false
+NULL false
+
+# A constant `IN` value can't be a join key, so the rule projects it as a
+# column of the left input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na_in(id INT, g INT) AS VALUES (1, 1), (NULL, 2);
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in WHERE na_in.g = o.g) ORDER BY g;
+----
+1
+
+query IB
+SELECT g, 3 IN (SELECT id FROM na_in WHERE na_in.g = o.g) AS m FROM (VALUES (1), (2)) AS o(g) ORDER BY g;
+----
+1 false
+2 NULL
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in) ORDER BY g;
+----
+
+# A multi-column `(a, b) IN (SELECT x, y ...)` compares tuples: the comparison
+# is NULL when no element is a definite mismatch and some element involves a
+# NULL. Expected rows from DuckDB. DuckDB doesn't support a correlated
+# multi-column `IN`; for those queries the rows come from the equivalent
+# `EXISTS`, with `NOT ((x <> a) IS TRUE OR (y <> b) IS TRUE)` for a tuple
+# comparison that is not FALSE.
+statement ok
+CREATE TABLE mc_o(id INT, a INT, b INT, g INT) AS VALUES
+(1, 1, 2, 1), (2, 3, 4, 1), (3, NULL, 8, 1), (4, NULL, 2, 1),
+(5, 1, NULL, 2), (6, 5, 6, 2), (7, 7, NULL, 2);
+
+statement ok
+CREATE TABLE mc_i(x INT, y INT, g INT) AS VALUES
+(1, 2, 1), (NULL, 4, 1), (5, NULL, 2), (7, 8, 2);
+
+query I
+SELECT id FROM mc_o WHERE (a, b) NOT IN (SELECT x, y FROM mc_i) ORDER BY id;
+----
+
+query IB
+SELECT id, (a, b) IN (SELECT x, y FROM mc_i) AS m FROM mc_o ORDER BY id;
+----
+1 true
+2 NULL
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+7 NULL
+
+# Correlated, as a whole `WHERE` conjunct: a semi join.
+query I
+SELECT id FROM mc_o WHERE (a, b) IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+1
+
+# Row 3 is compared only with the rows of its group, where `b` differs from
+# every row; row 5 likewise through `a`.
+query I
+SELECT id FROM mc_o WHERE (a, b) NOT IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+3
+5
+
+query IB
+SELECT id, (a, b) IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) AS m FROM mc_o ORDER BY id;
+----
+1 true
+2 NULL
+3 false
+4 NULL
+5 false
+6 NULL
+7 NULL
+
+# A constant element becomes a column of the left input.
+query I
+SELECT id FROM mc_o WHERE (1, b) NOT IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+3
+5
+6
+7
+
+# Through D.
+query I
+SELECT id FROM mc_o WHERE (a, b) NOT IN (SELECT x, y + mc_o.g - mc_o.g FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+3
+5
+
+# An element that can't be NULL on either side never makes the comparison NULL,
+# so the join reads it as a scope key after the value key of the other element:
+# `b = y` comes first.
+statement ok
+CREATE TABLE mc_nn(id INT NOT NULL, a INT NOT NULL, b INT) AS VALUES
+(1, 1, 2), (2, 1, NULL), (3, 2, 5);
+
+statement ok
+CREATE TABLE mc_nni(x INT NOT NULL, y INT) AS VALUES (1, NULL), (2, 6);
+
+query I
+SELECT id FROM mc_nn WHERE (a, b) NOT IN (SELECT x, y FROM mc_nni) ORDER BY id;
+----
+3
+
+query IB
+SELECT id, (a, b) IN (SELECT x, y FROM mc_nni) AS m FROM mc_nn ORDER BY id;
+----
+1 NULL
+2 NULL
+3 false
+
+statement ok
+DROP TABLE mc_o;
+
+statement ok
+DROP TABLE mc_i;
+
+statement ok
+DROP TABLE mc_nn;
+
+statement ok
+DROP TABLE mc_nni;
+
+statement ok
+DROP TABLE na1;
+
+statement ok
+DROP TABLE na2;
+
+statement ok
+DROP TABLE na_in;
+
+statement ok
+DROP TABLE mo;
+
+statement ok
+DROP TABLE mi;
+
 # Inner joins whose condition reads a binding. Expected rows from DuckDB.
 
 statement ok
@@ -378,6 +712,12 @@ query I
 SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
 ----
 2
+
+# An inner join in an `IN` subquery.
+query I
+SELECT o.id FROM lo o WHERE o.id IN (SELECT i.id FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+4
 
 # Two inner joins, the outer one with a conjunct that reads a binding.
 query I

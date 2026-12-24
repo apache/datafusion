@@ -550,10 +550,19 @@ statement ok
 INSERT INTO t2 VALUES (1,10),(1,NULL);
 
 # in_over_correlated_groupless_count
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 2
-query error Physical plan does not support logical expression InSubquery
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
 SELECT a FROM t1 WHERE 0 IN (SELECT count(*) FROM t2 WHERE t2.a = t1.a) ORDER BY a;
+----
+2
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t1;
@@ -762,11 +771,21 @@ statement ok
 CREATE TABLE s (b INT) AS VALUES (1);
 
 # any_in_join_on_over_aliased_table
-# Fails today. Expected (DuckDB):
+# Decorrelated by DecorrelateDependentJoins with
+# `dependent_join_decorrelation = 'after_existing'`. Expected (DuckDB):
 # 1 1
 # 1 2
-query error Schema error: No field named x\.a
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query II
 SELECT * FROM t AS x JOIN t AS y ON x.a = ANY (SELECT b FROM s) ORDER BY 1,2;
+----
+1 1
+1 2
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
 
 statement ok
 DROP TABLE t;

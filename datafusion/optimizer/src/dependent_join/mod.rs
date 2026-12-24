@@ -31,9 +31,8 @@ use to_joins::remove_dependent_join;
 /// If any dependent join cannot be removed, the rule returns its input plan
 /// unchanged.
 ///
-/// The rule creates dependent joins for `EXISTS` and `NOT EXISTS` in a `WHERE`
-/// conjunct. It removes a dependent join whose right input reads bindings only
-/// through `Filter`, `Projection` and `Union`.
+/// The rule creates dependent joins for the `EXISTS` and `IN` subqueries and the
+/// correlated scalar subqueries of filters and projections.
 #[derive(Default, Debug)]
 pub(crate) struct DecorrelateDependentJoins {}
 
