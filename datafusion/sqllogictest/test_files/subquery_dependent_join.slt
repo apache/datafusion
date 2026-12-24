@@ -194,18 +194,6 @@ SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVI
 2 1 NULL
 1 9 NULL
 
-# A `CASE` evaluates its results only for some rows, so a subquery in one
-# stays in the plan. Its first condition is evaluated for every row.
-query error Physical plan does not support logical expression ScalarSubquery
-SELECT a, CASE WHEN a > 1 THEN (SELECT max(b) FROM u WHERE u.b = t.a) END FROM t;
-
-query IB rowsort
-SELECT a, CASE WHEN (SELECT max(b) FROM u WHERE u.b = t.a) IS NULL THEN true ELSE false END FROM t;
-----
-1 false
-2 true
-NULL true
-
 # A `LATERAL` join becomes a dependent join of kind inner. Expected rows
 # from DuckDB.
 query II
@@ -2132,3 +2120,201 @@ DROP TABLE ljt2;
 
 statement ok
 DROP TABLE ljt3;
+
+# Subqueries in conditional branches. A subquery runs only for the rows that
+# reach it, so it must not raise an error for a binding that only other rows
+# have. DuckDB evaluates these subqueries for every row and raises the
+# errors, so the expected rows are derived by hand from the tables.
+
+statement ok
+CREATE TABLE gt(a INT, b INT) AS VALUES (0, NULL), (1, 1), (2, 1);
+
+statement ok
+CREATE TABLE gu(k INT, v INT) AS VALUES (0, 5), (1, 10), (2, 20);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The subquery divides by `gt.a`, which is 0 only in a row that doesn't take
+# the branch. D holds only the bindings of the rows that take it.
+query II
+SELECT a, CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+query TT
+EXPLAIN SELECT a, CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+logical_plan
+01)Sort: gt.a ASC NULLS LAST
+02)--Projection: gt.a, CASE WHEN gt.a != Int32(0) THEN __dj_scalar_1 ELSE Int64(-1) END AS x
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: gt.a AS __dj_binding_2
+06)----------Filter: gt.a != Int32(0) IS TRUE
+07)------------TableScan: gt projection=[a]
+08)------Projection: gt.a, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: gt.a = __dj_right_7.__dj_binding_2
+10)----------TableScan: gt projection=[a]
+11)----------SubqueryAlias: __dj_right_7
+12)------------Projection: Int64(10) / CAST(__dj_domain_scan_4.__dj_binding_2 AS Int64) + CAST(CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int32(NULL) ELSE __dj_grouped_5.max(gu.v) END AS Int64) AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+13)--------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+14)----------------SubqueryAlias: __dj_domain_scan_4
+15)------------------MaterializedCteScan: name=__dj_domain_3
+16)----------------SubqueryAlias: __dj_grouped_5
+17)------------------Projection: __dj_binding_2, max(gu.v) AS max(gu.v), Boolean(true) AS __dj_present_6
+18)--------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(gu.v)]]
+19)----------------------Projection: gu.v, __dj_binding_2
+20)------------------------Inner Join: gu.k = __dj_binding_2
+21)--------------------------TableScan: gu projection=[k, v]
+22)--------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[a@0 as a, CASE WHEN a@0 != 0 THEN __dj_scalar_1@1 ELSE -1 END as x]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------MaterializedCteExec: name=__dj_domain_3
+06)----------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+08)--------------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+09)----------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)------------------ProjectionExec: expr=[a@0 as __dj_binding_2]
+11)--------------------FilterExec: (a@0 != 0) IS NOT DISTINCT FROM true
+12)----------------------DataSourceExec: partitions=1, partition_sizes=[1]
+13)----------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, a@0)], projection=[a@2, __dj_scalar_1@0], NullsEqual: true
+14)------------CoalescePartitionsExec
+15)--------------ProjectionExec: expr=[10 / CAST(__dj_binding_2@0 AS Int64) + CAST(CASE WHEN __dj_present_6@1 IS NULL THEN NULL ELSE max(gu.v)@2 END AS Int64) as __dj_scalar_1, __dj_binding_2@0 as __dj_binding_2]
+16)----------------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_binding_2@0, __dj_present_6@3, max(gu.v)@2], NullsEqual: true
+17)------------------CoalescePartitionsExec
+18)--------------------MaterializedCteScanExec: name=__dj_domain_3
+19)------------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, max(gu.v)@1 as max(gu.v), true as __dj_present_6]
+20)--------------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[max(gu.v)]
+21)----------------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+22)------------------------AggregateExec: mode=Partial, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[max(gu.v)]
+23)--------------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+24)----------------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@0)], projection=[v@2, __dj_binding_2@0]
+25)------------------------------CoalescePartitionsExec
+26)--------------------------------MaterializedCteScanExec: name=__dj_domain_3
+27)------------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+28)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The predicate that divides by `gt.a` moves up to the join. The guard comes
+# first in the join's filter, so the join doesn't evaluate the division for
+# the row that doesn't take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 10 / gt.a > 1) ELSE false END AS x FROM gt ORDER BY a;
+----
+0 false
+1 true
+2 true
+
+query TT
+EXPLAIN SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 10 / gt.a > 1) ELSE false END AS x FROM gt ORDER BY a;
+----
+logical_plan
+01)Sort: gt.a ASC NULLS LAST
+02)--Projection: gt.a, CASE WHEN gt.a != Int32(0) THEN __dj_right_2.mark ELSE Boolean(false) END AS x
+03)----LeftMark Join: gt.a = __dj_right_2.k Filter: gt.a != Int32(0) IS TRUE AND CASE WHEN gt.a != Int32(0) IS TRUE THEN Int64(10) / CAST(gt.a AS Int64) > Int64(1) END
+04)------TableScan: gt projection=[a]
+05)------SubqueryAlias: __dj_right_2
+06)--------Projection: gu.k
+07)----------Filter: __common_expr_2 AND CASE WHEN __common_expr_2 THEN Int64(10) / CAST(gu.k AS Int64) > Int64(1) END AND __common_expr_2 AND CASE WHEN __common_expr_2 THEN Int64(10) / CAST(gu.k AS Int64) > Int64(1) END
+08)------------Projection: gu.k != Int32(0) IS TRUE AS __common_expr_2, gu.k
+09)--------------TableScan: gu projection=[k]
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[a@0 as a, CASE WHEN a@0 != 0 THEN mark@1 ELSE false END as x]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, a@0)], filter=(a@0 != 0) IS NOT DISTINCT FROM true AND CASE WHEN (a@0 != 0) IS NOT DISTINCT FROM true THEN 10 / CAST(a@0 AS Int64) > 1 END
+06)----------FilterExec: __common_expr_2@0 AND CASE WHEN __common_expr_2@0 THEN 10 / CAST(k@1 AS Int64) > 1 END AND __common_expr_2@0 AND CASE WHEN __common_expr_2@0 THEN 10 / CAST(k@1 AS Int64) > 1 END, projection=[k@1]
+07)------------ProjectionExec: expr=[(k@0 != 0) IS NOT DISTINCT FROM true as __common_expr_2, k@0 as k]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A subquery in a later `WHEN` condition. The guard evaluates `10 / a` only
+# for the rows for which `a = 0` isn't true, as the `CASE` does.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 WHEN 10 / a > 6 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -2 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 -2
+
+# The `IN` comparison becomes a join key, which the join evaluates for every
+# row, so it reads `10 / a` only for the rows that take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN 10 / a IN (SELECT v FROM gu WHERE gu.k >= gt.a) END AS x FROM gt ORDER BY a;
+----
+0 NULL
+1 true
+2 false
+
+# Each branch has a dependent join and a D of its own, so the binding 0 is in
+# the first subquery's D and not in the second's.
+query II
+SELECT a, CASE WHEN a = 0 THEN (SELECT count(*) FROM gu WHERE gu.k = gt.a) WHEN a > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 1
+1 20
+2 25
+
+# A subquery in `ELSE`.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A condition that is NULL isn't true, so the row with `b` NULL doesn't take
+# the branch.
+query II
+SELECT a, CASE WHEN b > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A subquery in a nested `CASE` gets the outer guard too.
+query II
+SELECT a, CASE WHEN a > 0 THEN CASE WHEN a < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE 0 END ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 0
+
+# A `CASE` with an operand compares it with each `WHEN` value.
+query II
+SELECT a, CASE a WHEN 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A `CASE` in a filter.
+query I
+SELECT a FROM gt WHERE CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) > 20 ELSE true END ORDER BY a;
+----
+0
+2
+
+# A row that takes the branch still gets the error.
+query error Divide by zero
+SELECT a, CASE WHEN a >= 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+# The guard would be evaluated twice, for D and in the `CASE`, and a volatile
+# guard can give two answers, so the rule declines it.
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, CASE WHEN random() < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE gt;
+
+statement ok
+DROP TABLE gu;

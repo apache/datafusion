@@ -9,8 +9,10 @@ use std::sync::Arc;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{Column, DFSchemaRef, NullEquality, Result, internal_err};
-use datafusion_expr::expr::BinaryExpr;
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, NullEquality, Result, internal_err,
+};
+use datafusion_expr::expr::{BinaryExpr, Case};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
 use datafusion_expr::logical_plan::{FetchType, Projection, SubqueryAlias};
 use datafusion_expr::registry::FunctionRegistry;
@@ -75,6 +77,16 @@ pub(super) fn remove_dependent_join(
         )));
     }
 
+    // The guard is evaluated twice: for D and in the expression that reads
+    // the subquery's column. A volatile guard can be true in one and false in
+    // the other.
+    if let Some(guard) = join.guard.as_ref().filter(|guard| guard.is_volatile()) {
+        return Ok(Removal::Declined(format!(
+            "the guard {guard} of the {} subquery is volatile",
+            join.kind
+        )));
+    }
+
     // If the right input reads bindings only in filters that can move up to
     // the join, join on those filters and build no D.
     if let Some(pulled_up) = pull_up(
@@ -91,7 +103,9 @@ pub(super) fn remove_dependent_join(
         )));
     }
 
-    // Build D from the left input. Each binding gets a column with a fresh
+    // Build D from the rows of the left input for which the guard is true, so
+    // that the right input is evaluated only for bindings that the original
+    // expression evaluates it for. Each binding gets a column with a fresh
     // name, which no column of the right input has.
     let left = SharedLeft::new(Arc::unwrap_or_clone(Arc::clone(&join.left)), names)?;
     let bindings = join
@@ -99,7 +113,11 @@ pub(super) fn remove_dependent_join(
         .iter()
         .map(|column| (column.clone(), names.next("binding")))
         .collect::<Vec<_>>();
-    let domain_body = LogicalPlanBuilder::from(left.read())
+    let mut guarded_left = LogicalPlanBuilder::from(left.read());
+    if let Some(guard) = &join.guard {
+        guarded_left = guarded_left.filter(guard.clone())?;
+    }
+    let domain_body = guarded_left
         .project(
             bindings
                 .iter()
@@ -131,11 +149,20 @@ pub(super) fn remove_dependent_join(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let joined =
-        match join_inputs(left.read(), &right, join, join_type, keys, vec![], names)? {
-            Removal::Removed(joined) => joined,
-            declined @ Removal::Declined(_) => return Ok(declined),
-        };
+    // D holds only the bindings of the rows for which the guard is true.
+    let joined = match join_inputs(
+        left.read(),
+        &right,
+        join,
+        join_type,
+        keys,
+        vec![],
+        None,
+        names,
+    )? {
+        Removal::Removed(joined) => joined,
+        declined @ Removal::Declined(_) => return Ok(declined),
+    };
 
     let plan = domain_cte.build(joined)?.into();
     Ok(Removal::Removed(left.wrap(plan)?))
@@ -158,6 +185,9 @@ fn join_on_pulled_up_predicates(
         join_type,
         vec![],
         predicates,
+        // Without D, nothing else restricts the right input to the rows for
+        // which the guard is true.
+        join.guard.as_ref(),
         names,
     )
 }
@@ -170,12 +200,22 @@ fn join_on_pulled_up_predicates(
 /// references, and those of the right input as columns of the plan before
 /// the alias.
 ///
+/// If `guard` is given, the join matches only the rows of `left` for which it
+/// is true. The parts of the condition and of the predicates that read only
+/// `left` are evaluated only for the rows for which the guard of `join` is
+/// true, given or not: a join key, which `ExtractEquijoinPredicate` takes from
+/// the equalities of the filter, is evaluated for every row.
+///
 /// In `keys`, NULL equals NULL: a row of D stands for one combination of
 /// binding values, including combinations that contain NULL.
 ///
 /// Declines if `join` needs a null-aware mark join and its `IN` comparison
 /// wouldn't become the first join key, which that join reads as the `IN`
 /// value.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two callers build the keys, predicates and guard differently"
+)]
 fn join_inputs(
     left: LogicalPlan,
     right: &AliasedRight,
@@ -183,8 +223,19 @@ fn join_inputs(
     join_type: JoinType,
     keys: Vec<(Column, Column)>,
     predicates: Vec<Expr>,
+    guard: Option<&Expr>,
     names: &Names,
 ) -> Result<Removal> {
+    let read = |expr: Expr| -> Result<Expr> {
+        let expr = right.read_in(expr)?;
+        match &join.guard {
+            Some(join_guard) => {
+                evaluate_under_guard(expr, join_guard, join.left.schema())
+            }
+            None => Ok(expr),
+        }
+    };
+
     // The comparison of `IN` needs a null-aware mark join only if its value or
     // the subquery's column can be NULL for a row in the scope of an outer row,
     // as in `DecorrelatePredicateSubquery`: `x IN (SELECT y FROM t WHERE y = x)`
@@ -224,8 +275,13 @@ fn join_inputs(
             .iter()
             .cloned()
             .chain(predicates)
-            .map(|expr| right.read_in(expr))
+            .map(read)
             .collect::<Result<Vec<_>>>()?;
+        // The guard comes first: an `AND` evaluates a conjunct that fails only
+        // on the rows that the conjuncts before it don't decide.
+        if let Some(guard) = guard {
+            filter.insert(0, guard.clone());
+        }
         // The builder refuses a semi or anti join without a condition, so an
         // empty condition is `true`, as in `DecorrelatePredicateSubquery`.
         if keys.is_empty() && filter.is_empty() {
@@ -273,15 +329,24 @@ fn join_inputs(
     } else {
         (left, value)
     };
-    let comparison = value.eq(Expr::Column(right.column(match &subquery_column {
+    let comparison = match &join.guard {
+        Some(join_guard) => evaluate_under_guard(value, join_guard, join.left.schema())?,
+        None => value,
+    }
+    .eq(Expr::Column(right.column(match &subquery_column {
         Expr::Column(column) => column,
         _ => return internal_err!("the subquery column of `IN` is not a column"),
     })?));
-    let filter = std::iter::once(comparison.clone())
+    // A guard before the comparison consists of `IS TRUE` and `IS NOT TRUE`
+    // terms, so it holds no equality.
+    let filter = guard
+        .cloned()
+        .into_iter()
+        .chain([comparison.clone()])
         .chain(
             predicates
                 .into_iter()
-                .map(|expr| right.read_in(expr))
+                .map(read)
                 .collect::<Result<Vec<_>>>()?,
         )
         .chain(keys.into_iter().map(|(left_key, right_key)| {
@@ -337,6 +402,32 @@ fn join_inputs(
     };
     let joined = LogicalPlan::Join(joined.with_null_aware_value_keys(1));
     Ok(Removal::Removed(restore_schema(joined, join, right)?))
+}
+
+/// Replaces each largest part of `expr` that reads columns of `left_schema`
+/// and no other columns, and that isn't a column itself, with `CASE WHEN guard
+/// THEN part END`, which evaluates the part only for the rows for which
+/// `guard` is true.
+fn evaluate_under_guard(
+    expr: Expr,
+    guard: &Expr,
+    left_schema: &DFSchema,
+) -> Result<Expr> {
+    expr.transform_down(|expr| {
+        let columns = expr.column_refs();
+        let reads_only_left = !columns.is_empty()
+            && columns.iter().all(|column| left_schema.has_column(column));
+        if !reads_only_left || matches!(expr, Expr::Column(_)) {
+            return Ok(Transformed::no(expr));
+        }
+        let guarded = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(guard.clone()), Box::new(expr))],
+            None,
+        ));
+        Ok(Transformed::new(guarded, true, TreeNodeRecursion::Jump))
+    })
+    .data()
 }
 
 /// The right input of the join that replaces a dependent join, under an alias

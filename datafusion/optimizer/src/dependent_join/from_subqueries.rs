@@ -6,15 +6,14 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{
-    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
-};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Column, DFSchema, NullEquality, Result};
 use datafusion_expr::expr::{Case, Exists, InSubquery};
 use datafusion_expr::logical_plan::{Join, Projection, Subquery, SubqueryAlias};
 use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion_expr::{
-    Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, not,
+    Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, lit,
+    not,
 };
 
 use super::node::{DependentJoin, DependentJoinKind};
@@ -244,51 +243,36 @@ fn create_for_lateral_join(join: Join) -> Result<Transformed<LogicalPlan>> {
 /// Returns true if `expr` contains a subquery that the rule tries to replace:
 /// an `EXISTS` or `IN` subquery, or a scalar subquery that the physical
 /// planner treats as correlated.
-///
-/// A `CASE` evaluates its operand and its first condition for every row, and
-/// its other parts only for some rows. A dependent join below the operator
-/// would evaluate a subquery in those other parts for every row, and could
-/// raise an error that the query doesn't raise, so those subqueries stay in
-/// the plan.
 fn has_supported_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::Case(Case {
-            expr: operand,
-            when_then_expr,
-            ..
-        }) => {
-            operand.as_deref().is_some_and(has_supported_subquery)
-                || when_then_expr
-                    .first()
-                    .is_some_and(|(when, _)| has_supported_subquery(when))
-        }
-        Expr::Exists(_) | Expr::InSubquery(_) => true,
-        Expr::ScalarSubquery(subquery) => {
-            is_planned_as_correlated(subquery).unwrap_or(false)
-        }
-        _ => {
-            let mut found = false;
-            let _ = expr.apply_children(|child| {
-                found = has_supported_subquery(child);
-                Ok(if found {
-                    TreeNodeRecursion::Stop
-                } else {
-                    TreeNodeRecursion::Continue
-                })
-            });
-            found
-        }
-    }
+    expr.exists(|expr| {
+        Ok(match expr {
+            Expr::Exists(_) | Expr::InSubquery(_) => true,
+            Expr::ScalarSubquery(subquery) => is_planned_as_correlated(subquery)?,
+            _ => false,
+        })
+    })
+    .unwrap_or(false)
 }
 
-/// A subquery that [`extract_subqueries`] replaced with a column, and the name
-/// of that column.
-enum Extracted {
-    /// A correlated scalar subquery, replaced by its value.
-    Scalar(Subquery, String),
-    /// An `EXISTS` or `IN` subquery, replaced by the column of a mark join,
-    /// with the `IN` comparison as the join's condition.
-    Mark(Subquery, Option<Expr>, String),
+/// A subquery that [`extract_subqueries`] replaced with a column.
+struct Extracted {
+    subquery: Subquery,
+    replacement: Replacement,
+    /// The condition under which the expression evaluates the subquery, or
+    /// `None` if it always does.
+    guard: Option<Expr>,
+}
+
+/// The column that replaces an extracted subquery.
+enum Replacement {
+    /// The value of a correlated scalar subquery, in a column with this name.
+    Scalar(String),
+    /// The column of a mark join for an `EXISTS` or `IN` subquery, with the
+    /// `IN` comparison as the join's condition.
+    Mark {
+        condition: Option<Expr>,
+        column: String,
+    },
 }
 
 /// Replaces each `EXISTS` and `IN` subquery and each correlated scalar
@@ -301,80 +285,168 @@ fn extract_subqueries(
     input_schema: &DFSchema,
     names: &Names,
 ) -> Result<(Expr, Vec<Extracted>)> {
-    let mut found = vec![];
-    let expr = extract_subqueries_into(expr, input_schema, names, &mut found)?;
-    Ok((expr, found))
+    let mut extractor = Extractor {
+        input_schema,
+        names,
+        found: vec![],
+    };
+    let expr = extractor.extract(expr, None)?;
+    Ok((expr, extractor.found))
 }
 
-fn extract_subqueries_into(
-    expr: Expr,
-    input_schema: &DFSchema,
-    names: &Names,
-    found: &mut Vec<Extracted>,
-) -> Result<Expr> {
-    if let Expr::Case(Case {
-        expr: operand,
-        when_then_expr,
-        else_expr,
-    }) = expr
-    {
-        let operand = operand
-            .map(|operand| extract_subqueries_into(*operand, input_schema, names, found))
-            .transpose()?
-            .map(Box::new);
-        let mut when_then = when_then_expr.into_iter();
-        let first = match when_then.next() {
-            Some((when, then)) => Some((
-                Box::new(extract_subqueries_into(*when, input_schema, names, found)?),
-                then,
-            )),
-            None => None,
+/// Walks an expression for [`extract_subqueries`], keeping track of the
+/// condition under which each part of it is evaluated.
+struct Extractor<'a> {
+    input_schema: &'a DFSchema,
+    names: &'a Names,
+    found: Vec<Extracted>,
+}
+
+impl Extractor<'_> {
+    /// Extracts the subqueries of `expr`, which is evaluated only for the rows
+    /// for which `guard` is true.
+    ///
+    /// The subqueries are extracted in the order in which they are evaluated,
+    /// so that a guard reads only the columns of subqueries found before it.
+    fn extract(&mut self, expr: Expr, guard: Option<&Expr>) -> Result<Expr> {
+        if let Expr::Case(case) = expr {
+            return self.extract_case(case, guard);
+        }
+        let expr = expr
+            .map_children(|child| self.extract(child, guard).map(Transformed::yes))?
+            .data;
+        let (subquery, replacement, negated) = match expr {
+            Expr::ScalarSubquery(subquery) if is_planned_as_correlated(&subquery)? => {
+                let name = self.names.next("scalar");
+                (subquery, Replacement::Scalar(name), false)
+            }
+            Expr::Exists(Exists { subquery, negated }) => {
+                let column = self.names.next("mark");
+                let replacement = Replacement::Mark {
+                    condition: None,
+                    column,
+                };
+                (subquery, replacement, negated)
+            }
+            Expr::InSubquery(InSubquery {
+                expr,
+                subquery,
+                negated,
+            }) => match in_condition(&expr, &subquery, self.input_schema) {
+                Some(condition) => {
+                    let column = self.names.next("mark");
+                    let replacement = Replacement::Mark {
+                        condition: Some(condition),
+                        column,
+                    };
+                    (subquery, replacement, negated)
+                }
+                None => {
+                    return Ok(Expr::InSubquery(InSubquery {
+                        expr,
+                        subquery,
+                        negated,
+                    }));
+                }
+            },
+            other => return Ok(other),
         };
-        return Ok(Expr::Case(Case {
-            expr: operand,
-            when_then_expr: first.into_iter().chain(when_then).collect(),
-            else_expr,
-        }));
-    }
-    let expr = expr
-        .map_children(|child| {
-            extract_subqueries_into(child, input_schema, names, found)
-                .map(Transformed::yes)
-        })?
-        .data;
-    let (replacement, negated) = match expr {
-        Expr::ScalarSubquery(subquery) if is_planned_as_correlated(&subquery)? => {
-            let name = names.next("scalar");
-            found.push(Extracted::Scalar(subquery, name.clone()));
-            (name, false)
-        }
-        Expr::Exists(Exists { subquery, negated }) => {
-            let name = names.next("mark");
-            found.push(Extracted::Mark(subquery, None, name.clone()));
-            (name, negated)
-        }
-        Expr::InSubquery(InSubquery {
-            expr,
+        let column = Expr::Column(Column::new_unqualified(replacement.column_name()));
+        self.found.push(Extracted {
             subquery,
-            negated,
-        }) => match in_condition(&expr, &subquery, input_schema) {
-            Some(condition) => {
-                let name = names.next("mark");
-                found.push(Extracted::Mark(subquery, Some(condition), name.clone()));
-                (name, negated)
-            }
-            None => {
-                return Ok(Expr::InSubquery(InSubquery {
-                    expr,
-                    subquery,
-                    negated,
-                }));
-            }
-        },
-        other => return Ok(other),
-    };
-    let column = Expr::Column(Column::new_unqualified(replacement));
-    Ok(if negated { not(column) } else { column })
+            replacement,
+            guard: guard.cloned(),
+        });
+        Ok(if negated { not(column) } else { column })
+    }
+
+    /// Extracts the subqueries of a `CASE`, with the condition under which
+    /// `CASE` evaluates each of its parts.
+    ///
+    /// `CASE` evaluates its operand and its first condition always, each
+    /// further condition when no earlier one is true, a result when its own
+    /// condition is the first that is true, and `ELSE` when no condition is
+    /// true. A condition that is NULL isn't true.
+    fn extract_case(&mut self, case: Case, guard: Option<&Expr>) -> Result<Expr> {
+        let Case {
+            expr: operand,
+            when_then_expr,
+            else_expr,
+        } = case;
+        let operand = operand
+            .map(|operand| self.extract(*operand, guard).map(Box::new))
+            .transpose()?;
+
+        let mut conditions = vec![];
+        let mut extracted_when_then = Vec::with_capacity(when_then_expr.len());
+        for (when, then) in when_then_expr {
+            let when_guard = branch_guard(guard, &conditions, None);
+            let when = self.extract(*when, when_guard.as_ref())?;
+            let condition = match &operand {
+                Some(operand) => operand.as_ref().clone().eq(when.clone()),
+                None => when.clone(),
+            };
+            let then_guard = branch_guard(guard, &conditions, Some(&condition));
+            let then = self.extract(*then, then_guard.as_ref())?;
+            conditions.push(condition);
+            extracted_when_then.push((Box::new(when), Box::new(then)));
+        }
+        let else_guard = branch_guard(guard, &conditions, None);
+        let else_expr = else_expr
+            .map(|else_expr| self.extract(*else_expr, else_guard.as_ref()).map(Box::new))
+            .transpose()?;
+        Ok(Expr::Case(Case {
+            expr: operand,
+            when_then_expr: extracted_when_then,
+            else_expr,
+        }))
+    }
+}
+
+/// Returns the condition under which a `CASE` evaluates a part of itself: the
+/// `CASE` itself is evaluated, as `outer` says, none of the `earlier`
+/// conditions is true, and `taken`, if given, is true. Returns `None` if the
+/// part is always evaluated.
+///
+/// The condition is a `CASE` itself, which evaluates each condition only where
+/// the original `CASE` does. As a conjunction, it would evaluate a condition
+/// that can fail on rows for which an earlier condition is true, wherever a
+/// rule moves its conjuncts apart.
+fn branch_guard(
+    outer: Option<&Expr>,
+    earlier: &[Expr],
+    taken: Option<&Expr>,
+) -> Option<Expr> {
+    match (outer, earlier, taken) {
+        (_, [], None) => return outer.cloned(),
+        (None, [], Some(taken)) => return Some(taken.clone().is_true()),
+        _ => {}
+    }
+    let when_then = outer
+        .map(|outer| (outer.clone().is_not_true(), lit(false)))
+        .into_iter()
+        .chain(
+            earlier
+                .iter()
+                .map(|condition| (condition.clone(), lit(false))),
+        )
+        .chain(taken.map(|condition| (condition.clone(), lit(true))))
+        .map(|(when, then)| (Box::new(when), Box::new(then)))
+        .collect();
+    Some(Expr::Case(Case::new(
+        None,
+        when_then,
+        Some(Box::new(lit(taken.is_none()))),
+    )))
+}
+
+impl Replacement {
+    fn column_name(&self) -> &str {
+        match self {
+            Replacement::Scalar(name) => name,
+            Replacement::Mark { column, .. } => column,
+        }
+    }
 }
 
 /// Returns the condition of the dependent join that replaces `probe IN
@@ -392,18 +464,7 @@ fn in_condition(
     let [_] = subquery.subquery.schema().fields().as_ref() else {
         return None;
     };
-    // Unlike `has_supported_subquery`, this also finds the subqueries inside a
-    // `CASE`, which would stay in the condition of the join.
-    let has_subquery = probe
-        .exists(|expr| {
-            Ok(match expr {
-                Expr::Exists(_) | Expr::InSubquery(_) => true,
-                Expr::ScalarSubquery(subquery) => is_planned_as_correlated(subquery)?,
-                _ => false,
-            })
-        })
-        .unwrap_or(false);
-    if has_subquery
+    if has_supported_subquery(probe)
         || probe
             .column_refs()
             .iter()
@@ -436,9 +497,14 @@ fn add_dependent_joins(
     mut input: LogicalPlan,
     extracted: Vec<Extracted>,
 ) -> Result<LogicalPlan> {
-    for extracted in extracted {
-        let (subquery, right, kind, condition) = match extracted {
-            Extracted::Scalar(subquery, name) => {
+    for Extracted {
+        subquery,
+        replacement,
+        guard,
+    } in extracted
+    {
+        let (right, kind, condition) = match replacement {
+            Replacement::Scalar(name) => {
                 let value = Expr::Column(Column::from(
                     subquery.subquery.schema().qualified_field(0),
                 ));
@@ -447,17 +513,13 @@ fn add_dependent_joins(
                 )))
                 .project([value.alias(name)])?
                 .build()?;
-                (subquery, Arc::new(right), DependentJoinKind::Single, None)
+                (Arc::new(right), DependentJoinKind::Single, None)
             }
-            Extracted::Mark(subquery, condition, column) => {
-                let right = Arc::clone(&subquery.subquery);
-                (
-                    subquery,
-                    right,
-                    DependentJoinKind::Mark { column },
-                    condition,
-                )
-            }
+            Replacement::Mark { condition, column } => (
+                Arc::clone(&subquery.subquery),
+                DependentJoinKind::Mark { column },
+                condition,
+            ),
         };
         let bindings = bindings_of(&subquery, input.schema())?;
         input = DependentJoin::try_new(
@@ -466,7 +528,7 @@ fn add_dependent_joins(
             kind,
             bindings,
             condition,
-            None,
+            guard,
         )?
         .into_plan();
     }
