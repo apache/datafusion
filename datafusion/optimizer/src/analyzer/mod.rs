@@ -20,6 +20,7 @@ use crate::analyzer::type_coercion::TypeCoercion;
 use crate::utils::log_plan;
 
 use self::function_rewrite::ApplyFunctionRewrites;
+use crate::dependent_join::MoveSubqueriesOutOfSort;
 
 pub mod function_rewrite;
 pub mod resolve_grouping_function;
@@ -68,6 +69,7 @@ pub trait AnalyzerRule: Debug {
 /// | --------------------------- | --------------------------- | ------------------------------------------------------------------------- |
 /// | `resolve_grouping_function` | [`ResolveGroupingFunction`] | Rewrites `GROUPING(...)` into expressions over the internal grouping id.  |
 /// | `type_coercion`             | [`TypeCoercion`]            | Adds implicit casts so operators and functions receive valid input types. |
+/// | `move_subqueries_out_of_sort` | `MoveSubqueriesOutOfSort` | Experimental: moves the subqueries of a `Sort` into a projection below it, when `dependent_join_decorrelation` is enabled. |
 #[derive(Clone, Debug)]
 pub struct Analyzer {
     /// Expr --> Function writes to apply prior to analysis passes
@@ -88,6 +90,7 @@ impl Analyzer {
         let rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>> = vec![
             Arc::new(ResolveGroupingFunction::new()),
             Arc::new(TypeCoercion::new()),
+            Arc::new(MoveSubqueriesOutOfSort::new()),
         ];
         Self::with_rules(rules)
     }

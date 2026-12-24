@@ -2588,8 +2588,78 @@ p 25
 q 5
 NULL 30
 
+# Subqueries in `ORDER BY`. The analyzer rejects a correlated scalar subquery
+# in a `Sort`, so when the option is on an analyzer rule moves it into a
+# projection below the `Sort`. Expected rows from DuckDB.
+query IT
+SELECT k, g FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) DESC NULLS LAST, g, k NULLS LAST;
+----
+1 p
+2 p
+2 q
+0 p
+3 q
+NULL q
+
+# With a fetch.
+query I
+SELECT k FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) NULLS FIRST, k NULLS FIRST LIMIT 3;
+----
+NULL
+0
+3
+
+query TI
+SELECT g, k FROM ao ORDER BY EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k), g, k NULLS LAST;
+----
+p 0
+q NULL
+p 1
+p 2
+q 2
+q 3
+
+query IT
+SELECT k, g FROM ao ORDER BY ao.k IN (SELECT ai.k FROM ai WHERE ai.v > ao.k) DESC NULLS LAST, k NULLS LAST, g;
+----
+1 p
+2 p
+2 q
+0 p
+3 q
+NULL q
+
+# The subquery reads a column that the select list leaves out.
+query I
+SELECT k + 1 AS k1 FROM ao ORDER BY (SELECT count(*) FROM ai WHERE ai.k = ao.k), k1 NULLS LAST;
+----
+1
+NULL
+3
+3
+4
+2
+
+# Above an aggregate, the subquery reads a grouping column.
+query TI
+SELECT g, sum(k) AS s FROM ao GROUP BY g ORDER BY (SELECT count(*) FROM ai WHERE ai.v > CASE ao.g WHEN 'p' THEN 6 ELSE 0 END) DESC, g;
+----
+q 5
+p 3
+
+# In a subquery of its own.
+query I
+SELECT x.k FROM (SELECT k FROM ao WHERE k IS NOT NULL ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) LIMIT 2) x ORDER BY x.k;
+----
+2
+2
+
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
+
+# With the option off, the analyzer still rejects it.
+query error Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes
+SELECT k FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k);
 
 statement ok
 DROP TABLE ao;

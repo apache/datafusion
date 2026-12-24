@@ -340,7 +340,7 @@ fn create_for_lateral_join(join: Join) -> Result<Transformed<LogicalPlan>> {
 /// Returns true if `expr` contains a subquery that the rule tries to replace:
 /// an `EXISTS` or `IN` subquery, or a scalar subquery that the physical
 /// planner treats as correlated.
-fn has_supported_subquery(expr: &Expr) -> bool {
+pub(super) fn has_supported_subquery(expr: &Expr) -> bool {
     expr.exists(|expr| {
         Ok(match expr {
             Expr::Exists(_) | Expr::InSubquery(_) => true,
