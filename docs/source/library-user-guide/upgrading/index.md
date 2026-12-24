@@ -23,9 +23,11 @@ to the main branch and are awaiting release in this version.
 `ProtoDecoderRegistry` and the per-type traits (`ExtensionPlanFromProto`,
 `ExtensionExprFromProto`, `ExtensionDataSourceFromProto`,
 `ExtensionFileSourceFromProto`, `ExtensionDataSinkFromProto`, and
-`*UdfFromProto`). Existing codecs continue to work. Register extension decoders
-on `SessionConfig` via `config.update_extension(MyType::register_proto)?` and
-use `physical_plan_to_bytes` / `physical_plan_from_bytes` instead.
+`*UdfFromProto`). Existing codecs continue to work and will be removed in
+`63.0.0` or 6 months after `57.0.0` is released, whichever is longer. Register
+extension decoders on `SessionConfig` via
+`config.update_extension(MyType::register_proto)?` and use
+`physical_plan_to_bytes` / `physical_plan_from_bytes` instead.
 
 ### Stateful function serialization moved to decoder registries
 

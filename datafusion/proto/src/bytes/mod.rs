@@ -239,7 +239,7 @@ pub fn physical_plan_to_json(plan: Arc<dyn ExecutionPlan>) -> Result<String> {
 /// Serialize a PhysicalPlan as bytes, using the provided extension codec
 #[deprecated(
     since = "57.0.0",
-    note = "Use `physical_plan_to_bytes` with `ProtoDecoderRegistry` instead"
+    note = "Use `physical_plan_to_bytes` with `ProtoDecoderRegistry` instead. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
 )]
 #[expect(
     deprecated,
@@ -313,7 +313,7 @@ pub fn physical_plan_from_bytes(
 /// Deserialize a PhysicalPlan from bytes
 #[deprecated(
     since = "57.0.0",
-    note = "Use `physical_plan_from_bytes` with `ProtoDecoderRegistry` instead"
+    note = "Use `physical_plan_from_bytes` with `ProtoDecoderRegistry` instead. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
 )]
 #[expect(
     deprecated,

@@ -1655,7 +1655,7 @@ pub trait AsExecutionPlan: Debug + Send + Sync + Clone {
 
 #[deprecated(
     since = "57.0.0",
-    note = "Use `ProtoDecoderRegistry` with per-type traits (`ExtensionPlanFromProto`, `ExtensionExprFromProto`, `ExtensionDataSourceFromProto`, `ExtensionFileSourceFromProto`, `ExtensionDataSinkFromProto`, and `*UdfFromProto`) instead"
+    note = "Use `ProtoDecoderRegistry` with per-type traits (`ExtensionPlanFromProto`, `ExtensionExprFromProto`, `ExtensionDataSourceFromProto`, `ExtensionFileSourceFromProto`, `ExtensionDataSinkFromProto`, and `*UdfFromProto`) instead. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
 )]
 pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
     fn try_decode(
@@ -1771,7 +1771,7 @@ pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
 
 #[deprecated(
     since = "57.0.0",
-    note = "Use codec-free APIs such as `physical_plan_to_bytes` and `physical_plan_from_bytes` with `ProtoDecoderRegistry` instead"
+    note = "Use codec-free APIs such as `physical_plan_to_bytes` and `physical_plan_from_bytes` with `ProtoDecoderRegistry` instead. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
 )]
 #[derive(Debug)]
 pub struct DefaultPhysicalExtensionCodec {}
@@ -2127,7 +2127,7 @@ impl PhysicalProtoConverterExtension for DeduplicatingProtoConverter {
 /// until one works
 #[deprecated(
     since = "57.0.0",
-    note = "Register per-type decoders in `ProtoDecoderRegistry` on `SessionConfig` instead of composing `PhysicalExtensionCodec`s"
+    note = "Register per-type decoders in `ProtoDecoderRegistry` on `SessionConfig` instead of composing `PhysicalExtensionCodec`s. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
 )]
 #[derive(Debug)]
 pub struct ComposedPhysicalExtensionCodec {
