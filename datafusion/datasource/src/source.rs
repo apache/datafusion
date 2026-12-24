@@ -568,11 +568,12 @@ impl ExecutionPlan for DataSourceExec {
         child_pushdown_result: ChildPushdownResult,
         config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        // Push any remaining filters into our data source
+        // Push any remaining filters into our data source. Each filter keeps
+        // its properties (for example, the optional flag).
         let parent_filter: PhysicalFilter = child_pushdown_result
             .parent_filters
             .iter()
-            .map(|f| FilterConjunct::required(Arc::clone(&f.filter)))
+            .map(|f| f.filter.clone())
             .collect();
         let res = self
             .data_source

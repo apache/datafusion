@@ -46,6 +46,7 @@ use datafusion_common::{Result, Statistics, exec_err, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
+use datafusion_physical_expr::filter::FilterConjunct;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -679,7 +680,7 @@ impl ExecutionPlan for MaterializedCteExec {
     fn gather_filters_for_pushdown(
         &self,
         _phase: FilterPushdownPhase,
-        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        parent_filters: Vec<FilterConjunct>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
         Ok(FilterDescription::new()
@@ -1310,7 +1311,7 @@ mod tests {
 
         let description = exec.gather_filters_for_pushdown(
             FilterPushdownPhase::Pre,
-            vec![filter],
+            vec![FilterConjunct::required(filter)],
             &ConfigOptions::default(),
         )?;
         let parent_filters = description.parent_filters();
