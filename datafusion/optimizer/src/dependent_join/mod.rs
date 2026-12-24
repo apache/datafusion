@@ -78,7 +78,7 @@ impl OptimizerRule for DecorrelateDependentJoins {
             let Some(join) = DependentJoin::from_plan(&plan) else {
                 return Ok(Transformed::no(plan));
             };
-            match remove_dependent_join(join, &names)? {
+            match remove_dependent_join(join, &names, config.function_registry())? {
                 Removal::Removed(new_plan) => Ok(Transformed::yes(new_plan)),
                 Removal::Declined(reason) => {
                     declined = Some(reason);

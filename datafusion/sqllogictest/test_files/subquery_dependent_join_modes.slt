@@ -68,6 +68,9 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
 ----
 1
 
+query error Physical plan does not support logical expression Exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY u.b HAVING u.b > min(t.a));
+
 # The existing rules decline this subquery in the first optimizer pass, and
 # with `after_existing`, DecorrelateDependentJoins takes it there.
 
