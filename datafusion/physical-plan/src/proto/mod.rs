@@ -61,7 +61,7 @@ pub mod registry;
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 pub use datafusion_expr::proto::EncodedFunction;
@@ -78,7 +78,7 @@ use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEn
 pub use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
 use datafusion_proto_models::protobuf::physical_plan_node::PhysicalPlanType;
 use datafusion_proto_models::protobuf::{
-    PhysicalExprNode, PhysicalExtensionNode, PhysicalPlanNode,
+    FileExtensionNode, PhysicalExprNode, PhysicalExtensionNode, PhysicalPlanNode,
 };
 
 use crate::ExecutionPlan;
@@ -207,6 +207,17 @@ pub trait ExecutionPlanDecode {
         encoded_id: u64,
         name: &str,
     ) -> Result<Arc<MaterializedCteBuffer>>;
+
+    /// Rebuild an extension of a file of a scan.
+    ///
+    /// The value is an `Arc<dyn FileExtension>`. This crate cannot name that trait,
+    /// because `datafusion-datasource` defines it.
+    fn decode_file_extension(
+        &self,
+        _node: &FileExtensionNode,
+    ) -> Result<Box<dyn std::any::Any>> {
+        not_impl_err!("This decoder does not support file extensions")
+    }
 }
 
 /// Context handed to [`ExecutionPlan::try_to_proto`].
@@ -433,6 +444,18 @@ impl<'a> ExecutionPlanDecodeCtx<'a> {
     /// exposes the proto extension codec.
     pub fn task_ctx(&self) -> &TaskContext {
         self.decoder.task_ctx()
+    }
+
+    /// Rebuild an extension of a file of a scan, as an `Arc<dyn FileExtension>`.
+    ///
+    /// Not intended as public API: `datafusion-datasource` is the only intended
+    /// caller. It is `pub` only because that call crosses a crate boundary.
+    #[doc(hidden)]
+    pub fn decode_file_extension(
+        &self,
+        node: &FileExtensionNode,
+    ) -> Result<Box<dyn std::any::Any>> {
+        self.decoder.decode_file_extension(node)
     }
 
     /// Reconstruct a scalar UDF from its name and optional payload. The

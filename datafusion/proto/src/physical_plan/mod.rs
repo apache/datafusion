@@ -14,6 +14,7 @@ use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
 };
 use datafusion_datasource::file::{FileSource, decode_extension_file_source};
+use datafusion_datasource::file_extension::FileExtension;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
 use datafusion_datasource::source::{
@@ -30,6 +31,8 @@ use datafusion_datasource_json::source::JsonSource;
 use datafusion_datasource_parquet::file_format::ParquetSink;
 #[cfg(feature = "parquet")]
 use datafusion_datasource_parquet::source::ParquetSource;
+#[cfg(feature = "parquet")]
+use datafusion_datasource_parquet::{ParquetAccessPlan, ParquetRowSelection};
 use datafusion_execution::{FunctionRegistry, TaskContext};
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
@@ -77,7 +80,9 @@ use crate::physical_plan::from_proto::parse_physical_expr_with_converter;
 use crate::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use crate::protobuf::physical_plan_node::PhysicalPlanType;
 use crate::protobuf::{
-    self, data_sink_node::SinkType, file_source_node::FileSourceType, proto_error,
+    self, data_sink_node::SinkType,
+    file_extension_node::ExtensionType as FileExtensionType,
+    file_source_node::FileSourceType, proto_error,
 };
 
 pub mod from_proto;
@@ -2342,6 +2347,13 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
     ) -> Result<Arc<MaterializedCteBuffer>> {
         Ok(self.ctx.materialized_cte_buffers.buffer(encoded_id, name))
     }
+
+    fn decode_file_extension(
+        &self,
+        node: &protobuf::FileExtensionNode,
+    ) -> Result<Box<dyn Any>> {
+        decode_file_extension(node).map(|extension| Box::new(extension) as _)
+    }
 }
 
 /// Borrow a required message field, or fail with a protobuf error naming it.
@@ -2349,6 +2361,33 @@ fn required<'a, T>(field: Option<&'a T>, message: &str, name: &str) -> Result<&'
     field.ok_or_else(|| {
         proto_error(format!("{message} is missing required field '{name}'"))
     })
+}
+
+fn decode_file_extension(
+    node: &protobuf::FileExtensionNode,
+) -> Result<Arc<dyn FileExtension>> {
+    match required(
+        node.extension_type.as_ref(),
+        "FileExtensionNode",
+        "extension_type",
+    )? {
+        #[cfg(feature = "parquet")]
+        FileExtensionType::ParquetAccessPlan(plan) => {
+            Ok(Arc::new(ParquetAccessPlan::try_from(plan)?))
+        }
+        #[cfg(feature = "parquet")]
+        FileExtensionType::ParquetRowSelection(selection) => {
+            Ok(Arc::new(ParquetRowSelection::try_from(selection)?))
+        }
+        #[cfg(not(feature = "parquet"))]
+        FileExtensionType::ParquetAccessPlan(_)
+        | FileExtensionType::ParquetRowSelection(_) => {
+            not_impl_err!("Decoding a Parquet file extension needs the `parquet` feature")
+        }
+        FileExtensionType::Custom(ext) => {
+            not_impl_err!("Cannot decode the file extension '{}'", ext.name)
+        }
+    }
 }
 
 /// The error for an `extension` arm whose name has no registered decoder.
