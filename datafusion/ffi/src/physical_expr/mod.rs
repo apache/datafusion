@@ -23,6 +23,8 @@ use datafusion_expr::sort_properties::ExprProperties;
 use datafusion_expr::statistics::Distribution;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
+use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
+use datafusion_proto::protobuf::PhysicalExprNode;
 
 use stabby::string::String as SString;
 use stabby::vec::Vec as SVec;
@@ -32,6 +34,9 @@ use crate::expr::columnar_value::FFI_ColumnarValue;
 use crate::expr::distribution::FFI_Distribution;
 use crate::expr::expr_properties::FFI_ExprProperties;
 use crate::expr::interval::FFI_Interval;
+use crate::proto::physical_expr::{
+    FFI_PhysicalExprEncodeCtx, decode_physical_expr_node, try_to_proto_with_ffi_ctx,
+};
 use crate::record_batch_stream::{
     record_batch_to_wrapped_array, wrapped_array_to_record_batch,
 };
@@ -108,6 +113,11 @@ pub struct FFI_PhysicalExpr {
     pub is_volatile_node: unsafe extern "C" fn(&Self) -> bool,
 
     pub expression_id: unsafe extern "C" fn(&Self) -> FFI_Option<u64>,
+
+    pub try_to_proto: unsafe extern "C" fn(
+        expr: &Self,
+        ctx: &FFI_PhysicalExprEncodeCtx,
+    ) -> FFI_Result<FFI_Option<SVec<u8>>>,
 
     // Display trait
     pub display: unsafe extern "C" fn(&Self) -> SString,
@@ -387,6 +397,13 @@ unsafe extern "C" fn expression_id_fn_wrapper(
     expr.inner().expression_id().into()
 }
 
+unsafe extern "C" fn try_to_proto_fn_wrapper(
+    expr: &FFI_PhysicalExpr,
+    ctx: &FFI_PhysicalExprEncodeCtx,
+) -> FFI_Result<FFI_Option<SVec<u8>>> {
+    try_to_proto_with_ffi_ctx(expr.inner().as_ref(), ctx)
+}
+
 unsafe extern "C" fn display_fn_wrapper(expr: &FFI_PhysicalExpr) -> SString {
     let expr = expr.inner();
     format!("{expr}").into()
@@ -445,6 +462,7 @@ unsafe extern "C" fn clone_fn_wrapper(expr: &FFI_PhysicalExpr) -> FFI_PhysicalEx
             snapshot_generation: snapshot_generation_fn_wrapper,
             is_volatile_node: is_volatile_node_fn_wrapper,
             expression_id: expression_id_fn_wrapper,
+            try_to_proto: try_to_proto_fn_wrapper,
             display: display_fn_wrapper,
             hash: hash_fn_wrapper,
             eq: eq_fn_wrapper,
@@ -490,6 +508,7 @@ impl From<Arc<dyn PhysicalExpr>> for FFI_PhysicalExpr {
             snapshot_generation: snapshot_generation_fn_wrapper,
             is_volatile_node: is_volatile_node_fn_wrapper,
             expression_id: expression_id_fn_wrapper,
+            try_to_proto: try_to_proto_fn_wrapper,
             display: display_fn_wrapper,
             hash: hash_fn_wrapper,
             eq: eq_fn_wrapper,
@@ -730,6 +749,20 @@ impl PhysicalExpr for ForeignPhysicalExpr {
 
     fn expression_id(&self) -> Option<u64> {
         unsafe { (self.expr.expression_id)(&self.expr) }.into()
+    }
+
+    fn try_to_proto(
+        &self,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalExprNode>> {
+        FFI_PhysicalExprEncodeCtx::with_ctx(ctx, |ffi_ctx| {
+            let result =
+                unsafe { df_result!((self.expr.try_to_proto)(&self.expr, ffi_ctx))? };
+            result
+                .into_option()
+                .map(|bytes| decode_physical_expr_node(bytes.as_slice()))
+                .transpose()
+        })
     }
 }
 
