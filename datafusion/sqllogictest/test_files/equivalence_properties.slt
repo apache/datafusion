@@ -725,6 +725,53 @@ physical_plan
 statement ok
 DROP TABLE shifted;
 
+###
+### Two declared orderings that share a non-leading key
+### (regression test for https://github.com/apache/datafusion/issues/28705)
+###
+
+# The file is sorted by (a, b) and, separately, by (x, b, c). Both orderings
+# share the key b, but b is not the leading key of the second ordering, so the
+# data is NOT sorted by (a, b, c): within an (a, b) group, c is ordered only
+# when x is also constant, which (a, b) does not guarantee.
+statement ok
+COPY (VALUES (1, 1, 1, 5), (1, 1, 2, 3))
+TO 'test_files/scratch/equivalence_properties/shared_key.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE shared_key (a INT, b INT, x INT, c INT)
+STORED AS CSV
+WITH ORDER (a, b)
+WITH ORDER (x, b, c)
+LOCATION 'test_files/scratch/equivalence_properties/shared_key.csv'
+OPTIONS ('format.has_header' 'false');
+
+# (a, b, c) is not an implied ordering, so a Sort is required.
+query TT
+EXPLAIN SELECT * FROM shared_key ORDER BY a, b, c;
+----
+physical_plan
+01)SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@3 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shared_key.csv]]}, projection=[a, b, x, c], output_orderings=[[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], [x@2 ASC NULLS LAST, b@1 ASC NULLS LAST, c@3 ASC NULLS LAST]], file_type=csv, has_header=false
+
+# ...and the rows must be sorted by c within the (a=1, b=1) tie:
+# (1,1,2,3) before (1,1,1,5).
+query IIII
+SELECT * FROM shared_key ORDER BY a, b, c;
+----
+1 1 2 3
+1 1 1 5
+
+# (x, b, c) is a declared ordering, so its Sort is still eliminated.
+query TT
+EXPLAIN SELECT * FROM shared_key ORDER BY x, b, c;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shared_key.csv]]}, projection=[a, b, x, c], output_orderings=[[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], [x@2 ASC NULLS LAST, b@1 ASC NULLS LAST, c@3 ASC NULLS LAST]], file_type=csv, has_header=false
+
+statement ok
+DROP TABLE shared_key;
+
 statement ok
 set datafusion.execution.target_partitions = 4;
 
