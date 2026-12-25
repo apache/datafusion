@@ -21,12 +21,13 @@
 //! `datafusion-examples/examples/proto/extension_plan_registry.rs` is a
 //! worked example.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use datafusion_common::Result;
-use datafusion_proto_models::ProtoDecoderRegistry;
 use datafusion_proto_models::protobuf::PhysicalPlanNode;
 use datafusion_proto_models::protobuf::physical_plan_node::PhysicalPlanType;
+use datafusion_proto_models::{DecoderIdentity, ProtoDecoderRegistry};
 
 use crate::ExecutionPlan;
 use crate::proto::ExecutionPlanDecodeCtx;
@@ -126,26 +127,81 @@ pub trait ExtensionPlanFromProto: ExecutionPlan + Sized {
     /// let _ = (FilterExec::try_from_proto, &mut registry);
     /// ```
     fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
-        registry.register_decoder::<dyn ExecutionPlan, Self, ExecutionPlanDecoder>(
-            Self::NAME,
-            Self::try_from_proto,
+        register_execution_plan_decoder(
+            registry,
+            Arc::new(StatelessPlanDecoder::<Self>(PhantomData)),
         )
     }
 }
 
-/// How this facade stores a decoder in the shared registry: a function pointer
-/// to the monomorphized [`ExtensionPlanFromProto::try_from_proto`].
+/// Stateful decoder for an extension [`ExecutionPlan`].
 ///
-/// Deliberately private, and the same type on both the
-/// [`ExtensionPlanFromProto::register_proto`] and the [`decode_execution_plan`] side.
-/// [`ExtensionPlanFromProto`] is the public contract and
-/// [`decode_execution_plan`] (hidden, internal to DataFusion) is the only way
-/// to invoke one, so this can
-/// become something else — a `dyn` decoder object, to admit stateful or
-/// closure decoders, which is what an FFI decoder needs — without a breaking
-/// change.
-type ExecutionPlanDecoder =
-    fn(&PhysicalPlanNode, &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn ExecutionPlan>>;
+/// Most Rust extensions should implement [`ExtensionPlanFromProto`] instead and
+/// read session-scoped state from [`ExecutionPlanDecodeCtx::task_ctx`].
+/// Implement this trait when a decoder carries its own state or resolves its
+/// wire name at runtime (for example, an FFI bridge forwarding to a foreign
+/// plugin).
+pub trait ExecutionPlanProtoDecoder: Send + Sync + 'static {
+    /// The wire name this decoder handles.
+    fn name(&self) -> &str;
+
+    /// Rebuild the plan from `node` and `ctx`.
+    fn try_from_proto(
+        &self,
+        node: &PhysicalPlanNode,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>>;
+
+    /// Identity used to distinguish idempotent re-registration from a name
+    /// collision.
+    ///
+    /// Defaults to this decoder instance's concrete type and address, so
+    /// re-registering the same `Arc` is a no-op while registering two distinct
+    /// instances under the same name is an error. Override this when distinct
+    /// handles represent the same logical provider (for example, an FFI
+    /// wrapper keyed by `library_marker_id`).
+    fn identity(&self) -> DecoderIdentity {
+        DecoderIdentity::instance(self)
+    }
+}
+
+/// Register a stateful [`ExecutionPlanProtoDecoder`] in `registry` under its
+/// [`name`](ExecutionPlanProtoDecoder::name).
+pub fn register_execution_plan_decoder(
+    registry: &mut ProtoDecoderRegistry,
+    decoder: Arc<dyn ExecutionPlanProtoDecoder>,
+) -> Result<()> {
+    let name = decoder.name().to_string();
+    let identity = decoder.identity();
+    registry.register_decoder_with_identity::<dyn ExecutionPlan, ExecutionPlanDecoder>(
+        &name, identity, decoder,
+    )
+}
+
+struct StatelessPlanDecoder<T>(PhantomData<fn() -> T>);
+
+impl<T: ExtensionPlanFromProto + 'static> ExecutionPlanProtoDecoder
+    for StatelessPlanDecoder<T>
+{
+    fn name(&self) -> &str {
+        T::NAME
+    }
+
+    fn try_from_proto(
+        &self,
+        node: &PhysicalPlanNode,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        T::try_from_proto(node, ctx)
+    }
+
+    fn identity(&self) -> DecoderIdentity {
+        DecoderIdentity::of_type::<T>()
+    }
+}
+
+/// How this facade stores a decoder in the shared registry.
+type ExecutionPlanDecoder = Arc<dyn ExecutionPlanProtoDecoder>;
 
 /// Decode `node` with the extension plan decoder registered under the name
 /// `node` carries.
@@ -171,7 +227,7 @@ pub fn decode_execution_plan(
 ) -> Option<Result<Arc<dyn ExecutionPlan>>> {
     let name = plan_name(node)?;
     let decoder = registry.decoder::<dyn ExecutionPlan, ExecutionPlanDecoder>(name)?;
-    Some(decoder(node, ctx))
+    Some(decoder.try_from_proto(node, ctx))
 }
 
 /// Every extension plan name registered in `registry`, in arbitrary order.
@@ -297,6 +353,160 @@ mod tests {
             execution_plan_names(&registry).collect::<Vec<_>>(),
             vec![RegisteredExec::NAME]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stateful_and_ffi_decoders_decode_and_detect_collisions() -> Result<()> {
+        use crate::proto_test_util::StubPlanDecoder;
+        use datafusion_proto_models::protobuf::PhysicalExtensionNode;
+
+        struct StatefulPlanDecoder {
+            wire_name: String,
+            prefix: String,
+        }
+
+        impl ExecutionPlanProtoDecoder for StatefulPlanDecoder {
+            fn name(&self) -> &str {
+                &self.wire_name
+            }
+
+            fn try_from_proto(
+                &self,
+                node: &PhysicalPlanNode,
+                ctx: &ExecutionPlanDecodeCtx<'_>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                let Some(PhysicalPlanType::Extension(ext)) =
+                    node.physical_plan_type.as_ref()
+                else {
+                    unreachable!()
+                };
+                let body = String::from_utf8_lossy(&ext.node);
+                let children = ctx.decode_children(&ext.inputs)?;
+                Ok(Arc::new(RegisteredExec::new(
+                    format!("{}:{body}", self.prefix),
+                    children,
+                )))
+            }
+        }
+
+        // Mock FFI bridge: two distinct foreign plugins share the exact same
+        // host Rust type (`MockFfiPlanDecoder`), distinguished only by
+        // `library_marker_id`.
+        struct MockFfiPlanDecoder {
+            wire_name: String,
+            library_marker_id: fn() -> usize,
+        }
+
+        fn plugin_a_marker() -> usize {
+            0xAAAA
+        }
+        fn plugin_b_marker() -> usize {
+            0xBBBB
+        }
+
+        impl ExecutionPlanProtoDecoder for MockFfiPlanDecoder {
+            fn name(&self) -> &str {
+                &self.wire_name
+            }
+
+            fn try_from_proto(
+                &self,
+                node: &PhysicalPlanNode,
+                ctx: &ExecutionPlanDecodeCtx<'_>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                let Some(PhysicalPlanType::Extension(ext)) =
+                    node.physical_plan_type.as_ref()
+                else {
+                    unreachable!()
+                };
+                let children = ctx.decode_children(&ext.inputs)?;
+                Ok(Arc::new(RegisteredExec::new(
+                    format!("ffi({:#x})", (self.library_marker_id)()),
+                    children,
+                )))
+            }
+
+            fn identity(&self) -> DecoderIdentity {
+                DecoderIdentity::keyed::<Self>((self.library_marker_id)() as u64)
+            }
+        }
+
+        let mut registry = ProtoDecoderRegistry::new();
+
+        // 1. Stateful decoder: same Arc is idempotent, distinct instance collides.
+        let stateful_a: Arc<dyn ExecutionPlanProtoDecoder> =
+            Arc::new(StatefulPlanDecoder {
+                wire_name: "stateful.Exec".to_string(),
+                prefix: "cluster-a".to_string(),
+            });
+        register_execution_plan_decoder(&mut registry, Arc::clone(&stateful_a))?;
+        register_execution_plan_decoder(&mut registry, Arc::clone(&stateful_a))?;
+
+        let stateful_b: Arc<dyn ExecutionPlanProtoDecoder> =
+            Arc::new(StatefulPlanDecoder {
+                wire_name: "stateful.Exec".to_string(),
+                prefix: "cluster-b".to_string(),
+            });
+        let err = register_execution_plan_decoder(&mut registry, stateful_b)
+            .expect_err("distinct stateful instances under same name must collide");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Decode exercises the stateful decoder through the same path as stateless plans.
+        let node = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(
+                PhysicalExtensionNode {
+                    node: b"payload".to_vec(),
+                    inputs: vec![],
+                    plan_name: Some("stateful.Exec".to_string()),
+                },
+            )),
+        };
+        let stub = StubPlanDecoder::ok();
+        let decoded =
+            decode_execution_plan(&registry, &node, &ExecutionPlanDecodeCtx::new(&stub))
+                .expect("decoder must match")?;
+        let decoded = decoded.downcast_ref::<RegisteredExec>().unwrap();
+        assert_eq!(decoded.payload, "cluster-a:payload");
+
+        // 2. FFI decoder: same plugin registered twice is idempotent;
+        //    different plugin with same wire name collides.
+        register_execution_plan_decoder(
+            &mut registry,
+            Arc::new(MockFfiPlanDecoder {
+                wire_name: "ffi.SharedExec".to_string(),
+                library_marker_id: plugin_a_marker,
+            }),
+        )?;
+        register_execution_plan_decoder(
+            &mut registry,
+            Arc::new(MockFfiPlanDecoder {
+                wire_name: "ffi.SharedExec".to_string(),
+                library_marker_id: plugin_a_marker,
+            }),
+        )?;
+        let err = register_execution_plan_decoder(
+            &mut registry,
+            Arc::new(MockFfiPlanDecoder {
+                wire_name: "ffi.SharedExec".to_string(),
+                library_marker_id: plugin_b_marker,
+            }),
+        )
+        .expect_err("two FFI plugins with the same wire name must collide");
+        assert!(err.to_string().contains("0xaaaa"), "{err}");
+        assert!(err.to_string().contains("0xbbbb"), "{err}");
+
+        // 3. Stateless native plan and FFI decoder under same name collide.
+        RegisteredExec::register_proto(&mut registry)?;
+        let err = register_execution_plan_decoder(
+            &mut registry,
+            Arc::new(MockFfiPlanDecoder {
+                wire_name: RegisteredExec::NAME.to_string(),
+                library_marker_id: plugin_a_marker,
+            }),
+        )
+        .expect_err("FFI decoder colliding with native plan must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
         Ok(())
     }
 }
