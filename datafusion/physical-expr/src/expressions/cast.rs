@@ -2509,22 +2509,23 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        converted.windows(2).find_map(|w| {
-            let ((i, left), (j, right)) = (&w[0], &w[1]);
-            let cmp = make_comparator(left, right, SortOptions::default()).unwrap();
-            cmp(0, 0).is_gt().then(|| {
-                let value = |array: &ArrayRef, i| {
-                    ScalarValue::try_from_array(array, i).unwrap().to_string()
-                };
-                format!(
-                    "{} -> {}, but {} -> {}",
-                    value(samples, *i),
-                    value(left, 0),
-                    value(samples, *j),
-                    value(right, 0),
-                )
+        converted
+            .array_windows()
+            .find_map(|[(i, left), (j, right)]| {
+                let cmp = make_comparator(left, right, SortOptions::default()).unwrap();
+                cmp(0, 0).is_gt().then(|| {
+                    let value = |array: &ArrayRef, i| {
+                        ScalarValue::try_from_array(array, i).unwrap().to_string()
+                    };
+                    format!(
+                        "{} -> {}, but {} -> {}",
+                        value(samples, *i),
+                        value(left, 0),
+                        value(samples, *j),
+                        value(right, 0),
+                    )
+                })
             })
-        })
     }
 
     /// Checks `is_order_preserving_cast` against the casts that `CastExpr` and

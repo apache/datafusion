@@ -358,7 +358,9 @@ impl From<std::fmt::Error> for DataFusionError {
 
 impl From<io::Error> for DataFusionError {
     fn from(e: io::Error) -> Self {
-        DataFusionError::IoError(e)
+        // `io::Error::source` skips the error it wraps, so `find_root` can't see a
+        // `DataFusionError` left inside an `IoError`.
+        e.downcast().unwrap_or_else(Self::IoError)
     }
 }
 
@@ -1790,6 +1792,20 @@ mod test {
         assert_eq!(
             res.strip_backtrace(),
             "Error during planning: Err \"extra1\" \"extra2\""
+        );
+    }
+
+    #[test]
+    fn io_error_conversion() {
+        let error = DataFusionError::ResourcesExhausted("disk limit".to_string());
+        let error = DataFusionError::from(io::Error::from(error));
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(message) if message == "disk limit")
+        );
+
+        let error = DataFusionError::from(io::Error::other("disk failure"));
+        assert!(
+            matches!(error, DataFusionError::IoError(error) if error.to_string() == "disk failure")
         );
     }
 

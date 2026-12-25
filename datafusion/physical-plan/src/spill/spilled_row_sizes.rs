@@ -298,12 +298,12 @@ impl Offsets {
     fn max_len(&self) -> usize {
         match self {
             Self::Small(offsets) => offsets
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]) as usize)
+                .array_windows()
+                .map(|&[start, end]| (end - start) as usize)
                 .max(),
             Self::Large(offsets) => offsets
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]) as usize)
+                .array_windows()
+                .map(|&[start, end]| (end - start) as usize)
                 .max(),
         }
         .unwrap_or_default()
