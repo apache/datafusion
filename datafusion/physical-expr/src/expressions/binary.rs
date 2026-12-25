@@ -176,9 +176,9 @@ impl BinaryExpr {
                 || unsigned_subtraction_may_underflow(self.op, left, right, result))
     }
 
-    /// Wrapping on overflow breaks monotonicity (e.g. the sum of two
-    /// ascending `UInt8` columns can wrap back to small values), so the
-    /// derived ordering is kept only when overflow is impossible. For
+    /// In wrapping mode, `Plus`, `Minus`, and integer `Multiply` preserve
+    /// the derived ordering only when the bounds rule out overflow.
+    /// Wrapping can turn large values into small ones. For
     /// `temporal ± interval`, only provably monotonic combinations preserve
     /// ordering even in checked mode (`Time` wraps around 24 hours, non-zero
     /// month intervals clamp month-end dates, and multi-field `Interval`
@@ -886,34 +886,46 @@ impl PhysicalExpr for BinaryExpr {
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         let (l_order, l_range) = (children[0].sort_properties, &children[0].range);
         let (r_order, r_range) = (children[1].sort_properties, &children[1].range);
+        let arithmetic = |order| {
+            let range = self.evaluate_bounds(&[l_range, r_range])?;
+            Ok(ExprProperties {
+                sort_properties: self
+                    .arithmetic_sort_properties(order, l_range, r_range, &range),
+                range,
+                preserves_lex_ordering: false,
+                strictly_order_preserving: false,
+            })
+        };
         match self.op() {
-            Operator::Plus => {
-                let range = self.evaluate_bounds(&[l_range, r_range])?;
-                Ok(ExprProperties {
-                    sort_properties: self.arithmetic_sort_properties(
-                        l_order.add(&r_order),
-                        l_range,
-                        r_range,
-                        &range,
-                    ),
-                    range,
-                    preserves_lex_ordering: false,
-                    strictly_order_preserving: false,
-                })
-            }
-            Operator::Minus => {
-                let range = self.evaluate_bounds(&[l_range, r_range])?;
-                Ok(ExprProperties {
-                    sort_properties: self.arithmetic_sort_properties(
-                        l_order.sub(&r_order),
-                        l_range,
-                        r_range,
-                        &range,
-                    ),
-                    range,
-                    preserves_lex_ordering: false,
-                    strictly_order_preserving: false,
-                })
+            Operator::Plus => arithmetic(l_order.add(&r_order)),
+            Operator::Minus => arithmetic(l_order.sub(&r_order)),
+            Operator::Multiply
+                if l_range.data_type().is_integer()
+                    && r_range.data_type().is_integer() =>
+            {
+                let order = match (l_order, r_order) {
+                    (SortProperties::Singleton, SortProperties::Singleton) => {
+                        SortProperties::Singleton
+                    }
+                    (SortProperties::Singleton, order)
+                    | (order, SortProperties::Singleton) => {
+                        let factor = if l_order == SortProperties::Singleton {
+                            l_range
+                        } else {
+                            r_range
+                        };
+                        let zero = Interval::make_zero(&factor.data_type())?;
+                        if factor.gt(&zero)? == Interval::TRUE {
+                            order
+                        } else if factor.lt(&zero)? == Interval::TRUE {
+                            -order
+                        } else {
+                            SortProperties::Unordered
+                        }
+                    }
+                    _ => SortProperties::Unordered,
+                };
+                arithmetic(order)
             }
             Operator::Gt => Ok(ExprProperties {
                 sort_properties: l_order.gt_or_gteq(&r_order),
@@ -1932,6 +1944,77 @@ mod tests {
                 .get_properties(&time_props)?
                 .sort_properties,
             SortProperties::Unordered
+        );
+
+        Ok(())
+    }
+
+    /// Integer multiplication by a `Singleton` factor derives an ordering from
+    /// the factor's sign, and only when the product provably cannot wrap.
+    #[test]
+    fn test_multiplication_ordering_overflow() -> Result<()> {
+        let asc = SortProperties::Ordered(SortOptions {
+            descending: false,
+            nulls_first: true,
+        });
+        let desc = SortProperties::Ordered(SortOptions {
+            descending: true,
+            nulls_first: true,
+        });
+        let props = |sort_properties, range| ExprProperties {
+            sort_properties,
+            range,
+            preserves_lex_ordering: false,
+            strictly_order_preserving: false,
+        };
+        let bounded = |lo: i32, hi: i32, sort| {
+            props(sort, Interval::make(Some(lo), Some(hi)).unwrap())
+        };
+        let singleton = |v: i32| bounded(v, v, SortProperties::Singleton);
+
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let a_mul_b =
+            BinaryExpr::new(col("a", &schema)?, Operator::Multiply, col("b", &schema)?);
+        let ordered = bounded(0, 10, asc);
+        let unbounded = props(asc, Interval::make_unbounded(&DataType::Int32)?);
+
+        let cases = [
+            // Positive singleton factor preserves direction on either side.
+            ([ordered.clone(), singleton(2)], asc),
+            ([singleton(2), ordered.clone()], asc),
+            // Negative singleton factor reverses direction while keeping NULL placement.
+            ([ordered.clone(), singleton(-2)], desc),
+            // Singleton * Singleton stays a singleton.
+            ([singleton(3), singleton(2)], SortProperties::Singleton),
+            // Two ordered operands do not derive an ordering.
+            (
+                [bounded(-3, 3, asc), bounded(-3, 3, asc)],
+                SortProperties::Unordered,
+            ),
+            // A zero factor or a factor whose sign is unknown (range straddles zero)
+            // picks no direction.
+            ([ordered.clone(), singleton(0)], SortProperties::Unordered),
+            (
+                [ordered, bounded(-1, 1, SortProperties::Singleton)],
+                SortProperties::Unordered,
+            ),
+            // Unbounded ordered side may wrap -> unordered.
+            ([unbounded.clone(), singleton(2)], SortProperties::Unordered),
+        ];
+        for (children, expected) in cases {
+            assert_eq!(a_mul_b.get_properties(&children)?.sort_properties, expected);
+        }
+
+        // Checked arithmetic errors instead of wrapping, so ordering is preserved.
+        let checked = a_mul_b.with_fail_on_overflow(true);
+        assert_eq!(
+            checked
+                .get_properties(&[unbounded, singleton(2)])?
+                .sort_properties,
+            asc
         );
 
         Ok(())
@@ -7159,7 +7242,10 @@ mod tests {
                         let left = Interval::make(Some(lo), Some(hi)).unwrap();
                         let right = Interval::make(Some(rlo), Some(rhi)).unwrap();
                         let bounds = expr.evaluate_bounds(&[&left, &right]).unwrap();
-                        if matches!(op, Operator::Plus | Operator::Minus) {
+                        if matches!(
+                            op,
+                            Operator::Plus | Operator::Minus | Operator::Multiply
+                        ) {
                             let children = [left.clone(), right.clone()].map(|range| {
                                 ExprProperties {
                                     range,

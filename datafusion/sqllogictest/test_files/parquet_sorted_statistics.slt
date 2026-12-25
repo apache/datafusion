@@ -586,6 +586,70 @@ SELECT 1 - a AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
 -2
 NULL
 
+# A positive integer factor preserves ordering on either side of the product.
+query TT
+EXPLAIN SELECT a * 1000000 AS x FROM arithmetic_bounds ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[a@0 * 1000000 as x], file_type=parquet
+
+query I
+SELECT a * 1000000 AS x FROM arithmetic_bounds ORDER BY x;
+----
+1000000
+2000000
+3000000
+NULL
+
+query TT
+EXPLAIN SELECT 2 * (1 - a) AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[2 * (1 - a@0) as x], file_type=parquet
+
+query I
+SELECT 2 * (1 - a) AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
+----
+0
+-2
+-4
+NULL
+
+# A negative integer factor reverses the ordering direction while keeping NULL placement.
+query TT
+EXPLAIN SELECT a * -2 AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[a@0 * -2 as x], file_type=parquet
+
+query I
+SELECT a * -2 AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
+----
+-2
+-4
+-6
+NULL
+
+# 2^63 - 1 cannot overflow for u in [0, 2], so the sort is eliminated.
+query TT
+EXPLAIN SELECT u * 9223372036854775807::BIGINT UNSIGNED AS x FROM arithmetic_bounds ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[u@2 * 9223372036854775807 as x], file_type=parquet
+
+query I
+SELECT u * 9223372036854775807::BIGINT UNSIGNED AS x FROM arithmetic_bounds ORDER BY x;
+----
+0
+9223372036854775807
+18446744073709551614
+NULL
+
+# Multiplying by 2^63 wraps UInt64 values 0, 1, 2 to 0, 2^63, 0.
+query I
+SELECT u * 9223372036854775808::BIGINT UNSIGNED AS x FROM arithmetic_bounds ORDER BY x;
+----
+0
+0
+9223372036854775808
+NULL
+
 # Window outputs retain the input bounds needed by the outer projection.
 query TT
 EXPLAIN SELECT a + 1 AS x, rn
