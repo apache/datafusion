@@ -423,9 +423,9 @@ impl Splitter {
     }
 }
 
-/// Reads back one file of a split. Its batches hold the few rows of an input batch
-/// that fell in the bucket, so they are merged up to `batch_size` rows: otherwise the
-/// buffers of many tiny batches take more memory than their rows.
+/// Reads back one file of a split. Its batches hold about [`WRITE_SIZE`] bytes, which
+/// can be few rows, so they are merged up to `batch_size` rows: the buffers of many
+/// tiny batches take more memory than their rows.
 fn open(
     spill_manager: &SpillManager,
     file: Option<Arc<dyn SpillFile>>,
