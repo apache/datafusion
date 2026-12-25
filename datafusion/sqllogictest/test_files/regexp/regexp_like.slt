@@ -371,21 +371,21 @@ create table regexp_test as values
 # (expect the plans to use the ~ / ~* operators, not the REGEXP_LIKE function)
 query TT
 explain select
-  regexp_like(column1, 'fo.*'),
-  regexp_like(column1, 'fo.*', 'i'),
+  regexp_like(column1, 'f.*o'),
+  regexp_like(column1, 'f.*o', 'i'),
 from regexp_test;
 ----
 logical_plan
-01)Projection: regexp_test.column1 ~ Utf8("fo.*") AS regexp_like(regexp_test.column1,Utf8("fo.*")), regexp_test.column1 ~* Utf8("fo.*") AS regexp_like(regexp_test.column1,Utf8("fo.*"),Utf8("i"))
+01)Projection: regexp_test.column1 ~ Utf8("f.*o") AS regexp_like(regexp_test.column1,Utf8("f.*o")), regexp_test.column1 ~* Utf8("f.*o") AS regexp_like(regexp_test.column1,Utf8("f.*o"),Utf8("i"))
 02)--TableScan: regexp_test projection=[column1]
 physical_plan
-01)ProjectionExec: expr=[column1@0 ~ fo.* as regexp_like(regexp_test.column1,Utf8("fo.*")), column1@0 ~* fo.* as regexp_like(regexp_test.column1,Utf8("fo.*"),Utf8("i"))]
+01)ProjectionExec: expr=[column1@0 ~ f.*o as regexp_like(regexp_test.column1,Utf8("f.*o")), column1@0 ~* f.*o as regexp_like(regexp_test.column1,Utf8("f.*o"),Utf8("i"))]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 query BB
 select
-  regexp_like(column1, 'fo.*'),
-  regexp_like(column1, 'fo.*', 'i'),
+  regexp_like(column1, 'f.*o'),
+  regexp_like(column1, 'f.*o', 'i'),
 from regexp_test;
 ----
 true true

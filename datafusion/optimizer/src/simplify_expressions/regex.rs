@@ -25,6 +25,7 @@ const ANY_CHAR_REGEX_PATTERN: &str = ".*";
 /// - literal regex patterns to `LIKE '%foo%'`
 /// - full anchored regex patterns (e.g. `^foo$`) to `= 'foo'`
 /// - partial anchored regex patterns (e.g. `^foo`) to `LIKE 'foo%'`
+/// - literal or partial anchored patterns after dropping optional edges (e.g. `.*foo.*` to `LIKE '%foo%'`)
 /// - combinations (alternatives) of the above, will be concatenated with `OR` or `AND`
 /// - `EQ .*` to `col IS NOT NULL OR NULL` (true for any string, NULL if col is NULL)
 /// - `NE .*` to col IS NULL AND Boolean(NULL) (false for any string, or NULL if col is NULL)
@@ -368,6 +369,36 @@ fn anchored_alternation_to_exprs(
     None
 }
 
+/// Returns `parts` without the leading and trailing repetitions that can
+/// match the empty string, such as `.*`.
+///
+/// A regex match is a search: `col ~ 'foo'` is true when `foo` occurs anywhere
+/// in `col`. A part that may match nothing at the edge of the pattern therefore
+/// does not change which rows match: `.*foo.*` matches the same rows as `foo`.
+///
+/// Only the outermost parts are removed. In `^.*foo` the repetition comes after
+/// the anchor and is kept: `.` does not match a line break, so it is not
+/// the same as `foo`.
+fn trim_optional_edges(parts: &[Hir]) -> &[Hir] {
+    let is_optional =
+        |part: &Hir| matches!(part.kind(), HirKind::Repetition(r) if r.min == 0);
+
+    let start = parts.iter().take_while(|part| is_optional(part)).count();
+    let end = parts[start..]
+        .iter()
+        .rev()
+        .take_while(|part| is_optional(part))
+        .count();
+
+    let trimmed = &parts[start..parts.len() - end];
+
+    // `\` is the escape character of `LIKE`, so keep these patterns as a regex
+    let has_backslash = trimmed
+        .iter()
+        .any(|part| matches!(part.kind(), HirKind::Literal(l) if l.0.contains(&b'\\')));
+    if has_backslash { parts } else { trimmed }
+}
+
 /// Tries to lower (transform) a simple regex pattern to a LIKE expression.
 fn lower_simple(
     mode: &OperatorMode,
@@ -404,6 +435,7 @@ fn lower_simple(
                 .map(|right| left.clone().in_list(right, mode.not));
         }
         HirKind::Concat(inner) => {
+            let inner = trim_optional_edges(inner);
             if let Some(pattern) = partial_anchored_literal_to_like(inner)
                 .or_else(|| collect_concat_to_like_string(inner))
             {

@@ -76,6 +76,210 @@ query T
 select b from t where b !~ '.*'
 ----
 
+# A part that may match nothing at the edge of the pattern is dropped, and the
+# rest becomes a LIKE pattern
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+explain select b from t where b ~ '.*foo.*'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b ~ '.*foo'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b ~ 'foo.*'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b ~ '^foo.*'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("foo%")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b ~ '.*foo$'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%foo")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b !~ '.*foo.*'
+----
+logical_plan
+01)Filter: t.b NOT LIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b ~* '.*foo.*'
+----
+logical_plan
+01)Filter: t.b ILIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where regexp_like(b, '.*foo.*')
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+
+# `?` applies to the last `o` only
+query TT
+explain select b from t where b ~ 'foo?'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%fo%")
+02)--TableScan: t projection=[b]
+
+# Not rewritten: `.*` is between an anchor and `foo`, and `.` does not match a
+# line break
+query TT
+explain select b from t where b ~ '^.*foo'
+----
+logical_plan
+01)Filter: t.b ~ Utf8View("^.*foo")
+02)--TableScan: t projection=[b]
+
+query TT
+explain select b from t where b ~ 'foo.*$'
+----
+logical_plan
+01)Filter: t.b ~ Utf8View("foo.*$")
+02)--TableScan: t projection=[b]
+
+# Not rewritten: `.+` must match at least one character
+query TT
+explain select b from t where b ~ '.+foo'
+----
+logical_plan
+01)Filter: t.b ~ Utf8View(".+foo")
+02)--TableScan: t projection=[b]
+
+# Not rewritten: `.*` is in the middle
+query TT
+explain select b from t where b ~ 'foo.*bar'
+----
+logical_plan
+01)Filter: t.b ~ Utf8View("foo.*bar")
+02)--TableScan: t projection=[b]
+
+# Not rewritten: a backslash in the text to match is an escape character in LIKE
+query TT
+explain select b from t where b ~ 'a\\c.*'
+----
+logical_plan
+01)Filter: t.b ~ Utf8View("a\\c.*")
+02)--TableScan: t projection=[b]
+
+# This backslash only escapes the `.`
+query TT
+explain select b from t where b ~ '.*foo\.com.*'
+----
+logical_plan
+01)Filter: t.b LIKE Utf8View("%foo.com%")
+02)--TableScan: t projection=[b]
+
+# Not rewritten: `foo` is case-sensitive
+query TT
+explain select b from t where b ~* '.*(?-i:foo).*'
+----
+logical_plan
+01)Filter: t.b ~* Utf8View(".*(?-i:foo).*")
+02)--TableScan: t projection=[b]
+
+statement ok
+set datafusion.explain.logical_plan_only = false;
+
+statement ok
+create table regex_edges(id int, s string) as values
+  (1, 'foo'),
+  (2, 'xfoo'),
+  (3, 'foox'),
+  (4, E'x\nfoo'),
+  (5, E'foo\nx'),
+  (6, E'x\nfoo\nx'),
+  (7, 'FOO'),
+  (8, 'fo'),
+  (9, 'bar'),
+  (10, ''),
+  (11, NULL);
+
+# Line breaks are shown as `|`
+query TBBBBBBBBBB
+select replace(s, E'\n', '|'),
+  s ~ '.*foo.*',
+  s ~ '.*foo',
+  s ~ 'foo.*',
+  s ~ '^foo.*',
+  s ~ '.*foo$',
+  s !~ '.*foo.*',
+  s ~* '.*foo.*',
+  s ~* '.*(?-i:foo).*',
+  s ~ 'foo?',
+  s ~ '.*.*'
+from regex_edges order by id;
+----
+foo true true true true true false true true true true
+xfoo true true true false true false true true true true
+foox true true true true false false true true true true
+x|foo true true true false true false true true true true
+foo|x true true true true false false true true true true
+x|foo|x true true true false false false true true true true
+FOO false false false false false true true false false true
+fo false false false false false true false false true true
+bar false false false false false true false false false true
+(empty) false false false false false true false false false true
+NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+
+# The rewritten patterns give the same results as the regex engine. The flag 'u'
+# is on by default, but `regexp_like` with this flag is not rewritten.
+query I
+select id from regex_edges
+where (s ~ '.*foo.*') is distinct from regexp_like(s, '.*foo.*', 'u')
+  or (s ~ '.*foo') is distinct from regexp_like(s, '.*foo', 'u')
+  or (s ~ 'foo.*') is distinct from regexp_like(s, 'foo.*', 'u')
+  or (s ~ '^foo.*') is distinct from regexp_like(s, '^foo.*', 'u')
+  or (s ~ '.*foo$') is distinct from regexp_like(s, '.*foo$', 'u')
+  or (s !~ '.*foo.*') is distinct from not regexp_like(s, '.*foo.*', 'u')
+  or (s ~* '.*foo.*') is distinct from regexp_like(s, '.*foo.*', 'iu')
+  or (s ~* '.*(?-i:foo).*') is distinct from regexp_like(s, '.*(?-i:foo).*', 'iu')
+  or (s ~ 'foo?') is distinct from regexp_like(s, 'foo?', 'u')
+  or (s ~ '.*.*') is distinct from regexp_like(s, '.*.*', 'u');
+----
+
+query TBBBBB
+select s,
+  s ~ 'a\\c.*',
+  s ~ '.*a\\c',
+  s ~ '.*a\\c$',
+  s ~ 'a\\x?',
+  s ~ '.*a\.c.*'
+from (values ('a\c'), ('xa\cx'), ('a\'), ('ac'), ('a%'), ('a.c')) v(s) order by s;
+----
+a% false false false false false
+a.c false false false false true
+a\ false false false true false
+a\c true true true true false
+ac false false false false false
+xa\cx true true false true false
+
+statement ok
+drop table regex_edges;
+
 # ILIKE ignores case in the whole pattern, so a pattern that turns this off for
 # a part, like `(?-i:foo)`, is not rewritten
 query TT
