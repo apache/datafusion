@@ -9,7 +9,6 @@ use datafusion_common::plan_err;
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_format::FileFormat;
 use datafusion_expr::{Partitioning, SortExpr};
-use futures::StreamExt;
 use futures::TryStreamExt;
 use itertools::AllEqualValueError;
 use itertools::Itertools;
@@ -376,12 +375,39 @@ impl ListingOptions {
         // only use 10 files for inference
         // This can fail to detect inconsistent partition keys
         // A DFS traversal approach of the store can help here
-        let files: Vec<_> = table_path
+        //
+        // Skip hidden entries, matching Spark's filter: a segment starting with
+        // `_` without `=` (so a `_col=1` partition dir survives) or with `.`.
+        // Held back rather than dropped after sampling, so a marker can't crowd
+        // out data files whatever order the store lists in; if all sampled files
+        // are hidden, fall back so an all-hidden location is still checked
+        // against `PARTITIONED BY` rather than read as unpartitioned.
+        let mut listing = table_path
             .list_all_files(state, store.as_ref(), &self.file_extension)
-            .await?
-            .take(10)
-            .try_collect()
             .await?;
+        let mut files = Vec::with_capacity(10);
+        let mut hidden_files = Vec::with_capacity(10);
+        while files.len() < 10 {
+            let Some(file) = listing.try_next().await? else {
+                break;
+            };
+            let hidden =
+                table_path
+                    .strip_prefix(&file.location)
+                    .is_some_and(|mut segments| {
+                        segments.any(|s| {
+                            (s.starts_with('_') && !s.contains('=')) || s.starts_with('.')
+                        })
+                    });
+            if !hidden {
+                files.push(file);
+            } else if hidden_files.len() < 10 {
+                hidden_files.push(file);
+            }
+        }
+        if files.is_empty() {
+            files = hidden_files;
+        }
 
         let stripped_path_parts = files.iter().map(|file| {
             table_path
