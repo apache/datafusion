@@ -3284,6 +3284,53 @@ mod tests {
         )
     }
 
+    #[test]
+    fn join_condition_guard_rejects_nested_exists() -> Result<()> {
+        let comparison = col("test.a").eq(col("test2.a"));
+        assert!(can_evaluate_as_join_condition(&comparison)?);
+
+        let subquery = Arc::new(test_table_scan_with_name("sq")?);
+        // `push_down_join` splits top-level AND before invoking the guard, so
+        // use OR to exercise traversal into a compound predicate rather than
+        // rejection of a standalone EXISTS.
+        assert!(!can_evaluate_as_join_condition(
+            &comparison.or(exists(subquery))
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn join_condition_guard_keeps_or_exists_above_join() -> Result<()> {
+        let left = LogicalPlanBuilder::from(test_table_scan()?).build()?;
+        let right =
+            LogicalPlanBuilder::from(test_table_scan_with_name("test2")?).build()?;
+        let subquery = Arc::new(test_table_scan_with_name("sq")?);
+        let predicate = col("test.a").eq(col("test2.a")).or(exists(subquery));
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (vec![Column::from_name("a")], vec![Column::from_name("a")]),
+                None,
+            )?
+            .filter(predicate.clone())?
+            .build()?;
+
+        // Run `PushDownFilter` alone so earlier decorrelation cannot mask a
+        // caller bypassing the join-condition guard.
+        let optimized = PushDownFilter::new().rewrite(plan, &OptimizerContext::new())?;
+
+        let LogicalPlan::Filter(filter) = &optimized.data else {
+            panic!("expected Filter above Join, got: {}", optimized.data);
+        };
+        assert_eq!(filter.predicate, predicate);
+        let LogicalPlan::Join(join) = filter.input.as_ref() else {
+            panic!("expected Join below Filter, got: {}", filter.input);
+        };
+        assert!(join.filter.is_none());
+        Ok(())
+    }
+
     /// single table predicate parts of ON condition should be pushed to both inputs
     #[test]
     fn join_on_with_filter() -> Result<()> {
