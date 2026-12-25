@@ -6,101 +6,105 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 # Profiling Cookbook
 
-The section contains examples how to perform CPU profiling for Apache DataFusion on different operating systems.
+The section contains examples of how to perform CPU profiling for Apache DataFusion on different operating systems.
 
-## Building a flame graph
+Here is a video walkthrough of the profiling cookbook:
 
-[Video: how to CPU profile DataFusion with a Flamegraph](https://youtu.be/2z11xtYw_xs)
+[![Video walkthrough of the profiling cookbook][profiling-video-thumbnail]][profiling-video]
 
-A flamegraph is a visual representation of which functions are being run
-You can create flamegraphs in many ways; The instructions below are for
-[cargo-flamegraph](https://github.com/flamegraph-rs/flamegraph) which results
-in images such as this:
+## Step 1: Prepare the workload, and build the profiling binary
 
-![Flamegraph](../_static/images/flamegraph.svg)
+First, gather the command and ensure you're in the directory containing the
+necessary data files for your DataFusion query.
 
-## MacOS
+To run an individual query or arbitrary SQL, use
+[`datafusion-cli`][datafusion-cli]. For example, to run a simple
+query using `datafusion-cli` against the ClickBench files in the
+`benchmarks/data` directory, you can use:
 
-### Step 1: Install the flamegraph Tool
-
-To install flamegraph, run:
-
-```shell
-cargo install flamegraph
-```
-
-### Step 2: Prepare Your Environment
-
-Ensure that you're in the directory containing the necessary data files for your DataFusion query. The flamegraph tool will profile the execution of your query against this data.
-
-### Step 3: Running the Flamegraph Tool
-
-To generate a flamegraph, you'll need to use the `--` separator to pass arguments to the binary you're profiling. For datafusion-cli, you need to make sure to run the command with sudo permissions (especially on macOS, where DTrace requires elevated privileges).
-
-Here is a general example:
+If you haven't already, fetch the ClickBench data using `./benchmarks/bench.sh
+data clickbench_partitioned` to download data used by the example.
 
 ```shell
-sudo flamegraph -- datafusion-cli -f <path_to_sql_file/sql_file.sql>
+datafusion-cli -c "SELECT COUNT(*) FROM 'benchmarks/data/hits_partitioned' WHERE \"URL\" LIKE '%google%';"
 ```
 
-#### Example: Generating a Flamegraph for a Specific Query
-
-Here is an example using `28.sql`:
+To run ClickBench or other benchmarks, use the
+[`benchmark_runner`][benchmark-runner].
+For example, to run Q22 from the ClickBench benchmark, you can use:
 
 ```shell
-sudo flamegraph -- datafusion-cli -f 28.sql
+benchmark_runner clickbench --query 22
 ```
 
-You can also invoke the flamegraph tool with `cargo` to profile a specific test or benchmark.
-
-#### Example: Flamegraph for a specific test:
-
-```bash
-CARGO_PROFILE_RELEASE_DEBUG=true cargo flamegraph --root --unit-test datafusion  -- dataframe::tests::test_array_agg
-```
-
-#### Example: Flamegraph for a benchmark
-
-```bash
-CARGO_PROFILE_RELEASE_DEBUG=true cargo flamegraph --root --bench sql_planner -- --bench
-```
-
-### CPU profiling with XCode Instruments
-
-[Video: how to CPU profile DataFusion with XCode Instruments](https://youtu.be/P3dXH61Kr5U)
-
-## Profiling using Samply cross platform profiler
-
-There is an opportunity to build flamegraphs, call trees and stack charts on any platform using
-[Samply](https://github.com/mstange/samply)
-
-Install Samply profiler
+Note that the `release` profile strips debug information. To get debug symbols,
+you need to build the binary with either the `release-nonlto` or `profiling`
+profile.
 
 ```shell
+# release-nonlto is the fastest to recompile, but is not as optimized as a
+# real release build. You should always use `profiling` to verify any findings.
+cargo build --profile=release-nonlto --bin datafusion-cli
+```
+
+```shell
+# `profiling` is a full release build with debug symbols.
+# It is slower to compile but gives the most accurate profiling results.
+cargo build --profile=profiling --bin datafusion-cli
+```
+
+## Step 2: Generate a profile
+
+You can use multiple tools to generate a profile, including [`samply`][samply],
+an excellent cross-platform profiler that works on Linux, macOS, and Windows. It
+can profile any binary, including `datafusion-cli` or `benchmark_runner`.
+
+First install Samply.
+
+```shell
+# samply is also distributed via homebrew `brew install samply`
 cargo install --locked samply
 ```
 
-More Samply [installation options](https://github.com/mstange/samply?tab=readme-ov-file#installation)
+Then run it with the binary you want to profile.
 
-Run the profiler
+For example, to profile a query using `samply` and `datafusion-cli`, you could
+use:
 
 ```shell
-samply record --profile profiling ./my-application my-arguments
+samply record \
+  ./target/release-nonlto/datafusion-cli \
+    -c "SELECT COUNT(*) FROM 'benchmarks/data/hits_partitioned' WHERE \"URL\" LIKE '%google%';"
 ```
 
-### Profile the benchmark
-
-[Set up benchmarks](https://github.com/apache/datafusion/blob/main/benchmarks/README.md#running-the-benchmarks) if not yet done
-
-Example: Profile Q22 query from TPC-H benchmark.
-Note: `--profile profiling` to profile release optimized artifact with debug symbols
+To profile Q22 from the ClickBench benchmark using `samply`, use:
 
 ```shell
+# Fetch ClickBench data if you haven't already
+./benchmarks/bench.sh data clickbench_partitioned
+# Build benchmark runner if you haven't already
+cargo build --profile=release-nonlto --bin benchmark_runner
+# Run the benchmark runner with a specific query and profile it with Samply
+samply record \
+  target/release-nonlto/benchmark_runner clickbench --query 22
+```
+
+**NOTE**: If you see symbols such as `fun_2810aa4` rather than Rust names, you
+need to rebuild your binary with symbols (e.g. `release-nonlto` or `profiling`
+as described above).
+
+To profile Q22 from the TPC-H benchmark using `samply`, use:
+
+```shell
+# Create TPC-H SF=10 data if you haven't already
+./benchmarks/bench.sh data tpch10
+# Build benchmark runner if you haven't already
 cargo build --profile profiling --bin benchmark_runner
 samply record ./target/profiling/benchmark_runner tpch --scale-factor 10 --iterations 5 --query 22
 ```
 
-After sampling has completed the Samply starts a local server and navigates to the profiler
+After sampling has completed, Samply opens the Firefox profiler in your default
+browser and starts a local server.
 
 ```shell
 Local server listening at http://127.0.0.1:3000
@@ -108,4 +112,26 @@ Local server listening at http://127.0.0.1:3000
 
 ![img.png](samply_profiler.png)
 
-Note: The Firefox profiler cannot be opened in Safari, please use Chrome or Firefox instead
+Note: If the Firefox profiler does not load in Safari, please use Chrome or
+Firefox instead.
+
+## Step 3: Analyze the profile
+
+Analyzing profiles is a complex topic and there are many ways to do it. The
+Samply profiler provides a flame graph view of the profile, which can help you
+identify hotspots in your code. You can also use other tools like `perf` on
+Linux or `Instruments` on macOS to analyze the profile.
+
+In general, you want to look for
+
+1. The functions that take a significant amount of time.
+2. The call stack to see which functions are calling the expensive functions
+
+Optimization typically involves optimizing the expensive functions or
+reducing the number of calls to them (e.g. caching or changing the algorithm).
+
+[datafusion-cli]: ../user-guide/cli/overview.md
+[benchmark-runner]: https://github.com/apache/datafusion/blob/main/benchmarks/README.md#running-benchmark_runner-directly
+[samply]: https://github.com/mstange/samply
+[profiling-video]: https://youtu.be/5T0c4MOxDxI
+[profiling-video-thumbnail]: profiling_video.jpg
