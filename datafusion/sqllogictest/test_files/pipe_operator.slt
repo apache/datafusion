@@ -211,6 +211,14 @@ SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30), (2, 5)) AS t(k, v)
 ----
 2 30
 
+# WHERE pipe with window functions over different partition keys, where filtering
+# on k first would make sum(k) too small
+query II
+SELECT * FROM (VALUES (1, 10), (1, 20), (1, 30), (2, 20), (2, 30)) AS t(k, v)
+|> WHERE row_number() OVER (PARTITION BY k ORDER BY v) <= 2 AND sum(k) OVER (PARTITION BY v) >= 3 AND k = 1;
+----
+1 20
+
 # WHERE pipe evaluates its window function even when an earlier stage projected
 # the same call (x = 2 had rank 2 there and has rank 1 here)
 query II
