@@ -14,6 +14,257 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Migrating from `PhysicalExtensionCodec` to `ProtoDecoderRegistry`
+
+Per-type decoder registries backed by [`ProtoDecoderRegistry`] are now the
+preferred API for serializing custom physical extensions with
+`datafusion-proto`. Existing `PhysicalExtensionCodec` and
+`ComposedPhysicalExtensionCodec` implementations continue to work as a fallback,
+but we recommend migrating to the per-type registry traits.
+
+Each extension type writes its own wire name and state, and independent crates
+register decoders into one session-scoped `ProtoDecoderRegistry` in any order
+through `SessionConfig::update_extension`. Name collisions fail at registration
+instead of silently decoding the wrong type.
+
+| Before (`PhysicalExtensionCodec`)                                       | After (`ProtoDecoderRegistry`)                                                                 |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `try_encode` / `try_decode`                                             | `ExecutionPlan::try_to_proto` (`ctx.extension_node::<Self>(...)`) + [`ExtensionPlanFromProto`] |
+| `try_encode_expr` / `try_decode_expr`                                   | `PhysicalExpr::try_to_proto` (`extension_expr_node::<Self>(...)`) + [`ExtensionExprFromProto`] |
+| `try_encode` / `try_decode` for `DataSourceExec`                        | `DataSource::try_to_proto_source` + [`ExtensionDataSourceFromProto`]                           |
+| `try_encode` / `try_decode` for file `DataSourceExec`                   | `FileSource::try_to_proto_file_source` + [`ExtensionFileSourceFromProto`]                      |
+| `try_encode` / `try_decode` for `DataSinkExec`                          | `DataSink::try_to_proto_sink` + [`ExtensionDataSinkFromProto`]                                 |
+| `try_encode_udf` / `try_decode_udf`                                     | `ScalarUDFImpl::try_encode_state` + [`ScalarUdfFromProto`]                                     |
+| `try_encode_udaf` / `try_decode_udaf`                                   | `AggregateUDFImpl::try_encode_state` + [`AggregateUdfFromProto`]                               |
+| `try_encode_udwf` / `try_decode_udwf`                                   | `WindowUDFImpl::try_encode_state` + [`WindowUdfFromProto`]                                     |
+| `try_encode_higher_order_function` / `try_decode_higher_order_function` | `HigherOrderUDFImpl::try_encode_state` + [`HigherOrderUdfFromProto`]                           |
+| `ComposedPhysicalExtensionCodec::new(vec![...])`                        | `config.update_extension(...)` per crate (order-independent)                                   |
+
+#### Custom `ExecutionPlan` (`try_encode` / `try_decode`)
+
+Before:
+
+```rust,ignore
+impl PhysicalExtensionCodec for MyCodec {
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        let Some(plan) = node.downcast_ref::<MyExec>() else {
+            return not_impl_err!("unsupported plan");
+        };
+        buf.extend_from_slice(&plan.encode_state()?);
+        Ok(())
+    }
+
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        _ctx: &TaskContext,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        MyExec::decode_state(buf, inputs)
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl ExecutionPlan for MyExec {
+    fn try_to_proto(
+        &self,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalPlanNode>> {
+        Ok(Some(ctx.extension_node::<Self>(
+            self.encode_state()?,
+            self.children(),
+        )?))
+    }
+    // ...
+}
+
+impl ExtensionPlanFromProto for MyExec {
+    const NAME: &'static str = "my_crate.MyExec";
+
+    fn try_from_proto(
+        node: &PhysicalPlanNode,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(PhysicalPlanType::Extension(ext)) = &node.physical_plan_type else {
+            return internal_err!("MyExec expects an extension node");
+        };
+        let inputs = ctx.decode_children(&ext.inputs)?;
+        MyExec::decode_state(&ext.node, &inputs)
+    }
+}
+```
+
+#### Custom `PhysicalExpr` (`try_encode_expr` / `try_decode_expr`)
+
+Before:
+
+```rust,ignore
+impl PhysicalExtensionCodec for MyCodec {
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        _ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        let Some(expr) = node.downcast_ref::<MyExpr>() else {
+            return not_impl_err!("unsupported expr");
+        };
+        buf.extend_from_slice(&expr.encode_state()?);
+        Ok(())
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        _ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        MyExpr::decode_state(buf, inputs)
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl PhysicalExpr for MyExpr {
+    fn try_to_proto(
+        &self,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<PhysicalExprNode>> {
+        Ok(Some(extension_expr_node::<Self>(
+            ctx,
+            self.encode_state()?,
+            self.children(),
+        )?))
+    }
+    // ...
+}
+
+impl ExtensionExprFromProto for MyExpr {
+    const NAME: &'static str = "my_crate.MyExpr";
+
+    fn try_from_proto(
+        node: &PhysicalExprNode,
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let Some(ExprType::Extension(ext)) = &node.expr_type else {
+            return internal_err!("MyExpr expects an extension node");
+        };
+        let inputs = ctx.decode_children_expressions(&ext.inputs)?;
+        MyExpr::decode_state(&ext.expr, &inputs)
+    }
+}
+```
+
+#### Custom `DataSource`, `FileSource`, and `DataSink`
+
+Implement `DataSource::try_to_proto_source` + `ExtensionDataSourceFromProto`,
+`FileSource::try_to_proto_file_source` + `ExtensionFileSourceFromProto`, or
+`DataSink::try_to_proto_sink` + `ExtensionDataSinkFromProto`. DataFusion
+serializes and rebuilds `DataSourceExec`, `FileScanConfig`, and `DataSinkExec`
+automatically. See [`DataSource`, `FileSource` and `DataSink` serialize only their own state](#datasource-filesource-and-datasink-serialize-only-their-own-state)
+below for full snippets.
+
+#### Stateful functions (`try_encode_udf` / `udaf` / `udwf` / `higher_order_function`)
+
+Before:
+
+```rust,ignore
+impl PhysicalExtensionCodec for MyCodec {
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if let Some(udf) = node.inner().as_any().downcast_ref::<MyUdf>() {
+            buf.extend_from_slice(&udf.offset.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn try_decode_udf(&self, _name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        MyUdf::decode_state(buf)
+    }
+}
+```
+
+After:
+
+```rust,ignore
+impl ScalarUDFImpl for MyUdf {
+    fn try_encode_state(&self, _ctx: &FunctionEncodeCtx<'_>) -> Result<Option<UDFState>> {
+        Ok(Some(Self::encode_state(self.offset.to_le_bytes().to_vec())))
+    }
+    // ...
+}
+
+impl ScalarUdfFromProto for MyUdf {
+    const NAME: &'static str = "my_crate.MyUdf";
+
+    fn try_from_proto(
+        payload: &[u8],
+        _ctx: &FunctionDecodeCtx<'_>,
+    ) -> Result<Arc<ScalarUDF>> {
+        MyUdf::decode_state(payload)
+    }
+}
+```
+
+Use the matching `try_encode_state` hook and `*UdfFromProto` trait for
+aggregate, window, and higher-order functions.
+
+#### Replacing `ComposedPhysicalExtensionCodec`
+
+Before:
+
+```rust,ignore
+// Codec order must match on both the encoding and decoding sides.
+let codec = ComposedPhysicalExtensionCodec::new(vec![
+    Arc::new(CrateACodec),
+    Arc::new(CrateBCodec),
+]);
+let proto = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+let decoded = proto.try_into_physical_plan(&ctx.task_ctx(), &codec)?;
+```
+
+After:
+
+```rust,ignore
+// Encoding requires no codec or decoder registration.
+let bytes = physical_plan_to_bytes(plan)?;
+
+// Decoding registers each crate's decoders in any order.
+// Always use `update_extension`; `with_extension` replaces existing decoders.
+let mut config = SessionConfig::new();
+config.update_extension(|registry: &mut ProtoDecoderRegistry| {
+    MyExec::register_proto(registry)?;
+    MyExpr::register_proto(registry)?;
+    MyUdf::register_proto(registry)
+})?;
+let ctx = SessionContext::new_with_config(config);
+let decoded = physical_plan_from_bytes(&bytes, ctx.task_ctx().as_ref())?;
+```
+
+See the [Serializing Extensions guide](../serializing-extensions.md) and the
+[`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a complete end-to-end walkthrough.
+
+[`ProtoDecoderRegistry`]: https://docs.rs/datafusion-proto-models/latest/datafusion_proto_models/struct.ProtoDecoderRegistry.html
+[`ExtensionPlanFromProto`]: https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/proto/trait.ExtensionPlanFromProto.html
+[`ExtensionExprFromProto`]: https://docs.rs/datafusion-physical-expr/latest/datafusion_physical_expr/proto/trait.ExtensionExprFromProto.html
+[`ExtensionDataSourceFromProto`]: https://docs.rs/datafusion-datasource/latest/datafusion_datasource/source/trait.ExtensionDataSourceFromProto.html
+[`ExtensionFileSourceFromProto`]: https://docs.rs/datafusion-datasource/latest/datafusion_datasource/file/trait.ExtensionFileSourceFromProto.html
+[`ExtensionDataSinkFromProto`]: https://docs.rs/datafusion-datasource/latest/datafusion_datasource/sink/trait.ExtensionDataSinkFromProto.html
+[`AggregateUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.AggregateUdfFromProto.html
+[`WindowUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.WindowUdfFromProto.html
+[`HigherOrderUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.HigherOrderUdfFromProto.html
+
 ### Stateful function serialization moved to decoder registries
 
 A scalar, aggregate, window, or higher-order function with per-instance state

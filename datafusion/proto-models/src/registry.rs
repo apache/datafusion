@@ -5,23 +5,33 @@
 //! A name-keyed store of decoders for extension types.
 //!
 //! DataFusion serializes several kinds of polymorphic value: `ExecutionPlan`,
-//! `PhysicalExpr`, and in time the `DataSource`, `DataSink` and
-//! `LazyBatchGenerator` families. A built-in gets its own wire variant, so the
-//! wire format names it. An extension shares one catch-all variant with every
-//! other extension of its kind, so the payload has to carry a name and the
-//! decoding session has to map that name back to a decoder.
+//! `PhysicalExpr`, `DataSource`, `FileSource`, `DataSink`, and stateful
+//! functions (`ScalarUDF`, `AggregateUDF`, `WindowUDF`, and `HigherOrderUDF`).
+//! A built-in type has its own wire variant, so the wire format names it. An
+//! extension shares a catch-all extension variant with other extensions of its
+//! kind, so the payload carries a name and the decoding session maps that name
+//! back to a decoder.
 //!
-//! [`ProtoDecoderRegistry`] is that map, once, for every kind. The key is a
-//! pair: the trait the decoder produces, and the name on the wire. Keying on
-//! the trait as well as the name means one session carries one registry rather
-//! than one per kind, and two kinds may use the same name without a collision.
+//! [`ProtoDecoderRegistry`] is the preferred extension serialization API,
+//! replacing `PhysicalExtensionCodec` and `ComposedPhysicalExtensionCodec`.
+//! The key is a pair: the trait the decoder produces, and the name on the wire.
+//! Keying on the trait as well as the name means one session carries one
+//! registry rather than one per kind, and two kinds can use the same name
+//! without a collision.
 //!
-//! The registry never names a decode context, or any trait it dispatches to.
-//! It stores each decoder type-erased and hands it back on a downcast, which is
-//! what lets it sit in this crate, below every crate that owns one of those
-//! traits. Each kind supplies a small typed facade next to its own trait —
-//! `datafusion-physical-plan` for `ExecutionPlan`, and so on — so that a caller
-//! never writes a `TypeId` or a downcast by hand.
+//! The registry never names a decode context or any trait it dispatches to.
+//! It stores each decoder type-erased and hands it back on a downcast, which
+//! lets it sit in this crate below every crate that owns those traits. Each
+//! kind supplies a typed facade next to its own trait:
+//!
+//! | Extension kind | Typed facade trait | Crate |
+//! | --- | --- | --- |
+//! | `ExecutionPlan` | `ExtensionPlanFromProto` | `datafusion-physical-plan` |
+//! | `PhysicalExpr` | `ExtensionExprFromProto` | `datafusion-physical-expr` |
+//! | `DataSource` | `ExtensionDataSourceFromProto` | `datafusion-datasource` |
+//! | `FileSource` | `ExtensionFileSourceFromProto` | `datafusion-datasource` |
+//! | `DataSink` | `ExtensionDataSinkFromProto` | `datafusion-datasource` |
+//! | Stateful functions | `*UdfFromProto` (`Scalar`, `Aggregate`, `Window`, `HigherOrder`) | `datafusion-execution` |
 
 use std::any::{Any, TypeId, type_name};
 use std::collections::HashMap;

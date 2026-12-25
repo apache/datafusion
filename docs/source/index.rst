@@ -141,6 +141,7 @@ To get started, see
    library-user-guide/custom-table-providers
    library-user-guide/table-constraints
    library-user-guide/extending-operators
+   library-user-guide/serializing-extensions
    library-user-guide/profiling
    library-user-guide/query-optimizer
 

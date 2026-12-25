@@ -4,13 +4,20 @@
 
 //! See `main.rs` for how to run it.
 //!
-//! This example demonstrates how to compose multiple PhysicalExtensionCodecs
+//! **Legacy API:** This example demonstrates `ComposedPhysicalExtensionCodec`
+//! and `PhysicalExtensionCodec`. For new code and migrations, prefer
+//! `ProtoDecoderRegistry` with `ExtensionPlanFromProto` and
+//! `SessionConfig::update_extension` instead. See `extension_plan_registry.rs`
+//! for the same scenario without codec ordering requirements, and
+//! `extension_crate.rs` for a full extension crate.
 //!
-//! This can be helpful when an Execution plan tree has different nodes from different crates
-//! that need to be serialized.
+//! This example demonstrates how to compose multiple `PhysicalExtensionCodec`
+//! implementations when an `ExecutionPlan` tree contains nodes from different
+//! crates that still use legacy codecs.
 //!
-//! For example if your plan has `ShuffleWriterExec` from `datafusion-ballista` and `DeltaScan` from `deltalake`
-//! both crates both provide PhysicalExtensionCodec and this example shows how to combine them together
+//! For example, if a plan has `ShuffleWriterExec` from `datafusion-ballista`
+//! and `DeltaScan` from `deltalake`, and both crates provide a
+//! `PhysicalExtensionCodec`, this example shows how to combine them:
 //!
 //! ```text
 //! ShuffleWriterExec
