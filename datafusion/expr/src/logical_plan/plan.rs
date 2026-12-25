@@ -161,6 +161,7 @@ pub use datafusion_common::{JoinConstraint, JoinType};
 /// not visit subqueries embedded in expressions. Use
 /// [`LogicalPlan::apply_with_subqueries`] and
 /// [`LogicalPlan::rewrite_with_subqueries`] to include those subqueries.
+/// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
 ///
 /// You can also rewrite plans using the [`tree_node`] API. For example, to
 /// replace the filter predicate in a plan:
@@ -2865,7 +2866,17 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
     Ok(Arc::new(schema))
 }
 
-/// Aliased subquery
+/// Gives a relation a name and uses it to qualify the output columns.
+///
+/// Despite its name, `SubqueryAlias` can wrap any relation. For example, in
+/// `FROM orders AS o`, it wraps the table scan so the query can refer to
+/// `o.id`. No nested query is involved.
+///
+/// A [`Subquery`] holds a nested query plan and its outer references.
+/// In the correlated `LATERAL` example on [`Subquery`], the
+/// [`LogicalPlan::Subquery`] node records the reference to `o.id`.
+/// The `SubqueryAlias` above it gives the result the name `s`, so the
+/// outer query can refer to `s.price`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
@@ -5085,18 +5096,18 @@ impl PartialOrd for Join {
 ///
 /// The expression determines how to interpret the rows of the inner plan.
 ///
-/// | SQL example | Expression |
-/// | --- | --- |
-/// | `(SELECT max(price) FROM items)` | [`Expr::ScalarSubquery`] |
-/// | `EXISTS (SELECT 1 FROM items)` | [`Expr::Exists`] |
-/// | `id IN (SELECT order_id FROM items)` | [`Expr::InSubquery`] |
-/// | `price > ALL (SELECT price FROM items)` | [`Expr::SetComparison`] |
+/// | SQL example                             | Expression               |
+/// | --------------------------------------- | ------------------------ |
+/// | `(SELECT max(price) FROM items)`        | [`Expr::ScalarSubquery`] |
+/// | `EXISTS (SELECT 1 FROM items)`          | [`Expr::Exists`]         |
+/// | `id IN (SELECT order_id FROM items)`    | [`Expr::InSubquery`]     |
+/// | `price > ALL (SELECT price FROM items)` | [`Expr::SetComparison`]  |
 ///
 /// # Correlated subqueries
 ///
 /// A subquery is *correlated* if it references a column from an outer query.
-/// See [`SessionState::create_logical_plan`] for the SQL and resulting plans
-/// for both examples below.
+/// See [Subqueries in logical plans] for the SQL and resulting plans for
+/// both examples below.
 ///
 /// In `WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)`, the
 /// outer filter's [`Expr::Exists`] predicate stores the inner query in
@@ -5116,7 +5127,7 @@ impl PartialOrd for Join {
 /// assigns the name `s`. If the lateral input has no outer references, the
 /// planner omits the [`LogicalPlan::Subquery`] wrapper.
 ///
-/// [`SessionState::create_logical_plan`]: https://docs.rs/datafusion/latest/datafusion/execution/session_state/struct.SessionState.html#method.create_logical_plan
+/// [Subqueries in logical plans]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#subqueries-in-logical-plans
 ///
 /// # Traversing subqueries
 ///
@@ -5173,6 +5184,18 @@ impl Subquery {
             spans: Spans::new(),
         }
     }
+
+    /// Returns `true` if this subquery references columns from an outer query scope.
+    ///
+    ///
+    ///
+    /// Correlated subqueries form a correlation scope boundary and must be
+    /// decorrelated before physical planning. Uncorrelated subqueries act as
+    /// plain (optionally aliased) relations.
+    pub fn is_correlated(&self) -> bool {
+        !self.outer_ref_columns.is_empty()
+    }
+
 }
 
 impl Debug for Subquery {
