@@ -167,6 +167,7 @@ parking_lot = "0.13"
 parquet = { version = "60.2.0", default-features = false, features = [
     "arrow",
     "async",
+    "crc",
     "object_store",
 ] }
 pbjson = { version = "0.9.0" }

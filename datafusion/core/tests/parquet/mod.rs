@@ -32,6 +32,7 @@ use std::sync::Arc;
 use tempfile::NamedTempFile;
 
 mod content_defined_chunking;
+mod crc;
 mod custom_reader;
 mod dynamic_row_group_pruning;
 #[cfg(feature = "parquet_encryption")]
