@@ -9,6 +9,8 @@ use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
 
+use arrow::compute::concat_batches;
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::hash_utils::RandomState;
@@ -28,13 +30,19 @@ use crate::joins::PartitionMode;
 use crate::joins::utils::{BuildProbeJoinMetrics, OnceFut, need_produce_result_in_final};
 use crate::metrics::{Count, Gauge, Time};
 use crate::repartition::BatchPartitioner;
+use crate::spill::gc_view_arrays;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
-use crate::spill::spill_manager::SpillManager;
+use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{EmptyRecordBatchStream, SendableRecordBatchStream};
 
 /// Number of files each side is split into when the build side does not fit.
 const NUM_BUCKETS: usize = 16;
+
+/// Bytes of rows collected for a bucket before they are written to its file. An input
+/// batch has few rows for each bucket, and writing them one by one takes most of the
+/// time of the join.
+const WRITE_SIZE: usize = 64 * 1024;
 
 /// How many times rows are split before giving up: enough for a build side
 /// `NUM_BUCKETS.pow(4)` = 65536 times the available memory. Rows that share one key
@@ -58,7 +66,8 @@ const MAX_DEPTH: usize = 4;
 /// # Memory
 ///
 /// Build rows and the index over them are reserved. Splitting holds one batch of at
-/// most `batch_size` rows and its copy, which are not reserved.
+/// most `batch_size` rows and its copy, and up to about [`WRITE_SIZE`] bytes for each
+/// bucket, which are not reserved.
 pub(super) struct SpillingHashJoinStream {
     build: SendableRecordBatchStream,
     probe: SendableRecordBatchStream,
@@ -330,7 +339,38 @@ fn split_seed(depth: usize) -> u64 {
 /// Splits the rows of one side into one spill file per bucket of the join keys.
 struct Splitter {
     partitioner: BatchPartitioner,
-    files: Vec<InProgressSpillFile>,
+    files: Vec<BucketFile>,
+}
+
+/// The spill file of one bucket, and rows not written to it yet
+struct BucketFile {
+    file: InProgressSpillFile,
+    /// Of the whole input: a single batch may declare a nullable column as not null
+    schema: SchemaRef,
+    pending: Vec<RecordBatch>,
+    pending_bytes: usize,
+}
+
+impl BucketFile {
+    fn push(&mut self, rows: &RecordBatch) -> Result<()> {
+        let rows = gc_view_arrays(rows)?;
+        self.pending_bytes += rows.get_sliced_size()?;
+        self.pending.push(rows);
+        if self.pending_bytes >= WRITE_SIZE {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self) -> Result<()> {
+        if !self.pending.is_empty() {
+            let rows = concat_batches(&self.schema, &self.pending)?;
+            self.pending.clear();
+            self.pending_bytes = 0;
+            self.file.append_batch(&rows)?;
+        }
+        Ok(())
+    }
 }
 
 impl Splitter {
@@ -348,7 +388,14 @@ impl Splitter {
             )?
             .with_hash_seed(split_seed(depth)),
             files: (0..NUM_BUCKETS)
-                .map(|_| spill_manager.create_in_progress_file("hash join spill"))
+                .map(|_| {
+                    Ok(BucketFile {
+                        file: spill_manager.create_in_progress_file("hash join spill")?,
+                        schema: Arc::clone(spill_manager.schema()),
+                        pending: vec![],
+                        pending_bytes: 0,
+                    })
+                })
                 .collect::<Result<_>>()?,
         })
     }
@@ -361,15 +408,18 @@ impl Splitter {
             let files = &mut self.files;
             self.partitioner
                 .partition(batch.slice(offset, len), |bucket, rows| {
-                    files[bucket].append_batch(&rows)?;
-                    Ok(())
+                    files[bucket].push(&rows)
                 })?;
         }
         Ok(())
     }
 
     fn finish(mut self) -> Result<Vec<Option<Arc<dyn SpillFile>>>> {
-        self.files.iter_mut().map(|file| file.finish()).collect()
+        let finish = |bucket: &mut BucketFile| {
+            bucket.write()?;
+            bucket.file.finish()
+        };
+        self.files.iter_mut().map(finish).collect()
     }
 }
 
@@ -429,7 +479,7 @@ mod tests {
     use crate::common::collect;
     use crate::joins::HashJoinExec;
     use crate::joins::utils::{ColumnIndex, JoinFilter};
-    use crate::metrics::MetricValue;
+    use crate::metrics::{ExecutionPlanMetricsSet, MetricValue, SpillMetrics};
     use crate::repartition::RepartitionExec;
     use crate::test::TestMemoryExec;
     use crate::test::exec::MockExec;
@@ -871,6 +921,36 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The branches of a union can declare a column as nullable or not.
+    #[tokio::test]
+    async fn split_batches_may_differ_in_nullability() -> Result<()> {
+        let batch = |nullable, keys: Vec<Option<i32>>| {
+            let field = Field::new("key", DataType::Int32, nullable);
+            let keys = Arc::new(Int32Array::from(keys));
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![keys])
+        };
+        let batches = [
+            batch(false, vec![Some(1)])?,
+            batch(true, vec![None, Some(1)])?,
+        ];
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let runtime = context(None, true).runtime_env();
+        let spill = SpillManager::new(runtime, metrics, batches[1].schema());
+
+        // Send all rows to one bucket
+        let key = lit(1);
+        let mut splitter = Splitter::try_new(&[key], &spill, 0, Time::new())?;
+        for batch in &batches {
+            splitter.push(batch, 100)?;
+        }
+        let mut rows = vec![];
+        for file in splitter.finish()? {
+            rows.extend(collect(open(&spill, file, 100)?).await?);
+        }
+        assert_eq!(sorted_rows(&rows), sorted_rows(&batches));
         Ok(())
     }
 }
