@@ -80,34 +80,29 @@ use parquet::encryption::decrypt::FileDecryptionProperties;
 ///
 /// # Example: change a setting for one scan
 ///
-/// `source` has no factory installed, so [`FileSource::create_morselizer`] on it
-/// returns DataFusion's own [`Morselizer`]. A factory can change settings first,
-/// wrap the result, or create several and pick one per file. See
-/// `parquet_morselizer.rs` in `datafusion-examples` for a per-file choice.
+/// [`FileSource::create_morselizer`] on the source in the arguments returns
+/// DataFusion's own [`Morselizer`]. A factory can change settings first, wrap the
+/// result, or create several and pick one per file. See `parquet_morselizer.rs` in
+/// `datafusion-examples` for a per-file choice.
 ///
 /// ```
-/// # use std::sync::Arc;
 /// # use datafusion_common::Result;
 /// # use datafusion_datasource::file::FileSource;
-/// # use datafusion_datasource::file_scan_config::FileScanConfig;
 /// # use datafusion_datasource::morsel::Morselizer;
-/// # use datafusion_datasource_parquet::source::{ParquetMorselizerFactory, ParquetSource};
-/// # use object_store::ObjectStore;
+/// # use datafusion_datasource_parquet::source::{
+/// #     ParquetMorselizerArgs, ParquetMorselizerFactory,
+/// # };
 /// #[derive(Debug)]
 /// struct NoBloomFilters;
 ///
 /// impl ParquetMorselizerFactory for NoBloomFilters {
 ///     fn create_morselizer(
 ///         &self,
-///         source: &ParquetSource,
-///         object_store: Arc<dyn ObjectStore>,
-///         base_config: &FileScanConfig,
-///         partition: usize,
+///         args: ParquetMorselizerArgs<'_>,
 ///     ) -> Result<Box<dyn Morselizer>> {
-///         source
-///             .clone()
+///         args.source
 ///             .with_bloom_filter_on_read(false)
-///             .create_morselizer(object_store, base_config, partition)
+///             .create_morselizer(args.object_store, args.base_config, args.partition)
 ///     }
 /// }
 /// ```
@@ -116,18 +111,30 @@ use parquet::encryption::decrypt::FileDecryptionProperties;
 pub trait ParquetMorselizerFactory: Debug + Send + Sync + 'static {
     /// Create the [`Morselizer`] for one partition of the scan.
     ///
-    /// The result must apply what was pushed into `source` and `base_config`:
-    /// projection, predicate, limit and scan order. The plan may have no operator
-    /// above the scan that does so, in which case ignoring them returns wrong
-    /// results. Build on the [`Morselizer`] of `source` to get this right: not all
-    /// of that state is public, for example a reversed scan order.
+    /// The result must apply what was pushed into `args.source` and
+    /// `args.base_config`: projection, predicate, limit and scan order. The plan may
+    /// have no operator above the scan that does so, in which case ignoring them
+    /// returns wrong results. Build on the [`Morselizer`] of `args.source` to get
+    /// this right: not all of that state is public, for example a reversed scan
+    /// order.
     fn create_morselizer(
         &self,
-        source: &ParquetSource,
-        object_store: Arc<dyn ObjectStore>,
-        base_config: &FileScanConfig,
-        partition: usize,
+        args: ParquetMorselizerArgs<'_>,
     ) -> datafusion_common::Result<Box<dyn Morselizer>>;
+}
+
+/// Arguments of [`ParquetMorselizerFactory::create_morselizer`]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ParquetMorselizerArgs<'a> {
+    /// The source to scan, after pushdown and without the factory
+    pub source: ParquetSource,
+    /// The object store that holds the files
+    pub object_store: Arc<dyn ObjectStore>,
+    /// The scan that `source` belongs to
+    pub base_config: &'a FileScanConfig,
+    /// The partition to create the [`Morselizer`] for
+    pub partition: usize,
 }
 
 /// Execution plan for reading one or more Parquet files.
@@ -647,16 +654,18 @@ impl FileSource for ParquetSource {
         partition: usize,
     ) -> datafusion_common::Result<Box<dyn Morselizer>> {
         if let Some(factory) = &self.morselizer_factory {
+            // Cleared so that a factory can call `source.create_morselizer` without
+            // calling itself.
             let source = Self {
                 morselizer_factory: None,
                 ..self.clone()
             };
-            return factory.create_morselizer(
-                &source,
+            return factory.create_morselizer(ParquetMorselizerArgs {
+                source,
                 object_store,
                 base_config,
                 partition,
-            );
+            });
         }
 
         let expr_adapter_factory = base_config

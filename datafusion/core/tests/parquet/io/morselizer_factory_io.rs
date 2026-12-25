@@ -13,10 +13,9 @@ use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::ListingOptions;
 use datafusion::datasource::morsel::Morselizer;
 use datafusion::datasource::physical_plan::{
-    FileScanConfig, FileSource, ParquetMorselizerFactory, ParquetSource,
+    FileSource, ParquetMorselizerArgs, ParquetMorselizerFactory,
 };
 use insta::assert_snapshot;
-use object_store::ObjectStore;
 
 use super::ParquetIoTest;
 use super::bloom_filter_io::bloom_filter_test;
@@ -47,19 +46,15 @@ impl TestFactory {
 impl ParquetMorselizerFactory for TestFactory {
     fn create_morselizer(
         &self,
-        source: &ParquetSource,
-        object_store: Arc<dyn ObjectStore>,
-        base_config: &FileScanConfig,
-        partition: usize,
+        args: ParquetMorselizerArgs<'_>,
     ) -> Result<Box<dyn Morselizer>> {
         self.seen.lock().unwrap().push(Seen {
-            predicate: source.filter().map(|p| p.to_string()),
-            limit: base_config.limit,
+            predicate: args.source.filter().map(|p| p.to_string()),
+            limit: args.base_config.limit,
         });
-        source
-            .clone()
+        args.source
             .with_bloom_filter_on_read(self.bloom_filters)
-            .create_morselizer(object_store, base_config, partition)
+            .create_morselizer(args.object_store, args.base_config, args.partition)
     }
 }
 

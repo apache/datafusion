@@ -15,14 +15,13 @@ use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{ListingOptions, PartitionedFile};
 use datafusion::datasource::morsel::{MorselPlanner, Morselizer};
 use datafusion::datasource::physical_plan::{
-    FileScanConfig, FileSource, ParquetMorselizerFactory, ParquetSource,
+    FileSource, ParquetMorselizerArgs, ParquetMorselizerFactory, ParquetSource,
 };
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_plan::collect;
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use object_store::ObjectStore;
 use tempfile::TempDir;
 
 /// Reads Bloom filters only from files of at least `min_file_size` bytes.
@@ -38,20 +37,21 @@ struct BloomFiltersForLargeFiles {
 impl ParquetMorselizerFactory for BloomFiltersForLargeFiles {
     fn create_morselizer(
         &self,
-        source: &ParquetSource,
-        object_store: Arc<dyn ObjectStore>,
-        base_config: &FileScanConfig,
-        partition: usize,
+        args: ParquetMorselizerArgs<'_>,
     ) -> Result<Box<dyn Morselizer>> {
         // Both are DataFusion's own morselizer, so they apply the projection,
         // filters, limit and order that were pushed into the scan.
         let create = |source: ParquetSource| {
-            source.create_morselizer(Arc::clone(&object_store), base_config, partition)
+            source.create_morselizer(
+                Arc::clone(&args.object_store),
+                args.base_config,
+                args.partition,
+            )
         };
         Ok(Box::new(PerFileMorselizer {
             min_file_size: self.min_file_size,
-            large: create(source.clone())?,
-            small: create(source.clone().with_bloom_filter_on_read(false))?,
+            large: create(args.source.clone())?,
+            small: create(args.source.with_bloom_filter_on_read(false))?,
         }))
     }
 }

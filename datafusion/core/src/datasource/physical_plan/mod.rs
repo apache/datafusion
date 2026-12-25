@@ -19,7 +19,7 @@ pub use avro::AvroSource;
 
 #[cfg(feature = "parquet")]
 pub use datafusion_datasource_parquet::source::{
-    ParquetMorselizerFactory, ParquetSource,
+    ParquetMorselizerArgs, ParquetMorselizerFactory, ParquetSource,
 };
 #[cfg(feature = "parquet")]
 pub use datafusion_datasource_parquet::{ParquetFileMetrics, ParquetFileReaderFactory};

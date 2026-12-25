@@ -241,13 +241,11 @@ impl datafusion_datasource_parquet::source::ParquetMorselizerFactory
 {
     fn create_morselizer(
         &self,
-        source: &ParquetSource,
-        object_store: Arc<dyn object_store::ObjectStore>,
-        base_config: &FileScanConfig,
-        partition: usize,
+        args: datafusion_datasource_parquet::source::ParquetMorselizerArgs<'_>,
     ) -> Result<Box<dyn datafusion_datasource::morsel::Morselizer>> {
         use datafusion::datasource::physical_plan::FileSource;
-        source.create_morselizer(object_store, base_config, partition)
+        args.source
+            .create_morselizer(args.object_store, args.base_config, args.partition)
     }
 }
 
