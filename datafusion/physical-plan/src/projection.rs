@@ -630,19 +630,6 @@ impl ExecutionPlan for ProjectionExec {
             SortOrderPushdownResult::Inexact { inner } => {
                 let new_exec =
                     replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
-                // Reordering row groups can lose a sorted prefix that only becomes
-                // apparent above the scan. TopK relies on it to stop early.
-                if removed_cast
-                    && let Some(order) = LexOrdering::new(order.iter().cloned())
-                {
-                    let (prefix, _) = self
-                        .cache
-                        .equivalence_properties()
-                        .extract_common_sort_prefix(order)?;
-                    if !new_exec.equivalence_properties().ordering_satisfy(prefix)? {
-                        return Ok(SortOrderPushdownResult::Unsupported);
-                    }
-                }
                 Ok(SortOrderPushdownResult::Inexact { inner: new_exec })
             }
             SortOrderPushdownResult::Unsupported => {
