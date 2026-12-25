@@ -129,6 +129,15 @@ callers must replace direct assignments of `n` with
 `ConfigNonZeroUsize::try_new(n)?` and use `.get()` to read the value as a `usize`.
 The default remains `2`.
 
+### New field `read_ahead_bytes` added to `ParquetOptions`
+
+`ParquetOptions` gained `read_ahead_bytes: Option<usize>`. `Some(bytes)` makes a
+Parquet scan fetch data ahead of the decoder within a window of that many bytes.
+The default (`None`) does not change scans.
+
+Exhaustive Rust and generated protobuf `ParquetOptions` literals must add this
+field as `None` or use `..Default::default()`. The wire format is compatible.
+
 ### Substrait consumers use explicit scope context
 
 Custom relation and expression callbacks on `SubstraitConsumer` take a final

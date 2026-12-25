@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Parquet read-ahead (`datafusion.execution.parquet.read_ahead_bytes`) returns
+# the same results as a scan without it, for a window smaller than a row group
+# and a window larger than the file, with and without filter pushdown.
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = true;
+
+query I
+COPY (SELECT value AS a, repeat('x', (value % 50)::int) AS b FROM generate_series(1, 20000))
+TO 'test_files/scratch/parquet_read_ahead/t.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '1000');
+----
+20000
+
+statement ok
+CREATE EXTERNAL TABLE read_ahead_t STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_read_ahead/t.parquet';
+
+# Without read-ahead.
+
+query IIIII
+SELECT count(*), sum(a), min(a), max(a), sum(length(b)) FROM read_ahead_t;
+----
+20000 200010000 1 20000 490000
+
+query II
+SELECT count(*), sum(a) FROM read_ahead_t WHERE a % 7 = 0 AND a > 15000;
+----
+715 12512500
+
+query IT
+SELECT a, b FROM read_ahead_t WHERE a > 100 ORDER BY a DESC LIMIT 3;
+----
+20000 (empty)
+19999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+19998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+query I
+SELECT a FROM read_ahead_t ORDER BY a LIMIT 3;
+----
+1
+2
+3
+
+statement ok
+set datafusion.execution.parquet.read_ahead_bytes = 1;
+
+query IIIII
+SELECT count(*), sum(a), min(a), max(a), sum(length(b)) FROM read_ahead_t;
+----
+20000 200010000 1 20000 490000
+
+query II
+SELECT count(*), sum(a) FROM read_ahead_t WHERE a % 7 = 0 AND a > 15000;
+----
+715 12512500
+
+query IT
+SELECT a, b FROM read_ahead_t WHERE a > 100 ORDER BY a DESC LIMIT 3;
+----
+20000 (empty)
+19999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+19998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+query I
+SELECT a FROM read_ahead_t ORDER BY a LIMIT 3;
+----
+1
+2
+3
+
+statement ok
+set datafusion.execution.parquet.read_ahead_bytes = 100000000;
+
+query IIIII
+SELECT count(*), sum(a), min(a), max(a), sum(length(b)) FROM read_ahead_t;
+----
+20000 200010000 1 20000 490000
+
+query II
+SELECT count(*), sum(a) FROM read_ahead_t WHERE a % 7 = 0 AND a > 15000;
+----
+715 12512500
+
+query IT
+SELECT a, b FROM read_ahead_t WHERE a > 100 ORDER BY a DESC LIMIT 3;
+----
+20000 (empty)
+19999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+19998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+query I
+SELECT a FROM read_ahead_t ORDER BY a LIMIT 3;
+----
+1
+2
+3
+
+statement ok
+reset datafusion.execution.parquet.read_ahead_bytes;
+
+statement ok
+reset datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+DROP TABLE read_ahead_t;
