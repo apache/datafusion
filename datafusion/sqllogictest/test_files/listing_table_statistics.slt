@@ -27,6 +27,65 @@ physical_plan DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion
 statement ok
 drop table t;
 
+# The join of `big` and `dim` keeps 100 of 10000 rows, so its column sizes shrink
+# too. The semi join adds them up to Bytes=1600, and the top join builds on that
+# side instead of the 40000 bytes of `mid`.
+statement ok
+COPY (SELECT value AS id, value AS v FROM generate_series(1, 10000))
+TO 'test_files/scratch/listing_table_statistics/join/big.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT value AS id FROM generate_series(1, 100))
+TO 'test_files/scratch/listing_table_statistics/join/dim.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT value AS id FROM generate_series(1, 5000))
+TO 'test_files/scratch/listing_table_statistics/join/mid.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE big STORED AS PARQUET
+LOCATION 'test_files/scratch/listing_table_statistics/join/big.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE dim STORED AS PARQUET
+LOCATION 'test_files/scratch/listing_table_statistics/join/dim.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE mid STORED AS PARQUET
+LOCATION 'test_files/scratch/listing_table_statistics/join/mid.parquet';
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT q.v, mid.id FROM (
+  SELECT big.id, big.v FROM big JOIN dim ON big.id = dim.id
+  WHERE big.id IN (SELECT id FROM dim)
+) q JOIN mid ON q.id = mid.id;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[v@1, id@2], statistics=[Rows=Inexact(100), Bytes=Absent, [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(800)),(Col[1]: Min=Inexact(Int64(1)) Max=Inexact(Int64(5000)) Null=Exact(0) ScanBytes=Inexact(800))]]
+02)--CoalescePartitionsExec, statistics=[Rows=Inexact(100), Bytes=Inexact(1600), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Exact(0) ScanBytes=Inexact(800)),(Col[1]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(800))]]
+03)----HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(id@0, id@0)], statistics=[Rows=Inexact(100), Bytes=Inexact(1600), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Exact(0) ScanBytes=Inexact(800)),(Col[1]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(800))]]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_statistics/join/dim.parquet]]}, projection=[id], file_type=parquet, statistics=[Rows=Exact(100), Bytes=Exact(800), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(100)) Null=Exact(0) ScanBytes=Exact(800))]]
+05)------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, id@0)], projection=[id@1, v@2], statistics=[Rows=Inexact(100), Bytes=Absent, [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Exact(0) ScanBytes=Inexact(800)),(Col[1]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(800))]]
+06)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_statistics/join/dim.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible, statistics=[Rows=Inexact(100), Bytes=Inexact(800), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(100)) Null=Inexact(0) ScanBytes=Inexact(800))]]
+07)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(10000), Bytes=Inexact(160000), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(80000)),(Col[1]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(80000))]]
+08)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_statistics/join/big.parquet]]}, projection=[id, v], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, statistics=[Rows=Inexact(10000), Bytes=Inexact(160000), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(80000)),(Col[1]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10000)) Null=Inexact(0) ScanBytes=Inexact(80000))]]
+09)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/listing_table_statistics/join/mid.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible, statistics=[Rows=Inexact(5000), Bytes=Inexact(40000), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(5000)) Null=Inexact(0) ScanBytes=Inexact(40000))]]
+
+statement ok
+reset datafusion.explain.physical_plan_only;
+
+statement ok
+DROP TABLE big;
+
+statement ok
+DROP TABLE dim;
+
+statement ok
+DROP TABLE mid;
+
 # Config reset
 statement ok
 reset datafusion.execution.collect_statistics;

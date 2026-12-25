@@ -402,11 +402,9 @@ struct PartialJoinStatistics {
 ///   column-level statistics (distinct counts, min/max values) of the join keys.
 /// - **Column statistics**: Combines column statistics from both inputs. For join types
 ///   that preserve all columns (Inner, Left, Right, Full), statistics from both sides
-///   are concatenated, except null counts: a join repeats and drops rows, so null
-///   counts are scaled to the output rows, NULL-padded rows of an outer join add
-///   NULLs, and join keys under `NullEqualsNothing` keep only the NULLs of unmatched
-///   rows. For semi/anti joins, the preserved side's statistics are normalized as
-///   subset estimates.
+///   are concatenated after adjusting them to the estimated output rows, see
+///   [`estimate_join_side_column_statistics`]. For semi/anti joins, the preserved
+///   side's statistics are normalized as subset estimates.
 /// - **Byte size**: For semi/anti joins, sums normalized column byte-size estimates
 ///   when every output column has one. Other join types return `Precision::Absent`
 ///   because join output size is difficult to estimate without knowing the actual data.
@@ -423,9 +421,8 @@ struct PartialJoinStatistics {
 /// - Accounts only for direct column-to-column ordered comparisons in inner join
 ///   filters. Arbitrary expressions (e.g., `(t1.v1 + t2.v1) % 2 = 0`) are not
 ///   factored into the cardinality estimation.
-/// - Apart from null counts, column statistics for inner/outer joins are simply
-///   combined from inputs without adjusting for join selectivity (acknowledged in
-///   the code as needing "filter selectivity analysis").
+/// - Min/max values of inner/outer joins are the input bounds, which can be wider
+///   than the output values.
 pub(crate) fn estimate_join_statistics(
     left_stats: Statistics,
     right_stats: Statistics,
@@ -448,12 +445,25 @@ pub(crate) fn estimate_join_statistics(
     let join_stats =
         estimate_join_cardinality(join_type, left_stats, right_stats, on, null_equality);
     let (num_rows, total_byte_size, column_statistics) = match join_stats {
-        Some(stats) => {
-            let num_rows = Precision::Inexact(stats.num_rows);
-            let num_rows = filter_selectivity
-                .map(|selectivity| num_rows.with_estimated_selectivity(selectivity))
-                .unwrap_or(num_rows);
-            (num_rows, stats.total_byte_size, stats.column_statistics)
+        Some(mut stats) => {
+            if let Some(selectivity) = filter_selectivity {
+                let equijoin_rows = stats.num_rows;
+                stats.num_rows = (equijoin_rows as f64 * selectivity).ceil() as usize;
+                // Like a semi join, the filter keeps a subset of the rows.
+                stats.column_statistics = normalize_semi_anti_join_column_statistics(
+                    stats.column_statistics,
+                    &Precision::Inexact(equijoin_rows),
+                    stats.num_rows,
+                    &[],
+                    false,
+                    null_equality,
+                );
+            }
+            (
+                Precision::Inexact(stats.num_rows),
+                stats.total_byte_size,
+                stats.column_statistics,
+            )
         }
         None => (
             Precision::Absent,
@@ -670,12 +680,10 @@ fn estimate_join_cardinality(
             let mut right_column_statistics = right_stats.column_statistics;
             let (left_keys, right_keys): (Vec<_>, Vec<_>) = on_column_indices
                 .iter()
-                .flatten()
-                .map(|&(left, right)| {
-                    (
-                        (left, right_column_statistics[right].null_count),
-                        (right, left_column_statistics[left].null_count),
-                    )
+                .zip(&left_keys_stats.column_statistics)
+                .zip(&right_keys_stats.column_statistics)
+                .filter_map(|((indices, left_key), right_key)| {
+                    indices.map(|(left, right)| ((left, right_key), (right, left_key)))
                 })
                 .unzip();
             estimate_join_side_column_statistics(
@@ -698,10 +706,6 @@ fn estimate_join_cardinality(
                     .saturating_add(unmatched_left)
                     .saturating_add(unmatched_right),
                 total_byte_size: Precision::Absent,
-                // Apart from the null counts estimated above, we just combine
-                // the existing statistics, which might yield subpar results
-                // (although it is true, esp regarding min/max). For a better
-                // estimation, we need filter selectivity analysis first.
                 column_statistics: left_column_statistics
                     .into_iter()
                     .chain(right_column_statistics)
@@ -965,27 +969,39 @@ struct JoinSideRows {
     preserved: bool,
 }
 
-/// Estimates the null counts of one side's columns in the output of a join
-/// that keeps both sides' columns, and marks their other statistics inexact. A
-/// join repeats and drops rows, so a null count scales with the rows that carry
-/// the column, and padding adds NULLs.
-/// NULL keys never match under `NullEqualsNothing`, so only the unmatched rows
-/// of a preserved side keep them, each once. The same holds for null-safe keys
-/// whose opposite key has exactly zero NULLs. Each `keys` entry contains the
-/// column index and the opposite key's input null count.
+/// Adjusts one side's column statistics to the output of a join that keeps both
+/// sides' columns. The join can drop or repeat any input row, so all values
+/// become estimates. Each `keys` entry holds the index of a join key column and
+/// the input statistics of the opposite key.
+///
+/// - `null_count` scales with the rows that carry the column, and padding adds
+///   NULLs. NULL keys never match under `NullEqualsNothing`, so only the
+///   unmatched rows of a preserved side keep them, each once. The same holds for
+///   null-safe keys whose opposite key has exactly zero NULLs.
+/// - `distinct_count` is capped at the non-null rows that carry the column. A key
+///   of a side that is not preserved keeps only values the opposite key also has,
+///   so the opposite distinct count caps it too.
+/// - `byte_size` scales with all output rows, because a padded row still takes a
+///   slot in the output arrays.
+/// - `sum_value` is dropped, because repeated rows make the input sum meaningless.
 fn estimate_join_side_column_statistics(
     column_statistics: &mut [ColumnStatistics],
     side: &JoinSideRows,
-    keys: &[(usize, Precision<usize>)],
+    keys: &[(usize, &ColumnStatistics)],
     null_equality: NullEquality,
     null_matches: Precision<usize>,
 ) {
+    let output_rows = side.own.saturating_add(side.padded.unwrap_or(0));
     for (idx, column_stats) in column_statistics.iter_mut().enumerate() {
+        let opposite_keys = || {
+            keys.iter()
+                .filter(move |&&(key, _)| key == idx)
+                .map(|&(_, opposite)| opposite)
+        };
         let null_count = column_stats.null_count;
-        let nulls_cannot_match = keys.iter().any(|&(key, opposite_nulls)| {
-            key == idx
-                && (null_equality == NullEquality::NullEqualsNothing
-                    || opposite_nulls == Precision::Exact(0))
+        let nulls_cannot_match = opposite_keys().any(|opposite| {
+            null_equality == NullEquality::NullEqualsNothing
+                || opposite.null_count == Precision::Exact(0)
         });
         let own_nulls = if nulls_cannot_match {
             if side.preserved && null_count != Precision::Exact(0) {
@@ -998,7 +1014,7 @@ fn estimate_join_side_column_statistics(
         } else if null_count == Precision::Exact(0) {
             // A join cannot add values, so a column without nulls keeps none.
             null_count
-        } else if keys.iter().any(|&(key, _)| key == idx) {
+        } else if opposite_keys().next().is_some() {
             if side.preserved {
                 null_matches.max(&null_count).to_inexact()
             } else {
@@ -1009,27 +1025,43 @@ fn estimate_join_side_column_statistics(
                 scale_subset_count(null_count, rows, side.own)
             })
         };
+
+        let non_null_rows = side
+            .own
+            .saturating_sub(own_nulls.get_value().copied().unwrap_or(0));
+        let mut max_distinct = non_null_rows;
+        if !side.preserved {
+            for opposite in opposite_keys() {
+                if let Some(&distinct) = opposite.distinct_count.get_value() {
+                    max_distinct = max_distinct.min(distinct);
+                }
+            }
+        }
+
+        // `AggregateStatistics` answers `COUNT(DISTINCT)` and `SUM` from exact
+        // values without looking at the row count, so none may stay exact. That
+        // includes the distinct count of a preserved side: `Statistics::with_fetch`
+        // returns its input unchanged when the estimated rows fit the limit, so
+        // an exact count would survive a `LIMIT` that drops rows.
+        *column_stats = std::mem::take(column_stats).to_inexact();
         // Padding is an estimate. An unknown contribution from matched rows
         // stays unknown rather than being treated as zero.
-        let null_count = match side.padded {
+        column_stats.null_count = match side.padded {
             Some(padded) => own_nulls.add(&Precision::Inexact(padded)),
             None => own_nulls,
         };
-        // The join can drop or repeat input rows, and `AggregateStatistics`
-        // answers `COUNT(DISTINCT)` and `SUM` from exact values without looking
-        // at the row count. A preserved side keeps its distinct count, but it
-        // must not be exact either: `Statistics::with_fetch` returns its input
-        // unchanged when the estimated rows fit the limit, so an exact count
-        // would survive a `LIMIT` that drops rows.
-        *column_stats = ColumnStatistics {
-            null_count,
-            ..std::mem::take(column_stats).to_inexact()
-        };
+        column_stats.distinct_count = column_stats
+            .distinct_count
+            .min(&Precision::Inexact(max_distinct));
+        column_stats.byte_size = side.input.map_or(Precision::Absent, |rows| {
+            scale_subset_count(column_stats.byte_size, rows, output_rows)
+        });
+        column_stats.sum_value = Precision::Absent;
     }
 }
 
-// Scale a column-level count to an estimated row subset. Rounding up keeps a
-// small non-zero count from disappearing solely because the subset is small.
+// Scale a column-level count from the input to the output row count. Rounding up
+// keeps a small non-zero count from disappearing when few rows remain.
 fn scale_subset_count(
     count: Precision<usize>,
     input_num_rows: usize,
@@ -1040,8 +1072,9 @@ fn scale_subset_count(
             if input_num_rows == 0 {
                 0
             } else {
-                (count as u128 * output_num_rows as u128).div_ceil(input_num_rows as u128)
-                    as usize
+                let scaled = (count as u128 * output_num_rows as u128)
+                    .div_ceil(input_num_rows as u128);
+                usize::try_from(scaled).unwrap_or(usize::MAX)
             }
         }
         Precision::Absent => return Precision::Absent,
@@ -3645,6 +3678,12 @@ mod tests {
             Some(&filter),
         )?;
         assert_eq!(with_filter.num_rows, Inexact(49));
+        let distinct_counts: Vec<_> = with_filter
+            .column_statistics
+            .iter()
+            .map(|column| column.distinct_count)
+            .collect();
+        assert_eq!(distinct_counts, vec![Inexact(49); 4]);
         Ok(())
     }
 
@@ -4044,12 +4083,24 @@ mod tests {
                 partial_join_stats.clone().map(|s| Inexact(s.num_rows)),
                 expected_cardinality.clone()
             );
-            // NULL keys never match, so the key columns hold no NULLs.
+            // NULL keys never match, so the key columns hold no NULLs. Both keys
+            // hold the same values, at most one per output row.
+            let max_distinct = [
+                &left_col_stats[0].distinct_count,
+                &right_col_stats[0].distinct_count,
+                &expected_cardinality.unwrap_or(Absent),
+            ]
+            .into_iter()
+            .filter_map(|count| count.get_value().copied())
+            .min()
+            .unwrap_or(0);
             let expected_column_statistics: Vec<_> = [left_col_stats, right_col_stats]
                 .concat()
                 .into_iter()
                 .map(|mut column_stats| {
                     column_stats.null_count = Exact(0);
+                    column_stats.distinct_count =
+                        column_stats.distinct_count.min(&Inexact(max_distinct));
                     column_stats
                 })
                 .collect();
@@ -4185,11 +4236,15 @@ mod tests {
         // Inner cardinality = (1000 * 2000) / 2000 = 1000. The semi-join
         // estimates match 500 rows from each input, leaving 500 left rows
         // and 1500 right rows unmatched.
+        //
+        // The last element holds the distinct counts of a, b, c and d. A key of a
+        // side that is not preserved is capped by the opposite distinct count, and
+        // every key by the rows that carry it.
         let cases = vec![
-            (JoinType::Inner, 1000),
-            (JoinType::Left, 1500),
-            (JoinType::Right, 2500),
-            (JoinType::Full, 3000),
+            (JoinType::Inner, 1000, [50, 500, 50, 500]),
+            (JoinType::Left, 1500, [100, 500, 50, 500]),
+            (JoinType::Right, 2500, [50, 500, 50, 2500]),
+            (JoinType::Full, 3000, [100, 500, 50, 2500]),
         ];
 
         let left_col_stats = vec![
@@ -4204,7 +4259,7 @@ mod tests {
             create_column_stats(Inexact(0), Inexact(100), Absent, Absent),
         ];
 
-        for (join_type, expected_num_rows) in cases {
+        for (join_type, expected_num_rows, [a, b, c, d]) in cases {
             let join_on = vec![
                 (
                     Arc::new(Column::new("a", 0)) as _,
@@ -4225,10 +4280,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(partial_join_stats.num_rows, expected_num_rows);
+            let mut expected = [left_col_stats.clone(), right_col_stats.clone()].concat();
+            for (idx, distinct_count) in [(0, a), (1, b), (3, c), (4, d)] {
+                expected[idx].distinct_count = Inexact(distinct_count);
+            }
             // `test_join_null_counts` covers the null counts.
             assert_eq!(
                 without_null_counts(partial_join_stats.column_statistics),
-                [left_col_stats.clone(), right_col_stats.clone()].concat()
+                expected,
+                "{join_type}"
             );
         }
 
@@ -4242,6 +4302,102 @@ mod tests {
             column_stats.null_count = Absent;
         }
         column_statistics
+    }
+
+    #[test]
+    fn test_join_scales_column_statistics() {
+        // The keys are unique and the right keys are a subset of the left keys, so
+        // 100 pairs match and 900 left rows do not.
+        let column = |distinct_count, byte_size| ColumnStatistics {
+            distinct_count: Exact(distinct_count),
+            byte_size: Exact(byte_size),
+            ..ColumnStatistics::new_unknown()
+                .with_null_count(Exact(0))
+                .with_sum_value(Exact(ScalarValue::Int64(Some(1))))
+        };
+        let left = create_stats(
+            Some(1000),
+            vec![column(1000, 8000), column(800, 4000)],
+            true,
+        );
+        let right =
+            create_stats(Some(100), vec![column(100, 800), column(90, 1600)], true);
+        let on = vec![(
+            Arc::new(Column::new("k", 0)) as _,
+            Arc::new(Column::new("k", 0)) as _,
+        )];
+        // Rows, then the distinct count and byte size of each output column
+        let cases = [
+            (
+                JoinType::Inner,
+                100,
+                [(100, 800), (100, 400), (100, 800), (90, 1600)],
+            ),
+            (
+                JoinType::Left,
+                1000,
+                [(1000, 8000), (800, 4000), (100, 8000), (90, 16000)],
+            ),
+            (
+                JoinType::Right,
+                100,
+                [(100, 800), (100, 400), (100, 800), (90, 1600)],
+            ),
+            (
+                JoinType::Full,
+                1000,
+                [(1000, 8000), (800, 4000), (100, 8000), (90, 16000)],
+            ),
+        ];
+        for (join_type, rows, expected) in cases {
+            let stats = estimate_join_cardinality(
+                &join_type,
+                left.clone(),
+                right.clone(),
+                &on,
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            assert_eq!(stats.num_rows, rows, "{join_type}");
+            for (column, (distinct_count, byte_size)) in
+                stats.column_statistics.iter().zip(expected)
+            {
+                assert_eq!(
+                    column.distinct_count,
+                    Inexact(distinct_count),
+                    "{join_type}"
+                );
+                assert_eq!(column.byte_size, Inexact(byte_size), "{join_type}");
+                assert_eq!(column.sum_value, Absent, "{join_type}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_join_scales_byte_size_with_repeated_rows() {
+        // Every left row matches all ten right rows.
+        let column = |rows: usize| ColumnStatistics {
+            null_count: Exact(0),
+            distinct_count: Exact(1),
+            byte_size: Exact(rows * 8),
+            ..ColumnStatistics::new_unknown()
+        };
+        let on = vec![(
+            Arc::new(Column::new("k", 0)) as _,
+            Arc::new(Column::new("k", 0)) as _,
+        )];
+        let stats = estimate_join_cardinality(
+            &JoinType::Inner,
+            create_stats(Some(100), vec![column(100)], true),
+            create_stats(Some(10), vec![column(10)], true),
+            &on,
+            NullEquality::NullEqualsNothing,
+        )
+        .unwrap();
+        assert_eq!(stats.num_rows, 1000);
+        for column in &stats.column_statistics {
+            assert_eq!(column.byte_size, Inexact(8000));
+        }
     }
 
     #[test]
@@ -4639,10 +4795,6 @@ mod tests {
         assert_eq!(stats_ab.num_rows, 1000);
         assert_eq!(stats_ba.num_rows, stats_ab.num_rows);
         assert_eq!(stats_ba.column_statistics, stats_ab.column_statistics);
-        assert_eq!(
-            without_null_counts(stats_ab.column_statistics),
-            [left_col_stats, right_col_stats].concat()
-        );
 
         Ok(())
     }
@@ -4685,22 +4837,22 @@ mod tests {
         ];
 
         let cases = vec![
-            // Join type, expected cardinality
+            // Join type, expected cardinality, distinct counts of a, b, c and d
             //
             // When an inner join is disjoint, that means it won't
             // produce any rows.
-            (JoinType::Inner, 0),
+            (JoinType::Inner, 0, [0, 0, 0, 0]),
             // But left/right outer joins will produce at least
             // the amount of rows from the left/right side.
-            (JoinType::Left, 1000),
-            (JoinType::Right, 2000),
+            (JoinType::Left, 1000, [100, 500, 0, 0]),
+            (JoinType::Right, 2000, [0, 0, 50, 2000]),
             // And a full outer join will produce at least the combination
             // of the rows above (minus the cardinality of the inner join, which
             // is 0).
-            (JoinType::Full, 3000),
+            (JoinType::Full, 3000, [100, 500, 50, 2000]),
         ];
 
-        for (join_type, expected_num_rows) in cases {
+        for (join_type, expected_num_rows, [a, b, c, d]) in cases {
             let partial_join_stats = estimate_join_cardinality(
                 &join_type,
                 create_stats(Some(1000), left_col_stats.clone(), true),
@@ -4710,9 +4862,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(partial_join_stats.num_rows, expected_num_rows);
+            let mut expected = [left_col_stats.clone(), right_col_stats.clone()].concat();
+            for (idx, distinct_count) in [(0, a), (1, b), (3, c), (4, d)] {
+                expected[idx].distinct_count = Inexact(distinct_count);
+            }
             assert_eq!(
                 without_null_counts(partial_join_stats.column_statistics),
-                [left_col_stats.clone(), right_col_stats.clone()].concat()
+                expected,
+                "{join_type}"
             );
         }
 
