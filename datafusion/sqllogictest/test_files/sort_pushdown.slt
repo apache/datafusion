@@ -146,7 +146,8 @@ statement ok
 SET datafusion.execution.parquet.max_row_group_size = 10;
 
 query I
-COPY (SELECT CAST(value AS INT) AS id, CAST(value % 7 AS INT) AS v
+COPY (SELECT CAST(value AS INT) AS id, CAST(value % 7 AS INT) AS v,
+             CAST(value AS INT) AS b
       FROM generate_series(1, 100) ORDER BY id)
 TO 'test_files/scratch/sort_pushdown/cast_union.parquet';
 ----
@@ -199,6 +200,18 @@ ORDER BY id, x DESC;
 4 4
 4 4
 5 5
+
+# The filter infers that b is sorted from id = b.
+# Keep the sorted prefix on x so TopK can stop early.
+query TT
+EXPLAIN SELECT CAST(b AS BIGINT) AS x, v FROM cast_union
+WHERE id = b ORDER BY x, v LIMIT 3;
+----
+physical_plan
+01)SortExec: TopK(fetch=3), expr=[x@0 ASC NULLS LAST, v@1 ASC NULLS LAST], preserve_partitioning=[false], sort_prefix=[x@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[CAST(b@0 AS Int64) as x, v@1 as v]
+03)----FilterExec: id@0 = b@2, projection=[b@2, v@1]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 
 statement ok
 DROP TABLE cast_union;
