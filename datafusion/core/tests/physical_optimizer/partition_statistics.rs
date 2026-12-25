@@ -1597,10 +1597,10 @@ mod test {
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Inexact(16),
+                    byte_size: Precision::Inexact(8),
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
-                // NDV is Inexact(4) derived from the date range via interval analysis
+                // NDV is capped at the 2 output rows
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
@@ -1610,8 +1610,8 @@ mod test {
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Inexact(4),
-                    byte_size: Precision::Inexact(16),
+                    distinct_count: Precision::Inexact(2),
+                    byte_size: Precision::Inexact(8),
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
