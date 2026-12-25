@@ -20,26 +20,25 @@ use crate::utils::{
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err,
-    plan_err,
+    Column, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err, plan_err,
 };
 use datafusion_common::{NullHandling, RecursionUnnestOption, UnnestOptions};
 use datafusion_expr::ExprSchemable;
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::Unnest as UnnestExpr;
 use datafusion_expr::expr::{PlannedReplaceSelectItem, WildcardOptions};
-use datafusion_expr::expr_rewriter::{
-    normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
-};
+use datafusion_expr::expr_rewriter::{normalize_col, normalize_sorts};
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    conjunction, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
-    find_window_exprs, split_conjunction_owned,
+    conjunction, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    split_conjunction_owned,
 };
 use datafusion_expr::{
-    Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
+    Aggregate, Expr, GroupingSet, LogicalPlan, LogicalPlanBuilder,
     LogicalPlanBuilderOptions, Partitioning, SortExpr,
 };
 
@@ -78,21 +77,6 @@ struct DistinctOnUnnestPlanResult {
 struct RewrittenUnnestExprGroups {
     plan: LogicalPlan,
     expr_groups: Vec<Vec<Expr>>,
-}
-
-/// The USING-join column sets of a SELECT's input plan, collected on first
-/// use: collecting walks the whole input plan, and wildcard-only projections
-/// never need them.
-#[derive(Default)]
-struct LazyUsingColumns(Option<Vec<HashSet<Column>>>);
-
-impl LazyUsingColumns {
-    fn get(&mut self, plan: &LogicalPlan) -> Result<&[HashSet<Column>]> {
-        if self.0.is_none() {
-            self.0 = Some(plan.using_columns()?);
-        }
-        Ok(self.0.as_deref().unwrap_or_default())
-    }
 }
 
 fn flatten_expr_groups(expr_groups: Vec<Vec<Expr>>) -> Vec<Expr> {
@@ -171,6 +155,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             true,
             Some(base_plan.schema().as_ref()),
         )?;
+        let order_by_rex = order_by_rex
+            .into_iter()
+            .map(|mut sort| {
+                sort.expr = normalize_function_inputs(sort.expr, &base_plan)?;
+                Ok(sort)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let order_by_rex = normalize_sorts(order_by_rex, &projected_plan)?;
 
         // This alias map is resolved and looked up in both having exprs and group by exprs
@@ -223,6 +214,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     &combined_schema,
                     planner_context,
                 )?;
+                let having_expr = normalize_function_inputs(having_expr, &base_plan)?;
                 // HAVING is evaluated before window functions are computed, so
                 // they may not appear there (checked on a fully dereferenced
                 // copy so that an alias of a window function is rejected too)
@@ -307,6 +299,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         "Compute the window function in a subquery and group by its result",
                         window_span,
                     )?;
+                    // GROUP BY resolves input names before SELECT outputs.
+                    let group_by_expr = bind_input_columns(group_by_expr, &base_plan)?;
                     let group_by_expr = normalize_col(group_by_expr, &projected_plan)?;
                     self.validate_schema_satisfies_exprs(
                         base_plan.schema(),
@@ -341,6 +335,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     &combined_schema,
                     planner_context,
                 )?;
+                let qualify_expr = normalize_function_inputs(qualify_expr, &base_plan)?;
                 let mut deferred_conjuncts = vec![];
                 let mut normal_conjuncts = vec![];
                 for conjunct in split_conjunction_owned(qualify_expr) {
@@ -1071,8 +1066,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     ) -> Result<LogicalPlan> {
         match selection {
             Some(predicate_expr) => {
-                let fallback_schemas = plan.fallback_normalize_schemas();
-
                 self.warn_on_null_equality_predicate(&predicate_expr);
                 let window_span =
                     self.window_function_span(&predicate_expr, &HashMap::new());
@@ -1096,28 +1089,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     window_span,
                 )?;
 
-                let mut using_columns = HashSet::new();
-                expr_to_columns(&filter_expr, &mut using_columns)?;
-                let mut schema_stack: Vec<Vec<&DFSchema>> =
-                    vec![vec![plan.schema()], fallback_schemas];
-                for sc in planner_context.outer_schemas_iter() {
-                    schema_stack.push(vec![sc.as_ref()]);
-                }
-
-                let filter_expr = normalize_col_with_schemas_and_ambiguity_check(
-                    filter_expr,
-                    schema_stack
-                        .iter()
-                        .map(|sc| sc.as_slice())
-                        .collect::<Vec<&[&DFSchema]>>()
-                        .as_slice(),
-                    &[using_columns],
-                )?;
-
-                Ok(LogicalPlan::Filter(Filter::try_new(
-                    filter_expr,
-                    Arc::new(plan),
-                )?))
+                LogicalPlanBuilder::from(plan).filter(filter_expr)?.build()
             }
             None => Ok(plan),
         }
@@ -1169,16 +1141,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     ) -> Result<Vec<SelectExpr>> {
         let mut prepared_select_exprs = Vec::with_capacity(projection.len());
         let mut error_builder = DataFusionErrorBuilder::new();
-        let mut using_columns = LazyUsingColumns::default();
 
         for expr in projection {
-            match self.sql_select_to_rex(
-                expr,
-                plan,
-                &mut using_columns,
-                empty_from,
-                planner_context,
-            ) {
+            match self.sql_select_to_rex(expr, plan, empty_from, planner_context) {
                 Ok(expr) => prepared_select_exprs.push(expr),
                 Err(err) => error_builder.add_error(err),
             }
@@ -1191,29 +1156,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         &self,
         sql: SelectItem,
         plan: &LogicalPlan,
-        using_columns: &mut LazyUsingColumns,
         empty_from: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<SelectExpr> {
         match sql {
             SelectItem::UnnamedExpr(expr) => {
                 let expr = self.sql_to_expr(expr, plan.schema(), planner_context)?;
-                let col = normalize_col_with_schemas_and_ambiguity_check(
-                    expr,
-                    &[&[plan.schema()]],
-                    using_columns.get(plan)?,
-                )?;
-
-                Ok(SelectExpr::Expression(col))
+                Ok(SelectExpr::Expression(expr))
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                let select_expr =
-                    self.sql_to_expr(expr, plan.schema(), planner_context)?;
-                let col = normalize_col_with_schemas_and_ambiguity_check(
-                    select_expr,
-                    &[&[plan.schema()]],
-                    using_columns.get(plan)?,
-                )?;
+                let col = self.sql_to_expr(expr, plan.schema(), planner_context)?;
                 let name = self.ident_normalizer.normalize(alias);
                 // avoiding adding an alias if the column name is the same.
                 let expr = match &col {
@@ -1233,7 +1185,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
                 let planned_options = self.plan_wildcard_options(
                     plan,
-                    using_columns,
                     empty_from,
                     planner_context,
                     options,
@@ -1256,7 +1207,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let qualifier = self.object_name_to_table_reference(object_name)?;
                 let planned_options = self.plan_wildcard_options(
                     plan,
-                    using_columns,
                     empty_from,
                     planner_context,
                     options,
@@ -1294,7 +1244,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     fn plan_wildcard_options(
         &self,
         plan: &LogicalPlan,
-        using_columns: &mut LazyUsingColumns,
         empty_from: bool,
         planner_context: &mut PlannerContext,
         options: WildcardAdditionalOptions,
@@ -1314,7 +1263,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     self.sql_select_to_rex(
                         SelectItem::UnnamedExpr(item.expr.clone()),
                         plan,
-                        using_columns,
                         empty_from,
                         planner_context,
                     )
@@ -1546,8 +1494,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                 other => other,
                             };
                             if alias.expr.as_ref() == rewritten_unaliased {
-                                return Some(Expr::Column(Column::new_unqualified(
-                                    alias.name.clone(),
+                                return Some(Expr::Column(Column::new(
+                                    alias.relation.clone(),
+                                    &alias.name,
                                 )));
                             }
                         }
@@ -1564,7 +1513,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             .cloned()
             .chain(select_exprs_post_aggr.iter().filter_map(|e| {
                 if let Expr::Alias(alias) = e {
-                    Some(Expr::Column(Column::new_unqualified(alias.name.clone())))
+                    Some(Expr::Column(Column::new(
+                        alias.relation.clone(),
+                        &alias.name,
+                    )))
                 } else {
                     None
                 }
@@ -1762,6 +1714,32 @@ fn check_conflicting_windows(window_defs: &[NamedWindowDefinition]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Leave references that are absent from the input for SELECT alias
+/// resolution (e.g. a window in QUALIFY ordering by an aggregate alias).
+fn bind_input_columns(expr: Expr, input: &LogicalPlan) -> Result<Expr> {
+    expr.transform_up(|expr| match &expr {
+        Expr::Column(c) if c.relation.is_none() && input.schema().has_column(c) => {
+            Ok(Transformed::yes(normalize_col(expr, input)?))
+        }
+        _ => Ok(Transformed::no(expr)),
+    })
+    .data()
+}
+
+/// Aggregates and windows consume the FROM input even if a SELECT output
+/// has the same name. Bind their arguments before substituting SELECT aliases.
+fn normalize_function_inputs(expr: Expr, input: &LogicalPlan) -> Result<Expr> {
+    expr.transform_down(|expr| match expr {
+        Expr::AggregateFunction(_) | Expr::WindowFunction(_) => Ok(Transformed::new(
+            bind_input_columns(expr, input)?,
+            true,
+            TreeNodeRecursion::Jump,
+        )),
+        _ => Ok(Transformed::no(expr)),
+    })
+    .data()
 }
 
 /// Does `expr` read a SELECT alias by its unqualified name? The arguments of

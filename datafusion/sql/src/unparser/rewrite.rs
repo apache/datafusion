@@ -188,7 +188,7 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
         .enumerate()
         .map(|(i, f)| match f {
             Expr::Alias(alias) => {
-                let a = Expr::Column(alias.name.clone().into());
+                let a = Expr::Column(Column::new(alias.relation.clone(), &alias.name));
                 map.insert(a.clone(), f.clone());
                 a
             }
@@ -216,6 +216,23 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
         let mut expr = sort.expr.clone();
         while let Expr::Alias(alias) = expr {
             expr = *alias.expr;
+        }
+        // A merged FULL JOIN key sorts on several hidden source columns.
+        // When all pass through unchanged, keep the ORDER BY in the outer
+        // query so that its ordering is preserved.
+        if matches!(expr, Expr::Case(_)) {
+            let columns = expr.column_refs();
+            if columns.len() > 1
+                && columns.iter().all(|c| {
+                    inner_p
+                        .expr
+                        .iter()
+                        .any(|e| matches!(e, Expr::Column(input) if input == *c))
+                })
+            {
+                collects.extend(columns.into_iter().cloned().map(Expr::Column));
+                continue;
+            }
         }
         collects.push(expr);
     }
@@ -247,22 +264,24 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
         // definitions will be lost.  To keep the Sort valid, rewrite any
         // sort expression that references a dropped alias so that it uses
         // the alias's underlying expression instead.
-        let projected_aliases: HashSet<&str> = new_exprs
+        let projected_aliases: HashSet<Column> = new_exprs
             .iter()
             .filter_map(|e| match e {
-                Expr::Alias(alias) => Some(alias.name.as_str()),
+                Expr::Alias(alias) => {
+                    Some(Column::new(alias.relation.clone(), &alias.name))
+                }
                 _ => None,
             })
             .collect();
 
-        let dropped_aliases: HashMap<String, Expr> = inner_p
+        let dropped_aliases: HashMap<Column, Expr> = inner_p
             .expr
             .iter()
             .filter_map(|e| match e {
-                Expr::Alias(alias)
-                    if !projected_aliases.contains(alias.name.as_str()) =>
-                {
-                    Some((alias.name.clone(), (*alias.expr).clone()))
+                Expr::Alias(alias) => {
+                    let column = Column::new(alias.relation.clone(), &alias.name);
+                    (!projected_aliases.contains(&column))
+                        .then(|| (column, (*alias.expr).clone()))
                 }
                 _ => None,
             })
@@ -275,7 +294,7 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
                     expr = *alias.expr;
                 }
                 if let Expr::Column(ref col) = expr
-                    && let Some(underlying) = dropped_aliases.get(col.name())
+                    && let Some(underlying) = dropped_aliases.get(col)
                 {
                     sort_expr.expr = underlying.clone();
                 }

@@ -401,6 +401,18 @@ fn criterion_benchmark(c: &mut Criterion) {
         b.iter(|| physical_plan(&ctx, &rt, "SELECT * FROM t1000"))
     });
 
+    // Same input width, varying the number of merged keys.
+    for (name, join) in [
+        ("natural", "NATURAL JOIN t1000 r"),
+        ("using", "JOIN t1000 r USING (d0)"),
+        ("on", "JOIN t1000 r ON l.d0 = r.d0"),
+    ] {
+        let sql = format!("SELECT * FROM t1000 l {join}");
+        c.bench_function(&format!("logical_wide_join_{name}"), |b| {
+            b.iter(|| logical_plan(&ctx, &rt, &sql))
+        });
+    }
+
     c.bench_function("logical_trivial_join_low_numbered_columns", |b| {
         b.iter(|| {
             logical_plan(
