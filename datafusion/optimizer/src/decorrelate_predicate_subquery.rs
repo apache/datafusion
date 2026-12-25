@@ -1016,16 +1016,35 @@ fn build_join(
                     } else {
                         subquery_output_expr(subquery, i)?
                     };
-                    let right_col =
-                        create_col_from_scalar_expr(&output_expr, alias.to_string())?;
-                    if let Expr::Column(col) = &output_expr {
-                        check_alias_keeps_column_name(&inner_schema, col)?;
+                    let right_col = if let Expr::Column(col) = &output_expr
+                        && col.relation.is_some()
+                        && let Some(index) = {
+                            let mut matches = inner_schema.iter().enumerate().filter(
+                                |(_, (qualifier, field))| {
+                                    qualifier == &col.relation.as_ref()
+                                        && field.name() == &col.name
+                                },
+                            );
+                            match (matches.next(), matches.next()) {
+                                (Some((index, _)), None) => Some(index),
+                                _ => None,
+                            }
+                        } {
+                        // SubqueryAlias renames duplicate output columns (e.g. `id` -> `id:1`).
+                        Column::from(sub_query_alias.schema().qualified_field(index))
                     } else {
-                        check_alias_keeps_column_name(
-                            &inner_schema,
-                            &Column::new_unqualified(&right_col.name),
-                        )?;
-                    }
+                        let right_col =
+                            create_col_from_scalar_expr(&output_expr, alias.to_string())?;
+                        if let Expr::Column(col) = &output_expr {
+                            check_alias_keeps_column_name(&inner_schema, col)?;
+                        } else {
+                            check_alias_keeps_column_name(
+                                &inner_schema,
+                                &Column::new_unqualified(&right_col.name),
+                            )?;
+                        }
+                        right_col
+                    };
                     Ok(InValue {
                         value: value.clone(),
                         subquery_column: Expr::Column(right_col),
