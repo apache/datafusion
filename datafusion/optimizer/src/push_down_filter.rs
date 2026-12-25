@@ -1383,11 +1383,28 @@ impl OptimizerRule for PushDownFilter {
 
                 // determine if we can push any predicates down past the extension node
 
-                // each element is true for push, false to keep
+                // Each element is true for push, false to keep. A predicate is
+                // pushed only if it reads at least one of the node's columns and
+                // none of `prevent_cols`: one that reads no column of the node,
+                // such as a placeholder or an uncorrelated subquery, could change
+                // the node's output when moved below it. A volatile predicate stays
+                // above the node, as for an aggregate or a window, since the node
+                // may change which rows it sees or how often it runs.
+                let node_cols: HashSet<String> = extension_plan
+                    .node
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect();
                 let predicate_push_or_keep: Vec<bool> =
                     split_conjunction(&filter.predicate)
                         .iter()
-                        .map(|expr| !references_any_column(expr, &prevent_cols))
+                        .map(|expr| {
+                            !expr.is_volatile()
+                                && references_any_column(expr, &node_cols)
+                                && !references_any_column(expr, &prevent_cols)
+                        })
                         .collect();
 
                 // all predicates are kept, no changes needed
@@ -1857,6 +1874,7 @@ mod tests {
         ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, TableScan,
         TableSource, TableType, UserDefinedLogicalNodeCore, Volatility,
         WindowFunctionDefinition, col, exists, in_list, in_subquery, lit, out_ref_col,
+        placeholder,
     };
 
     use crate::OptimizerContext;
@@ -2924,6 +2942,43 @@ mod tests {
 
     /// verifies that filters on a plan with user nodes are not lost
     /// (ARROW-10547)
+    /// Only predicates that read a column of an extension node, other than the
+    /// prevented ones, are pushed below it. A volatile predicate or one that reads
+    /// no column of the node stays above, as the node's semantics are unknown.
+    #[test]
+    fn user_defined_plan_keeps_volatile_and_column_free_predicates() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let fun = ScalarUDF::new_from_impl(TestScalarUDF {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        });
+        let volatile =
+            Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]));
+        let custom_plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(NoopPlan {
+                input: vec![table_scan.clone()],
+                schema: Arc::clone(table_scan.schema()),
+            }),
+        });
+        let plan = LogicalPlanBuilder::from(custom_plan)
+            .filter(
+                col("a")
+                    .eq(lit(1i64))
+                    .and(volatile.clone().gt(lit(0.1)))
+                    .and((col("b") + volatile).gt(lit(1i64)))
+                    .and(placeholder("$1").eq(lit(1i64))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: TestScalarUDF() > Float64(0.1) AND test.b + TestScalarUDF() > Int64(1) AND $1 = Int64(1)
+          NoopPlan
+            TableScan: test, full_filters=[test.a = Int64(1)]
+        "
+        )
+    }
+
     #[test]
     fn filters_user_defined_node() -> Result<()> {
         let table_scan = test_table_scan()?;
