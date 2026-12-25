@@ -384,7 +384,7 @@ impl PhysicalOptimizerRule for FilterPushdown {
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(
-            push_down_filters(&Arc::clone(&plan), vec![], config, self.phase)?
+            push_down_filters(&Arc::clone(&plan), &[], config, self.phase)?
                 .updated_node
                 .unwrap_or(plan),
         )
@@ -399,16 +399,36 @@ impl PhysicalOptimizerRule for FilterPushdown {
     }
 }
 
+/// How a parent predicate may be consumed during filter pushdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredicateDelivery {
+    /// Normal filter: passed to both `gather_filters_for_pushdown` and
+    /// `handle_child_pushdown_result`.
+    Normal,
+    /// Rewrite-only filter (e.g. from `FilterExec` in `Post` phase): passed to
+    /// `gather_filters_for_pushdown` so intermediate operators can remap or
+    /// rewrite it into a normal `self_filter`, but stripped before
+    /// `handle_child_pushdown_result` on every node so unrewritten copies are
+    /// never absorbed or duplicated.
+    RewriteOnly,
+}
+
+#[derive(Debug, Clone)]
+struct PushdownPredicate {
+    expr: Arc<dyn PhysicalExpr>,
+    delivery: PredicateDelivery,
+}
+
 fn push_down_filters(
     node: &Arc<dyn ExecutionPlan>,
-    parent_predicates: Vec<Arc<dyn PhysicalExpr>>,
+    parent_predicates: &[PushdownPredicate],
     config: &ConfigOptions,
     phase: FilterPushdownPhase,
 ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
     // A node with a fetch picks its rows before a filter from above applies, so
     // that filter can't move below or into it. The node's own filters still can.
     if node.fetch().is_some() && !parent_predicates.is_empty() {
-        let result = push_down_filters(node, vec![], config, phase)?;
+        let result = push_down_filters(node, &[], config, phase)?;
         return Ok(FilterPushdownPropagation {
             filters: vec![PushedDown::No; parent_predicates.len()],
             updated_node: result.updated_node,
@@ -423,16 +443,23 @@ fn push_down_filters(
     let mut new_children = Vec::with_capacity(children.len());
 
     // Filter out expressions that are not allowed for pushdown
-    let parent_filtered = FilteredVec::new(&parent_predicates, allow_pushdown_for_expr);
+    let parent_filtered =
+        FilteredVec::new(parent_predicates, |p| allow_pushdown_for_expr(&p.expr));
 
     let filter_description = node.gather_filters_for_pushdown(
         phase,
-        parent_filtered.items().to_vec(),
+        parent_filtered
+            .items()
+            .iter()
+            .map(|p| Arc::clone(&p.expr))
+            .collect(),
         config,
     )?;
 
     let filter_description_parent_filters = filter_description.parent_filters();
     let filter_description_self_filters = filter_description.self_filters();
+    let filter_description_rewrite_only_self_filters =
+        filter_description.rewrite_only_self_filters();
     assert_eq_or_internal_err!(
         filter_description_parent_filters.len(),
         children.len(),
@@ -445,13 +472,21 @@ fn push_down_filters(
         "Filter pushdown expected self filters count to match number of children for node {}",
         node.name()
     );
+    assert_eq_or_internal_err!(
+        filter_description_rewrite_only_self_filters.len(),
+        children.len(),
+        "Filter pushdown expected rewrite-only self filters count to match number of children for node {}",
+        node.name()
+    );
 
-    for (child_idx, (child, parent_filters, self_filters)) in izip!(
-        children,
-        filter_description.parent_filters(),
-        filter_description.self_filters()
-    )
-    .enumerate()
+    for (child_idx, (child, parent_filters, self_filters, rewrite_only_self_filters)) in
+        izip!(
+            children,
+            filter_description_parent_filters,
+            filter_description_self_filters,
+            filter_description_rewrite_only_self_filters,
+        )
+        .enumerate()
     {
         // Here, `parent_filters` are the predicates which are provided by the parent node of
         // the current node, and tried to be pushed down over the child which the loop points
@@ -468,26 +503,52 @@ fn push_down_filters(
 
         // Filter out self_filters that contain volatile expressions and track indices
         let self_filtered = FilteredVec::new(&self_filters, allow_pushdown_for_expr);
+        let rewrite_only_self_filtered =
+            FilteredVec::new(&rewrite_only_self_filters, allow_pushdown_for_expr);
 
         let num_self_filters = self_filtered.len();
-        let mut all_predicates = self_filtered.items().to_vec();
+        let num_rewrite_only_self_filters = rewrite_only_self_filtered.len();
+        let mut all_predicates: Vec<PushdownPredicate> = self_filtered
+            .items()
+            .iter()
+            .map(|expr| PushdownPredicate {
+                expr: Arc::clone(expr),
+                delivery: PredicateDelivery::Normal,
+            })
+            .chain(rewrite_only_self_filtered.items().iter().map(|expr| {
+                PushdownPredicate {
+                    expr: Arc::clone(expr),
+                    delivery: PredicateDelivery::RewriteOnly,
+                }
+            }))
+            .collect();
 
-        // Apply second filter pass: collect indices of parent filters that can be pushed down
+        // Apply second filter pass: collect indices of parent filters that can be pushed down,
+        // preserving each predicate's delivery mode.
+        let parent_filters_with_delivery: Vec<_> = parent_filters
+            .into_iter()
+            .zip(parent_filtered.items())
+            .map(|(filter, orig)| (filter, orig.delivery))
+            .collect();
         let parent_filters_for_child = parent_filtered
-            .chain_filter_slice(&parent_filters, |filter| {
+            .chain_filter_slice(&parent_filters_with_delivery, |(filter, _)| {
                 matches!(filter.discriminant, PushedDown::Yes)
             });
 
         // Add the filtered parent predicates to all_predicates
-        for filter in parent_filters_for_child.items() {
-            all_predicates.push(Arc::clone(&filter.predicate));
+        for (filter, delivery) in parent_filters_for_child.items() {
+            all_predicates.push(PushdownPredicate {
+                expr: Arc::clone(&filter.predicate),
+                delivery: *delivery,
+            });
         }
 
-        let num_parent_filters = all_predicates.len() - num_self_filters;
+        let num_parent_filters =
+            all_predicates.len() - num_self_filters - num_rewrite_only_self_filters;
 
         // Any filters that could not be pushed down to a child are marked as not-supported to our parents
         let result =
-            push_down_filters(&Arc::clone(child), all_predicates, config, phase)?;
+            push_down_filters(&Arc::clone(child), &all_predicates, config, phase)?;
 
         if let Some(new_child) = result.updated_node {
             // If we have a filter pushdown result, we need to update our children
@@ -503,12 +564,13 @@ fn push_down_filters(
         let mut all_filters = result.filters.into_iter().collect_vec();
         assert_eq_or_internal_err!(
             all_filters.len(),
-            num_self_filters + num_parent_filters,
+            num_self_filters + num_rewrite_only_self_filters + num_parent_filters,
             "Filter pushdown did not return the expected number of filters from {}",
             child.name()
         );
-        let parent_filters = all_filters
-            .split_off(num_self_filters)
+        let mut rest = all_filters.split_off(num_self_filters);
+        let parent_filters = rest
+            .split_off(num_rewrite_only_self_filters)
             .into_iter()
             .collect_vec();
         // Map the results from filtered self filters back to their original positions using FilteredVec
@@ -547,27 +609,43 @@ fn push_down_filters(
     // Re-create this node with new children
     let updated_node = replace_children_if_necessary(Arc::clone(node), new_children)?;
 
+    // Strip rewrite-only parent predicates before calling
+    // `handle_child_pushdown_result` so neither leaf scans nor intermediate
+    // operators can absorb or duplicate unrewritten copies.
+    let normal_parents = FilteredVec::new(parent_predicates, |p| {
+        p.delivery == PredicateDelivery::Normal
+    });
+    let normal_parent_results: Vec<ChildFilterPushdownResult> = normal_parents
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(filtered_idx, parent_filter)| {
+            let original_idx = normal_parents.trace_to_original_index(filtered_idx);
+            ChildFilterPushdownResult {
+                filter: Arc::clone(&parent_filter.expr),
+                child_results: parent_filter_pushdown_supports[original_idx].clone(),
+            }
+        })
+        .collect();
+
     // TODO: by calling `handle_child_pushdown_result` we are assuming that the
     // `ExecutionPlan` implementation will not change the plan itself.
     // Should we have a separate method for dynamic pushdown that does not allow modifying the plan?
     let mut res = updated_node.handle_child_pushdown_result(
         phase,
         ChildPushdownResult {
-            parent_filters: parent_predicates
-                .into_iter()
-                .enumerate()
-                .map(
-                    |(parent_filter_idx, parent_filter)| ChildFilterPushdownResult {
-                        filter: parent_filter,
-                        child_results: parent_filter_pushdown_supports[parent_filter_idx]
-                            .clone(),
-                    },
-                )
-                .collect(),
+            parent_filters: normal_parent_results,
             self_filters: self_filters_pushdown_supports,
         },
         config,
     )?;
+    assert_eq_or_internal_err!(
+        res.filters.len(),
+        normal_parents.len(),
+        "Filter pushdown did not return the expected number of filters from {}",
+        updated_node.name()
+    );
+    res.filters = normal_parents.map_results_to_original(res.filters, PushedDown::No);
     // Compare pointers for new_node and node, if they are different we must replace
     // ourselves because of changes in our children.
     if res.updated_node.is_none() && !Arc::ptr_eq(&updated_node, node) {
