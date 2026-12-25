@@ -5941,9 +5941,9 @@ mod tests {
           Projection: t.a % Int32(10) * Int32(2) + t.a % Int32(10) * Int32(3) + t.a % Int32(10) * Int32(4) + t.a % Int32(10) * Int32(5) AS u, t.b * Int32(6) + t.b * Int32(7) + t.b * Int32(8) + t.b * Int32(9) AS v
             Aggregate: groupBy=[[t.a % Int32(10), t.b]], aggr=[[]]
               SubqueryAlias: t
-                Projection: test.a AS a, test.b AS b
-                  Filter: __common_expr_3 * Int32(2) + __common_expr_3 * Int32(3) + __common_expr_3 * Int32(4) + __common_expr_3 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
-                    Projection: a % Int32(10) AS __common_expr_3, test.a, test.b
+                Projection: test.a, test.b
+                  Filter: __common_expr_1 * Int32(2) + __common_expr_1 * Int32(3) + __common_expr_1 * Int32(4) + __common_expr_1 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                    Projection: a % Int32(10) AS __common_expr_1, test.a, test.b
                       TableScan: test projection=[a, b]
         ");
 
@@ -5956,9 +5956,9 @@ mod tests {
             Union
               Projection: t.a + Int32(1) AS a, t.b
                 SubqueryAlias: t
-                  Projection: test.a AS a, test.b AS b
-                    Filter: __common_expr_3 * Int32(2) + __common_expr_3 * Int32(3) + __common_expr_3 * Int32(4) + __common_expr_3 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
-                      Projection: a + Int32(1) AS __common_expr_3, test.a, test.b
+                  Projection: test.a, test.b
+                    Filter: __common_expr_1 * Int32(2) + __common_expr_1 * Int32(3) + __common_expr_1 * Int32(4) + __common_expr_1 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                      Projection: a + Int32(1) AS __common_expr_1, test.a, test.b
                         TableScan: test projection=[a, b]
               SubqueryAlias: t2
                 Filter: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
@@ -5982,9 +5982,9 @@ mod tests {
             WindowAggr: windowExpr=[[rank() PARTITION BY [a, t.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
               Projection: t.a + Int32(1) AS a, t.b
                 SubqueryAlias: t
-                  Projection: test.a AS a, test.b AS b
-                    Filter: __common_expr_3 * Int32(2) + __common_expr_3 * Int32(3) + __common_expr_3 * Int32(4) + __common_expr_3 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
-                      Projection: a + Int32(1) AS __common_expr_3, test.a, test.b
+                  Projection: test.a, test.b
+                    Filter: __common_expr_1 * Int32(2) + __common_expr_1 * Int32(3) + __common_expr_1 * Int32(4) + __common_expr_1 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                      Projection: a + Int32(1) AS __common_expr_1, test.a, test.b
                         TableScan: test projection=[a, b]
         ");
         let exact = scan_with(TableProviderFilterPushDown::Exact, "t")?

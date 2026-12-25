@@ -698,8 +698,8 @@ where coalesce(t2.y, 0) > 5;
 ----
 logical_plan
 01)Projection: t1.a
-02)--Filter: CASE WHEN __common_expr_3 IS NOT NULL THEN __common_expr_3 ELSE Int64(0) END > Int64(5)
-03)----Projection: CAST(t2.y AS Int64) AS __common_expr_3, t1.a
+02)--Filter: CASE WHEN __common_expr_1 IS NOT NULL THEN __common_expr_1 ELSE Int64(0) END > Int64(5)
+03)----Projection: CAST(t2.y AS Int64) AS __common_expr_1, t1.a
 04)------Left Join: t1.a = t2.x
 05)--------TableScan: t1 projection=[a]
 06)--------TableScan: t2 projection=[x, y]
@@ -863,8 +863,7 @@ select
   ) as d
 from (values (1, 100), (2, null), (3, 300));
 
-# Without this setting, leaf expression pushdown replaces get_field with a
-# column, and the join is eliminated because of that column.
+# Without this setting, the plans show columns instead of the get_field calls.
 statement ok
 set datafusion.optimizer.enable_leaf_expression_pushdown = false;
 
@@ -967,6 +966,19 @@ NULL true true
 
 statement ok
 reset datafusion.optimizer.enable_leaf_expression_pushdown;
+
+# Leaf expression pushdown does not prevent the join elimination.
+query TT
+explain select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['v'] > 5;
+----
+logical_plan
+01)Projection: t1.a
+02)--Inner Join: CAST(t1.a AS Int64) = t3.x
+03)----TableScan: t1 projection=[a]
+04)----Projection: t3.x
+05)------Filter: __datafusion_extracted_1 > Int64(5)
+06)--------Projection: get_field(t3.s, Utf8("v")) AS __datafusion_extracted_1, t3.x
+07)----------TableScan: t3 projection=[x, s]
 
 # The struct is never NULL, but its field can be. The CASE is nullable, so the
 # optimizer must not replace the IS NULL filter with false.

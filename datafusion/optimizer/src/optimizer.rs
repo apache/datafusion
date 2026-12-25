@@ -1391,4 +1391,65 @@ mod tests {
             )))
         }
     }
+
+    #[test]
+    fn finalize_cse_filter_no_alias_churn() -> Result<()> {
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(
+            crate::test::udfs::PlacementTestUDF::new()
+                .with_placement(datafusion_expr::ExpressionPlacement::KeepInPlace),
+        );
+        let call = udf.call(vec![col("a")]);
+        let predicate = call.clone().eq(lit(100u32)).or(call.eq(lit(200u32)));
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .limit(0, Some(100))?
+            .filter(predicate)?
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+
+        let optimizer = Optimizer::new();
+        let ctx = OptimizerContext::new();
+        let optimized = optimizer.optimize(plan, &ctx, observe)?;
+        let display = optimized.display_indent().to_string();
+
+        assert_eq!(
+            display.matches("keep_in_place_udf(").count(),
+            1,
+            "expected keep_in_place_udf to be evaluated once:\n{display}"
+        );
+        assert!(
+            display.contains("__common_expr_1") && !display.contains("__common_expr_2"),
+            "unexpected __common_expr alias churn:\n{display}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_cse_and_leaf_extraction_25329_no_duplication() -> Result<()> {
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(
+            crate::test::udfs::PlacementTestUDF::new()
+                .with_placement(datafusion_expr::ExpressionPlacement::KeepInPlace),
+        );
+        let call = udf.call(vec![col("a")]);
+        let case_expr = datafusion_expr::when(
+            call.clone().is_not_null(),
+            crate::test::udfs::get_field_like(call, "name"),
+        )
+        .end()?;
+
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![case_expr.alias("res")])?
+            .build()?;
+
+        let optimizer = Optimizer::new();
+        let ctx = OptimizerContext::new();
+        let optimized = optimizer.optimize(plan, &ctx, observe)?;
+        let display = optimized.display_indent().to_string();
+
+        assert_eq!(
+            display.matches("keep_in_place_udf(").count(),
+            1,
+            "expected keep_in_place_udf to be evaluated once:\n{display}"
+        );
+        Ok(())
+    }
 }
