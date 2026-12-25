@@ -857,6 +857,25 @@ fn extension_node_does_not_block_projection_pruning() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_issue_27244_decorrelation_guards() -> Result<()> {
+    // LATERAL with colliding correlated derived table after same-named table fails fast.
+    let err = test_sql(
+        "SELECT o.col_int32, s.col_int32 FROM test o, LATERAL (\
+         SELECT t1.col_int32, x.col_int32 FROM test t1, \
+         (SELECT col_int32 FROM test t2 WHERE t2.col_int32 = o.col_int32) x\
+         ) s",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Unsupported correlated subquery: correlated column x.col_int32 has the same name as an earlier column of the subquery output"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
 #[derive(Default)]
 struct MyContextProvider {
     options: ConfigOptions,

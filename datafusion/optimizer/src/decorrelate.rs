@@ -1300,8 +1300,34 @@ pub(crate) fn check_alias_keeps_column_name(
     schema: &DFSchema,
     col: &Column,
 ) -> Result<()> {
-    let Some(index) = schema.maybe_index_of_column(col) else {
-        return Ok(());
+    let index = if col.relation.is_some() {
+        let Some(index) = schema.maybe_index_of_column(col) else {
+            return Ok(());
+        };
+        index
+    } else {
+        let mut matches = schema
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, field))| field.name() == &col.name);
+        match (matches.next(), matches.next()) {
+            (None, _) => return Ok(()),
+            (Some((index, _)), None) => index,
+            (Some(first), Some(second)) => {
+                let mut unqualified = [first, second]
+                    .into_iter()
+                    .chain(matches)
+                    .filter(|(_, (qualifier, _))| qualifier.is_none());
+                match (unqualified.next(), unqualified.next()) {
+                    (Some((index, _)), None) => index,
+                    _ => {
+                        return plan_err!(
+                            "Unsupported correlated subquery: correlated column {col} is ambiguous in the subquery output"
+                        );
+                    }
+                }
+            }
+        }
     };
     if unique_field_aliases(schema.fields())[index].is_some() {
         return plan_err!(
@@ -1564,14 +1590,30 @@ mod tests {
         let dup_schema = DFSchema::new_with_metadata(
             vec![
                 (Some("one".into()), Arc::clone(&field_a)),
-                (Some("two".into()), field_a),
+                (Some("two".into()), Arc::clone(&field_a)),
             ],
             std::collections::HashMap::new(),
         )?;
         let one_a = Column::from("one.a");
         let two_a = Column::from("two.a");
+        let unqual_a = Column::new_unqualified("a");
         assert!(build_join_filter(vec![], [&one_a], &dup_schema, "sq").is_ok());
         assert!(build_join_filter(vec![], [&two_a], &dup_schema, "sq").is_err());
+        assert!(build_join_filter(vec![], [&unqual_a], &dup_schema, "sq").is_err());
+        assert!(build_join_filter(vec![], [&unqual_a], &schema, "sq").is_ok());
+
+        let field_a1 =
+            Arc::new(arrow::datatypes::Field::new("a:1", DataType::Int32, true));
+        let triple_schema = DFSchema::new_with_metadata(
+            vec![
+                (Some("one".into()), Arc::clone(&field_a)),
+                (Some("two".into()), field_a),
+                (Some("three".into()), field_a1),
+            ],
+            std::collections::HashMap::new(),
+        )?;
+        let unqual_a1 = Column::new_unqualified("a:1");
+        assert!(check_alias_keeps_column_name(&triple_schema, &unqual_a1).is_err());
         Ok(())
     }
 }

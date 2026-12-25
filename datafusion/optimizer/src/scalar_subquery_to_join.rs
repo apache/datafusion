@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    check_alias_keeps_column_name,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -341,6 +342,7 @@ fn build_join(
         return Ok(None);
     }
 
+    let inner_schema = Arc::clone(decorrelated_subquery.schema());
     let collected_count_expr_map = pull_up
         .collected_count_expr_map
         .get(&decorrelated_subquery)
@@ -348,8 +350,14 @@ fn build_join(
     let join_filter_opt = build_join_filter(
         pull_up.join_filters,
         pull_up.correlated_subquery_cols_map.values().flatten(),
-        decorrelated_subquery.schema(),
+        &inner_schema,
         subquery_alias,
+    )?;
+
+    let (output_qualifier, output_field) = subquery_plan.schema().qualified_field(0);
+    check_alias_keeps_column_name(
+        &inner_schema,
+        &Column::new(output_qualifier.cloned(), output_field.name()),
     )?;
 
     // A HAVING or outer-only filter recorded from above the aggregate cannot
@@ -416,6 +424,11 @@ fn build_join(
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
         let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
+        if let Some(ref having_expr) = pull_up.pull_up_having_expr {
+            for col in having_expr.column_refs() {
+                check_alias_keeps_column_name(&inner_schema, col)?;
+            }
+        }
         let having_arm = pull_up
             .pull_up_having_expr
             .as_ref()
@@ -428,6 +441,14 @@ fn build_join(
                 continue;
             }
 
+            check_alias_keeps_column_name(
+                &inner_schema,
+                &Column::new_unqualified(UN_MATCHED_ROW_INDICATOR),
+            )?;
+            check_alias_keeps_column_name(
+                &inner_schema,
+                &Column::new_unqualified(&name),
+            )?;
             let indicator_col =
                 Column::new(Some(subquery_alias), UN_MATCHED_ROW_INDICATOR);
             // Qualify with the subquery alias to avoid ambiguity when the

@@ -5040,6 +5040,35 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
 statement ok
 DROP TABLE c26234;
 
+# Multi-column IN/NOT IN with a colliding non-correlated RHS output column
+statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+);
+
+statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k)
+);
+
+statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k) NOT IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+);
+
+statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+SELECT t_outer.k, (t_outer.k, t_outer.k) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+) FROM t26234 t_outer ORDER BY t_outer.k;
+
+# Positive control: distinct output column names work for correlated multi-column IN
+query I
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k + 1) IN (
+    SELECT one.k, two.k AS k2 FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+) ORDER BY t_outer.k;
+----
+1
+
 statement ok
 DROP TABLE t26234;
 
