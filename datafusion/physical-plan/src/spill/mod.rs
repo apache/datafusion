@@ -20,7 +20,7 @@ pub use spill_manager::SpillManager;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BinaryViewArray, BufferSpec, GenericByteViewArray,
@@ -445,7 +445,7 @@ impl Stream for SpillReaderStream {
             }
 
             // Finally fetch another chunk
-            match futures::ready!(this.byte_stream.as_mut().poll_next(cx)) {
+            match ready!(this.byte_stream.as_mut().poll_next(cx)) {
                 Some(Ok(chunk)) => {
                     this.current_buffer = Buffer::from(chunk);
                 }
@@ -906,7 +906,7 @@ fn gc_arrays_of_columns(
 
 /// Compacts the view arrays in `array`, and its dictionary arrays if
 /// `dictionaries` is set. Also returns whether anything was compacted.
-fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
+pub(crate) fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
     match array.data_type() {
         DataType::Utf8View => {
             let string_view = array

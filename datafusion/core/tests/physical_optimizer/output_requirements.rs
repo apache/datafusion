@@ -4,18 +4,25 @@
 
 use std::sync::Arc;
 
-use crate::physical_optimizer::test_utils::{parquet_exec, schema, sort_exec, sort_expr};
+use crate::physical_optimizer::test_utils::{
+    global_limit_exec, parquet_exec, schema, sort_exec, sort_exec_with_fetch, sort_expr,
+};
 
 use arrow::array::{cast::AsArray, record_batch, types::Int32Type};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::prelude::SessionContext;
+use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
-use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use datafusion_physical_expr::Distribution;
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
+use datafusion_physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
-use datafusion_physical_optimizer::output_requirements::OutputRequirements;
+use datafusion_physical_optimizer::output_requirements::{
+    OutputRequirementExec, OutputRequirements,
+};
 use datafusion_physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{ExecutionPlan, collect, displayable, get_plan_string};
@@ -193,4 +200,41 @@ async fn scalar_subquery_root_preserves_global_ordering_end_to_end() {
         })
         .collect();
     assert_eq!(values, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+/// The fetch a marker carries is not a limit it applies, so a smaller limit
+/// above it moves into the sort below instead of being dropped, and the plan
+/// still runs with the marker in it.
+#[tokio::test]
+async fn limit_above_marker_is_kept() -> Result<()> {
+    let batch = record_batch!(("a", Int32, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]))?;
+    let schema = batch.schema();
+    let ordering: LexOrdering = [sort_expr("a", &schema)].into();
+    let source =
+        MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+    let sort = sort_exec_with_fetch(ordering.clone(), Some(8), source);
+    let marker = Arc::new(OutputRequirementExec::new(
+        sort,
+        Some(OrderingRequirements::from(ordering)),
+        Distribution::SinglePartition,
+        Some(8),
+    ));
+    let plan = global_limit_exec(marker, 0, Some(3));
+
+    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    insta::assert_snapshot!(
+        displayable(optimized.as_ref()).indent(true).to_string(),
+        @r"
+    OutputRequirementExec: order_by=[(a@0, asc)], dist_by=SinglePartition
+      SortExec: TopK(fetch=3), expr=[a@0 ASC], preserve_partitioning=[false]
+        DataSourceExec: partitions=1, partition_sizes=[1]
+    "
+    );
+    let batches = collect(optimized, SessionContext::new().task_ctx()).await?;
+    let values: Vec<i32> = batches
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec())
+        .collect();
+    assert_eq!(values, vec![0, 1, 2]);
+    Ok(())
 }
