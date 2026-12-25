@@ -14,15 +14,17 @@ use crate::{PhysicalExpr, ScalarFunctionExpr};
 use arrow::array::*;
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{
-    FilterBuilder, FilterPredicate, is_not_null, not, nullif, prep_null_mask_filter,
+    CastOptions, FilterBuilder, FilterPredicate, can_cast_types, is_not_null, not,
+    nullif, prep_null_mask_filter,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, UInt32Type, UnionMode};
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
+use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
 use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, assert_or_internal_err, exec_err,
-    internal_datafusion_err, internal_err,
+    internal_datafusion_err, internal_err, plan_err,
 };
 use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::interval_arithmetic::NullableInterval;
@@ -148,12 +150,198 @@ impl LazyProjectedBody {
                     Arc::clone(&body.when_then_expr[0].1),
                 )],
                 else_expr: body.else_expr.clone(),
+                // The `WHEN` is never evaluated here. The value of a shared operand is passed
+                // to the derived body by the caller.
+                else_reuse: None,
             }
             .project(schema)?
         } else {
             body.project(schema)?
         };
         Ok(self.projected.get_or_init(|| projected))
+    }
+}
+
+/// Evaluation of an ELSE expression that is the same expression as the operand evaluated first
+/// inside the first WHEN of the same CASE. See
+/// [`CaseExpr::with_else_reusing_first_when_operand`].
+///
+/// The operand is evaluated once, for all rows, as part of the first WHEN. The resulting value
+/// is then filtered down to the rows that reach the ELSE branch instead of evaluating the
+/// ELSE expression a second time.
+///
+/// While the first WHEN is evaluated, the operand is replaced by a [`SharedOperand`] that holds
+/// the value. This happens for every evaluation, so no state is shared between evaluations (they
+/// can run concurrently) and the value is not visible to any other expression.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct ElseReuse {
+    /// Child indices leading from the root of the first WHEN expression to the operand.
+    operand_path: Vec<usize>,
+}
+
+impl ElseReuse {
+    /// Validates that `body` can reuse the operand found at `operand_path` below its first
+    /// WHEN expression as its ELSE value.
+    fn try_new(body: &CaseBody, operand_path: &[usize]) -> Result<Self> {
+        if body.expr.is_some() {
+            return plan_err!(
+                "CASE ELSE can only reuse a WHEN operand for CASE without a base expression"
+            );
+        }
+        let Some(else_expr) = &body.else_expr else {
+            return plan_err!(
+                "CASE ELSE can only reuse a WHEN operand if it has an ELSE"
+            );
+        };
+        let Some((first_when, _)) = body.when_then_expr.first() else {
+            return plan_err!("There must be at least one WHEN clause");
+        };
+        let Some(operand) = expr_at_path(first_when, operand_path) else {
+            return plan_err!(
+                "Path {operand_path:?} does not lead to a sub-expression of the first WHEN `{first_when}`"
+            );
+        };
+        if operand != else_expr {
+            return plan_err!(
+                "CASE ELSE `{else_expr}` is not the same expression as the first WHEN operand `{operand}`"
+            );
+        }
+        // Reusing the value would change the result of an expression that returns something
+        // different every time it is evaluated, e.g. `random()`.
+        if is_volatile(else_expr) {
+            return plan_err!(
+                "CASE ELSE `{else_expr}` is volatile and cannot be shared with the first WHEN"
+            );
+        }
+
+        Ok(Self {
+            operand_path: operand_path.to_vec(),
+        })
+    }
+}
+
+/// Returns the sub-expression found by following the child indices in `path` from `expr`.
+fn expr_at_path<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    path: &[usize],
+) -> Option<&'a Arc<dyn PhysicalExpr>> {
+    let mut current = expr;
+    for index in path {
+        current = current.children().get(*index).copied()?;
+    }
+    Some(current)
+}
+
+/// Replaces the sub-expression found by following the child indices in `path` from `expr`.
+fn replace_at_path(
+    expr: &Arc<dyn PhysicalExpr>,
+    path: &[usize],
+    replacement: &Arc<dyn PhysicalExpr>,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    let Some((index, rest)) = path.split_first() else {
+        return Ok(Arc::clone(replacement));
+    };
+    let mut children = expr
+        .children()
+        .into_iter()
+        .map(Arc::clone)
+        .collect::<Vec<_>>();
+    let Some(child) = children.get_mut(*index) else {
+        return internal_err!("Child index {index} out of bounds for `{expr}`");
+    };
+    *child = replace_at_path(child, rest, replacement)?;
+    Arc::clone(expr).with_new_children(children)
+}
+
+/// Placeholder for an operand that has already been evaluated. It evaluates to that value, which
+/// is a scalar if the operand evaluated to a scalar, so expressions that need a scalar argument
+/// (e.g. the granularity of `date_trunc`) keep receiving one.
+///
+/// It also reports the field of the operand it stands for, so a parent that looks at the fields of
+/// its arguments (e.g. for their metadata) sees the same as it would for the operand.
+///
+/// This is an implementation detail of [`ElseReuse`]. It only appears in expressions that are
+/// created and evaluated by [`CaseExpr`] itself and is never exposed through
+/// [`PhysicalExpr::children`].
+#[derive(Debug)]
+struct SharedOperand {
+    value: ColumnarValue,
+    /// The return field of the operand this replaces
+    field: FieldRef,
+}
+
+impl SharedOperand {
+    fn new(value: ColumnarValue, field: FieldRef) -> Self {
+        Self { value, field }
+    }
+}
+
+// The placeholder is only ever compared with itself, so equal means the same value.
+impl PartialEq for SharedOperand {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.value, &other.value) {
+            (ColumnarValue::Array(a), ColumnarValue::Array(b)) => Arc::ptr_eq(a, b),
+            (ColumnarValue::Scalar(a), ColumnarValue::Scalar(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SharedOperand {}
+
+impl Hash for SharedOperand {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.data_type().hash(state);
+    }
+}
+
+impl std::fmt::Display for SharedOperand {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "shared_operand")
+    }
+}
+
+impl PhysicalExpr for SharedOperand {
+    fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+        Ok(self.field.data_type().clone())
+    }
+
+    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+        Ok(self.field.is_nullable())
+    }
+
+    fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
+        Ok(Arc::clone(&self.field))
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        // The value was computed for the rows of the batch the first WHEN is evaluated for. An
+        // expression that evaluates its children for a subset of those rows (e.g. the THEN of a
+        // nested CASE) would not be able to use it, so fail rather than return wrong results.
+        if let ColumnarValue::Array(array) = &self.value {
+            assert_or_internal_err!(
+                array.len() == batch.num_rows(),
+                "The shared CASE operand has {} rows but it is evaluated for {} rows",
+                array.len(),
+                batch.num_rows()
+            );
+        }
+        Ok(self.value.clone())
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(self)
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -167,6 +355,9 @@ struct CaseBody {
     when_then_expr: Vec<WhenThen>,
     /// Optional "else" expression
     else_expr: Option<Arc<dyn PhysicalExpr>>,
+    /// Set if the "else" expression is the operand evaluated first inside the first "when"
+    /// expression, in which case it is only evaluated once.
+    else_reuse: Option<ElseReuse>,
 }
 
 impl CaseBody {
@@ -279,7 +470,7 @@ impl CaseBody {
                 .map(|t| t.data)
         };
 
-        let projected_body = CaseBody {
+        let mut projected_body = CaseBody {
             expr: self.expr.as_ref().map(project).transpose()?,
             when_then_expr: self
                 .when_then_expr
@@ -287,7 +478,15 @@ impl CaseBody {
                 .map(|(e, t)| Ok((project(e)?, project(t)?)))
                 .collect::<Result<Vec<_>>>()?,
             else_expr: self.else_expr.as_ref().map(project).transpose()?,
+            else_reuse: None,
         };
+        // Precomputing replaces whole sub-expressions with columns, so a path that leads through
+        // one of them (e.g. to an argument of `get_field`) no longer resolves in the projected
+        // body. Share the operand there only if the path is still valid; otherwise the ELSE
+        // is evaluated on its own, which gives the same result.
+        projected_body.else_reuse = self.else_reuse.as_ref().and_then(|reuse| {
+            ElseReuse::try_new(&projected_body, &reuse.operand_path).ok()
+        });
 
         // Construct the projection vector
         let projection = column_index_map
@@ -547,6 +746,41 @@ fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>) -> bool {
 fn is_null_literal(expr: &Arc<dyn PhysicalExpr>) -> bool {
     expr.downcast_ref::<Literal>()
         .is_some_and(|literal| literal.value().is_null())
+}
+
+/// Turns the values of an `ELSE` operand that was evaluated as part of the first `WHEN` into
+/// the value of the `ELSE` branch by casting them to the type of the CASE expression.
+///
+/// This mirrors what happens to an `ELSE` expression that is evaluated on its own: it is wrapped
+/// in a `TRY_CAST` if its type differs from the return type, unless the cast is not supported.
+fn cast_reused_else_values(
+    value: ColumnarValue,
+    return_type: &DataType,
+) -> Result<ColumnarValue> {
+    let data_type = value.data_type();
+    if data_type != *return_type && can_cast_types(&data_type, return_type) {
+        let options = CastOptions {
+            safe: true,
+            format_options: DEFAULT_FORMAT_OPTIONS,
+        };
+        value.cast_to(return_type, Some(&options))
+    } else {
+        Ok(value)
+    }
+}
+
+/// Keeps the rows of `value` selected by `filter`. A scalar applies to every row, so it is
+/// returned as is.
+fn filter_columnar_value(
+    value: ColumnarValue,
+    filter: &FilterPredicate,
+) -> Result<ColumnarValue> {
+    match value {
+        ColumnarValue::Array(array) => {
+            Ok(ColumnarValue::Array(filter_array(&array, filter)?))
+        }
+        scalar @ ColumnarValue::Scalar(_) => Ok(scalar),
+    }
 }
 
 /// Creates a [FilterPredicate] from a boolean array.
@@ -908,11 +1142,80 @@ impl CaseExpr {
             expr,
             when_then_expr,
             else_expr,
+            else_reuse: None,
         };
 
         let eval_method = Self::find_best_eval_method(&body);
 
         Ok(Self { body, eval_method })
+    }
+
+    /// Opt in to evaluating the ELSE expression only once, by reusing the value of the operand
+    /// that is evaluated first inside the first WHEN expression.
+    ///
+    /// ```text
+    /// CASE WHEN f(x) = 'a' THEN 'b' ELSE f(x) END
+    /// ```
+    ///
+    /// Evaluating this expression as-is evaluates `f(x)` for every row to decide the first
+    /// WHEN and then evaluates it again for the rows that reach the ELSE. If `f` is expensive,
+    /// the second evaluation can dominate. With this option, `f(x)` is evaluated once, for
+    /// all rows, at the position it has within the first WHEN. The resulting array is reused
+    /// for the rows that reach the ELSE.
+    ///
+    /// `operand_path` identifies the operand: the child indices (as returned by
+    /// [`PhysicalExpr::children`]) to follow from the first WHEN expression to reach it. In the
+    /// example above, `f(x)` is the first child of the `=` expression, so the path is `[0]`. An
+    /// empty path denotes the first WHEN expression itself.
+    ///
+    /// The ELSE expression must be equal to the expression found at `operand_path`, which is
+    /// verified. DataFusion cannot verify evaluation order: which child an expression evaluates
+    /// first is not part of the [`PhysicalExpr`] contract. The caller guarantees that
+    /// evaluating the first WHEN expression
+    ///
+    /// * evaluates the operand for every row of the input, and
+    /// * does so before evaluating anything else that could fail or otherwise be observed.
+    ///
+    /// Under that guarantee, the outcome, including which error surfaces first, is the same
+    /// as without this option. The reuse of a value computed at a different position would
+    /// be observable otherwise.
+    ///
+    /// Errors if the CASE has a base expression (`CASE expr WHEN ...`) or no ELSE, if
+    /// `operand_path` does not lead to an expression equal to the ELSE or if that expression
+    /// is volatile. A literal ELSE is accepted but there is little to save.
+    ///
+    /// A scalar operand stays a scalar for the first WHEN, so expressions that require a scalar
+    /// argument keep working. The value is only visible to the expression it replaces, not to
+    /// the other expressions of the CASE.
+    ///
+    /// The option is kept when the expression is rebuilt through
+    /// [`PhysicalExpr::with_new_children`] only if the first WHEN is unchanged and the ELSE
+    /// still equals the operand, and dropped otherwise: a rewritten first WHEN may no longer
+    /// evaluate the operand for every row. It is not part of the serialized form of the
+    /// expression.
+    pub fn with_else_reusing_first_when_operand(
+        mut self,
+        operand_path: &[usize],
+    ) -> Result<Self> {
+        let else_reuse = ElseReuse::try_new(&self.body, operand_path)?;
+        self.set_else_reuse(else_reuse);
+        Ok(self)
+    }
+
+    /// If the ELSE expression is evaluated by reusing the operand that is evaluated first
+    /// inside the first WHEN, returns the child indices leading from the first WHEN expression
+    /// to that operand. See [`CaseExpr::with_else_reusing_first_when_operand`].
+    pub fn else_reusing_first_when_operand(&self) -> Option<&[usize]> {
+        self.body
+            .else_reuse
+            .as_ref()
+            .map(|reuse| reuse.operand_path.as_slice())
+    }
+
+    fn set_else_reuse(&mut self, else_reuse: ElseReuse) {
+        self.body.else_reuse = Some(else_reuse);
+        // The projected bodies are derived from the body, so they need to be derived again.
+        self.eval_method = Self::find_best_eval_method(&self.body);
     }
 
     fn find_best_eval_method(body: &CaseBody) -> EvalMethod {
@@ -1243,14 +1546,25 @@ impl CaseBody {
             Arc::new(UInt32Array::from_iter(0..batch.num_rows() as u32));
         // `remainder_batch` contains the rows themselves that need to be evaluated
         let mut remainder_batch = Cow::Borrowed(batch);
+        // If the 'else' expression reuses the operand of the first 'when' expression, this holds
+        // the values of that operand for the rows in `remainder_rows`.
+        let mut else_values: Option<ColumnarValue> = None;
 
         for i in 0..self.when_then_expr.len() {
             // Evaluate the 'when' predicate for the remainder batch
             // This results in a boolean array with the same length as the remaining number of rows
-            let when_predicate = &self.when_then_expr[i].0;
-            let when_value = when_predicate
-                .evaluate(&remainder_batch)?
-                .into_array(remainder_batch.num_rows())?;
+            let when_value = match &self.else_reuse {
+                // The first 'when' predicate is evaluated for all rows, so this evaluates the
+                // operand for all rows.
+                Some(else_reuse) if i == 0 => {
+                    let (when_value, operand_values) =
+                        self.evaluate_first_when_shared(&remainder_batch, else_reuse)?;
+                    else_values = Some(operand_values);
+                    when_value
+                }
+                _ => self.when_then_expr[i].0.evaluate(&remainder_batch)?,
+            }
+            .into_array(remainder_batch.num_rows())?;
             let when_value = as_boolean_array(&when_value).map_err(|_| {
                 internal_datafusion_err!("WHEN expression did not return a BooleanArray")
             })?;
@@ -1302,25 +1616,72 @@ impl CaseBody {
             remainder_batch =
                 Cow::Owned(filter_record_batch(&remainder_batch, &next_filter)?);
             remainder_rows = filter_array(&remainder_rows, &next_filter)?;
+            else_values = else_values
+                .map(|values| filter_columnar_value(values, &next_filter))
+                .transpose()?;
         }
 
         // If we reached this point, some rows were left unmatched.
         // Check if those need to be evaluated using the 'else' expression.
         if let Some(e) = &self.else_expr {
-            // keep `else_expr`'s data type and return type consistent
-            let expr = try_cast(Arc::clone(e), &batch.schema(), return_type.clone())?;
-            let else_value = expr.evaluate(&remainder_batch)?;
+            let else_value = match else_values {
+                // The operand was already evaluated as part of the first 'when' expression.
+                Some(values) => cast_reused_else_values(values, return_type)?,
+                None => {
+                    // keep `else_expr`'s data type and return type consistent
+                    let expr =
+                        try_cast(Arc::clone(e), &batch.schema(), return_type.clone())?;
+                    expr.evaluate(&remainder_batch)?
+                }
+            };
             result_builder.add_branch_result(&remainder_rows, else_value)?;
         }
 
         result_builder.finish()
     }
 
+    /// Evaluates the first 'when' expression of a CASE whose 'else' expression reuses its operand.
+    ///
+    /// The operand, which is the 'else' expression, is evaluated for all rows of `batch`. Then,
+    /// the first 'when' expression is evaluated with a [`SharedOperand`] holding the result in
+    /// place of the operand. The batch is evaluated as is, so the value is not visible to any
+    /// other expression. A scalar operand stays a scalar.
+    ///
+    /// Returns the value of the first 'when' expression and the value of the operand.
+    fn evaluate_first_when_shared(
+        &self,
+        batch: &RecordBatch,
+        else_reuse: &ElseReuse,
+    ) -> Result<(ColumnarValue, ColumnarValue)> {
+        let (Some(operand), Some((first_when, _))) =
+            (&self.else_expr, self.when_then_expr.first())
+        else {
+            return internal_err!(
+                "Reusing a WHEN operand requires an ELSE expression and a WHEN expression"
+            );
+        };
+        let operand_value = operand.evaluate(batch)?;
+
+        let placeholder: Arc<dyn PhysicalExpr> = Arc::new(SharedOperand::new(
+            operand_value.clone(),
+            operand.return_field(batch.schema_ref())?,
+        ));
+        let first_when =
+            replace_at_path(first_when, &else_reuse.operand_path, &placeholder)?;
+
+        let when_value = first_when.evaluate(batch)?;
+        Ok((when_value, operand_value))
+    }
+
     /// See [CaseExpr::expr_or_expr].
+    ///
+    /// If `else_values` is set, it holds the value of the 'else' expression for all rows of
+    /// `batch` and the 'else' expression is not evaluated again.
     fn expr_or_expr(
         &self,
         batch: &RecordBatch,
         when_value: &BooleanArray,
+        else_values: Option<ColumnarValue>,
     ) -> Result<ColumnarValue> {
         let when_value = match when_value.null_count() {
             0 => Cow::Borrowed(when_value),
@@ -1345,15 +1706,29 @@ impl CaseBody {
             Some(else_expr) => {
                 let else_selection = not(&when_value)?;
                 let else_filter = create_filter(&else_selection, optimize_filter);
-                let else_batch = filter_record_batch(batch, &else_filter)?;
 
-                // keep `else_expr`'s data type and return type consistent
                 let return_type = self.data_type(&batch.schema())?;
-                let else_expr =
-                    try_cast(Arc::clone(else_expr), &batch.schema(), return_type.clone())
+                let else_value = match else_values {
+                    // Only the values need to be filtered, there is no need to
+                    // filter the input batch.
+                    Some(values) => cast_reused_else_values(
+                        filter_columnar_value(values, &else_filter)?,
+                        &return_type,
+                    )?,
+                    None => {
+                        let else_batch = filter_record_batch(batch, &else_filter)?;
+
+                        // keep `else_expr`'s data type and return type consistent
+                        let else_expr = try_cast(
+                            Arc::clone(else_expr),
+                            &batch.schema(),
+                            return_type.clone(),
+                        )
                         .unwrap_or_else(|_| Arc::clone(else_expr));
 
-                let else_value = else_expr.evaluate(&else_batch)?;
+                        else_expr.evaluate(&else_batch)?
+                    }
+                };
 
                 Ok(ColumnarValue::Array(match (then_value, else_value) {
                     (ColumnarValue::Array(t), ColumnarValue::Array(e)) => {
@@ -1500,8 +1875,17 @@ impl CaseExpr {
         batch: &RecordBatch,
         projected: &ProjectedCaseBody,
     ) -> Result<ColumnarValue> {
-        // evaluate when condition on batch
-        let when_value = self.body.when_then_expr[0].0.evaluate(batch)?;
+        // Evaluate when condition on batch. If the else expression reuses the operand of the
+        // when condition, the operand is evaluated here, once, and its values are kept in
+        // `else_values`.
+        let (when_value, else_values) = match &self.body.else_reuse {
+            Some(else_reuse) => {
+                let (when_value, operand_values) =
+                    self.body.evaluate_first_when_shared(batch, else_reuse)?;
+                (when_value, Some(operand_values))
+            }
+            None => (self.body.when_then_expr[0].0.evaluate(batch)?, None),
+        };
         // `num_rows == 1` is intentional to avoid expanding scalars.
         // If the `when_value` is effectively a scalar, the 'all true' and 'all false' checks
         // below will avoid incorrectly using the scalar as a merge/zip mask.
@@ -1518,8 +1902,10 @@ impl CaseExpr {
             self.body.when_then_expr[0].1.evaluate(batch)
         } else if !when_value.has_true() {
             // All input rows are false/null, just call the 'else' expression
-            match &self.body.else_expr {
-                Some(else_expr) if !is_null_literal(else_expr) => {
+            // (or, if its value is known already, return it)
+            match (&self.body.else_expr, else_values) {
+                (Some(_), Some(else_values)) => Ok(else_values),
+                (Some(else_expr), None) if !is_null_literal(else_expr) => {
                     else_expr.evaluate(batch)
                 }
                 _ => {
@@ -1532,10 +1918,12 @@ impl CaseExpr {
         } else if let Some(projected_batch) = projected.project_batch(batch)? {
             // The case expressions do not use all the columns of the input batch.
             // Project first to reduce time spent filtering.
-            projected.body.expr_or_expr(&projected_batch, when_value)
+            projected
+                .body
+                .expr_or_expr(&projected_batch, when_value, else_values)
         } else {
             // All columns are used in the case expressions, so there is no need to project.
-            self.body.expr_or_expr(batch, when_value)
+            self.body.expr_or_expr(batch, when_value, else_values)
         }
     }
 
@@ -1655,11 +2043,29 @@ impl PhysicalExpr for CaseExpr {
                     ),
                     (false, false) => (None, &children[0..children.len()], None),
                 };
-            Ok(Arc::new(CaseExpr::try_new(
+            let mut case = CaseExpr::try_new(
                 expr.cloned(),
                 when_then_expr.iter().cloned().tuples().collect(),
                 else_expr.cloned(),
-            )?))
+            )?;
+            // Keep sharing the operand only if the first WHEN is unchanged and the ELSE still
+            // matches the operand. A rewritten first WHEN can evaluate the operand at a different
+            // position or only conditionally, e.g. `TRUE = p` rewritten to `TRUE OR p` keeps `p`
+            // at a valid path but no longer evaluates it for every row, which sharing relies on.
+            // Not sharing does not change the result of the expression, only how often the
+            // operand is evaluated.
+            if let Some(else_reuse) = &self.body.else_reuse
+                && let (Some((old_when, _)), Some((new_when, _))) = (
+                    self.body.when_then_expr.first(),
+                    case.body.when_then_expr.first(),
+                )
+                && old_when == new_when
+                && let Ok(else_reuse) =
+                    ElseReuse::try_new(&case.body, &else_reuse.operand_path)
+            {
+                case.set_else_reuse(else_reuse);
+            }
+            Ok(Arc::new(case))
         }
     }
 
@@ -1706,6 +2112,9 @@ impl PhysicalExpr for CaseExpr {
             expr,
             when_then_expr,
             else_expr,
+            // Not part of the serialized form, so a decoded expression evaluates its
+            // ELSE separately.
+            else_reuse: _,
         } = body;
 
         Ok(Some(protobuf::PhysicalExprNode {
@@ -1881,6 +2290,7 @@ mod tests {
     use datafusion_expr::type_coercion::binary::type_union_coercion;
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use half::f16;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use std::assert_matches;
 
@@ -2918,6 +3328,7 @@ mod tests {
                 (binary(s_a, Operator::Eq, lit(0i32), &schema)?, arr),
             ],
             else_expr: None,
+            else_reuse: None,
         };
 
         let projected = body.project(&schema)?;
@@ -3595,6 +4006,966 @@ mod tests {
             .try_fold(else_type, |left_type, right_type| {
                 type_union_coercion(&left_type, right_type)
             })
+    }
+
+    /// Wraps an expression and records how often, and for how many rows, it is evaluated.
+    #[derive(Debug)]
+    struct CountingExpr {
+        inner: Arc<dyn PhysicalExpr>,
+        calls: Arc<AtomicUsize>,
+        rows: Arc<AtomicUsize>,
+    }
+
+    impl Hash for CountingExpr {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.inner.hash(state);
+        }
+    }
+
+    impl PartialEq for CountingExpr {
+        fn eq(&self, other: &Self) -> bool {
+            self.inner.eq(&other.inner) && Arc::ptr_eq(&self.calls, &other.calls)
+        }
+    }
+
+    impl Eq for CountingExpr {}
+
+    impl std::fmt::Display for CountingExpr {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "counting({})", self.inner)
+        }
+    }
+
+    impl PhysicalExpr for CountingExpr {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.inner.data_type(input_schema)
+        }
+
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.inner.nullable(input_schema)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.rows.fetch_add(batch.num_rows(), Ordering::SeqCst);
+            self.inner.evaluate(batch)
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Self {
+                inner: Arc::clone(&children[0]),
+                calls: Arc::clone(&self.calls),
+                rows: Arc::clone(&self.rows),
+            }))
+        }
+
+        fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self, f)
+        }
+    }
+
+    /// Creates [`CountingExpr`]s that share their counters.
+    struct Probe {
+        calls: Arc<AtomicUsize>,
+        rows: Arc<AtomicUsize>,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                rows: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn wrap(&self, inner: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+            Arc::new(CountingExpr {
+                inner,
+                calls: Arc::clone(&self.calls),
+                rows: Arc::clone(&self.rows),
+            })
+        }
+
+        /// The number of evaluations and the total number of rows they were evaluated for.
+        fn evaluations(&self) -> (usize, usize) {
+            (
+                self.calls.load(Ordering::SeqCst),
+                self.rows.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    fn evaluate_to_array(expr: &CaseExpr, batch: &RecordBatch) -> Result<ArrayRef> {
+        expr.evaluate(batch)?.into_array(batch.num_rows())
+    }
+
+    fn string_array(values: Vec<Option<&str>>) -> ArrayRef {
+        Arc::new(StringArray::from(values))
+    }
+
+    #[test]
+    fn else_reuses_first_when_operand() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f(a) = 'foo' THEN 'x' ELSE f(a) END
+        let build = |probe: &Probe| -> Result<CaseExpr> {
+            let operand = probe.wrap(col("a", &schema)?);
+            let when = binary(Arc::clone(&operand), Operator::Eq, lit("foo"), &schema)?;
+            CaseExpr::try_new(None, vec![(when, lit("x"))], Some(operand))
+        };
+        let expected = string_array(vec![Some("x"), Some("baz"), None, Some("bar")]);
+
+        // Without reuse `f(a)` is evaluated for all 4 rows by the WHEN, and again for the 3 rows
+        // that do not match.
+        let probe = Probe::new();
+        let plain = build(&probe)?;
+        assert_eq!(
+            evaluate_to_array(&plain, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (2, 7));
+        assert_eq!(plain.else_reusing_first_when_operand(), None);
+
+        let probe = Probe::new();
+        let reusing = build(&probe)?.with_else_reusing_first_when_operand(&[0])?;
+        assert!(matches!(
+            reusing.eval_method,
+            EvalMethod::ExpressionOrExpression(_)
+        ));
+        assert_eq!(reusing.else_reusing_first_when_operand(), Some(&[0][..]));
+        assert_eq!(
+            evaluate_to_array(&reusing, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuses_first_when_operand_with_multiple_whens() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f(a) = 'foo' THEN 'x' WHEN b = 2 THEN 'y' ELSE f(a) END
+        let build = |probe: &Probe| -> Result<CaseExpr> {
+            let operand = probe.wrap(col("a", &schema)?);
+            let when1 = binary(Arc::clone(&operand), Operator::Eq, lit("foo"), &schema)?;
+            let when2 = binary(col("b", &schema)?, Operator::Eq, lit(2i32), &schema)?;
+            CaseExpr::try_new(
+                None,
+                vec![(when1, lit("x")), (when2, lit("y"))],
+                Some(operand),
+            )
+        };
+        let expected = string_array(vec![Some("x"), Some("y"), None, Some("bar")]);
+
+        // Without reuse, `f(a)` is evaluated for all 4 rows by the first WHEN and again for the
+        // 2 rows that are left after the second WHEN.
+        let probe = Probe::new();
+        let plain = build(&probe)?;
+        assert_eq!(
+            evaluate_to_array(&plain, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (2, 6));
+
+        let probe = Probe::new();
+        let reusing = build(&probe)?.with_else_reusing_first_when_operand(&[0])?;
+        // The CASE only uses columns `a` and `b` of the batch, so this evaluates a projected body.
+        match &reusing.eval_method {
+            EvalMethod::NoExpression(lazy) => {
+                let projected = lazy.project(&reusing.body, &batch.schema())?;
+                assert!(projected.supports_projection);
+                assert_eq!(projected.projection, vec![0, 1]);
+                assert!(projected.body.else_reuse.is_some());
+            }
+            method => panic!("expected NoExpression, got {method:?}"),
+        }
+        assert_eq!(
+            evaluate_to_array(&reusing, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_without_projection() -> Result<()> {
+        // All columns of the batch are used by the CASE expression, so it is evaluated as is.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(9), None, Some(7)])),
+                Arc::new(Int32Array::from(vec![Some(5), Some(6), Some(7), Some(8)])),
+            ],
+        )?;
+
+        let probe = Probe::new();
+        // CASE WHEN f(a) > 6 THEN b ELSE f(a) END
+        let operand = probe.wrap(col("a", &schema)?);
+        let when = binary(Arc::clone(&operand), Operator::Gt, lit(6i32), &schema)?;
+        let expr =
+            CaseExpr::try_new(None, vec![(when, col("b", &schema)?)], Some(operand))?
+                .with_else_reusing_first_when_operand(&[0])?;
+
+        let expected =
+            Arc::new(Int32Array::from(vec![Some(1), Some(6), None, Some(8)])) as ArrayRef;
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_when_all_rows_match_the_when() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f(c) > 0 THEN 100 ELSE f(c) END
+        let probe = Probe::new();
+        let operand = probe.wrap(col("c", &schema)?);
+        let when = binary(Arc::clone(&operand), Operator::Gt, lit(0i32), &schema)?;
+        let expr = CaseExpr::try_new(None, vec![(when, lit(100i32))], Some(operand))?
+            .with_else_reusing_first_when_operand(&[0])?;
+
+        let expected = Arc::new(Int32Array::from(vec![100; 4])) as ArrayRef;
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_when_no_row_matches_the_when() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f(a) = 'zzz' THEN 'x' ELSE f(a) END
+        let probe = Probe::new();
+        let operand = probe.wrap(col("a", &schema)?);
+        let when = binary(Arc::clone(&operand), Operator::Eq, lit("zzz"), &schema)?;
+        let expr = CaseExpr::try_new(None, vec![(when, lit("x"))], Some(operand))?
+            .with_else_reusing_first_when_operand(&[0])?;
+
+        let expected = string_array(vec![Some("foo"), Some("baz"), None, Some("bar")]);
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_when_operand_is_scalar() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f('x') = 'foo' THEN 'y' ELSE f('x') END, where `f` returns a scalar
+        let probe = Probe::new();
+        let operand = probe.wrap(lit("x"));
+        let when = binary(Arc::clone(&operand), Operator::Eq, lit("foo"), &schema)?;
+        let expr = CaseExpr::try_new(None, vec![(when, lit("y"))], Some(operand))?
+            .with_else_reusing_first_when_operand(&[0])?;
+
+        let expected = string_array(vec![Some("x"); 4]);
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_with_nested_operand_path() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f(a) = 'foo' THEN 'x' ELSE a END
+        // The ELSE is the input of `f`, which is the first child of the first child of the WHEN.
+        let probe = Probe::new();
+        let a = col("a", &schema)?;
+        let when = binary(
+            probe.wrap(Arc::clone(&a)),
+            Operator::Eq,
+            lit("foo"),
+            &schema,
+        )?;
+        let expr = CaseExpr::try_new(None, vec![(when, lit("x"))], Some(a))?
+            .with_else_reusing_first_when_operand(&[0, 0])?;
+        assert_eq!(expr.else_reusing_first_when_operand(), Some(&[0, 0][..]));
+
+        let expected = string_array(vec![Some("x"), Some("baz"), None, Some("bar")]);
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        // `f` still sees each row once, now with the shared operand as its input
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_with_empty_operand_path() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN b > 2 THEN false ELSE b > 2 END
+        let probe = Probe::new();
+        let predicate = probe.wrap(binary(
+            col("b", &schema)?,
+            Operator::Gt,
+            lit(2i32),
+            &schema,
+        )?);
+        let build = |reuse: bool| -> Result<CaseExpr> {
+            let expr = CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&predicate), lit(false))],
+                Some(Arc::clone(&predicate)),
+            )?;
+            if reuse {
+                expr.with_else_reusing_first_when_operand(&[])
+            } else {
+                Ok(expr)
+            }
+        };
+
+        let expected = evaluate_to_array(&build(false)?, &batch)?;
+        assert_eq!(probe.evaluations(), (2, 6));
+
+        let probe_calls_before = probe.evaluations();
+        assert_eq!(
+            evaluate_to_array(&build(true)?, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        let (calls, rows) = probe.evaluations();
+        assert_eq!(
+            (calls - probe_calls_before.0, rows - probe_calls_before.1),
+            (1, 4)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_casts_to_the_return_type() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // The type of the CASE is Int64, but f(b) is Int32.
+        let build = |when_thens: Vec<(Arc<dyn PhysicalExpr>, i64)>,
+                     operand: Arc<dyn PhysicalExpr>|
+         -> Result<CaseExpr> {
+            let when_thens = when_thens
+                .into_iter()
+                .map(|(when, then)| (when, lit(then)))
+                .collect();
+            CaseExpr::try_new(None, when_thens, Some(operand))?
+                .with_else_reusing_first_when_operand(&[0])
+        };
+        let expected_single = Arc::new(Int64Array::from(vec![100, 2, 3, 4])) as ArrayRef;
+        let expected_multiple =
+            Arc::new(Int64Array::from(vec![100, 200, 3, 4])) as ArrayRef;
+
+        // CASE WHEN f(b) = 1 THEN 100 ELSE f(b) END
+        let probe = Probe::new();
+        let operand = probe.wrap(col("b", &schema)?);
+        let when = binary(Arc::clone(&operand), Operator::Eq, lit(1i32), &schema)?;
+        let expr = build(vec![(when, 100)], operand)?;
+        assert!(matches!(
+            expr.eval_method,
+            EvalMethod::ExpressionOrExpression(_)
+        ));
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected_single.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+
+        // CASE WHEN f(b) = 1 THEN 100 WHEN b = 2 THEN 200 ELSE f(b) END
+        let probe = Probe::new();
+        let operand = probe.wrap(col("b", &schema)?);
+        let when1 = binary(Arc::clone(&operand), Operator::Eq, lit(1i32), &schema)?;
+        let when2 = binary(col("b", &schema)?, Operator::Eq, lit(2i32), &schema)?;
+        let expr = build(vec![(when1, 100), (when2, 200)], operand)?;
+        assert!(matches!(expr.eval_method, EvalMethod::NoExpression(_)));
+        assert_eq!(
+            evaluate_to_array(&expr, &batch)?.as_ref(),
+            expected_multiple.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_matches_plain_evaluation() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true),
+        ]));
+        // A small xorshift generator keeps the inputs reproducible.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut random_column = |num_rows: usize, null_percentage: u64| -> ArrayRef {
+            let values = (0..num_rows).map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 100 >= null_percentage).then_some(((state >> 8) % 10) as i32)
+            });
+            Arc::new(values.collect::<Int32Array>())
+        };
+
+        // CASE WHEN f(a) > 6 THEN 1 [WHEN b > 5 THEN 2] ELSE f(a) END
+        let build = |probe: &Probe, second_when: bool, reuse: bool| -> Result<CaseExpr> {
+            let operand = probe.wrap(col("a", &schema)?);
+            let mut when_thens = vec![(
+                binary(Arc::clone(&operand), Operator::Gt, lit(6i32), &schema)?,
+                lit(1i32),
+            )];
+            if second_when {
+                when_thens.push((
+                    binary(col("b", &schema)?, Operator::Gt, lit(5i32), &schema)?,
+                    lit(2i32),
+                ));
+            }
+            let expr = CaseExpr::try_new(None, when_thens, Some(operand))?;
+            if reuse {
+                expr.with_else_reusing_first_when_operand(&[0])
+            } else {
+                Ok(expr)
+            }
+        };
+
+        for num_rows in [0, 1, 2, 7, 64, 1000] {
+            for null_percentage in [0, 10, 50, 100] {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        random_column(num_rows, null_percentage),
+                        random_column(num_rows, null_percentage),
+                        random_column(num_rows, null_percentage),
+                    ],
+                )?;
+                for second_when in [false, true] {
+                    let plain = build(&Probe::new(), second_when, false)?;
+                    let probe = Probe::new();
+                    let reusing = build(&probe, second_when, true)?;
+                    assert_eq!(
+                        evaluate_to_array(&reusing, &batch)?.as_ref(),
+                        evaluate_to_array(&plain, &batch)?.as_ref(),
+                        "rows: {num_rows}, nulls: {null_percentage}%, second WHEN: {second_when}",
+                    );
+                    assert_eq!(probe.evaluations(), (1, num_rows));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_requires_equal_else_and_operand() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+        let b = col("b", &schema)?;
+
+        // CASE WHEN a = 'foo' THEN 1 ELSE b END
+        let when = binary(Arc::clone(&a), Operator::Eq, lit("foo"), &schema)?;
+        let expr =
+            CaseExpr::try_new(None, vec![(when, lit(1i32))], Some(Arc::clone(&b)))?;
+        let err = expr.with_else_reusing_first_when_operand(&[0]).unwrap_err();
+        assert!(
+            err.to_string().contains("is not the same expression"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_requires_valid_path() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+
+        // CASE WHEN a = 'foo' THEN 'x' ELSE a END
+        let when = binary(Arc::clone(&a), Operator::Eq, lit("foo"), &schema)?;
+        let build = || {
+            CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&when), lit("x"))],
+                Some(Arc::clone(&a)),
+            )
+        };
+
+        let paths: [&[usize]; 3] = [&[2], &[0, 0], &[0, 0, 0]];
+        for path in paths {
+            let err = build()?
+                .with_else_reusing_first_when_operand(path)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("does not lead to a sub-expression"),
+                "{path:?}: {err}"
+            );
+        }
+        // The other child is a literal and not equal to the ELSE
+        let err = build()?
+            .with_else_reusing_first_when_operand(&[1])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is not the same expression"),
+            "{err}"
+        );
+        // While the first child is accepted
+        build()?.with_else_reusing_first_when_operand(&[0])?;
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_requires_else_and_no_base_expression() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+
+        // CASE WHEN a = 'foo' THEN 'x' END
+        let when = binary(Arc::clone(&a), Operator::Eq, lit("foo"), &schema)?;
+        let expr = CaseExpr::try_new(None, vec![(when, lit("x"))], None)?;
+        let err = expr.with_else_reusing_first_when_operand(&[0]).unwrap_err();
+        assert!(err.to_string().contains("has an ELSE"), "{err}");
+
+        // CASE a WHEN 'foo' THEN 'x' ELSE a END
+        let expr = CaseExpr::try_new(
+            Some(Arc::clone(&a)),
+            vec![(lit("foo"), lit("x"))],
+            Some(Arc::clone(&a)),
+        )?;
+        let err = expr.with_else_reusing_first_when_operand(&[]).unwrap_err();
+        assert!(
+            err.to_string().contains("without a base expression"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_rejects_volatile_operand() -> Result<()> {
+        let batch = case_test_batch1()?;
+        let schema = batch.schema();
+
+        // CASE WHEN random() > 0.5 THEN 1.0 ELSE random() END
+        let random: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            datafusion_functions::math::random(),
+            vec![],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let when = binary(Arc::clone(&random), Operator::Gt, lit(0.5f64), &schema)?;
+        let expr = CaseExpr::try_new(None, vec![(when, lit(1.0f64))], Some(random))?;
+
+        let err = expr.with_else_reusing_first_when_operand(&[0]).unwrap_err();
+        assert!(err.to_string().contains("is volatile"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_is_part_of_equality() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+
+        let when = binary(Arc::clone(&a), Operator::Eq, lit("foo"), &schema)?;
+        let build = || {
+            CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&when), lit("x"))],
+                Some(Arc::clone(&a)),
+            )
+        };
+        let reusing = build()?.with_else_reusing_first_when_operand(&[0])?;
+
+        assert_eq!(build()?, build()?);
+        assert_eq!(
+            reusing,
+            build()?.with_else_reusing_first_when_operand(&[0])?
+        );
+        assert_ne!(reusing, build()?);
+        Ok(())
+    }
+
+    /// Leaf expression that evaluates to the last column of the batch it is evaluated for.
+    #[derive(Debug, Hash, PartialEq, Eq)]
+    struct LastColumn;
+
+    impl std::fmt::Display for LastColumn {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "last_column")
+        }
+    }
+
+    impl PhysicalExpr for LastColumn {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            match input_schema.fields().last() {
+                Some(field) => Ok(field.data_type().clone()),
+                None => internal_err!("schema has no columns"),
+            }
+        }
+
+        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            match batch.columns().last() {
+                Some(column) => Ok(ColumnarValue::Array(Arc::clone(column))),
+                None => internal_err!("batch has no columns"),
+            }
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self, f)
+        }
+    }
+
+    #[test]
+    fn else_reuse_keeps_scalar_operand_scalar() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None),
+                true,
+            ),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let nanos_per_day = 86_400_000_000_000i64;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(0),
+                    None,
+                    Some(nanos_per_day + 5),
+                    None,
+                ])),
+                string_array(vec![Some("a"), Some("b"), Some("c"), Some("d")]),
+            ],
+        )?;
+
+        // CASE WHEN date_trunc('day', ts) IS NULL THEN s ELSE 'day' END
+        // The ELSE is the granularity of `date_trunc`, which has to be a scalar.
+        let day = lit("day");
+        let date_trunc: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            datafusion_functions::datetime::date_trunc(),
+            vec![Arc::clone(&day), col("ts", &schema)?],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let when = expressions::is_null(date_trunc)?;
+
+        let expected = string_array(vec![Some("day"), Some("b"), Some("day"), Some("d")]);
+        for second_when in [false, true] {
+            let mut when_thens = vec![(Arc::clone(&when), col("s", &schema)?)];
+            if second_when {
+                when_thens.push((
+                    binary(col("s", &schema)?, Operator::Eq, lit("zzz"), &schema)?,
+                    lit("zzz"),
+                ));
+            }
+            let expr = CaseExpr::try_new(None, when_thens, Some(Arc::clone(&day)))?
+                .with_else_reusing_first_when_operand(&[0, 0])?;
+
+            assert_eq!(
+                evaluate_to_array(&expr, &batch)?.as_ref(),
+                expected.as_ref(),
+                "second WHEN: {second_when}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_is_not_visible_to_other_expressions() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(1), Some(2)])),
+                Arc::new(Int32Array::from(vec![Some(2), Some(1), Some(5)])),
+            ],
+        )?;
+
+        // CASE WHEN a = last_column THEN 99 ELSE a END, where `last_column` is `b`
+        // Sharing the value of `a` must not change what `last_column` evaluates to.
+        let a = col("a", &schema)?;
+        let when = binary(Arc::clone(&a), Operator::Eq, Arc::new(LastColumn), &schema)?;
+        let build = || {
+            CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&when), lit(99i32))],
+                Some(Arc::clone(&a)),
+            )
+        };
+
+        let expected = Arc::new(Int32Array::from(vec![1, 99, 2])) as ArrayRef;
+        assert_eq!(
+            evaluate_to_array(&build()?, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        let reusing = build()?.with_else_reusing_first_when_operand(&[0])?;
+        assert_eq!(
+            evaluate_to_array(&reusing, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_is_dropped_when_first_when_changes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![string_array(vec![Some("bad")])],
+        )?;
+
+        // p fails for 'bad': CAST(s AS INT) > 0
+        let p = binary(
+            cast(col("s", &schema)?, &schema, DataType::Int32)?,
+            Operator::Gt,
+            lit(0i32),
+            &schema,
+        )?;
+        let q = is_not_null(col("s", &schema)?)?;
+
+        // CASE WHEN q = p THEN false ELSE p END, which shares `p` (child 1 of the WHEN)
+        let when = binary(Arc::clone(&q), Operator::Eq, Arc::clone(&p), &schema)?;
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(None, vec![(when, lit(false))], Some(Arc::clone(&p)))?
+                .with_else_reusing_first_when_operand(&[1])?,
+        );
+
+        // Rewrite the first WHEN to `q OR p`. `p` is still child 1 and still equal to the ELSE,
+        // but it is no longer evaluated for every row: `q` is true for all rows so `p` is
+        // skipped. Sharing it would evaluate `p` eagerly and fail.
+        let rewritten_when = binary(q, Operator::Or, Arc::clone(&p), &schema)?;
+        let mut children = expr
+            .children()
+            .into_iter()
+            .map(Arc::clone)
+            .collect::<Vec<_>>();
+        children[0] = rewritten_when;
+        let rebuilt = Arc::clone(&expr).with_new_children(children)?;
+        let rebuilt = rebuilt.downcast_ref::<CaseExpr>().unwrap();
+
+        assert_eq!(rebuilt.else_reusing_first_when_operand(), None);
+        let expected = Arc::new(BooleanArray::from(vec![false])) as ArrayRef;
+        assert_eq!(
+            evaluate_to_array(rebuilt, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        Ok(())
+    }
+
+    /// Projection replaces sub-expressions such as `get_field` by columns, so a path through one
+    /// of them does not resolve in the projected body. That must not make evaluation fail.
+    #[test]
+    fn else_reuse_with_path_through_precomputed_expression() -> Result<()> {
+        let s_array = StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Utf8, true)),
+            string_array(vec![Some("x"), None, Some("y"), None]),
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", s_array.data_type().clone(), true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(s_array),
+                string_array(vec![Some("t0"), Some("t1"), Some("t2"), Some("t3")]),
+                Arc::new(Int32Array::from(vec![1, 10, 1, 10])),
+            ],
+        )?;
+
+        // CASE WHEN s['a'] IS NULL THEN t WHEN b > 5 THEN t ELSE 'a' END
+        // The ELSE is the field name, the second child of `get_field`, which is the first
+        // child of the first WHEN.
+        let name = lit("a");
+        let s_a = get_field_expr(col("s", &schema)?, "a", &schema)?;
+        let build = || {
+            CaseExpr::try_new(
+                None,
+                vec![
+                    (expressions::is_null(Arc::clone(&s_a))?, col("t", &schema)?),
+                    (
+                        binary(col("b", &schema)?, Operator::Gt, lit(5i32), &schema)?,
+                        col("t", &schema)?,
+                    ),
+                ],
+                Some(Arc::clone(&name)),
+            )
+        };
+        let expected = string_array(vec![Some("a"), Some("t1"), Some("a"), Some("t3")]);
+
+        let plain = build()?;
+        assert_eq!(
+            evaluate_to_array(&plain, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+
+        let reusing = build()?.with_else_reusing_first_when_operand(&[0, 1])?;
+        assert_eq!(reusing.else_reusing_first_when_operand(), Some(&[0, 1][..]));
+        assert_eq!(
+            evaluate_to_array(&reusing, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+
+        // `s['a']` is precomputed, so the path does not exist in the projected body and the
+        // operand is not shared there
+        match &reusing.eval_method {
+            EvalMethod::NoExpression(lazy) => {
+                let projected = lazy.project(&reusing.body, &schema)?;
+                assert!(projected.supports_projection);
+                assert!(!projected.precomputed.is_empty());
+                assert!(projected.body.else_reuse.is_none());
+            }
+            method => panic!("expected NoExpression, got {method:?}"),
+        }
+        Ok(())
+    }
+
+    /// A parent expression that reads the field of its argument, e.g. its metadata, must see
+    /// the field of the operand and not that of the placeholder.
+    #[test]
+    fn else_reuse_preserves_the_field_of_the_operand() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true).with_metadata(
+                std::collections::HashMap::from([("k".to_string(), "v".to_string())]),
+            ),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+            ],
+        )?;
+
+        // CASE WHEN arrow_metadata(a, 'k') = 'v' THEN b + 100 ELSE a END
+        let a = col("a", &schema)?;
+        let arrow_metadata: Arc<dyn PhysicalExpr> =
+            Arc::new(ScalarFunctionExpr::try_new(
+                datafusion_functions::core::arrow_metadata(),
+                vec![Arc::clone(&a), lit("k")],
+                &schema,
+                Arc::new(ConfigOptions::default()),
+            )?);
+        let when = binary(arrow_metadata, Operator::Eq, lit("v"), &schema)?;
+        let then = binary(col("b", &schema)?, Operator::Plus, lit(100i32), &schema)?;
+
+        let expected = Arc::new(Int32Array::from(vec![110, 120, 130])) as ArrayRef;
+        for second_when in [false, true] {
+            let mut when_thens = vec![(Arc::clone(&when), Arc::clone(&then))];
+            if second_when {
+                when_thens.push((
+                    binary(col("b", &schema)?, Operator::Gt, lit(1000i32), &schema)?,
+                    lit(0i32),
+                ));
+            }
+            let plain = CaseExpr::try_new(None, when_thens, Some(Arc::clone(&a)))?;
+            assert_eq!(
+                evaluate_to_array(&plain, &batch)?.as_ref(),
+                expected.as_ref(),
+                "plain, second WHEN: {second_when}"
+            );
+
+            let reusing = plain.with_else_reusing_first_when_operand(&[0, 0])?;
+            assert_eq!(
+                evaluate_to_array(&reusing, &batch)?.as_ref(),
+                expected.as_ref(),
+                "reusing, second WHEN: {second_when}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn else_reuse_survives_with_new_children() -> Result<()> {
+        let batch = case_test_batch_with_extra_columns()?;
+        let schema = batch.schema();
+
+        // CASE WHEN f(a) = 'foo' THEN 'x' ELSE f(a) END
+        let probe = Probe::new();
+        let operand = probe.wrap(col("a", &schema)?);
+        let when = binary(Arc::clone(&operand), Operator::Eq, lit("foo"), &schema)?;
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(None, vec![(when, lit("x"))], Some(operand))?
+                .with_else_reusing_first_when_operand(&[0])?,
+        );
+        let expected = string_array(vec![Some("x"), Some("baz"), None, Some("bar")]);
+
+        // Rebuilding with children that still satisfy the requirement keeps the option
+        let children = expr.children().into_iter().map(Arc::clone).collect();
+        let rebuilt = Arc::clone(&expr).with_new_children(children)?;
+        let rebuilt_case = rebuilt.downcast_ref::<CaseExpr>().unwrap();
+        assert_eq!(
+            rebuilt_case.else_reusing_first_when_operand(),
+            Some(&[0][..])
+        );
+        assert_eq!(
+            evaluate_to_array(rebuilt_case, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        assert_eq!(probe.evaluations(), (1, 4));
+
+        // Children that no longer satisfy the requirement drop the option, but still evaluate
+        let mut children = expr
+            .children()
+            .into_iter()
+            .map(Arc::clone)
+            .collect::<Vec<_>>();
+        let else_index = children.len() - 1;
+        children[else_index] = col("a", &schema)?;
+        let rebuilt = Arc::clone(&expr).with_new_children(children)?;
+        let rebuilt_case = rebuilt.downcast_ref::<CaseExpr>().unwrap();
+        assert_eq!(rebuilt_case.else_reusing_first_when_operand(), None);
+        assert_eq!(
+            evaluate_to_array(rebuilt_case, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+        Ok(())
     }
 
     #[test]
