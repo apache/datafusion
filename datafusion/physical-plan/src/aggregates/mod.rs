@@ -207,6 +207,7 @@ mod hash_stream;
 mod optimizations;
 pub mod order;
 mod partial_reduce_stream;
+mod reservation;
 mod single_stream;
 mod skip_partial;
 mod spill;
