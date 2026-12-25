@@ -668,4 +668,93 @@ mod tests {
         collect_under_limit(&plan, 64 * 1024).await?;
         Ok(())
     }
+
+    /// Reproduces the clustered partial aggregation memory-pressure case for
+    /// `MinMaxBytesAccumulator`: 8,192 distinct sorted keys with one-byte `Utf8`
+    /// values, followed by a second batch repeating the boundary key (updating
+    /// the surviving group) and adding one more key under a 64 KiB memory pool.
+    #[tokio::test]
+    async fn completed_groups_release_min_max_bytes_scratch() -> Result<()> {
+        use arrow::array::StringArray;
+        use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..8192)),
+                Arc::new(StringArray::from(vec!["m"; 8192])),
+            ],
+        )?;
+        // Repeat the boundary key 8191 with both a smaller ("a") and larger ("z")
+        // value so the surviving group is updated for both MIN and MAX, then add
+        // key 8192.
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![8191, 8191, 8192])),
+                Arc::new(StringArray::from(vec!["a", "z", "k"])),
+            ],
+        )?;
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("k", &schema)?)])
+                .unwrap();
+        let input =
+            TestMemoryExec::try_new(&[vec![batch1, batch2]], Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![ordering])?;
+        let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+
+        for (udaf, expected_boundary) in [(min_udaf(), "a"), (max_udaf(), "z")] {
+            let plan = AggregateExec::try_new(
+                AggregateMode::Partial,
+                PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]),
+                vec![Arc::new(
+                    AggregateExprBuilder::new(
+                        Arc::clone(&udaf),
+                        vec![col("v", &schema)?],
+                    )
+                    .schema(Arc::clone(&schema))
+                    .alias(udaf.name())
+                    .build()?,
+                )],
+                vec![None],
+                Arc::clone(&input) as _,
+                Arc::clone(&schema),
+            )?;
+            assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
+            assert_output_unchanged_under_limit(&plan, 64 * 1024).await?;
+
+            let batches = collect_under_limit(&plan, 64 * 1024).await?;
+            let emitted: Vec<(i64, String)> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let keys = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let vals = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..batch.num_rows())
+                        .map(move |i| (keys.value(i), vals.value(i).to_string()))
+                })
+                .collect();
+            assert_eq!(emitted.len(), 8193);
+            assert!(
+                emitted[..8191]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (k, v))| { *k == i as i64 && v == "m" })
+            );
+            assert_eq!(emitted[8191], (8191, expected_boundary.to_string()));
+            assert_eq!(emitted[8192], (8192, "k".to_string()));
+        }
+        Ok(())
+    }
 }
