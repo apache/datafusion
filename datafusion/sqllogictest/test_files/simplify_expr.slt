@@ -76,6 +76,40 @@ query T
 select b from t where b !~ '.*'
 ----
 
+# ILIKE ignores case in the whole pattern, so a pattern that turns this off for
+# a part, like `(?-i:foo)`, is not rewritten
+query TT
+explain select b from t where b ~* '(?-i:foo)'
+----
+logical_plan
+01)Filter: t.b ~* Utf8View("(?-i:foo)")
+02)--TableScan: t projection=[b]
+physical_plan
+01)FilterExec: b@0 ~* (?-i:foo)
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+explain select b from t where b ~* '(?:foo)'
+----
+logical_plan
+01)Filter: t.b ILIKE Utf8View("%foo%")
+02)--TableScan: t projection=[b]
+physical_plan
+01)FilterExec: b@0 ILIKE %foo%
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TBBBB
+select s,
+  s ~* '(?-i:foo)',
+  s !~* '(?-i:foo)',
+  s ~* '(?-i)foo',
+  s ~* '(?-i:foo)bar'
+from (values ('foobar'), ('fooBAR'), ('FOObar')) v(s) order by s;
+----
+FOObar false true false false
+fooBAR true false true true
+foobar true false true true
+
 query TT
 explain select * from t where a = a;
 ----

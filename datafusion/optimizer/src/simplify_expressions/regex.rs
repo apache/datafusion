@@ -5,6 +5,7 @@
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Result, ScalarValue, plan_err};
 use datafusion_expr::{BinaryExpr, Expr, Like, Operator, lit};
+use regex_syntax::ast::{self, Ast, Flag};
 use regex_syntax::hir::{Capture, Hir, HirKind, Literal, Look};
 
 use crate::simplify_expressions::expr_simplifier::StringScalar;
@@ -72,6 +73,8 @@ pub fn simplify_regex_expr(
     }
 
     match regex_syntax::Parser::new().parse(pattern) {
+        // `ILIKE` ignores case in the whole pattern, so leave the regex untouched
+        Ok(_) if mode.i && turns_off_ignore_case(pattern) => {}
         Ok(hir) => {
             let kind = hir.kind();
             if let HirKind::Alternation(alts) = kind {
@@ -99,6 +102,45 @@ pub fn simplify_regex_expr(
         op,
         right,
     })))
+}
+
+/// Returns true if a part of `pattern` is always case-sensitive, because the
+/// pattern turns off the `i` flag. For example `(?-i:foo)` or `(?-i)foo`.
+fn turns_off_ignore_case(pattern: &str) -> bool {
+    struct FlagVisitor {
+        found: bool,
+    }
+
+    impl ast::Visitor for FlagVisitor {
+        type Output = bool;
+        type Err = ();
+
+        fn finish(self) -> Result<bool, ()> {
+            Ok(self.found)
+        }
+
+        // called for every part of the pattern
+        fn visit_pre(&mut self, part: &Ast) -> Result<(), ()> {
+            let flags = match part {
+                // `(?-i)`
+                Ast::Flags(set_flags) => Some(&set_flags.flags),
+                // `(?-i:foo)`
+                Ast::Group(group) => group.flags(),
+                _ => None,
+            };
+            if let Some(flags) = flags
+                && flags.flag_state(Flag::CaseInsensitive) == Some(false)
+            {
+                self.found = true;
+            }
+            Ok(())
+        }
+    }
+
+    let Ok(parsed) = ast::parse::Parser::new().parse(pattern) else {
+        return false;
+    };
+    ast::visit(&parsed, FlagVisitor { found: false }).unwrap_or(false)
 }
 
 #[derive(Debug)]

@@ -3913,6 +3913,23 @@ mod tests {
             col("c1").like(lit("foo%")).or(col("c1").like(lit("%bar"))),
         );
 
+        // `ILIKE` cannot match a part of the pattern case-sensitively
+        assert_no_change(regex_imatch(col("c1"), lit("(?-i:foo)")));
+        assert_no_change(regex_imatch(col("c1"), lit("(?-i)foo")));
+        assert_no_change(regex_imatch(col("c1"), lit("(?s-i:foo)")));
+        assert_no_change(regex_imatch(col("c1"), lit("^(?-i:foo)")));
+        assert_no_change(regex_imatch(col("c1"), lit("bar|(?-i:foo)")));
+        assert_no_change(regex_not_imatch(col("c1"), lit("(?-i:foo)")));
+        // other groups, and operators that are case-sensitive anyway
+        assert_change(
+            regex_imatch(col("c1"), lit("(?:foo)")),
+            col("c1").ilike(lit("%foo%")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit("(?-i:foo)")),
+            col("c1").like(lit("%foo%")),
+        );
+
         // OR-chain
         assert_change(
             regex_match(col("c1"), lit("foo|bar|baz")),
