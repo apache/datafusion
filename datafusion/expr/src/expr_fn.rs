@@ -234,7 +234,9 @@ pub fn in_list(expr: Expr, list: Vec<Expr>, negated: bool) -> Expr {
     Expr::InList(InList::new(Box::new(expr), list, negated))
 }
 
-/// Create an EXISTS subquery expression
+/// Create an EXISTS subquery expression.
+///
+/// See [`Subquery`] for how DataFusion represents correlated subqueries.
 pub fn exists(subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::Exists(Exists {
@@ -247,7 +249,9 @@ pub fn exists(subquery: Arc<LogicalPlan>) -> Expr {
     })
 }
 
-/// Create a NOT EXISTS subquery expression
+/// Create a NOT EXISTS subquery expression.
+///
+/// See [`Subquery`] for how DataFusion represents correlated subqueries.
 pub fn not_exists(subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::Exists(Exists {
@@ -260,7 +264,9 @@ pub fn not_exists(subquery: Arc<LogicalPlan>) -> Expr {
     })
 }
 
-/// Create an IN subquery expression
+/// Create an IN subquery expression.
+///
+/// See [`Subquery`] for how DataFusion represents correlated subqueries.
 pub fn in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::InSubquery(InSubquery::new(
@@ -274,7 +280,9 @@ pub fn in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
     ))
 }
 
-/// Create a NOT IN subquery expression
+/// Create a NOT IN subquery expression.
+///
+/// See [`Subquery`] for how DataFusion represents correlated subqueries.
 pub fn not_in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::InSubquery(InSubquery::new(
@@ -288,7 +296,9 @@ pub fn not_in_subquery(expr: Expr, subquery: Arc<LogicalPlan>) -> Expr {
     ))
 }
 
-/// Create a scalar subquery expression
+/// Create a scalar subquery expression.
+///
+/// See [`Subquery`] for how DataFusion represents correlated subqueries.
 pub fn scalar_subquery(subquery: Arc<LogicalPlan>) -> Expr {
     let outer_ref_columns = subquery.all_out_ref_exprs();
     Expr::ScalarSubquery(Subquery {
