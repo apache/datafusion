@@ -10,6 +10,7 @@ use itertools::Itertools as _;
 use std::sync::{Arc, LazyLock};
 
 use crate::analyzer::AnalyzerRule;
+use crate::simplify_expressions::expr_simplifier::evaluate_const_expr;
 use crate::utils::{NamePreserver, merge_into_schema};
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
@@ -125,6 +126,7 @@ fn coerce_plan_and_subqueries(
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
     static EMPTY_SCHEMA: LazyLock<DFSchema> = LazyLock::new(DFSchema::empty);
+    let config = Arc::new(config.clone());
 
     plan.transform_down_up_with_subqueries(
         |plan| match plan {
@@ -132,8 +134,9 @@ fn coerce_plan_and_subqueries(
             // of a `NULL` column of a `UNION`. Coerce the body first, and give
             // its new schema to the scans before the continuation is coerced.
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                let cte =
-                    cte.coerce_inputs(|plan| coerce_plan_and_subqueries(plan, config))?;
+                let cte = cte.coerce_inputs(|plan| {
+                    coerce_plan_and_subqueries(plan, config.as_ref())
+                })?;
                 Ok(Transformed::new(cte.into(), true, TreeNodeRecursion::Jump))
             }
             _ => Ok(Transformed::no(plan)),
@@ -143,6 +146,7 @@ fn coerce_plan_and_subqueries(
                 &EMPTY_SCHEMA,
                 plan,
                 config.execution.time_zone.as_ref().map(|tz| tz.as_str()),
+                &config,
             )
         },
     )
@@ -156,6 +160,7 @@ fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
+    config_options: &Arc<ConfigOptions>,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -189,8 +194,9 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
+    let mut expr_rewrite = TypeCoercionRewriter::new(&schema)
+        .with_session_time_zone(session_time_zone)
+        .with_config_options(Arc::clone(config_options));
 
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
@@ -230,6 +236,7 @@ fn analyze_internal(
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
+    config_options: Arc<ConfigOptions>,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -239,6 +246,7 @@ impl<'a> TypeCoercionRewriter<'a> {
         Self {
             schema,
             session_time_zone: None,
+            config_options: Arc::new(ConfigOptions::default()),
         }
     }
 
@@ -247,6 +255,14 @@ impl<'a> TypeCoercionRewriter<'a> {
         session_time_zone: Option<&'a str>,
     ) -> Self {
         self.session_time_zone = session_time_zone;
+        self
+    }
+
+    pub(crate) fn with_config_options(
+        mut self,
+        config_options: Arc<ConfigOptions>,
+    ) -> Self {
+        self.config_options = config_options;
         self
     }
 
@@ -740,6 +756,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             self.schema,
             Arc::unwrap_or_clone(subquery.subquery),
             self.session_time_zone,
+            &self.config_options,
         )?
         .data;
         Ok(Subquery {
@@ -772,7 +789,17 @@ impl<'a> TypeCoercionRewriter<'a> {
         &self,
         ScalarFunction { func, args }: ScalarFunction,
     ) -> Result<ScalarFunction> {
-        let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
+        // Fold constant arguments before computing the function's return
+        // field: `return_field_from_args` may inspect literal values (for
+        // example, `round` derives its output scale from `decimal_places`),
+        // and folding them later can change the return type after the plan
+        // schema was computed.
+        let args = args
+            .map_elements(|c| self.coerce_expr_transformed(c))?
+            .data
+            .into_iter()
+            .map(|arg| evaluate_const_expr(arg, Some(Arc::clone(&self.config_options))))
+            .collect::<Result<Vec<_>>>()?;
         let args = coerce_scalar_function_arguments_for_signature(
             args,
             self.schema,
