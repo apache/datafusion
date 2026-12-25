@@ -13,9 +13,8 @@
 //! left.ts <= right.ts  => smallest eligible right.ts
 //! ```
 //!
-//! The right input is collected and shared by all output partitions. The left
-//! input remains partitioned, and each partition performs an independent
-//! monotonic scan over the ordered right input.
+//! The right input is evaluated once and shared by all output partitions.
+//! Each left partition scans the evaluated right batches independently.
 //!
 //! [`AsOfJoinExec::input_distribution_requirements`] requires a single right
 //! partition but leaves the left distribution unrestricted.
@@ -26,22 +25,11 @@
 //! plan shape is therefore not fixed by this operator.
 //!
 //! Both inputs must be ordered by their equality keys followed by the match
-//! key. For `<` and `<=`, the match ordering is reversed so all directions use
-//! the same forward-only state machine. For example:
-//!
-//! ```text
-//! ON left.symbol = right.symbol MATCH_CONDITION(left.ts >= right.ts)
-//!   left:  [left.symbol ASC NULLS FIRST, left.ts ASC NULLS FIRST]
-//!   right: [right.symbol ASC NULLS FIRST, right.ts ASC NULLS FIRST]
-//!
-//! ON left.symbol = right.symbol MATCH_CONDITION(left.ts <= right.ts)
-//!   left:  [left.symbol ASC NULLS FIRST, left.ts DESC NULLS FIRST]
-//!   right: [right.symbol ASC NULLS FIRST, right.ts DESC NULLS FIRST]
-//! ```
-//!
-//! Each left partition owns its cursors, equality-group state, and current
-//! candidate, while the collected right batches are immutable and shared.
-//! The key state-machine entry point is [`stream::AsOfJoinStream::poll_next_impl`].
+//! key, all ASC NULLS FIRST. Each left partition owns an [`AsOfProcessor`] that
+//! scans the evaluated batches and collects output at the configured batch size.
+//! [`AsOfJoinStream::into_stream`] supplies the requested input and emits output.
+//! Each partition replays the shared, immutable right batches through a
+//! [`cooperative`] stream.
 //!
 //! This mode preserves probe-side parallelism when there are no equality keys
 //! or when equality keys have low cardinality or skew. It retains the complete
@@ -52,11 +40,17 @@
 //!
 //! [`AsOfJoinExec::input_distribution_requirements`]: crate::ExecutionPlan::input_distribution_requirements
 //! [`AsOfJoinExec::required_input_ordering`]: crate::ExecutionPlan::required_input_ordering
+//! [`AsOfProcessor`]: asof_processor::AsOfProcessor
+//! [`AsOfJoinStream::into_stream`]: stream::AsOfJoinStream::into_stream
+//! [`cooperative`]: crate::coop::cooperative
 //! [ASOF JOIN]: https://docs.snowflake.com/en/sql-reference/constructs/asof-join
 
 pub use exec::{AsOfJoinExec, AsOfMatchExpr};
 
+mod asof_processor;
 mod exec;
+mod input;
+mod output;
 mod stream;
 
 #[cfg(test)]
