@@ -43,6 +43,7 @@ use datafusion_proto_models::protobuf;
 use crate::file::FileSource;
 use crate::file_compression_type::FileCompressionType;
 use crate::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
+use crate::proto::{decode_file_group, encode_file_group};
 use crate::table_schema::TableSchema;
 
 impl FileScanConfig {
@@ -88,7 +89,7 @@ impl FileScanConfig {
 
         let proto_file_groups = file_groups
             .iter()
-            .map(TryInto::try_into)
+            .map(|group| encode_file_group(group, ctx))
             .collect::<Result<Vec<_>>>()?;
 
         let mut proto_output_ordering = Vec::with_capacity(output_ordering.len());
@@ -219,7 +220,7 @@ impl FileScanConfig {
 
         let decoded_file_groups = file_groups
             .iter()
-            .map(TryInto::try_into)
+            .map(|group| decode_file_group(group, ctx))
             .collect::<Result<Vec<_>>>()?;
 
         let decoded_object_store_url = match object_store_url.is_empty() {

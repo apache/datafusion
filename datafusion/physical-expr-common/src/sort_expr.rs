@@ -377,22 +377,18 @@ impl Display for PhysicalSortRequirement {
 pub fn format_physical_sort_requirement_list(
     exprs: &[PhysicalSortRequirement],
 ) -> impl Display + '_ {
-    struct DisplayWrapper<'a>(&'a [PhysicalSortRequirement]);
-    impl Display for DisplayWrapper<'_> {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            let mut iter = self.0.iter();
-            write!(f, "[")?;
-            if let Some(expr) = iter.next() {
-                write!(f, "{expr}")?;
-            }
-            for expr in iter {
-                write!(f, ", {expr}")?;
-            }
-            write!(f, "]")?;
-            Ok(())
+    fmt::from_fn(move |f| {
+        let mut iter = exprs.iter();
+        write!(f, "[")?;
+        if let Some(expr) = iter.next() {
+            write!(f, "{expr}")?;
         }
-    }
-    DisplayWrapper(exprs)
+        for expr in iter {
+            write!(f, ", {expr}")?;
+        }
+        write!(f, "]")?;
+        Ok(())
+    })
 }
 
 impl PhysicalSortRequirement {

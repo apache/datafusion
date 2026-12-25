@@ -228,9 +228,7 @@ where
         }
     }
 
-    for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
-        let start = offset_window[0];
-        let end = offset_window[1];
+    for (row_index, &[start, end]) in array.offsets().array_windows().enumerate() {
         let len = end - start;
 
         // array or index is null
@@ -614,9 +612,7 @@ where
 
     let nulls = combine_input_nulls(array, from_array, to_array, stride);
 
-    for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
-        let start = offset_window[0];
-        let end = offset_window[1];
+    for (row_index, &[start, end]) in array.offsets().array_windows().enumerate() {
         let len = end - start;
 
         // The row is null, so its contents are never observed. Emit an empty
@@ -1042,10 +1038,7 @@ where
     let mut mutable =
         MutableArrayData::with_capacities(vec![&original_data], true, capacity);
 
-    for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
-        let start = offset_window[0];
-        let end = offset_window[1];
-
+    for (row_index, &[start, end]) in array.offsets().array_windows().enumerate() {
         // the list element is null
         if array.is_null(row_index) {
             mutable.try_extend_nulls(1)?;

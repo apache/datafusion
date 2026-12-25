@@ -61,9 +61,11 @@ pub mod registry;
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
+pub use datafusion_expr::proto::EncodedFunction;
+use datafusion_expr::proto::FunctionEncodeCtx;
 use datafusion_expr::{AggregateUDF, ScalarUDF, WindowUDF};
 use datafusion_physical_expr::PhysicalExpr;
 pub use datafusion_physical_expr::proto::{
@@ -76,7 +78,7 @@ use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEn
 pub use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
 use datafusion_proto_models::protobuf::physical_plan_node::PhysicalPlanType;
 use datafusion_proto_models::protobuf::{
-    PhysicalExprNode, PhysicalExtensionNode, PhysicalPlanNode,
+    FileExtensionNode, PhysicalExprNode, PhysicalExtensionNode, PhysicalPlanNode,
 };
 
 use crate::ExecutionPlan;
@@ -118,6 +120,32 @@ pub trait ExecutionPlanEncode {
     /// Serialize a window UDF to an opaque payload. `None` means "decodable by
     /// name alone".
     fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>>;
+
+    /// Serialize an aggregate UDF to either a by-name / legacy codec definition
+    /// or a self-encoded `ExtensionFunctionNode`.
+    ///
+    /// Self-encoded state from [`AggregateUDF::try_encode_state`] takes
+    /// precedence over [`Self::encode_udaf`].
+    fn encode_udaf_definition(&self, udaf: &AggregateUDF) -> Result<EncodedFunction> {
+        let ctx = FunctionEncodeCtx::new();
+        match udaf.try_encode_state(&ctx)? {
+            Some(state) => Ok(state.into()),
+            None => Ok(EncodedFunction::ByName(self.encode_udaf(udaf)?)),
+        }
+    }
+
+    /// Serialize a window UDF to either a by-name / legacy codec definition or
+    /// a self-encoded `ExtensionFunctionNode`.
+    ///
+    /// Self-encoded state from [`WindowUDF::try_encode_state`] takes precedence
+    /// over [`Self::encode_udwf`].
+    fn encode_udwf_definition(&self, udwf: &WindowUDF) -> Result<EncodedFunction> {
+        let ctx = FunctionEncodeCtx::new();
+        match udwf.try_encode_state(&ctx)? {
+            Some(state) => Ok(state.into()),
+            None => Ok(EncodedFunction::ByName(self.encode_udwf(udwf)?)),
+        }
+    }
 }
 
 /// Internal dispatch trait backing [`ExecutionPlanDecodeCtx`].
@@ -179,6 +207,17 @@ pub trait ExecutionPlanDecode {
         encoded_id: u64,
         name: &str,
     ) -> Result<Arc<MaterializedCteBuffer>>;
+
+    /// Rebuild an extension of a file of a scan.
+    ///
+    /// The value is an `Arc<dyn FileExtension>`. This crate cannot name that trait,
+    /// because `datafusion-datasource` defines it.
+    fn decode_file_extension(
+        &self,
+        _node: &FileExtensionNode,
+    ) -> Result<Box<dyn std::any::Any>> {
+        not_impl_err!("This decoder does not support file extensions")
+    }
 }
 
 /// Context handed to [`ExecutionPlan::try_to_proto`].
@@ -263,19 +302,43 @@ impl<'a> ExecutionPlanEncodeCtx<'a> {
 
     /// Serialize a scalar UDF to an opaque payload (`None` = built-in, decodable
     /// by name). No proto types cross this boundary.
+    #[deprecated(
+        since = "57.0.0",
+        note = "Bytes-only UDF encoding cannot carry self-encoded function state; serialize scalar functions via `encode_expr` instead"
+    )]
     pub fn encode_udf(&self, udf: &ScalarUDF) -> Result<Option<Vec<u8>>> {
         self.encoder.encode_udf(udf)
     }
 
     /// Serialize an aggregate UDF to an opaque payload (`None` = decodable by
     /// name).
+    #[deprecated(
+        since = "57.0.0",
+        note = "Use `encode_udaf_definition` instead; bytes-only methods cannot carry self-encoded function state"
+    )]
     pub fn encode_udaf(&self, udaf: &AggregateUDF) -> Result<Option<Vec<u8>>> {
         self.encoder.encode_udaf(udaf)
     }
 
+    /// Serialize an aggregate UDF to either a by-name definition or a
+    /// self-encoded `ExtensionFunctionNode`.
+    pub fn encode_udaf_definition(&self, udaf: &AggregateUDF) -> Result<EncodedFunction> {
+        self.encoder.encode_udaf_definition(udaf)
+    }
+
     /// Serialize a window UDF to an opaque payload (`None` = decodable by name).
+    #[deprecated(
+        since = "57.0.0",
+        note = "Use `encode_udwf_definition` instead; bytes-only methods cannot carry self-encoded function state"
+    )]
     pub fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>> {
         self.encoder.encode_udwf(udwf)
+    }
+
+    /// Serialize a window UDF to either a by-name definition or a self-encoded
+    /// `ExtensionFunctionNode`.
+    pub fn encode_udwf_definition(&self, udwf: &WindowUDF) -> Result<EncodedFunction> {
+        self.encoder.encode_udwf_definition(udwf)
     }
 
     /// An expression-level encode context backed by this plan context.
@@ -381,6 +444,18 @@ impl<'a> ExecutionPlanDecodeCtx<'a> {
     /// exposes the proto extension codec.
     pub fn task_ctx(&self) -> &TaskContext {
         self.decoder.task_ctx()
+    }
+
+    /// Rebuild an extension of a file of a scan, as an `Arc<dyn FileExtension>`.
+    ///
+    /// Not intended as public API: `datafusion-datasource` is the only intended
+    /// caller. It is `pub` only because that call crosses a crate boundary.
+    #[doc(hidden)]
+    pub fn decode_file_extension(
+        &self,
+        node: &FileExtensionNode,
+    ) -> Result<Box<dyn std::any::Any>> {
+        self.decoder.decode_file_extension(node)
     }
 
     /// Reconstruct a scalar UDF from its name and optional payload. The
@@ -538,5 +613,103 @@ mod tests {
             .expect("decoded plan must be a RegisteredExec");
         assert_eq!(decoded.payload, "payload");
         assert_eq!(decoded.children.len(), 1);
+    }
+
+    #[test]
+    fn encode_definition_prefers_self_encoded_state() -> Result<()> {
+        use std::borrow::Cow;
+
+        use arrow::datatypes::{DataType, Field, FieldRef};
+        use datafusion_common::not_impl_err;
+        use datafusion_expr::function::{
+            AccumulatorArgs, PartitionEvaluatorArgs, WindowUDFFieldArgs,
+        };
+        use datafusion_expr::proto::UDFState;
+        use datafusion_expr::{
+            Accumulator, AggregateUDFImpl, PartitionEvaluator, Signature, Volatility,
+            WindowUDFImpl,
+        };
+        use datafusion_proto_models::protobuf::ExtensionFunctionNode;
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct SelfEncoded(Signature);
+
+        impl AggregateUDFImpl for SelfEncoded {
+            fn name(&self) -> &str {
+                "self_agg"
+            }
+            fn signature(&self) -> &Signature {
+                &self.0
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int64)
+            }
+            fn accumulator(
+                &self,
+                _args: AccumulatorArgs,
+            ) -> Result<Box<dyn Accumulator>> {
+                not_impl_err!("test stub")
+            }
+            fn try_encode_state(
+                &self,
+                _ctx: &FunctionEncodeCtx<'_>,
+            ) -> Result<Option<UDFState>> {
+                Ok(Some(UDFState {
+                    type_name: Cow::Borrowed("test.SelfAgg"),
+                    payload: b"agg-bytes".to_vec(),
+                }))
+            }
+        }
+
+        impl WindowUDFImpl for SelfEncoded {
+            fn name(&self) -> &str {
+                "self_win"
+            }
+            fn signature(&self) -> &Signature {
+                &self.0
+            }
+            fn partition_evaluator(
+                &self,
+                _args: PartitionEvaluatorArgs,
+            ) -> Result<Box<dyn PartitionEvaluator>> {
+                not_impl_err!("test stub")
+            }
+            fn field(&self, field_args: WindowUDFFieldArgs) -> Result<FieldRef> {
+                Ok(Arc::new(Field::new(
+                    field_args.name(),
+                    DataType::Int64,
+                    true,
+                )))
+            }
+            fn try_encode_state(
+                &self,
+                _ctx: &FunctionEncodeCtx<'_>,
+            ) -> Result<Option<UDFState>> {
+                Ok(Some(UDFState {
+                    type_name: Cow::Borrowed("test.SelfWin"),
+                    payload: b"win-bytes".to_vec(),
+                }))
+            }
+        }
+
+        let encoder = StubPlanEncoder::ok();
+        let ctx = ExecutionPlanEncodeCtx::new(&encoder);
+        let sig = Signature::exact(vec![DataType::Int64], Volatility::Immutable);
+
+        assert_eq!(
+            ctx.encode_udaf_definition(&AggregateUDF::from(SelfEncoded(sig.clone())))?,
+            EncodedFunction::Extension(ExtensionFunctionNode {
+                name: "test.SelfAgg".to_string(),
+                payload: b"agg-bytes".to_vec(),
+            })
+        );
+        assert_eq!(
+            ctx.encode_udwf_definition(&WindowUDF::from(SelfEncoded(sig)))?,
+            EncodedFunction::Extension(ExtensionFunctionNode {
+                name: "test.SelfWin".to_string(),
+                payload: b"win-bytes".to_vec(),
+            })
+        );
+        Ok(())
     }
 }

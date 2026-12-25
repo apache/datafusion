@@ -110,7 +110,9 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 ///
 /// After the last rule, including rules added by the user, the physical
 /// planner rejects the plan if its requirements are not satisfied (see
-/// [`check_plan_tree_sanity`](crate::sanity_checker::check_plan_tree_sanity)).
+/// [`check_plan_tree_sanity`](crate::sanity_checker::check_plan_tree_sanity)),
+/// including the query's output requirements that [`OutputRequirements`]
+/// recorded. It then removes the nodes that hold them.
 ///
 /// ## Optimization Coverage Is Not Guaranteed
 ///
@@ -172,7 +174,8 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// extending the list.
 ///
 /// After the last rule, the physical planner checks the plan and returns an
-/// error if it is not valid.
+/// error if it is not valid, then removes the nodes that hold the query's
+/// output requirements.
 ///
 /// Note: The rules up to and including [`EnsureRequirements`] make the plan
 /// executable rather than optimize it. This may be improved in the future.
@@ -191,7 +194,6 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// | `CombinePartialFinalAggregate` | [`CombinePartialFinalAggregate`] | Merges adjacent partial and final aggregates.                                                 |
 /// | `OptimizeAggregateOrder`       | [`OptimizeAggregateOrder`]       | Rewrites aggregate expressions to use the input ordering.                                     |
 /// | `ProjectionPushdown`           | [`ProjectionPushdown`]           | Pushes projections toward inputs (early pass).                                                |
-/// | `OutputRequirements`           | [`OutputRequirements`]           | Removes the helper nodes added by the first pass (remove mode).                               |
 /// | `LimitAggregation`             | [`TopKAggregation`]              | Passes a limit hint into aggregations so they keep fewer groups.                              |
 /// | `LimitPushPastWindows`         | [`LimitPushPastWindows`]         | Pushes limits through bounded window operators.                                               |
 /// | `HashJoinBuffering`            | [`HashJoinBuffering`]            | Buffers the probe side of hash joins so it is polled before the build side finishes.          |
@@ -278,11 +280,7 @@ impl PhysicalOptimizer {
             Arc::new(CombinePartialFinalAggregate::new()),
             // Run once after the local sorting requirement is changed
             Arc::new(OptimizeAggregateOrder::new()),
-            // TODO: `try_embed_to_hash_join` in the ProjectionPushdown rule would be block by the CoalesceBatches, so add it before CoalesceBatches. Maybe optimize it in the future.
             Arc::new(ProjectionPushdown::new()),
-            // Remove the ancillary output requirement operator since we are done with the planning
-            // phase.
-            Arc::new(OutputRequirements::new_remove_mode()),
             // The aggregation limiter will try to find situations where the accumulator count
             // is not tied to the cardinality, i.e. when the output of the aggregation is passed
             // into an `order by max(x) limit y`. In this case it will copy the limit value down

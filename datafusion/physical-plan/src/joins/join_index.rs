@@ -553,12 +553,7 @@ mod tests {
         num_probe_rows: usize,
     ) -> Vec<Vec<u64>> {
         assert_eq!(handles.probe_indices().len(), handles.len());
-        assert!(
-            handles
-                .probe_indices()
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
-        );
+        assert!(handles.probe_indices().array_windows().all(|[a, b]| a < b));
         let mut rows = vec![vec![]; num_probe_rows];
         let ends = handles.group_ends();
         let group_rows = index.group_rows();

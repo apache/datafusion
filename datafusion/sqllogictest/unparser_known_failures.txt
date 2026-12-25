@@ -64,7 +64,6 @@ datetime/arith_time_interval.slt
 datetime/arith_time_time.slt
 datetime/date_part.slt
 datetime/dates.slt
-datetime/interval_mysql.slt
 datetime/timestamps.slt
 ddl.slt
 decimal.slt
@@ -76,7 +75,7 @@ encoding.slt
 errors.slt
 expr.slt
 first_last_primitive_key.slt
-floor_preimage.slt
+floor_ceil_preimage.slt
 from_unixtime_timezone.slt
 functional_dependencies.slt
 functions.slt

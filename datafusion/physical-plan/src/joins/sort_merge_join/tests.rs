@@ -6211,10 +6211,9 @@ fn join_time_of(metrics: &ExecutionPlanMetricsSet) -> Duration {
 /// retrying, since those cannot flake and escalation would only mask a real
 /// bug. Likewise `Err` from `run` (join execution failure) propagates
 /// immediately. Only the preemption-sensitive `join_time` check is retried.
-async fn check_join_time_excluded<F, Fut>(mut run: F) -> Result<()>
+async fn check_join_time_excluded<F>(mut run: F) -> Result<()>
 where
-    F: FnMut(Duration) -> Fut,
-    Fut: Future<Output = Result<(Duration, Duration)>>,
+    F: AsyncFnMut(Duration) -> Result<(Duration, Duration)>,
 {
     let mut delay = Duration::from_millis(50);
     for attempt in 0..3 {

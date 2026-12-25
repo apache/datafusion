@@ -9,34 +9,41 @@
 //! serializer in `datafusion-proto` and by the per-source `try_to_proto` hooks,
 //! so the format cannot drift between them.
 //!
-//! None of these conversions need a codec or an encode/decode context: every
-//! field is plain data or goes through `datafusion-proto-common`. That is why
-//! they are plain [`TryFrom`] impls rather than the `try_to_proto(ctx)` /
-//! `try_from_proto(node, ctx)` hooks used for plans, expressions and scan
-//! configs: the standard trait can express a conversion that takes nothing but
-//! the value, and the orphan rule allows it here because one side of each
-//! conversion is a type this crate owns.
+//! Apart from [`PartitionedFile::extensions`], none of these conversions need a
+//! codec or an encode/decode context: every field is plain data or goes through
+//! `datafusion-proto-common`. That is why they are plain [`TryFrom`] impls rather
+//! than the `try_to_proto(ctx)` / `try_from_proto(node, ctx)` hooks used for
+//! plans, expressions and scan configs: the standard trait can express a
+//! conversion that takes nothing but the value, and the orphan rule allows it
+//! here because one side of each conversion is a type this crate owns.
+//!
+//! The [`TryFrom`] impls return an error for a file with extensions. Only
+//! [`FileScanConfig`](crate::file_scan_config::FileScanConfig) converts those.
 
 pub(crate) mod registry;
 
 use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
-use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
+use datafusion_common::{
+    DataFusionError, Result, internal_datafusion_err, not_impl_err, plan_err,
+};
+use datafusion_physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion_proto_models::protobuf;
 use object_store::ObjectMeta;
 use object_store::path::Path;
 
 use crate::file_groups::FileGroup;
-use crate::{FileRange, PartitionedFile};
+use crate::{FileExtension, FileExtensions, FileRange, PartitionedFile};
 
 impl TryFrom<&FileRange> for protobuf::FileRange {
     type Error = DataFusionError;
 
     fn try_from(range: &FileRange) -> Result<Self> {
+        let FileRange { start, end } = range;
         Ok(protobuf::FileRange {
-            start: range.start,
-            end: range.end,
+            start: *start,
+            end: *end,
         })
     }
 }
@@ -45,9 +52,10 @@ impl TryFrom<&protobuf::FileRange> for FileRange {
     type Error = DataFusionError;
 
     fn try_from(range: &protobuf::FileRange) -> Result<Self> {
+        let protobuf::FileRange { start, end } = range;
         Ok(FileRange {
-            start: range.start,
-            end: range.end,
+            start: *start,
+            end: *end,
         })
     }
 }
@@ -56,68 +64,222 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &PartitionedFile) -> Result<Self> {
-        let last_modified = file.object_meta.last_modified;
-        let last_modified_ns = last_modified.timestamp_nanos_opt().ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "Invalid timestamp on PartitionedFile::ObjectMeta: {last_modified}"
-            ))
-        })? as u64;
-        Ok(protobuf::PartitionedFile {
-            arrow_schema: file
-                .arrow_schema
-                .as_ref()
-                .map(|s| s.as_ref().try_into())
-                .transpose()?,
-            path: file.object_meta.location.as_ref().to_owned(),
-            size: file.object_meta.size,
-            last_modified_ns,
-            partition_values: file
-                .partition_values
-                .iter()
-                .map(|v| v.try_into())
-                .collect::<Result<Vec<_>, _>>()?,
-            range: file.range.as_ref().map(TryInto::try_into).transpose()?,
-            statistics: file.statistics.as_ref().map(|s| s.as_ref().into()),
-        })
+        if let Some(extension) = file.extensions.iter().next() {
+            return not_impl_err!(
+                "PartitionedFile '{}' has the extension {}, which can only be \
+                 serialized as part of a FileScanConfig",
+                file.path(),
+                extension.type_name()
+            );
+        }
+        encode_without_extensions(file)
     }
+}
+
+fn encode_without_extensions(
+    file: &PartitionedFile,
+) -> Result<protobuf::PartitionedFile> {
+    let PartitionedFile {
+        object_meta:
+            ObjectMeta {
+                location,
+                last_modified,
+                size,
+                e_tag: _,
+                version: _,
+            },
+        partition_values,
+        range,
+        statistics,
+        // The caller encodes these.
+        extensions: _,
+        // Not carried in `protobuf::PartitionedFile`.
+        ordering: _,
+        metadata_size_hint,
+        table_reference: _,
+        arrow_schema,
+    } = file;
+
+    let last_modified_ns = last_modified.timestamp_nanos_opt().ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "Invalid timestamp on PartitionedFile::ObjectMeta: {last_modified}"
+        ))
+    })? as u64;
+    Ok(protobuf::PartitionedFile {
+        arrow_schema: arrow_schema
+            .as_ref()
+            .map(|s| s.as_ref().try_into())
+            .transpose()?,
+        path: location.as_ref().to_owned(),
+        size: *size,
+        last_modified_ns,
+        partition_values: partition_values
+            .iter()
+            .map(|v| v.try_into())
+            .collect::<Result<Vec<_>, _>>()?,
+        range: range.as_ref().map(TryInto::try_into).transpose()?,
+        statistics: statistics.as_ref().map(|s| s.as_ref().into()),
+        metadata_size_hint: metadata_size_hint
+            .map(|hint| {
+                u64::try_from(hint).map_err(|_| {
+                    internal_datafusion_err!(
+                        "PartitionedFile::metadata_size_hint {hint} overflows u64"
+                    )
+                })
+            })
+            .transpose()?,
+        extensions: vec![],
+    })
 }
 
 impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &protobuf::PartitionedFile) -> Result<Self> {
-        let mut pf = PartitionedFile::new_from_meta(ObjectMeta {
-            location: Path::parse(file.path.as_str()).map_err(|e| {
+        if !file.extensions.is_empty() {
+            return not_impl_err!(
+                "PartitionedFile '{}' has extensions, which can only be deserialized as \
+                 part of a FileScanConfig",
+                file.path
+            );
+        }
+        decode_without_extensions(file)
+    }
+}
+
+fn decode_without_extensions(
+    file: &protobuf::PartitionedFile,
+) -> Result<PartitionedFile> {
+    let protobuf::PartitionedFile {
+        path,
+        size,
+        last_modified_ns,
+        partition_values,
+        range,
+        statistics,
+        arrow_schema,
+        metadata_size_hint,
+        // The caller decodes these.
+        extensions: _,
+    } = file;
+
+    Ok(PartitionedFile {
+        object_meta: ObjectMeta {
+            location: Path::parse(path.as_str()).map_err(|e| {
                 internal_datafusion_err!("Invalid object_store path: {e}")
             })?,
-            last_modified: Utc.timestamp_nanos(file.last_modified_ns as i64),
-            size: file.size,
+            last_modified: Utc.timestamp_nanos(*last_modified_ns as i64),
+            size: *size,
             e_tag: None,
             version: None,
+        },
+        partition_values: partition_values
+            .iter()
+            .map(|v| v.try_into())
+            .collect::<Result<Vec<_>, _>>()?,
+        range: range.as_ref().map(FileRange::try_from).transpose()?,
+        // The wire format carries statistics for the full table schema (file + partition
+        // columns), so assign directly rather than calling `with_statistics`, which would
+        // append the partition column stats a second time.
+        statistics: statistics
+            .as_ref()
+            .map(|proto_stats| proto_stats.try_into().map(Arc::new))
+            .transpose()?,
+        ordering: None,
+        extensions: FileExtensions::new(),
+        metadata_size_hint: metadata_size_hint
+            .map(|hint| {
+                usize::try_from(hint).map_err(|_| {
+                    internal_datafusion_err!(
+                        "PartitionedFile::metadata_size_hint {hint} overflows usize"
+                    )
+                })
+            })
+            .transpose()?,
+        table_reference: None,
+        arrow_schema: arrow_schema
+            .as_ref()
+            .map(|proto_schema| {
+                proto_schema
+                    .try_into()
+                    .map(Arc::new)
+                    .map_err(DataFusionError::from)
+            })
+            .transpose()?,
+    })
+}
+
+fn encode_extensions(
+    file: &PartitionedFile,
+    ctx: &ExecutionPlanEncodeCtx<'_>,
+) -> Result<Vec<protobuf::FileExtensionNode>> {
+    let mut extensions: Vec<_> = file.extensions.iter().collect();
+    // The map has no order, and the same plan must encode to the same bytes.
+    extensions.sort_unstable_by_key(|extension| extension.type_name());
+
+    extensions
+        .into_iter()
+        .filter_map(|extension| extension.try_to_proto(ctx).transpose())
+        .collect::<Result<_>>()
+        .map_err(|e| {
+            e.context(format!(
+                "Cannot serialize the extensions of file '{}'",
+                file.path()
+            ))
         })
-        .with_partition_values(
-            file.partition_values
-                .iter()
-                .map(|v| v.try_into())
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        if let Some(proto_schema) = file.arrow_schema.as_ref() {
-            pf = pf.with_arrow_schema(Arc::new(
-                proto_schema.try_into().map_err(DataFusionError::from)?,
-            ));
-        }
-        if let Some(range) = file.range.as_ref() {
-            let range = FileRange::try_from(range)?;
-            pf = pf.with_range(range.start, range.end);
-        }
-        if let Some(proto_stats) = file.statistics.as_ref() {
-            // The wire format carries statistics for the full table schema (file + partition
-            // columns), so assign directly — `with_statistics` would append the partition
-            // column stats a second time.
-            pf.statistics = Some(Arc::new(proto_stats.try_into()?));
-        }
-        Ok(pf)
-    }
+}
+
+fn decode_extension(
+    node: &protobuf::FileExtensionNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn FileExtension>> {
+    ctx.decode_file_extension(node)?
+        .downcast::<Arc<dyn FileExtension>>()
+        .map(|extension| *extension)
+        .map_err(|_| internal_datafusion_err!("expected an Arc<dyn FileExtension>"))
+}
+
+/// Encode a file group of a scan, with the extensions of its files.
+pub(crate) fn encode_file_group(
+    group: &FileGroup,
+    ctx: &ExecutionPlanEncodeCtx<'_>,
+) -> Result<protobuf::FileGroup> {
+    let files = group
+        .iter()
+        .map(|file| {
+            Ok(protobuf::PartitionedFile {
+                extensions: encode_extensions(file, ctx)?,
+                ..encode_without_extensions(file)?
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(protobuf::FileGroup { files })
+}
+
+/// Decode a file group of a scan, with the extensions of its files.
+pub(crate) fn decode_file_group(
+    group: &protobuf::FileGroup,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<FileGroup> {
+    let files = group
+        .files
+        .iter()
+        .map(|file| {
+            let mut decoded = decode_without_extensions(file)?;
+            for node in &file.extensions {
+                let extension = decode_extension(node, ctx)?;
+                if let Some(previous) = decoded.extensions.insert_dyn(extension) {
+                    return plan_err!(
+                        "PartitionedFile '{}' has the extension {} more than once",
+                        file.path,
+                        previous.type_name()
+                    );
+                }
+            }
+            Ok(decoded)
+        })
+        .collect::<Result<_>>()?;
+    Ok(FileGroup::new(files))
 }
 
 impl TryFrom<&FileGroup> for protobuf::FileGroup {
@@ -168,7 +330,8 @@ mod tests {
         .with_partition_values(vec![ScalarValue::from("2024-01-01")])
         .with_range(10, 20)
         .with_arrow_schema(Arc::clone(&schema))
-        .with_statistics(Arc::new(Statistics::new_unknown(&schema)));
+        .with_statistics(Arc::new(Statistics::new_unknown(&schema)))
+        .with_metadata_size_hint(12_345);
 
         let encoded = protobuf::PartitionedFile::try_from(&pf)?;
         let decoded = PartitionedFile::try_from(&encoded)?;
@@ -189,6 +352,24 @@ mod tests {
             schema.fields().len() + pf.partition_values.len()
         );
         assert_eq!(decoded.statistics, pf.statistics);
+        assert_eq!(decoded.metadata_size_hint, Some(12_345));
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_file_metadata_size_hint_roundtrip() -> Result<()> {
+        let with_hint = PartitionedFile::new("foo/bar.parquet", 100_000)
+            .with_metadata_size_hint(12_345);
+        let encoded = protobuf::PartitionedFile::try_from(&with_hint)?;
+        assert_eq!(encoded.metadata_size_hint, Some(12_345));
+        let decoded = PartitionedFile::try_from(&encoded)?;
+        assert_eq!(decoded.metadata_size_hint, Some(12_345));
+
+        let without_hint = PartitionedFile::new("foo/bar.parquet", 100_000);
+        let encoded = protobuf::PartitionedFile::try_from(&without_hint)?;
+        assert_eq!(encoded.metadata_size_hint, None);
+        let decoded = PartitionedFile::try_from(&encoded)?;
+        assert_eq!(decoded.metadata_size_hint, None);
         Ok(())
     }
 

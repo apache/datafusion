@@ -123,10 +123,10 @@ fn bench_case(c: &mut Criterion, name: &str, case: &Case) {
     // deliberately retained by IS NULL and values hidden by NULL list rows.
     let mut selected = Vec::with_capacity(values.len());
     let mut result_lengths = Vec::with_capacity(list.len());
-    for (row, offsets) in list.offsets().windows(2).enumerate() {
+    for (row, &[start, end]) in list.offsets().array_windows().enumerate() {
         let before = selected.len();
         if row_valid[first_row + row] {
-            let (start, end) = (offsets[0] as usize, offsets[1] as usize);
+            let (start, end) = (start as usize, end as usize);
             for (index, value) in (start..).zip(&values[start..end]) {
                 let keep = match case.predicate {
                     Predicate::LessThan(limit) => value.is_some_and(|v| v < limit),
