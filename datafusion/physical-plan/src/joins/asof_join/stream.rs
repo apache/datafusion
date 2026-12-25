@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use arrow::array::{
     Array, ArrayRef, DynComparator, RecordBatch, RecordBatchOptions, make_comparator,
@@ -19,7 +19,7 @@ use datafusion_common::float_semantics;
 use datafusion_common::{JoinSide, NullEquality, Result, internal_err};
 use datafusion_expr::Operator;
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 
 use crate::joins::utils::{ColumnIndex, JoinKeyComparator, matchable_join_keys};
 use crate::metrics::{

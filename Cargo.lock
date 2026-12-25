@@ -2165,6 +2165,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-expr-common",
+ "datafusion-proto-models",
  "futures",
  "insta",
  "log",

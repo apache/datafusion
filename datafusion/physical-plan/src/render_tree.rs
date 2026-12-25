@@ -9,7 +9,6 @@
 //! It helps in visualizing how different operations in a query are connected and organized.
 
 use std::collections::HashMap;
-use std::fmt::Formatter;
 use std::sync::Arc;
 use std::{cmp, fmt};
 
@@ -153,18 +152,7 @@ fn get_tree_width_height(plan: &dyn ExecutionPlan) -> (usize, usize) {
 }
 
 fn fmt_display(plan: &dyn ExecutionPlan) -> impl fmt::Display + '_ {
-    struct Wrapper<'a> {
-        plan: &'a dyn ExecutionPlan,
-    }
-
-    impl fmt::Display for Wrapper<'_> {
-        fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-            self.plan.fmt_as(DisplayFormatType::TreeRender, f)?;
-            Ok(())
-        }
-    }
-
-    Wrapper { plan }
+    fmt::from_fn(move |f| plan.fmt_as(DisplayFormatType::TreeRender, f))
 }
 
 /// Recursively builds the render tree structure.

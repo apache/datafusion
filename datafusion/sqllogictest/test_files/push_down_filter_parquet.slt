@@ -1731,3 +1731,115 @@ DROP TABLE cast_order;
 
 statement ok
 DROP TABLE cast_order_src;
+
+##########
+# Multi-column hash join IN list dynamic filter with Utf8View keys across multiple
+# build batches (issue #28385).
+##########
+
+statement ok
+COPY (
+  SELECT 'k' || lpad(CAST(value % 50 AS VARCHAR), 4, '0') AS k,
+         CAST(value % 5 AS INT) AS h,
+         CAST(value AS DOUBLE) AS v,
+         CAST(value % 4 AS BIGINT) AS part
+  FROM generate_series(0, 199)
+) TO 'test_files/scratch/push_down_filter_parquet/inlist_utf8view_fact/'
+STORED AS PARQUET PARTITIONED BY (part);
+
+statement ok
+COPY (
+  SELECT 'k' || lpad(CAST((value % 5) * 10 AS VARCHAR), 4, '0') AS k,
+         CAST(value % 5 AS INT) AS h,
+         CAST(value % 4 AS BIGINT) AS part
+  FROM generate_series(0, 19)
+) TO 'test_files/scratch/push_down_filter_parquet/inlist_utf8view_dim/'
+STORED AS PARQUET PARTITIONED BY (part);
+
+statement ok
+CREATE EXTERNAL TABLE inlist_utf8view_fact STORED AS PARQUET
+LOCATION 'test_files/scratch/push_down_filter_parquet/inlist_utf8view_fact/';
+
+statement ok
+CREATE EXTERNAL TABLE inlist_utf8view_dim STORED AS PARQUET
+LOCATION 'test_files/scratch/push_down_filter_parquet/inlist_utf8view_dim/';
+
+query IR
+SELECT count(*), sum(f.v)
+FROM (SELECT arrow_cast(k, 'Utf8') AS k, h FROM inlist_utf8view_dim) d
+JOIN inlist_utf8view_fact f
+  ON f.k = d.k AND f.h = d.h;
+----
+16 1200
+
+statement ok
+SET datafusion.optimizer.hash_join_inlist_pushdown_max_size = 0;
+
+query IR
+SELECT count(*), sum(f.v)
+FROM (SELECT arrow_cast(k, 'Utf8') AS k, h FROM inlist_utf8view_dim) d
+JOIN inlist_utf8view_fact f
+  ON f.k = d.k AND f.h = d.h;
+----
+16 1200
+
+statement ok
+RESET datafusion.optimizer.hash_join_inlist_pushdown_max_size;
+
+statement ok
+DROP TABLE inlist_utf8view_fact;
+
+statement ok
+DROP TABLE inlist_utf8view_dim;
+
+# The build partitions share one dictionary. The IN list merged from them must
+# not need more dictionary keys than that dictionary has.
+statement ok
+SET datafusion.execution.target_partitions = 3;
+
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+statement ok
+CREATE TABLE inlist_dict_dim AS
+SELECT arrow_cast('some-long-key-' || (value % 120), 'Dictionary(Int8, Utf8View)') AS k,
+       CAST(value % 7 AS INT) AS h
+FROM generate_series(0, 149) t(value);
+
+query I
+COPY (
+  SELECT arrow_cast('some-long-key-' || (value % 120), 'Dictionary(Int8, Utf8View)') AS k,
+         CAST(value % 7 AS INT) AS h
+  FROM generate_series(0, 839) t(value)
+) TO 'test_files/scratch/push_down_filter_parquet/inlist_dict_fact.parquet'
+STORED AS PARQUET;
+----
+840
+
+statement ok
+CREATE EXTERNAL TABLE inlist_dict_fact STORED AS PARQUET
+LOCATION 'test_files/scratch/push_down_filter_parquet/inlist_dict_fact.parquet';
+
+query I
+SELECT count(*)
+FROM inlist_dict_dim d JOIN inlist_dict_fact f ON f.k = d.k AND f.h = d.h;
+----
+150
+
+statement ok
+DROP TABLE inlist_dict_dim;
+
+statement ok
+DROP TABLE inlist_dict_fact;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;

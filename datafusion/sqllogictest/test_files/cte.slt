@@ -2194,3 +2194,31 @@ SET datafusion.execution.target_partitions = 4;
 
 statement ok
 DROP TABLE recursive_spans;
+
+# ExistenceJoinToAggregate must not rewrite a semi join against the work table:
+# the work table changes on every iteration, while the scalar subquery the rule
+# creates runs once, before the first. Kept here rather than in
+# existence_join_to_aggregate.slt because the unparser does not support
+# recursive CTEs (https://github.com/apache/datafusion/issues/27485).
+statement ok
+set datafusion.optimizer.enable_existence_join_to_aggregate = true;
+
+query I
+WITH RECURSIVE t(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT CAST(l.a AS BIGINT) FROM (VALUES (1), (3), (3), (5), (NULL), (1), (7)) l(a) LEFT SEMI JOIN t ON l.a > t.n
+)
+SELECT n FROM t ORDER BY n;
+----
+1
+3
+3
+5
+5
+7
+7
+7
+
+statement ok
+reset datafusion.optimizer.enable_existence_join_to_aggregate;

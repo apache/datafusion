@@ -2681,9 +2681,19 @@ fn encode_aggregate_expr(
             aggr_expr.order_bys(),
             &ctx.expr_ctx(),
         )?;
-    let name = aggr_expr.fun().name().to_string();
-    // The context already applies `(!buf.is_empty()).then_some(buf)`.
-    let fun_definition = ctx.encode_udaf(aggr_expr.fun())?;
+    let (aggregate_function, fun_definition) =
+        match ctx.encode_udaf_definition(aggr_expr.fun())? {
+            crate::proto::EncodedFunction::ByName(fun_definition) => (
+                protobuf::physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(
+                    aggr_expr.fun().name().to_string(),
+                ),
+                fun_definition,
+            ),
+            crate::proto::EncodedFunction::Extension(ext) => (
+                protobuf::physical_aggregate_expr_node::AggregateFunction::Extension(ext),
+                None,
+            ),
+        };
     let human_display = match (aggr_expr.human_display(), aggr_expr.human_display_alias())
     {
         (Some(display), Some(alias)) => encode_human_display_alias(display, alias),
@@ -2695,9 +2705,7 @@ fn encode_aggregate_expr(
         expr_id: None,
         expr_type: Some(protobuf::physical_expr_node::ExprType::AggregateExpr(
             protobuf::PhysicalAggregateExprNode {
-                aggregate_function: Some(
-                    protobuf::physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(name),
-                ),
+                aggregate_function: Some(aggregate_function),
                 expr,
                 ordering_req,
                 distinct: aggr_expr.is_distinct(),
@@ -2843,17 +2851,31 @@ impl AggregateExec {
                         &aggregate.ordering_req,
                         &ctx.expr_ctx(input_schema.as_ref()),
                     )?;
-                let Some(AggregateFunction::UserDefinedAggrFunction(udaf_name)) =
-                    aggregate.aggregate_function.as_ref()
-                else {
-                    return internal_err!(
-                        "Invalid AggregateExpr, missing aggregate_function"
-                    );
+                let udaf = match (
+                    aggregate.aggregate_function.as_ref(),
+                    aggregate.fun_definition.as_deref(),
+                ) {
+                    (Some(AggregateFunction::Extension(ext)), None) => {
+                        datafusion_execution::proto::FunctionDecodeCtx::new(
+                            ctx.task_ctx(),
+                        )
+                        .decode_aggregate_udf(&ext.name, &ext.payload)?
+                    }
+                    (Some(AggregateFunction::Extension(ext)), Some(_)) => {
+                        return internal_err!(
+                            "PhysicalAggregateExprNode carries both extension '{}' and legacy fun_definition",
+                            ext.name
+                        );
+                    }
+                    (Some(AggregateFunction::UserDefinedAggrFunction(udaf_name)), payload) => {
+                        ctx.decode_udaf(udaf_name, payload)?
+                    }
+                    (None, _) => {
+                        return internal_err!(
+                            "Invalid AggregateExpr, missing aggregate_function"
+                        );
+                    }
                 };
-                // The context owns the payload-to-codec and
-                // registry-to-codec fallback order.
-                let udaf =
-                    ctx.decode_udaf(udaf_name, aggregate.fun_definition.as_deref())?;
                 let (human_display, human_display_alias) =
                     split_human_display_alias(&aggregate.human_display, name);
                 let builder = AggregateExprBuilder::new(udaf, args)
@@ -4221,6 +4243,7 @@ mod tests {
         let metrics = merged_aggregate.metrics().unwrap();
         let output_rows = metrics.output_rows().unwrap();
         assert_eq!(12, output_rows);
+        assert_spill_count_metric(spill, merged_aggregate);
 
         Ok(())
     }
@@ -10631,6 +10654,91 @@ mod tests {
         if sorted {
             assert!(output_batches > 1, "test needs many separate emits");
         }
+        Ok(())
+    }
+
+    /// A `Final` above a `PartialReduce` reads the state of a reversed
+    /// `nth_value` correctly (#27458).
+    #[tokio::test]
+    async fn final_over_partial_reduce_follows_reversed_partial() -> Result<()> {
+        use crate::execution_plan::replace_children_if_necessary;
+        use datafusion_functions_aggregate::nth_value::nth_value_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 20, 10])),
+                Arc::new(Int64Array::from(vec![3, 2, 1])),
+            ],
+        )?;
+        let input_sorted_by_b = |descending: bool| -> Result<Arc<dyn ExecutionPlan>> {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(descending, false),
+            )])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Ok(Arc::new(TestMemoryExec::update_cache(&Arc::new(input))))
+        };
+        // nth_value(a, 2 ORDER BY b ASC)
+        let aggr = vec![Arc::new(
+            AggregateExprBuilder::new(
+                nth_value_udaf(),
+                vec![col("a", &schema)?, lit(2i64)],
+            )
+            .order_by(vec![PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(false, false),
+            )])
+            .schema(Arc::clone(&schema))
+            .alias("nth")
+            .build()?,
+        )];
+        let group_by = PhysicalGroupBy::new_single(vec![]);
+        let new_agg =
+            |mode, input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                let group_by = if mode == AggregateMode::Partial {
+                    group_by.clone()
+                } else {
+                    group_by.as_final()
+                };
+                Ok(Arc::new(AggregateExec::try_new(
+                    mode,
+                    group_by,
+                    aggr.clone(),
+                    vec![None],
+                    input,
+                    Arc::clone(&schema),
+                )?))
+            };
+        let partial = new_agg(AggregateMode::Partial, input_sorted_by_b(false)?)?;
+        let reduce = new_agg(AggregateMode::PartialReduce, Arc::clone(&partial))?;
+        let final_agg = new_agg(AggregateMode::Final, Arc::clone(&reduce))?;
+
+        // Rebuild bottom-up over input sorted by `b DESC`, as an optimizer
+        // rule that swaps a join below the aggregate does.
+        let partial =
+            replace_children_if_necessary(partial, vec![input_sorted_by_b(true)?])?;
+        let reduce = replace_children_if_necessary(reduce, vec![partial])?;
+        let final_agg = replace_children_if_necessary(final_agg, vec![reduce])?;
+
+        let batches = crate::collect(final_agg, Arc::new(TaskContext::default())).await?;
+        assert_snapshot!(batches_to_string(&batches), @r"
+        +-----+
+        | nth |
+        +-----+
+        | 20  |
+        +-----+
+        ");
         Ok(())
     }
 }

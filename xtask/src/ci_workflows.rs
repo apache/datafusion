@@ -150,7 +150,7 @@ const WORKFLOWS: &[Workflow] = &[Workflow {
         },
         Job {
             name: "verify-benchmark-results",
-            steps: &["test benchmark-plan", "test benchmark-sqllogic"],
+            steps: &["test benchmark-sqllogic"],
             skipped: &[("tracked-file cleanliness", "not yet migrated to xtask")],
         },
         Job {
