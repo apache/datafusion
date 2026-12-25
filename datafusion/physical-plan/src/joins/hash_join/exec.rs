@@ -30,6 +30,7 @@ use crate::joins::hash_join::regular_join::RegularHashJoinStream;
 use crate::joins::hash_join::shared_bounds::{
     ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
 };
+use crate::joins::hash_join::spilling_join::{BuildCollector, SpillingHashJoinStream};
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
 };
@@ -43,12 +44,13 @@ use crate::joins::utils::{
     update_hash_from_values,
 };
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode, ReservedMap, SharedBitmapBuilder};
-use crate::metrics::{Count, MetricBuilder, MetricCategory};
+use crate::metrics::{Count, MetricBuilder, MetricCategory, SpillMetrics};
 use crate::projection::{
     EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
     try_pushdown_through_join_with_column_indices,
 };
 use crate::repartition::REPARTITION_RANDOM_STATE;
+use crate::spill::spill_manager::SpillManager;
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::{
     ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
@@ -83,8 +85,8 @@ use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, estimate_memory_size, get_record_batch_memory_size,
 };
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
-    plan_err, project_schema,
+    DataFusionError, JoinSide, JoinType, NullEquality, Result, assert_or_internal_err,
+    internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -326,7 +328,7 @@ impl JoinBuildData {
 /// are separated.
 ///
 /// See <https://github.com/apache/datafusion/issues/26361> for details.
-struct CollectedBuild {
+pub(super) struct CollectedBuild {
     not_in: Option<NotInBuild>,
     visited: Option<BooleanBufferBuilder>,
     probe_partitions: usize,
@@ -336,7 +338,7 @@ struct CollectedBuild {
 
 impl CollectedBuild {
     /// Create [`RegularJoinLeftData`]; see [`CollectedBuild`] for the shared setup.
-    fn into_regular_left_data(self) -> Result<RegularJoinLeftData> {
+    pub(super) fn into_regular_left_data(self) -> Result<RegularJoinLeftData> {
         let JoinBuildData::Regular(build) = self.build else {
             return internal_err!("Regular hash join requires a JoinIndexMap build");
         };
@@ -1195,6 +1197,23 @@ impl HashJoinExec {
         (to_right, to_left)
     }
 
+    /// Whether a build side that does not fit in memory can be spilled. See
+    /// [`SpillingHashJoinStream`].
+    fn can_spill(&self, context: &TaskContext) -> bool {
+        // Joining spilled rows later breaks the probe order.
+        let keeps_probe_order = Self::maintains_input_order(self.join_type)[1]
+            && self.right.output_ordering().is_some();
+        context
+            .session_config()
+            .options()
+            .execution
+            .enable_hash_join_spilling
+            && self.mode == PartitionMode::Partitioned
+            && self.prepared_build.is_none()
+            && !keeps_probe_order
+            && context.runtime_env().disk_manager.tmp_files_enabled()
+    }
+
     fn allow_join_dynamic_filter_pushdown(&self, config: &ConfigOptions) -> bool {
         let (_, probe_preserved) = self.join_type.on_lr_is_preserved();
         if !probe_preserved || !config.optimizer.enable_join_dynamic_filter_pushdown {
@@ -1349,7 +1368,7 @@ impl HashJoinExec {
     /// Only used to restore the filter when decoding a serialized plan: every
     /// other code path installs the filter in
     /// [`ExecutionPlan::handle_child_pushdown_result`].
-    fn set_dynamic_filter(
+    pub(super) fn set_dynamic_filter(
         mut self,
         filter: Arc<DynamicFilterPhysicalExpr>,
     ) -> Result<Self> {
@@ -1895,7 +1914,7 @@ impl ExecutionPlan for HashJoinExec {
                 _ => format!("HashJoinInput[{build_partition}]"),
             };
             let reservation = MemoryConsumer::new(name).register(context.memory_pool());
-            Ok::<_, datafusion_common::DataFusionError>(collect_left_input(
+            Ok::<_, DataFusionError>(collect_left_input(
                 self.random_state.random_state().clone(),
                 left_stream,
                 on_left.clone(),
@@ -1937,6 +1956,49 @@ impl ExecutionPlan for HashJoinExec {
         // For the `RegularHashJoinStream` path, prepare build-side data and construct
         // the final stream.
         if let Some(kind) = regular_join {
+            let config = BatchedJoinProcessorConfig {
+                on_right: on_right.clone(),
+                filter: self.filter.clone(),
+                kind,
+                batch_size,
+                right_side_ordered: self.right.output_ordering().is_some(),
+                schema: self.schema(),
+                probe_schema: right_stream.schema(),
+                column_indices: column_indices_after_projection,
+                fetch: self.fetch,
+            };
+            if self.can_spill(&context) {
+                let spill_metrics = SpillMetrics::new(&self.metrics, partition);
+                let spill_manager = |schema| {
+                    SpillManager::new(
+                        context.runtime_env(),
+                        spill_metrics.clone(),
+                        schema,
+                    )
+                    .with_compression_type(context.session_config().spill_compression())
+                };
+                return Ok(SpillingHashJoinStream::new(
+                    partition,
+                    self.left.execute(partition, Arc::clone(&context))?,
+                    right_stream,
+                    BuildCollector {
+                        partition,
+                        random_state: self.random_state.random_state().clone(),
+                        on_left: on_left.clone(),
+                        join_type: self.join_type,
+                        null_equality: self.null_equality,
+                        memory_pool: Arc::clone(context.memory_pool()),
+                        config: Arc::clone(context.session_config().options()),
+                        array_map_created_count: array_map_created_count.clone(),
+                    },
+                    config,
+                    build_accumulator,
+                    spill_manager(self.left.schema()),
+                    spill_manager(self.right.schema()),
+                    join_metrics,
+                )
+                .into_stream());
+            }
             let left_fut = match (&self.prepared_build, self.mode) {
                 (Some(prepared), _) => {
                     let prepared = Arc::clone(prepared);
@@ -1967,17 +2029,6 @@ impl ExecutionPlan for HashJoinExec {
                 build_accumulator,
                 join_metrics.clone(),
             );
-            let config = BatchedJoinProcessorConfig {
-                on_right,
-                filter: self.filter.clone(),
-                kind,
-                batch_size,
-                right_side_ordered: self.right.output_ordering().is_some(),
-                schema: self.schema(),
-                probe_schema: right_stream.schema(),
-                column_indices: column_indices_after_projection,
-                fetch: self.fetch,
-            };
             return Ok(RegularHashJoinStream::new(
                 build,
                 right_stream,
@@ -3084,9 +3135,38 @@ impl CollectLeftAccumulator {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BuildMode {
+pub(super) enum BuildMode {
     Ordinary,
     Prepared,
+}
+
+/// Error of [`collect_left_input`]
+pub(super) struct BuildError {
+    pub(super) error: DataFusionError,
+    /// All build rows, if the join was refused memory for them. `None` for any other
+    /// error, including one of the input running out of memory: its rows are lost.
+    pub(super) unfit: Option<Box<UnfitBuild>>,
+}
+
+/// The rows of a build side that does not fit in memory
+pub(super) struct UnfitBuild {
+    pub(super) batches: Vec<RecordBatch>,
+    /// Covers `batches`, except the last one if that is what did not fit
+    pub(super) reservation: MemoryReservation,
+    /// The rows not read yet; `None` if `batches` holds them all
+    pub(super) input: Option<SendableRecordBatchStream>,
+}
+
+impl From<DataFusionError> for BuildError {
+    fn from(error: DataFusionError) -> Self {
+        Self { error, unfit: None }
+    }
+}
+
+impl From<BuildError> for DataFusionError {
+    fn from(error: BuildError) -> Self {
+        error.error
+    }
 }
 
 /// State for collecting the build-side data during hash join
@@ -3390,7 +3470,7 @@ fn concat_sharing_view_buffers(
 /// `CollectedBuild` containing the physical index, consolidated batch, join key values,
 /// visited indices bitmap, and computed bounds (if requested).
 #[expect(clippy::too_many_arguments)]
-async fn collect_left_input(
+pub(super) async fn collect_left_input(
     random_state: RandomState,
     mut left_stream: SendableRecordBatchStream,
     on_left: Vec<PhysicalExprRef>,
@@ -3405,7 +3485,7 @@ async fn collect_left_input(
     array_map_created_count: Count,
     mode: BuildMode,
     regular: bool,
-) -> Result<CollectedBuild> {
+) -> Result<CollectedBuild, BuildError> {
     let schema = left_stream.schema();
     let prepared = mode == BuildMode::Prepared;
 
@@ -3428,10 +3508,20 @@ async fn collect_left_input(
             }
         }
         let batch_size = state.memory_counter.count_batch(&batch);
-        state.reservation.try_grow(batch_size)?;
-        state.metrics.build_mem_used.add(batch_size);
         state.metrics.build_input_batches.add(1);
         state.metrics.build_input_rows.add(batch.num_rows());
+        if let Err(error) = state.reservation.try_grow(batch_size) {
+            state.batches.push(batch);
+            return Err(BuildError {
+                error,
+                unfit: Some(Box::new(UnfitBuild {
+                    batches: state.batches,
+                    reservation: state.reservation,
+                    input: Some(left_stream),
+                })),
+            });
+        }
+        state.metrics.build_mem_used.add(batch_size);
         state.num_rows += batch.num_rows();
         state.batches.push(batch);
     }
@@ -3448,7 +3538,7 @@ async fn collect_left_input(
 
     // Bind the reservation first so error paths release allocations before their charge.
     let BuildSideState {
-        reservation,
+        mut reservation,
         mut batches,
         num_rows,
         metrics,
@@ -3488,7 +3578,7 @@ async fn collect_left_input(
         copy_bytes,
         &on_left,
         &metrics,
-        reservation,
+        &mut reservation,
         bounds,
         with_visited_indices_bitmap,
         probe_threads_count,
@@ -3500,6 +3590,20 @@ async fn collect_left_input(
         mode,
         regular,
     )
+    .map_err(|error| {
+        let out_of_memory =
+            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_));
+        BuildError {
+            error,
+            unfit: out_of_memory.then(|| {
+                Box::new(UnfitBuild {
+                    batches,
+                    reservation,
+                    input: None,
+                })
+            }),
+        }
+    })
 }
 
 /// Builds the hash table (or perfect-hash [`ArrayMap`]) and the bitmaps over
@@ -3508,9 +3612,10 @@ async fn collect_left_input(
 /// for shared argument documentation.
 ///
 /// `reservation` already covers `batches`; the structures built here grow it
-/// further. On error the reservation is dropped, releasing everything, while
-/// `batches` keeps every build row (possibly concatenated into one batch) for
-/// callers that need to recover from a failed build.
+/// further. On success the reservation moves into the result. On error `batches`
+/// keeps every build row (possibly concatenated into one batch) and
+/// `reservation` still covers them, for callers that need to recover from a
+/// failed build.
 #[expect(clippy::too_many_arguments)]
 fn build_in_memory(
     random_state: &RandomState,
@@ -3522,7 +3627,7 @@ fn build_in_memory(
     copy_bytes: usize,
     on_left: &[PhysicalExprRef],
     metrics: &BuildProbeJoinMetrics,
-    mut reservation: MemoryReservation,
+    reservation: &mut MemoryReservation,
     mut bounds: Option<PartitionBounds>,
     with_visited_indices_bitmap: bool,
     probe_threads_count: usize,
@@ -3546,7 +3651,7 @@ fn build_in_memory(
     let batch = if prepared {
         concat_batches(schema, batches.iter())?
     } else {
-        concat_build_batches(schema, batches, input_bytes, &mut reservation, metrics)?
+        concat_build_batches(schema, batches, input_bytes, reservation, metrics)?
     };
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
 
@@ -3696,7 +3801,7 @@ fn build_in_memory(
                 &left_values,
                 &normalized_values,
                 random_state,
-                &mut reservation,
+                reservation,
                 metrics,
             )
         })
@@ -3761,7 +3866,7 @@ fn build_in_memory(
         // buffers, including through multi-key StructArray children.
         let retained = RecordBatchMemoryCounter::new().count_batch(&batch);
         prepared::reconcile_prepared_copy_reservation(
-            &reservation,
+            reservation,
             input_bytes,
             copy_bytes,
             retained,
@@ -3786,7 +3891,7 @@ fn build_in_memory(
             values: normalized_values,
             bounds,
             membership,
-            reservation,
+            reservation: reservation.take(),
         }))
     } else {
         let map = Arc::new(ReservedMap::new(
@@ -3800,7 +3905,7 @@ fn build_in_memory(
             values: normalized_values,
             bounds,
             membership,
-            reservation,
+            reservation: reservation.take(),
         }))
     };
 
@@ -3938,7 +4043,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                    Err(DataFusionError::ResourcesExhausted(_))
                 ));
                 assert_eq!(reservation.size(), 0);
                 assert_eq!(metrics.build_mem_used.value(), 0);

@@ -654,6 +654,7 @@ pub struct BatchPartitioner {
 enum BatchPartitionerState {
     Hash {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
+        random_state: SeededRandomState,
         partition_divisor: DivisorU64,
         hash_buffer: Vec<u64>,
         indices: Vec<Vec<u32>>,
@@ -1001,6 +1002,7 @@ impl BatchPartitioner {
         Ok(Self {
             state: BatchPartitionerState::Hash {
                 exprs,
+                random_state: REPARTITION_RANDOM_STATE,
                 partition_divisor,
                 hash_buffer: vec![],
                 indices: vec![vec![]; num_partitions],
@@ -1009,6 +1011,16 @@ impl BatchPartitioner {
             unshared_output: None,
             closed_outputs: vec![],
         })
+    }
+
+    /// Hash rows with `seed` instead of the [`REPARTITION_RANDOM_STATE`], to split
+    /// rows that a [`RepartitionExec`] has already put in one partition. Has no
+    /// effect unless this is a hash partitioner.
+    pub(crate) fn with_hash_seed(mut self, seed: u64) -> Self {
+        if let BatchPartitionerState::Hash { random_state, .. } = &mut self.state {
+            *random_state = SeededRandomState::with_seed(seed);
+        }
+        self
     }
 
     /// Create a new [`BatchPartitioner`] for round-robin repartitioning.
@@ -1250,6 +1262,7 @@ impl BatchPartitioner {
                 }
                 BatchPartitionerState::Hash {
                     exprs,
+                    random_state,
                     partition_divisor,
                     hash_buffer,
                     indices,
@@ -1263,11 +1276,7 @@ impl BatchPartitioner {
                     hash_buffer.clear();
                     hash_buffer.resize(batch.num_rows(), 0);
 
-                    create_hashes(
-                        &arrays,
-                        REPARTITION_RANDOM_STATE.random_state(),
-                        hash_buffer,
-                    )?;
+                    create_hashes(&arrays, random_state.random_state(), hash_buffer)?;
 
                     for v in indices.iter_mut() {
                         v.clear();
