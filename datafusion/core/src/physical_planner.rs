@@ -84,7 +84,9 @@ use datafusion_expr::logical_plan::builder::wrap_projection_for_join_if_necessar
 use datafusion_expr::physical_planning_context::{
     PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
 };
-use datafusion_expr::utils::{expr_to_columns, split_conjunction};
+use datafusion_expr::utils::{
+    expr_to_columns, grouping_set_to_exprlist, split_conjunction,
+};
 use datafusion_expr::{
     Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
     Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
@@ -2315,8 +2317,8 @@ impl DefaultPhysicalPlanner {
             Ok(PhysicalGroupBy::new(vec![], vec![], vec![], false))
         } else {
             Ok(PhysicalGroupBy::new_single(
-                group_expr
-                    .iter()
+                grouping_set_to_exprlist(group_expr)?
+                    .into_iter()
                     .map(|e| {
                         tuple_err((
                             create_physical_expr(
