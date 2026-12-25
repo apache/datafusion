@@ -12,6 +12,7 @@ use arrow::ffi::FFI_ArrowSchema;
 use arrow_schema::FieldRef;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_expr::proto::{FunctionEncodeCtx, UDFState};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
@@ -30,6 +31,7 @@ use crate::config::FFI_ConfigOptions;
 use crate::expr::columnar_value::FFI_ColumnarValue;
 use crate::expr::expr_properties::{FFI_ExprProperties, FFI_SortProperties};
 use crate::placement::FFI_ExpressionPlacement;
+use crate::proto::udf_state::FFI_UDFState;
 use crate::util::{
     FFI_Option, FFI_Result, rvec_wrapped_to_vec_datatype, vec_datatype_to_rvec_wrapped,
 };
@@ -133,6 +135,10 @@ pub struct FFI_ScalarUDF {
     /// literal argument is passed as a single row array.
     pub should_evaluate_const:
         unsafe extern "C" fn(udf: &Self, args: SVec<WrappedArray>) -> FFI_Result<bool>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::try_encode_state`].
+    pub try_encode_state:
+        unsafe extern "C" fn(udf: &Self) -> FFI_Result<FFI_Option<FFI_UDFState>>,
 }
 
 unsafe impl Send for FFI_ScalarUDF {}
@@ -252,6 +258,18 @@ unsafe extern "C" fn should_evaluate_const_fn_wrapper(
     sresult!(result)
 }
 
+unsafe extern "C" fn try_encode_state_fn_wrapper(
+    udf: &FFI_ScalarUDF,
+) -> FFI_Result<FFI_Option<FFI_UDFState>> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = udf
+        .inner()
+        .try_encode_state(&ctx)
+        .map(|opt| opt.map(FFI_UDFState::from).into());
+
+    sresult!(state)
+}
+
 unsafe extern "C" fn with_updated_config_fn_wrapper(
     udf: &FFI_ScalarUDF,
     config: FFI_ConfigOptions,
@@ -365,6 +383,7 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
             output_ordering: output_ordering_fn_wrapper,
             strictly_order_preserving: strictly_order_preserving_fn_wrapper,
             should_evaluate_const: should_evaluate_const_fn_wrapper,
+            try_encode_state: try_encode_state_fn_wrapper,
         }
     }
 }
@@ -624,6 +643,11 @@ impl ScalarUDFImpl for ForeignScalarUDF {
             );
             false
         })
+    }
+
+    fn try_encode_state(&self, _ctx: &FunctionEncodeCtx<'_>) -> Result<Option<UDFState>> {
+        let result = unsafe { (self.udf.try_encode_state)(&self.udf) };
+        df_result!(result).map(|opt| opt.into_option().map(UDFState::from))
     }
 }
 

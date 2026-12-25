@@ -9,6 +9,7 @@ use arrow::ffi::FFI_ArrowSchema;
 use arrow_schema::FieldRef;
 use datafusion_common::{DataFusionError, Result, ffi_datafusion_err};
 use datafusion_expr::function::AggregateFunctionSimplification;
+use datafusion_expr::proto::{FunctionEncodeCtx, UDFState};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, DistinctHandling, GroupsAccumulator,
@@ -30,6 +31,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::arrow_wrappers::WrappedSchema;
+use crate::proto::udf_state::FFI_UDFState;
 use crate::util::{
     FFI_Option, FFI_Result, rvec_wrapped_to_vec_datatype, rvec_wrapped_to_vec_fieldref,
     vec_datatype_to_rvec_wrapped, vec_fieldref_to_rvec_wrapped,
@@ -141,6 +143,10 @@ pub struct FFI_AggregateUDF {
     /// FFI equivalent to [`AggregateUDF::distinct_handling`]
     pub distinct_handling:
         unsafe extern "C" fn(udaf: &FFI_AggregateUDF) -> FFI_DistinctHandling,
+
+    /// FFI equivalent to [`AggregateUDFImpl::try_encode_state`].
+    pub try_encode_state:
+        unsafe extern "C" fn(udaf: &Self) -> FFI_Result<FFI_Option<FFI_UDFState>>,
 }
 
 unsafe impl Send for FFI_AggregateUDF {}
@@ -335,6 +341,17 @@ unsafe extern "C" fn distinct_handling_fn_wrapper(
     unsafe { udaf.inner().distinct_handling().into() }
 }
 
+unsafe extern "C" fn try_encode_state_fn_wrapper(
+    udaf: &FFI_AggregateUDF,
+) -> FFI_Result<FFI_Option<FFI_UDFState>> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = unsafe { udaf.inner() }
+        .try_encode_state(&ctx)
+        .map(|opt| opt.map(FFI_UDFState::from).into());
+
+    sresult!(state)
+}
+
 unsafe extern "C" fn coerce_types_fn_wrapper(
     udaf: &FFI_AggregateUDF,
     arg_types: SVec<WrappedSchema>,
@@ -412,6 +429,7 @@ impl From<Arc<AggregateUDF>> for FFI_AggregateUDF {
             library_marker_id: crate::get_library_marker_id,
             supports_null_handling_clause: supports_null_handling_clause_fn_wrapper,
             distinct_handling: distinct_handling_fn_wrapper,
+            try_encode_state: try_encode_state_fn_wrapper,
         }
     }
 }
@@ -625,6 +643,11 @@ impl AggregateUDFImpl for ForeignAggregateUDF {
                 df_result!((self.udaf.coerce_types)(&self.udaf, arg_types))?;
             Ok(rvec_wrapped_to_vec_datatype(&result_types)?)
         }
+    }
+
+    fn try_encode_state(&self, _ctx: &FunctionEncodeCtx<'_>) -> Result<Option<UDFState>> {
+        let result = unsafe { (self.udaf.try_encode_state)(&self.udaf) };
+        df_result!(result).map(|opt| opt.into_option().map(UDFState::from))
     }
 }
 
