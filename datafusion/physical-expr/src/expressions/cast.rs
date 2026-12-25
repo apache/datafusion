@@ -614,11 +614,12 @@ impl PhysicalExpr for CastExpr {
         // A cast is nullable if **either** the child is nullable or the
         // target field allows nulls.  This conservative rule prevents
         // optimizers from assuming a non-null result when a null input could
-        // still propagate.  `return_field()` continues to expose the exact
-        // target metadata separately.
+        // still propagate.  A safe cast can also turn a non-null input into
+        // NULL.  `return_field()` continues to expose the exact target
+        // metadata separately.
         let child_nullable = self.expr.nullable(input_schema)?;
         let target_nullable = self.resolved_target_field(input_schema)?.is_nullable();
-        Ok(child_nullable || target_nullable)
+        Ok(child_nullable || target_nullable || self.cast_options.safe)
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
@@ -1333,6 +1334,7 @@ mod tests {
             .expect("failed to convert to array");
 
         assert!(result_safe.is_null(0));
+        assert!(expression_safe.nullable(&schema)?);
 
         Ok(())
     }

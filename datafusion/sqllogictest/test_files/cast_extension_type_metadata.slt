@@ -141,8 +141,7 @@ FROM (
 ----
 00010203040506070809000102030506 NULL
 
-# max and min keep the extension type of their argument. The NULL row makes the column
-# nullable, see https://github.com/apache/datafusion/issues/26469 for a non-null column.
+# max and min keep the extension type of their argument
 query ?T?T
 SELECT
     max(uuid_val),
@@ -154,8 +153,7 @@ FROM (
     FROM (
         VALUES
             (X'00010203040506070809000102030506'),
-            (X'00010203040506070809000102030507'),
-            (NULL)
+            (X'00010203040506070809000102030507')
     ) AS uuids(raw)
 );
 ----
@@ -232,3 +230,57 @@ SELECT id, arrow_metadata(id) FROM merged ORDER BY id;
 
 statement ok
 DROP TABLE merged;
+
+# Aggregates compare the logical and physical schemas of the cast, so both
+# layers need the same nullability for a nullable explicit target over a
+# required source.
+statement ok
+CREATE TABLE uuid_src AS VALUES
+    (arrow_cast(X'00010203040506070809000102030506', 'FixedSizeBinary(16)')),
+    (arrow_cast(X'0f0e0d0c0b0a09080706050403020100', 'FixedSizeBinary(16)'));
+
+query I
+SELECT count(u) FROM (SELECT CAST(column1 AS UUID) AS u FROM uuid_src);
+----
+2
+
+query I
+SELECT count(DISTINCT u) FROM (SELECT CAST(column1 AS UUID) AS u FROM uuid_src);
+----
+2
+
+query ?I
+SELECT u, count(*) FROM (SELECT CAST(column1 AS UUID) AS u FROM uuid_src)
+GROUP BY u
+ORDER BY u;
+----
+00010203040506070809000102030506 1
+0f0e0d0c0b0a09080706050403020100 1
+
+query I
+SELECT count(v) FROM (SELECT CAST(CAST(column1 AS UUID) AS BYTEA) AS v FROM uuid_src);
+----
+2
+
+# The UUID target field is nullable, so the cast is nullable even over a NOT NULL
+# column. A type-only cast keeps the nullability of its input.
+query TTT
+DESCRIBE SELECT CAST(column1 AS UUID) AS id, CAST(column1 AS BYTEA) AS bytes FROM uuid_src;
+----
+id FixedSizeBinary(16) YES
+bytes Binary NO
+
+statement ok
+CREATE TABLE uuid_ctas AS SELECT CAST(column1 AS UUID) AS id FROM uuid_src;
+
+query ?T
+SELECT id, arrow_metadata(id, 'ARROW:extension:name') FROM uuid_ctas ORDER BY id;
+----
+00010203040506070809000102030506 arrow.uuid
+0f0e0d0c0b0a09080706050403020100 arrow.uuid
+
+statement ok
+DROP TABLE uuid_ctas;
+
+statement ok
+DROP TABLE uuid_src;
