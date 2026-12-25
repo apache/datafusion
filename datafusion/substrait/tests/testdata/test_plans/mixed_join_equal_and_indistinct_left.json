@@ -1,8 +1,18 @@
 {
+  "extensionUrns": [
+    {
+      "extensionUrnAnchor": 1,
+      "urn": "extension:io.substrait:functions_comparison"
+    },
+    {
+      "extensionUrnAnchor": 2,
+      "urn": "extension:io.substrait:functions_boolean"
+    }
+  ],
   "extensions": [
-    { "extensionFunction": { "functionAnchor": 0, "name": "is_not_distinct_from" } },
-    { "extensionFunction": { "functionAnchor": 1, "name": "equal" } },
-    { "extensionFunction": { "functionAnchor": 2, "name": "and" } }
+    { "extensionFunction": { "extensionUrnReference": 1, "functionAnchor": 0, "name": "is_not_distinct_from" } },
+    { "extensionFunction": { "extensionUrnReference": 1, "functionAnchor": 1, "name": "equal" } },
+    { "extensionFunction": { "extensionUrnReference": 2, "functionAnchor": 2, "name": "and" } }
   ],
   "relations": [{
     "root": {

@@ -1,7 +1,7 @@
 {
-  "extensionUris": [
+  "extensionUrns": [
     {
-      "uri": "https://github.com/substrait-io/substrait/blob/main/extensions/functions_aggregate_generic.yaml"
+      "urn": "extension:io.substrait:functions_aggregate_generic"
     }
   ],
   "extensions": [
