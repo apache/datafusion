@@ -20,6 +20,7 @@ use crate::statistics::MinMaxStatistics;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::Result;
 use datafusion_common::stats::{Precision, is_known_empty};
+use datafusion_common::types::NativeType;
 use datafusion_physical_expr::equivalence::project_orderings;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionExprs;
@@ -111,18 +112,17 @@ impl FileScanConfig {
             return Ok(new_config);
         }
 
-        let projection = new_config.file_source.projection();
-        let projection_indices =
-            projection.and_then(ordered_column_indices_from_projection);
-        // A computed projection can move the sort key to another index.
-        // Without a mapping we might use a different column's statistics.
-        if reverse_file_groups && projection.is_some() && projection_indices.is_none() {
+        if reverse_file_groups {
+            new_config.reorder_files_for_reverse_scan(order)?;
+            // Reordering files alone cannot reverse the rows within each file.
             new_config.output_ordering.clear();
             return Ok(new_config);
         }
 
-        // File listings need not follow the declared ordering. For inexact reverse
-        // scans, the reversed listing is a fallback when statistics are unavailable.
+        let projection_indices = new_config
+            .file_source
+            .projection()
+            .and_then(ordered_column_indices_from_projection);
         let all_non_overlapping =
             if let Some(sort_order) = LexOrdering::new(order.iter().cloned()) {
                 let projected_schema = new_config.projected_schema()?;
@@ -182,8 +182,6 @@ impl FileScanConfig {
             (true, true) => new_config
                 .eq_properties()
                 .ordering_satisfy(order.iter().cloned())?,
-            // Reordering files alone cannot reverse the rows within each file.
-            (true, false) if reverse_file_groups => false,
             // Source returned `Inexact`; re-validate against the
             // reordered file groups to decide whether to upgrade.
             //
@@ -215,6 +213,41 @@ impl FileScanConfig {
         }
 
         Ok(new_config)
+    }
+
+    /// Use the table's column statistics to prioritize files for an inexact
+    /// reverse scan. Keep the reversed listing if the keys cannot guide TopK.
+    fn reorder_files_for_reverse_scan(
+        &mut self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<()> {
+        let schema = self.file_source.table_schema().table_schema();
+        let projection = self.file_source.projection();
+        let mut keys = order.to_vec();
+        for key in &mut keys {
+            if let Some(projection) = projection {
+                key.expr = projection.unproject_expr(&key.expr)?;
+            }
+            if !key.expr.is::<Column>() {
+                return Ok(());
+            }
+            // Parquet min/max can exclude NaNs, so reordering can cause TopK
+            // to prune a file containing the largest value (#15812).
+            if NativeType::from(key.expr.data_type(schema)?).is_float() {
+                return Ok(());
+            }
+        }
+        let Some(order) = LexOrdering::new(keys) else {
+            return Ok(());
+        };
+        self.file_groups = sort_files_within_groups_by_statistics(
+            &self.file_groups,
+            &order,
+            schema,
+            None,
+        )
+        .file_groups;
+        Ok(())
     }
 
     /// Finishes a pushdown whose source result is `Inexact`, or an `Exact`

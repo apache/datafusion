@@ -3439,15 +3439,19 @@ mod tests {
         Ok(())
     }
 
-    fn make_file_with_stats(name: &str, min: f64, max: f64) -> PartitionedFile {
+    fn make_file_with_stats<T: Into<ScalarValue>>(
+        name: &str,
+        min: T,
+        max: T,
+    ) -> PartitionedFile {
         PartitionedFile::new(name.to_string(), 1024).with_statistics(Arc::new(
             Statistics {
                 num_rows: Precision::Exact(100),
                 total_byte_size: Precision::Exact(1024),
                 column_statistics: vec![ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
-                    max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
+                    min_value: Precision::Exact(min.into()),
+                    max_value: Precision::Exact(max.into()),
                     ..Default::default()
                 }],
             },
@@ -4237,9 +4241,9 @@ mod tests {
     }
 
     #[test]
-    fn sort_pushdown_reverse_preserves_file_order_with_stats() -> Result<()> {
+    fn sort_pushdown_reverse_sorts_files_by_stats() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(InexactSortPushdownSource::new(table_schema));
 
@@ -4251,10 +4255,9 @@ mod tests {
                 ]);
 
         // DESC should read the highest values first regardless of the file listing.
-        let low = make_file_with_stats("file1", 0.0, 9.0);
-        let mid = make_file_with_stats("file2", 10.0, 19.0);
-        let high = make_file_with_stats("file3", 20.0, 30.0);
-        let mut file_orders = Vec::new();
+        let low = make_file_with_stats("file1", 0, 9);
+        let mid = make_file_with_stats("file2", 10, 19);
+        let high = make_file_with_stats("file3", 20, 30);
         for files in [
             [&low, &mid, &high],
             [&high, &mid, &low],
@@ -4273,11 +4276,69 @@ mod tests {
 
             let names = pushed_config.file_groups[0]
                 .iter()
-                .map(|file| file.object_meta.location.to_string())
+                .map(|file| file.object_meta.location.as_ref())
                 .collect::<Vec<_>>();
-            file_orders.push(names);
+            assert_eq!(names, ["file3", "file2", "file1"]);
         }
-        assert_eq!(file_orders, [["file3", "file2", "file1"]; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn sort_pushdown_reverse_with_multiple_keys() -> Result<()> {
+        let tenant = PhysicalSortExpr::new_default(Arc::new(Column::new("tenant", 0)))
+            .nulls_last();
+        let ts = PhysicalSortExpr::new_default(Arc::new(Column::new("ts", 1)));
+        let column_stats = |value: ScalarValue| ColumnStatistics {
+            min_value: Precision::Exact(value.clone()),
+            max_value: Precision::Exact(value),
+            null_count: Precision::Exact(0),
+            ..Default::default()
+        };
+        // A float anywhere in the ordering should keep the reversed listing.
+        for (ts_type, expected) in [
+            (DataType::Int32, ["high", "low"]),
+            (DataType::Float64, ["low", "high"]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("tenant", DataType::Int32, true),
+                Field::new("ts", ts_type.clone(), true),
+            ]));
+            let source =
+                Arc::new(InexactSortPushdownSource::new(TableSchema::from(schema)));
+            let file = |name: &str, value: i32| -> Result<_> {
+                let timestamp = ScalarValue::from(value).cast_to(&ts_type)?;
+                let stats = Statistics {
+                    num_rows: Precision::Exact(10),
+                    column_statistics: vec![
+                        column_stats(1.into()),
+                        column_stats(timestamp),
+                    ],
+                    ..Default::default()
+                };
+                Ok(PartitionedFile::new(name, 1024).with_statistics(Arc::new(stats)))
+            };
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(vec![
+                        file("high", 2)?,
+                        file("low", 1)?,
+                    ]))
+                    .with_output_ordering(vec![LexOrdering::from([
+                        tenant.clone(),
+                        ts.clone(),
+                    ])])
+                    .build();
+            let result = config.try_pushdown_sort(&[tenant.reverse(), ts.reverse()])?;
+            let SortOrderPushdownResult::Inexact { inner } = result else {
+                panic!("Expected Inexact for reverse scan, got {result:?}");
+            };
+            let scan = inner.downcast_ref::<FileScanConfig>().unwrap();
+            let names = scan.file_groups[0]
+                .iter()
+                .map(|file| file.object_meta.location.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected, "{ts_type:?}");
+        }
         Ok(())
     }
 
