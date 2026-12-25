@@ -28,6 +28,7 @@ use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::limit::GlobalLimitExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
+use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, SortOrderPushdownResult, collect,
 };
@@ -1195,20 +1196,20 @@ fn test_sort_pushdown_with_test_scan_arbitrary_ordering() {
     let source_ordering = LexOrdering::new(vec![a.clone(), b.clone()]).unwrap();
     let source = test_scan_with_ordering(schema.clone(), source_ordering);
 
-    // Request [a ASC, b DESC] - NOT a simple reverse, but TestScan accepts it
+    // The inexact rewrite keeps the prefix on a, so TopK can still stop early.
     let mixed_ordering = LexOrdering::new(vec![a, b.reverse()]).unwrap();
-    let plan = sort_exec(mixed_ordering, source);
+    let plan = sort_exec_with_fetch(mixed_ordering, Some(3), source);
 
     insta::assert_snapshot!(
         OptimizationTest::new(plan, PushdownSort::new(), true),
         @r"
     OptimizationTest:
       input:
-        - SortExec: expr=[a@0 ASC, b@1 DESC NULLS LAST], preserve_partitioning=[false]
+        - SortExec: TopK(fetch=3), expr=[a@0 ASC, b@1 DESC NULLS LAST], preserve_partitioning=[false], sort_prefix=[a@0 ASC]
         -   TestScan: output_ordering=[a@0 ASC, b@1 ASC]
       output:
         Ok:
-          - SortExec: expr=[a@0 ASC, b@1 DESC NULLS LAST], preserve_partitioning=[false]
+          - SortExec: TopK(fetch=3), expr=[a@0 ASC, b@1 DESC NULLS LAST], preserve_partitioning=[false], sort_prefix=[a@0 ASC]
           -   TestScan: output_ordering=[a@0 ASC, b@1 ASC], requested_ordering=[a@0 ASC, b@1 DESC NULLS LAST]
     "
     );
@@ -1875,6 +1876,64 @@ fn test_sort_pushdown_through_union_all_unsupported_standalone_topk_unchanged() 
           -     DataSourceExec: partitions=1, partition_sizes=[0]
     "
     );
+}
+
+#[test]
+fn test_inexact_pushdown_preserves_topk_prefix_under_merge() -> Result<()> {
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let b = sort_expr("b", &schema);
+    let prefix = LexOrdering::from([a.clone(), b.clone()]);
+    let left = test_scan_with_ordering(schema.clone(), prefix.clone());
+    let right = parquet_exec_with_sort(schema.clone(), vec![[b.clone()].into()]);
+    let predicate = expressions::binary(
+        Arc::clone(&a.expr),
+        datafusion_expr::Operator::Eq,
+        expressions::lit(1i64),
+        &schema,
+    )?;
+    // Both partitions satisfy [a, b]. Reordering the right scan loses b
+    // but leaves a constant, shortening the union's prefix to [a].
+    let union = union_exec(vec![left, filter_exec(predicate, right)]);
+    let ordering = LexOrdering::from([a, b, sort_expr("c", &schema)]);
+    assert_eq!(union.output_ordering(), Some(&prefix));
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(ordering.clone(), Some(3), union);
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 3);
+
+    let mut config = ConfigOptions::new();
+    config.optimizer.enable_sort_pushdown = true;
+    let optimized = PushdownSort::new().optimize(plan, &config)?;
+    let merge = optimized.downcast_ref::<SortPreservingMergeExec>().unwrap();
+    let topk = merge.input().downcast_ref::<SortExec>().unwrap();
+    assert_eq!(topk.input().output_ordering(), Some(&prefix));
+    Ok(())
+}
+
+#[test]
+fn test_inexact_pushdown_preserves_satisfied_sort_without_fetch() -> Result<()> {
+    use datafusion_physical_plan::execution_plan::EmissionType;
+
+    let schema = schema();
+    let a = sort_expr("a", &schema);
+    let b = sort_expr("b", &schema);
+    let predicate = expressions::binary(
+        Arc::clone(&a.expr),
+        datafusion_expr::Operator::Eq,
+        Arc::clone(&b.expr),
+        &schema,
+    )?;
+    let source = parquet_exec_with_sort(schema, vec![[a].into()]);
+    let filter = filter_exec(predicate, source);
+    let plan = sort_exec([b].into(), filter);
+    assert_eq!(plan.pipeline_behavior(), EmissionType::Incremental);
+
+    let mut config = ConfigOptions::new();
+    config.optimizer.enable_sort_pushdown = true;
+    let optimized = PushdownSort::new().optimize(plan, &config)?;
+    // A fully ordered input lets SortExec pass batches through without sorting.
+    assert_eq!(optimized.pipeline_behavior(), EmissionType::Incremental);
+    Ok(())
 }
 
 // Verify that PushdownSort pushes TopK sort requirements through FilterExec to the scan.

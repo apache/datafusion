@@ -213,6 +213,15 @@ physical_plan
 03)----FilterExec: id@0 = b@2, projection=[b@2, v@1]
 04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 
+# The same prefix must survive when the filter feeds TopK directly.
+query TT
+EXPLAIN SELECT b, v FROM cast_union WHERE id = b ORDER BY b, v LIMIT 3;
+----
+physical_plan
+01)SortExec: TopK(fetch=3), expr=[b@0 ASC NULLS LAST, v@1 ASC NULLS LAST], preserve_partitioning=[false], sort_prefix=[b@0 ASC NULLS LAST]
+02)--FilterExec: id@0 = b@2, projection=[b@2, v@1]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
 statement ok
 DROP TABLE cast_union;
 
