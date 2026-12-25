@@ -11,7 +11,7 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{Alias, WindowFunction, WindowFunctionParams};
 use datafusion_expr::test::function_stub::{
-    count_udaf, max, max_udaf, min_udaf, sum, sum_udaf,
+    count, count_udaf, max, max_udaf, min_udaf, sum, sum_udaf,
 };
 use datafusion_expr::{
     ColumnarValue, EmptyRelation, Expr, Extension, LogicalPlan, LogicalPlanBuilder,
@@ -3654,6 +3654,183 @@ fn test_unparse_stacked_windows_without_projection() -> Result<()> {
         @"SELECT *, row_number() OVER (PARTITION BY test.k ORDER BY test.v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx, rank() OVER (ORDER BY test.v DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rank_idx FROM test"
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_unparse_aggregate_over_distinct_and_limit() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let distinct = table_scan(Some("pairs"), &schema, None)?
+        .distinct()?
+        .aggregate(Vec::<Expr>::new(), vec![count(col("pairs.id"))])?
+        .build()?;
+    let limit = table_scan(Some("pairs"), &schema, None)?
+        .limit(1, Some(10))?
+        .aggregate(vec![col("pairs.id")], Vec::<Expr>::new())?
+        .build()?;
+
+    for (unparser, distinct_alias, limit_alias) in [
+        (Unparser::new(&SqliteDialect {}), "", ""),
+        (
+            Unparser::new(&UnparserMySqlDialect {}),
+            " AS `derived_distinct`",
+            " AS `derived_limit`",
+        ),
+    ] {
+        assert_eq!(
+            unparser.plan_to_sql(&distinct)?.to_string(),
+            format!(
+                "SELECT count(`id`) FROM (SELECT DISTINCT * FROM `pairs`){distinct_alias}"
+            )
+        );
+        assert_eq!(
+            unparser.plan_to_sql(&limit)?.to_string(),
+            format!(
+                "SELECT `id` FROM (SELECT * FROM `pairs` LIMIT 10 OFFSET 1){limit_alias} GROUP BY `id`"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_unparse_aggregate_over_sorted_limit_keeps_inner_sort_qualified() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = table_scan(Some("pairs"), &schema, None)?
+        .sort(vec![col("pairs.id").sort(true, true)])?
+        .limit(1, Some(3))?
+        .aggregate(Vec::<Expr>::new(), vec![sum(col("pairs.id")).alias("n")])?
+        .filter(col("n").gt(lit(2i64)))?
+        .build()?;
+    assert_eq!(
+        Unparser::new(&UnparserMySqlDialect {})
+            .plan_to_sql(&plan)?
+            .to_string(),
+        "SELECT sum(`id`) AS `n` FROM (SELECT * FROM `pairs` ORDER BY `pairs`.`id` ASC LIMIT 3 OFFSET 1) AS `derived_limit` HAVING (sum(`id`) > 2)"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_group_and_aggregate_over_distinct_follow_plan_schema() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = table_scan(Some("pairs"), &schema, None)?
+        .distinct()?
+        .aggregate(vec![col("pairs.id")], vec![count(lit(1i32)).alias("n")])?
+        .build()?;
+    assert_eq!(
+        Unparser::new(&UnparserMySqlDialect {})
+            .plan_to_sql(&plan)?
+            .to_string(),
+        "SELECT `id`, count(1) AS `n` FROM (SELECT DISTINCT * FROM `pairs`) AS `derived_distinct` GROUP BY `id`"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_aggregate_over_distinct_rejects_shadowed_group_key() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, true),
+    ]);
+    for name in ["id", "ID"] {
+        let plan = table_scan(Some("pairs"), &schema, None)?
+            .distinct()?
+            .aggregate(
+                vec![col("pairs.id").alias("group_id")],
+                vec![count(col("pairs.grp")).alias(name)],
+            )?
+            .sort(vec![col("group_id").sort(true, true)])?
+            .build()?;
+        for unparser in [
+            Unparser::new(&SqliteDialect {}),
+            Unparser::new(&UnparserMySqlDialect {}),
+        ] {
+            let err = unparser.plan_to_sql(&plan).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("output alias shadows input column id"),
+                "{err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_unparse_projection_shadowing_aggregate_in_sort_and_filter() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let aggregate = table_scan(Some("pairs"), &schema, None)?
+        .distinct()?
+        .aggregate(vec![col("pairs.id")], vec![count(lit(1i32)).alias("n")])?;
+    for (projection, name) in [
+        (
+            vec![col("pairs.id").alias("n"), col("n").alias("counted")],
+            "n",
+        ),
+        (
+            vec![col("pairs.id").alias("group_id"), col("n").alias("id")],
+            "id",
+        ),
+    ] {
+        let projected = aggregate.clone().project(projection)?;
+        for plan in [
+            projected
+                .clone()
+                .sort(vec![col(name).sort(true, true)])?
+                .build()?,
+            projected
+                .clone()
+                .sort(vec![(col(name) + lit(0i64)).sort(true, true)])?
+                .build()?,
+            projected.filter(col(name).gt(lit(1i64)))?.build()?,
+        ] {
+            let err = Unparser::new(&SqliteDialect {})
+                .plan_to_sql(&plan)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("projection shadows aggregate output"),
+                "{err}"
+            );
+        }
+    }
+    for case_variant in [
+        aggregate
+            .clone()
+            .project(vec![col("n").alias("ID"), col("pairs.id")])?
+            .sort(vec![col("pairs.id").sort(true, true)])?
+            .build()?,
+        aggregate
+            .project(vec![col("pairs.id").alias("id"), col("n").alias("ID")])?
+            .sort(vec![Expr::Column(Column::from_name("ID")).sort(true, true)])?
+            .build()?,
+    ] {
+        let err = Unparser::new(&SqliteDialect {})
+            .plan_to_sql(&case_variant)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("projection shadows aggregate output"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_unparse_aggregate_over_join_keeps_input_relation() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = table_scan(Some("pairs"), &schema, None)?
+        .cross_join(table_scan(Some("other"), &schema, None)?.build()?)?
+        .aggregate(Vec::<Expr>::new(), vec![max(col("other.id"))])?
+        .build()?;
+    assert_eq!(
+        Unparser::new(&UnparserMySqlDialect {})
+            .plan_to_sql(&plan)?
+            .to_string(),
+        "SELECT max(`other`.`id`) FROM `pairs` CROSS JOIN `other`"
+    );
     Ok(())
 }
 
