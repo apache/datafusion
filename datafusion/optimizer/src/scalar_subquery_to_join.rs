@@ -416,8 +416,20 @@ fn build_join(
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
         let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
-        let having_arm = pull_up
+        let pull_up_having_expr = pull_up
             .pull_up_having_expr
+            .map(|f| {
+                f.transform_up(|e| match e {
+                    Expr::Column(c) => Ok(Transformed::yes(Expr::Column(Column::new(
+                        Some(subquery_alias),
+                        c.name,
+                    )))),
+                    _ => Ok(Transformed::no(e)),
+                })
+                .data()
+            })
+            .transpose()?;
+        let having_arm = pull_up_having_expr
             .as_ref()
             .map(|f| (f.clone().is_not_true(), lit(ScalarValue::Null)));
         for (name, result) in expr_map {

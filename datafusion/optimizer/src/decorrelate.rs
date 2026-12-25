@@ -995,13 +995,13 @@ impl PullUpCorrelatedExpr {
         if let Some(pull_up_having) = &self.pull_up_having_expr {
             for col in pull_up_having.column_refs() {
                 let col_expr = Expr::Column(col.clone());
-                // `col` is unqualified but the projection may already have
-                // it as `agg.c`. Check by bare name so that doesn't get
-                // added twice.
+                // `col` is unqualified but the projection may already pass
+                // it through as `agg.c` or an identity alias. Do not treat a
+                // different expression with the same alias (e.g. `0 AS "count(*)"`)
+                // as present, or the pulled-up HAVING would read that alias.
                 let already_present = missing_exprs
                     .iter()
-                    .any(|expr| matches!(expr, Expr::Column(c) if c.name == col.name))
-                    || collides_with_existing(&missing_exprs, &col_expr);
+                    .any(|expr| is_passthrough_col(expr, &col.name));
                 if !already_present {
                     missing_exprs.push(col_expr)
                 }
@@ -1178,6 +1178,22 @@ fn partitions_by_all(expr: &Expr, cols: &BTreeSet<Column>) -> bool {
             .iter()
             .any(|expr| matches!(expr, Expr::Column(c) if c == col))
     })
+}
+
+/// True if `expr` passes through a column named `col_name` unchanged
+/// (directly or via a same-named outer `Alias`).
+fn is_passthrough_col(expr: &Expr, col_name: &str) -> bool {
+    match expr {
+        Expr::Column(c) => c.name == col_name,
+        Expr::Alias(Alias { expr, name, .. }) if name == col_name => {
+            let mut inner = expr.as_ref();
+            while let Expr::Alias(alias) = inner {
+                inner = alias.expr.as_ref();
+            }
+            matches!(inner, Expr::Column(c) if c.name == col_name)
+        }
+        _ => false,
+    }
 }
 
 /// True if `candidate` collides with an existing entry's schema name,

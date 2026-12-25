@@ -5040,6 +5040,46 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
 statement ok
 DROP TABLE c26234;
 
+# Count-bug HAVING with a projection expression aliased to the pulled-up aggregate column name
+statement error Projections require unique expression names
+SELECT o.k FROM t26234 o WHERE EXISTS (
+    SELECT 0 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+);
+
+statement error Projections require unique expression names
+SELECT o.k FROM t26234 o WHERE EXISTS (
+    SELECT 1 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+);
+
+statement error Projections require unique expression names
+SELECT o.k, (
+    SELECT 0 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+) FROM t26234 o ORDER BY o.k;
+
+# Positive controls: identity alias and outer column sharing the aggregate name
+query I
+SELECT o.k FROM t26234 o WHERE EXISTS (
+    SELECT count(*) AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+) ORDER BY o.k;
+----
+2
+
+query II
+SELECT o.k, (
+    SELECT count(*) AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+) FROM t26234 o ORDER BY o.k;
+----
+1 NULL
+2 0
+
+query II
+SELECT o.k, (
+    SELECT count(*) + 2 AS c FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+) FROM (VALUES (1, 99), (2, 99)) o(k, "count(Int64(1))") ORDER BY o.k;
+----
+1 NULL
+2 2
+
 statement ok
 DROP TABLE t26234;
 
