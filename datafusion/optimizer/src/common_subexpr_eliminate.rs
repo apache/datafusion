@@ -4,7 +4,7 @@
 
 //! [`CommonSubexprEliminate`] to avoid redundant computation of common sub-expressions
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ use datafusion_expr::expr::{
 use datafusion_expr::logical_plan::{
     Aggregate, Filter, LogicalPlan, Projection, Sort, Window,
 };
+use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{
     BinaryExpr, Case, Expr, ExpressionPlacement, Operator, SortExpr, col,
 };
@@ -151,8 +152,12 @@ impl CommonSubexprEliminate {
     ) -> Result<Transformed<LogicalPlan>> {
         // Collects window expressions from consecutive `LogicalPlan::Window` nodes into
         // a list.
-        let (window_expr_list, window_schemas, input) =
-            get_consecutive_window_exprs(window);
+        let ConsecutiveWindows {
+            window_expr_list,
+            window_schemas,
+            projections,
+            input,
+        } = get_consecutive_window_exprs(window)?;
 
         // Extract common sub-expressions from the list.
 
@@ -169,22 +174,31 @@ impl CommonSubexprEliminate {
                 common_nodes: common_exprs,
                 new_nodes_list: new_exprs_list,
                 original_nodes_list: original_exprs_list,
-            } => build_common_expr_project_plan(input, common_exprs).map(|new_input| {
-                Transformed::yes((new_exprs_list, new_input, Some(original_exprs_list)))
-            }),
+            } => {
+                let common_columns = common_exprs
+                    .iter()
+                    .map(|(_, alias)| Expr::Column(Column::from_name(alias)))
+                    .collect::<Vec<_>>();
+                build_common_expr_project_plan(input, common_exprs).map(|new_input| {
+                    Transformed::yes((
+                        new_exprs_list,
+                        new_input,
+                        Some((original_exprs_list, common_columns)),
+                    ))
+                })
+            }
             FoundCommonNodes::No {
                 original_nodes_list: original_exprs_list,
             } => Ok(Transformed::no((original_exprs_list, input, None))),
         }?
         // Recurse into the new input.
         // (This is similar to what a `ApplyOrder::TopDown` optimizer rule would do.)
-        .transform_data(|(new_window_expr_list, new_input, window_expr_list)| {
-            self.rewrite(new_input, config)?.map_data(|new_input| {
-                Ok((new_window_expr_list, new_input, window_expr_list))
-            })
+        .transform_data(|(new_window_expr_list, new_input, extracted)| {
+            self.rewrite(new_input, config)?
+                .map_data(|new_input| Ok((new_window_expr_list, new_input, extracted)))
         })?
         // Rebuild the consecutive window nodes.
-        .map_data(|(new_window_expr_list, new_input, window_expr_list)| {
+        .map_data(|(new_window_expr_list, new_input, extracted)| {
             // If there were common expressions extracted, then we need to make sure
             // we restore the original column names.
             // TODO: Although `find_common_exprs()` inserts aliases around extracted
@@ -193,7 +207,7 @@ impl CommonSubexprEliminate {
             //  the top of the expression.
             //  Let's consider improving `find_common_exprs()` to always keep column
             //  names and get rid of additional name preserving logic here.
-            if let Some(window_expr_list) = window_expr_list {
+            if let Some((window_expr_list, common_columns)) = extracted {
                 let name_preserver = NamePreserver::new_for_projection();
                 let saved_names = window_expr_list
                     .iter()
@@ -204,32 +218,67 @@ impl CommonSubexprEliminate {
                             .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>();
-                new_window_expr_list.into_iter().zip(saved_names).try_rfold(
-                    new_input,
-                    |plan, (new_window_expr, saved_names)| {
-                        let new_window_expr = new_window_expr
-                            .into_iter()
-                            .zip(saved_names)
-                            .map(|(new_window_expr, saved_name)| {
-                                saved_name.restore(new_window_expr)
-                            })
-                            .collect::<Vec<_>>();
-                        Window::try_new(new_window_expr, Arc::new(plan))
-                            .map(LogicalPlan::Window)
-                    },
-                )
+                new_window_expr_list
+                    .into_iter()
+                    .zip(saved_names)
+                    .zip(projections)
+                    .try_rfold(
+                        new_input,
+                        |plan, ((new_window_expr, saved_names), projection)| {
+                            let new_window_expr = new_window_expr
+                                .into_iter()
+                                .zip(saved_names)
+                                .map(|(new_window_expr, saved_name)| {
+                                    saved_name.restore(new_window_expr)
+                                })
+                                .collect::<Vec<_>>();
+                            let window = LogicalPlan::Window(Window::try_new(
+                                new_window_expr,
+                                Arc::new(plan),
+                            )?);
+                            // The windows above read the common expressions through
+                            // this projection.
+                            match projection {
+                                Some(Projection { expr, .. }) => {
+                                    let expr = common_columns
+                                        .iter()
+                                        .cloned()
+                                        .chain(expr)
+                                        .collect();
+                                    Projection::try_new(expr, Arc::new(window))
+                                        .map(LogicalPlan::Projection)
+                                }
+                                None => Ok(window),
+                            }
+                        },
+                    )
             } else {
                 new_window_expr_list
                     .into_iter()
                     .zip(window_schemas)
-                    .try_rfold(new_input, |plan, (new_window_expr, schema)| {
-                        Window::try_new_with_schema(
-                            new_window_expr,
-                            Arc::new(plan),
-                            schema,
-                        )
-                        .map(LogicalPlan::Window)
-                    })
+                    .zip(projections)
+                    .try_rfold(
+                        new_input,
+                        |plan, ((new_window_expr, schema), projection)| {
+                            let window =
+                                LogicalPlan::Window(Window::try_new_with_schema(
+                                    new_window_expr,
+                                    Arc::new(plan),
+                                    schema,
+                                )?);
+                            match projection {
+                                Some(Projection { expr, schema, .. }) => {
+                                    Projection::try_new_with_schema(
+                                        expr,
+                                        Arc::new(window),
+                                        schema,
+                                    )
+                                    .map(LogicalPlan::Projection)
+                                }
+                                None => Ok(window),
+                            }
+                        },
+                    )
             }
         })
     }
@@ -491,55 +540,98 @@ impl CommonSubexprEliminate {
     }
 }
 
-/// Get all window expressions inside the consecutive window operators.
+/// A chain of window nodes, listed from the top node to the deepest node.
+struct ConsecutiveWindows {
+    /// The expressions of each window.
+    window_expr_list: Vec<Vec<Expr>>,
+    /// The output schema of each window.
+    window_schemas: Vec<DFSchemaRef>,
+    /// The projection directly above each window, if there is one. The first
+    /// element is always `None`.
+    projections: Vec<Option<Projection>>,
+    /// The input of the deepest window.
+    input: LogicalPlan,
+}
+
+/// Collects the expressions of consecutive window nodes, so that an expression
+/// that several windows use can be computed once below all of them.
 ///
-/// Returns the window expressions, and the input to the deepest child
-/// LogicalPlan.
-///
-/// For example, if the input window looks like
-///
-/// ```text
-///   LogicalPlan::Window(exprs=[a, b, c])
-///     LogicalPlan::Window(exprs=[d])
-///       InputPlan
-/// ```
-///
-/// Returns:
-/// *  `window_exprs`: `[[a, b, c], [d]]`
-/// * InputPlan
-///
-/// Consecutive window expressions may refer to same complex expression.
-///
-/// If same complex expression is referred more than once by subsequent
-/// `WindowAggr`s, we can cache complex expression by evaluating it with a
-/// projection before the first WindowAggr.
-///
-/// This enables us to cache complex expression "c3+c4" for following plan:
+/// `OptimizeProjections` can put a projection between two windows to drop the
+/// columns that the upper window does not need. Windows with only such a
+/// projection between them are also consecutive:
 ///
 /// ```text
-/// WindowAggr: windowExpr=[[sum(c9) ORDER BY [c3 + c4] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-/// --WindowAggr: windowExpr=[[sum(c9) ORDER BY [c3 + c4] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+///   Window(exprs=[a, b, c])
+///     Projection(exprs=[x, y])      <- plain columns only
+///       Window(exprs=[d])
+///         InputPlan
 /// ```
 ///
-/// where, it is referred once by each `WindowAggr` (total of 2) in the plan.
-fn get_consecutive_window_exprs(
-    window: Window,
-) -> (Vec<Vec<Expr>>, Vec<DFSchemaRef>, LogicalPlan) {
+/// returns the window expressions `[[a, b, c], [d]]`, the projections
+/// `[None, Some([x, y])]`, and `InputPlan`.
+///
+/// The chain ends above a window whose output a collected expression reads,
+/// because that expression cannot be computed below that window.
+fn get_consecutive_window_exprs(window: Window) -> Result<ConsecutiveWindows> {
     let mut window_expr_list = vec![];
     let mut window_schemas = vec![];
-    let mut plan = LogicalPlan::Window(window);
-    while let LogicalPlan::Window(Window {
-        input,
-        window_expr,
-        schema,
-    }) = plan
-    {
+    let mut projections = vec![];
+    let mut columns = HashSet::new();
+
+    let mut projection = None;
+    let mut window = window;
+    let input = loop {
+        let Window {
+            input,
+            window_expr,
+            schema,
+        } = window;
+        for expr in &window_expr {
+            expr_to_columns(expr, &mut columns)?;
+        }
         window_expr_list.push(window_expr);
         window_schemas.push(schema);
+        projections.push(projection);
 
-        plan = Arc::unwrap_or_clone(input);
-    }
-    (window_expr_list, window_schemas, plan)
+        let next = match input.as_ref() {
+            LogicalPlan::Window(next) => Some(next),
+            LogicalPlan::Projection(Projection { expr, input, .. })
+                if expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                match input.as_ref() {
+                    LogicalPlan::Window(next) => Some(next),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let is_consecutive = next.is_some_and(|next| {
+            let schema = next.input.schema();
+            columns.iter().all(|column| schema.has_column(column))
+        });
+
+        let input = Arc::unwrap_or_clone(input);
+        if !is_consecutive {
+            break input;
+        }
+        (projection, window) = match input {
+            LogicalPlan::Window(next) => (None, next),
+            LogicalPlan::Projection(mut next_projection) => {
+                let next = std::mem::take(&mut next_projection.input);
+                let LogicalPlan::Window(next) = Arc::unwrap_or_clone(next) else {
+                    unreachable!("checked above")
+                };
+                (Some(next_projection), next)
+            }
+            _ => unreachable!("checked above"),
+        };
+    };
+    Ok(ConsecutiveWindows {
+        window_expr_list,
+        window_schemas,
+        projections,
+        input,
+    })
 }
 
 impl OptimizerRule for CommonSubexprEliminate {
@@ -948,6 +1040,55 @@ mod test {
                 @ $expected,
             )
         }};
+    }
+
+    /// Builds `sum(<arg>) OVER (ORDER BY <order_by>)`.
+    fn sum_over(arg: Expr, order_by: Expr) -> Result<Expr> {
+        Expr::from(WindowFunction::new(
+            WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            vec![arg],
+        ))
+        .order_by(vec![order_by.sort(true, false)])
+        .build()
+    }
+
+    #[test]
+    fn windows_with_pruning_projection_between() -> Result<()> {
+        let key = col("a") + col("b");
+        let lower = sum_over(col("c"), key.clone())?.alias("lower");
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .window(vec![lower])?
+            .project(vec![col("a"), col("b"), col("lower")])?
+            .window(vec![sum_over(col("a"), key)?.alias("upper")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @"
+        Projection: test.a, test.b, lower, upper
+          WindowAggr: windowExpr=[[sum(test.a) ORDER BY [__common_expr_1 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS upper]]
+            Projection: __common_expr_1, test.a, test.b, lower
+              WindowAggr: windowExpr=[[sum(test.c) ORDER BY [__common_expr_1 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS lower]]
+                Projection: test.a + test.b AS __common_expr_1, test.a, test.b, test.c
+                  TableScan: test
+        ")
+    }
+
+    #[test]
+    fn window_that_reads_output_of_lower_window() -> Result<()> {
+        let key = col("lower") + col("a");
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .window(vec![sum_over(col("c"), col("a"))?.alias("lower")])?
+            .project(vec![col("a"), col("lower")])?
+            .window(vec![sum_over(key.clone(), key)?.alias("upper")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @"
+        Projection: test.a, lower, upper
+          WindowAggr: windowExpr=[[sum(__common_expr_1) ORDER BY [__common_expr_1 ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS upper]]
+            Projection: lower + test.a AS __common_expr_1, test.a, lower
+              Projection: test.a, lower
+                WindowAggr: windowExpr=[[sum(test.c) ORDER BY [test.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS lower]]
+                  TableScan: test
+        ")
     }
 
     #[test]
