@@ -5100,8 +5100,9 @@ WHERE EXISTS (
 );
 
 # After a first pass keeps the subquery, the filters move below each `s`, so
-# the two `s` differ and the equal scans below them collide instead.
-query error Unsupported correlated subquery: correlated column x\.a has the same name as an earlier column of the subquery output
+# the two `s` differ and the equal scans below them collide instead. A repeated
+# scan with correlated columns stops the pull up too (#27566).
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t
 WHERE EXISTS (
   SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
@@ -5290,16 +5291,12 @@ SELECT o.a, (
   LEFT JOIN (SELECT a AS x FROM t27691_i WHERE a = o.a) e ON true
 ) FROM t27691 o ORDER BY o.a;
 
-# The check for a correlated column whose name repeats also holds through the
-# join.
-query error
+# The inner scan repeats the derived table's scan, so the pull up stops and
+# the subquery stays correlated (#27566).
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (SELECT a FROM t27691_i WHERE a = o.a) e, t27691_i
 ) ORDER BY o.a;
-----
-DataFusion error: Optimizer rule 'decorrelate_predicate_subquery' failed
-caused by
-Error during planning: Unsupported correlated subquery: correlated column t27691_i.a has the same name as an earlier column of the subquery output
 
 
 # A correlated non-equality filter is not decorrelated.

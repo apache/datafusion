@@ -228,6 +228,7 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         };
 
     let left_field_count = join.left.schema().fields().len();
+    let original_schema = Arc::clone(&join.schema);
     let new_plan = LogicalPlanBuilder::from(join.left)
         .join_on(right_plan, join_type, join_filter)?
         .build()?;
@@ -325,6 +326,24 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     let new_plan = if let Some(on_filter) = post_join_filter {
         LogicalPlanBuilder::from(new_plan)
             .filter(on_filter)?
+            .build()?
+    } else {
+        new_plan
+    };
+
+    // The rewritten join also outputs the columns it joins on and the count
+    // bug indicator. Project back to the columns of the original join so the
+    // plan keeps its schema, which matters when nothing above prunes them,
+    // such as when this join is the root of the plan in a later pass.
+    let new_plan = if new_plan.schema().fields().len() != original_schema.fields().len() {
+        let columns = original_schema
+            .iter()
+            .map(|(qualifier, field)| {
+                Expr::Column(Column::new(qualifier.cloned(), field.name()))
+            })
+            .collect::<Vec<_>>();
+        LogicalPlanBuilder::from(new_plan)
+            .project(columns)?
             .build()?
     } else {
         new_plan
