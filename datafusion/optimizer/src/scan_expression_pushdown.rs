@@ -21,6 +21,7 @@ use datafusion_expr::logical_plan::{
 use datafusion_expr::{Expr, ExpressionPlacement};
 
 use crate::optimizer::{ApplyOrder, OptimizerConfig, OptimizerPhase, OptimizerRule};
+use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 
 const EXTRACTED_PREFIX: &str = "__datafusion_extracted";
 
@@ -54,6 +55,9 @@ pub(crate) fn is_pure_extraction_projection(exprs: &[Expr]) -> bool {
 ///    and collects maximal `MoveTowardsLeafNodes` sub-expressions whose column
 ///    references all originate from the same `TableScan` (deduplicating identical
 ///    expressions per scan).
+///    A computed projection column is also a source, but only for expressions that
+///    simplify to something that does not need the column, such as
+///    `get_field(named_struct('a', x, 'b', y), 'b')`.
 /// 2. Bottom-up rewrite wraps each `TableScan` with extracted expressions in one
 ///    `Projection`, threads needed extracted columns upward, rewrites consuming
 ///    expressions, and restores schemas at barriers and the plan root.
@@ -89,9 +93,8 @@ impl OptimizerRule for ScanExpressionPushdown {
             return Ok(Transformed::no(plan));
         }
 
-        let alias_generator = config.alias_generator();
         let mut generator_seeded = false;
-        rewrite_plan_root(plan, alias_generator, &mut generator_seeded)
+        rewrite_plan_root(plan, config, &mut generator_seeded)
     }
 }
 
@@ -113,7 +116,18 @@ struct ExtractionKey {
 #[derive(Debug, Clone)]
 enum SourceKind {
     TableScan,
-    Union { branch_lineages: Vec<NodeLineage> },
+    Union {
+        branch_lineages: Vec<NodeLineage>,
+    },
+    /// A projection that computes at least one column. Only the computed
+    /// columns originate here. The other columns keep the origin that they have
+    /// in the input.
+    Projection {
+        exprs: Vec<Expr>,
+        input_schema: DFSchemaRef,
+        input_lineage: NodeLineage,
+        input_is_table_scan: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +217,7 @@ impl OriginLookup for JoinInputLookup<'_> {
 }
 
 struct AnalysisState<'a> {
+    config: &'a dyn OptimizerConfig,
     alias_generator: &'a Arc<AliasGenerator>,
     generator_seeded: &'a mut bool,
     source_schemas: Vec<DFSchemaRef>,
@@ -212,6 +227,9 @@ struct AnalysisState<'a> {
     /// For `SourceKind::Union`, maps each `expr_idx` to the corresponding
     /// `ExtractionKey` in each branch.
     union_branch_keys: HashMap<SourceId, Vec<Vec<ExtractionKey>>>,
+    /// For `SourceKind::Projection`, maps each `expr_idx` to the expression that
+    /// computes it from the input of the projection.
+    projection_exprs: HashMap<SourceId, Vec<Expr>>,
     /// Per-source deduplication map from `canonical_expr` to `expr_idx`.
     extraction_dedup: Vec<HashMap<Expr, usize>>,
     /// Total remaining consumer occurrences for each `ExtractionKey`.
@@ -223,17 +241,16 @@ struct AnalysisState<'a> {
 }
 
 impl<'a> AnalysisState<'a> {
-    fn new(
-        alias_generator: &'a Arc<AliasGenerator>,
-        generator_seeded: &'a mut bool,
-    ) -> Self {
+    fn new(config: &'a dyn OptimizerConfig, generator_seeded: &'a mut bool) -> Self {
         Self {
-            alias_generator,
+            config,
+            alias_generator: config.alias_generator(),
             generator_seeded,
             source_schemas: Vec::new(),
             source_kinds: Vec::new(),
             extractions_by_source: Vec::new(),
             union_branch_keys: HashMap::new(),
+            projection_exprs: HashMap::new(),
             extraction_dedup: Vec::new(),
             remaining_uses: HashMap::new(),
             all_extracted_names: HashSet::new(),
@@ -276,18 +293,77 @@ impl<'a> AnalysisState<'a> {
             else {
                 return Ok(None);
             };
-            if matches!(
-                self.source_kinds[child_source_id.0],
-                SourceKind::Union { .. }
-            ) && self
-                .translate_union_expr(child_source_id, &child_expr)?
-                .is_none()
-            {
+            let accepted = match &self.source_kinds[child_source_id.0] {
+                SourceKind::TableScan => true,
+                SourceKind::Union { .. } => self
+                    .translate_union_expr(child_source_id, &child_expr)?
+                    .is_some(),
+                SourceKind::Projection { .. } => self
+                    .resolve_projection_expr(child_source_id, &child_expr)?
+                    .is_some(),
+            };
+            if !accepted {
                 return Ok(None);
             }
             translated.push((child_source_id, child_expr));
         }
         Ok(Some(translated))
+    }
+
+    /// Rewrites a `canonical_expr` over the computed columns of a `Projection`
+    /// source to an expression over the input of the projection, for example
+    /// `get_field(s, 'b')` over `named_struct('a', x, 'b', y) AS s` to `y`.
+    ///
+    /// Returns `None` if the result still needs the computed column. Then the
+    /// extraction would compute the column a second time and save nothing.
+    fn resolve_projection_expr(
+        &self,
+        projection_id: SourceId,
+        canonical_expr: &Expr,
+    ) -> Result<Option<Expr>> {
+        let SourceKind::Projection {
+            exprs,
+            input_schema,
+            ..
+        } = &self.source_kinds[projection_id.0]
+        else {
+            return Ok(None);
+        };
+        let output_schema = &self.source_schemas[projection_id.0];
+
+        let mut computed = Vec::new();
+        for column in canonical_expr.column_refs() {
+            let expr = unalias(&exprs[output_schema.index_of_column(column)?]);
+            if expr.is_volatile() || expr.exists(|e| Ok(is_subquery(e)))? {
+                return Ok(None);
+            }
+            computed.push(expr);
+        }
+
+        let substituted = canonical_expr
+            .clone()
+            .transform_down(|e| match &e {
+                Expr::Column(column) => {
+                    let idx = output_schema.index_of_column(column)?;
+                    Ok(Transformed::new(
+                        unalias(&exprs[idx]).clone(),
+                        true,
+                        TreeNodeRecursion::Jump,
+                    ))
+                }
+                _ => Ok(Transformed::no(e)),
+            })
+            .data()?;
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::clone(input_schema))
+                .with_config_options(self.config.options())
+                .with_query_execution_start_time(self.config.query_execution_start_time())
+                .build(),
+        );
+        let resolved = simplifier.simplify(substituted)?;
+        let still_computed = resolved.exists(|e| Ok(computed.contains(&e)))?;
+        Ok((!still_computed).then_some(resolved))
     }
 
     fn record_extraction(
@@ -328,6 +404,20 @@ impl<'a> AnalysisState<'a> {
                 None
             };
 
+        let resolved = if matches!(
+            self.source_kinds[source_id.0],
+            SourceKind::Projection { .. }
+        ) {
+            let Some(resolved) =
+                self.resolve_projection_expr(source_id, &canonical_expr)?
+            else {
+                return Ok(None);
+            };
+            Some(resolved)
+        } else {
+            None
+        };
+
         if !*self.generator_seeded {
             advance_generator_past_existing(root_plan, self.alias_generator)?;
             *self.generator_seeded = true;
@@ -366,6 +456,24 @@ impl<'a> AnalysisState<'a> {
         let idx = self.extractions_by_source[source_id.0].len();
         self.extraction_dedup[source_id.0].insert(canonical_expr.clone(), idx);
         self.extractions_by_source[source_id.0].push((canonical_expr, alias));
+        if let Some(resolved) = resolved {
+            // The resolved expression can contain leaf expressions that move
+            // further, for example `named_struct('b', t.s['x'])`.
+            if let SourceKind::Projection {
+                input_schema,
+                input_lineage,
+                input_is_table_scan: false,
+                ..
+            } = self.source_kinds[source_id.0].clone()
+            {
+                let lookup = SingleInputLookup::new(&input_schema, &input_lineage);
+                self.analyze_expr(root_plan, &resolved, &lookup)?;
+            }
+            self.projection_exprs
+                .entry(source_id)
+                .or_default()
+                .push(resolved);
+        }
         if let Some(keys) = branch_keys {
             self.union_branch_keys
                 .entry(source_id)
@@ -455,6 +563,23 @@ fn is_candidate_leaf_expr(expr: &Expr) -> bool {
     } else {
         true
     }
+}
+
+fn is_subquery(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_)
+            | Expr::ScalarSubquery(_)
+    )
+}
+
+fn computes_column(projection: &Projection) -> bool {
+    projection
+        .expr
+        .iter()
+        .any(|e| !matches!(unalias(e), Expr::Column(_)))
 }
 
 fn unalias(expr: &Expr) -> &Expr {
@@ -583,7 +708,7 @@ fn advance_generator_past_existing(
 /// expressions.
 fn rewrite_plan_root(
     plan: LogicalPlan,
-    alias_generator: &Arc<AliasGenerator>,
+    config: &dyn OptimizerConfig,
     generator_seeded: &mut bool,
 ) -> Result<Transformed<LogicalPlan>> {
     // Fast path: bare TableScan or a simple column-only Projection over a
@@ -602,7 +727,7 @@ fn rewrite_plan_root(
         _ => {}
     }
 
-    let mut state = AnalysisState::new(alias_generator, generator_seeded);
+    let mut state = AnalysisState::new(config, generator_seeded);
     let _ = analyze_node(&plan, &plan, &mut state)?;
 
     let mut transformed = false;
@@ -621,7 +746,7 @@ fn rewrite_plan_root(
     };
 
     // Recursively process any subquery plans inside expressions.
-    let sub_result = rewrite_subqueries_in_plan(plan, alias_generator, generator_seeded)?;
+    let sub_result = rewrite_subqueries_in_plan(plan, config, generator_seeded)?;
     Ok(Transformed::new_transformed(
         sub_result.data,
         transformed || sub_result.transformed,
@@ -630,7 +755,7 @@ fn rewrite_plan_root(
 
 fn rewrite_subqueries_in_plan(
     plan: LogicalPlan,
-    alias_generator: &Arc<AliasGenerator>,
+    config: &dyn OptimizerConfig,
     generator_seeded: &mut bool,
 ) -> Result<Transformed<LogicalPlan>> {
     plan.transform_up(|node| {
@@ -639,7 +764,7 @@ fn rewrite_subqueries_in_plan(
             expr.transform_up(|e| match e {
                 Expr::Exists(mut exists) => {
                     let sub = Arc::unwrap_or_clone(exists.subquery.subquery);
-                    let res = rewrite_plan_root(sub, alias_generator, generator_seeded)?;
+                    let res = rewrite_plan_root(sub, config, generator_seeded)?;
                     if res.transformed {
                         any_changed = true;
                     }
@@ -651,7 +776,7 @@ fn rewrite_subqueries_in_plan(
                 }
                 Expr::InSubquery(mut in_sub) => {
                     let sub = Arc::unwrap_or_clone(in_sub.subquery.subquery);
-                    let res = rewrite_plan_root(sub, alias_generator, generator_seeded)?;
+                    let res = rewrite_plan_root(sub, config, generator_seeded)?;
                     if res.transformed {
                         any_changed = true;
                     }
@@ -663,7 +788,7 @@ fn rewrite_subqueries_in_plan(
                 }
                 Expr::SetComparison(mut set_cmp) => {
                     let sub = Arc::unwrap_or_clone(set_cmp.subquery.subquery);
-                    let res = rewrite_plan_root(sub, alias_generator, generator_seeded)?;
+                    let res = rewrite_plan_root(sub, config, generator_seeded)?;
                     if res.transformed {
                         any_changed = true;
                     }
@@ -675,7 +800,7 @@ fn rewrite_subqueries_in_plan(
                 }
                 Expr::ScalarSubquery(mut scalar_sub) => {
                     let sub = Arc::unwrap_or_clone(scalar_sub.subquery);
-                    let res = rewrite_plan_root(sub, alias_generator, generator_seeded)?;
+                    let res = rewrite_plan_root(sub, config, generator_seeded)?;
                     if res.transformed {
                         any_changed = true;
                     }
@@ -723,10 +848,25 @@ fn analyze_node(
                     state.analyze_expr(root_plan, expr, &lookup)?;
                 }
             }
+            let source_id = computes_column(proj).then(|| {
+                state.register_source(
+                    Arc::clone(&proj.schema),
+                    SourceKind::Projection {
+                        exprs: proj.expr.clone(),
+                        input_schema: Arc::clone(proj.input.schema()),
+                        input_lineage: input_lineage.clone(),
+                        input_is_table_scan: matches!(
+                            proj.input.as_ref(),
+                            LogicalPlan::TableScan(_)
+                        ),
+                    },
+                )
+            });
             Ok(projection_output_lineage(
                 &proj.expr,
                 proj.input.schema(),
                 &input_lineage,
+                source_id,
             ))
         }
         LogicalPlan::Filter(filter) => {
@@ -836,16 +976,17 @@ fn projection_output_lineage(
     exprs: &[Expr],
     input_schema: &DFSchema,
     input_lineage: &NodeLineage,
+    computed_source: Option<SourceId>,
 ) -> NodeLineage {
     let cols = exprs
         .iter()
-        .map(|expr| {
-            if let Expr::Column(c) = unalias(expr)
-                && let Ok(idx) = input_schema.index_of_column(c)
-            {
+        .enumerate()
+        .map(|(col_idx, expr)| {
+            if let Expr::Column(c) = unalias(expr) {
+                let idx = input_schema.index_of_column(c).ok()?;
                 input_lineage.cols.get(idx).copied().flatten()
             } else {
-                None
+                computed_source.map(|source_id| ColOrigin { source_id, col_idx })
             }
         })
         .collect();
@@ -928,6 +1069,7 @@ fn rewrite_node(
             Ok((LogicalPlan::Projection(proj), available, scan_lineage))
         }
         LogicalPlan::Projection(proj) => {
+            let computes_column = computes_column(&proj);
             let orig_schema = Arc::clone(&proj.schema);
             let orig_input_schema = Arc::clone(proj.input.schema());
             let input_is_table_scan =
@@ -935,8 +1077,13 @@ fn rewrite_node(
             let (new_input, available, input_lineage) =
                 rewrite_node(Arc::unwrap_or_clone(proj.input), state)?;
 
-            let output_lineage =
-                projection_output_lineage(&proj.expr, &orig_input_schema, &input_lineage);
+            let source_id = computes_column.then(|| state.next_rewrite_source_id());
+            let output_lineage = projection_output_lineage(
+                &proj.expr,
+                &orig_input_schema,
+                &input_lineage,
+                source_id,
+            );
 
             let lookup = SingleInputLookup::new(&orig_input_schema, &input_lineage);
             let mut new_exprs = Vec::with_capacity(proj.expr.len() + available.len());
@@ -956,6 +1103,28 @@ fn rewrite_node(
                 }
             }
 
+            let mut next_available = HashMap::new();
+            if let Some(source_id) = source_id {
+                let resolved_exprs = state
+                    .projection_exprs
+                    .remove(&source_id)
+                    .unwrap_or_default();
+                for (expr_idx, mut expr) in resolved_exprs.into_iter().enumerate() {
+                    if !input_is_table_scan {
+                        expr = state.rewrite_expr(expr, &lookup, &available)?.data;
+                    }
+                    let alias = &state.extractions_by_source[source_id.0][expr_idx].1;
+                    new_exprs.push(expr.alias(alias));
+                    next_available.insert(
+                        ExtractionKey {
+                            source_id,
+                            expr_idx,
+                        },
+                        Column::new_unqualified(alias),
+                    );
+                }
+            }
+
             // Thread only extracted columns still needed by ancestors above this Projection.
             let mut threaded: Vec<(ExtractionKey, Column)> = available
                 .into_iter()
@@ -963,7 +1132,6 @@ fn rewrite_node(
                 .collect();
             threaded.sort_by_key(|(k, _)| *k);
 
-            let mut next_available = HashMap::with_capacity(threaded.len());
             for (k, col) in threaded {
                 new_exprs.push(Expr::Column(col.clone()));
                 next_available.insert(k, col);
