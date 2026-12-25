@@ -577,6 +577,60 @@ impl Display for SpillCompression {
     }
 }
 
+/// How an ASOF join distributes its inputs across partitions.
+///
+/// See [`OptimizerOptions::asof_join_mode`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AsOfJoinMode {
+    /// Choose between [`Self::Broadcast`] and [`Self::Partitioned`] from the
+    /// input statistics when the join is planned.
+    #[default]
+    Auto,
+    /// Collect the right input into one partition and share it with every
+    /// left partition.
+    Broadcast,
+    /// Repartition both inputs on the equality keys, so that each partition
+    /// joins independently.
+    Partitioned,
+}
+
+impl FromStr for AsOfJoinMode {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "broadcast" => Ok(Self::Broadcast),
+            "partitioned" => Ok(Self::Partitioned),
+            _ => _config_err!(
+                "Invalid ASOF join mode: {s}. Valid values are auto, broadcast or partitioned"
+            ),
+        }
+    }
+}
+
+impl ConfigField for AsOfJoinMode {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(key, self, description)
+    }
+
+    fn set(&mut self, _: &str, value: &str) -> Result<()> {
+        *self = AsOfJoinMode::from_str(value)?;
+        Ok(())
+    }
+}
+
+impl Display for AsOfJoinMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let str = match self {
+            Self::Auto => "auto",
+            Self::Broadcast => "broadcast",
+            Self::Partitioned => "partitioned",
+        };
+        write!(f, "{str}")
+    }
+}
+
 /// A `usize` configuration value that rejects zero when set from strings.
 ///
 /// Use this for options where zero is never a meaningful runtime value.
@@ -1877,6 +1931,29 @@ config_namespace! {
         /// it: an input below it is not used as the co-partitioning reference for
         /// an input above it.
         pub hash_join_single_partition_threshold_rows: usize, default = 1024 * 128
+
+        /// How ASOF joins distribute their inputs across partitions. Valid values
+        /// are: auto, broadcast, partitioned. `broadcast` collects the right input
+        /// into one partition and shares it with every left partition.
+        /// `partitioned` repartitions both inputs on the equality keys, so that
+        /// each partition joins independently. A join without equality keys
+        /// always runs as `broadcast`. `auto` chooses `broadcast` when the right
+        /// input is below `asof_join_broadcast_threshold` (or
+        /// `asof_join_broadcast_threshold_rows` if its byte size is unknown), or
+        /// when `repartition_joins` is disabled. Otherwise it chooses
+        /// `partitioned`. Statistics do not show how rows are spread over the
+        /// keys: set `broadcast` if a few keys hold most of the rows.
+        pub asof_join_mode: AsOfJoinMode, default = AsOfJoinMode::Auto
+
+        /// With `asof_join_mode` set to `auto`, an ASOF join runs as `broadcast`
+        /// when the estimated size in bytes of its right input is below this
+        /// value.
+        pub asof_join_broadcast_threshold: usize, default = 4 * 1024 * 1024
+
+        /// With `asof_join_mode` set to `auto`, an ASOF join runs as `broadcast`
+        /// when the estimated size in rows of its right input is below this
+        /// value. It is used only when the size in bytes is unknown.
+        pub asof_join_broadcast_threshold_rows: usize, default = 1024 * 128
 
         /// Maximum size in bytes for the build side of a hash join to be pushed down as an InList expression for dynamic filtering.
         /// Build sides larger than this will use hash table lookups instead.
