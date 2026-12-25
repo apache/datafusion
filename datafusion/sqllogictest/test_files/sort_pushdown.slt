@@ -1849,6 +1849,53 @@ SELECT * FROM correct_parquet ORDER BY id DESC;
 2 200
 1 100
 
+# Test 7.4: files listed newest first, with a computed column in the projection.
+# `remaining` falls as `id` rises, so its statistics give the wrong file order.
+query I
+COPY (SELECT * FROM (VALUES (7, 3), (8, 2), (9, 1)) t(id, remaining) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/computed/a_high.parquet';
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (1, 9), (2, 8), (3, 7)) t(id, remaining) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/computed/b_low.parquet';
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE computed_parquet(id BIGINT, remaining BIGINT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown/computed/'
+WITH ORDER (id ASC);
+
+# The file order comes from the statistics of `id`: a_high first
+query TT
+EXPLAIN SELECT remaining + 1 AS r, id FROM computed_parquet ORDER BY id DESC;
+----
+logical_plan
+01)Sort: computed_parquet.id DESC NULLS FIRST
+02)--Projection: computed_parquet.remaining + Int64(1) AS r, computed_parquet.id
+03)----TableScan: computed_parquet projection=[id, remaining]
+physical_plan
+01)SortExec: expr=[id@1 DESC], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/computed/a_high.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/computed/b_low.parquet]]}, projection=[remaining@1 + 1 as r, id], file_type=parquet, sort_order_for_reorder=[id@1 DESC], reverse_row_groups=true
+
+# The sort key is computed and has no statistics, so the listing is reversed
+query TT
+EXPLAIN SELECT -id AS id FROM computed_parquet ORDER BY id DESC;
+----
+logical_plan
+01)Sort: id DESC NULLS FIRST
+02)--Projection: (- computed_parquet.id) AS id
+03)----TableScan: computed_parquet projection=[id]
+physical_plan
+01)SortExec: expr=[id@0 DESC], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/computed/b_low.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/computed/a_high.parquet]]}, projection=[(- id@0) as id], file_type=parquet, sort_order_for_reorder=[id@0 DESC], reverse_row_groups=true
+
+statement ok
+DROP TABLE computed_parquet;
+
 # Test 8: DESC ordering with files in wrong inter-file DESC order
 # Create files internally sorted by id DESC, but named so filesystem order
 # is WRONG for DESC ordering (low values first in filesystem order).

@@ -4237,9 +4237,10 @@ mod tests {
     }
 
     #[test]
-    fn sort_pushdown_reverse_preserves_file_order_with_stats() -> Result<()> {
-        // Reverse scan should reverse file order but NOT apply statistics-based
-        // sorting (which would undo the reversal). The result is Inexact.
+    fn sort_pushdown_reverse_sorts_files_by_stats() -> Result<()> {
+        // Inexact reverse scan should sort files by statistics (highest-first
+        // for DESC) rather than reversing a newest-first listing into worst-case
+        // order. The result remains Inexact.
         let file_schema =
             Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
         let table_schema = TableSchema::from(&file_schema);
@@ -4247,11 +4248,11 @@ mod tests {
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
 
-        // Files with stats, in ASC order. Output ordering is [a ASC].
+        // Files with stats, listed newest first. Output ordering is [a ASC].
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
             make_file_with_stats("file3", 20.0, 30.0),
+            make_file_with_stats("file2", 10.0, 19.0),
+            make_file_with_stats("file1", 0.0, 9.0),
         ])];
 
         let config =
@@ -4271,7 +4272,7 @@ mod tests {
             .downcast_ref::<FileScanConfig>()
             .expect("Expected FileScanConfig");
 
-        // Files should be reversed (not re-sorted by stats)
+        // Files should be sorted highest-first by stats
         let files = pushed_config.file_groups[0].files();
         assert_eq!(files[0].object_meta.location.as_ref(), "file3");
         assert_eq!(files[1].object_meta.location.as_ref(), "file2");

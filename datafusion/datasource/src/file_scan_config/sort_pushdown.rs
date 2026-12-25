@@ -111,6 +111,17 @@ impl FileScanConfig {
             return Ok(new_config);
         }
 
+        // Only the sort keys need file statistics. A computed column has none, so it
+        // gets an index past the statistics and the file sort keeps the listing.
+        let projection_indices = new_config.file_source.projection().map(|projection| {
+            projection
+                .expr_iter()
+                .map(|expr| {
+                    expr.downcast_ref::<Column>()
+                        .map_or(usize::MAX, Column::index)
+                })
+                .collect::<Vec<_>>()
+        });
         // Sort files within groups by statistics. When `reverse_file_groups` is
         // true (Inexact reverse, since Exact reverse returned above), we still
         // sort by statistics so files listed newest-first are not reversed into
@@ -119,11 +130,6 @@ impl FileScanConfig {
         let all_non_overlapping =
             if let Some(sort_order) = LexOrdering::new(order.iter().cloned()) {
                 let projected_schema = new_config.projected_schema()?;
-                let projection_indices = new_config
-                    .file_source
-                    .projection()
-                    .as_ref()
-                    .and_then(|p| ordered_column_indices_from_projection(p));
                 let result = sort_files_within_groups_by_statistics(
                     &new_config.file_groups,
                     &sort_order,
@@ -192,11 +198,6 @@ impl FileScanConfig {
             // in the concatenated stream — breaking the ordering.
             (true, false) => {
                 let projected_schema = new_config.projected_schema()?;
-                let projection_indices = new_config
-                    .file_source
-                    .projection()
-                    .as_ref()
-                    .and_then(|p| ordered_column_indices_from_projection(p));
                 if any_file_has_nulls_in_sort_columns(
                     &new_config.file_groups,
                     order,
