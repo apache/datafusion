@@ -161,19 +161,22 @@ in test coverage.
 - Mutation testing in PR reviews is still experimental. If you choose to
   report a gap, please use the template below to make your report easy to
   understand and verify.
-- Suggest an end-to-end `.slt` test that makes sense on its own. Prefer
-  adding it to an existing file alongside tests for similar behavior.
-  Skip mutants that require complex setup or direct tests of low-level helpers.
+- Suggest an end-to-end `.slt` test that makes sense on its own. Skip mutants
+  that require complex setup or direct tests of low-level helpers.
 - Extra coverage is optional and should not block the PR. If you think the
   test is worth adding, please open a follow-up PR.
 
 #### Review Comment Template
 
-Show only the mutation in the inline diff and attach it as a `.patch` file.
-Include the exact command that shows the existing tests still pass.
+- Name the `.slt` file where the test belongs. Prefer an existing file that
+  covers similar behavior.
+- Show only the mutation in the inline diff and attach it as a `.patch` file.
+- Include the exact command that shows the existing tests still pass.
 
 ````markdown
 **Suggested test**
+
+Add this case to `<file>.slt`.
 
 ```sql
 <Test case and expected output>
@@ -195,12 +198,12 @@ git apply mutant.patch
 
 #### Example Using the Template
 
-Suppose a PR introduces `generate_series` with a single test for
-`generate_series(1, 4, 2)`. Changing the stop condition from `val > end` to
-`val >= end` still yields `1, 3` because the step skips `4`. The suggested
-test uses an endpoint of `5`, which the mutant incorrectly omits.
+Suppose a PR introduces `generate_series` with a single test. The mutant
+changes the stop condition from `val > end` to `val >= end`.
 
 > **Suggested test**
+>
+> Add this case to the `generate_series` section of `table_functions.slt`.
 >
 > ```sql
 > query I
