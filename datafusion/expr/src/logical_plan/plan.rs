@@ -5040,8 +5040,11 @@ impl PartialOrd for Join {
 
 /// A query nested inside another query, together with its outer references.
 ///
-/// [`Self::subquery`] holds the inner [`LogicalPlan`]. The enclosing query
+/// [`Self::subquery`] holds an inner [`LogicalPlan`]. The enclosing query
 /// can use it in an expression or as a relation.
+///
+/// See [Subqueries in logical plans] section of the library user guide for an introduction
+/// including example SQL and plans.
 ///
 /// # Subqueries in expressions
 ///
@@ -5057,8 +5060,6 @@ impl PartialOrd for Join {
 /// # Correlated subqueries
 ///
 /// A subquery is *correlated* if it references a column from an outer query.
-/// See [Subqueries in logical plans] for the SQL and resulting plans for
-/// both examples below.
 ///
 /// In `WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)`, the
 /// outer filter's [`Expr::Exists`] predicate stores the inner query in
