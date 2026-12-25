@@ -110,6 +110,10 @@ projection_subquery:    IN / NOT IN / EXISTS subqueries in the SELECT list (see 
                           boolean subquery result and aggregates it, so the cost is the decorrelation plan and not the output size
                           (q07 correlates on '<' instead of '=', so it keeps the nested-loop plan and acts as the control)
                           (data generated inline by the suite's load SQL; knob: PSQ_ROWS)
+range_exists:           EXISTS / NOT EXISTS subqueries correlated by one range predicate (l.a < r.b), planned as semi, anti and mark
+                          nested-loop joins (or piecewise merge joins with RE_PWMJ=true); l is clustered or scrambled Parquet, so a filter
+                          form of the subquery could also prune it (see https://github.com/apache/datafusion/issues/17427)
+                          (data generated inline by the suite's load SQL; knobs: RE_L_ROWS, RE_R_ROWS, RE_RG_SIZE, RE_PWMJ)
 
 # ClickBench Benchmarks
 clickbench_1:           ClickBench queries against a single parquet file
@@ -282,6 +286,10 @@ main() {
                 projection_subquery)
                     # Data is generated inline by the suite's load SQL.
                     echo "projection_subquery: no external data to generate"
+                    ;;
+                range_exists)
+                    # Data is generated inline by the suite's load SQL (COPY).
+                    echo "range_exists: no external data to generate"
                     ;;
                 grouped_count_distinct)
                     echo "grouped_count_distinct: no external data to generate"
@@ -540,6 +548,9 @@ main() {
                     ;;
                 projection_subquery)
                     run_projection_subquery
+                    ;;
+                range_exists)
+                    run_range_exists
                     ;;
                 asof_join)
                     run_asof_join
@@ -1040,6 +1051,29 @@ run_null_aware_join() {
 run_projection_subquery() {
     echo "Running projection_subquery benchmark (rows=${PSQ_ROWS:-30000})..."
     run_benchmark_runner projection_subquery projection_subquery --rows "${PSQ_ROWS:-30000}"
+}
+
+# Runs the range_exists suite: EXISTS / NOT EXISTS subqueries correlated by a
+# single range predicate (`l.a < r.b`), which plan as semi, anti and mark joins
+# with no equality to hash on (see
+# https://github.com/apache/datafusion/issues/17427). The load SQL COPYs `l`
+# (clustered or scrambled on `a`) and `r` to Parquet inline, so there is no
+# data step.
+# Knobs (string-substituted into the load SQL and settings, not engine config):
+#   RE_L_ROWS   rows in `l`, a multiple of 100 (default 10_000_000)
+#   RE_R_ROWS   rows in `r` (default 1_000)
+#   RE_RG_SIZE  Parquet row-group size of `l` (default 1_000_000)
+#   RE_PWMJ     enable_piecewise_merge_join (default false)
+# The checked-in result files hold the counts for the default sizes. q18-q21
+# need an `r` that spans many batches and a small `l` to show anything, for
+# example RE_L_ROWS=1000 RE_R_ROWS=1000000 (do not validate at those sizes).
+run_range_exists() {
+    echo "Running range_exists benchmark (l_rows=${RE_L_ROWS:-10000000}, r_rows=${RE_R_ROWS:-1000}, pwmj=${RE_PWMJ:-false})..."
+     run_benchmark_runner range_exists range_exists \
+          --l-rows "${RE_L_ROWS:-10000000}" \
+          --r-rows "${RE_R_ROWS:-1000}" \
+          --rg-size "${RE_RG_SIZE:-1000000}" \
+          --pwmj "${RE_PWMJ:-false}"
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView

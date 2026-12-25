@@ -1,0 +1,13 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q20_semi_all_filtered_r_rising
+DATASET=clustered
+
+run
+-- As q18, but against b_rise, which rises with r's row order. Every non-NULL a still
+-- matches, so a join can stop reading r early, while each row of r raises the max, so
+-- an aggregate over r has to take every row. Needs q18's sizes to measure anything.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE r.c >= 0 AND l.a < r.b_rise);

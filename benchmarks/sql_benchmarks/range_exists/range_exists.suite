@@ -1,0 +1,44 @@
+description = "EXISTS / NOT EXISTS subqueries correlated by a single range predicate (`l.a < r.b`), planned as semi, anti and mark joins. With no equality to hash on, they run as a nested-loop join, or as a piecewise merge join when `enable_piecewise_merge_join` is set, which sorts the whole outer side. For one inequality, `EXISTS (SELECT 1 FROM r WHERE l.a < r.b)` holds exactly when `l.a < (SELECT max(b) FROM r)`, so the suite measures how far each plan is from a single filter over `l` (part of apache/datafusion#17427). `l` is written to Parquet clustered or scrambled on `a`, so a plan that turns the predicate into a filter can also prune row groups. The tables are built inline by the load SQL and sized with RE_L_ROWS, RE_R_ROWS and RE_RG_SIZE."
+
+query_pattern = "q{QUERY_ID_PADDED}.benchmark"
+
+[[options]]
+name = "l-rows"
+short = "r"
+env = "RE_L_ROWS"
+default = "10000000"
+values = ["10000000", "..."]
+help = "Sets the number of rows in the outer table `l`. Must be a multiple of 100. The checked-in result files hold the counts for the default sizes only, so --result-mode validate needs the defaults."
+
+[[options]]
+name = "r-rows"
+env = "RE_R_ROWS"
+default = "1000"
+values = ["1000", "..."]
+help = "Sets the number of rows in the subquery table `r`. The nested-loop plan costs l-rows times r-rows predicate evaluations."
+
+[[options]]
+name = "rg-size"
+env = "RE_RG_SIZE"
+default = "1000000"
+values = ["1000000", "..."]
+help = "Sets the Parquet max_row_group_size used when writing `l`."
+
+[[options]]
+name = "pwmj"
+env = "RE_PWMJ"
+default = "false"
+values = ["false", "true"]
+help = "Sets datafusion.optimizer.enable_piecewise_merge_join, to compare the nested-loop plan with the piecewise merge join plan."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- range_exists"
+description = "Run every query with the default sizes, on the nested-loop join plan."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- range_exists --pwmj true"
+description = "Run every query with the piecewise merge join enabled."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- range_exists --subgroup anti --result-mode validate"
+description = "Run only the NOT EXISTS queries and compare the results with the checked-in result files."

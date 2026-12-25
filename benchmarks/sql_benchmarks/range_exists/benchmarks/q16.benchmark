@@ -1,0 +1,12 @@
+subgroup shapes
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q16_semi_ne
+DATASET=clustered
+
+run
+-- EXISTS on `<>`. Decided by min and max together: a row has a match unless every non-
+-- NULL b_one equals it.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.a <> r.b_one);

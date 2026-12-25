@@ -1,0 +1,11 @@
+subgroup anti
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q21_anti_all_filtered_r_rising
+DATASET=clustered
+
+run
+-- As q19, but against the rising b_rise. Only the NULL keys are kept. Needs q18's sizes.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.c >= 0 AND l.a < r.b_rise);

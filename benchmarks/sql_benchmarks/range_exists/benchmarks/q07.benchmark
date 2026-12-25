@@ -1,0 +1,11 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q07_semi_gt_top
+DATASET=clustered
+
+run
+-- EXISTS on `>`, which is decided by min(b_top): the top 1% of l matches.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.a > r.b_top);

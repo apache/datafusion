@@ -1,0 +1,12 @@
+subgroup shapes
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q15_semi_or_two_ranges
+DATASET=clustered
+
+run
+-- EXISTS over an OR of two inequalities: the lowest and the highest 1% of l match. The
+-- piecewise merge join takes a single inequality only.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b_sel OR l.a > r.b_top);
