@@ -240,6 +240,14 @@ impl FileScanConfig {
         let Some(order) = LexOrdering::new(keys) else {
             return Ok(());
         };
+        // A NULL threshold in a preceding key can prevent TopK from pruning
+        // subsequent files when it compares the next key.
+        let prefix = &order[..order.len() - 1];
+        if !prefix.is_empty()
+            && any_file_has_nulls_in_sort_columns(&self.file_groups, prefix, schema, None)
+        {
+            return Ok(());
+        }
         self.file_groups = sort_files_within_groups_by_statistics(
             &self.file_groups,
             &order,

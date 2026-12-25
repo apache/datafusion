@@ -4288,16 +4288,18 @@ mod tests {
         let tenant = PhysicalSortExpr::new_default(Arc::new(Column::new("tenant", 0)))
             .nulls_last();
         let ts = PhysicalSortExpr::new_default(Arc::new(Column::new("ts", 1)));
-        let column_stats = |value: ScalarValue| ColumnStatistics {
+        let column_stats = |value: ScalarValue, nulls| ColumnStatistics {
             min_value: Precision::Exact(value.clone()),
             max_value: Precision::Exact(value),
-            null_count: Precision::Exact(0),
+            null_count: Precision::Exact(nulls),
             ..Default::default()
         };
-        // A float anywhere in the ordering should keep the reversed listing.
-        for (ts_type, expected) in [
-            (DataType::Int32, ["high", "low"]),
-            (DataType::Float64, ["low", "high"]),
+        // A NULL in the last key is safe. A NULL in the prefix or a float
+        // anywhere in the ordering should keep the reversed listing.
+        for (ts_type, tenant_nulls, expected) in [
+            (DataType::Int32, 0, ["high", "low"]),
+            (DataType::Int32, 1, ["low", "high"]),
+            (DataType::Float64, 0, ["low", "high"]),
         ] {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("tenant", DataType::Int32, true),
@@ -4305,13 +4307,13 @@ mod tests {
             ]));
             let source =
                 Arc::new(InexactSortPushdownSource::new(TableSchema::from(schema)));
-            let file = |name: &str, value: i32| -> Result<_> {
+            let file = |name: &str, value: i32, nulls| -> Result<_> {
                 let timestamp = ScalarValue::from(value).cast_to(&ts_type)?;
                 let stats = Statistics {
                     num_rows: Precision::Exact(10),
                     column_statistics: vec![
-                        column_stats(1.into()),
-                        column_stats(timestamp),
+                        column_stats(1.into(), nulls),
+                        column_stats(timestamp, 1),
                     ],
                     ..Default::default()
                 };
@@ -4320,8 +4322,8 @@ mod tests {
             let config =
                 FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
                     .with_file_group(FileGroup::new(vec![
-                        file("high", 2)?,
-                        file("low", 1)?,
+                        file("high", 2, tenant_nulls)?,
+                        file("low", 1, 0)?,
                     ]))
                     .with_output_ordering(vec![LexOrdering::from([
                         tenant.clone(),
@@ -4337,7 +4339,7 @@ mod tests {
                 .iter()
                 .map(|file| file.object_meta.location.as_ref())
                 .collect::<Vec<_>>();
-            assert_eq!(names, expected, "{ts_type:?}");
+            assert_eq!(names, expected, "{ts_type:?}, tenant_nulls={tenant_nulls}");
         }
         Ok(())
     }
