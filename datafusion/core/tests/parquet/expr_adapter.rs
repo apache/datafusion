@@ -1568,3 +1568,92 @@ async fn test_physical_expr_adapter_factory_reuse_across_tables() {
     ];
     assert_batches_eq!(expected, &batches);
 }
+
+/// Regression test for #28279: collected statistics report a column missing from
+/// the file as all NULL, which must not override a custom adapter's default.
+#[tokio::test]
+async fn test_custom_default_for_missing_column_with_collected_statistics() {
+    let batch = record_batch!(("c1", Int64, [10, 20, 30])).unwrap();
+    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let store_url = ObjectStoreUrl::parse("memory://").unwrap();
+    write_parquet(batch, Arc::clone(&store), "data.parquet").await;
+
+    let table_schema = Arc::new(Schema::new(vec![
+        Field::new("c1", DataType::Int64, false),
+        Field::new("c2", DataType::Utf8, true), // missing from the file
+    ]));
+
+    for collect_statistics in [false, true] {
+        let cfg = SessionConfig::new()
+            .with_collect_statistics(collect_statistics)
+            .with_parquet_pruning(false);
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.register_object_store(store_url.as_ref(), Arc::clone(&store));
+
+        // CustomPhysicalExprAdapterFactory fills missing Utf8 columns with 'b'
+        let config =
+            ListingTableConfig::new(ListingTableUrl::parse("memory:///").unwrap())
+                .infer_options(&ctx.state())
+                .await
+                .unwrap()
+                .with_schema(Arc::clone(&table_schema))
+                .with_expr_adapter_factory(Arc::new(CustomPhysicalExprAdapterFactory));
+        let table = ListingTable::try_new(config).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+
+        let batches = ctx
+            .sql("SELECT c1, c2 FROM t ORDER BY c1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        #[rustfmt::skip]
+        let expected = [
+            "+----+----+",
+            "| c1 | c2 |",
+            "+----+----+",
+            "| 10 | b  |",
+            "| 20 | b  |",
+            "| 30 | b  |",
+            "+----+----+",
+        ];
+        assert_batches_eq!(expected, &batches);
+
+        let batches = ctx
+            .sql("SELECT c1 FROM t WHERE c2 = 'b' ORDER BY c1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        #[rustfmt::skip]
+        let expected = [
+            "+----+",
+            "| c1 |",
+            "+----+",
+            "| 10 |",
+            "| 20 |",
+            "| 30 |",
+            "+----+",
+        ];
+        assert_batches_eq!(expected, &batches);
+
+        let batches = ctx
+            .sql("SELECT count(c2) AS n FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        #[rustfmt::skip]
+        let expected = [
+            "+---+",
+            "| n |",
+            "+---+",
+            "| 3 |",
+            "+---+",
+        ];
+        assert_batches_eq!(expected, &batches);
+    }
+}
