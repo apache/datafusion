@@ -8,7 +8,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
+use datafusion_physical_expr::projection::{
+    ProjectionExprs, ProjectionRef, combine_projections,
+};
 use itertools::Itertools;
 
 use super::{
@@ -25,7 +27,7 @@ use crate::filter_pushdown::{
 use crate::limit::LocalLimitExec;
 use crate::metrics::{MetricBuilder, MetricType};
 use crate::projection::{
-    EmbeddedProjection, ProjectionExec, ProjectionExpr, make_with_child,
+    EmbeddedProjection, ProjectionExec, ProjectionExpr, all_columns,
     try_embed_projection, update_expr,
 };
 use crate::sort_pushdown::SortOrderPushdownResult;
@@ -821,14 +823,30 @@ impl ExecutionPlan for FilterExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        // If the projection does not narrow the schema, we should not try to push it down:
-        if projection.expr().len() < projection.input().schema().fields().len() {
+        // Only push down a projection that narrows the schema. It must select
+        // columns only: an expression could fail on rows the filter removes.
+        if all_columns(projection.expr())
+            && projection.expr().len() < projection.input().schema().fields().len()
+        {
+            // Rewrite the projection in terms of the filter's input.
+            let exprs = match self.projection() {
+                Some(indices) => {
+                    ProjectionExprs::from_indices(indices, &self.input().schema())
+                        .try_merge(projection.projection_expr())?
+                }
+                None => projection.projection_expr().clone(),
+            };
             // Each column in the predicate expression must exist after the projection.
             if let Some(new_predicate) =
-                update_expr(self.predicate(), projection.expr(), false)?
+                update_expr(self.predicate(), exprs.as_ref(), false)?
             {
+                let new_input = ProjectionExec::try_new_with_schema_metadata(
+                    exprs.iter().cloned(),
+                    Arc::clone(self.input()),
+                    projection.schema().as_ref(),
+                )?;
                 return FilterExecBuilder::from(self)
-                    .with_input(make_with_child(projection, self.input())?)
+                    .with_input(Arc::new(new_input))
                     .with_predicate(new_predicate)
                     // The original FilterExec projection referenced columns from its old
                     // input. After the swap the new input is the ProjectionExec which

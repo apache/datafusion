@@ -5,8 +5,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow::array::{Int32Array, RecordBatch};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{CsvSource, ParquetSource};
@@ -49,7 +51,7 @@ use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_physical_plan::union::UnionExec;
-use datafusion_physical_plan::{ExecutionPlan, displayable};
+use datafusion_physical_plan::{ExecutionPlan, collect, displayable};
 
 use insta::assert_snapshot;
 use itertools::Itertools;
@@ -1861,6 +1863,110 @@ fn test_filter_with_embedded_projection_after_renaming_projection() -> Result<()
         @r"
     FilterExec: y@1 > 10
       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a@0 as x, b@1 as y], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
+/// FilterExec: b > 10, projection=[0, 2, 1] → output: [a, c, b]
+fn filter_with_reordering_projection(
+    input: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("b", 1)),
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+    ));
+    Ok(Arc::new(
+        FilterExecBuilder::new(predicate, input)
+            .apply_projection(Some(vec![0, 2, 1]))?
+            .build()?,
+    ))
+}
+
+/// The outer projection's column indices refer to the filter's output, which
+/// differs from the filter's input.
+#[test]
+fn test_filter_with_reordering_embedded_projection_after_projection() -> Result<()> {
+    let filter = filter_with_reordering_projection(create_simple_csv_exec())?;
+
+    // ProjectionExec: [c as x, b] — narrows [a, c, b]
+    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(Arc::new(Column::new("c", 1)), "x"),
+            ProjectionExpr::new(Arc::new(Column::new("b", 2)), "b"),
+        ],
+        filter,
+    )?);
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+    let after_optimize_string = displayable(after_optimize.as_ref())
+        .indent(true)
+        .to_string();
+    let actual = after_optimize_string.trim();
+    assert_snapshot!(
+        actual,
+        @r"
+    FilterExec: b@1 > 10
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[c@2 as x, b], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
+/// An expression that fails on rows the filter removes must not be pushed below it.
+#[tokio::test]
+async fn test_fallible_projection_not_pushed_below_filter() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+        Field::new("c", DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![100, 1])),
+            Arc::new(Int32Array::from(vec![20, 0])),
+            Arc::new(Int32Array::from(vec![0, 1])),
+        ],
+    )?;
+    let source = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+    let filter = filter_with_reordering_projection(source)?;
+
+    // ProjectionExec: [a / b + c as s, b]
+    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(BinaryExpr::new(
+                        Arc::new(Column::new("a", 0)),
+                        Operator::Divide,
+                        Arc::new(Column::new("b", 2)),
+                    )),
+                    Operator::Plus,
+                    Arc::new(Column::new("c", 1)),
+                )),
+                "s",
+            ),
+            ProjectionExpr::new(Arc::new(Column::new("b", 2)), "b"),
+        ],
+        filter,
+    )?);
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+    let batches = collect(after_optimize, Arc::new(TaskContext::default())).await?;
+    assert_snapshot!(
+        pretty_format_batches(&batches)?,
+        @r"
+    +---+----+
+    | s | b  |
+    +---+----+
+    | 5 | 20 |
+    +---+----+
     "
     );
 
