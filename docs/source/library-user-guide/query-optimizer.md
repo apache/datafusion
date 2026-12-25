@@ -309,6 +309,16 @@ When writing an optimizer rule, look for subqueries in both expressions and
 plan inputs. In both cases, the [`Subquery`] struct holds the inner logical
 plan and its outer references.
 
+
+/// You can also use `LATERAL` joins to allow the subquery to reference
+/// columns from previous relations in the `FROM` clause. For example,
+///
+/// ```sql
+/// SELECT o.max_sales, s.price
+/// FROM orders o JOIN LATERAL (SELECT max(sales) as max_sales from sales s WHERE s.id = o.id ); 
+/// ```
+
+
 The following examples show the logical plans before optimization
 for two queries on `orders(id)` and `items(order_id, price)`. Both subqueries
 are correlated because they refer to `o.id` from the outer query, shown as
