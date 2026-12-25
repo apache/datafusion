@@ -5056,6 +5056,16 @@ SELECT o.k, (
     SELECT 0 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
 ) FROM t26234 o ORDER BY o.k;
 
+statement error Projections require unique expression names
+SELECT o.k FROM t26234 o WHERE EXISTS (
+    SELECT count(*) + 1 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+);
+
+statement error Projections require unique expression names
+SELECT o.k FROM t26234 o WHERE EXISTS (
+    SELECT CAST(count(*) AS INT) AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
+);
+
 # Positive controls: identity alias and outer column sharing the aggregate name
 query I
 SELECT o.k FROM t26234 o WHERE EXISTS (
