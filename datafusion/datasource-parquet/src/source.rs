@@ -69,6 +69,67 @@ use parquet::arrow::RowNumber;
 #[cfg(feature = "parquet_encryption")]
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
+/// Customizes how the Parquet files of a scan are opened and read.
+///
+/// The [`Morselizer`] decides what is read from each file and in which order:
+/// footer, page index, Bloom filters, then column chunks. [`ParquetSource`]
+/// keeps handling projection, filter, limit and sort pushdown.
+///
+/// Install with [`ParquetFormat::with_morselizer_factory`] for listing tables or
+/// [`ParquetSource::with_morselizer_factory`] for hand-built scans.
+///
+/// # Example: change a setting for one scan
+///
+/// `source` has no factory installed, so [`FileSource::create_morselizer`] on it
+/// returns DataFusion's own [`Morselizer`]. A factory can change settings first,
+/// wrap the result, or create several and pick one per file. See
+/// `parquet_morselizer.rs` in `datafusion-examples` for a per-file choice.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion_common::Result;
+/// # use datafusion_datasource::file::FileSource;
+/// # use datafusion_datasource::file_scan_config::FileScanConfig;
+/// # use datafusion_datasource::morsel::Morselizer;
+/// # use datafusion_datasource_parquet::source::{ParquetMorselizerFactory, ParquetSource};
+/// # use object_store::ObjectStore;
+/// #[derive(Debug)]
+/// struct NoBloomFilters;
+///
+/// impl ParquetMorselizerFactory for NoBloomFilters {
+///     fn create_morselizer(
+///         &self,
+///         source: &ParquetSource,
+///         object_store: Arc<dyn ObjectStore>,
+///         base_config: &FileScanConfig,
+///         partition: usize,
+///     ) -> Result<Box<dyn Morselizer>> {
+///         source
+///             .clone()
+///             .with_bloom_filter_on_read(false)
+///             .create_morselizer(object_store, base_config, partition)
+///     }
+/// }
+/// ```
+///
+/// [`ParquetFormat::with_morselizer_factory`]: crate::ParquetFormat::with_morselizer_factory
+pub trait ParquetMorselizerFactory: Debug + Send + Sync + 'static {
+    /// Create the [`Morselizer`] for one partition of the scan.
+    ///
+    /// The result must apply what was pushed into `source` and `base_config`:
+    /// projection, predicate, limit and scan order. The plan may have no operator
+    /// above the scan that does so, in which case ignoring them returns wrong
+    /// results. Build on the [`Morselizer`] of `source` to get this right: not all
+    /// of that state is public, for example a reversed scan order.
+    fn create_morselizer(
+        &self,
+        source: &ParquetSource,
+        object_store: Arc<dyn ObjectStore>,
+        base_config: &FileScanConfig,
+        partition: usize,
+    ) -> datafusion_common::Result<Box<dyn Morselizer>>;
+}
+
 /// Execution plan for reading one or more Parquet files.
 ///
 /// ```text
@@ -140,6 +201,9 @@ use parquet::encryption::decrypt::FileDecryptionProperties;
 /// * Custom readers: customize reading  parquet files, e.g. to cache metadata,
 ///   coalesce I/O operations, etc. See [`ParquetFileReaderFactory`] for more
 ///   details.
+///
+/// * Custom file opening: change how files are opened, for example with different
+///   settings for each file. See [`ParquetMorselizerFactory`] for more details.
 ///
 /// * Schema evolution: read parquet files with different schemas into a unified
 ///   table schema. See [`DefaultPhysicalExprAdapterFactory`] for more details.
@@ -297,6 +361,8 @@ pub struct ParquetSource {
     pub(crate) parquet_file_reader_factory: Option<Arc<dyn ParquetFileReaderFactory>>,
     /// Optional policy for deriving each file's Arrow schema after footer loading.
     pub(crate) schema_provider: Option<Arc<dyn ParquetFileSchemaProvider>>,
+    /// Optional replacement for the code that opens each file
+    morselizer_factory: Option<Arc<dyn ParquetMorselizerFactory>>,
     /// Batch size configuration
     pub(crate) batch_size: Option<usize>,
     /// Optional hint for the size of the parquet metadata
@@ -344,6 +410,7 @@ impl ParquetSource {
             predicate: None,
             parquet_file_reader_factory: None,
             schema_provider: None,
+            morselizer_factory: None,
             batch_size: None,
             metadata_size_hint: None,
             #[cfg(feature = "parquet_encryption")]
@@ -430,6 +497,18 @@ impl ParquetSource {
         schema_provider: Arc<dyn ParquetFileSchemaProvider>,
     ) -> Self {
         self.schema_provider = Some(schema_provider);
+        self
+    }
+
+    /// Open files with a custom [`Morselizer`]; see [`ParquetMorselizerFactory`].
+    ///
+    /// The default codecs return an error for plans using a factory. A custom
+    /// physical extension codec can serialize them.
+    pub fn with_morselizer_factory(
+        mut self,
+        morselizer_factory: Arc<dyn ParquetMorselizerFactory>,
+    ) -> Self {
+        self.morselizer_factory = Some(morselizer_factory);
         self
     }
 
@@ -567,6 +646,19 @@ impl FileSource for ParquetSource {
         base_config: &FileScanConfig,
         partition: usize,
     ) -> datafusion_common::Result<Box<dyn Morselizer>> {
+        if let Some(factory) = &self.morselizer_factory {
+            let source = Self {
+                morselizer_factory: None,
+                ..self.clone()
+            };
+            return factory.create_morselizer(
+                &source,
+                object_store,
+                base_config,
+                partition,
+            );
+        }
+
         let expr_adapter_factory = base_config
             .expr_adapter_factory
             .clone()
@@ -1157,6 +1249,8 @@ impl FileSource for ParquetSource {
             parquet_file_reader_factory: _,
             // Requires a custom codec for serialization.
             schema_provider,
+            // Requires a custom codec for serialization.
+            morselizer_factory,
             // Applied by `FileScanConfig` before execution.
             batch_size: _,
             metadata_size_hint,
@@ -1172,7 +1266,7 @@ impl FileSource for ParquetSource {
             sort_order_for_reorder,
         } = self;
 
-        if schema_provider.is_some() {
+        if schema_provider.is_some() || morselizer_factory.is_some() {
             return Ok(None);
         }
 
