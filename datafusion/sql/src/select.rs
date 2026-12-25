@@ -13,7 +13,7 @@ use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
     DedupedProjection, check_columns_satisfy_exprs, extract_aliases, rebase_expr,
     references_volatile_alias, resolve_aliases_to_exprs, resolve_columns,
-    resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
+    resolve_position_to_expr, rewrite_recursive_unnest_bottom_up,
     rewrite_recursive_unnests_bottom_up, substitute_top_level_alias,
     substitute_top_level_aliases_in_sorts,
 };
@@ -289,15 +289,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     }
                     let window_span = self.window_function_span(&e, &alias_map);
 
-                    let group_by_expr = self.sql_expr_to_logical_expr(
-                        e,
-                        &combined_schema,
-                        planner_context,
-                    )?;
-                    let group_by_expr =
-                        resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
-                    let group_by_expr =
-                        resolve_positions_to_exprs(group_by_expr, &select_exprs)?;
+                    let group_by_expr = if let Some(position) = self.group_by_position(&e)? {
+                        resolve_position_to_expr(position, &select_exprs)?
+                    } else {
+                        let expr = self.sql_expr_to_logical_expr(e, &combined_schema, planner_context)?;
+                        resolve_aliases_to_exprs(expr, &alias_map)?
+                    };
                     // Window functions are computed after grouping, so they may
                     // not be grouped on (checked after aliases and positions are
                     // resolved so `GROUP BY rn` / `GROUP BY 1` are rejected too)
