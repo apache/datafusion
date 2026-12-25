@@ -181,6 +181,145 @@ SELECT round('x');
 query error round decimal_places 2147483648 is out of supported i32 range
 SELECT round(1.25, 2147483648);
 
+# Extreme precision must not turn finite inputs into NaN
+query RRRR
+SELECT
+  round(CAST(1.5 AS REAL), 40),
+  round(CAST(1.5 AS REAL), -50),
+  round(CAST(1.5 AS DOUBLE), 400),
+  round(CAST(1.5 AS DOUBLE), -400);
+----
+1.5 0 1.5 0
+
+# The sign of a rounded extreme-negative result is preserved
+query RR
+SELECT 1.0 / round(CAST(-1.5 AS REAL), -50), 1.0 / round(CAST(-1.5 AS DOUBLE), -400);
+----
+-Infinity -Infinity
+
+query RRRRR
+SELECT
+  trunc(CAST(42.5 AS REAL), 40),
+  trunc(CAST(42.5 AS REAL), -50),
+  trunc(CAST(42.5 AS DOUBLE), 400),
+  trunc(CAST(42.5 AS DOUBLE), -400),
+  trunc(CAST(42.5 AS DOUBLE), 2147483648);
+----
+42.5 0 42.5 0 42.5
+
+# The sign of a truncated extreme-negative result is preserved
+query RR
+SELECT 1.0 / trunc(CAST(-42.5 AS REAL), -50), 1.0 / trunc(CAST(-42.5 AS DOUBLE), -400);
+----
+-Infinity -Infinity
+
+# Extreme precision over float columns with a constant scale
+query RRRR
+SELECT
+  round(arrow_cast(column1, 'Float32'), 40),
+  round(arrow_cast(column1, 'Float32'), -50),
+  round(arrow_cast(column1, 'Float64'), 400),
+  round(arrow_cast(column1, 'Float64'), -400)
+FROM (VALUES (1.5), (-1.5)) AS t(column1);
+----
+1.5 0 1.5 0
+-1.5 0 -1.5 0
+
+query RRRR
+SELECT
+  trunc(arrow_cast(column1, 'Float32'), 40),
+  trunc(arrow_cast(column1, 'Float32'), -50),
+  trunc(arrow_cast(column1, 'Float64'), 400),
+  trunc(arrow_cast(column1, 'Float64'), -400)
+FROM (VALUES (42.5), (-42.5)) AS t(column1);
+----
+42.5 0 42.5 0
+-42.5 0 -42.5 0
+
+# Extreme precision with per-row scales
+query RR
+SELECT round(arrow_cast(column1, 'Float32'), column2), round(arrow_cast(column1, 'Float64'), column2)
+FROM (VALUES (1.5, 40), (1.5, -50), (-1.5, -50), (1.5, 400), (-1.5, -400)) AS t(column1, column2);
+----
+1.5 1.5
+0 0
+0 0
+1.5 1.5
+0 0
+
+query RR
+SELECT trunc(arrow_cast(column1, 'Float32'), column2), trunc(arrow_cast(column1, 'Float64'), column2)
+FROM (VALUES (42.5, 40), (42.5, -50), (-42.5, -50), (42.5, 400), (-42.5, -400)) AS t(column1, column2);
+----
+42.5 42.5
+0 0
+0 0
+42.5 42.5
+0 0
+
+# Reciprocals expose the sign of a zero result at extreme negative precision
+query RRRR
+SELECT
+  1.0 / round(arrow_cast(column1, 'Float32'), -50),
+  1.0 / round(arrow_cast(column1, 'Float64'), -400),
+  1.0 / trunc(arrow_cast(column1, 'Float32'), -50),
+  1.0 / trunc(arrow_cast(column1, 'Float64'), -400)
+FROM (VALUES (1.5), (-1.5)) AS t(column1);
+----
+Infinity Infinity Infinity Infinity
+-Infinity -Infinity -Infinity -Infinity
+
+query RRRR
+SELECT
+  1.0 / round(arrow_cast(column1, 'Float32'), column2),
+  1.0 / round(arrow_cast(column1, 'Float64'), column2),
+  1.0 / trunc(arrow_cast(column1, 'Float32'), column2),
+  1.0 / trunc(arrow_cast(column1, 'Float64'), column2)
+FROM (VALUES (1.5, -50), (-1.5, -50), (1.5, -400), (-1.5, -400)) AS t(column1, column2);
+----
+Infinity Infinity Infinity Infinity
+-Infinity -Infinity -Infinity -Infinity
+Infinity Infinity Infinity Infinity
+-Infinity -Infinity -Infinity -Infinity
+
+# Non-finite inputs stay non-finite at extreme precision
+query RRRR
+SELECT round(column1, 400), round(column1, -400), trunc(column1, 400), trunc(column1, -400)
+FROM (VALUES (CAST('Infinity' AS DOUBLE)), (CAST('-Infinity' AS DOUBLE)), (CAST('NaN' AS DOUBLE))) AS t(column1);
+----
+Infinity Infinity Infinity Infinity
+-Infinity -Infinity -Infinity -Infinity
+NaN NaN NaN NaN
+
+query RRRR
+SELECT round(column1, column2), trunc(column1, column2), round(column1, 400), trunc(column1, -400)
+FROM (VALUES (CAST('NaN' AS DOUBLE), -400), (CAST('-Infinity' AS DOUBLE), 400)) AS t(column1, column2);
+----
+NaN NaN NaN NaN
+-Infinity -Infinity -Infinity -Infinity
+
+# Trunc precision outside the i32 range is clamped in both directions
+query RRRRR
+SELECT
+  trunc(arrow_cast(column1, 'Float32'), 9223372036854775807),
+  trunc(arrow_cast(column1, 'Float64'), 2147483648),
+  trunc(arrow_cast(column1, 'Float64'), -2147483649),
+  trunc(arrow_cast(column1, 'Float64'), -9223372036854775808),
+  1.0 / trunc(arrow_cast(column1, 'Float64'), -9223372036854775808)
+FROM (VALUES (42.5), (-42.5)) AS t(column1);
+----
+42.5 42.5 0 0 Infinity
+-42.5 -42.5 0 0 -Infinity
+
+query R
+SELECT trunc(column1, column2)
+FROM (VALUES (42.5, 2147483648), (-42.5, -2147483649), (42.5, 9223372036854775807), (-42.5, -9223372036854775808)) AS t(column1, column2);
+----
+42.5
+0
+42.5
+0
+
 # atan2
 query RRRRRRR
 SELECT atan2(2.0, 1.0), atan2(-2.0, 1.0), atan2(2.0, -1.0), atan2(-2.0, -1.0), atan2(NULL, 1.0), atan2(2.0, NULL), atan2(NULL, NULL);
