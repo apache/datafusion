@@ -49,7 +49,7 @@ pub use crate::physical_optimizer::{
 pub use crate::planner::{
     ExtensionPlanner, PhysicalPlanner, QueryPlanner, UnsupportedQueryPlanner,
 };
-pub use crate::schema::SchemaProvider;
+pub use crate::schema::{CreateOutcome, SchemaProvider, TableDefinition};
 pub use crate::session::{Session, SessionStore};
 pub use crate::table::{
     ScanArgs, ScanResult, TableFunction, TableFunctionArgs, TableFunctionImpl,

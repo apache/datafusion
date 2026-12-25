@@ -6,7 +6,10 @@ use std::sync::{Arc, Weak};
 
 use crate::object_storage::{AwsOptions, GcpOptions, register_object_store};
 
-use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList, CreateOutcome, SchemaProvider, Session,
+    TableDefinition,
+};
 
 use datafusion::common::plan_datafusion_err;
 use datafusion::datasource::TableProvider;
@@ -84,6 +87,7 @@ impl DynamicObjectStoreCatalogProvider {
     }
 }
 
+#[async_trait]
 impl CatalogProvider for DynamicObjectStoreCatalogProvider {
     fn schema_names(&self) -> Result<Vec<String>> {
         self.inner.schema_names()
@@ -94,6 +98,23 @@ impl CatalogProvider for DynamicObjectStoreCatalogProvider {
         Ok(self.inner.schema(name)?.map(|schema| {
             Arc::new(DynamicObjectStoreSchemaProvider::new(schema, state)) as _
         }))
+    }
+
+    async fn create_schema(
+        &self,
+        state: &dyn Session,
+        name: &str,
+    ) -> Result<CreateOutcome<()>> {
+        self.inner.create_schema(state, name).await
+    }
+
+    async fn drop_schema(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        cascade: bool,
+    ) -> Result<bool> {
+        self.inner.drop_schema(state, name, cascade).await
     }
 
     fn register_schema(
@@ -197,6 +218,19 @@ impl SchemaProvider for DynamicObjectStoreSchemaProvider {
         self.inner.table(name).await
     }
 
+    async fn create_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        definition: &TableDefinition,
+    ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
+        self.inner.create_table(state, name, definition).await
+    }
+
+    async fn drop_table(&self, state: &dyn Session, name: &str) -> Result<bool> {
+        self.inner.drop_table(state, name).await
+    }
+
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         self.inner.deregister_table(name)
     }
@@ -222,8 +256,127 @@ mod tests {
 
     use super::*;
 
+    use datafusion::arrow::datatypes::Schema;
     use datafusion::catalog::SchemaProvider;
+    use datafusion::datasource::empty::EmptyTable;
     use datafusion::prelude::SessionContext;
+    use parking_lot::Mutex;
+
+    /// A catalog that records the DDL calls it receives. Its only schema, `s`,
+    /// holds one table, `t`.
+    #[derive(Debug, Default)]
+    struct RecordingCatalog {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordingCatalog {
+        fn recording_schema(&self) -> Arc<dyn SchemaProvider> {
+            Arc::new(RecordingSchema {
+                calls: Arc::clone(&self.calls),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl CatalogProvider for RecordingCatalog {
+        fn schema_names(&self) -> Result<Vec<String>> {
+            Ok(vec!["s".to_string()])
+        }
+
+        fn schema(&self, name: &str) -> Result<Option<Arc<dyn SchemaProvider>>> {
+            Ok((name == "s").then(|| self.recording_schema()))
+        }
+
+        async fn create_schema(
+            &self,
+            _state: &dyn Session,
+            name: &str,
+        ) -> Result<CreateOutcome<()>> {
+            self.calls.lock().push(format!("create_schema {name}"));
+            Ok(CreateOutcome::Created(()))
+        }
+
+        async fn drop_schema(
+            &self,
+            _state: &dyn Session,
+            name: &str,
+            _cascade: bool,
+        ) -> Result<bool> {
+            self.calls.lock().push(format!("drop_schema {name}"));
+            Ok(true)
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingSchema {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SchemaProvider for RecordingSchema {
+        fn table_names(&self) -> Result<Vec<String>> {
+            Ok(vec!["t".to_string()])
+        }
+
+        async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+            let empty = || Arc::new(EmptyTable::new(Arc::new(Schema::empty()))) as _;
+            Ok((name == "t").then(empty))
+        }
+
+        async fn create_table(
+            &self,
+            _state: &dyn Session,
+            name: &str,
+            definition: &TableDefinition,
+        ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
+            self.calls.lock().push(format!("create_table {name}"));
+            let table = EmptyTable::new(Arc::clone(&definition.schema));
+            Ok(CreateOutcome::Created(Arc::new(table)))
+        }
+
+        async fn drop_table(&self, _state: &dyn Session, name: &str) -> Result<bool> {
+            self.calls.lock().push(format!("drop_table {name}"));
+            Ok(true)
+        }
+
+        fn table_exist(&self, name: &str) -> Result<bool> {
+            Ok(name == "t")
+        }
+    }
+
+    /// The CLI wraps every catalog twice, for URL tables and for object
+    /// stores, and both wrappers must pass DDL on to the catalog.
+    #[tokio::test]
+    async fn ddl_reaches_the_wrapped_catalog() -> Result<()> {
+        let ctx = SessionContext::new().enable_url_table();
+        ctx.register_catalog_list(Arc::new(DynamicObjectStoreCatalog::new(
+            ctx.state().catalog_list().clone(),
+            ctx.state_weak_ref(),
+        )));
+        let catalog = Arc::new(RecordingCatalog::default());
+        let calls = Arc::clone(&catalog.calls);
+        ctx.register_catalog("rec", catalog);
+
+        for sql in [
+            "CREATE SCHEMA rec.new_schema",
+            "CREATE TABLE rec.s.new_table (a INT)",
+            "DROP TABLE rec.s.t",
+            "DROP SCHEMA rec.s",
+        ] {
+            ctx.sql(sql).await?.collect().await?;
+        }
+
+        assert_eq!(
+            *calls.lock(),
+            [
+                "create_schema new_schema",
+                "create_table new_table",
+                "drop_table t",
+                "drop_schema s"
+            ]
+        );
+        Ok(())
+    }
 
     fn setup_context() -> (SessionContext, Arc<dyn SchemaProvider>) {
         let ctx = SessionContext::new();

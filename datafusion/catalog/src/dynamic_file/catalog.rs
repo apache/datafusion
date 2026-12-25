@@ -4,7 +4,10 @@
 
 //! [`DynamicFileCatalog`] that creates tables from file paths
 
-use crate::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
+use crate::{
+    CatalogProvider, CatalogProviderList, CreateOutcome, SchemaProvider, Session,
+    TableDefinition, TableProvider,
+};
 use async_trait::async_trait;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -76,6 +79,7 @@ impl DynamicFileCatalogProvider {
     }
 }
 
+#[async_trait]
 impl CatalogProvider for DynamicFileCatalogProvider {
     fn schema_names(&self) -> datafusion_common::Result<Vec<String>> {
         self.inner.schema_names()
@@ -91,6 +95,23 @@ impl CatalogProvider for DynamicFileCatalogProvider {
                 Arc::clone(&self.factory),
             )) as _
         }))
+    }
+
+    async fn create_schema(
+        &self,
+        state: &dyn Session,
+        name: &str,
+    ) -> datafusion_common::Result<CreateOutcome<()>> {
+        self.inner.create_schema(state, name).await
+    }
+
+    async fn drop_schema(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        cascade: bool,
+    ) -> datafusion_common::Result<bool> {
+        self.inner.drop_schema(state, name, cascade).await
     }
 
     fn register_schema(
@@ -151,6 +172,23 @@ impl SchemaProvider for DynamicFileSchemaProvider {
         }
 
         self.factory.try_new(name).await
+    }
+
+    async fn create_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        definition: &TableDefinition,
+    ) -> datafusion_common::Result<CreateOutcome<Arc<dyn TableProvider>>> {
+        self.inner.create_table(state, name, definition).await
+    }
+
+    async fn drop_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+    ) -> datafusion_common::Result<bool> {
+        self.inner.drop_table(state, name).await
     }
 
     fn register_table(

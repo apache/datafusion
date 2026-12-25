@@ -205,6 +205,46 @@ impl SchemaProvider for Schema {
 }
 ```
 
+### Creating and dropping tables in a remote catalog
+
+By default, `CREATE TABLE` builds an in-memory table and adds it with `register_table`, and `DROP TABLE` calls `deregister_table`. A schema whose tables are stored elsewhere, such as in a remote catalog service, can create and drop them itself, with asynchronous calls, in the `create_table` and `drop_table` methods. For `CREATE TABLE ... AS`, DataFusion then writes the query's rows to the table that `create_table` returns, with its `insert_into` method. In the same way, `CatalogProvider` has `create_schema` and `drop_schema` for `CREATE SCHEMA` and `DROP SCHEMA`.
+
+The `create_*` methods return a `CreateOutcome`. If the name already exists in the remote catalog, for example because another client just created it, return `CreateOutcome::AlreadyExists`: DataFusion then does nothing for `IF NOT EXISTS`, and returns an error otherwise.
+
+```rust
+# use async_trait::async_trait;
+# use std::sync::Arc;
+# use datafusion::catalog::{CreateOutcome, Session, SchemaProvider, TableDefinition, TableProvider};
+# use datafusion::common::Result;
+#
+# #[derive(Debug)]
+# struct RemoteSchema;
+#
+#[async_trait]
+impl SchemaProvider for RemoteSchema {
+    async fn create_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        definition: &TableDefinition,
+    ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
+        // Create `name` with the columns in `definition.schema` in the remote
+        // catalog, and return `CreateOutcome::Created` with a provider that
+        // reads and writes it.
+#       todo!()
+    }
+
+    async fn drop_table(&self, state: &dyn Session, name: &str) -> Result<bool> {
+        // Drop `name` in the remote catalog. Return `false` if it does not exist.
+#       todo!()
+    }
+
+#    async fn table(&self, _: &str) -> Result<Option<Arc<dyn TableProvider>>> { todo!() }
+#    fn table_names(&self) -> Result<Vec<String>> { todo!() }
+#    fn table_exist(&self, _: &str) -> Result<bool> { todo!() }
+}
+```
+
 ## Implementing `MemoryCatalogProvider`
 
 As mentioned, the `CatalogProvider` can manage the schemas in a catalog, and the `MemoryCatalogProvider` is a simple implementation of the `CatalogProvider` trait. It stores schemas in a `DashMap`. With that the `CatalogProvider` trait can be implemented.

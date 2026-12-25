@@ -9,9 +9,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
+use datafusion::logical_expr::{
+    CreateMemoryTable, CreateView, DdlStatement, LogicalPlan, LogicalPlanBuilder,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Constraints, Result, TableReference, exec_err};
 
 const LOOKUP_FAILURE: &str = "remote catalog unavailable";
 
@@ -55,6 +58,25 @@ impl SchemaProvider for UnlistableSchemaProvider {
 
     async fn table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         Ok(None)
+    }
+
+    fn table_exist(&self, _name: &str) -> Result<bool> {
+        exec_err!("{LOOKUP_FAILURE}")
+    }
+}
+
+/// A schema whose tables cannot be looked up.
+#[derive(Debug)]
+struct UnreachableSchemaProvider;
+
+#[async_trait]
+impl SchemaProvider for UnreachableSchemaProvider {
+    fn table_names(&self) -> Result<Vec<String>> {
+        exec_err!("{LOOKUP_FAILURE}")
+    }
+
+    async fn table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        exec_err!("{LOOKUP_FAILURE}")
     }
 
     fn table_exist(&self, _name: &str) -> Result<bool> {
@@ -159,6 +181,47 @@ async fn drop_missing_table_and_view() -> Result<()> {
         "DROP VIEW IF EXISTS flaky.public.v",
     ] {
         ctx.sql(sql).await?.collect().await?;
+    }
+    Ok(())
+}
+
+/// When the catalog can't look a table up, `CREATE` must report the error,
+/// not assume the table is missing and create one that may exist. SQL
+/// planning would report the error before `CREATE` runs, so this executes
+/// logical plans directly, as with a plan decoded from protobuf.
+#[tokio::test]
+async fn create_reports_table_lookup_failure() -> Result<()> {
+    let ctx = ctx_with_flaky_catalog();
+    let catalog = ctx.catalog("flaky").unwrap();
+    catalog.register_schema("unreachable", Arc::new(UnreachableSchemaProvider))?;
+
+    let name = TableReference::full("flaky", "unreachable", "t");
+    let input = Arc::new(LogicalPlanBuilder::empty(false).build()?);
+    let create_table = DdlStatement::CreateMemoryTable(CreateMemoryTable {
+        name: name.clone(),
+        constraints: Constraints::default(),
+        input: Arc::clone(&input),
+        if_not_exists: false,
+        or_replace: false,
+        column_defaults: vec![],
+        temporary: false,
+    });
+    let create_view = DdlStatement::CreateView(CreateView {
+        name,
+        input,
+        or_replace: false,
+        definition: None,
+        temporary: false,
+    });
+    for ddl in [create_table, create_view] {
+        let err = ctx
+            .execute_logical_plan(LogicalPlan::Ddl(ddl))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            format!("Execution error: {LOOKUP_FAILURE}")
+        );
     }
     Ok(())
 }

@@ -577,6 +577,32 @@ errors across the FFI boundary instead of dropping them.
 
 [#27644]: https://github.com/apache/datafusion/pull/27644
 
+### Providers that wrap a `CatalogProvider` or `SchemaProvider` should forward DDL methods
+
+`CatalogProvider` has new `create_schema` and `drop_schema` methods, and
+`SchemaProvider` has new `create_table` and `drop_table` methods, which DDL
+statements call ([#28280]). Their defaults keep the previous behavior, so no
+change is needed, except in a provider that wraps another one. Such a wrapper
+should forward the new methods to the provider it wraps, or DDL on it gets the
+defaults instead of the wrapped provider's own behavior:
+
+```rust,ignore
+async fn create_table(
+    &self,
+    state: &dyn Session,
+    name: &str,
+    definition: &TableDefinition,
+) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
+    self.inner.create_table(state, name, definition).await
+}
+
+async fn drop_table(&self, state: &dyn Session, name: &str) -> Result<bool> {
+    self.inner.drop_table(state, name).await
+}
+```
+
+[#28280]: https://github.com/apache/datafusion/pull/28280
+
 ### `DataSource`, `FileSource` and `DataSink` serialize only their own state
 
 This change affects you if you serialize physical plans with `datafusion-proto`
