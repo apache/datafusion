@@ -930,8 +930,12 @@ impl ListingTable {
             file_output_mode: FileOutputMode::Automatic,
         };
 
-        // For writes, we only use user-specified ordering (no file groups to derive from)
-        let orderings = self.try_create_output_ordering(state.execution_props(), &[])?;
+        // Read adapters do not change the required order of the rows we write.
+        let orderings = create_lex_ordering(
+            &self.table_schema,
+            &self.options.file_sort_order,
+            state.execution_props(),
+        )?;
         // It is sufficient to pass only one of the equivalent orderings:
         let order_requirements = orderings.into_iter().next().map(Into::into);
 

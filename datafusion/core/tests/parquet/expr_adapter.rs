@@ -16,15 +16,16 @@ use bytes::{BufMut, BytesMut};
 use datafusion::assert_batches_eq;
 use datafusion::common::Result;
 use datafusion::datasource::listing::{
-    ListingTable, ListingTableConfig, ListingTableConfigExt,
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableConfigExt,
 };
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext, col};
 use datafusion_common::DataFusionError;
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_datasource::ListingTableUrl;
+use datafusion_datasource_parquet::file_format::ParquetFormat;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{self, Column};
@@ -46,39 +47,35 @@ async fn write_parquet(batch: RecordBatch, store: Arc<dyn ObjectStore>, path: &s
     store.put(&Path::from(path), data.into()).await.unwrap();
 }
 
+#[derive(Debug)]
+struct ReverseValues;
+
+impl PhysicalExprAdapterFactory for ReverseValues {
+    fn create(&self, _: SchemaRef, _: SchemaRef) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        Ok(Arc::new(Self))
+    }
+}
+
+impl PhysicalExprAdapter for ReverseValues {
+    fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+        expr.transform(|expr| {
+            if expr.is::<Column>() {
+                let reversed = expressions::BinaryExpr::new(
+                    expressions::lit(10_i32),
+                    Operator::Minus,
+                    expr,
+                );
+                Ok(Transformed::yes(Arc::new(reversed) as Arc<dyn PhysicalExpr>))
+            } else {
+                Ok(Transformed::no(expr))
+            }
+        })
+        .data()
+    }
+}
+
 #[tokio::test]
 async fn test_adapter_reverses_parquet_ordering() -> Result<()> {
-    #[derive(Debug)]
-    struct ReverseValues;
-
-    impl PhysicalExprAdapterFactory for ReverseValues {
-        fn create(
-            &self,
-            _: SchemaRef,
-            _: SchemaRef,
-        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-            Ok(Arc::new(Self))
-        }
-    }
-
-    impl PhysicalExprAdapter for ReverseValues {
-        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
-            expr.transform(|expr| {
-                if expr.is::<Column>() {
-                    let reversed = expressions::BinaryExpr::new(
-                        expressions::lit(10_i32),
-                        Operator::Minus,
-                        expr,
-                    );
-                    Ok(Transformed::yes(Arc::new(reversed) as Arc<dyn PhysicalExpr>))
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            })
-            .data()
-        }
-    }
-
     let ctx = SessionContext::new_with_config(
         SessionConfig::new()
             .with_target_partitions(1)
@@ -110,6 +107,77 @@ async fn test_adapter_reverses_parquet_ordering() -> Result<()> {
             "+---+", "| a |", "+---+", "| 7 |", "| 8 |", "| 9 |", "+---+"
         ],
         &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_adapter_preserves_declared_write_order() -> Result<()> {
+    use futures::TryStreamExt;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::metadata::SortingColumn;
+
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let store = Arc::new(InMemory::new());
+    ctx.register_object_store(
+        ObjectStoreUrl::parse("memory://")?.as_ref(),
+        store.clone(),
+    );
+    let options = ListingOptions::new(Arc::new(ParquetFormat::default()))
+        .with_file_sort_order(vec![vec![col("a").sort(true, false)]]);
+    let config = ListingTableConfig::new(ListingTableUrl::parse("memory:///sorted/")?)
+        .with_listing_options(options)
+        .with_schema(Arc::new(Schema::new(vec![Field::new(
+            "a",
+            DataType::Int32,
+            true,
+        )])));
+    let adapted = config
+        .clone()
+        .with_expr_adapter_factory(Arc::new(ReverseValues));
+    ctx.register_table("adapted", Arc::new(ListingTable::try_new(adapted)?))?;
+    ctx.sql("INSERT INTO adapted VALUES (3), (1), (2)")
+        .await?
+        .collect()
+        .await?;
+
+    let files = store.list(None).try_collect::<Vec<_>>().await?;
+    assert_eq!(files.len(), 1);
+    let data = store.get(&files[0].location).await?.bytes().await?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(data)?;
+    assert_eq!(
+        reader.metadata().row_group(0).sorting_columns(),
+        Some(&vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false
+        }])
+    );
+    let expected = [
+        "+---+", "| a |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+",
+    ];
+    let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
+    assert_batches_eq!(expected, &batches);
+
+    // A second reader can rely on the declared file order without a sort.
+    ctx.register_table("plain", Arc::new(ListingTable::try_new(config)?))?;
+    let plain = ctx
+        .sql("SELECT a FROM plain ORDER BY a")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_eq!(expected, &plain);
+    let adapted = ctx
+        .sql("SELECT a FROM adapted ORDER BY a")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_eq!(
+        [
+            "+---+", "| a |", "+---+", "| 7 |", "| 8 |", "| 9 |", "+---+"
+        ],
+        &adapted
     );
     Ok(())
 }

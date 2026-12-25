@@ -49,15 +49,36 @@ SELECT b FROM second_only ORDER BY b;
 2
 10
 
-# Widening a preserves the prefix. Casting b to a string ends it.
+# The first key ties across row groups. Widening a preserves its order,
+# but casting b to a string must end the prefix even though c is unchanged.
 statement ok
-CREATE EXTERNAL TABLE widened(a BIGINT, b VARCHAR) STORED AS PARQUET
-LOCATION 'test_files/scratch/parquet_adapter_ordering/numbers.parquet';
+CREATE TABLE triples(a INT, b INT, c INT) AS VALUES
+  (2, 2, 3), (2, 3, 2), (2, 10, 1), (10, 11, 0);
+
+query I
+COPY (SELECT * FROM triples ORDER BY a, b, c)
+TO 'test_files/scratch/parquet_adapter_ordering/triples.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' 2, 'format.allow_single_file_parallelism' false);
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE widened(a BIGINT, b VARCHAR, c INT) STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_adapter_ordering/triples.parquet';
 
 query TT
 EXPLAIN SELECT * FROM widened ORDER BY a;
 ----
-physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_adapter_ordering/numbers.parquet]]}, projection=[a, b], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_adapter_ordering/triples.parquet]]}, projection=[a, b, c], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+query II
+SELECT a, c FROM widened ORDER BY a, c;
+----
+2 1
+2 2
+2 3
+10 0
 
 # Distinct timestamps become ties, so id must be sorted again within the date.
 statement ok

@@ -1349,14 +1349,23 @@ fn ordering_with_schema(
             &decoded
         }
     };
-    let num_ordered =
-        num_columns_ordered_across_row_groups(metadata, sorting_columns, file_schema);
-    LexOrdering::new(sorting_columns_to_physical_exprs(
-        &sorting_columns[..num_ordered],
+    // Only compare row-group bounds for keys that survive schema adaptation.
+    let mut exprs = sorting_columns_to_physical_exprs(
+        sorting_columns,
         parquet_schema,
         file_schema,
         table_schema,
-    ))
+    );
+    if exprs.is_empty() {
+        return None;
+    }
+    let num_ordered = num_columns_ordered_across_row_groups(
+        metadata,
+        &sorting_columns[..exprs.len()],
+        file_schema,
+    );
+    exprs.truncate(num_ordered);
+    LexOrdering::new(exprs)
 }
 
 /// Converts Parquet sorting columns to physical sort expressions.
