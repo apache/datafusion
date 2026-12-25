@@ -96,6 +96,17 @@ impl<K: CacheKey, V: CacheValue> DefaultCacheState<K, V> {
             return self.remove(key);
         }
 
+        self.put_admitted(key, value, key_size, total_size, now)
+    }
+
+    fn put_admitted(
+        &mut self,
+        key: &K,
+        value: V,
+        key_size: usize,
+        total_size: usize,
+        now: Instant,
+    ) -> Option<V> {
         let expires = self.ttl.map(|ttl| now + ttl);
         let entry = ValueEntry { value, expires };
 
@@ -204,6 +215,30 @@ impl<K: CacheKey, V: CacheValue> Cache<K, V> for DefaultCache<K, V> {
         let now = self.time_provider.now();
         let mut state = self.state.lock().unwrap();
         state.put(key, value, now)
+    }
+
+    fn replace_if(&self, key: &K, value: V, matches: &dyn Fn(&V) -> bool) -> bool {
+        let key_size = key.size();
+        let value_size = value.size();
+        let Some(total_size) = key_size.checked_add(value_size) else {
+            return false;
+        };
+        // A custom clock may inspect this cache, so call it before locking.
+        let now = self.time_provider.now();
+        let mut state = self.state.lock().unwrap();
+        if value_size == 0 || total_size > state.memory_limit {
+            return false;
+        }
+        let Some(current) = state.lru_queue.peek(key) else {
+            return false;
+        };
+        if current.expires.is_some_and(|expires| now > expires)
+            || !matches(&current.value)
+        {
+            return false;
+        }
+        state.put_admitted(key, value, key_size, total_size, now);
+        true
     }
 
     fn remove(&self, k: &K) -> Option<V> {
@@ -509,6 +544,26 @@ mod tests {
         let metadata: Arc<dyn FileMetadata> = Arc::new(TestFileMetadata { metadata });
 
         (object_meta, metadata)
+    }
+
+    #[test]
+    fn test_file_metadata_validation_uses_object_validators() {
+        let (mut meta, value) = generate_test_metadata_with_size("table.parquet", 100);
+        meta.e_tag = Some("etag-1".to_owned());
+        meta.version = Some("1".to_owned());
+        let cached = CachedFileMetadataEntry::new(meta.clone(), value);
+        assert!(cached.is_valid_for(&meta));
+
+        let mut changed = meta.clone();
+        changed.e_tag = Some("etag-2".to_owned());
+        assert!(!cached.is_valid_for(&changed));
+
+        let mut changed = meta.clone();
+        changed.version = Some("2".to_owned());
+        assert!(!cached.is_valid_for(&changed));
+
+        meta.version = None;
+        assert!(!cached.is_valid_for(&meta));
     }
 
     #[test]
@@ -1481,6 +1536,83 @@ mod tests {
             .collect();
         let value = CachedFileList::new(metas);
         (key, value)
+    }
+
+    #[test]
+    fn test_replace_if_samples_clock_outside_cache_lock() {
+        type FileCache = DefaultCache<Path, CachedFileMetadataEntry>;
+
+        struct InspectingClock {
+            cache: std::sync::Weak<FileCache>,
+            now: Instant,
+        }
+
+        impl TimeProvider for InspectingClock {
+            fn now(&self) -> Instant {
+                let cache = self.cache.upgrade().unwrap();
+                // Detect reentrant locking without letting the test deadlock.
+                assert!(
+                    cache.state.try_lock().is_ok(),
+                    "clock called with cache locked"
+                );
+                self.now
+            }
+        }
+
+        let now = Instant::now();
+        let cache = Arc::new_cyclic(|cache| {
+            DefaultCache::new_with_ttl(1024, Some(Duration::from_secs(10)))
+                .with_time_provider(Arc::new(InspectingClock {
+                    cache: std::sync::Weak::clone(cache),
+                    now,
+                }))
+        });
+        let key = Path::from("file.parquet");
+        let (meta, value) = generate_test_metadata_with_size(key.as_ref(), 32);
+        let entry = CachedFileMetadataEntry::new(meta, value);
+        cache.put(&key, entry.clone());
+        assert!(cache.replace_if(&key, entry, &|_| true));
+    }
+
+    #[test]
+    fn test_replace_if_preserves_entry_on_rejection() {
+        let key = Path::from("file.parquet");
+        let make_entry = |size| {
+            let (meta, value) = generate_test_metadata_with_size(key.as_ref(), size);
+            CachedFileMetadataEntry::new(meta, value)
+        };
+        let clock = Arc::new(MockTimeProvider::new());
+        let ttl = Duration::from_secs(10);
+        let limit = key.size() + 64;
+        let cache = DefaultCache::new_with_ttl(limit, Some(ttl))
+            .with_time_provider(Arc::<MockTimeProvider>::clone(&clock));
+        let old = make_entry(32);
+        assert!(!cache.replace_if(&key, old.clone(), &|_| true));
+        cache.put(&key, old.clone());
+        cache.get(&key).unwrap();
+        let before = cache.list_entries()[&key].clone();
+        clock.inc(Duration::from_secs(1));
+
+        assert!(!cache.replace_if(&key, make_entry(65), &|_| true));
+        assert!(!cache.replace_if(&key, make_entry(64), &|_| false));
+        let after = cache.list_entries()[&key].clone();
+        assert!(Arc::ptr_eq(&old.file_metadata, &after.value.file_metadata));
+        assert_eq!(before.hits, after.hits);
+        assert_eq!(before.expires, after.expires);
+        assert_eq!(cache.memory_used(), key.size() + 32);
+
+        assert!(cache.replace_if(&key, make_entry(64), &|entry| {
+            Arc::ptr_eq(&old.file_metadata, &entry.file_metadata)
+        }));
+        assert_eq!(cache.memory_used(), limit);
+        clock.inc(ttl + Duration::from_nanos(1));
+        assert!(!cache.replace_if(&key, make_entry(32), &|_| true));
+        assert!(cache.get(&key).is_none());
+
+        // The original put still removes an entry on oversized replacement.
+        cache.put(&key, old);
+        assert!(cache.put(&key, make_entry(65)).is_some());
+        assert!(cache.get(&key).is_none());
     }
 
     #[test]

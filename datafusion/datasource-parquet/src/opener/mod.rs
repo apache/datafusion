@@ -25,8 +25,8 @@ use crate::push_decoder::{
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
-    Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
-    ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
+    CachedParquetFileReaderFactory, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
+    ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
     schema_coercion::apply_file_schema_type_coercions_with_rle,
 };
 use arrow::array::RecordBatch;
@@ -78,7 +78,9 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::bloom_filter::Sbbf;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::metadata::{
+    PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+};
 
 /// Morselizer-level state for virtual columns, precomputed once per scan
 /// partition so each file skips the validator walks, `null_replacements`
@@ -1092,6 +1094,29 @@ impl PreparedParquetOpen {
             options,
         })
     }
+
+    /// Offer a deferred page index to the built-in metadata cache.
+    fn promote_page_index(
+        &self,
+        original: &Arc<ParquetMetaData>,
+        metadata: &Arc<ParquetMetaData>,
+    ) {
+        // Like the initial metadata load, never share decrypted metadata
+        #[cfg(feature = "parquet_encryption")]
+        if self.file_decryption_properties.is_some() {
+            return;
+        }
+        if let Some(factory) = self
+            .parquet_file_reader_factory
+            .downcast_ref::<CachedParquetFileReaderFactory>()
+        {
+            factory.promote_page_index(
+                &self.partitioned_file.object_meta,
+                original,
+                Arc::clone(metadata),
+            );
+        }
+    }
 }
 
 impl MetadataLoadedParquetOpen {
@@ -1485,7 +1510,7 @@ impl RowGroupsPrunedParquetOpen {
 
     /// Load the page index if pruning requires it and metadata did not include it.
     async fn load_page_index(mut self) -> Result<Self> {
-        self.prepared.loaded.reader_metadata = load_page_index(
+        let reader_metadata = load_page_index(
             self.prepared.loaded.reader_metadata.clone(),
             &mut self.prepared.loaded.prepared.async_file_reader,
             self.prepared
@@ -1502,6 +1527,14 @@ impl RowGroupsPrunedParquetOpen {
                 ),
         )
         .await?;
+        let loaded = &mut self.prepared.loaded;
+        let original = loaded.reader_metadata.metadata();
+        if !Arc::ptr_eq(original, reader_metadata.metadata()) {
+            loaded
+                .prepared
+                .promote_page_index(original, reader_metadata.metadata());
+        }
+        loaded.reader_metadata = reader_metadata;
 
         Ok(self)
     }
@@ -5557,6 +5590,132 @@ mod test {
         assert!(page_index.has_offset_indexes());
         assert!(page_index.has_column_indexes());
         assert!(counter_metric_value(&metrics, "bytes_scanned") > bytes_scanned);
+    }
+
+    #[tokio::test]
+    async fn test_deferred_page_index_promotion_preserves_first_complete_index() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("test.parquet".to_string(), data_len as u64);
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+        let factory: Arc<dyn ParquetFileReaderFactory> =
+            Arc::new(CachedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                ObjectStoreUrl::parse("mem://").unwrap(),
+                cache,
+            ));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let predicate = logical2physical(&col("a").eq(lit(2i32)), &schema);
+        let builder = || {
+            ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_parquet_file_reader_factory(Arc::clone(&factory))
+                .with_enable_page_index(true)
+                .with_metrics(metrics.clone())
+        };
+        let predicate_scan = builder().with_predicate(predicate).build();
+        let offset_scan = builder().build();
+        let mut plan = ParquetAccessPlan::new_all(1);
+        plan.scan_selection(
+            0,
+            RowSelection::from(vec![
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1),
+            ]),
+        );
+
+        // Give every opener the same cached footer before allowing the first
+        // full index load to finish.
+        let full = predicate_scan
+            .prepare_open_file(file.clone())
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        let competing_full = predicate_scan
+            .prepare_open_file(file.clone())
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        let delayed = offset_scan
+            .prepare_open_file(file.clone().with_extension(plan))
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert!(full.reader_metadata.metadata().page_index().is_none());
+        assert!(Arc::ptr_eq(
+            full.reader_metadata.metadata(),
+            delayed.reader_metadata.metadata(),
+        ));
+        assert!(Arc::ptr_eq(
+            full.reader_metadata.metadata(),
+            competing_full.reader_metadata.metadata(),
+        ));
+        let mut full = full.prepare_filters().unwrap().prune_row_groups().unwrap();
+        let mut delayed = delayed
+            .prepare_filters()
+            .unwrap()
+            .prune_row_groups()
+            .unwrap();
+        assert!(full.should_load_page_index().unwrap());
+        assert!(delayed.should_load_page_index().unwrap());
+        let full = full.load_page_index().await.unwrap();
+        let complete = full.prepared.loaded.reader_metadata.metadata();
+        assert!(complete.page_index().unwrap().is_complete());
+        let delayed = delayed.load_page_index().await.unwrap();
+        let partial = delayed
+            .prepared
+            .loaded
+            .reader_metadata
+            .metadata()
+            .page_index()
+            .unwrap();
+        assert!(partial.has_offset_indexes());
+        assert!(!partial.has_column_indexes());
+
+        // This result is complete, so only the atomic original-entry check
+        // prevents it from replacing the first promotion.
+        let competing_full = competing_full
+            .prepare_filters()
+            .unwrap()
+            .prune_row_groups()
+            .unwrap()
+            .load_page_index()
+            .await
+            .unwrap();
+        let competing = competing_full.prepared.loaded.reader_metadata.metadata();
+        assert!(competing.page_index().unwrap().is_complete());
+        assert!(!Arc::ptr_eq(competing, complete));
+
+        let before_reopen = counter_metric_value(&metrics, "bytes_scanned");
+        let warm = predicate_scan
+            .prepare_open_file(file)
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(complete, warm.reader_metadata.metadata()));
+        let warm = warm.prepare_filters().unwrap().prune_row_groups().unwrap();
+        warm.load_page_index().await.unwrap();
+        assert_eq!(
+            before_reopen,
+            counter_metric_value(&metrics, "bytes_scanned")
+        );
     }
 
     #[tokio::test]

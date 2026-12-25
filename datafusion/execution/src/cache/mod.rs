@@ -37,6 +37,21 @@ pub trait Cache<K: CacheKey, V: CacheValue>: Send + Sync {
     /// Returns the previous value if one existed.
     fn put(&self, key: &K, value: V) -> Option<V>;
 
+    /// Replace a live value if `matches` accepts it and the new value can be
+    /// admitted. Check and replace atomically. Return `false` without changing
+    /// the cache if either check fails or if this operation is unsupported.
+    /// `matches` must not call back into the cache.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn replace_if(&self, _key: &K, _value: V, _matches: &dyn Fn(&V) -> bool) -> bool {
+        false
+    }
+
     /// Remove an entry from the cache, returning the value if it existed.
     fn remove(&self, k: &K) -> Option<V>;
 
