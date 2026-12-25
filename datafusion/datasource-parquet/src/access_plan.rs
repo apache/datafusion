@@ -719,19 +719,20 @@ pub(crate) struct PreparedAccessPlan {
 }
 
 impl PreparedAccessPlan {
-    /// Reorder row groups by their min statistics for the given sort order.
+    /// Reorder row groups by their minimum or maximum statistics for the given sort order.
     ///
     /// This helps TopK queries find optimal values first. Row groups are
-    /// lexicographically sorted by per-column min values over the longest
+    /// lexicographically sorted by per-column bounds over the longest
     /// prefix of the sort order made of plain columns present in the file
-    /// schema. The leading column is always sorted ASC by min — direction
+    /// schema. Ascending keys use minimums and descending keys use maximums.
+    /// The leading column is always sorted ASC by its bound; direction
     /// (DESC) is handled separately by `reverse()` which is applied after
     /// reorder. Subsequent columns sort by their direction *relative* to
     /// the leading column (and their null placement is flipped when the
     /// plan will be reversed), so that the post-`reverse()` order
     /// approximates the requested lexicographic order.
     ///
-    /// Secondary sort keys matter when the leading column's min ties
+    /// Secondary sort keys matter when the leading column's bound ties
     /// across row groups (e.g. `ORDER BY low_cardinality_col, ts LIMIT k`)
     /// — without them the reorder is a no-op on such files and the TopK
     /// dynamic filter converges only as fast as disk order allows.
@@ -759,7 +760,7 @@ impl PreparedAccessPlan {
 
         let leading_descending = sort_order.first().options.descending;
 
-        // Build one `SortColumn` of per-RG mins for each usable prefix
+        // Build one `SortColumn` of row group bounds for each usable prefix
         // column of the sort order. The walk stops at the first
         // expression that isn't a plain `Column` in the file schema —
         // stats for later columns can't refine the order once an
@@ -797,7 +798,7 @@ impl PreparedAccessPlan {
 
             // From here, any `StatisticsConverter` / stats read / sort
             // failure is unexpected — the column exists in the file
-            // schema, so building the converter and pulling typed mins
+            // schema, so building the converter and pulling typed bounds
             // should succeed on any well-formed parquet file. Trip a
             // `debug_assert!` so CI catches regressions, but stay graceful
             // in release so a single odd file can't take down a scan.
@@ -820,12 +821,17 @@ impl PreparedAccessPlan {
                 }
             };
 
-            let stat_mins = match converter.row_group_mins(rg_metadata.iter().copied()) {
+            let bounds = if sort_expr.options.descending {
+                converter.row_group_maxes(rg_metadata.iter().copied())
+            } else {
+                converter.row_group_mins(rg_metadata.iter().copied())
+            };
+            let stat_bounds = match bounds {
                 Ok(vals) => vals,
                 Err(e) => {
                     debug_assert!(
                         false,
-                        "RG reorder: cannot get min values for `{}`: {e}",
+                        "RG reorder: cannot get bounds for `{}`: {e}",
                         column.name(),
                     );
                     if i == 0 {
@@ -848,7 +854,7 @@ impl PreparedAccessPlan {
                 nulls_first: sort_expr.options.nulls_first != leading_descending,
             };
             sort_columns.push(arrow::compute::SortColumn {
-                values: stat_mins,
+                values: stat_bounds,
                 options: Some(sort_options),
             });
         }
@@ -1497,12 +1503,18 @@ mod test {
     /// `mins`. Each row group declares int32 statistics with
     /// `min == max == mins[i]` so the reorder key is unambiguous.
     fn parquet_metadata_with_int_mins(mins: &[i32]) -> ParquetMetaData {
+        parquet_metadata_with_int_bounds(
+            &mins.iter().map(|&m| (m, m)).collect::<Vec<_>>(),
+        )
+    }
+
+    fn parquet_metadata_with_int_bounds(bounds: &[(i32, i32)]) -> ParquetMetaData {
         let schema_descr = int_schema_descr();
-        let row_groups: Vec<RowGroupMetaData> = mins
+        let row_groups: Vec<RowGroupMetaData> = bounds
             .iter()
-            .map(|&m| {
+            .map(|&(min, max)| {
                 let stats =
-                    ParquetStatistics::int32(Some(m), Some(m), None, Some(0), false);
+                    ParquetStatistics::int32(Some(min), Some(max), None, Some(0), false);
                 let column = ColumnChunkMetaData::builder(schema_descr.column(0))
                     .set_statistics(stats)
                     .set_num_values(100)
@@ -1562,6 +1574,23 @@ mod test {
                 .collect::<Vec<_>>(),
             vec![true, false, false]
         );
+    }
+
+    #[test]
+    fn reorder_by_statistics_uses_bounds_in_scan_direction() {
+        let metadata = parquet_metadata_with_int_bounds(&[(10, 100), (20, 30), (0, 50)]);
+        for (descending, expected) in [(false, vec![2, 0, 1]), (true, vec![0, 2, 1])] {
+            let order = LexOrdering::new(vec![sort_expr("a", 0, descending)]).unwrap();
+            let result = scan_plan(vec![0, 1, 2])
+                .reorder_by_statistics(&order, &metadata, &arrow_schema_a_int())
+                .unwrap();
+            let result = if descending { result.reverse() } else { result };
+            assert_eq!(
+                result.row_group_indexes(),
+                expected,
+                "descending={descending}"
+            );
+        }
     }
 
     /// A row group's local selection moves with it when the scan reorders.
