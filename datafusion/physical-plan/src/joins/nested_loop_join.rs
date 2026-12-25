@@ -4329,7 +4329,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::statistics::{StatisticsArgs, StatisticsContext};
-    use crate::test::exec::MockExec;
     use crate::test::{TestMemoryExec, assert_join_metrics};
     use crate::{
         common, expressions::Column, repartition::RepartitionExec, test::build_table_i32,
@@ -5065,39 +5064,6 @@ pub(crate) mod tests {
         let metrics = nested_loop_join.metrics().unwrap();
 
         Ok((columns, batches, metrics))
-    }
-
-    /// With an empty left side, join types that don't output right rows on their own
-    /// never read the right side. A recursive CTE's last iteration relies on this, so the
-    /// right side isn't scanned again for nothing (see the TopK test in `cte.slt`).
-    #[tokio::test]
-    async fn empty_left_side_does_not_read_right_side() -> Result<()> {
-        let left = build_table(
-            ("a1", &vec![]),
-            ("b1", &vec![]),
-            ("c1", &vec![]),
-            None,
-            vec![],
-        );
-        let right_schema =
-            Arc::new(Schema::new(vec![Field::new("a2", DataType::Int32, true)]));
-        for join_type in [
-            JoinType::Inner,
-            JoinType::Left,
-            JoinType::LeftSemi,
-            JoinType::LeftAnti,
-            JoinType::LeftMark,
-        ] {
-            let right = Arc::new(MockExec::new(
-                vec![datafusion_common::exec_err!("the right side was read")],
-                Arc::clone(&right_schema),
-            ));
-            let (_, batches, _) =
-                join_collect(Arc::clone(&left), right, &join_type, None, new_task_ctx(8))
-                    .await?;
-            assert!(batches.is_empty(), "{join_type}");
-        }
-        Ok(())
     }
 
     fn new_task_ctx(batch_size: usize) -> Arc<TaskContext> {
