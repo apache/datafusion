@@ -113,6 +113,15 @@ are concatenated, are not reserved yet.
 
 [#27868]: https://github.com/apache/datafusion/pull/27868
 
+### `BoundedWindowAggExec` reserves memory
+
+`BoundedWindowAggExec` now reserves the memory of the input rows and results it
+holds between batches ([#28737]). It cannot spill, so with a memory limit, a
+window query that has to hold more than the limit now fails with
+`ResourcesExhausted`. The state of the window functions is not reserved yet.
+
+[#28737]: https://github.com/apache/datafusion/pull/28737
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
