@@ -1660,6 +1660,17 @@ fn falls_at_end(partition_rows: &Rows, order_rows: &Rows) -> bool {
     }
 }
 
+/// Visit a range in bit-reversed order, skipping offsets beyond its length.
+/// Unlike a fixed stride, the distance between visits varies.
+fn scattered_rows(front: usize, back: usize) -> impl Iterator<Item = usize> {
+    let len = back - front;
+    let shift = len.saturating_sub(1).leading_zeros();
+    (0..len.next_power_of_two()).filter_map(move |i| {
+        let offset = i.reverse_bits().wrapping_shr(shift);
+        (offset < len).then(|| front + offset)
+    })
+}
+
 /// The first row of the run of rows ending at `end` for which `holds` is true,
 /// given that it holds at `end`: exponential steps back, then a binary search
 /// of the last step. Exact when the rows it holds for are contiguous, as one
@@ -1760,7 +1771,7 @@ fn dictionary_values_held(data: &ArrayData) -> usize {
 trait StoreSlots {
     /// Whether the rows a partition keeps do not depend on the order its
     /// rows arrive in, so [`PartitionedTopKCore::insert_batch_with`] may visit
-    /// a batch back to front. True for `DENSE_RANK`, which keeps every row
+    /// a batch out of order. True for `DENSE_RANK`, which keeps every row
     /// tied with a kept value; not for `ROW_NUMBER`, which keeps the tied rows
     /// that come first.
     const ORDER_FREE: bool = false;
@@ -2221,7 +2232,7 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
     /// between the three operators.
     ///
     /// Both column sets are encoded once for the whole batch, then the rows
-    /// are visited in batch order, or back to front for an
+    /// are visited in batch order, or reordered for an
     /// [`StoreSlots::ORDER_FREE`] state, rather than grouped by partition.
     /// Interleaving partitions cannot change a decision — a state is only read
     /// and written by its own partition's rows, which still reach it in the
@@ -2278,16 +2289,44 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         // every row a new best that displaces one. Back to front, the first K
         // per partition fill the state and the boundary check drops the rest,
         // which only saves work when partitions get more than K rows each.
-        // [`falls_at_end`] only guesses the trend, from the last row's partition,
-        // so a batch that keeps displacing rows takes its rest back to front.
+        // Only rows admitted and evicted in this batch indicate wasted work.
+        // A best-first batch can still displace every row held from older batches.
         const MISJUDGED_AFTER: usize = 64;
+        // The average over seen partitions can hide a hot partition at the
+        // end of this batch. A match K rows back is another reason to check.
+        let last = num_rows - 1;
         let mut backwards = S::ORDER_FREE
-            && num_rows > self.k.saturating_mul(self.partitions.len())
+            && (num_rows > self.k.saturating_mul(self.partitions.len())
+                || (last >= self.k
+                    && self.partition_scratch_rows.row(last)
+                        == self.partition_scratch_rows.row(last - self.k)))
             && falls_at_end(&self.partition_scratch_rows, &self.scratch_rows);
+        let mut turned_at = None;
+        let mut scattered = scattered_rows(0, 0);
         let (mut front, mut back) = (0, num_rows);
-        while front < back {
-            backwards |= S::ORDER_FREE && admission.replacements > MISJUDGED_AFTER;
-            let row = if backwards {
+        loop {
+            if S::ORDER_FREE
+                && admission.pending_released > MISJUDGED_AFTER
+                && front < back
+            {
+                let released = admission.pending_released;
+                match turned_at {
+                    None => {
+                        backwards = !backwards;
+                        turned_at = Some(released);
+                    }
+                    // Different partitions can favor opposite directions.
+                    Some(at) if released - at > MISJUDGED_AFTER + num_rows / 8 => {
+                        scattered = scattered_rows(front, back);
+                        front = back;
+                    }
+                    _ => {}
+                }
+            }
+            let row = if front == back {
+                let Some(row) = scattered.next() else { break };
+                row
+            } else if backwards {
                 back -= 1;
                 back
             } else {
@@ -3337,7 +3376,7 @@ impl PartitionedTopKDenseRank {
     /// stream of `RecordBatch`es ordered by `(partition_keys, order_keys)`.
     /// Within a partition the distinct ob keys are sorted (byte-comparable
     /// encoding == sort order), and a group's rows keep the order they were
-    /// admitted in: arrival order, reversed for a batch visited back to front.
+    /// admitted in.
     ///
     /// The partitions are drained as the stream is polled: a group already
     /// holds one 8-byte [`StoreRef`] per row, so collecting `(StoreRef, u64)`
@@ -8729,20 +8768,16 @@ mod tests {
         Ok(())
     }
 
-    /// A falling batch with no more than K rows per partition seen is walked
-    /// front to back, since each partition would keep all of its rows either
-    /// way. The check goes by that average, so a batch that puts all its rows
-    /// in one partition is still walked in order.
+    /// Previously seen partitions can make the average small even when the
+    /// next batch is concentrated in one partition.
     #[tokio::test]
     async fn test_partitioned_topk_dense_rank_falling_batch_over_many_partitions()
     -> Result<()> {
         let (schema, mut state) = build_partitioned_topk_dense_rank(1)?;
         state.insert_batch(&pk_val_batch(&schema, vec![1, 2, 3, 4], vec![100; 4])?)?;
 
-        // 4 rows <= K * 4 partitions: 4 evicts the 100, then 3, 2 and 1 each
-        // evict the one before.
         state.insert_batch(&pk_val_batch(&schema, vec![1; 4], vec![4, 3, 2, 1])?)?;
-        assert_eq!(state.core.metrics.row_replacements.value(), 4);
+        assert_eq!(state.core.metrics.row_replacements.value(), 1);
 
         let rows = pk_val_rows(state.emit()?).await?;
         assert_eq!(rows, vec![(1, 1), (2, 100), (3, 100), (4, 100)]);
@@ -9535,9 +9570,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_improving_best_first_batches() -> Result<()>
+    {
+        let k = 100;
+        let rank = Arc::new(Field::new("rank", DataType::UInt64, false));
+        let (schema, mut state) =
+            build_emitting(PartitionedTopKDenseRank::try_new, k, rank)?;
+        for start in [2048, 0] {
+            state.insert_batch(&pk_val_batch(
+                &schema,
+                vec![1; 2048],
+                (start..start + 2048).collect(),
+            )?)?;
+        }
+
+        assert_eq!(state.core.metrics.row_replacements.value(), k);
+        let batches: Vec<_> = state.emit()?.try_collect().await?;
+        assert_eq!(
+            vals_and_ranks(&batches).0,
+            (0..k as i32).zip(1..=k as u64).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scattered_rows_visits_only_the_remaining_range() {
+        for len in 0..=33 {
+            let mut rows = scattered_rows(17, 17 + len).collect::<Vec<_>>();
+            rows.sort_unstable();
+            assert_eq!(rows, (17..17 + len).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_scatters_after_both_directions_churn()
+    -> Result<()> {
+        let n = 4096_i32;
+        for backwards in [false, true] {
+            let (schema, mut state) = build_partitioned_topk_dense_rank(1)?;
+            // The best value is in the middle. A dip at the end makes the
+            // initial guess reverse without moving the best value.
+            let mut vals: Vec<_> = (0..n).map(|i| (i - n / 2).abs()).collect();
+            if backwards {
+                let last = vals.len() - 1;
+                vals[last] = vals[last - 1] - 1;
+            }
+            state.insert_batch(&pk_val_batch(&schema, vec![0; n as usize], vals)?)?;
+
+            let replaced = state.core.metrics.row_replacements.value();
+            assert!(replaced < n as usize / 4, "{backwards}: {replaced}");
+            assert_eq!(pk_val_rows(state.emit()?).await?, vec![(0, 0)]);
+        }
+        Ok(())
+    }
+
     /// A falling batch the walk's guess misses is turned around once it has
     /// displaced enough rows: interleaved partitions whose rows tie in runs,
-    /// and one hot partition after more partitions than K rows each would fill.
+    /// and a falling partition followed by a singleton.
     #[tokio::test]
     async fn test_partitioned_topk_dense_rank_turns_a_misjudged_batch_around()
     -> Result<()> {
@@ -9546,8 +9636,11 @@ mod tests {
             (0..1000).map(|i| 1 + i % 2).collect::<Vec<i32>>(),
             (0..1000).rev().map(|i| i / 8).collect::<Vec<i32>>(),
         );
-        // 1000 one-row partitions are already held when partition 0 falls.
-        let hot = (vec![0; 1000], (0..1000).rev().collect::<Vec<i32>>());
+        // The last row belongs to an existing partition but is worse than its
+        // winner. It hides the falling partition from the initial guess.
+        let mut hot_pks = vec![0; 1000];
+        hot_pks.push(10);
+        let hot = (hot_pks, (0..1000).rev().chain([11]).collect::<Vec<i32>>());
         for (held, (pks, vals), best) in [(0, tied, 8), (1000, hot, 1)] {
             let (schema, mut state) = build_partitioned_topk_dense_rank(1)?;
             let ones: Vec<i32> = (10..10 + held).collect();
