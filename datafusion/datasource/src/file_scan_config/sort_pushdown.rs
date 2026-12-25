@@ -111,15 +111,21 @@ impl FileScanConfig {
             return Ok(new_config);
         }
 
-        // Sort files within groups by statistics when not reversing
-        let all_non_overlapping = if !reverse_file_groups {
+        let projection = new_config.file_source.projection();
+        let projection_indices =
+            projection.and_then(ordered_column_indices_from_projection);
+        // A computed projection can move the sort key to another index.
+        // Without a mapping we might use a different column's statistics.
+        if reverse_file_groups && projection.is_some() && projection_indices.is_none() {
+            new_config.output_ordering.clear();
+            return Ok(new_config);
+        }
+
+        // File listings need not follow the declared ordering. For inexact reverse
+        // scans, the reversed listing is a fallback when statistics are unavailable.
+        let all_non_overlapping =
             if let Some(sort_order) = LexOrdering::new(order.iter().cloned()) {
                 let projected_schema = new_config.projected_schema()?;
-                let projection_indices = new_config
-                    .file_source
-                    .projection()
-                    .as_ref()
-                    .and_then(|p| ordered_column_indices_from_projection(p));
                 let result = sort_files_within_groups_by_statistics(
                     &new_config.file_groups,
                     &sort_order,
@@ -130,14 +136,7 @@ impl FileScanConfig {
                 result.all_non_overlapping
             } else {
                 false
-            }
-        } else {
-            // When reversing, files are already reversed above. We skip
-            // statistics-based sorting here because it would undo the reversal.
-            // The exact reverse path returned above, so this is `Inexact`
-            // and `all_non_overlapping` is not used.
-            false
-        };
+            };
 
         // Decide whether to keep `output_ordering` (i.e. let the outer
         // pushdown report `Exact` and drop `SortExec`).
@@ -183,6 +182,8 @@ impl FileScanConfig {
             (true, true) => new_config
                 .eq_properties()
                 .ordering_satisfy(order.iter().cloned())?,
+            // Reordering files alone cannot reverse the rows within each file.
+            (true, false) if reverse_file_groups => false,
             // Source returned `Inexact`; re-validate against the
             // reordered file groups to decide whether to upgrade.
             //
@@ -195,11 +196,6 @@ impl FileScanConfig {
             // in the concatenated stream — breaking the ordering.
             (true, false) => {
                 let projected_schema = new_config.projected_schema()?;
-                let projection_indices = new_config
-                    .file_source
-                    .projection()
-                    .as_ref()
-                    .and_then(|p| ordered_column_indices_from_projection(p));
                 if any_file_has_nulls_in_sort_columns(
                     &new_config.file_groups,
                     order,

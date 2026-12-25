@@ -4238,47 +4238,46 @@ mod tests {
 
     #[test]
     fn sort_pushdown_reverse_preserves_file_order_with_stats() -> Result<()> {
-        // Reverse scan should reverse file order but NOT apply statistics-based
-        // sorting (which would undo the reversal). The result is Inexact.
         let file_schema =
             Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(InexactSortPushdownSource::new(table_schema));
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
-
-        // Files with stats, in ASC order. Output ordering is [a ASC].
-        let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
-            make_file_with_stats("file3", 20.0, 30.0),
-        ])];
-
-        let config =
+        let builder =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
-                .with_file_groups(file_groups)
                 .with_output_ordering(vec![
                     LexOrdering::new(vec![sort_expr.clone()]).unwrap(),
-                ])
-                .build();
+                ]);
 
-        // Request DESC → reverse path
-        let result = config.try_pushdown_sort(&[sort_expr.reverse()])?;
-        let SortOrderPushdownResult::Inexact { inner } = result else {
-            panic!("Expected Inexact for reverse scan, got {result:?}");
-        };
-        let pushed_config = inner
-            .downcast_ref::<FileScanConfig>()
-            .expect("Expected FileScanConfig");
+        // DESC should read the highest values first regardless of the file listing.
+        let low = make_file_with_stats("file1", 0.0, 9.0);
+        let mid = make_file_with_stats("file2", 10.0, 19.0);
+        let high = make_file_with_stats("file3", 20.0, 30.0);
+        let mut file_orders = Vec::new();
+        for files in [
+            [&low, &mid, &high],
+            [&high, &mid, &low],
+            [&mid, &high, &low],
+        ] {
+            let group = files.into_iter().cloned().collect();
+            let config = builder.clone().with_file_group(group).build();
+            let result = config.try_pushdown_sort(&[sort_expr.reverse()])?;
+            let SortOrderPushdownResult::Inexact { inner } = result else {
+                panic!("Expected Inexact for reverse scan, got {result:?}");
+            };
+            let pushed_config = inner
+                .downcast_ref::<FileScanConfig>()
+                .expect("Expected FileScanConfig");
+            assert!(pushed_config.output_ordering.is_empty());
 
-        // Files should be reversed (not re-sorted by stats)
-        let files = pushed_config.file_groups[0].files();
-        assert_eq!(files[0].object_meta.location.as_ref(), "file3");
-        assert_eq!(files[1].object_meta.location.as_ref(), "file2");
-        assert_eq!(files[2].object_meta.location.as_ref(), "file1");
-
-        // output_ordering cleared (Inexact)
-        assert!(pushed_config.output_ordering.is_empty());
+            let names = pushed_config.file_groups[0]
+                .iter()
+                .map(|file| file.object_meta.location.to_string())
+                .collect::<Vec<_>>();
+            file_orders.push(names);
+        }
+        assert_eq!(file_orders, [["file3", "file2", "file1"]; 3]);
         Ok(())
     }
 
