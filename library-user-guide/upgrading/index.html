@@ -511,6 +511,33 @@ can serialize itself and no longer needs a <code class="docutils literal notrans
 and <code class="docutils literal notranslate"><span class="pre">try_encode_higher_order_function</span></code>, with the matching <code class="docutils literal notranslate"><span class="pre">*UdfFromProto</span></code>
 trait.</p>
 </section>
+<section id="outputrequirementexec-stays-in-the-plan-until-the-physical-planner-s-final-check">
+<span id="outputrequirementexec-stays-in-the-plan-until-the-physical-planners-final-check"></span><h3><code class="docutils literal notranslate"><span class="pre">OutputRequirementExec</span></code> stays in the plan until the physical planner’s final check<a class="headerlink" href="#outputrequirementexec-stays-in-the-plan-until-the-physical-planner-s-final-check" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">PhysicalOptimizer::new()</span></code> no longer includes
+<code class="docutils literal notranslate"><span class="pre">OutputRequirements::new_remove_mode()</span></code>, so that the physical planner can check
+the query’s <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> after every rule (<a class="reference external" href="https://github.com/apache/datafusion/issues/26481">#26481</a>). If you add physical
+optimizer rules or run the rules yourself:</p>
+<ul>
+<li><p>A rule that matches on the root node must look through
+<code class="docutils literal notranslate"><span class="pre">OutputRequirementExec</span></code>:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">root</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">match</span><span class="w"> </span><span class="n">plan</span><span class="p">.</span><span class="n">downcast_ref</span><span class="p">::</span><span class="o">&lt;</span><span class="n">OutputRequirementExec</span><span class="o">&gt;</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nb">Some</span><span class="p">(</span><span class="n">marker</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">marker</span><span class="p">.</span><span class="n">input</span><span class="p">(),</span>
+<span class="w">    </span><span class="nb">None</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">plan</span><span class="p">,</span>
+<span class="p">};</span>
+</pre></div>
+</div>
+</li>
+<li><p>A rule that breaks the query’s <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> now fails planning. If it adds a
+node above the sort, that node must report the order it keeps in its plan
+properties.</p></li>
+<li><p>Do not position rules relative to the removal rule, which is gone from the
+list.</p></li>
+<li><p>If you run the rules without the physical planner, run
+<code class="docutils literal notranslate"><span class="pre">OutputRequirements::new_remove_mode()</span></code> and then <code class="docutils literal notranslate"><span class="pre">ProjectionPushdown</span></code> after
+them to get the plan the planner produces. The removal is required before
+serializing the plan with <code class="docutils literal notranslate"><span class="pre">datafusion-proto</span></code>.</p></li>
+</ul>
+</section>
 <section id="removed-coalescebatchesexec-and-the-coalesce-batches-option">
 <span id="removed-coalescebatchesexec-and-the-coalesce_batches-option"></span><h3>Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option<a class="headerlink" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option" title="Link to this heading">#</a></h3>
 <p>Remove any explicit setting of <code class="docutils literal notranslate"><span class="pre">datafusion.execution.coalesce_batches</span></code>
@@ -1186,6 +1213,7 @@ without the extension, for example because it is a cache.</p></li>
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-57-0-0">DataFusion 57.0.0</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#stateful-function-serialization-moved-to-decoder-registries">Stateful function serialization moved to decoder registries</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#outputrequirementexec-stays-in-the-plan-until-the-physical-planner-s-final-check"><code class="docutils literal notranslate"><span class="pre">OutputRequirementExec</span></code> stays in the plan until the physical planner’s final check</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option">Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#custom-memorypools-should-override-memorypool-transfer">Custom <code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code>s should override <code class="docutils literal notranslate"><span class="pre">MemoryPool::transfer</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#windowaggexec-reserves-memory"><code class="docutils literal notranslate"><span class="pre">WindowAggExec</span></code> reserves memory</a></li>
