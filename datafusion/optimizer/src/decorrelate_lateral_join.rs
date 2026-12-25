@@ -137,32 +137,44 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     // Re-wrap in SubqueryAlias if the original had one, preserving the alias name.
     // The SubqueryAlias re-qualifies all columns with the alias, so we must also
     // rewrite column references in both the correlation and ON-clause filters.
-    let (right_plan, correlation_filter, original_join_filter) =
-        if let Some(ref alias) = alias {
-            let inner_schema = Arc::clone(rewritten_subquery.schema());
-            for col in pull_up.correlated_subquery_cols_map.values().flatten() {
-                check_alias_keeps_column_name(&inner_schema, col)?;
-            }
-            if collected_count_expr_map.is_some() {
+    let (right_plan, correlation_filter, original_join_filter) = if let Some(ref alias) =
+        alias
+    {
+        let inner_schema = Arc::clone(rewritten_subquery.schema());
+        for col in pull_up.correlated_subquery_cols_map.values().flatten() {
+            check_alias_keeps_column_name(&inner_schema, col)?;
+        }
+        if let Some(ref expr_map) = collected_count_expr_map {
+            let needs_indicator =
+                expr_map.values().try_fold(false, |acc, default_val| {
+                    if acc {
+                        Ok(true)
+                    } else {
+                        evaluates_to_null(default_val.clone(), default_val.column_refs())
+                            .map(|is_null| !is_null)
+                    }
+                })?;
+            if needs_indicator {
                 check_alias_keeps_column_name(
                     &inner_schema,
                     &Column::new_unqualified(UN_MATCHED_ROW_INDICATOR),
                 )?;
             }
-            let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                Arc::new(rewritten_subquery),
-                alias.clone(),
-            )?);
-            let corr = correlation_filter
-                .map(|f| requalify_filter(f, &inner_schema, alias))
-                .transpose()?;
-            let on = original_join_filter
-                .map(|f| requalify_filter(f, &inner_schema, alias))
-                .transpose()?;
-            (right, corr, on)
-        } else {
-            (rewritten_subquery, correlation_filter, original_join_filter)
-        };
+        }
+        let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::new(rewritten_subquery),
+            alias.clone(),
+        )?);
+        let corr = correlation_filter
+            .map(|f| requalify_filter(f, &inner_schema, alias))
+            .transpose()?;
+        let on = original_join_filter
+            .map(|f| requalify_filter(f, &inner_schema, alias))
+            .transpose()?;
+        (right, corr, on)
+    } else {
+        (rewritten_subquery, correlation_filter, original_join_filter)
+    };
 
     let correlation_filter = correlation_filter.map(strip_outer_reference);
 

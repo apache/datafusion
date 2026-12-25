@@ -1023,12 +1023,31 @@ FROM t1, LATERAL (
     FROM t2, (SELECT id FROM t2 WHERE t2.t1_id = t1.id) x
 ) sub;
 
+# On main this fails later with `Schema error: No field named one.id`;
+# fail fast with the colliding-column error instead.
 statement error Unsupported correlated subquery: correlated column x.id has the same name as an earlier column of the subquery output
 SELECT t1.id, sub.id, sub."id:1"
 FROM t1, LATERAL (
     SELECT t2.id, x.id
     FROM t2, (SELECT id FROM t2 one WHERE one.id = t1.id) x
 ) sub;
+
+# NULL-default aggregate (max) does not emit __always_true, so a user column named
+# "__always_true" must not be rejected as a collision.
+query II
+SELECT t1.id, sub.m
+FROM t1
+LEFT JOIN LATERAL (
+    SELECT t2.t1_id AS "__always_true", max(t2.id) AS m
+    FROM t2
+    WHERE t2.t1_id = t1.id
+    GROUP BY t2.t1_id
+) sub ON true
+ORDER BY t1.id;
+----
+1 20
+2 30
+3 NULL
 
 # Positive control: first same-named column correlated, second column in ON
 query III
