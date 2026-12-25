@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 from dataclasses import dataclass
 from typing import Dict, List, Any
 from pathlib import Path
@@ -95,6 +96,90 @@ class QueryRun:
             )
 
 
+# Two-sided 95% critical values of Student's t for 1 to 30 degrees of freedom.
+T_CRITICAL_95 = [
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+    2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+]
+
+
+def mean_ratio_ci(
+    baseline: List[float], comparison: List[float]
+) -> tuple[float, float, float]:
+    """Return `(ratio, low, high)` for the ratio of the geometric means.
+
+    `low` and `high` bound a 95% confidence interval from Welch's t-test on the
+    log times. Each side needs at least two values. The sides can have different
+    variances and different numbers of iterations.
+
+    A percentile bootstrap of the medians is not reliable here. With two or three
+    iterations it excludes 1.0 whenever the two samples do not overlap. Without
+    any real change, that occurs in 1/3 and 1/10 of the comparisons.
+
+    The interval covers only the variation between iterations of one process. It
+    cannot detect a machine that drifts between a baseline run and a later
+    comparison run. Use `interleave.py` for that.
+    """
+    log_b = [math.log(x) for x in baseline]
+    log_c = [math.log(x) for x in comparison]
+    diff = statistics.fmean(log_c) - statistics.fmean(log_b)
+    var_b = statistics.variance(log_b) / len(log_b)
+    var_c = statistics.variance(log_c) / len(log_c)
+    var = var_b + var_c
+    margin = 0.0
+    if var > 0:
+        # Welch-Satterthwaite. Rounding down, and the cap at the end of the table,
+        # both make the interval wider.
+        df = var**2 / (var_b**2 / (len(log_b) - 1) + var_c**2 / (len(log_c) - 1))
+        df = min(max(int(df), 1), len(T_CRITICAL_95))
+        margin = T_CRITICAL_95[df - 1] * math.sqrt(var)
+    # `exp` and `log` turn 105 / 100 into 1.0500000000000003, which is outside an
+    # inclusive 5% band.
+    ratio, low, high = (
+        round(math.exp(x), 12) for x in (diff, diff - margin, diff + margin)
+    )
+    return ratio, low, high
+
+
+def format_ci(low: float, high: float) -> str:
+    """Use two decimals, or more if an endpoint that is not 1.0 would read as 1.0."""
+    decimals = 2
+    while any(x != 1.0 and round(x, decimals) == 1.0 for x in (low, high)):
+        decimals += 1
+    return f"[{low:.{decimals}f}, {high:.{decimals}f}]"
+
+
+def within_noise(ratio: float, noise_threshold: float) -> bool:
+    """Both ends of the band count as noise: a ratio of exactly 0.95 or 1.05 is no change."""
+    return 1.0 - noise_threshold <= ratio <= 1.0 + noise_threshold
+
+
+def classify_change(
+    baseline: QueryRun,
+    comparison: QueryRun,
+    baseline_value: float,
+    comparison_value: float,
+    noise_threshold: float,
+) -> tuple[float, tuple[float, float] | None, bool]:
+    """Return `(ratio, ci, significant)` for one query.
+
+    With at least two iterations on each side, `ratio` is the ratio of the
+    geometric means. The change is significant only when the 95% CI excludes
+    1.0 and `ratio` lies outside `noise_threshold`. With fewer iterations,
+    no CI exists. The verdict then uses `comparison_value / baseline_value`
+    and the threshold alone.
+    """
+    b = [i.elapsed for i in baseline.iterations]
+    c = [i.elapsed for i in comparison.iterations]
+    if len(b) < 2 or len(c) < 2:
+        ratio = comparison_value / baseline_value
+        return ratio, None, not within_noise(ratio, noise_threshold)
+    ratio, low, high = mean_ratio_ci(b, c)
+    excludes_one = low > 1.0 or high < 1.0
+    return ratio, (low, high), excludes_one and not within_noise(ratio, noise_threshold)
+
+
 @dataclass
 class Context:
     benchmark_version: str
@@ -137,6 +222,8 @@ def compare(
     comparison_path: Path,
     noise_threshold: float,
     detailed: bool,
+    show_ci: bool = True,
+    show_times: bool = True,
 ) -> None:
     baseline = BenchmarkRun.load_from_file(baseline_path)
     comparison = BenchmarkRun.load_from_file(comparison_path)
@@ -149,9 +236,12 @@ def compare(
 
     table = Table(show_header=True, header_style="bold magenta")
     table.add_column("Query", style="dim", no_wrap=True)
-    table.add_column(baseline_header, justify="right", style="dim", no_wrap=True)
-    table.add_column(comparison_header, justify="right", style="dim", no_wrap=True)
+    if show_times:
+        table.add_column(baseline_header, justify="right", style="dim", no_wrap=True)
+        table.add_column(comparison_header, justify="right", style="dim", no_wrap=True)
     table.add_column("Change", justify="right", style="dim", no_wrap=True)
+    if show_ci:
+        table.add_column("95% CI (mean ratio)", justify="right", style="dim", no_wrap=True)
 
     faster_count = 0
     slower_count = 0
@@ -167,13 +257,21 @@ def compare(
         comp_failed = not comparison_result.success
         # If a query fails, its execution time is excluded from the performance comparison
         if base_failed or comp_failed:
-            change_text = "incomparable"
+            if base_failed and comp_failed:
+                failed_side = "both"
+            else:
+                failed_side = "baseline" if base_failed else "comparison"
+            change_text = f"incomparable ({failed_side} failed)"
             failure_count += 1
-            table.add_row(
-                f"Q{baseline_result.query}",
+            times = [
                 "FAIL" if base_failed else baseline_result.execution_time_report(detailed)[1],
                 "FAIL" if comp_failed else comparison_result.execution_time_report(detailed)[1],
+            ]
+            table.add_row(
+                f"Q{baseline_result.query}",
+                *(times if show_times else []),
                 change_text,
+                *([""] if show_ci else []),
             )
             continue
 
@@ -183,9 +281,15 @@ def compare(
         total_baseline_time += baseline_value
         total_comparison_time += comparison_value
 
-        change = comparison_value / baseline_value
+        change, ci, significant = classify_change(
+            baseline_result,
+            comparison_result,
+            baseline_value,
+            comparison_value,
+            noise_threshold,
+        )
 
-        if (1.0 - noise_threshold) <= change <= (1.0 + noise_threshold):
+        if not significant:
             change_text = "no change"
             no_change_count += 1
         elif change < 1.0:
@@ -197,9 +301,9 @@ def compare(
 
         table.add_row(
             f"Q{baseline_result.query}",
-            baseline_text,
-            comparison_text,
+            *([baseline_text, comparison_text] if show_times else []),
             change_text,
+            *([format_ci(*ci) if ci else "n/a"] if show_ci else []),
         )
 
     console.print(table)
@@ -245,7 +349,10 @@ def main() -> None:
         "--noise-threshold",
         type=float,
         default=0.05,
-        help="The threshold for statistically insignificant results (+/- 5%%).",
+        help="Minimum relative change to report (default: 0.05, which is +/- 5%%). "
+        "If both sides have at least two iterations of a query, a change must also "
+        "have a 95%% confidence interval that excludes 1.0. If either side has one "
+        "iteration, no interval exists and this threshold alone decides.",
     )
     compare_parser.add_argument(
         "--detailed",
@@ -254,9 +361,31 @@ def main() -> None:
         help="Show detailed result comparison instead of minimum runtime.",
     )
 
+    compare_parser.add_argument(
+        "--show-ci",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Show a column with the 95%% confidence interval of the ratio of geometric "
+        "means, or n/a if either side has one iteration. Use --no-show-ci to hide it.",
+    )
+
+    compare_parser.add_argument(
+        "--show-times",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Show the per-query time columns. Use --no-show-times to hide them.",
+    )
+
     options = parser.parse_args()
 
-    compare(options.baseline_path, options.comparison_path, options.noise_threshold, options.detailed)
+    compare(
+        options.baseline_path,
+        options.comparison_path,
+        options.noise_threshold,
+        options.detailed,
+        options.show_ci,
+        options.show_times,
+    )
 
 
 
