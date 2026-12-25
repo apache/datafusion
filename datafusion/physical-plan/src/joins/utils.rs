@@ -1015,9 +1015,12 @@ fn estimate_join_side_column_statistics(
             Some(padded) => own_nulls.add(&Precision::Inexact(padded)),
             None => own_nulls,
         };
-        // The join can drop or repeat any input row, so no other input value is
-        // exact for the output. `AggregateStatistics` answers `COUNT(DISTINCT)`
-        // and `SUM` from exact values without looking at the row count.
+        // The join can drop or repeat input rows, and `AggregateStatistics`
+        // answers `COUNT(DISTINCT)` and `SUM` from exact values without looking
+        // at the row count. A preserved side keeps its distinct count, but it
+        // must not be exact either: `Statistics::with_fetch` returns its input
+        // unchanged when the estimated rows fit the limit, so an exact count
+        // would survive a `LIMIT` that drops rows.
         *column_stats = ColumnStatistics {
             null_count,
             ..std::mem::take(column_stats).to_inexact()
