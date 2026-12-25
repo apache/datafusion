@@ -55,7 +55,15 @@ fn group_expr_to_bitmap_index(group_expr: &[Expr]) -> Result<HashMap<&Expr, usiz
         .into_iter()
         .rev()
         .enumerate()
-        .map(|(idx, v)| (v, idx))
+        .map(|(idx, v)| {
+            // `ApplyFunctionRewrites` runs before this rule and may alias a rewritten
+            // group expression to keep its name. `grouping()` arguments have no alias.
+            let v = match v {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                _ => v,
+            };
+            (v, idx)
+        })
         .collect::<HashMap<_, _>>())
 }
 
