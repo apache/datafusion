@@ -320,6 +320,13 @@ impl Drop for PendingReport {
     }
 }
 
+/// The hash seed of the split at `depth`. `RepartitionExec` used seed 0, and earlier
+/// splits theirs: a hash related to one of those would leave most buckets empty. Seeds
+/// that differ in a few bits give related hashes of integers, so these differ in many.
+fn split_seed(depth: usize) -> u64 {
+    (depth as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// Splits the rows of one side into one spill file per bucket of the join keys.
 struct Splitter {
     partitioner: BatchPartitioner,
@@ -333,16 +340,13 @@ impl Splitter {
         depth: usize,
         timer: Time,
     ) -> Result<Self> {
-        // `RepartitionExec` hashed the rows with seed 0, and each earlier split with
-        // the seeds after it. Reusing a seed would put all rows in one bucket.
-        let seed = depth as u64 + 1;
         Ok(Self {
             partitioner: BatchPartitioner::new_hash_partitioner(
                 keys.to_vec(),
                 NUM_BUCKETS,
                 timer,
             )?
-            .with_hash_seed(seed),
+            .with_hash_seed(split_seed(depth)),
             files: (0..NUM_BUCKETS)
                 .map(|_| spill_manager.create_in_progress_file("hash join spill"))
                 .collect::<Result<_>>()?,
@@ -405,7 +409,9 @@ mod tests {
 
     use std::time::Duration;
 
-    use arrow::array::{Float64Array, Int32Array, StringViewArray};
+    use arrow::array::{
+        ArrayRef, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray,
+    };
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::util::pretty::pretty_format_batches;
@@ -824,6 +830,47 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_nothing_left_behind(&context);
+        Ok(())
+    }
+
+    /// Every split must spread the rows of one bucket of the split before it.
+    #[test]
+    fn every_split_fills_all_buckets() -> Result<()> {
+        let ids = 0..400_000_i64;
+        let ints = Int64Array::from_iter_values(ids.clone());
+        let strings = StringArray::from_iter_values(ids.map(|id| format!("key-{id}")));
+        for keys in [Arc::new(ints) as ArrayRef, Arc::new(strings)] {
+            for partitions in [4, 7, 12] {
+                let mut rows = RecordBatch::try_from_iter([("key", Arc::clone(&keys))])?;
+                let splits = (0..3).map(|depth| (split_seed(depth), NUM_BUCKETS));
+                for (seed, buckets) in std::iter::once((0, partitions)).chain(splits) {
+                    let key = Arc::new(Column::new("key", 0)) as PhysicalExprRef;
+                    let mut sizes = vec![0; buckets];
+                    let mut largest = rows.slice(0, 0);
+                    BatchPartitioner::new_hash_partitioner(
+                        vec![key],
+                        buckets,
+                        Time::new(),
+                    )?
+                    .with_hash_seed(seed)
+                    .partition(rows.clone(), |bucket, rows| {
+                        sizes[bucket] = rows.num_rows();
+                        if rows.num_rows() > largest.num_rows() {
+                            largest = rows;
+                        }
+                        Ok(())
+                    })?;
+                    let even = rows.num_rows() / buckets;
+                    assert!(
+                        sizes
+                            .iter()
+                            .all(|size| (even / 3..=even * 3).contains(size)),
+                        "{partitions} partitions, seed {seed}: {sizes:?}"
+                    );
+                    rows = largest;
+                }
+            }
+        }
         Ok(())
     }
 }
