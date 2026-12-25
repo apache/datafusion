@@ -46,6 +46,10 @@ use datafusion_proto::bytes::{
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use datafusion_proto::logical_plan::from_proto::parse_expr;
 use datafusion_proto::logical_plan::to_proto::serialize_expr;
+#[expect(
+    deprecated,
+    reason = "FFI_SessionRef::new wraps DefaultPhysicalExtensionCodec for FFI backwards compatibility"
+)]
 use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
 use datafusion_proto::protobuf::LogicalExprNode;
 use datafusion_session::{
@@ -435,6 +439,10 @@ impl FFI_SessionRef {
         // `Session` provides a TaskContext but not the reference-counted
         // TaskContextProvider needed by the FFI codec. Reuse the provider associated
         // with the logical codec under the assumptions documented above.
+        #[expect(
+            deprecated,
+            reason = "FFI_SessionRef::new wraps DefaultPhysicalExtensionCodec for FFI backwards compatibility"
+        )]
         let physical_codec = FFI_PhysicalExtensionCodec::new(
             Arc::new(DefaultPhysicalExtensionCodec {}),
             runtime.clone(),

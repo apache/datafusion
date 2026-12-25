@@ -7,6 +7,10 @@ use crate::logical_plan::to_proto::{serialize_expr, serialize_exprs};
 use crate::logical_plan::{
     self, AsLogicalPlan, DefaultLogicalExtensionCodec, LogicalExtensionCodec,
 };
+#[expect(
+    deprecated,
+    reason = "Internal adapters still reference the deprecated codec types for backwards compatibility"
+)]
 use crate::physical_plan::{
     DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
@@ -203,6 +207,10 @@ pub fn logical_plan_from_json_with_extension_codec(
 
 /// Serialize a PhysicalPlan as bytes
 pub fn physical_plan_to_bytes(plan: Arc<dyn ExecutionPlan>) -> Result<Bytes> {
+    #[expect(
+        deprecated,
+        reason = "DefaultPhysicalExtensionCodec is used internally until PhysicalProtoConverterExtension drops its codec parameter"
+    )]
     let extension_codec = DefaultPhysicalExtensionCodec {};
     let proto_converter = DefaultPhysicalProtoConverter {};
     physical_plan_to_bytes_with_proto_converter(plan, &extension_codec, &proto_converter)
@@ -215,6 +223,10 @@ pub fn physical_plan_to_bytes(plan: Arc<dyn ExecutionPlan>) -> Result<Bytes> {
     reason = "Preserve the existing public API"
 )]
 pub fn physical_plan_to_json(plan: Arc<dyn ExecutionPlan>) -> Result<String> {
+    #[expect(
+        deprecated,
+        reason = "DefaultPhysicalExtensionCodec is used internally until PhysicalProtoConverterExtension drops its codec parameter"
+    )]
     let extension_codec = DefaultPhysicalExtensionCodec {};
     let proto_converter = DefaultPhysicalProtoConverter {};
     let protobuf = proto_converter
@@ -225,6 +237,14 @@ pub fn physical_plan_to_json(plan: Arc<dyn ExecutionPlan>) -> Result<String> {
 }
 
 /// Serialize a PhysicalPlan as bytes, using the provided extension codec
+#[deprecated(
+    since = "57.0.0",
+    note = "Use `physical_plan_to_bytes` with `ProtoDecoderRegistry` instead. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
+)]
+#[expect(
+    deprecated,
+    reason = "Backwards-compatible wrapper around deprecated PhysicalExtensionCodec"
+)]
 pub fn physical_plan_to_bytes_with_extension_codec(
     plan: Arc<dyn ExecutionPlan>,
     extension_codec: &dyn PhysicalExtensionCodec,
@@ -236,6 +256,10 @@ pub fn physical_plan_to_bytes_with_extension_codec(
 /// Serialize a PhysicalPlan as bytes, using the provided extension codec
 /// and protobuf converter.
 #[expect(clippy::needless_pass_by_value)] // Taking the plan by value is part of the public API
+#[expect(
+    deprecated,
+    reason = "PhysicalProtoConverterExtension still requires a PhysicalExtensionCodec parameter"
+)]
 pub fn physical_plan_to_bytes_with_proto_converter(
     plan: Arc<dyn ExecutionPlan>,
     extension_codec: &dyn PhysicalExtensionCodec,
@@ -257,6 +281,10 @@ pub fn physical_plan_from_json(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let back: protobuf::PhysicalPlanNode = serde_json::from_str(json)
         .map_err(|e| plan_datafusion_err!("Error serializing plan: {e}"))?;
+    #[expect(
+        deprecated,
+        reason = "DefaultPhysicalExtensionCodec is used internally until PhysicalProtoConverterExtension drops its codec parameter"
+    )]
     let extension_codec = DefaultPhysicalExtensionCodec {};
     let proto_converter = DefaultPhysicalProtoConverter {};
     let decode_ctx = PhysicalPlanDecodeContext::new(ctx, &extension_codec);
@@ -268,6 +296,10 @@ pub fn physical_plan_from_bytes(
     bytes: &[u8],
     ctx: &TaskContext,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    #[expect(
+        deprecated,
+        reason = "DefaultPhysicalExtensionCodec is used internally until PhysicalProtoConverterExtension drops its codec parameter"
+    )]
     let extension_codec = DefaultPhysicalExtensionCodec {};
     let proto_converter = DefaultPhysicalProtoConverter {};
     physical_plan_from_bytes_with_proto_converter(
@@ -279,6 +311,14 @@ pub fn physical_plan_from_bytes(
 }
 
 /// Deserialize a PhysicalPlan from bytes
+#[deprecated(
+    since = "57.0.0",
+    note = "Use `physical_plan_from_bytes` with `ProtoDecoderRegistry` instead. Will be removed in 63.0.0 or 6 months after 57.0.0 is released, whichever is longer."
+)]
+#[expect(
+    deprecated,
+    reason = "Backwards-compatible wrapper around deprecated PhysicalExtensionCodec"
+)]
 pub fn physical_plan_from_bytes_with_extension_codec(
     bytes: &[u8],
     ctx: &TaskContext,
@@ -294,6 +334,10 @@ pub fn physical_plan_from_bytes_with_extension_codec(
 }
 
 /// Deserialize a PhysicalPlan from bytes
+#[expect(
+    deprecated,
+    reason = "PhysicalProtoConverterExtension still requires a PhysicalExtensionCodec parameter"
+)]
 pub fn physical_plan_from_bytes_with_proto_converter(
     bytes: &[u8],
     ctx: &TaskContext,

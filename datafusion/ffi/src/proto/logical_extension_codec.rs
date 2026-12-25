@@ -506,6 +506,10 @@ mod tests {
     use datafusion_functions_aggregate::sum::Sum;
     use datafusion_functions_window::rank::{Rank, RankType};
     use datafusion_proto::logical_plan::LogicalExtensionCodec;
+    #[expect(
+        deprecated,
+        reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+    )]
     use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 
     use crate::proto::logical_extension_codec::{
@@ -596,26 +600,50 @@ mod tests {
             unimplemented!()
         }
 
+        #[expect(
+            deprecated,
+            reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+        )]
         fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
             PhysicalExtensionCodec::try_decode_udf(self, name, buf)
         }
 
+        #[expect(
+            deprecated,
+            reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+        )]
         fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
             PhysicalExtensionCodec::try_encode_udf(self, node, buf)
         }
 
+        #[expect(
+            deprecated,
+            reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+        )]
         fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
             PhysicalExtensionCodec::try_decode_udaf(self, name, buf)
         }
 
+        #[expect(
+            deprecated,
+            reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+        )]
         fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
             PhysicalExtensionCodec::try_encode_udaf(self, node, buf)
         }
 
+        #[expect(
+            deprecated,
+            reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+        )]
         fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
             PhysicalExtensionCodec::try_decode_udwf(self, name, buf)
         }
 
+        #[expect(
+            deprecated,
+            reason = "Test delegates UDF codec methods to deprecated PhysicalExtensionCodec"
+        )]
         fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
             PhysicalExtensionCodec::try_encode_udwf(self, node, buf)
         }
