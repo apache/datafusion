@@ -158,6 +158,16 @@ callers must replace direct assignments of `n` with
 `ConfigNonZeroUsize::try_new(n)?` and use `.get()` to read the value as a `usize`.
 The default remains `2`.
 
+### Parquet scans reserve memory for the column chunks they fetch
+
+Parquet scans now charge the column chunks they fetch to the memory pool
+([#28657]). Each scan partition holds about one row group of its projected
+columns, so a query whose memory limit is close to what it uses may spill more
+or fail with `ResourcesExhausted` where it ran before. Raise the limit, or
+lower `datafusion.execution.target_partitions` so that fewer scans run at once.
+
+[#28657]: https://github.com/apache/datafusion/pull/28657
+
 ### Substrait consumers use explicit scope context
 
 Custom relation and expression callbacks on `SubstraitConsumer` take a final

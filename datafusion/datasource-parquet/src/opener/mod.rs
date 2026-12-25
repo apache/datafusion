@@ -302,7 +302,8 @@ pub(super) struct ParquetMorselizer {
     /// Whether to also reverse the rows of each row group, making a reversed
     /// scan exactly ordered. Buffers one decoded row group at a time.
     pub reverse_rows: bool,
-    /// Pool charged for the row group a `reverse_rows` scan buffers.
+    /// Pool charged for the column chunks the scan fetches and the row group
+    /// a `reverse_rows` scan buffers.
     pub memory_pool: Option<Arc<dyn MemoryPool>>,
     /// Optional sort order used to reorder row groups by their min/max statistics.
     pub sort_order_for_reorder: Option<LexOrdering>,
@@ -1937,6 +1938,13 @@ impl RowGroupsPrunedParquetOpen {
                 });
                 RowGroupReverser::new(prepared.limit, reservation)
             }),
+            fetch_reservation: prepared.memory_pool.as_ref().map(|pool| {
+                MemoryConsumer::new(format!(
+                    "ParquetColumnChunks[{}]",
+                    prepared.partition_index
+                ))
+                .register(pool)
+            }),
         }
         .into_stream();
 
@@ -2185,7 +2193,7 @@ mod test {
         CachedFileMetadataEntry, FileMetadataCache, FileMetadataCacheKey,
     };
     use datafusion_execution::cache::default_cache::DefaultCache;
-    use datafusion_execution::memory_pool::GreedyMemoryPool;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, PeakRecordingPool};
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::Operator;
     use datafusion_expr::{Expr, col, lit};
@@ -4648,6 +4656,22 @@ mod test {
         (batch.schema(), file)
     }
 
+    /// The most the scan fetches for one row group of `file`.
+    async fn largest_row_group_bytes(
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+    ) -> usize {
+        DFParquetMetadata::new(store.as_ref(), &file.object_meta)
+            .fetch_metadata()
+            .await
+            .unwrap()
+            .row_groups()
+            .iter()
+            .map(|rg| usize::try_from(row_group_bytes(rg)).unwrap())
+            .max()
+            .unwrap()
+    }
+
     /// With `reverse_rows`, each row group is emitted back to front, so the
     /// whole file comes out exactly reversed. A batch size smaller than the
     /// row group makes each row group span several batches, which must be
@@ -4811,7 +4835,10 @@ mod test {
     async fn test_exact_reverse_scan_fails_when_memory_pool_is_exhausted() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        // Room for a row group's fetched bytes, but not for its decoded rows too.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+            largest_row_group_bytes(&store, &file).await,
+        ));
 
         let opener = ParquetMorselizerBuilder::new()
             .with_store(Arc::clone(&store))
@@ -4828,36 +4855,104 @@ mod test {
             matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
             "expected a resources error, got {err}"
         );
+        assert_contains!(err.to_string(), "ParquetReverseRowGroup");
     }
 
-    /// The reservation follows the batches held for the current row group:
-    /// it is non-zero while a reversed row group is being emitted and back
-    /// to zero once the scan has emitted everything.
+    /// The reservations follow what the scan holds for the current row group:
+    /// they are non-zero while a row group is being emitted and back to zero
+    /// once the scan has emitted everything.
     #[tokio::test]
-    async fn test_exact_reverse_scan_releases_memory_reservation() {
+    async fn test_scan_releases_memory_reservations() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let (schema, file) = write_twelve_rows_in_three_row_groups(&store).await;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+
+        for reverse in [false, true] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+            let opener = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_batch_size(2)
+                .with_reverse_row_groups(reverse)
+                .with_reverse_rows(reverse)
+                .with_memory_pool(Arc::clone(&pool))
+                .build();
+            let mut stream = open_file(&opener, file.clone()).await.unwrap();
+
+            // First batch of the first row group: its second batch is still
+            // held, by the reader or by the reversal.
+            stream.next().await.unwrap().unwrap();
+            assert!(pool.reserved() > 0, "reverse: {reverse}");
+
+            while let Some(batch) = stream.next().await {
+                batch.unwrap();
+            }
+            assert_eq!(pool.reserved(), 0, "reverse: {reverse}");
+        }
+    }
+
+    /// The reservation covers every column chunk the row group's reader
+    /// holds: the filter column, fetched to evaluate the predicate, and the
+    /// other projected column, fetched after it. Row groups the filter empties
+    /// don't add to it.
+    #[tokio::test]
+    async fn test_scan_fetch_reservation_covers_one_row_group() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(
+            ("a", Int32, (1..=12).map(Some).collect::<Vec<_>>()),
+            (
+                "b",
+                Utf8,
+                (1..=12).map(|v| Some(format!("b{v}"))).collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .build();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch.clone()],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_len).unwrap(),
+        );
+        let metadata = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
+            .fetch_metadata()
+            .await
+            .unwrap();
+        let schema = batch.schema();
+
+        // Only the middle row group has rows that pass the filter.
+        let predicate =
+            logical2physical(&col("a").gt(lit(4)).and(col("a").lt(lit(9))), &schema);
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(
+            GreedyMemoryPool::new(usize::MAX),
+        )));
 
         let opener = ParquetMorselizerBuilder::new()
             .with_store(Arc::clone(&store))
             .with_schema(schema)
-            .with_projection_indices(&[0])
-            .with_batch_size(2)
-            .with_reverse_row_groups(true)
-            .with_reverse_rows(true)
-            .with_memory_pool(Arc::clone(&pool))
+            .with_projection_indices(&[0, 1])
+            .with_predicate(predicate)
+            .with_pushdown_filters(true)
+            .with_memory_pool(Arc::clone(&recording) as _)
             .build();
-        let mut stream = open_file(&opener, file).await.unwrap();
+        let stream = open_file(&opener, file).await.unwrap();
 
-        // First batch of the first row group: its second batch is still held.
-        stream.next().await.unwrap().unwrap();
-        assert!(pool.reserved() > 0);
-
-        while let Some(batch) = stream.next().await {
-            batch.unwrap();
-        }
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(
+            collect_int32_values(stream).await,
+            (5..=8).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            recording.peak_reserved(),
+            usize::try_from(row_group_bytes(metadata.row_group(1))).unwrap()
+        );
+        assert_eq!(recording.reserved(), 0);
     }
 
     /// Rows removed by a pushed-down filter are dropped before the reversal,
