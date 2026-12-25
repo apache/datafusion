@@ -12,6 +12,7 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{HashSet, JoinSide, Result, internal_err};
 use datafusion_expr::JoinType;
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::projection::{ProjectionExprs, ProjectionMapping};
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
     Distribution, EquivalenceProperties, add_offset_to_physical_sort_exprs,
@@ -530,40 +531,7 @@ fn pushdown_requirement_to_children(
         // just propagate the sort requirements down:
         Ok(Some(vec![Some(parent_required); plan.children().len()]))
     } else if let Some(smj) = plan.downcast_ref::<SortMergeJoinExec>() {
-        let left_columns_len = smj.left().schema().fields().len();
-        let parent_ordering: Vec<PhysicalSortExpr> = parent_required
-            .first()
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect();
-        let eqp = smj.properties().equivalence_properties();
-        match expr_source_side(eqp, parent_ordering, smj.join_type(), left_columns_len) {
-            Some((JoinSide::Left, ordering)) => try_pushdown_requirements_to_join(
-                smj,
-                parent_required.into_single(),
-                ordering,
-                JoinSide::Left,
-            ),
-            Some((JoinSide::Right, ordering)) => {
-                let right_offset =
-                    smj.schema().fields.len() - smj.right().schema().fields.len();
-                let ordering = add_offset_to_physical_sort_exprs(
-                    ordering,
-                    -(right_offset as isize),
-                )?;
-                try_pushdown_requirements_to_join(
-                    smj,
-                    parent_required.into_single(),
-                    ordering,
-                    JoinSide::Right,
-                )
-            }
-            _ => {
-                // Can not decide the expr side for SortMergeJoinExec, can not push down
-                Ok(None)
-            }
-        }
+        handle_sort_merge_join(smj, parent_required.into_single())
     } else if let Some(aggregate_exec) = plan.downcast_ref::<AggregateExec>() {
         handle_aggregate_pushdown(aggregate_exec, parent_required)
     } else if let Some(projection_exec) = plan.downcast_ref::<ProjectionExec>() {
@@ -770,8 +738,65 @@ fn determine_children_requirement(
     }
 }
 
+fn handle_sort_merge_join(
+    smj: &SortMergeJoinExec,
+    parent_required: LexRequirement,
+) -> Result<Option<Vec<Option<OrderingRequirements>>>> {
+    // `parent_required` names columns of the join's output, which an embedded
+    // projection reorders and narrows. Only the join's own schema tells which
+    // side a column comes from.
+    let unprojected;
+    let (join, join_required) = match smj.projection.as_deref() {
+        Some(projection) => {
+            unprojected = smj.with_projection(None)?;
+            let exprs = ProjectionExprs::from_indices(projection, &unprojected.schema());
+            let Some(required) = remap_lex_requirement_through_projection(
+                exprs.as_ref(),
+                &parent_required,
+            ) else {
+                return Ok(None);
+            };
+            (&unprojected, required)
+        }
+        None => (smj, parent_required.clone()),
+    };
+
+    let left_columns_len = join.left().schema().fields().len();
+    let ordering: Vec<PhysicalSortExpr> =
+        join_required.into_iter().map(Into::into).collect();
+    let join_eqs = join.properties().equivalence_properties();
+    match expr_source_side(join_eqs, ordering, join.join_type(), left_columns_len) {
+        Some((JoinSide::Left, ordering)) => try_pushdown_requirements_to_join(
+            smj,
+            join_eqs.clone(),
+            parent_required,
+            ordering,
+            JoinSide::Left,
+        ),
+        Some((JoinSide::Right, ordering)) => {
+            let right_offset =
+                join.schema().fields.len() - join.right().schema().fields.len();
+            let ordering =
+                add_offset_to_physical_sort_exprs(ordering, -(right_offset as isize))?;
+            try_pushdown_requirements_to_join(
+                smj,
+                join_eqs.clone(),
+                parent_required,
+                ordering,
+                JoinSide::Right,
+            )
+        }
+        _ => {
+            // Can not decide the expr side for SortMergeJoinExec, can not push down
+            Ok(None)
+        }
+    }
+}
+
+/// `join_eqs` are the equivalences of `smj` before its embedded projection.
 fn try_pushdown_requirements_to_join(
     smj: &SortMergeJoinExec,
+    mut join_eqs: EquivalenceProperties,
     parent_required: LexRequirement,
     sort_exprs: Vec<PhysicalSortExpr>,
     push_side: JoinSide,
@@ -820,12 +845,15 @@ fn try_pushdown_requirements_to_join(
         &smj.maintains_input_order(),
         Some(probe_side),
     )?;
-    let mut smj_eqs = smj.properties().equivalence_properties().clone();
     if let Some(new_output_ordering) = new_output_ordering {
         // smj will have this ordering when its input changes.
-        smj_eqs.reorder(new_output_ordering)?;
+        join_eqs.reorder(new_output_ordering)?;
     }
-    let should_pushdown = smj_eqs.ordering_satisfy_requirement(parent_required)?;
+    if let Some(projection) = smj.projection.as_deref() {
+        let mapping = ProjectionMapping::from_indices(projection, join_eqs.schema())?;
+        join_eqs = join_eqs.project(&mapping, smj.schema());
+    }
+    let should_pushdown = join_eqs.ordering_satisfy_requirement(parent_required)?;
     Ok(should_pushdown.then(|| {
         let mut required_input_ordering = smj.required_input_ordering();
         let new_req = ordering.map(Into::into);

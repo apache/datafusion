@@ -1790,3 +1790,91 @@ fn test_keep_sort_above_local_limit() -> Result<()> {
     ");
     Ok(())
 }
+
+/// Sorts a sort-merge join of two `(a, b)` inputs on `a = a` that emits only
+/// `projection`.
+fn sort_over_projected_sort_merge_join(
+    join_type: JoinType,
+    projection: Vec<usize>,
+    sort_exprs: LexOrdering,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let join = SortMergeJoinExec::try_new(
+        Arc::new(MockMultiPartitionExec::new(1)),
+        Arc::new(MockMultiPartitionExec::new(1)),
+        vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0)))],
+        None,
+        join_type,
+        vec![SortOptions::new(false, false)],
+        NullEquality::NullEqualsNothing,
+    )?
+    .with_projection(Some(projection))?;
+    Ok(Arc::new(SortExec::new(sort_exprs, Arc::new(join))))
+}
+
+/// The output's `a@0` is the right input's `a`, which is NULL for unmatched
+/// rows, so ordering the left input does not order it.
+#[test]
+fn test_keep_sort_above_projected_sort_merge_join() -> Result<()> {
+    let sort = sort_over_projected_sort_merge_join(
+        JoinType::Left,
+        vec![2],
+        sort_expr_on("a", 0, false, false),
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+      SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=Left, on=[(a@0, a@0)], projection=[a@2]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// The output has fewer columns than the right input, and the join needs that
+/// input ordered by `a` first.
+#[test]
+fn test_keep_sort_above_narrower_sort_merge_join() -> Result<()> {
+    let sort = sort_over_projected_sort_merge_join(
+        JoinType::RightSemi,
+        vec![1],
+        sort_expr_on("b", 0, false, false),
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [b@0 ASC NULLS LAST]
+      SortExec: expr=[b@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=RightSemi, on=[(a@0, a@0)], projection=[b@1]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// The projection swaps the left input's columns, so `[a@1, b@0]` above the
+/// join is `[a@0, b@1]` in the left input.
+#[test]
+fn test_push_sort_through_reordering_sort_merge_join() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort =
+        sort_over_projected_sort_merge_join(JoinType::Inner, vec![1, 0], ordering)?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0)], projection=[b@1, a@0]
+        SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+        RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+          MockMultiPartitionExec
+    ");
+    Ok(())
+}
