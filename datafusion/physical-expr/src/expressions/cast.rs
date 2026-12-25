@@ -663,8 +663,14 @@ impl PhysicalExpr for CastExpr {
     }
 
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
-        // Cast current node's interval to the right type:
-        children[0].cast_to(self.cast_type(), &self.cast_options())
+        let input = children[0];
+        let target = self.cast_type();
+        // If a cast can reverse the order of values, the converted endpoints
+        // may no longer bound all converted values.
+        if !is_order_preserving_cast(&input.data_type(), target) {
+            return Interval::make_unbounded(target);
+        }
+        input.cast_to(target, &self.cast_options())
     }
 
     fn propagate_constraints(
@@ -925,6 +931,35 @@ mod tests {
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use insta::assert_snapshot;
     use std::collections::HashMap;
+
+    #[test]
+    fn test_cast_evaluate_bounds() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("x", Int32, true)]);
+        let input = Interval::make(Some(2_i32), Some(10_i32))?;
+
+        // "10" sorts before "2", so casting the endpoints would invert the bounds.
+        let string = CastExpr::new(col("x", &schema)?, Utf8, None);
+        assert_eq!(
+            string.evaluate_bounds(&[&input])?,
+            Interval::make_unbounded(&Utf8)?
+        );
+
+        let integer = CastExpr::new(col("x", &schema)?, Int64, None);
+        assert_eq!(
+            integer.evaluate_bounds(&[&input])?,
+            Interval::make(Some(2_i64), Some(10_i64))?
+        );
+
+        // Forward bounds only require monotonicity, not an invertible cast.
+        let schema = Schema::new(vec![Field::new("x", Float64, true)]);
+        let input = Interval::make(Some(2.25_f64), Some(10.75_f64))?;
+        let truncate = CastExpr::new(col("x", &schema)?, Int32, None);
+        assert_eq!(
+            truncate.evaluate_bounds(&[&input])?,
+            Interval::make(Some(2_i32), Some(10_i32))?
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_cast_constraint_propagation() -> Result<()> {
