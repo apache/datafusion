@@ -1299,6 +1299,8 @@ pub struct BoundedWindowAggStream {
     reservation: MemoryReservation,
     /// Bytes added to `reservation` by estimate since the last exact count.
     estimated: usize,
+    /// Unemitted results memory from the last exact count.
+    results_memory: usize,
 }
 
 impl BoundedWindowAggStream {
@@ -1401,6 +1403,7 @@ impl BoundedWindowAggStream {
             state_observer,
             reservation,
             estimated: 0,
+            results_memory: 0,
         })
     }
 
@@ -1422,17 +1425,26 @@ impl BoundedWindowAggStream {
             return Ok(());
         }
         self.estimated = 0;
-        self.reservation.try_resize(self.held_memory())
+        let (held, results) = self.held_memory_parts();
+        self.reservation.try_resize(held)?;
+        self.results_memory = results;
+        Ok(())
     }
 
     /// Memory of rows and results kept across batches (counting shared buffers once).
+    #[cfg(test)]
     fn held_memory(&self) -> usize {
+        self.held_memory_parts().0
+    }
+
+    fn held_memory_parts(&self) -> (usize, usize) {
         let mut counter = self.count_results();
+        let results = counter.memory_usage();
         counter.count_batch(&self.input_buffer);
         for partition in self.partition_buffers.values() {
             counter.count_batch(&partition.record_batch);
         }
-        counter.memory_usage()
+        (counter.memory_usage(), results)
     }
 
     fn count_results(&self) -> RecordBatchMemoryCounter {
@@ -1470,15 +1482,6 @@ impl BoundedWindowAggStream {
         n_rows: usize,
         most_recent_row: Option<&RecordBatch>,
     ) -> Result<Option<RecordBatch>> {
-        // Reserve newly computed results of ended partitions before emitting/pruning
-        // them, unless they are at most a batch of results: when no partition ends,
-        // those are emitted without a reservation too.
-        let ended = self.partition_buffers.values().filter(|p| p.is_end);
-        let ended_rows: usize = ended.map(|p| p.record_batch.num_rows()).sum();
-        let has_ended = ended_rows > n_rows;
-        let results_before =
-            (has_ended && !self.finished).then(|| self.count_results().memory_usage());
-
         // calculate window cols
         let eval_ctx = WindowEvalContext::default().with_most_recent_row(most_recent_row);
         for (cur_window_expr, state) in
@@ -1489,19 +1492,6 @@ impl BoundedWindowAggStream {
                 state,
                 &eval_ctx,
             )?;
-        }
-
-        if has_ended {
-            let memory = if let Some(results_before) = results_before {
-                // Add only the results: the last input batch can be a slice of a
-                // larger one that a consumer of the output holds and reserves.
-                let results = self.count_results().memory_usage();
-                self.reservation.size() + results.saturating_sub(results_before)
-            } else {
-                self.held_memory()
-            };
-            self.reservation.try_resize(memory)?;
-            self.estimated = memory;
         }
 
         // Fire before `calculate_out_columns`: on causal frames every row
@@ -1521,6 +1511,21 @@ impl BoundedWindowAggStream {
         )?;
         if let Some(window_expr_out) = window_expr_out {
             let n_out = window_expr_out[0].len();
+            // Reserve newly computed results before emitting/pruning them when
+            // more than a batch of results is ready (e.g. an ended partition or
+            // finalized peer group): a single batch is emitted without reserving.
+            if n_out > n_rows {
+                let memory = if self.finished {
+                    self.held_memory_parts().0
+                } else {
+                    // Add only the new results: the last input batch can be a slice of a
+                    // larger one that a consumer of the output holds and reserves.
+                    let results = self.count_results().memory_usage();
+                    self.reservation.size() + results.saturating_sub(self.results_memory)
+                };
+                self.reservation.try_resize(memory)?;
+                self.estimated = memory;
+            }
             // right append new columns to corresponding section in the original input buffer.
             let columns_to_show = self
                 .input_buffer
@@ -1594,6 +1599,7 @@ impl BoundedWindowAggStream {
                     self.partition_buffers.clear();
                     self.window_agg_states.clear();
                     self.pruned_rows.clear();
+                    self.results_memory = 0;
                     self.reservation.free();
                     return Poll::Ready(output.map(Ok));
                 }
@@ -4087,9 +4093,11 @@ mod tests {
     #[tokio::test]
     async fn results_of_ended_partitions_are_reserved_above_a_batch() -> Result<()> {
         use InputOrderMode::{PartiallySorted, Sorted};
-        let sliding = vec![(count_all_following().0, rows_preceding(10))];
-        let peak = peak_reservation(sliding, Sorted, |i| i / 20_000).await?;
-        assert!(peak < 0.01, "{peak}");
+        for partition_rows in [20_000, 16_383] {
+            let sliding = vec![(count_all_following().0, rows_preceding(10))];
+            let peak = peak_reservation(sliding, Sorted, |i| i / partition_rows).await?;
+            assert!(peak < 0.01, "{partition_rows}: {peak}");
+        }
 
         // 110,000 rows end at once, in 1 partition or in 16 smaller than a batch
         for mode in [Sorted, PartiallySorted(vec![0])] {
@@ -4099,6 +4107,70 @@ mod tests {
                 peak_reservation(counts, mode, |i| i64::from(i >= 110_000)).await?;
             assert!(peak > 3.0, "{case}: {peak}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_group_results_are_reserved_above_a_batch() -> Result<()> {
+        use arrow::array::{ArrayRef, Int64Array};
+        const ROWS: i64 = 122_880;
+        let ts = Int64Array::from_iter_values((0..ROWS).map(|i| i64::from(i >= 110_000)));
+        let input = RecordBatch::try_from_iter([("ts", Arc::new(ts) as ArrayRef)])?;
+        let input_size = get_record_batch_memory_size(&input);
+        let schema = input.schema();
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("ts", &schema)?)]);
+        let slices: Vec<_> = (0..ROWS as usize)
+            .step_by(8192)
+            .map(|i| input.slice(i, 8192))
+            .collect();
+        let source = TestMemoryExec::try_new(&[slices], Arc::clone(&schema), None)?
+            .try_with_sort_information(ordering.into_iter().collect())?;
+        let source = Arc::new(TestMemoryExec::update_cache(&Arc::new(source)));
+        let range_current = WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::CurrentRow,
+            WindowFrameBound::CurrentRow,
+        );
+        let window_exprs = (0..4)
+            .map(|i| {
+                create_window_expr(
+                    &WindowFunctionDefinition::AggregateUDF(count_udaf()),
+                    format!("count_{i}"),
+                    &[col("ts", &schema)?],
+                    &[],
+                    &[PhysicalSortExpr::new_default(col("ts", &schema)?)],
+                    Arc::new(range_current.clone()),
+                    Arc::clone(&schema),
+                    false,
+                    false,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let exec = BoundedWindowAggExec::try_new(
+            window_exprs,
+            source,
+            InputOrderMode::Sorted,
+            true,
+        )?;
+
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let mut stream = exec.execute(0, context)?;
+        let mut n_rows = 0;
+        while let Some(batch) = stream.next().await {
+            n_rows += batch?.num_rows();
+        }
+        assert_eq!(n_rows, ROWS as usize);
+        assert_eq!(pool.reserved(), 0);
+        let peak = pool.peak_reserved() as f64 / input_size as f64;
+        assert!(peak > 4.5, "{peak}");
         Ok(())
     }
 

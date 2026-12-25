@@ -211,10 +211,13 @@ pub(super) fn copy_array_if_sparse(
 /// Returns a copy of `array` if its rows use less than half of its backing buffers.
 pub(super) fn copy_if_sparse(array: &ArrayRef) -> Result<Option<ArrayRef>> {
     let held = array.get_buffer_memory_size();
+    let Ok(len) = u32::try_from(array.len()) else {
+        return Ok(None);
+    };
     if held <= 4096 || held <= used_memory(array)?.saturating_mul(2) {
         return Ok(None);
     }
-    let indices = UInt32Array::from_iter_values(0..array.len() as u32);
+    let indices = UInt32Array::from_iter_values(0..len);
     Ok(Some(compact_view_buffers(take(array, &indices, None)?)))
 }
 
