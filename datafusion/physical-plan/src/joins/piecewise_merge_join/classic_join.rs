@@ -1495,6 +1495,67 @@ mod tests {
         Ok(())
     }
 
+    /// Buffered batches that share their view buffers, like the output of another join,
+    /// are concatenated into a batch that lists each buffer once. The output columns are
+    /// copied from that batch and list its buffers, so they show what the concat kept.
+    #[tokio::test]
+    async fn buffered_side_lists_shared_view_buffers_once() -> Result<()> {
+        // Two arrays with distinct buffers, cut into slices and interleaved: A0, B0, A1, ...
+        let sources: Vec<StringViewArray> = (0..2)
+            .map(|s| {
+                (0..1000)
+                    .map(|i| Some(format!("a long string view value {s}-{i}")))
+                    .collect()
+            })
+            .collect();
+        let distinct_buffers: usize =
+            sources.iter().map(|a| a.data_buffers().len()).sum();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let left_batches = (0..10)
+            .flat_map(|i| sources.iter().map(move |source| source.slice(i * 100, 100)))
+            .enumerate()
+            .map(|(b, v)| {
+                let start = (b * 100) as i32;
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(start..start + 100)),
+                        Arc::new(v),
+                    ],
+                )
+                .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let listed: usize = left_batches
+            .iter()
+            .map(|b| b.column(1).as_string_view().data_buffers().len())
+            .sum();
+        assert_eq!(listed, 10 * distinct_buffers);
+
+        let left =
+            TestMemoryExec::try_new_exec(&[left_batches], Arc::clone(&schema), None)?;
+        let right = build_table(("a2", &vec![10]), ("b1", &vec![-1]), ("c2", &vec![70]));
+        let on = (
+            Arc::new(Column::new_with_schema("k", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        );
+        let (_, batches, _) =
+            join_collect(left, right, on, Operator::Gt, JoinType::Inner).await?;
+
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            2000
+        );
+        for batch in &batches {
+            let v = batch.column(1).as_string_view();
+            assert_eq!(v.data_buffers().len(), distinct_buffers);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn join_full_less_than_string_payloads() -> Result<()> {
         // The buffered side arrives sorted descending, as `<` requires. Both matched

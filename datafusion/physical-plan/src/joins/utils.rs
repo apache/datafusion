@@ -11,8 +11,9 @@ use std::future::Future;
 use std::iter::once;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
+use crate::byte_view::concat_distinct_buffers;
 use crate::metrics::{
     self, BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     MetricType,
@@ -50,7 +51,8 @@ use arrow::array::{
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::{self, concat_batches, take};
 use arrow::datatypes::{
-    ArrowNativeType, Field, Schema, SchemaBuilder, SchemaRef, UInt32Type, UInt64Type,
+    ArrowNativeType, BinaryViewType, ByteViewType, Field, Schema, SchemaBuilder,
+    SchemaRef, StringViewType, UInt32Type, UInt64Type,
 };
 use arrow::util::bit_util;
 use arrow_ord::ord::{DynComparator, make_comparator};
@@ -78,8 +80,8 @@ use datafusion_physical_expr::{
 };
 
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
+use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt, ready};
 use parking_lot::Mutex;
 
 /// Checks whether the schemas "left" and "right" and columns "on" represent a valid join.
@@ -198,12 +200,12 @@ pub fn calculate_join_output_ordering(
     }
 }
 
-/// Information about the index and placement (left or right) of the columns
+/// Identifies the source of a join column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnIndex {
-    /// Index of the column
+    /// Index within the input, unused for [`JoinSide::None`].
     pub index: usize,
-    /// Whether the column is at the left or right side
+    /// The input side, or [`JoinSide::None`] for a column produced by the join.
     pub side: JoinSide,
 }
 
@@ -230,8 +232,10 @@ fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> 
     }
 }
 
-/// Creates a schema for a join operation.
-/// The fields from the left side are first
+/// Builds the [join output schema](JoinType#output-schema)
+/// and returns a [`ColumnIndex`] for each output field.
+///
+/// The generated `mark` field has [`JoinSide::None`].
 pub fn build_join_schema(
     left: &Schema,
     right: &Schema,
@@ -1897,8 +1901,8 @@ where
     debug_assert!(
         input_indices
             .values()
-            .windows(2)
-            .all(|w| w[0].as_usize() <= w[1].as_usize()),
+            .array_windows()
+            .all(|[a, b]| a.as_usize() <= b.as_usize()),
         "get_anti_indices requires ascending input_indices"
     );
 
@@ -1949,8 +1953,8 @@ where
     debug_assert!(
         input_indices
             .values()
-            .windows(2)
-            .all(|w| w[0].as_usize() <= w[1].as_usize()),
+            .array_windows()
+            .all(|[a, b]| a.as_usize() <= b.as_usize()),
         "get_semi_indices requires ascending input_indices"
     );
 
@@ -2400,12 +2404,8 @@ impl BatchTransformer for BatchSplitter {
     }
 }
 
-/// When the order of the join inputs are changed, the output order of columns
-/// must remain the same.
-///
-/// Joins output columns from their left input followed by their right input.
-/// Thus if the inputs are reordered, the output columns must be reordered to
-/// match the original order.
+/// After swapping inputs, restores the column order defined by the original
+/// [join output schema](JoinType#output-schema).
 pub fn reorder_output_after_swap(
     plan: Arc<dyn ExecutionPlan>,
     left_schema: &Schema,
@@ -2459,8 +2459,7 @@ pub fn swap_join_projection(
     join_type: &JoinType,
 ) -> Option<Vec<usize>> {
     match join_type {
-        // For Anti/Semi join types, projection should remain unmodified,
-        // since these joins output schema remains the same after swap
+        // Swapping inputs preserves the output column order for these joins.
         JoinType::LeftAnti
         | JoinType::LeftSemi
         | JoinType::RightAnti
@@ -3165,7 +3164,11 @@ pub(crate) fn concat_build_batches(
     reservation.try_grow(copy_size)?;
     metrics.build_mem_used.add(copy_size);
 
-    let batch = concat_batches(schema, batches.iter())?;
+    let batch = if batches.len() > 1 {
+        concat_sharing_view_buffers(schema, batches)?
+    } else {
+        concat_batches(schema, batches.iter())?
+    };
     batches.clear();
     batches.push(batch.clone());
 
@@ -3182,6 +3185,52 @@ pub(crate) fn concat_build_batches(
     }
 
     Ok(batch)
+}
+
+/// [`concat_batches`], but each `Utf8View` / `BinaryView` column of the result
+/// lists each distinct data buffer of its inputs once. The views are copied
+/// once, as in `concat_batches`, and no data is copied.
+///
+/// `concat_batches` lists the buffers of every input batch again. Batches that
+/// come from one array, such as the output of another hash join, all list the
+/// same buffers, so the list grows by the number of batches. Every batch this
+/// join emits lists the buffers of the build side again, so in a chain of joins
+/// the list would grow by that factor at each join.
+fn concat_sharing_view_buffers(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<RecordBatch> {
+    /// `None` unless all `arrays` are view arrays of type `T`
+    fn concat_views<'a, T: ByteViewType>(
+        arrays: impl Iterator<Item = &'a ArrayRef>,
+    ) -> Option<ArrayRef> {
+        let arrays: Vec<_> = arrays
+            .map(|array| array.as_byte_view_opt::<T>())
+            .collect::<Option<_>>()?;
+        Some(Arc::new(concat_distinct_buffers(&arrays)))
+    }
+
+    let column = |index: usize| batches.iter().map(move |batch| batch.column(index));
+    let columns = (0..schema.fields().len())
+        .map(|index| {
+            let views = concat_views::<StringViewType>(column(index))
+                .or_else(|| concat_views::<BinaryViewType>(column(index)));
+            match views {
+                Some(array) => Ok(array),
+                None => {
+                    let arrays: Vec<_> = column(index).map(|a| a.as_ref()).collect();
+                    compute::concat(&arrays)
+                }
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &options,
+    )?)
 }
 
 /// The columns of each join input that a join's embedded projection keeps.
@@ -6799,6 +6848,81 @@ mod tests {
             &metrics,
         )?;
         assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
+        Ok(())
+    }
+
+    /// Batches that share their data buffers, like the output of another hash
+    /// join, are concatenated into a batch that lists each buffer once.
+    #[rstest]
+    fn concat_build_batches_lists_shared_view_buffers_once(
+        #[values("v", "bv")] column: &str,
+    ) -> Result<()> {
+        fn buffer_count(batch: &RecordBatch) -> usize {
+            let column = batch.column(0);
+            match column.data_type() {
+                DataType::Utf8View => column.as_string_view().data_buffers().len(),
+                _ => column.as_binary_view().data_buffers().len(),
+            }
+        }
+
+        // Slices of two batches, interleaved: A0, B0, A1, B1, ...
+        let sources = concat_test_batches(2, 1000);
+        let column = sources[0].schema().index_of(column)?;
+        let sources = sources
+            .iter()
+            .map(|batch| batch.project(&[column]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut batches: Vec<_> = (0..10)
+            .flat_map(|i| sources.iter().map(move |batch| batch.slice(i * 100, 100)))
+            .collect();
+        let schema = sources[0].schema();
+        let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+        let expected = concat_batches(&schema, batches.iter())?;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let (mut reservation, inputs_reserved) = reserve_inputs(&batches, &pool)?;
+        let concatenated = concat_build_batches(
+            &schema,
+            &mut batches,
+            inputs_reserved,
+            &mut reservation,
+            &metrics,
+        )?;
+        assert_eq!(concatenated, expected);
+        assert_eq!(
+            buffer_count(&concatenated),
+            sources.iter().map(buffer_count).sum::<usize>()
+        );
+        Ok(())
+    }
+
+    /// A column whose arrays are not all of the same view type is left to
+    /// `concat`, and a column of another type than the schema says to
+    /// `RecordBatch`: both return the error `concat_batches` returns.
+    #[test]
+    fn concat_sharing_view_buffers_returns_type_errors() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8View, true)]));
+        let batch_of = |array: ArrayRef| RecordBatch::try_from_iter([("v", array)]);
+        let strings = batch_of(Arc::new(StringViewArray::from(vec![
+            "a long string view value",
+        ])))?;
+        let binary = batch_of(Arc::new(BinaryViewArray::from(vec![
+            b"a long binary view value".as_slice(),
+        ])))?;
+
+        for batches in [[strings.clone(), binary.clone()], [binary.clone(), strings]] {
+            let error = concat_sharing_view_buffers(&schema, &batches).unwrap_err();
+            let expected = concat_batches(&schema, batches.iter()).unwrap_err();
+            assert_eq!(error.strip_backtrace(), format!("Arrow error: {expected}"));
+            assert_contains!(error.to_string(), "different data types");
+        }
+
+        let batches = [binary.clone(), binary];
+        let error = concat_sharing_view_buffers(&schema, &batches).unwrap_err();
+        let expected = concat_batches(&schema, batches.iter()).unwrap_err();
+        assert_eq!(error.strip_backtrace(), format!("Arrow error: {expected}"));
+        assert_contains!(error.to_string(), "column types must match schema types");
         Ok(())
     }
 

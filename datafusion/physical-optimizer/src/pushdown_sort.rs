@@ -13,7 +13,7 @@
 //! 1. Detects `SortExec` nodes in the plan
 //! 2. Calls `try_pushdown_sort()` on the input to recursively push the sort requirement
 //! 3. Each node type defines its own pushdown behavior:
-//!    - **Transparent nodes** (CoalesceBatchesExec, RepartitionExec, etc.) delegate to
+//!    - **Transparent nodes** (BufferExec, RepartitionExec, etc.) delegate to
 //!      their children and wrap the result
 //!    - **Data sources** (DataSourceExec) check if they can optimize for the ordering
 //!    - **Blocking nodes** return `Unsupported` to stop pushdown

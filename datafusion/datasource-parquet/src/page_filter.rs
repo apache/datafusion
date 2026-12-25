@@ -848,11 +848,11 @@ impl<'a> PagesPruningStatistics<'a> {
 
         let page_offsets = self.page_offsets;
         let mut vec = Vec::with_capacity(page_offsets.len());
-        page_offsets.windows(2).for_each(|x| {
-            let start = x[0].first_row_index as usize;
-            let end = x[1].first_row_index as usize;
+        for [start, end] in page_offsets.array_windows() {
+            let start = start.first_row_index as usize;
+            let end = end.first_row_index as usize;
             vec.push(end - start);
-        });
+        }
         vec.push(num_rows_in_row_group - page_offsets.last()?.first_row_index as usize);
         Some(vec)
     }

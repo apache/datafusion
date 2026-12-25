@@ -13,15 +13,14 @@ use arrow::datatypes::{DataType, Int64Type};
 use arrow_buffer::NullBuffer;
 
 use crate::strings::{GenericStringArrayBuilder, MAX_INLINE_LEN, substr_view};
+use crate::unicode::common::string_count_signature;
 use crate::utils::make_scalar_function;
 use datafusion_common::utils::offset_span_len;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, utils::take_function_args,
 };
-use datafusion_expr::TypeSignature::Exact;
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
 };
 use datafusion_macros::user_doc;
 use memchr::{memchr_iter, memmem, memrchr_iter};
@@ -70,16 +69,8 @@ impl Default for SubstrIndexFunc {
 
 impl SubstrIndexFunc {
     pub fn new() -> Self {
-        use DataType::*;
         Self {
-            signature: Signature::one_of(
-                vec![
-                    Exact(vec![Utf8View, Utf8View, Int64]),
-                    Exact(vec![Utf8, Utf8, Int64]),
-                    Exact(vec![LargeUtf8, LargeUtf8, Int64]),
-                ],
-                Volatility::Immutable,
-            ),
+            signature: string_count_signature(2),
             aliases: vec![String::from("substring_index")],
         }
     }
@@ -130,11 +121,33 @@ impl ScalarUDFImpl for SubstrIndexFunc {
 fn substr_index(args: &[ArrayRef]) -> Result<ArrayRef> {
     let [str, delim, count] = take_function_args("substr_index", args)?;
 
+    let count_array: &PrimitiveArray<Int64Type> = count.as_primitive();
+    // The coercible signature preserves each string's physical representation.
+    match delim.data_type() {
+        DataType::Utf8 => {
+            substr_index_with_delimiters(str, delim.as_string::<i32>(), count_array)
+        }
+        DataType::LargeUtf8 => {
+            substr_index_with_delimiters(str, delim.as_string::<i64>(), count_array)
+        }
+        DataType::Utf8View => {
+            substr_index_with_delimiters(str, delim.as_string_view(), count_array)
+        }
+        other => exec_err!("Unsupported delimiter type {other:?} for substr_index"),
+    }
+}
+
+fn substr_index_with_delimiters<'a, D>(
+    str: &ArrayRef,
+    delimiter_array: D,
+    count_array: &PrimitiveArray<Int64Type>,
+) -> Result<ArrayRef>
+where
+    D: StringArrayType<'a> + Copy,
+{
     match str.data_type() {
         DataType::Utf8 => {
             let string_array = str.as_string::<i32>();
-            let delimiter_array = delim.as_string::<i32>();
-            let count_array: &PrimitiveArray<Int64Type> = count.as_primitive();
             substr_index_general(
                 string_array,
                 delimiter_array,
@@ -147,8 +160,6 @@ fn substr_index(args: &[ArrayRef]) -> Result<ArrayRef> {
         }
         DataType::LargeUtf8 => {
             let string_array = str.as_string::<i64>();
-            let delimiter_array = delim.as_string::<i64>();
-            let count_array: &PrimitiveArray<Int64Type> = count.as_primitive();
             substr_index_general(
                 string_array,
                 delimiter_array,
@@ -160,10 +171,7 @@ fn substr_index(args: &[ArrayRef]) -> Result<ArrayRef> {
             )
         }
         DataType::Utf8View => {
-            let string_array = str.as_string_view();
-            let delimiter_array = delim.as_string_view();
-            let count_array: &PrimitiveArray<Int64Type> = count.as_primitive();
-            substr_index_view(string_array, delimiter_array, count_array)
+            substr_index_view(str.as_string_view(), delimiter_array, count_array)
         }
         other => {
             exec_err!("Unsupported data type {other:?} for function substr_index")
@@ -241,14 +249,15 @@ fn substr_index_scalar(
     Ok(ColumnarValue::Array(result))
 }
 
-fn substr_index_general<'a, S, O>(
+fn substr_index_general<'a, 'b, S, D, O>(
     string_array: S,
-    delimiter_array: S,
+    delimiter_array: D,
     count_array: &PrimitiveArray<Int64Type>,
     mut builder: GenericStringArrayBuilder<O>,
 ) -> Result<ArrayRef>
 where
     S: StringArrayType<'a> + Copy,
+    D: StringArrayType<'b> + Copy,
     O: OffsetSizeTrait,
 {
     let num_rows = string_array.len();
@@ -275,11 +284,14 @@ where
     Ok(Arc::new(builder.finish(nulls)?) as ArrayRef)
 }
 
-fn substr_index_view(
+fn substr_index_view<'a, D>(
     string_array: &StringViewArray,
-    delimiter_array: &StringViewArray,
+    delimiter_array: D,
     count_array: &PrimitiveArray<Int64Type>,
-) -> Result<ArrayRef> {
+) -> Result<ArrayRef>
+where
+    D: StringArrayType<'a> + Copy,
+{
     let nulls = NullBuffer::union_many([
         string_array.nulls(),
         delimiter_array.nulls(),
