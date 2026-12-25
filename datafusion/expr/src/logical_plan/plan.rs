@@ -5059,16 +5059,16 @@ impl PartialOrd for Join {
 /// | `price > ALL (SELECT price FROM items)` | [`Expr::SetComparison`]  |
 ///
 /// # Subqueries as relations
-/// 
+///
 /// Subqueries can also be used as relations in the `FROM` clause. For example,
 /// `SELECT id FROM orders` is used as a relation in both of these queries:
 ///
 /// ```sql
 /// SELECT * FROM (SELECT id FROM orders) o
 /// ```
-/// 
+///
 /// ```sql
-/// SELECT * 
+/// SELECT *
 /// FROM (SELECT id FROM orders) o JOIN items i ON o.id = i.order_id
 /// ```
 ///
@@ -5081,7 +5081,7 @@ impl PartialOrd for Join {
 /// Semantically correlated subqueries must be evaluated once for each row of
 /// the outer query, though DataFusion and many other engines rewrite them into
 /// joins or other forms that can be evaluated more efficiently.
-/// 
+///
 /// For example given this query
 /// ```sql
 /// SELECT * FROM orders o
@@ -5091,16 +5091,16 @@ impl PartialOrd for Join {
 /// The subquery's filter compares a local column, `i.order_id` (represented as
 /// [`Expr::Column`]), with a column from the outer query, `o.id` (represented
 /// as [`Expr::OuterReferenceColumn`]). The outer filter's `EXISTS` predicate
-/// (represented as [`Expr::Exists`]) stores 
+/// (represented as [`Expr::Exists`]) stores
 /// the inner query using [`Exists::subquery`](crate::expr::Exists::subquery).
 ///
-/// # Traversing subqueries
+/// # Traversing `LogicalPlan`s with subqueries
 ///
-/// [`LogicalPlan::inputs`] includes relational inputs, so following it reaches
+/// Because subqueries can appear in expressions, they are not always reachable
+/// by following [`LogicalPlan::inputs`].  [`LogicalPlan::inputs`] includes
 /// subqueries in the `FROM` clause. However, for subqueries that appear in
-/// expressions such as in the previous examples, the inner query is not
-/// reachable by following the inputs of the outer query. Use
-/// [`LogicalPlan::apply_with_subqueries`] to visit both kinds recursively. 
+/// expressions such as the previous examples, the inner query is not visited.
+/// Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds recursively.
 ///
 /// For more on decorrelation, see the
 /// [`decorrelate` module](https://docs.rs/datafusion-optimizer/latest/datafusion_optimizer/decorrelate/index.html).
