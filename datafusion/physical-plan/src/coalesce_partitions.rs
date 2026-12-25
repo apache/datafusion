@@ -1232,60 +1232,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_coalesce_partitions_empty_batch_above_fair_share() -> Result<()> {
-        use arrow::array::StringArray;
-        use datafusion_execution::memory_pool::{FairSpillPool, MemoryPool};
+    async fn test_coalesce_partitions_empty_batch_above_memory_limit() -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
-        let state = large_state_batch();
-        let schema = state.schema();
-        let small = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(StringArray::from(vec!["s"]))],
-        )?;
-        let mut first = vec![small.clone(); 6];
-        first[0] = state.clone();
-        let mut second = vec![small; 6];
-        second[1] = state.slice(0, 0);
-        let input = Arc::new(
-            BarrierExec::new(vec![first, second], schema)
-                .without_start_barrier()
-                .with_batch_barrier()
-                .with_log(false),
-        );
-
-        let pool: Arc<dyn MemoryPool> =
-            Arc::new(FairSpillPool::new(LARGE_STATE_BYTES * 3 / 2));
         let runtime = RuntimeEnvBuilder::default()
-            .with_memory_pool(Arc::clone(&pool))
+            .with_memory_limit(1000, 1.0)
             .build_arc()?;
+        // `grow` can exceed the limit, and then the pool refuses even 0 more bytes
+        let operator = MemoryConsumer::new("operator").register(&runtime.memory_pool);
+        operator.grow(2000);
+        assert!(operator.try_grow(0).is_err());
+
+        let state = large_state_batch();
+        let partitions = vec![vec![state.slice(0, 0), state.slice(0, 1)]; 2];
+        let input =
+            test::TestMemoryExec::try_new_exec(&partitions, state.schema(), None)?;
+        let coalesce = CoalescePartitionsExec::new(input);
         let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
-        let coalesce = CoalescePartitionsExec::new(Arc::clone(&input) as _);
         let stream = coalesce.execute(0, task_ctx)?;
 
-        // Queue the state, then halve the share so that the pool refuses even
-        // 0 more bytes when the empty batch arrives
-        input.wait_batch().await;
-        tokio::task::yield_now().await;
-        let _operator = MemoryConsumer::new("sort")
-            .with_can_spill(true)
-            .register(&pool);
-        input.wait_batch().await;
-        tokio::task::yield_now().await;
-
-        let release = async {
-            for _ in 2..6 {
-                input.wait_batch().await;
-                tokio::task::yield_now().await;
-            }
-        };
-        let (_, batches) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(release, common::collect(stream))
-        })
-        .await
-        .expect("the reader must not wait for a batch that was never spilled");
-        let rows: usize = batches?.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 64 + 10);
+        let batches =
+            tokio::time::timeout(Duration::from_secs(5), common::collect(stream))
+                .await
+                .expect("the reader must not wait for a batch that was never spilled")?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 2);
+        assert_eq!(coalesce.metrics().unwrap().spilled_rows(), Some(0));
         Ok(())
     }
 
@@ -1312,6 +1284,60 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(rows, 8 * 64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_quota_hit_when_sealing_spill_file() -> Result<()> {
+        use arrow::array::{AsArray, Int32Array, StringArray};
+        use arrow::datatypes::Int32Type;
+        use datafusion_common::DataFusionError;
+        use datafusion_execution::config::SessionConfig;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        // Two partitions of four batches; every batch holds one distinct id
+        let state = StringArray::from(vec!["x".repeat(128 * 1024)]);
+        let batch = |id: i32| {
+            RecordBatch::try_from_iter(vec![
+                ("id", Arc::new(Int32Array::from(vec![id])) as _),
+                ("state", Arc::new(state.clone()) as _),
+            ])
+        };
+        let partitions = (0..2)
+            .map(|p| (0..4).map(|i| Ok(batch(p * 4 + i)?)).collect())
+            .collect::<Result<Vec<Vec<RecordBatch>>>>()?;
+
+        // Every batch spills, and fills a spill file on its own
+        let run = async |max_disk_bytes: u64| {
+            let runtime = RuntimeEnvBuilder::default()
+                .with_memory_limit(1, 1.0)
+                .with_max_temp_directory_size(max_disk_bytes)
+                .build_arc()?;
+            let config = SessionConfig::new()
+                .set_str("datafusion.execution.max_spill_file_size_bytes", "1");
+            let task_ctx = Arc::new(
+                TaskContext::default()
+                    .with_session_config(config)
+                    .with_runtime(runtime),
+            );
+            let schema = partitions[0][0].schema();
+            let input = test::TestMemoryExec::try_new_exec(&partitions, schema, None)?;
+            let coalesce = CoalescePartitionsExec::new(input);
+            let batches = common::collect(coalesce.execute(0, task_ctx)?).await?;
+            let mut ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec())
+                .collect();
+            ids.sort_unstable();
+            let bytes = coalesce.metrics().unwrap().spilled_bytes().unwrap();
+            Ok::<_, DataFusionError>((ids, bytes as u64))
+        };
+
+        let (_, spilled_bytes) = run(u64::MAX).await?;
+        let file_bytes = spilled_bytes / 8;
+        // The third file fits, except for the end marker written when it is sealed
+        let (ids, _) = run(3 * file_bytes - 1).await?;
+        assert_eq!(ids, (0..8).collect::<Vec<_>>());
         Ok(())
     }
 }
