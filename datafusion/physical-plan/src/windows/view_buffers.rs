@@ -14,9 +14,14 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatchOptions};
+use arrow::array::{
+    Array, ArrayRef, AsArray, OffsetSizeTrait, RecordBatchOptions, UInt32Array,
+};
+use arrow::buffer::OffsetBuffer;
+use arrow::compute::take;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::utils::{compact_view_buffers, offset_span};
 use datafusion_common::{HashMap, Result};
 
 use crate::byte_view::referenced_buffers;
@@ -55,8 +60,8 @@ fn should_compact(n_rows: usize, n_buffers: usize, watermark: usize) -> bool {
 /// with each due view column listing only the data buffers its kept views
 /// reference. `view_columns` are the batch's view columns
 /// ([`view_column_indices`]) and `watermarks` their bookkeeping, updated here.
-/// With nothing kept, a view column that lists buffers becomes an empty array.
-/// With no view column due, this is exactly the plain slice.
+/// With nothing kept, the columns are empty arrays that hold no buffers.
+/// Otherwise, with no view column due, this is exactly the plain slice.
 pub(super) fn prune_batch_prefix(
     batch: &RecordBatch,
     n_prune: usize,
@@ -65,11 +70,11 @@ pub(super) fn prune_batch_prefix(
 ) -> Result<RecordBatch> {
     debug_assert_eq!(view_columns.len(), watermarks.len());
     let n_keep = batch.num_rows() - n_prune;
-    let kept = batch.slice(n_prune, n_keep);
-    // A zero-row slice still lists every buffer, so it is always due.
     if n_keep == 0 {
         watermarks.fill(0);
+        return Ok(RecordBatch::new_empty(batch.schema()));
     }
+    let kept = batch.slice(n_prune, n_keep);
     let due: Vec<usize> = (0..view_columns.len())
         .filter(|&i| {
             let n_buffers = view_buffer_count(batch.column(view_columns[i]));
@@ -122,8 +127,104 @@ pub(super) fn prune_array_prefix(
     pruned
 }
 
+/// Copies sparse columns of `batch` in place and lowers `watermarks` for any
+/// compacted view columns.
+pub(super) fn copy_batch_if_sparse(
+    batch: &mut RecordBatch,
+    view_columns: &[usize],
+    watermarks: &mut [usize],
+) -> Result<()> {
+    debug_assert_eq!(view_columns.len(), watermarks.len());
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    let mut columns: Option<Vec<ArrayRef>> = None;
+    for (i, column) in batch.columns().iter().enumerate() {
+        if let Some(copy) = copy_if_sparse(column)? {
+            columns.get_or_insert_with(|| batch.columns().to_vec())[i] = copy;
+        }
+    }
+    if let Some(columns) = columns {
+        for (&col_idx, watermark) in view_columns.iter().zip(watermarks.iter_mut()) {
+            *watermark = (*watermark).min(view_buffer_count(&columns[col_idx]));
+        }
+        *batch = RecordBatch::try_new_with_options(
+            batch.schema(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns a copy of `array` if its rows use less than half of its backing buffers.
+pub(super) fn copy_if_sparse(array: &ArrayRef) -> Result<Option<ArrayRef>> {
+    let held = array.get_buffer_memory_size();
+    if held <= 4096 || held <= used_memory(array)?.saturating_mul(2) {
+        return Ok(None);
+    }
+    let indices = UInt32Array::from_iter_values(0..array.len() as u32);
+    Ok(Some(compact_view_buffers(take(array, &indices, None)?)))
+}
+
+/// Bytes of backing buffers actually referenced by `array`.
+///
+/// Unlike [`ArrayData::get_slice_memory_size`], excludes unreferenced view data
+/// buffers and list elements. Dictionary values count as used because `take`
+/// shares them.
+///
+/// [`ArrayData::get_slice_memory_size`]: arrow::array::ArrayData::get_slice_memory_size
+fn used_memory(array: &dyn Array) -> Result<usize> {
+    fn list<O: OffsetSizeTrait>(
+        offsets: &OffsetBuffer<O>,
+        values: &dyn Array,
+    ) -> Result<usize> {
+        let (start, len) = offset_span(offsets);
+        Ok(size_of_val(offsets.as_ref()) + used_memory(&values.slice(start, len))?)
+    }
+    let nulls = array.nulls().map_or(0, |n| n.len().div_ceil(8));
+    match array.data_type() {
+        DataType::Utf8View => {
+            let array = array.as_string_view();
+            Ok(nulls
+                + size_of_val(array.views().as_ref())
+                + array.total_buffer_bytes_used())
+        }
+        DataType::BinaryView => {
+            let array = array.as_binary_view();
+            Ok(nulls
+                + size_of_val(array.views().as_ref())
+                + array.total_buffer_bytes_used())
+        }
+        DataType::List(_) => {
+            let array = array.as_list::<i32>();
+            Ok(nulls + list(array.offsets(), array.values())?)
+        }
+        DataType::LargeList(_) => {
+            let array = array.as_list::<i64>();
+            Ok(nulls + list(array.offsets(), array.values())?)
+        }
+        DataType::Map(_, _) => {
+            let array = array.as_map();
+            Ok(nulls + list(array.offsets(), array.entries())?)
+        }
+        DataType::FixedSizeList(_, _) => {
+            Ok(nulls + used_memory(array.as_fixed_size_list().values())?)
+        }
+        DataType::Struct(_) => {
+            let columns = array.as_struct().columns();
+            let children: usize = columns
+                .iter()
+                .map(|column| used_memory(column))
+                .sum::<Result<_>>()?;
+            Ok(nulls + children)
+        }
+        _ => Ok(array.to_data().get_slice_memory_size()?),
+    }
+}
+
 /// The number of data buffers a view column lists; 0 for other types.
-fn view_buffer_count(column: &ArrayRef) -> usize {
+pub(super) fn view_buffer_count(column: &ArrayRef) -> usize {
     match column.data_type() {
         DataType::Utf8View => column.as_string_view().data_buffers().len(),
         DataType::BinaryView => column.as_binary_view().data_buffers().len(),
@@ -217,7 +318,6 @@ mod tests {
 
         let emptied = prune_batch_prefix(&pruned, 5, &[0, 1, 2], &mut watermarks)?;
         assert_eq!((n_buffers(&emptied, 0), n_buffers(&emptied, 2)), (0, 0));
-        assert!(Arc::ptr_eq(emptied.column(0), emptied.column(1)));
         assert_eq!(watermarks, [0; 3]);
 
         let short = concat(&[one_buffer_per_row(0..2).as_ref(), &mixed.slice(0, 2)])?;
@@ -344,6 +444,102 @@ mod tests {
             (emptied.len(), view_buffer_count(&emptied), watermark),
             (0, 0, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn copies_rows_that_use_a_small_part_of_their_buffers() -> Result<()> {
+        use arrow::array::{
+            BooleanArray, DictionaryArray, FixedSizeListArray, Int64Array, ListArray,
+            MapArray, StringArray, StructArray,
+        };
+        use arrow::datatypes::{Field, Int32Type};
+
+        const ROWS: usize = 10_000;
+        let values: Vec<String> = (0..ROWS).map(long).collect();
+        let view: ArrayRef = Arc::new(StringViewArray::from_iter_values(&values));
+        let list = |values: ArrayRef| -> ArrayRef {
+            let field =
+                Arc::new(Field::new_list_field(values.data_type().clone(), false));
+            let offsets = OffsetBuffer::from_repeated_length(1, ROWS);
+            Arc::new(ListArray::new(field, offsets, values, None))
+        };
+        let ints: ArrayRef = Arc::new(Int64Array::from_iter_values(0..ROWS as i64));
+        let few_values: DictionaryArray<Int32Type> =
+            (0..ROWS).map(|i| ["a", "b"][i % 2]).collect();
+        let field = Arc::new(Field::new("f", DataType::Utf8View, false));
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("k", DataType::Int64, false)),
+                Arc::clone(&ints),
+            ),
+            (Arc::clone(&field), Arc::clone(&view)),
+        ]);
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_repeated_length(1, ROWS),
+            entries,
+            None,
+            false,
+        );
+        let item = Arc::new(Field::new_list_field(DataType::Int64, false));
+        let pairs: ArrayRef = Arc::new(Int64Array::from_iter_values(0..2 * ROWS as i64));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::clone(&ints),
+            Arc::new(StringArray::from_iter_values(&values)),
+            Arc::clone(&view),
+            Arc::new(few_values),
+            list(ints),
+            list(Arc::clone(&view)),
+            Arc::new(FixedSizeListArray::new(item, 2, pairs, None)),
+            Arc::new(map),
+            Arc::new(StructArray::from(vec![(field, view)])),
+        ];
+        for column in columns {
+            let data_type = column.data_type();
+            let size = column.get_buffer_memory_size();
+
+            let slice = column.slice(ROWS - 100, 100);
+            let copy = copy_if_sparse(&slice)?.unwrap();
+            assert_eq!(&copy, &slice);
+            let copy_size = copy.get_buffer_memory_size();
+            assert!(copy_size < size / 10, "{data_type}: {copy_size} of {size}");
+
+            let slice = column.slice(0, ROWS * 3 / 4);
+            assert!(copy_if_sparse(&slice)?.is_none(), "{data_type}");
+        }
+
+        let nulls = NullBuffer::from_iter((0..40_000).map(|i| i % 2 == 0));
+        let empty_struct: ArrayRef =
+            Arc::new(StructArray::new_empty_fields(40_000, Some(nulls)));
+        assert!(empty_struct.get_buffer_memory_size() > 4096);
+        assert!(copy_if_sparse(&empty_struct)?.is_none());
+
+        let small: [ArrayRef; 2] = [
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(Int64Array::from(vec![Some(1), None])),
+        ];
+        for array in small {
+            assert!(copy_if_sparse(&array)?.is_none());
+        }
+
+        let mut batch = batch_of(vec![one_buffer_per_row(0..200).slice(199, 1)]);
+        let mut watermarks = [200];
+        copy_batch_if_sparse(&mut batch, &[0], &mut watermarks)?;
+        assert_eq!(n_buffers(&batch, 0), 1);
+        assert_eq!(watermarks, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_all_rows_releases_all_buffers() -> Result<()> {
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter_values(0..100));
+        let batch = batch_of(vec![one_buffer_per_row(0..100), Arc::clone(&ints)]);
+        let emptied = prune_batch_prefix(&batch, 100, &[0], &mut [0])?;
+        assert_eq!(emptied, batch.slice(100, 0));
+        assert_eq!(emptied.get_array_memory_size(), {
+            RecordBatch::new_empty(batch.schema()).get_array_memory_size()
+        });
         Ok(())
     }
 }

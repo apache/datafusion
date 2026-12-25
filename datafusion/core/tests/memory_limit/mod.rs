@@ -639,6 +639,63 @@ async fn window_agg_exec_reserves_window_result_columns() -> Result<()> {
 }
 
 #[tokio::test]
+async fn oom_bounded_window_agg_exec() {
+    TestCase::new()
+        .with_query(
+            "select count(*) over (order by v \
+             rows between current row and 1000000 following) \
+             from generate_series(1, 100000) as s(v)",
+        )
+        .with_expected_errors(vec![
+            "Resources exhausted: Additional allocation failed",
+            "BoundedWindowAggStream",
+        ])
+        .with_memory_limit(200_000)
+        .with_config(SessionConfig::new().with_target_partitions(1))
+        .run()
+        .await
+}
+
+#[tokio::test]
+async fn bounded_window_agg_exec_releases_pruned_rows() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batches = (0..100)
+        .map(|i| {
+            let k = Int64Array::from_iter_values(i * 1_000..(i + 1) * 1_000);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k)])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let table = MemTable::try_new(schema, vec![batches])?;
+
+    let sql = "SELECT sum(k) OVER (ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) FROM t";
+    let rows = run_window_with_memory_limit(table, sql, input_bytes / 10).await?;
+    assert_eq!(rows, 100_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_window_agg_exec_does_not_reserve_output_of_topk() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let k = Int64Array::from_iter_values(0..1_000_000);
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k)])?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+
+    // Keep a few, most, and more than one 1,000-row slice
+    for preceding in [10, 600, 2_500] {
+        let slices = (0..1_000).map(|i| batch.slice(i * 1_000, 1_000)).collect();
+        let table = MemTable::try_new(Arc::clone(&schema), vec![slices])?;
+        let sql = format!(
+            "SELECT k, sum(k) OVER (ROWS BETWEEN {preceding} PRECEDING AND CURRENT ROW) \
+             FROM t ORDER BY k DESC LIMIT 3"
+        );
+        let rows = run_window_with_memory_limit(table, &sql, input_bytes * 2).await?;
+        assert_eq!(rows, 3);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_by_key_multiple_partitions() {
     let config = SessionConfig::new().with_target_partitions(2);
     TestCase::new()
