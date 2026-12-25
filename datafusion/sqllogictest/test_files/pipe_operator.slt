@@ -177,3 +177,10 @@ query TII
 ----
 apples 2 123
 bananas 5 NULL
+
+# A query can start with FROM and omit SELECT
+query II
+FROM (VALUES (1, 10), (2, 30)) AS t(k, v)
+|> WHERE v > 10;
+----
+2 30

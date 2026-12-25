@@ -2054,6 +2054,31 @@ SELECT COUNT(*) FROM t0 AS tt0 WHERE (4==(3/0));
 ----
 0
 
+# https://github.com/apache/datafusion/issues/27692
+# `FROM t` is the same as `SELECT * FROM t`
+query II
+FROM (VALUES (1, 10), (2, 30)) AS t(k, v) ORDER BY v DESC;
+----
+2 30
+1 10
+
+query II
+WITH t(k, v) AS (VALUES (1, 10), (2, 30))
+SELECT * FROM t WHERE k IN (FROM (VALUES (2)) AS u(k));
+----
+2 30
+
+# `FROM t SELECT ...` keeps its select list
+query I
+FROM (VALUES (1, 10), (2, 30)) AS t(k, v) SELECT v ORDER BY v;
+----
+10
+30
+
+# `SELECT FROM t` still returns no columns
+query error UNION queries have different number of columns
+SELECT FROM (VALUES (1)) AS t(k) UNION ALL SELECT 1;
+
 # Config reset
 
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
