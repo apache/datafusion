@@ -81,7 +81,7 @@ OPTIONS ('format.has_header' 'true');
 
 query I
 SELECT l.column1 FROM asc_left l JOIN asc_right r
-ON l.column1 = r.column1 AND l.column2 + INTERVAL '-300 years' <= r.column2;
+ON l.column1 = r.column1 AND l.column2 + INTERVAL '-109575 days' <= r.column2;
 ----
 2
 
@@ -98,7 +98,7 @@ statement ok
 DROP TABLE asc_right;
 
 statement ok
-reset datafusion.execution.target_partitions;
+set datafusion.execution.target_partitions = 4;
 
 statement ok
 reset datafusion.execution.batch_size;
