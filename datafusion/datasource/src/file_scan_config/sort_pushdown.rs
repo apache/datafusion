@@ -111,8 +111,12 @@ impl FileScanConfig {
             return Ok(new_config);
         }
 
-        // Sort files within groups by statistics when not reversing
-        let all_non_overlapping = if !reverse_file_groups {
+        // Sort files within groups by statistics. When `reverse_file_groups` is
+        // true (Inexact reverse, since Exact reverse returned above), we still
+        // sort by statistics so files listed newest-first are not reversed into
+        // worst-case order; groups without statistics keep the reversed order
+        // computed above as a fallback.
+        let all_non_overlapping =
             if let Some(sort_order) = LexOrdering::new(order.iter().cloned()) {
                 let projected_schema = new_config.projected_schema()?;
                 let projection_indices = new_config
@@ -127,17 +131,10 @@ impl FileScanConfig {
                     projection_indices.as_deref(),
                 );
                 new_config.file_groups = result.file_groups;
-                result.all_non_overlapping
+                !reverse_file_groups && result.all_non_overlapping
             } else {
                 false
-            }
-        } else {
-            // When reversing, files are already reversed above. We skip
-            // statistics-based sorting here because it would undo the reversal.
-            // The exact reverse path returned above, so this is `Inexact`
-            // and `all_non_overlapping` is not used.
-            false
-        };
+            };
 
         // Decide whether to keep `output_ordering` (i.e. let the outer
         // pushdown report `Exact` and drop `SortExec`).
@@ -808,5 +805,102 @@ mod tests {
             &schema,
             None,
         ));
+    }
+
+    #[test]
+    fn inexact_reverse_sorts_files_by_statistics_when_listed_newest_first() {
+        use crate::file_scan_config::FileScanConfigBuilder;
+        use crate::table_schema::TableSchema;
+        use crate::test_util::MockSource;
+        use arrow::compute::SortOptions;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            DataType::Float64,
+            false,
+        )]));
+        let source = Arc::new(MockSource::new(TableSchema::from(Arc::clone(&schema))));
+        let asc_order = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("id", 0)),
+            SortOptions::new(false, false),
+        )])
+        .unwrap();
+        let desc_order = vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("id", 0)),
+            SortOptions::new(true, true),
+        )];
+
+        // Files listed newest-first: f1 (20..30), f2 (10..20), f3 (0..10).
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("test:///").unwrap(),
+            Arc::clone(&source) as Arc<dyn FileSource>,
+        )
+        .with_file_group(FileGroup::new(vec![
+            file_with_stats("f1", 20.0, 30.0),
+            file_with_stats("f2", 10.0, 20.0),
+            file_with_stats("f3", 0.0, 10.0),
+        ]))
+        .with_output_ordering(vec![asc_order])
+        .build();
+
+        let rebuilt = config
+            .rebuild_with_source(source, false, &desc_order)
+            .unwrap();
+
+        let names: Vec<_> = rebuilt.file_groups[0]
+            .iter()
+            .map(|f| f.object_meta.location.to_string())
+            .collect();
+        assert_eq!(names, ["f1", "f2", "f3"]);
+        assert!(rebuilt.output_ordering.is_empty());
+    }
+
+    #[test]
+    fn inexact_reverse_falls_back_to_reversing_without_statistics() {
+        use crate::file_scan_config::FileScanConfigBuilder;
+        use crate::table_schema::TableSchema;
+        use crate::test_util::MockSource;
+        use arrow::compute::SortOptions;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            DataType::Float64,
+            false,
+        )]));
+        let source = Arc::new(MockSource::new(TableSchema::from(Arc::clone(&schema))));
+        let asc_order = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("id", 0)),
+            SortOptions::new(false, false),
+        )])
+        .unwrap();
+        let desc_order = vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("id", 0)),
+            SortOptions::new(true, true),
+        )];
+
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("test:///").unwrap(),
+            Arc::clone(&source) as Arc<dyn FileSource>,
+        )
+        .with_file_group(FileGroup::new(vec![
+            PartitionedFile::new("f3".to_string(), 1024),
+            PartitionedFile::new("f2".to_string(), 1024),
+            PartitionedFile::new("f1".to_string(), 1024),
+        ]))
+        .with_output_ordering(vec![asc_order])
+        .build();
+
+        let rebuilt = config
+            .rebuild_with_source(source, false, &desc_order)
+            .unwrap();
+
+        let names: Vec<_> = rebuilt.file_groups[0]
+            .iter()
+            .map(|f| f.object_meta.location.to_string())
+            .collect();
+        assert_eq!(names, ["f1", "f2", "f3"]);
+        assert!(rebuilt.output_ordering.is_empty());
     }
 }
