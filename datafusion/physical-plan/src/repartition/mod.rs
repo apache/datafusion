@@ -2153,6 +2153,7 @@ impl ExecutionPlan for RepartitionExec {
         new_properties.partitioning = match new_properties.partitioning {
             RoundRobinBatch(_) => RoundRobinBatch(target_partitions),
             Hash(hash, _) => Hash(hash, target_partitions),
+            Custom(_) => return Ok(None),
             Range(range) => {
                 let Some(range) = range.scale(target_partitions) else {
                     return Ok(None);
@@ -2269,6 +2270,11 @@ impl RepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
     ) -> Result<Self> {
+        if matches!(partitioning, Partitioning::Custom(_)) {
+            return datafusion_common::plan_err!(
+                "Custom partitioning cannot be used as a repartition target"
+            );
+        }
         let preserve_order = false;
         let cache = Self::compute_properties(&input, partitioning, preserve_order);
         Ok(RepartitionExec {

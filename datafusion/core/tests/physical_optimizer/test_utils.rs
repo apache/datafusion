@@ -34,6 +34,7 @@ use datafusion_physical_expr::expressions::{self, col};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::{
     AcrossPartitions, ConstExpr, Distribution, EquivalenceProperties,
+    PartitioningRelationship, PhysicalExprRef, PhysicalPartitioning,
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{
@@ -1305,5 +1306,40 @@ impl DataSource for PushdownMemorySource {
         } else {
             Ok(SortOrderPushdownResult::Inexact { inner })
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Shards {
+    pub keys: Vec<PhysicalExprRef>,
+    pub seed: u32,
+}
+
+impl Display for Shards {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shards(seed={})", self.seed)
+    }
+}
+
+impl PhysicalPartitioning for Shards {
+    fn keys(&self) -> &[PhysicalExprRef] {
+        &self.keys
+    }
+    fn partition_count(&self) -> usize {
+        2
+    }
+
+    fn relationship(&self, other: &dyn PhysicalPartitioning) -> PartitioningRelationship {
+        match other.downcast_ref::<Self>() {
+            Some(other) if self.seed == other.seed => PartitioningRelationship::Equal,
+            _ => PartitioningRelationship::Unproven,
+        }
+    }
+
+    fn with_keys(&self, keys: Vec<PhysicalExprRef>) -> Arc<dyn PhysicalPartitioning> {
+        Arc::new(Self {
+            keys,
+            seed: self.seed,
+        })
     }
 }

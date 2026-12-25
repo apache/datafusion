@@ -606,36 +606,60 @@ fn forces_unbounded_sort<'a>(
     Ok(!eq_properties.ordering_satisfy(sort_exprs)?)
 }
 
-/// Returns the non-identity permutation that aligns `on` with a
-/// range-partitioned input, trying the left input first and then the right.
-fn range_aligned_join_key_positions(
+/// Find a non-identity permutation of whole join key pairs. A range can be
+/// adapted to the other input, but source groups must already align on both sides.
+fn aligned_join_key_positions(
     left: &Arc<dyn ExecutionPlan>,
     right: &Arc<dyn ExecutionPlan>,
     on: &[(PhysicalExprRef, PhysicalExprRef)],
 ) -> Option<Vec<usize>> {
-    if !matches!(left.output_partitioning(), Partitioning::Range(_))
-        && !matches!(right.output_partitioning(), Partitioning::Range(_))
-    {
+    if on.len() < 2 {
         return None;
     }
-
-    let keys = extract_join_keys(on);
-    let positions = range_join_key_positions(left.as_ref(), &keys.left_keys)
-        .or_else(|| range_join_key_positions(right.as_ref(), &keys.right_keys))?;
-
-    if positions.iter().copied().eq(0..positions.len()) {
-        return None;
+    match (left.output_partitioning(), right.output_partitioning()) {
+        (Partitioning::Custom(left_layout), Partitioning::Custom(right_layout)) => {
+            let (left_keys, right_keys) = (left_layout.keys(), right_layout.keys());
+            if left_layout.partition_count() == 1
+                || left_keys.len() != on.len()
+                || right_keys.len() != on.len()
+            {
+                return None;
+            }
+            let left_eq = left.equivalence_properties().eq_group();
+            let right_eq = right.equivalence_properties().eq_group();
+            // Match whole pairs so repeated keys on one side remain unambiguous.
+            let matches_pair = |i: usize, j: usize| {
+                left_eq.exprs_equal(&left_keys[i], &on[j].0)
+                    && right_eq.exprs_equal(&right_keys[i], &on[j].1)
+            };
+            let first = (0..on.len()).find(|&i| !matches_pair(i, i))?;
+            if !left_layout.compatible_layout(right_layout.as_ref()) {
+                return None;
+            }
+            let mut positions: Vec<_> = (0..on.len()).collect();
+            for i in first..on.len() {
+                let j = (i..on.len()).find(|&j| matches_pair(i, positions[j]))?;
+                positions.swap(i, j);
+            }
+            Some(positions)
+        }
+        (Partitioning::Range(_), _) | (_, Partitioning::Range(_)) => {
+            let keys = extract_join_keys(on);
+            let positions = range_join_key_positions(left.as_ref(), &keys.left_keys)
+                .or_else(|| range_join_key_positions(right.as_ref(), &keys.right_keys))?;
+            positions
+                .iter()
+                .copied()
+                .ne(0..positions.len())
+                .then_some(positions)
+        }
+        _ => None,
     }
-
-    Some(positions)
 }
 
-/// Aligns a partitioned join's equi-key pairs with an existing input range
-/// ordering, so compatible Range inputs satisfy the join's co-partitioning
-/// requirement without a repartition. Covers partitioned hash joins and
-/// sort-merge joins. The permutation moves whole key pairs and, for
-/// sort-merge joins, the matching `sort_options`.
-fn reorder_join_keys_to_range_inputs(
+/// Align join keys with input layouts before enforcing distribution.
+/// Sort-merge joins must move the corresponding sort options with each pair.
+fn reorder_join_keys_to_input_layouts(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
@@ -643,7 +667,7 @@ fn reorder_join_keys_to_range_inputs(
             return Ok(plan);
         }
         let Some(positions) =
-            range_aligned_join_key_positions(&join.left, &join.right, &join.on)
+            aligned_join_key_positions(&join.left, &join.right, &join.on)
         else {
             return Ok(plan);
         };
@@ -656,7 +680,7 @@ fn reorder_join_keys_to_range_inputs(
 
     if let Some(join) = plan.downcast_ref::<SortMergeJoinExec>() {
         let Some(positions) =
-            range_aligned_join_key_positions(&join.left, &join.right, &join.on)
+            aligned_join_key_positions(&join.left, &join.right, &join.on)
         else {
             return Ok(plan);
         };
@@ -1817,9 +1841,9 @@ pub fn ensure_distribution_with_stats(
         plan = updated_window;
     }
 
-    // Align against the children's current range partitioning before deriving
+    // Align against the children's current partition layouts before deriving
     // requirements that could otherwise introduce unnecessary repartitioning.
-    plan = reorder_join_keys_to_range_inputs(plan)?;
+    plan = reorder_join_keys_to_input_layouts(plan)?;
 
     // For joins in partitioned mode, we need exact hash matching between
     // both sides, so subset partitioning logic must be disabled.
@@ -1965,7 +1989,12 @@ pub fn ensure_distribution_with_stats(
                             partitioning_satisfied,
                             child_partitions,
                             target_partitions,
-                        );
+                        )
+                        && !(partitioning_satisfied
+                            && matches!(
+                                child.plan.output_partitioning(),
+                                Partitioning::Custom(_)
+                            ));
 
                     // See https://github.com/apache/datafusion/issues/18341#issuecomment-3503238325 for background
                     // Enforce unmet requirements, or increase parallelism when beneficial.
@@ -2021,7 +2050,13 @@ pub fn ensure_distribution_with_stats(
                     }
                 }
                 Distribution::UnspecifiedDistribution => {
-                    if policy.add_roundrobin {
+                    // Preserve an existing layout only while the parent carries it forward.
+                    let preserves_layout = matches!(
+                        (child.plan.output_partitioning(), plan.output_partitioning()),
+                        (Partitioning::Custom(input), Partitioning::Custom(output))
+                            if input.compatible_layout(output.as_ref())
+                    );
+                    if policy.add_roundrobin && !preserves_layout {
                         // Add round-robin repartitioning on top of the operator
                         // to increase parallelism.
                         child = add_roundrobin_on_top(child, target_partitions)?;

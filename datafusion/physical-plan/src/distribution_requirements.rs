@@ -364,17 +364,7 @@ fn compatible_co_partitioning_layout(
         return false;
     }
 
-    match (first_partitioning, other_partitioning) {
-        (Partitioning::Hash(_, _), Partitioning::Hash(_, _)) => true,
-        (Partitioning::Range(left), Partitioning::Range(right)) => {
-            left.split_points() == right.split_points()
-                && left.ordering().len() == right.ordering().len()
-                && left
-                    .ordering()
-                    .iter()
-                    .zip(right.ordering())
-                    .all(|(left, right)| left.options == right.options)
-        }
-        _ => false,
-    }
+    first_partitioning
+        .relationship(other_partitioning)
+        .is_equal()
 }
