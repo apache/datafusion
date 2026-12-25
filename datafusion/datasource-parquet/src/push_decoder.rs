@@ -808,10 +808,9 @@ impl RowGroupReverser {
         if batch.num_rows() == 0 || self.limit == Some(0) {
             return Ok(());
         }
-        self.pending_rows += batch.num_rows();
         if let Some(limit) = self.limit {
             while let Some(front) = self.pending.front()
-                && self.pending_rows - front.num_rows() >= limit
+                && self.pending_rows - front.num_rows() + batch.num_rows() >= limit
             {
                 self.pending_rows -= front.num_rows();
                 if let Some(dropped) = self.pending.pop_front()
@@ -824,6 +823,9 @@ impl RowGroupReverser {
         if let Some(reservation) = &self.reservation {
             reservation.try_grow(batch.get_array_memory_size())?;
         }
+        // Counted only once the batch is held, so a failed reservation leaves
+        // the count matching `pending`.
+        self.pending_rows += batch.num_rows();
         self.pending.push_back(batch);
         Ok(())
     }
@@ -1163,5 +1165,25 @@ mod tests {
     #[test]
     fn row_group_reverser_with_a_zero_limit_holds_nothing() {
         assert!(reverse_three_batches(Some(0), 0).unwrap().is_empty());
+    }
+
+    /// A batch whose reservation fails is not held, so it is not counted
+    /// either: the rows held before it are still emitted in full.
+    #[test]
+    fn row_group_reverser_does_not_count_a_batch_it_could_not_reserve() {
+        let small = int64_batch(0, 10);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(small.get_array_memory_size()));
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut reverser = RowGroupReverser::new(Some(8192 + 5), Some(reservation));
+        reverser.push(small).unwrap();
+        let err = reverser.push(int64_batch(10, 8192)).unwrap_err();
+        assert!(err.to_string().contains("Resources exhausted"), "{err}");
+        reverser.finish().unwrap();
+        let mut rows = 0;
+        while let Some(batch) = reverser.pop() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 10);
     }
 }
