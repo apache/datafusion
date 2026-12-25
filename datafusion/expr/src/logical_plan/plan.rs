@@ -5073,6 +5073,15 @@ impl Subquery {
             spans: Spans::new(),
         }
     }
+
+    /// Returns `true` if this subquery references columns from an outer query scope.
+    ///
+    /// Correlated subqueries form a correlation scope boundary and must be
+    /// decorrelated before physical planning. Uncorrelated subqueries act as
+    /// plain (optionally aliased) relations.
+    pub fn is_correlated(&self) -> bool {
+        !self.outer_ref_columns.is_empty()
+    }
 }
 
 impl Debug for Subquery {

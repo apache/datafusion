@@ -244,7 +244,7 @@ fn contains_scalar_subquery_to_rewrite(expr: &Expr, physical_uncorrelated: bool)
         Ok(matches!(
             expr,
             Expr::ScalarSubquery(sq)
-                if !physical_uncorrelated || !sq.outer_ref_columns.is_empty()
+                if !physical_uncorrelated || sq.is_correlated()
         ))
     })
     .expect("Inner is always Ok")
@@ -266,8 +266,7 @@ impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
             // rewritten — uncorrelated ones are handled later by the physical
             // planner. When false, both are rewritten.
             Expr::ScalarSubquery(ref subquery)
-                if !self.physical_uncorrelated
-                    || !subquery.outer_ref_columns.is_empty() =>
+                if !self.physical_uncorrelated || subquery.is_correlated() =>
             {
                 let subquery = subquery.clone();
                 let scalar_expr = subquery
