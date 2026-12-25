@@ -162,6 +162,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let mut combined_schema = base_plan.schema().as_ref().clone();
         combined_schema.merge(projected_plan.schema());
 
+        let previous_schema = planner_context
+            .set_function_input_schema(Some(Arc::clone(base_plan.schema())));
         // Order-by expressions prioritize referencing columns from the select list,
         // then from the FROM clause.
         let order_by_rex = self.order_by_to_sort_expr(
@@ -207,6 +209,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 Ok(expr)
             })
             .collect::<Result<Vec<Expr>>>()?;
+        planner_context.set_function_input_schema(previous_schema);
 
         // Optionally the HAVING expression. Conjuncts that reference a
         // volatile alias are deferred to `having_post_projection` and planned
