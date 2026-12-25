@@ -161,8 +161,9 @@ in test coverage.
 - Mutation testing in PR reviews is still experimental. If you choose to
   report a gap, please use the template below to make your report easy to
   understand and verify.
-- Suggest an end-to-end `.slt` test that makes sense on its own. Skip mutants
-  that require complex setup or direct tests of low-level helpers.
+- Suggest an end-to-end `.slt` test that makes sense on its own. Prefer
+  adding it to an existing file alongside tests for similar behavior.
+  Skip mutants that require complex setup or direct tests of low-level helpers.
 - Extra coverage is optional and should not block the PR. If you think the
   test is worth adding, please open a follow-up PR.
 
@@ -172,9 +173,9 @@ Show only the mutation in the inline diff and attach it as a `.patch` file.
 Include the exact command that shows the existing tests still pass.
 
 ````markdown
-**Suggested test** — `<test-file>.slt`
+**Suggested test**
 
-```text
+```sql
 <Test case and expected output>
 ```
 
@@ -201,7 +202,7 @@ test uses an endpoint of `5`, which the mutant incorrectly omits.
 
 > **Suggested test**
 >
-> ```text
+> ```sql
 > query I
 > SELECT * FROM generate_series(1, 5, 2)
 > ----
