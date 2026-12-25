@@ -76,6 +76,7 @@ version = "57.0.0-dev"
 # for the inherited dependency but cannot do the reverse (override from true to false).
 #
 # See for more details: https://github.com/rust-lang/cargo/issues/11329
+allocator-api2 = "0.2.21"
 arrow = { version = "60.2.0", features = [
     "prettyprint",
     "chrono-tz",
@@ -392,3 +393,7 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+[patch.crates-io]
+# Remove once apache/arrow-rs#12900 is released.
+arrow-buffer = { git = "https://github.com/discord9/arrow-rs.git", rev = "8555db4e3aaaa3772d25b1bbc5de590db16f37cf" }
