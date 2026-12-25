@@ -8,7 +8,7 @@
 use std::fmt::Debug;
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::SendableRecordBatchStream;
 use crate::metrics::BaselineMetrics;
@@ -30,6 +30,11 @@ type CursorStream<C> = Box<dyn PartitionedStream<Output = Result<(C, RecordBatch
 /// Merges a stream of sorted cursors and record batches into a single sorted stream
 #[derive(Debug)]
 pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
+    /// Cursors for each input partition. `None` means the input is exhausted.
+    /// Declared first, so they drop before `in_progress` and `streams`, which
+    /// reserve the memory of their sort keys.
+    cursors: Vec<Option<Cursor<C>>>,
+
     in_progress: BatchBuilder,
 
     /// The sorted input streams to merge together
@@ -82,9 +87,6 @@ pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
     /// The estimated memory size of the in-progress rows, tracked when
     /// `max_batch_bytes` is set
     in_progress_bytes: usize,
-
-    /// Cursors for each input partition. `None` means the input is exhausted
-    cursors: Vec<Option<Cursor<C>>>,
 
     /// Flag indicating whether we are in the mode of round-robin
     /// tie breaker for the loser tree winners.
@@ -187,7 +189,7 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             return Poll::Ready(Ok(()));
         }
 
-        match futures::ready!(self.streams.poll_next(cx, idx)) {
+        match ready!(self.streams.poll_next(cx, idx)) {
             None => Poll::Ready(Ok(())),
             Some(Err(e)) => Poll::Ready(Err(e)),
             Some(Ok((cursor, batch))) => {
@@ -691,14 +693,17 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
 mod tests {
     use super::*;
     use crate::metrics::ExecutionPlanMetricsSet;
+    use crate::sorts::cursor::{ArrayValues, PrimitiveValues};
     use crate::sorts::stream::PartitionedStream;
     use arrow::array::Int32Array;
+    use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::{
         MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use futures::TryStreamExt;
     use std::cmp::Ordering;
+    use std::sync::atomic::{self, AtomicUsize};
 
     #[derive(Debug)]
     struct EmptyPartitionedStream;
@@ -786,5 +791,71 @@ mod tests {
 
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    /// Serves the same batch and a key array that is not part of it, like the
+    /// computed key that `FieldCursorStream` reserves
+    #[derive(Debug)]
+    struct ComputedKeyStream {
+        batch: RecordBatch,
+        key: Int32Array,
+        /// References to the key's buffer when this stream drops
+        key_refs: Arc<AtomicUsize>,
+    }
+
+    impl PartitionedStream for ComputedKeyStream {
+        type Output = Result<(ArrayValues<PrimitiveValues<i32>>, RecordBatch)>;
+
+        fn partitions(&self) -> usize {
+            1
+        }
+
+        fn poll_next(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _stream_idx: usize,
+        ) -> Poll<Option<Self::Output>> {
+            let values = ArrayValues::new(SortOptions::default(), &self.key);
+            Poll::Ready(Some(Ok((values, self.batch.clone()))))
+        }
+    }
+
+    impl Drop for ComputedKeyStream {
+        fn drop(&mut self) {
+            let key_refs = self.key.values().inner().strong_count();
+            self.key_refs.store(key_refs, atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cursors_drop_before_their_key_reservations() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2]))],
+        )?;
+        let key_refs = Arc::new(AtomicUsize::new(0));
+        let streams = ComputedKeyStream {
+            batch,
+            key: Int32Array::from(vec![2, 3]),
+            key_refs: Arc::clone(&key_refs),
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let mut stream = SortPreservingMergeStream::new(
+            Box::new(streams),
+            schema,
+            BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            1,
+            None,
+            MemoryConsumer::new("test").register(&pool),
+            true,
+        )
+        .into_stream();
+
+        // The cursor has a row left when the merge is dropped
+        assert!(stream.try_next().await?.is_some());
+        drop(stream);
+        assert_eq!(key_refs.load(atomic::Ordering::Relaxed), 1);
+        Ok(())
     }
 }

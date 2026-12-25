@@ -7,7 +7,7 @@
 //! of a projection on table `t1` where the expressions `a`, `b`, and `a+b` are the
 //! projection expressions. `SELECT` without `FROM` will only evaluate expressions.
 
-use super::expressions::Column;
+use super::expressions::{CastExpr, Column};
 use super::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, RecordBatchStream,
@@ -563,6 +563,7 @@ impl ExecutionPlan for ProjectionExec {
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
         let child = self.input();
         let mut child_order = Vec::with_capacity(order.len());
+        let mut removed_cast = false;
 
         // Check and transform sort expressions
         for sort_expr in order {
@@ -577,16 +578,21 @@ impl ExecutionPlan for ProjectionExec {
                         return Ok(Transformed::no(expr));
                     }
 
-                    let proj_expr = &self.expr()[col.index()];
+                    let projected = &self.expr()[col.index()].expr;
+                    if projected.is::<Column>() {
+                        return Ok(Transformed::yes(Arc::clone(projected)));
+                    }
 
-                    // Check if projection expression is a simple column
-                    // We cannot push down order by clauses that depend on
-                    // projected computations as they would have nothing to reference.
-                    if let Some(child_col) = proj_expr.expr.downcast_ref::<Column>() {
-                        // Replace with the child column
-                        Ok(Transformed::yes(Arc::new(child_col.clone()) as _))
+                    // A lossless cast preserves the column's order, but removing
+                    // it inside a larger sort expression can change its arithmetic.
+                    if sort_expr.expr.is::<Column>()
+                        && let Some(cast) = projected.downcast_ref::<CastExpr>()
+                        && cast.expr().is::<Column>()
+                        && cast.is_bigger_cast(&cast.expr().data_type(&child.schema())?)
+                    {
+                        removed_cast = true;
+                        Ok(Transformed::yes(Arc::clone(cast.expr())))
                     } else {
-                        // Projection involves computation, cannot push down
                         can_pushdown = false;
                         Ok(Transformed::no(expr))
                     }
@@ -610,11 +616,33 @@ impl ExecutionPlan for ProjectionExec {
             SortOrderPushdownResult::Exact { inner } => {
                 let new_exec =
                     replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
+                // A merge relies on the projection's ordering. A nullable cast
+                // can make null placement matter even for a non-nullable input.
+                if removed_cast
+                    && !new_exec
+                        .equivalence_properties()
+                        .ordering_satisfy(order.iter().cloned())?
+                {
+                    return Ok(SortOrderPushdownResult::Unsupported);
+                }
                 Ok(SortOrderPushdownResult::Exact { inner: new_exec })
             }
             SortOrderPushdownResult::Inexact { inner } => {
                 let new_exec =
                     replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
+                // Reordering row groups can lose a sorted prefix that only becomes
+                // apparent above the scan. TopK relies on it to stop early.
+                if removed_cast
+                    && let Some(order) = LexOrdering::new(order.iter().cloned())
+                {
+                    let (prefix, _) = self
+                        .cache
+                        .equivalence_properties()
+                        .extract_common_sort_prefix(order)?;
+                    if !new_exec.equivalence_properties().ordering_satisfy(prefix)? {
+                        return Ok(SortOrderPushdownResult::Unsupported);
+                    }
+                }
                 Ok(SortOrderPushdownResult::Inexact { inner: new_exec })
             }
             SortOrderPushdownResult::Unsupported => {

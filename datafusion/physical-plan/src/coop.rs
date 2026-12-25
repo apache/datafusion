@@ -37,10 +37,10 @@
 //! [`tokio::task::coop::consume_budget`](https://docs.rs/tokio/latest/tokio/task/coop/fn.consume_budget.html).
 //!
 //! Another option is to use the wrapper `Stream` implementation provided by this module which will
-//! consume a unit of task budget every time a `RecordBatch` is produced.
+//! consume a unit of task budget every time an item is produced.
 //! Wrapper `Stream`s can be created using the [`cooperative`] and [`make_cooperative`] functions.
 //!
-//! [`cooperative`] is a generic function that takes ownership of the wrapped [`RecordBatchStream`].
+//! [`cooperative`] is a generic function that takes ownership of the wrapped [`Stream`].
 //! This function has the benefit of not requiring an additional heap allocation and can avoid
 //! dynamic dispatch.
 //!
@@ -79,7 +79,6 @@ use crate::{
     RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
     SortOrderPushdownResult, validate_child_count,
 };
-use arrow::record_batch::RecordBatch;
 use arrow_schema::Schema;
 use datafusion_common::{Result, Statistics};
 use datafusion_execution::TaskContext;
@@ -89,15 +88,12 @@ use crate::stream::RecordBatchStreamAdapter;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use futures::{Stream, StreamExt};
 
-/// A stream that passes record batches through unchanged while cooperating with the Tokio runtime.
-/// It consumes cooperative scheduling budget for each returned [`RecordBatch`],
+/// A stream that passes items through unchanged while cooperating with the Tokio runtime.
+/// It consumes cooperative scheduling budget for each returned item,
 /// allowing other tasks to execute when the budget is exhausted.
 ///
 /// See the [module level documentation](crate::coop) for an in-depth discussion.
-pub struct CooperativeStream<T>
-where
-    T: RecordBatchStream + Unpin,
-{
+pub struct CooperativeStream<T> {
     inner: T,
     #[cfg(datafusion_coop = "per_stream")]
     budget: u8,
@@ -109,11 +105,11 @@ const YIELD_FREQUENCY: u8 = 128;
 
 impl<T> CooperativeStream<T>
 where
-    T: RecordBatchStream + Unpin,
+    T: Stream + Unpin,
 {
     /// Creates a new `CooperativeStream` that wraps the provided stream.
     /// The resulting stream will cooperate with the Tokio scheduler by consuming a unit of
-    /// scheduling budget when the wrapped `Stream` returns a record batch.
+    /// scheduling budget when the wrapped `Stream` returns an item.
     pub fn new(inner: T) -> Self {
         Self {
             inner,
@@ -125,9 +121,9 @@ where
 
 impl<T> Stream for CooperativeStream<T>
 where
-    T: RecordBatchStream + Unpin,
+    T: Stream + Unpin,
 {
-    type Item = Result<RecordBatch>;
+    type Item = T::Item;
 
     fn poll_next(
         mut self: Pin<&mut Self>,
@@ -442,12 +438,12 @@ impl CooperativeExec {
     }
 }
 
-/// Creates a [`CooperativeStream`] wrapper around the given [`RecordBatchStream`].
+/// Creates a [`CooperativeStream`] wrapper around the given [`Stream`].
 /// This wrapper collaborates with the Tokio cooperative scheduler by consuming a unit of
-/// scheduling budget for each returned record batch.
+/// scheduling budget for each returned item.
 pub fn cooperative<T>(stream: T) -> CooperativeStream<T>
 where
-    T: RecordBatchStream + Unpin + Send + 'static,
+    T: Stream + Unpin + Send + 'static,
 {
     CooperativeStream::new(stream)
 }
@@ -469,6 +465,7 @@ pub fn make_cooperative(stream: SendableRecordBatchStream) -> SendableRecordBatc
 mod tests {
     use super::*;
 
+    use arrow::record_batch::RecordBatch;
     use arrow_schema::SchemaRef;
 
     use futures::stream;

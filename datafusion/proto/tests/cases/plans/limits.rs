@@ -9,8 +9,6 @@ use super::{roundtrip_test, roundtrip_test_and_return};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::buffer::BufferExec;
-#[expect(deprecated)]
-use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
@@ -142,42 +140,6 @@ fn global_limit_rejects_fetch_above_usize() -> Result<()> {
         "Error during planning: GlobalLimitExec: fetch wire value 4294967296 is out of range for usize"
     );
     Ok(())
-}
-
-#[test]
-fn roundtrip_coalesce_batches_with_fetch() -> Result<()> {
-    let field_a = Field::new("a", DataType::Boolean, false);
-    let field_b = Field::new("b", DataType::Int64, false);
-    let schema = Arc::new(Schema::new(vec![field_a, field_b]));
-
-    #[expect(deprecated)]
-    roundtrip_test(Arc::new(CoalesceBatchesExec::new(
-        Arc::new(EmptyExec::new(schema.clone())),
-        8096,
-    )))?;
-
-    #[expect(deprecated)]
-    roundtrip_test(Arc::new(
-        CoalesceBatchesExec::new(Arc::new(EmptyExec::new(schema)), 8096)
-            .with_fetch(Some(10)),
-    ))
-}
-
-#[test]
-#[expect(deprecated)]
-fn coalesce_batches_rejects_zero_batch_size_on_encode() {
-    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalesceBatchesExec::new(
-        Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
-        0,
-    ));
-
-    let err =
-        PhysicalPlanNode::try_from_physical_plan(plan, &DefaultPhysicalExtensionCodec {})
-            .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("CoalesceBatchesExec: target_batch_size must be greater than 0")
-    );
 }
 
 #[test]

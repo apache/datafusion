@@ -91,11 +91,6 @@ pub struct BenchQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pool_peak_bytes: Option<usize>,
 }
-/// Internal representation of a single benchmark query iteration result.
-pub struct QueryResult {
-    pub elapsed: Duration,
-    pub row_count: usize,
-}
 /// collects benchmark run data and then serializes it at the end
 pub struct BenchmarkRun {
     context: RunContext,

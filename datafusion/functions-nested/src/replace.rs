@@ -156,6 +156,10 @@ impl ScalarUDFImpl for ArrayReplace {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true])
+    }
 }
 
 #[user_doc(
@@ -276,6 +280,10 @@ impl ScalarUDFImpl for ArrayReplaceN {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true, false])
+    }
 }
 
 #[user_doc(
@@ -382,6 +390,10 @@ impl ScalarUDFImpl for ArrayReplaceAll {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true])
+    }
 }
 
 /// Return field shared by `array_replace`, `array_replace_n` and
@@ -398,7 +410,7 @@ fn replace_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef>
         );
     };
     let data_type =
-        list_type_with_element(array_field.data_type(), to_field.is_nullable());
+        list_type_with_element(array_field.data_type(), to_field.as_ref(), false)?;
     Ok(Arc::new(Field::new(name, data_type, true)))
 }
 
@@ -443,7 +455,7 @@ fn general_replace<O: OffsetSizeTrait>(
 
     let mut valid = NullBufferBuilder::new(list_array.len());
 
-    for (row_index, offset_window) in list_array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         if list_array.is_null(row_index) {
             offsets.push(offsets[row_index]);
             valid.append_null();
@@ -460,9 +472,6 @@ fn general_replace<O: OffsetSizeTrait>(
             valid.append_null();
             continue;
         };
-
-        let start = offset_window[0];
-        let end = offset_window[1];
 
         let list_array_row = list_array.value(row_index);
 
@@ -590,10 +599,10 @@ fn general_replace_with_scalar<O: OffsetSizeTrait>(
     let match_bitmap = arrow_ord::cmp::not_distinct(&visible_values, needle)?;
     let match_bits = match_bitmap.values();
 
-    for (row_index, offset_window) in list_array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         // Offsets relative to visible_values (subtract first_offset).
-        let start = offset_window[0].to_usize().unwrap() - first_offset;
-        let end = offset_window[1].to_usize().unwrap() - first_offset;
+        let start = start.to_usize().unwrap() - first_offset;
+        let end = end.to_usize().unwrap() - first_offset;
         let row_len = end - start;
 
         if list_array.is_null(row_index) {

@@ -88,7 +88,7 @@ sort_tpch[SF]:          Benchmark of sorting speed for end-to-end sort queries o
 topk_tpch:              Benchmark of top-k (sorting with limit) queries on TPC-H dataset (SF=1)
 topk_sorted_tpch:       Benchmark of top-k queries on TPC-H lineitem ordered by l_orderkey (SF=1)
 push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-H dataset (SF=1) — exercises pushing TopK through a join
-external_aggr:          External aggregation benchmark on TPC-H dataset (SF=1)
+external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
 wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
                           (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
 predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
@@ -386,8 +386,7 @@ main() {
                     data_h2o_join "BIG" "PARQUET"
                     ;;
                 external_aggr)
-                    # same data as for tpch
-                    data_tpch "1" "parquet"
+                    echo "external_aggr: no external data to generate"
                     ;;
                 sort_pushdown|sort_pushdown_sorted)
                     data_sort_pushdown
@@ -422,6 +421,10 @@ main() {
                 dict)
                     # dict generates in-memory data, no data generation needed
                     echo "DICT benchmark does not require data generation"
+                    ;;
+                array_agg_distinct)
+                    # Data is generated inline by the suite's SQL from range().
+                    echo "array_agg_distinct: no external data to generate"
                     ;;
                 compile_profile)
                     data_tpch "1" "parquet"
@@ -745,10 +748,10 @@ data_tpch() {
     # Ensure the target data directory exists
     mkdir -p "${TPCH_DIR}"
 
-    # check if tpchgen-cli is installed
-    if ! command -v tpchgen-cli &> /dev/null
+    # check if tpcgen-cli is installed
+    if ! command -v tpcgen-cli &> /dev/null
     then
-        echo "tpchgen-cli could not be found, please install it via 'cargo install tpchgen-cli --version ^4 --locked'"
+        echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
         exit 1
     fi
 
@@ -768,8 +771,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " parquet files exist ($FILE exists)."
       else
-          echo " creating parquet files using tpchgen-cli ..."
-          tpchgen-cli parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
+          echo " creating parquet files using tpcgen-cli ..."
+          tpcgen-cli tpch parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
       fi
       return
     fi
@@ -780,8 +783,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " csv files exist ($FILE exists)."
       else
-          echo " creating csv files using tpchgen-cli binary ..."
-          tpchgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
+          echo " creating csv files using tpcgen-cli binary ..."
+          tpcgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
       fi
       return
     fi
@@ -818,7 +821,7 @@ data_tpcds() {
 
 # Path of the results JSON the Criterion SQL harness ($SQL_CARGO_COMMAND)
 # writes, passed to it as BENCH_RESULTS_FILE. It has the same format as the
-# dfbench results files and holds each query's peak memory pool reservation
+# benchmark_runner results files and holds each query's peak memory pool reservation
 # (recorded only under a memory limit). It has no timings: Criterion keeps
 # those under target/criterion. It goes in a subdirectory so that `compare`,
 # which reads ${RESULTS_DIR}/*.json as timing results, does not read it.
@@ -828,7 +831,7 @@ sql_results_file() {
 }
 
 # Runs a SQL benchmark suite with benchmark_runner in its plain (non-Criterion)
-# mode, which writes dfbench-format JSON that `compare` reads.
+# mode, which writes the results JSON that `compare` reads.
 #
 # Usage: run_benchmark_runner <results name> <suite> [suite options...]
 #
@@ -836,7 +839,7 @@ sql_results_file() {
 # flags, not environment variables, so that they show in the trace and do not
 # leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP
 # (unless the caller passes --subgroup), SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
-# ITERATIONS defaults to 5, the count dfbench used, unless MAX_TIME is set.
+# ITERATIONS defaults to 5 unless MAX_TIME is set.
 run_benchmark_runner() {
     local results_file="${RESULTS_DIR}/$1.json"
     shift
@@ -884,7 +887,7 @@ run_tpch() {
         exit 1
     fi
     FORMAT=$2
-    # The parquet run keeps the dfbench file name so that `compare` matches
+    # The parquet run writes `tpch_sf<N>.json` so that `compare` matches
     # results from older checkouts.
     if [ "$FORMAT" = "parquet" ]; then
         RESULTS_NAME="tpch_sf${SCALE_FACTOR}"
@@ -1326,8 +1329,8 @@ run_h2o() {
     DATA_FORMAT=$(echo "${2:-CSV}" | tr '[:upper:]' '[:lower:]')
     RUN_TYPE=${3:-"groupby"}
 
-    # groupby keeps the dfbench file name so that `compare` matches results
-    # from older checkouts.
+    # groupby writes `h2o.json` so that `compare` matches results from older
+    # checkouts.
     if [ "$RUN_TYPE" = "groupby" ]; then
         RESULTS_NAME="h2o"
     else
@@ -1335,7 +1338,7 @@ run_h2o() {
     fi
 
     echo "Running h2o ${RUN_TYPE} benchmark..."
-    # dfbench ran h2o 3 times. Keep that default so the port does not change the measurement.
+    # h2o defaults to 3 iterations, so results stay comparable with older checkouts.
     ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "${RESULTS_NAME}" h2o --subgroup "${RUN_TYPE}" \
       --size "${SIZE}" --format "${DATA_FORMAT}" --path "${DATA_DIR}"
 }
@@ -1380,18 +1383,8 @@ run_h2o_window_sorted() {
 
 # Runs the external aggregation benchmark
 run_external_aggr() {
-    # Use TPC-H SF1 dataset
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/external_aggr.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running external aggregation benchmark..."
-
-    # Only parquet is supported.
-    # Since per-operator memory limit is calculated as (total-memory-limit /
-    # number-of-partitions), and by default `--partitions` is set to number of
-    # CPU cores, we set a constant number of partitions to prevent this
-    # benchmark to fail on some machines.
-    debug_run $CARGO_COMMAND --bin external_aggr -- benchmark --partitions 4 --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner external_aggr external_aggr
 }
 
 # Runs the sort pushdown benchmark (without WITH ORDER)
@@ -1399,7 +1392,7 @@ run_external_aggr() {
 # renamed so alphabetical order does NOT match sort key order.
 # This forces the sort pushdown optimizer to reorder files by statistics.
 #
-# tpchgen produces 3 sorted, non-overlapping parquet files:
+# "tpcgen-cli tpch" produces 3 sorted, non-overlapping parquet files:
 #   lineitem.1.parquet: l_orderkey 1 ~ 2M        (lowest keys)
 #   lineitem.2.parquet: l_orderkey 2M ~ 4M
 #   lineitem.3.parquet: l_orderkey 4M ~ 6M       (highest keys)
@@ -1420,7 +1413,7 @@ data_sort_pushdown() {
     TEMP_DIR="${DATA_DIR}/sort_pushdown_temp"
     mkdir -p "${TEMP_DIR}" "${SORT_PUSHDOWN_DIR}"
 
-    tpchgen-cli parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
+    tpcgen-cli tpch parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
 
     # Rename: reverse alphabetical order vs key order
     mv "${TEMP_DIR}/lineitem/lineitem.3.parquet" "${SORT_PUSHDOWN_DIR}/a_part3.parquet"
@@ -1597,14 +1590,11 @@ for file_id in range(n_files):
 }
 
 # Runs the sort pushdown Inexact benchmark (tests RG reorder by statistics).
-# Enables pushdown_filters so TopK's dynamic filter is pushed to the parquet
-# reader for late materialization (only needed for Inexact path).
+# The suite's inexact load file enables pushdown_filters, so TopK's dynamic
+# filter is pushed to the Parquet reader for late materialization.
 run_sort_pushdown_inexact() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, --sorted DESC)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact sort_pushdown --subgroup inexact --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown Inexact benchmark WITHOUT declared ordering.

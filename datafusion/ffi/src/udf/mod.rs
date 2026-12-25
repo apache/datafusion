@@ -6,13 +6,12 @@ use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow::array::Array;
 use arrow::datatypes::{DataType, Field};
 use arrow::error::ArrowError;
-use arrow::ffi::{FFI_ArrowSchema, from_ffi, to_ffi};
+use arrow::ffi::FFI_ArrowSchema;
 use arrow_schema::FieldRef;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
@@ -58,11 +57,11 @@ pub struct FFI_ScalarUDF {
         args: FFI_ReturnFieldArgs,
     ) -> FFI_Result<WrappedSchema>,
 
-    /// Execute the underlying [`ScalarUDF`] and return the result as a `FFI_ArrowArray`
-    /// within an AbiStable wrapper.
+    /// Execute the underlying [`ScalarUDF`]. Scalar arguments cross as
+    /// [`FFI_ColumnarValue::Scalar`], not expanded to `num_rows`.
     pub invoke_with_args: unsafe extern "C" fn(
         udf: &Self,
-        args: SVec<WrappedArray>,
+        args: SVec<FFI_ColumnarValue>,
         arg_fields: SVec<WrappedSchema>,
         num_rows: usize,
         return_field: WrappedSchema,
@@ -123,6 +122,17 @@ pub struct FFI_ScalarUDF {
         udf: &Self,
         inputs: SVec<FFI_ExprProperties>,
     ) -> FFI_Result<FFI_SortProperties>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::strictly_order_preserving`].
+    pub strictly_order_preserving: unsafe extern "C" fn(
+        udf: &Self,
+        inputs: SVec<FFI_ExprProperties>,
+    ) -> FFI_Result<bool>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::should_evaluate_const`]. Each
+    /// literal argument is passed as a single row array.
+    pub should_evaluate_const:
+        unsafe extern "C" fn(udf: &Self, args: SVec<WrappedArray>) -> FFI_Result<bool>,
 }
 
 unsafe impl Send for FFI_ScalarUDF {}
@@ -213,6 +223,35 @@ unsafe extern "C" fn output_ordering_fn_wrapper(
     sresult!(result)
 }
 
+unsafe extern "C" fn strictly_order_preserving_fn_wrapper(
+    udf: &FFI_ScalarUDF,
+    inputs: SVec<FFI_ExprProperties>,
+) -> FFI_Result<bool> {
+    let result = inputs
+        .into_iter()
+        .map(ExprProperties::try_from)
+        .collect::<Result<Vec<_>>>()
+        .and_then(|inputs| udf.inner().strictly_order_preserving(&inputs));
+
+    sresult!(result)
+}
+
+unsafe extern "C" fn should_evaluate_const_fn_wrapper(
+    udf: &FFI_ScalarUDF,
+    args: SVec<WrappedArray>,
+) -> FFI_Result<bool> {
+    let result = args
+        .into_iter()
+        .map(ScalarValue::try_from)
+        .collect::<Result<Vec<_>>>()
+        .map(|args| {
+            let args = args.iter().collect::<Vec<_>>();
+            udf.inner().should_evaluate_const(&args)
+        });
+
+    sresult!(result)
+}
+
 unsafe extern "C" fn with_updated_config_fn_wrapper(
     udf: &FFI_ScalarUDF,
     config: FFI_ConfigOptions,
@@ -230,50 +269,45 @@ unsafe extern "C" fn with_updated_config_fn_wrapper(
 
 unsafe extern "C" fn invoke_with_args_fn_wrapper(
     udf: &FFI_ScalarUDF,
-    args: SVec<WrappedArray>,
+    args: SVec<FFI_ColumnarValue>,
     arg_fields: SVec<WrappedSchema>,
     number_rows: usize,
     return_field: WrappedSchema,
     config_options: FFI_ConfigOptions,
 ) -> FFI_Result<FFI_ColumnarValue> {
-    unsafe {
-        let args = args
-            .into_iter()
-            .map(|arr| {
-                from_ffi(arr.array, &arr.schema.0)
-                    .map(|v| ColumnarValue::Array(arrow::array::make_array(v)))
-            })
-            .collect::<std::result::Result<_, _>>();
+    let args = args
+        .into_iter()
+        .map(ColumnarValue::try_from)
+        .collect::<Result<_>>();
 
-        let args = sresult_return!(args);
-        let return_field = sresult_return!(Field::try_from(&return_field.0)).into();
+    let args = sresult_return!(args);
+    let return_field = sresult_return!(Field::try_from(&return_field.0)).into();
 
-        let arg_fields = arg_fields
-            .into_iter()
-            .map(|wrapped_field| {
-                Field::try_from(&wrapped_field.0)
-                    .map(Arc::new)
-                    .map_err(DataFusionError::from)
-            })
-            .collect::<Result<Vec<FieldRef>>>();
-        let arg_fields = sresult_return!(arg_fields);
-        let config_options = sresult_return!(ConfigOptions::try_from(config_options));
-        let config_options = Arc::new(config_options);
+    let arg_fields = arg_fields
+        .into_iter()
+        .map(|wrapped_field| {
+            Field::try_from(&wrapped_field.0)
+                .map(Arc::new)
+                .map_err(DataFusionError::from)
+        })
+        .collect::<Result<Vec<FieldRef>>>();
+    let arg_fields = sresult_return!(arg_fields);
+    let config_options = sresult_return!(ConfigOptions::try_from(config_options));
+    let config_options = Arc::new(config_options);
 
-        let args = ScalarFunctionArgs {
-            args,
-            arg_fields,
-            number_rows,
-            return_field,
-            config_options,
-        };
+    let args = ScalarFunctionArgs {
+        args,
+        arg_fields,
+        number_rows,
+        return_field,
+        config_options,
+    };
 
-        sresult!(
-            udf.inner()
-                .invoke_with_args(args)
-                .and_then(FFI_ColumnarValue::try_from)
-        )
-    }
+    sresult!(
+        udf.inner()
+            .invoke_with_args(args)
+            .and_then(FFI_ColumnarValue::try_from)
+    )
 }
 
 unsafe extern "C" fn release_fn_wrapper(udf: &mut FFI_ScalarUDF) {
@@ -329,6 +363,8 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
             preserves_lex_ordering: preserves_lex_ordering_fn_wrapper,
             with_updated_config: with_updated_config_fn_wrapper,
             output_ordering: output_ordering_fn_wrapper,
+            strictly_order_preserving: strictly_order_preserving_fn_wrapper,
+            should_evaluate_const: should_evaluate_const_fn_wrapper,
         }
     }
 }
@@ -460,18 +496,8 @@ impl ScalarUDFImpl for ForeignScalarUDF {
 
         let args = args
             .into_iter()
-            .map(|v| v.to_array(number_rows))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(|v| {
-                to_ffi(&v.to_data()).map(|(ffi_array, ffi_schema)| WrappedArray {
-                    array: ffi_array,
-                    schema: WrappedSchema(ffi_schema),
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, ArrowError>>()?
-            .into_iter()
-            .collect();
+            .map(FFI_ColumnarValue::try_from)
+            .collect::<Result<SVec<_>>>()?;
 
         let arg_fields_wrapped = arg_fields
             .iter()
@@ -567,6 +593,38 @@ impl ScalarUDFImpl for ForeignScalarUDF {
 
         df_result!(result).map(|ordering| SortProperties::from(&ordering))
     }
+
+    fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {
+        let inputs = inputs
+            .iter()
+            .map(FFI_ExprProperties::try_from)
+            .collect::<Result<SVec<_>>>()?;
+
+        let result = unsafe { (self.udf.strictly_order_preserving)(&self.udf, inputs) };
+
+        df_result!(result)
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        let result = args
+            .iter()
+            .map(|arg| WrappedArray::try_from(*arg))
+            .collect::<Result<SVec<_>>>()
+            .and_then(|args| {
+                let result = unsafe { (self.udf.should_evaluate_const)(&self.udf, args) };
+                df_result!(result)
+            });
+
+        // The trait method is infallible. Not folding is the conservative
+        // choice: the call is then evaluated at runtime, and a UDF that would
+        // have vetoed folding is never folded.
+        result.unwrap_or_else(|error| {
+            log::warn!(
+                "Unable to check scalar UDF constant evaluation over FFI, deferring evaluation to runtime: {error}"
+            );
+            false
+        })
+    }
 }
 
 #[cfg(test)]
@@ -625,6 +683,27 @@ mod tests {
             }
         }
 
+        fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {
+            // Follow the input, which differs from the default of `false`.
+            match inputs {
+                [input] => Ok(input.strictly_order_preserving),
+                _ => {
+                    internal_err!("strictly_order_preserving requires exactly one input")
+                }
+            }
+        }
+
+        fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+            // Unlike the default which always folds, fold only a single small
+            // non-null literal or an ascending pair, so the test catches
+            // dropped, reordered, or truncated arguments.
+            match args {
+                [ScalarValue::Int64(Some(v))] => *v < 100,
+                [ScalarValue::Int64(Some(a)), ScalarValue::Int64(Some(b))] => a < b,
+                _ => false,
+            }
+        }
+
         fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
             Some(ScalarUDF::from(Self {
                 signature: self.signature.clone(),
@@ -669,6 +748,71 @@ mod tests {
         let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
         assert!(foreign_udf.is::<ForeignScalarUDF>());
 
+        Ok(())
+    }
+
+    /// Returns which arguments it received as arrays and which as scalars.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ArgKindsUDF {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for ArgKindsUDF {
+        fn name(&self) -> &str {
+            "arg_kinds"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let kinds = args
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    ColumnarValue::Array(_) => "array",
+                    ColumnarValue::Scalar(_) => "scalar",
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(kinds))))
+        }
+    }
+
+    #[test]
+    fn test_ffi_udf_preserves_scalar_args() -> Result<()> {
+        use datafusion_expr::Volatility;
+
+        let udf = ScalarUDF::from(ArgKindsUDF {
+            signature: Signature::any(2, Volatility::Immutable),
+        });
+        let mut ffi_udf = FFI_ScalarUDF::from(Arc::new(udf));
+        ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+
+        let int_field = Arc::new(Field::new("a", DataType::Int32, true));
+        let result = foreign_udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(Arc::new(arrow::array::Int32Array::from(vec![
+                    1, 2, 3,
+                ]))),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(7))),
+            ],
+            arg_fields: vec![Arc::clone(&int_field), int_field],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("r", DataType::Utf8, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(kinds))) = result else {
+            return internal_err!("unexpected result {result:?}");
+        };
+        assert_eq!(kinds, "array,scalar");
         Ok(())
     }
 
@@ -789,6 +933,108 @@ mod tests {
                 "output_ordering requires exactly one input"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_udf_strictly_order_preserving_round_trip() -> Result<()> {
+        use datafusion_common::assert_contains;
+        use datafusion_expr::Volatility;
+
+        let original_udf = Arc::new(ScalarUDF::from(PlacementUDF {
+            signature: Signature::uniform(
+                1,
+                vec![DataType::Int64],
+                Volatility::Immutable,
+            ),
+        }));
+        let mut ffi_udf = FFI_ScalarUDF::from(original_udf);
+
+        let strict = ExprProperties::new_unknown().with_strictly_order_preserving(true);
+        let not_strict = ExprProperties::new_unknown();
+
+        let local_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(local_udf.is::<PlacementUDF>());
+
+        ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(foreign_udf.is::<ForeignScalarUDF>());
+
+        for udf in [local_udf, foreign_udf] {
+            assert!(udf.strictly_order_preserving(std::slice::from_ref(&strict))?);
+            assert!(!udf.strictly_order_preserving(std::slice::from_ref(&not_strict))?);
+            let err = udf.strictly_order_preserving(&[]).unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                "strictly_order_preserving requires exactly one input"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_udf_should_evaluate_const_round_trip() -> Result<()> {
+        use datafusion_expr::Volatility;
+
+        let original_udf = Arc::new(ScalarUDF::from(PlacementUDF {
+            signature: Signature::uniform(
+                1,
+                vec![DataType::Int64],
+                Volatility::Immutable,
+            ),
+        }));
+        let mut ffi_udf = FFI_ScalarUDF::from(original_udf);
+
+        let local_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(local_udf.is::<PlacementUDF>());
+
+        ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+        assert!(foreign_udf.is::<ForeignScalarUDF>());
+
+        let small = ScalarValue::Int64(Some(1));
+        let large = ScalarValue::Int64(Some(100));
+        let null = ScalarValue::Int64(None);
+
+        for udf in [local_udf, foreign_udf] {
+            assert!(udf.should_evaluate_const(&[&small]));
+            assert!(!udf.should_evaluate_const(&[&large]));
+            assert!(!udf.should_evaluate_const(&[&null]));
+            assert!(!udf.should_evaluate_const(&[]));
+            assert!(udf.should_evaluate_const(&[&small, &large]));
+            assert!(!udf.should_evaluate_const(&[&large, &small]));
+            assert!(!udf.should_evaluate_const(&[&small, &small]));
+            assert!(!udf.should_evaluate_const(&[&small, &large, &large]));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_udf_should_evaluate_const_error_skips_folding() -> Result<()> {
+        unsafe extern "C" fn failing_should_evaluate_const(
+            _udf: &FFI_ScalarUDF,
+            _args: SVec<WrappedArray>,
+        ) -> FFI_Result<bool> {
+            FFI_Result::Err("should_evaluate_const failed".into())
+        }
+
+        // The default implementation always folds, so a `false` here can only
+        // come from the error fallback.
+        let original_udf = Arc::new(ScalarUDF::from(
+            datafusion::functions::math::abs::AbsFunc::new(),
+        ));
+        let mut ffi_udf = FFI_ScalarUDF::from(original_udf);
+        // Construct directly, since cloning the FFI struct would restore the
+        // original function pointer.
+        let foreign_udf = ForeignScalarUDF::new(ffi_udf.clone());
+        assert!(foreign_udf.should_evaluate_const(&[&ScalarValue::Int64(Some(1))]));
+
+        ffi_udf.should_evaluate_const = failing_should_evaluate_const;
+        let foreign_udf = ForeignScalarUDF::new(ffi_udf);
+        assert!(!foreign_udf.should_evaluate_const(&[&ScalarValue::Int64(Some(1))]));
 
         Ok(())
     }

@@ -14,6 +14,9 @@ use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
 };
 use datafusion_datasource::file::{FileSource, decode_extension_file_source};
+use datafusion_datasource::file_extension::{
+    FileExtension, decode_custom_file_extension,
+};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
 use datafusion_datasource::source::{
@@ -30,6 +33,8 @@ use datafusion_datasource_json::source::JsonSource;
 use datafusion_datasource_parquet::file_format::ParquetSink;
 #[cfg(feature = "parquet")]
 use datafusion_datasource_parquet::source::ParquetSource;
+#[cfg(feature = "parquet")]
+use datafusion_datasource_parquet::{ParquetAccessPlan, ParquetRowSelection};
 use datafusion_execution::{FunctionRegistry, TaskContext};
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
@@ -40,11 +45,6 @@ use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::analyze::AnalyzeExec;
 use datafusion_physical_plan::async_func::AsyncFuncExec;
 use datafusion_physical_plan::buffer::BufferExec;
-#[expect(
-    deprecated,
-    reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
-)]
-use datafusion_physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::empty::EmptyExec;
@@ -82,7 +82,9 @@ use crate::physical_plan::from_proto::parse_physical_expr_with_converter;
 use crate::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use crate::protobuf::physical_plan_node::PhysicalPlanType;
 use crate::protobuf::{
-    self, data_sink_node::SinkType, file_source_node::FileSourceType, proto_error,
+    self, data_sink_node::SinkType,
+    file_extension_node::ExtensionType as FileExtensionType,
+    file_source_node::FileSourceType, proto_error,
 };
 
 pub mod from_proto;
@@ -617,23 +619,29 @@ mod tests {
     /// caller yet; the tests pin the payload semantics (`None` == encode by
     /// name) and the decode lookup order (payload → codec; else registry →
     /// codec fallback with an empty buffer) that those migrations rely on.
+    #[expect(deprecated)]
     mod function_serde {
+        use std::borrow::Cow;
+
         use super::*;
         use arrow::datatypes::{DataType, Field, FieldRef};
         use datafusion_common::plan_err;
         use datafusion_execution::config::SessionConfig;
         use datafusion_execution::runtime_env::RuntimeEnv;
         use datafusion_expr::function::AccumulatorArgs;
+        use datafusion_expr::proto::{EncodedFunction, FunctionEncodeCtx, UDFState};
         use datafusion_expr::{
             Accumulator, AggregateUDFImpl, ColumnarValue, PartitionEvaluator,
             ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility, WindowUDFImpl,
         };
         use datafusion_functions_window_common::field::WindowUDFFieldArgs;
         use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
+        use datafusion_proto_models::protobuf::ExtensionFunctionNode;
 
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TestUdf {
             signature: Signature,
+            self_encoded: bool,
         }
 
         impl TestUdf {
@@ -643,6 +651,14 @@ mod tests {
                         vec![DataType::Int64],
                         Volatility::Immutable,
                     ),
+                    self_encoded: false,
+                }
+            }
+
+            fn self_encoded() -> Self {
+                Self {
+                    self_encoded: true,
+                    ..Self::new()
                 }
             }
         }
@@ -650,6 +666,15 @@ mod tests {
         impl ScalarUDFImpl for TestUdf {
             fn name(&self) -> &str {
                 "test_udf"
+            }
+            fn try_encode_state(
+                &self,
+                _ctx: &FunctionEncodeCtx<'_>,
+            ) -> Result<Option<UDFState>> {
+                Ok(self.self_encoded.then(|| UDFState {
+                    type_name: Cow::Borrowed("test.TestUdf"),
+                    payload: b"state".to_vec(),
+                }))
             }
             fn signature(&self) -> &Signature {
                 &self.signature
@@ -668,6 +693,7 @@ mod tests {
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TestUdaf {
             signature: Signature,
+            self_encoded: bool,
         }
 
         impl TestUdaf {
@@ -677,6 +703,14 @@ mod tests {
                         vec![DataType::Int64],
                         Volatility::Immutable,
                     ),
+                    self_encoded: false,
+                }
+            }
+
+            fn self_encoded() -> Self {
+                Self {
+                    self_encoded: true,
+                    ..Self::new()
                 }
             }
         }
@@ -684,6 +718,15 @@ mod tests {
         impl AggregateUDFImpl for TestUdaf {
             fn name(&self) -> &str {
                 "test_udaf"
+            }
+            fn try_encode_state(
+                &self,
+                _ctx: &FunctionEncodeCtx<'_>,
+            ) -> Result<Option<UDFState>> {
+                Ok(self.self_encoded.then(|| UDFState {
+                    type_name: Cow::Borrowed("test.TestUdaf"),
+                    payload: b"state".to_vec(),
+                }))
             }
             fn signature(&self) -> &Signature {
                 &self.signature
@@ -702,6 +745,7 @@ mod tests {
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TestUdwf {
             signature: Signature,
+            self_encoded: bool,
         }
 
         impl TestUdwf {
@@ -711,6 +755,14 @@ mod tests {
                         vec![DataType::Int64],
                         Volatility::Immutable,
                     ),
+                    self_encoded: false,
+                }
+            }
+
+            fn self_encoded() -> Self {
+                Self {
+                    self_encoded: true,
+                    ..Self::new()
                 }
             }
         }
@@ -718,6 +770,15 @@ mod tests {
         impl WindowUDFImpl for TestUdwf {
             fn name(&self) -> &str {
                 "test_udwf"
+            }
+            fn try_encode_state(
+                &self,
+                _ctx: &FunctionEncodeCtx<'_>,
+            ) -> Result<Option<UDFState>> {
+                Ok(self.self_encoded.then(|| UDFState {
+                    type_name: Cow::Borrowed("test.TestUdwf"),
+                    payload: b"state".to_vec(),
+                }))
             }
             fn signature(&self) -> &Signature {
                 &self.signature
@@ -895,6 +956,70 @@ mod tests {
                 ctx.encode_udwf(&WindowUDF::from(TestUdwf::new()))?
                     .as_deref(),
                 Some(b"test_udwf".as_slice())
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn bytes_only_encode_rejects_self_encoded_functions() {
+            let codec = PayloadCodec;
+            let converter = DefaultPhysicalProtoConverter {};
+            let encoder = encode_ctx_over(&codec, &converter);
+            let ctx = ExecutionPlanEncodeCtx::new(&encoder);
+
+            let udf_err = ctx
+                .encode_udf(&ScalarUDF::from(TestUdf::self_encoded()))
+                .unwrap_err();
+            assert!(
+                udf_err.to_string().contains("test.TestUdf"),
+                "unexpected error: {udf_err}"
+            );
+            let udaf_err = ctx
+                .encode_udaf(&AggregateUDF::from(TestUdaf::self_encoded()))
+                .unwrap_err();
+            assert!(
+                udaf_err.to_string().contains("encode_udaf_definition"),
+                "unexpected error: {udaf_err}"
+            );
+            let udwf_err = ctx
+                .encode_udwf(&WindowUDF::from(TestUdwf::self_encoded()))
+                .unwrap_err();
+            assert!(
+                udwf_err.to_string().contains("encode_udwf_definition"),
+                "unexpected error: {udwf_err}"
+            );
+        }
+
+        #[test]
+        fn encode_definition_prefers_self_encoded_state_over_codec() -> Result<()> {
+            let codec = PayloadCodec;
+            let converter = DefaultPhysicalProtoConverter {};
+            let encoder = encode_ctx_over(&codec, &converter);
+            let ctx = ExecutionPlanEncodeCtx::new(&encoder);
+
+            assert_eq!(
+                ctx.encode_udaf_definition(
+                    &AggregateUDF::from(TestUdaf::self_encoded())
+                )?,
+                EncodedFunction::Extension(ExtensionFunctionNode {
+                    name: "test.TestUdaf".to_string(),
+                    payload: b"state".to_vec(),
+                })
+            );
+            assert_eq!(
+                ctx.encode_udwf_definition(&WindowUDF::from(TestUdwf::self_encoded()))?,
+                EncodedFunction::Extension(ExtensionFunctionNode {
+                    name: "test.TestUdwf".to_string(),
+                    payload: b"state".to_vec(),
+                })
+            );
+            assert_eq!(
+                ctx.encode_udaf_definition(&AggregateUDF::from(TestUdaf::new()))?,
+                EncodedFunction::ByName(Some(b"test_udaf".to_vec()))
+            );
+            assert_eq!(
+                ctx.encode_udwf_definition(&WindowUDF::from(TestUdwf::new()))?,
+                EncodedFunction::ByName(Some(b"test_udwf".to_vec()))
             );
             Ok(())
         }
@@ -1244,13 +1369,6 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::DataSource(node) => decode_data_source(node, &decode_ctx),
             PhysicalPlanType::DataSink(node) => decode_data_sink(node, &decode_ctx),
-            #[expect(
-                deprecated,
-                reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
-            )]
-            PhysicalPlanType::CoalesceBatches(_) => {
-                CoalesceBatchesExec::try_from_proto(self.node(), &decode_ctx)
-            }
             PhysicalPlanType::Merge(_) => {
                 CoalescePartitionsExec::try_from_proto(self.node(), &decode_ctx)
             }
@@ -1680,9 +1798,10 @@ pub trait PhysicalProtoConverterExtension {
 }
 
 /// DataEncoderTuple captures the position of the encoder
-/// in the codec list that was used to encode the data and actual encoded data
+/// in the codec list that was used to encode the data and actual encoded data.
+/// Both composed codecs write it, so their payloads share one layout.
 #[derive(Clone, PartialEq, prost::Message)]
-struct DataEncoderTuple {
+pub(crate) struct DataEncoderTuple {
     /// The position of encoder used to encode data
     /// (to be used for decoding)
     #[prost(uint32, tag = 1)]
@@ -1818,6 +1937,51 @@ impl PhysicalProtoConverterExtension for DeduplicatingDeserializer {
 /// [`DynamicFilterPhysicalExpr`] are pushed down, it is important to preserve
 /// referential integrity).
 ///
+/// Because of this, a serialize and decode round trip with this converter
+/// makes a deep copy of a plan that can run at the same time as other copies.
+///
+/// # Example: copying a plan to run it more than once concurrently
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion::physical_plan::collect;
+/// # use datafusion::prelude::*;
+/// # use datafusion_common::Result;
+/// # use datafusion_proto::bytes::{
+/// #     physical_plan_from_bytes_with_proto_converter,
+/// #     physical_plan_to_bytes_with_proto_converter,
+/// # };
+/// # use datafusion_proto::physical_plan::{
+/// #     DeduplicatingProtoConverter, DefaultPhysicalExtensionCodec,
+/// # };
+/// # #[tokio::main]
+/// # async fn main() -> Result<()> {
+/// let ctx = SessionContext::new();
+/// let plan = ctx
+///     .sql("SELECT a FROM (VALUES (3), (1), (2)) t(a) ORDER BY a LIMIT 1")
+///     .await?
+///     .create_physical_plan()
+///     .await?;
+///
+/// let codec = DefaultPhysicalExtensionCodec {};
+/// let converter = DeduplicatingProtoConverter {};
+/// let bytes =
+///     physical_plan_to_bytes_with_proto_converter(Arc::clone(&plan), &codec, &converter)?;
+/// let task_ctx = ctx.task_ctx();
+/// let copy = || {
+///     physical_plan_from_bytes_with_proto_converter(&bytes, &task_ctx, &codec, &converter)
+/// };
+///
+/// // Each copy has its own state, such as its dynamic filters, so the copies
+/// // can run at the same time
+/// let (first, second) = (copy()?, copy()?);
+/// let (first, second) = tokio::try_join!(
+///     collect(first, ctx.task_ctx()),
+///     collect(second, ctx.task_ctx()),
+/// )?;
+/// assert_eq!(first, second);
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// [`DynamicFilterPhysicalExpr`]: https://docs.rs/datafusion-physical-expr/latest/datafusion_physical_expr/expressions/struct.DynamicFilterPhysicalExpr.html
 #[derive(Debug, Default, Clone, Copy)]
@@ -1905,7 +2069,7 @@ impl ComposedPhysicalExtensionCodec {
         mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut data = vec![];
-        let mut last_err = None;
+        let mut errors = vec![];
         let mut encoder_position = None;
 
         // find the encoder
@@ -1915,16 +2079,32 @@ impl ComposedPhysicalExtensionCodec {
                     encoder_position = Some(position as u32);
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(err),
             }
         }
 
         let encoder_position = encoder_position.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                DataFusionError::NotImplemented(
+            let Some(last_error) = errors.pop() else {
+                return DataFusionError::NotImplemented(
                     "Empty list of composed codecs".to_owned(),
-                )
-            })
+                );
+            };
+            if errors.is_empty() {
+                return last_error;
+            }
+
+            let failures = errors
+                .iter()
+                .enumerate()
+                .map(|(position, err)| {
+                    format!("codec {position}: {}", err.strip_backtrace())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            last_error.context(format!(
+                "None of the {} composed codecs could encode the input\n{failures}",
+                errors.len() + 1
+            ))
         })?;
 
         // encode with encoder position
@@ -2034,24 +2214,49 @@ impl ExecutionPlanEncode for ConverterPlanEncoder<'_> {
             .physical_expr_to_proto(expr, self.codec)
     }
 
-    // Bytes-only function serde. `(!buf.is_empty()).then_some(buf)` preserves the
-    // existing `fun_definition` wire semantics (empty payload == encode-by-name).
+    // Bytes-only function serde has no slot for `ExtensionFunctionNode`, so a
+    // self-encoding function must error instead of silently dropping state.
     fn encode_udf(&self, udf: &ScalarUDF) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![];
-        self.codec.try_encode_udf(udf, &mut buf)?;
-        Ok((!buf.is_empty()).then_some(buf))
+        reject_self_encoded(
+            to_proto::encode_scalar_udf(udf, self.codec)?,
+            "Scalar",
+            udf.name(),
+            "",
+        )
     }
 
     fn encode_udaf(&self, udaf: &AggregateUDF) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![];
-        self.codec.try_encode_udaf(udaf, &mut buf)?;
-        Ok((!buf.is_empty()).then_some(buf))
+        reject_self_encoded(
+            to_proto::encode_aggregate_udf(udaf, self.codec)?,
+            "Aggregate",
+            udaf.name(),
+            ". Use `encode_udaf_definition`",
+        )
     }
 
     fn encode_udwf(&self, udwf: &WindowUDF) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![];
-        self.codec.try_encode_udwf(udwf, &mut buf)?;
-        Ok((!buf.is_empty()).then_some(buf))
+        reject_self_encoded(
+            to_proto::encode_window_udf(udwf, self.codec)?,
+            "Window",
+            udwf.name(),
+            ". Use `encode_udwf_definition`",
+        )
+    }
+}
+
+fn reject_self_encoded(
+    encoded: datafusion_expr::proto::EncodedFunction,
+    kind: &str,
+    name: &str,
+    hint: &str,
+) -> Result<Option<Vec<u8>>> {
+    match encoded {
+        datafusion_expr::proto::EncodedFunction::Extension(ext) => not_impl_err!(
+            "{kind} function '{name}' (type '{}') encodes its own state, \
+             which this plan node cannot carry{hint}",
+            ext.name
+        ),
+        datafusion_expr::proto::EncodedFunction::ByName(payload) => Ok(payload),
     }
 }
 
@@ -2144,6 +2349,14 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
     ) -> Result<Arc<MaterializedCteBuffer>> {
         Ok(self.ctx.materialized_cte_buffers.buffer(encoded_id, name))
     }
+
+    fn decode_file_extension(
+        &self,
+        node: &protobuf::FileExtensionNode,
+    ) -> Result<Box<dyn Any>> {
+        decode_file_extension(node, &ExecutionPlanDecodeCtx::new(self))
+            .map(|extension| Box::new(extension) as _)
+    }
 }
 
 /// Borrow a required message field, or fail with a protobuf error naming it.
@@ -2151,6 +2364,52 @@ fn required<'a, T>(field: Option<&'a T>, message: &str, name: &str) -> Result<&'
     field.ok_or_else(|| {
         proto_error(format!("{message} is missing required field '{name}'"))
     })
+}
+
+fn decode_file_extension(
+    node: &protobuf::FileExtensionNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn FileExtension>> {
+    match required(
+        node.extension_type.as_ref(),
+        "FileExtensionNode",
+        "extension_type",
+    )? {
+        #[cfg(feature = "parquet")]
+        FileExtensionType::ParquetAccessPlan(plan) => {
+            Ok(Arc::new(ParquetAccessPlan::try_from(plan)?))
+        }
+        #[cfg(feature = "parquet")]
+        FileExtensionType::ParquetRowSelection(selection) => {
+            Ok(Arc::new(ParquetRowSelection::try_from(selection)?))
+        }
+        #[cfg(not(feature = "parquet"))]
+        FileExtensionType::ParquetAccessPlan(_)
+        | FileExtensionType::ParquetRowSelection(_) => {
+            not_impl_err!("Decoding a Parquet file extension needs the `parquet` feature")
+        }
+        FileExtensionType::Custom(ext) => {
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            registry
+                .as_deref()
+                .and_then(|registry| {
+                    decode_custom_file_extension(registry, &ext.name, &ext.payload, ctx)
+                })
+                .unwrap_or_else(|| {
+                    Err(unregistered_extension_err(
+                        "FileExtension",
+                        &ext.name,
+                        registry
+                            .iter()
+                            .flat_map(|r| r.names::<dyn FileExtension>())
+                            .collect(),
+                    ))
+                })
+        }
+    }
 }
 
 /// The error for an `extension` arm whose name has no registered decoder.
