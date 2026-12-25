@@ -14,6 +14,7 @@ use datafusion_expr::expr::{
     ScalarFunction, Unnest,
 };
 use datafusion_expr::logical_plan::Subquery;
+use datafusion_expr::proto::{EncodedFunction, FunctionEncodeCtx, UDFState};
 use datafusion_expr::{Expr, SortExpr, TryCast, WindowFunctionDefinition};
 
 use crate::protobuf::{
@@ -179,22 +180,40 @@ pub fn serialize_expr(
                         filter,
                     },
             } = window_fun.as_ref();
-            let mut buf = Vec::new();
-            let window_function = match fun {
+            let (window_function, fun_definition) = match fun {
                 WindowFunctionDefinition::AggregateUDF(aggr_udf) => {
-                    let _ = codec.try_encode_udaf(aggr_udf, &mut buf);
-                    protobuf::window_expr_node::WindowFunction::Udaf(
-                        aggr_udf.name().to_string(),
-                    )
+                    match encode_aggregate_udf(aggr_udf, codec)? {
+                        EncodedFunction::ByName(fun_definition) => (
+                            protobuf::window_expr_node::WindowFunction::Udaf(
+                                aggr_udf.name().to_string(),
+                            ),
+                            fun_definition,
+                        ),
+                        EncodedFunction::Extension(ext) => (
+                            protobuf::window_expr_node::WindowFunction::ExtensionUdaf(
+                                ext,
+                            ),
+                            None,
+                        ),
+                    }
                 }
                 WindowFunctionDefinition::WindowUDF(window_udf) => {
-                    let _ = codec.try_encode_udwf(window_udf, &mut buf);
-                    protobuf::window_expr_node::WindowFunction::Udwf(
-                        window_udf.name().to_string(),
-                    )
+                    match encode_window_udf(window_udf, codec)? {
+                        EncodedFunction::ByName(fun_definition) => (
+                            protobuf::window_expr_node::WindowFunction::Udwf(
+                                window_udf.name().to_string(),
+                            ),
+                            fun_definition,
+                        ),
+                        EncodedFunction::Extension(ext) => (
+                            protobuf::window_expr_node::WindowFunction::ExtensionUdwf(
+                                ext,
+                            ),
+                            None,
+                        ),
+                    }
                 }
             };
-            let fun_definition = (!buf.is_empty()).then_some(buf);
             let partition_by = serialize_exprs(partition_by, codec)?;
             let order_by = serialize_sorts(order_by, codec)?;
 
@@ -230,12 +249,22 @@ pub fn serialize_expr(
                     null_treatment,
                 },
         }) => {
-            let mut buf = Vec::new();
-            let _ = codec.try_encode_udaf(func, &mut buf);
+            let (function, fun_definition) = match encode_aggregate_udf(func, codec)? {
+                EncodedFunction::ByName(fun_definition) => (
+                    protobuf::aggregate_udf_expr_node::Function::FunName(
+                        func.name().to_string(),
+                    ),
+                    fun_definition,
+                ),
+                EncodedFunction::Extension(ext) => (
+                    protobuf::aggregate_udf_expr_node::Function::Extension(ext),
+                    None,
+                ),
+            };
             protobuf::LogicalExprNode {
                 expr_type: Some(ExprType::AggregateUdfExpr(Box::new(
                     protobuf::AggregateUdfExprNode {
-                        fun_name: func.name().to_string(),
+                        function: Some(function),
                         args: serialize_exprs(args, codec)?,
                         distinct: *distinct,
                         filter: match filter {
@@ -243,7 +272,7 @@ pub fn serialize_expr(
                             None => None,
                         },
                         order_by: serialize_sorts(order_by, codec)?,
-                        fun_definition: (!buf.is_empty()).then_some(buf),
+                        fun_definition,
                         null_treatment: null_treatment
                             .map(|nt| protobuf::NullTreatment::from(nt).into()),
                     },
@@ -257,24 +286,44 @@ pub fn serialize_expr(
             ));
         }
         Expr::ScalarFunction(ScalarFunction { func, args }) => {
-            let mut buf = Vec::new();
-            let _ = codec.try_encode_udf(func, &mut buf);
+            let (function, fun_definition) = match encode_scalar_udf(func, codec)? {
+                EncodedFunction::ByName(fun_definition) => (
+                    protobuf::scalar_udf_expr_node::Function::FunName(
+                        func.name().to_string(),
+                    ),
+                    fun_definition,
+                ),
+                EncodedFunction::Extension(ext) => (
+                    protobuf::scalar_udf_expr_node::Function::Extension(ext),
+                    None,
+                ),
+            };
             protobuf::LogicalExprNode {
                 expr_type: Some(ExprType::ScalarUdfExpr(protobuf::ScalarUdfExprNode {
-                    fun_name: func.name().to_string(),
-                    fun_definition: (!buf.is_empty()).then_some(buf),
+                    function: Some(function),
+                    fun_definition,
                     args: serialize_exprs(args, codec)?,
                 })),
             }
         }
         Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
-            let mut buf = Vec::new();
-            let _ = codec.try_encode_higher_order_function(func.as_ref(), &mut buf);
+            let (function, fun_definition) = match encode_higher_order_udf(func, codec)? {
+                EncodedFunction::ByName(fun_definition) => (
+                    protobuf::higher_order_udf_expr_node::Function::FunName(
+                        func.name().to_string(),
+                    ),
+                    fun_definition,
+                ),
+                EncodedFunction::Extension(ext) => (
+                    protobuf::higher_order_udf_expr_node::Function::Extension(ext),
+                    None,
+                ),
+            };
             protobuf::LogicalExprNode {
                 expr_type: Some(ExprType::HigherOrderUdfExpr(
                     protobuf::HigherOrderUdfExprNode {
-                        fun_name: func.name().to_string(),
-                        fun_definition: (!buf.is_empty()).then_some(buf),
+                        function: Some(function),
+                        fun_definition,
                         args: serialize_exprs(args, codec)?,
                     },
                 )),
@@ -638,4 +687,74 @@ fn serialize_merge_into_action(
     Ok(protobuf::MergeIntoActionNode {
         action: Some(action),
     })
+}
+
+/// Encode a function definition, preferring self-encoded state over the codec.
+///
+/// Self-encoded payloads are preserved even when empty because
+/// `EncodedFunction::Extension` records that the function wrote its own state.
+/// Codec payloads preserve the legacy wire convention where empty bytes mean
+/// "resolve by name".
+fn encode_function_definition(
+    state: Option<UDFState>,
+    codec_encode: impl FnOnce(&mut Vec<u8>) -> datafusion_common::Result<()>,
+) -> EncodedFunction {
+    if let Some(state) = state {
+        return state.into();
+    }
+    let mut buf = Vec::new();
+    let _ = codec_encode(&mut buf);
+    EncodedFunction::ByName((!buf.is_empty()).then_some(buf))
+}
+
+fn encode_scalar_udf(
+    fun: &datafusion_expr::ScalarUDF,
+    codec: &dyn LogicalExtensionCodec,
+) -> Result<EncodedFunction, Error> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = fun
+        .try_encode_state(&ctx)
+        .map_err(|e| Error::General(e.to_string()))?;
+    Ok(encode_function_definition(state, |buf| {
+        codec.try_encode_udf(fun, buf)
+    }))
+}
+
+fn encode_aggregate_udf(
+    fun: &datafusion_expr::AggregateUDF,
+    codec: &dyn LogicalExtensionCodec,
+) -> Result<EncodedFunction, Error> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = fun
+        .try_encode_state(&ctx)
+        .map_err(|e| Error::General(e.to_string()))?;
+    Ok(encode_function_definition(state, |buf| {
+        codec.try_encode_udaf(fun, buf)
+    }))
+}
+
+fn encode_window_udf(
+    fun: &datafusion_expr::WindowUDF,
+    codec: &dyn LogicalExtensionCodec,
+) -> Result<EncodedFunction, Error> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = fun
+        .try_encode_state(&ctx)
+        .map_err(|e| Error::General(e.to_string()))?;
+    Ok(encode_function_definition(state, |buf| {
+        codec.try_encode_udwf(fun, buf)
+    }))
+}
+
+fn encode_higher_order_udf(
+    fun: &datafusion_expr::HigherOrderUDF,
+    codec: &dyn LogicalExtensionCodec,
+) -> Result<EncodedFunction, Error> {
+    let ctx = FunctionEncodeCtx::new();
+    let state = fun
+        .try_encode_state(&ctx)
+        .map_err(|e| Error::General(e.to_string()))?;
+    Ok(encode_function_definition(state, |buf| {
+        codec.try_encode_higher_order_function(fun, buf)
+    }))
 }
