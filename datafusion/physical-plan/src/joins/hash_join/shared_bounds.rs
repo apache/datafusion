@@ -37,7 +37,7 @@ use datafusion_common::{
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
+    BinaryExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, Literal, lit,
 };
 use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
@@ -235,14 +235,43 @@ fn coalesce_multi_buffer_views(array: &ArrayRef) -> Result<ArrayRef> {
 ///
 /// Returns `None` if no column bounds are available.
 /// Returns a combined predicate (col >= min AND col <= max) for all columns with bounds.
+///
+/// The min/max accumulators skip NULLs, so a NULL bound means the build side
+/// holds no non-null key in that column. Comparing a probe row with a NULL
+/// bound is never the right filter for such a column: the build key can only
+/// match a NULL probe key (`NullEqualsNull`), which is spelled as
+/// `col IS NULL`, or never match at all (`NullEqualsNothing`), which is spelled
+/// as `false` so the filter is prunable instead of a `>= NULL` artifact.
 fn create_bounds_predicate(
     on_right: &[PhysicalExprRef],
     bounds: &PartitionBounds,
+    null_equality: NullEquality,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     let mut column_predicates = Vec::with_capacity(on_right.len());
 
     for (col_idx, right_expr) in on_right.iter().enumerate() {
         if let Some(column_bounds) = bounds.get_column_bounds(col_idx) {
+            if column_bounds.min.is_null() {
+                // The accumulators see the same values, so an all-NULL column
+                // has both bounds NULL. A one-sided NULL would mean the bound
+                // bookkeeping lost a value, not a valid range.
+                debug_assert!(column_bounds.max.is_null());
+                match null_equality {
+                    // Nothing on the probe side can match a column with no
+                    // non-null key. Return the whole bounds predicate as
+                    // `false` instead of ANDing `false` with the remaining
+                    // columns: keeping the literal at the top level lets the
+                    // caller also drop the membership test and its
+                    // `required_guarantees`.
+                    NullEquality::NullEqualsNothing => return Some(lit(false)),
+                    NullEquality::NullEqualsNull => {
+                        let is_null = Arc::new(IsNullExpr::new(Arc::clone(right_expr)))
+                            as Arc<dyn PhysicalExpr>;
+                        column_predicates.push(is_null);
+                    }
+                }
+                continue;
+            }
             // Create predicate: col >= min AND col <= max
             let min_expr = Arc::new(BinaryExpr::new(
                 Arc::clone(right_expr),
@@ -284,6 +313,9 @@ fn combine_membership_and_bounds(
     bounds_expr: Option<Arc<dyn PhysicalExpr>>,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     match (membership_expr, bounds_expr) {
+        // `false AND membership` cannot pass a row either, so keep the explicit
+        // unsatisfiable filter instead of a membership test that never matters.
+        (_, Some(bounds)) if is_false_literal(&bounds) => Some(bounds),
         (Some(membership), Some(bounds)) => {
             Some(Arc::new(BinaryExpr::new(bounds, Operator::And, membership))
                 as Arc<dyn PhysicalExpr>)
@@ -292,6 +324,12 @@ fn combine_membership_and_bounds(
         (None, Some(bounds)) => Some(bounds),
         (None, None) => None,
     }
+}
+
+/// Whether `expr` is the literal `false`, an unsatisfiable filter.
+fn is_false_literal(expr: &PhysicalExprRef) -> bool {
+    expr.downcast_ref::<Literal>()
+        .is_some_and(|literal| literal.value() == &ScalarValue::Boolean(Some(false)))
 }
 
 /// Coordinates build-side information collection across multiple partitions
@@ -744,7 +782,8 @@ impl SharedBuildAccumulator {
                     &HASH_JOIN_SEED,
                     self.probe_schema.as_ref(),
                 )?;
-                let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
+                let bounds_expr =
+                    create_bounds_predicate(&self.on_right, &bounds, self.null_equality);
 
                 if let Some(filter_expr) =
                     combine_membership_and_bounds(membership_expr, bounds_expr)
@@ -813,7 +852,7 @@ impl SharedBuildAccumulator {
                     &HASH_JOIN_SEED,
                     self.probe_schema.as_ref(),
                 )?,
-                create_bounds_predicate(&self.on_right, bounds),
+                create_bounds_predicate(&self.on_right, bounds, self.null_equality),
             )
             .expect("membership predicate is always present"),
             _ => {
@@ -885,8 +924,9 @@ impl SharedBuildAccumulator {
             )?)
         };
 
-        let bounds = merged_bounds
-            .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
+        let bounds = merged_bounds.and_then(|bounds| {
+            create_bounds_predicate(&self.on_right, &bounds, self.null_equality)
+        });
         Ok(combine_membership_and_bounds(Some(membership), bounds)
             .expect("membership predicate is always present"))
     }
@@ -1084,8 +1124,10 @@ mod tests {
     use datafusion_physical_expr::expressions::{Column, Literal};
     #[cfg(not(feature = "force_hash_collisions"))]
     use {
-        arrow::array::BooleanArray, arrow::record_batch::RecordBatch,
-        datafusion_common::SplitPoint, datafusion_physical_expr::PhysicalSortExpr,
+        arrow::array::{Array, BooleanArray},
+        arrow::record_batch::RecordBatch,
+        datafusion_common::SplitPoint,
+        datafusion_physical_expr::PhysicalSortExpr,
     };
 
     fn test_on_right() -> Vec<PhysicalExprRef> {
@@ -1097,6 +1139,15 @@ mod tests {
             "probe_key",
             DataType::Int32,
             false,
+        )]))
+    }
+
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn nullable_probe_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new(
+            "probe_key",
+            DataType::Int32,
+            true,
         )]))
     }
 
@@ -1156,6 +1207,12 @@ mod tests {
         PushdownStrategy::InList(Arc::new(Int32Array::from(values.to_vec())) as ArrayRef)
     }
 
+    /// What an all-NULL build key reports as its membership: a list holding
+    /// just NULL.
+    fn in_list_with_null() -> PushdownStrategy {
+        PushdownStrategy::InList(Arc::new(Int32Array::from(vec![None::<i32>])) as ArrayRef)
+    }
+
     fn bounds(min: i32, max: i32) -> PartitionBounds {
         PartitionBounds::new(vec![ColumnBounds::new(
             ScalarValue::Int32(Some(min)),
@@ -1165,6 +1222,23 @@ mod tests {
 
     fn no_bounds() -> PartitionBounds {
         PartitionBounds::new(vec![])
+    }
+
+    /// Bounds reported for a build key column that holds only NULLs: the
+    /// min/max accumulators skip NULLs, so both bounds come back NULL.
+    fn null_bounds() -> PartitionBounds {
+        PartitionBounds::new(vec![ColumnBounds::new(
+            ScalarValue::Int32(None),
+            ScalarValue::Int32(None),
+        )])
+    }
+
+    /// A composite build key whose first column holds only NULLs.
+    fn composite_null_bounds() -> PartitionBounds {
+        PartitionBounds::new(vec![
+            ColumnBounds::new(ScalarValue::Int32(None), ScalarValue::Int32(None)),
+            ColumnBounds::new(ScalarValue::Int32(Some(7)), ScalarValue::Int32(Some(7))),
+        ])
     }
 
     fn reported(pushdown: PushdownStrategy, bounds: PartitionBounds) -> PartitionStatus {
@@ -1270,6 +1344,134 @@ mod tests {
 
         let expr = current_expr(&acc);
         assert_top_binary_op(&expr, Operator::And);
+    }
+
+    // Regression test for #17206: an all-NULL build key used to surface as
+    // `probe_key >= NULL AND probe_key <= NULL`, leaving the filter's meaning
+    // to NULL comparison semantics. Without null equality no probe row can
+    // match, so the filter is the explicit `false` and no range comparison
+    // against NULL remains.
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn collect_left_null_only_build_is_unsatisfiable_without_null_equality() {
+        let mut acc = make_collect_left_accumulator_for_test();
+        acc.probe_schema = nullable_probe_schema();
+
+        // What an all-NULL build key really reports: a membership list holding
+        // just NULL, and a nullable probe key.
+        acc.build_filter(FinalizeInput::CollectLeft(reported_with_null_keys(
+            in_list_with_null(),
+            null_bounds(),
+        )))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        assert_literal_bool(&expr, false);
+        // The parent filter would drop these rows anyway, so pin the shape, not
+        // just the evaluation result.
+        assert!(
+            !expr.to_string().contains("NULL"),
+            "dynamic filter must not compare against a NULL bound: {expr}"
+        );
+        assert_matches_nullable(&acc, &[None, Some(1)], &[false, false]);
+    }
+
+    // With null equality a build-side NULL matches, but only a NULL probe key
+    // matches it. The membership list alone (`probe_key IN ([NULL])`) evaluates
+    // to NULL for a NULL key, so the `IS NULL` escape has to keep that row.
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn collect_left_null_only_build_keeps_probe_nulls_with_null_equality() {
+        let mut acc = make_collect_left_accumulator_for_test();
+        acc.probe_schema = nullable_probe_schema();
+        acc.null_equality = NullEquality::NullEqualsNull;
+
+        acc.build_filter(FinalizeInput::CollectLeft(reported_with_null_keys(
+            in_list_with_null(),
+            null_bounds(),
+        )))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        let text = expr.to_string();
+        assert!(
+            !text.contains(">= NULL") && !text.contains("<= NULL"),
+            "dynamic filter must not compare against a NULL bound: {text}"
+        );
+        assert_matches_nullable(&acc, &[None, Some(1)], &[true, false]);
+    }
+
+    // A composite key must publish the bare `false`, not
+    // `false AND probe_key >= 7 AND probe_key <= 7`: the top-level literal is
+    // what lets the caller drop the membership test and its
+    // `required_guarantees` too.
+    #[test]
+    fn composite_null_only_build_publishes_bare_false() {
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 1))];
+
+        let bounds = create_bounds_predicate(
+            &on_right,
+            &composite_null_bounds(),
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("bounds predicate for a composite build key");
+        assert_literal_bool(&bounds, false);
+
+        let filter = combine_membership_and_bounds(Some(lit(true)), Some(bounds))
+            .expect("membership or bounds predicate");
+        assert_literal_bool(&filter, false);
+    }
+
+    #[test]
+    fn partitioned_null_only_build_is_unsatisfiable_without_null_equality() {
+        let acc = make_partitioned_expr_accumulator_for_test(2);
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported_with_null_keys(in_list_with_null(), null_bounds()),
+            reported_with_null_keys(in_list_with_null(), null_bounds()),
+        ]))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        assert_literal_bool(&expr, false);
+    }
+
+    // A partition with values widens the merged bounds, so the NULL-only
+    // partition must not erase the other partition's `1..=2` range. Small IN
+    // lists merge into one global membership predicate rather than being routed
+    // independently, so this checks the merged bounds and the NULL escape, not
+    // per-partition routing.
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn partitioned_null_only_partition_does_not_falsify_merged_bounds() {
+        let mut acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.probe_schema = nullable_probe_schema();
+        acc.null_equality = NullEquality::NullEqualsNull;
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported_with_null_keys(in_list_with_null(), null_bounds()),
+            reported(in_list(&[2]), bounds(1, 2)),
+        ]))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        let text = expr.to_string();
+        assert!(
+            text.contains("probe_key@0 >= 1") && text.contains("probe_key@0 <= 2"),
+            "merged bounds must keep the non-null partition's range: {text}"
+        );
+        assert!(
+            !text.contains(">= NULL") && !text.contains("<= NULL"),
+            "dynamic filter must not compare against a NULL bound: {text}"
+        );
+        // A NULL probe key can still match the NULL-only partition; only the
+        // valued partition's key matches, within its range.
+        assert_matches_nullable(
+            &acc,
+            &[None, Some(1), Some(2), Some(5)],
+            &[true, false, true, false],
+        );
     }
 
     #[test]
@@ -1433,6 +1635,31 @@ mod tests {
             .into_array(keys.len())
             .unwrap();
         assert_eq!(matched.as_boolean(), &BooleanArray::from(expected.to_vec()));
+    }
+
+    /// Like [`assert_matches`], with a nullable probe key. A NULL result means
+    /// the row does not pass the filter, so it is compared as `false`.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn assert_matches_nullable(
+        acc: &SharedBuildAccumulator,
+        keys: &[Option<i32>],
+        expected: &[bool],
+    ) {
+        let probe = RecordBatch::try_new(
+            nullable_probe_schema(),
+            vec![Arc::new(Int32Array::from(keys.to_vec()))],
+        )
+        .unwrap();
+        let matched = current_expr(acc)
+            .evaluate(&probe)
+            .unwrap()
+            .into_array(keys.len())
+            .unwrap();
+        let matched = matched.as_boolean();
+        let passed: Vec<bool> = (0..keys.len())
+            .map(|i| !matched.is_null(i) && matched.value(i))
+            .collect();
+        assert_eq!(passed, expected.to_vec());
     }
 
     /// An array map holding `keys`, as a dense build side gets.
