@@ -419,7 +419,11 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
                     ) => statistics.parse(),
                 })
                 .transpose()?,
-            max_row_group_size: to_usize(proto.max_row_group_size, "max_row_group_size")?,
+            // 0 means unset in proto3
+            max_row_group_size: match proto.max_row_group_size {
+                0 => ParquetOptions::default().max_row_group_size,
+                n => ConfigNonZeroUsize::try_new(to_usize(n, "max_row_group_size")?)?,
+            },
             max_in_list_size: to_usize(proto.max_in_list_size, "max_in_list_size")?,
             row_group_range_assignment: RowGroupRangeAssignment::from_proto_str(
                 &proto.row_group_range_assignment,
