@@ -117,8 +117,10 @@ are concatenated, are not reserved yet.
 
 `BoundedWindowAggExec` now reserves the memory of the input rows and results it
 holds between batches ([#28737]). It cannot spill, so with a memory limit, a
-window query that has to hold more than the limit now fails with
-`ResourcesExhausted`. The state of the window functions is not reserved yet.
+window query can now fail with `ResourcesExhausted`: when it has to hold more
+than the limit, or when another operator, such as a sort that spills, has
+already reserved the rest of the pool. The state of the window functions and
+the overhead of each `PARTITION BY` partition are not reserved yet.
 
 [#28737]: https://github.com/apache/datafusion/pull/28737
 

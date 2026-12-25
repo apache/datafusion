@@ -15,8 +15,8 @@ use std::task::{Context, Poll, ready};
 
 use super::utils::{compute_window_aggregates, create_schema};
 use super::view_buffers::{
-    copy_batch_if_sparse, copy_if_sparse, prune_array_prefix, prune_batch_prefix,
-    view_buffer_count, view_column_indices,
+    copy_array_if_sparse, copy_batch_if_sparse, has_variable_width, prune_array_prefix,
+    prune_batch_prefix, view_buffer_count, view_column_indices,
 };
 use crate::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, SplitMetrics,
@@ -1274,6 +1274,7 @@ pub struct BoundedWindowAggStream {
     input_buffer: RecordBatch,
     /// See [`ViewBufferWatermarks`].
     view_watermarks: ViewBufferWatermarks,
+    pruned_rows: PrunedRowCounts,
     /// Each partition's rows, accumulated across input batches. All window
     /// expressions calculate their results against these shared rows without
     /// copying.
@@ -1383,11 +1384,13 @@ impl BoundedWindowAggStream {
         let state = window_expr.iter().map(|_| IndexMap::default()).collect();
         let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
         let view_watermarks = ViewBufferWatermarks::new(&input.schema(), &window_expr)?;
+        let pruned_rows = PrunedRowCounts::new(&input.schema(), &window_expr)?;
         Ok(Self {
             schema,
             input,
             input_buffer: empty_batch,
             view_watermarks,
+            pruned_rows,
             partition_buffers: IndexMap::default(),
             window_agg_states: state,
             finished: false,
@@ -1403,12 +1406,16 @@ impl BoundedWindowAggStream {
 
     /// Updates `reservation` after processing `n_rows` input rows (`batch_memory` bytes).
     ///
-    /// When `partition_buffers.len() > n_rows`, avoids scanning every partition by
-    /// growing by `batch_memory` until estimates reach half of `reservation` or
-    /// the pool rejects the growth.
+    /// When `partition_buffers.len() * num_columns > n_rows`, avoids scanning every
+    /// partition by growing by `batch_memory` until estimates reach half of
+    /// `reservation` or the pool rejects the growth.
     fn update_reservation(&mut self, n_rows: usize, batch_memory: usize) -> Result<()> {
         self.estimated += batch_memory;
-        if self.partition_buffers.len() > n_rows
+        if self
+            .partition_buffers
+            .len()
+            .saturating_mul(self.input_buffer.num_columns())
+            > n_rows
             && self.estimated < self.reservation.size() / 2
             && self.reservation.try_grow(batch_memory).is_ok()
         {
@@ -1460,10 +1467,15 @@ impl BoundedWindowAggStream {
     /// such bound is needed.
     fn compute_aggregates(
         &mut self,
+        n_rows: usize,
         most_recent_row: Option<&RecordBatch>,
     ) -> Result<Option<RecordBatch>> {
-        // Reserve newly computed results of ended partitions before emitting/pruning them.
-        let has_ended = self.partition_buffers.values().any(|p| p.is_end);
+        // Reserve newly computed results of ended partitions before emitting/pruning
+        // them, unless they are at most a batch of results: when no partition ends,
+        // those are emitted without a reservation too.
+        let ended = self.partition_buffers.values().filter(|p| p.is_end);
+        let ended_rows: usize = ended.map(|p| p.record_batch.num_rows()).sum();
+        let has_ended = ended_rows > n_rows;
         let results_before =
             (has_ended && !self.finished).then(|| self.count_results().memory_usage());
 
@@ -1558,7 +1570,8 @@ impl BoundedWindowAggStream {
                         &self.window_expr,
                         &mut self.partition_buffers,
                     )?;
-                    let output = self.compute_aggregates(most_recent_row.as_ref())?;
+                    let output =
+                        self.compute_aggregates(n_rows, most_recent_row.as_ref())?;
                     self.update_reservation(n_rows, batch_memory)?;
                     if let Some(batch) = output {
                         return Poll::Ready(Some(Ok(batch)));
@@ -1576,10 +1589,11 @@ impl BoundedWindowAggStream {
                     for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
                         partition_batch_state.is_end = true;
                     }
-                    let output = self.compute_aggregates(None)?;
+                    let output = self.compute_aggregates(0, None)?;
                     self.input_buffer = RecordBatch::new_empty(self.input.schema());
                     self.partition_buffers.clear();
                     self.window_agg_states.clear();
+                    self.pruned_rows.clear();
                     self.reservation.free();
                     return Poll::Ready(output.map(Ok));
                 }
@@ -1612,6 +1626,8 @@ impl BoundedWindowAggStream {
             window_agg_state.retain(|_, WindowState { state, .. }| !state.is_end);
         }
         self.view_watermarks
+            .drop_ended_partitions(&self.partition_buffers, &self.window_agg_states);
+        self.pruned_rows
             .drop_ended_partitions(&self.partition_buffers, &self.window_agg_states);
 
         // Calculate how many rows to prune from each partition's batch. For a
@@ -1666,6 +1682,11 @@ impl BoundedWindowAggStream {
                 view_columns,
                 watermarks,
             )?;
+            let pruned = self.pruned_rows.record_partition(
+                partition_row,
+                *n_prune,
+                pb_state.record_batch.num_rows(),
+            );
             // Copy out of a larger shared batch, skipping small prunes to avoid
             // per-partition overhead.
             if *n_prune >= 100 {
@@ -1673,6 +1694,7 @@ impl BoundedWindowAggStream {
                     &mut pb_state.record_batch,
                     view_columns,
                     watermarks,
+                    pruned,
                 )?;
             }
 
@@ -1694,6 +1716,8 @@ impl BoundedWindowAggStream {
             &self.view_watermarks.input_columns,
             &mut self.view_watermarks.input,
         )?;
+        self.pruned_rows
+            .record_input(n_out, self.input_buffer.num_rows());
         Ok(())
     }
 
@@ -1704,25 +1728,27 @@ impl BoundedWindowAggStream {
             &mut self.input_buffer,
             &self.view_watermarks.input_columns,
             &mut self.view_watermarks.input,
+            Some(&mut self.pruned_rows.input),
         )?;
         if let Some((key, partition)) = self.partition_buffers.last_mut() {
-            let (view_columns, watermarks) =
-                match self.view_watermarks.partitions.get_mut(key) {
-                    Some(watermarks) => (
-                        self.view_watermarks.input_columns.as_slice(),
-                        watermarks.as_mut_slice(),
-                    ),
-                    None => (&[][..], &mut [][..]),
-                };
-            copy_batch_if_sparse(&mut partition.record_batch, view_columns, watermarks)?;
+            let (view_columns, watermarks) = self.view_watermarks.partition_mut(key);
+            copy_batch_if_sparse(
+                &mut partition.record_batch,
+                view_columns,
+                watermarks,
+                self.pruned_rows.partition_mut(key),
+            )?;
             for (expr_index, window_agg_state) in
                 self.window_agg_states.iter_mut().enumerate()
             {
                 if let Some(WindowState { state, .. }) = window_agg_state.get_mut(key)
-                    && let Some(copy) = copy_if_sparse(&state.out_col)?
+                    && let Some(copy) = copy_array_if_sparse(
+                        &state.out_col,
+                        self.pruned_rows.out_col_mut(expr_index, key),
+                    )?
                 {
-                    if let Some(map) = &mut self.view_watermarks.out_cols[expr_index]
-                        && let Some(watermark) = map.get_mut(key)
+                    if let Some(watermark) =
+                        self.view_watermarks.out_col_mut(expr_index, key)
                     {
                         *watermark = (*watermark).min(view_buffer_count(&copy));
                     }
@@ -1775,6 +1801,12 @@ impl BoundedWindowAggStream {
                             }
                             None => out_col.slice(n_emitted, out_col.len() - n_emitted),
                         };
+                    self.pruned_rows.record_out_col(
+                        expr_index,
+                        partition_key,
+                        n_emitted,
+                        state.out_col.len(),
+                    );
                 }
             }
         }
@@ -1858,6 +1890,106 @@ impl ViewBufferWatermarks {
             {
                 map.retain(|partition, _| states.contains_key(partition));
             }
+        }
+    }
+}
+
+struct PrunedRowCounts {
+    input: usize,
+    partitions: Option<HashMap<PartitionKey, usize>>,
+    out_cols: Vec<Option<HashMap<PartitionKey, usize>>>,
+}
+
+impl PrunedRowCounts {
+    fn new(
+        input_schema: &SchemaRef,
+        window_expr: &[Arc<dyn WindowExpr>],
+    ) -> Result<Self> {
+        let has_var_input = input_schema
+            .fields()
+            .iter()
+            .any(|f| has_variable_width(f.data_type()));
+        let out_cols = window_expr
+            .iter()
+            .map(|expr| {
+                Ok(has_variable_width(expr.field()?.data_type()).then(HashMap::default))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            input: 0,
+            partitions: has_var_input.then(HashMap::default),
+            out_cols,
+        })
+    }
+
+    fn add(count: &mut usize, n_pruned: usize, n_kept: usize) {
+        *count = if n_kept == 0 { 0 } else { *count + n_pruned };
+    }
+
+    fn record_input(&mut self, n_pruned: usize, n_kept: usize) {
+        if self.partitions.is_some() {
+            Self::add(&mut self.input, n_pruned, n_kept);
+        }
+    }
+
+    fn record_partition(
+        &mut self,
+        partition: &PartitionKey,
+        n_pruned: usize,
+        n_kept: usize,
+    ) -> Option<&mut usize> {
+        let count = self.partitions.as_mut()?.entry_ref(partition).or_insert(0);
+        Self::add(count, n_pruned, n_kept);
+        Some(count)
+    }
+
+    fn partition_mut(&mut self, partition: &PartitionKey) -> Option<&mut usize> {
+        self.partitions.as_mut()?.get_mut(partition)
+    }
+
+    fn record_out_col(
+        &mut self,
+        expr_index: usize,
+        partition: &PartitionKey,
+        n_pruned: usize,
+        n_kept: usize,
+    ) {
+        if let Some(map) = self.out_cols[expr_index].as_mut() {
+            Self::add(map.entry_ref(partition).or_insert(0), n_pruned, n_kept);
+        }
+    }
+
+    fn out_col_mut(
+        &mut self,
+        expr_index: usize,
+        partition: &PartitionKey,
+    ) -> Option<&mut usize> {
+        self.out_cols[expr_index].as_mut()?.get_mut(partition)
+    }
+
+    fn drop_ended_partitions(
+        &mut self,
+        partition_buffers: &PartitionBatches,
+        window_agg_states: &[PartitionWindowAggStates],
+    ) {
+        if let Some(map) = &mut self.partitions {
+            map.retain(|partition, _| partition_buffers.contains_key(partition));
+        }
+        for (map, states) in self.out_cols.iter_mut().zip(window_agg_states) {
+            if let Some(map) = map {
+                map.retain(|partition, _| states.contains_key(partition));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.input = 0;
+        for map in self
+            .partitions
+            .iter_mut()
+            .chain(self.out_cols.iter_mut().flatten())
+        {
+            map.clear();
         }
     }
 }
@@ -3880,6 +4012,8 @@ mod tests {
         pk: impl Fn(i64) -> i64,
     ) -> Result<f64> {
         use arrow::array::Int64Array;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{binary, lit};
         const ROWS: i64 = 122_880;
         let pk = Int64Array::from_iter_values((0..ROWS).map(pk));
         let ts = Int64Array::from_iter_values(0..ROWS);
@@ -3891,9 +4025,14 @@ mod tests {
         let schema = input.schema();
         let sort_expr = |name| col(name, &schema).map(PhysicalSortExpr::new_default);
         let ordering = match mode {
-            InputOrderMode::Sorted => vec![sort_expr("pk")?, sort_expr("ts")?],
-            _ => vec![sort_expr("ts")?],
+            InputOrderMode::Linear => vec![sort_expr("ts")?],
+            _ => vec![sort_expr("pk")?, sort_expr("ts")?],
         };
+        let mut partition_by = vec![col("pk", &schema)?];
+        if matches!(mode, InputOrderMode::PartiallySorted(_)) {
+            let ts = col("ts", &schema)?;
+            partition_by.push(binary(ts, Operator::Modulo, lit(16i64), &schema)?);
+        }
         let slices = (0..ROWS as usize)
             .step_by(8192)
             .map(|i| input.slice(i, 8192));
@@ -3914,7 +4053,7 @@ mod tests {
                     &function,
                     function.name().to_string(),
                     &args,
-                    &[col("pk", &schema)?],
+                    &partition_by,
                     &[sort_expr("ts")?],
                     Arc::new(frame),
                     Arc::clone(&schema),
@@ -3943,6 +4082,24 @@ mod tests {
         assert!(reserved < input_size / 4, "{reserved} bytes");
         assert_eq!(pool.reserved(), 0);
         Ok(pool.peak_reserved() as f64 / input_size as f64)
+    }
+
+    #[tokio::test]
+    async fn results_of_ended_partitions_are_reserved_above_a_batch() -> Result<()> {
+        use InputOrderMode::{PartiallySorted, Sorted};
+        let sliding = vec![(count_all_following().0, rows_preceding(10))];
+        let peak = peak_reservation(sliding, Sorted, |i| i / 20_000).await?;
+        assert!(peak < 0.01, "{peak}");
+
+        // 110,000 rows end at once, in 1 partition or in 16 smaller than a batch
+        for mode in [Sorted, PartiallySorted(vec![0])] {
+            let case = format!("{mode:?}");
+            let counts = (0..4).map(|_| count_all_following()).collect();
+            let peak =
+                peak_reservation(counts, mode, |i| i64::from(i >= 110_000)).await?;
+            assert!(peak > 3.0, "{case}: {peak}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3999,7 +4156,7 @@ mod tests {
                 peak_reservation(functions, InputOrderMode::Linear, |i| i % n_partitions)
                     .await?;
             assert!(
-                (1.5..4.0).contains(&peak),
+                (2.0..4.0).contains(&peak),
                 "{n_partitions} partitions: {peak}"
             );
         }
@@ -4192,6 +4349,78 @@ mod tests {
 
         let output = exec.execute(0, context)?.next().await.transpose();
         assert!(matches!(output, Ok(None)), "{output:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn estimate_fallback_recounts_before_oom() -> Result<()> {
+        use arrow::array::{ArrayRef, Int64Array, StringViewArray};
+        const ROWS: usize = 256;
+        let make_view = |tag: usize| -> ArrayRef {
+            Arc::new(StringViewArray::from_iter_values(
+                (0..ROWS).map(|i| format!("{tag}-{i:0>4096}")),
+            ))
+        };
+        let v0 = make_view(0);
+        let make_batch = |offset: i64, view: ArrayRef| -> Result<RecordBatch> {
+            let n = view.len() as i64;
+            RecordBatch::try_from_iter([
+                (
+                    "pk",
+                    Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef,
+                ),
+                (
+                    "ts",
+                    Arc::new(Int64Array::from_iter_values(offset..offset + n))
+                        as ArrayRef,
+                ),
+                ("v", view),
+            ])
+            .map_err(Into::into)
+        };
+        let b0 = make_batch(0, Arc::clone(&v0))?;
+        let b1 = make_batch(ROWS as i64, make_view(1))?;
+        let b2 = make_batch(2 * ROWS as i64, make_view(2))?;
+        let b3 = make_batch(3 * ROWS as i64, v0.slice(0, 128))?;
+        let one_mb = get_record_batch_memory_size(&b0);
+        let schema = b0.schema();
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("ts", &schema)?)]);
+        let source =
+            TestMemoryExec::try_new(&[vec![b0, b1, b2, b3]], Arc::clone(&schema), None)?
+                .try_with_sort_information(ordering.into_iter().collect())?;
+        let source = Arc::new(TestMemoryExec::update_cache(&Arc::new(source)));
+        let (count_fn, frame) = count_all_following();
+        let window_expr = create_window_expr(
+            &count_fn,
+            "count".to_string(),
+            &[col("ts", &schema)?],
+            &[col("pk", &schema)?],
+            &[PhysicalSortExpr::new_default(col("ts", &schema)?)],
+            Arc::new(frame),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let exec = BoundedWindowAggExec::try_new(
+            vec![window_expr],
+            source,
+            InputOrderMode::Linear,
+            true,
+        )?;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(one_mb * 7 / 2));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let mut stream = exec.execute(0, context)?;
+        let mut n_rows = 0;
+        while let Some(batch) = stream.next().await {
+            n_rows += batch?.num_rows();
+        }
+        assert_eq!(n_rows, 3 * ROWS + 128);
         Ok(())
     }
 }
