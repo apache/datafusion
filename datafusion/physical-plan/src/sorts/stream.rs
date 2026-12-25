@@ -769,6 +769,69 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn incremental_sort_does_not_amplify_dominant_shared_list_dictionary_spill()
+    -> Result<()> {
+        use arrow::array::{DictionaryArray, ListArray, StringArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Field;
+        use arrow::ipc::writer::StreamWriter;
+
+        // 128 rows [0, 0, i, i] with value 0 occupying 1 MiB and short unique values.
+        let num_rows = 128usize;
+        let mut dict_values = Vec::with_capacity(num_rows + 1);
+        dict_values.push("x".repeat(1024 * 1024));
+        for i in 1..=num_rows {
+            dict_values.push(format!("v{i}"));
+        }
+        let mut keys = Vec::with_capacity(num_rows * 4);
+        let mut offsets = Vec::with_capacity(num_rows + 1);
+        offsets.push(0i32);
+        for i in 1..=num_rows {
+            keys.extend_from_slice(&[0, 0, i as i32, i as i32]);
+            offsets.push((i * 4) as i32);
+        }
+        let dict = DictionaryArray::new(
+            Int32Array::from(keys),
+            Arc::new(StringArray::from(dict_values)),
+        );
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(dict.data_type().clone(), true)),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(dict),
+            None,
+        ));
+        let sort_keys: ArrayRef =
+            Arc::new(Int32Array::from_iter_values((0..num_rows as i32).rev()));
+        let batch = RecordBatch::try_from_iter(vec![("key", sort_keys), ("val", list)])?;
+        let expressions = LexOrdering::new(vec![PhysicalSortExpr::new_default(col(
+            "key",
+            &batch.schema(),
+        )?)])
+        .unwrap();
+
+        let chunks = IncrementalSortIterator::new(batch.clone(), expressions, num_rows)
+            .with_max_batch_bytes(1024 * 1024)
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(chunks.len(), 1);
+
+        let mut ipc_buf = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc_buf, &batch.schema())?;
+            for chunk in &chunks {
+                writer.write(chunk)?;
+            }
+            writer.finish()?;
+        }
+        // Serialized spill volume stays ~1 MiB instead of amplifying to ~128 MiB.
+        assert!(
+            ipc_buf.len() < 2 * 1024 * 1024,
+            "expected bounded spill volume (< 2 MiB), got {} bytes",
+            ipc_buf.len()
+        );
+        Ok(())
+    }
+
     fn assert_iterator_size_hint(iter: &IncrementalSortIterator, expected_len: usize) {
         assert_eq!(iter.size_hint(), (expected_len, Some(expected_len)));
     }

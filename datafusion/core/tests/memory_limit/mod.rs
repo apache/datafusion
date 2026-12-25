@@ -1967,3 +1967,89 @@ impl TableProvider for SortedTableProvider {
         Ok(DataSourceExec::from_data_source(mem_conf))
     }
 }
+
+/// Verifies that grouped `array_agg` over `Dictionary(Int32, Utf8)` (where each
+/// value repeats 10 times within a single group, with no cross-group sharing)
+/// spills with a bounded grouped-aggregate spill volume (excluding repartition
+/// spill bytes) for both 1 and 2 partitions under a 24 MiB memory limit.
+#[tokio::test]
+async fn test_list_dictionary_aggregate_spill_bytes_bounded() -> Result<()> {
+    use datafusion::error::DataFusionError;
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    use datafusion::physical_plan::visit_execution_plan;
+
+    struct AggregateSpillBytes(usize);
+
+    impl datafusion::physical_plan::ExecutionPlanVisitor for AggregateSpillBytes {
+        type Error = DataFusionError;
+
+        fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> Result<bool> {
+            if plan.is::<AggregateExec>()
+                && let Some(metrics) = plan.metrics()
+                && let Some(bytes) = metrics.spilled_bytes()
+            {
+                self.0 += bytes;
+            }
+            Ok(true)
+        }
+    }
+
+    let sql = "SELECT count(*), sum(n) FROM (\
+        SELECT (v / 10) % 32 AS k, \
+        cardinality(array_agg(arrow_cast(concat(CAST(v / 10 AS VARCHAR), repeat('x', 1000)), 'Dictionary(Int32, Utf8)'))) AS n \
+        FROM generate_series(1, 500000) AS t(v) \
+        GROUP BY (v / 10) % 32\
+    )";
+
+    // 500,000 rows => 50,001 distinct ~1,005-byte strings (~50 MiB total unique payload).
+    // With 1 partition (Single stage), unique payload is spilled at most once (~50 MiB +
+    // IPC/key overhead). With 2 partitions (Final stage), each partition's unpruned
+    // dictionary can be up to ~2x (~100 MiB + overhead).
+    for (partitions, max_agg_spilled_bytes) in
+        [(1usize, 80 * 1024 * 1024), (2usize, 220 * 1024 * 1024)]
+    {
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(24 * 1024 * 1024)))
+            .build_arc()?;
+        let config = SessionConfig::new()
+            .with_target_partitions(partitions)
+            .with_batch_size(8192);
+        let ctx = SessionContext::new_with_config_rt(config, rt);
+
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let batches = collect_batches(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            32
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .unwrap()
+                .value(0),
+            500_000
+        );
+
+        let mut visitor = AggregateSpillBytes(0);
+        visit_execution_plan(plan.as_ref(), &mut visitor)?;
+        assert!(
+            visitor.0 > 0,
+            "expected grouped aggregate spill for target_partitions={partitions}"
+        );
+        assert!(
+            visitor.0 < max_agg_spilled_bytes,
+            "target_partitions={partitions}: grouped aggregate spilled {} bytes (limit {} bytes)",
+            visitor.0,
+            max_agg_spilled_bytes
+        );
+    }
+    Ok(())
+}
