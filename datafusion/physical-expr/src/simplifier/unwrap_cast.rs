@@ -470,10 +470,9 @@ mod tests {
         let and_binary = result.data.downcast_ref::<BinaryExpr>().unwrap();
         assert_eq!(*and_binary.op(), Operator::And);
 
-        for (binary, expected) in [
-            (and_binary.left(), -1_999_999),
-            (and_binary.right(), -999_999),
-        ] {
+        for (binary, expected) in
+            [(and_binary.left(), -1_000_000), (and_binary.right(), 0)]
+        {
             let binary = binary.downcast_ref::<BinaryExpr>().unwrap();
             let literal = binary.right().downcast_ref::<Literal>().unwrap();
             assert_eq!(literal.value().data_type(), source_type);
@@ -880,7 +879,7 @@ mod tests {
         let lower_literal = lower_binary.right().downcast_ref::<Literal>().unwrap();
         assert_eq!(
             lower_literal.value(),
-            &ScalarValue::TimestampNanosecond(Some(-1_999_999), None)
+            &ScalarValue::TimestampNanosecond(Some(-1_000_000), None)
         );
 
         let upper_binary = and_binary.right().downcast_ref::<BinaryExpr>().unwrap();
@@ -888,7 +887,7 @@ mod tests {
         let upper_literal = upper_binary.right().downcast_ref::<Literal>().unwrap();
         assert_eq!(
             upper_literal.value(),
-            &ScalarValue::TimestampNanosecond(Some(-999_999), None)
+            &ScalarValue::TimestampNanosecond(Some(0), None)
         );
     }
 

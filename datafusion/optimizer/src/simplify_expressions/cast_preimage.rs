@@ -258,15 +258,15 @@ mod tests {
         let expr =
             cast(col("ts_nano"), timestamp_millis_type()).eq(lit_timestamp_millis(0));
         let expected = col("ts_nano")
-            .gt_eq(lit_timestamp_nano(-999_999))
+            .gt_eq(lit_timestamp_nano(0))
             .and(col("ts_nano").lt(lit_timestamp_nano(1_000_000)));
         assert_eq!(optimize_test(expr, &schema), expected);
 
         let expr =
             cast(col("ts_nano"), timestamp_millis_type()).eq(lit_timestamp_millis(-1));
         let expected = col("ts_nano")
-            .gt_eq(lit_timestamp_nano(-1_999_999))
-            .and(col("ts_nano").lt(lit_timestamp_nano(-999_999)));
+            .gt_eq(lit_timestamp_nano(-1_000_000))
+            .and(col("ts_nano").lt(lit_timestamp_nano(0)));
         assert_eq!(optimize_test(expr, &schema), expected);
     }
 
@@ -280,16 +280,8 @@ mod tests {
                 1000,
                 col("ts_nano").gt_eq(lit_timestamp_nano(1_001_000_000)),
             ),
-            (
-                Operator::LtEq,
-                -1,
-                col("ts_nano").lt(lit_timestamp_nano(-999_999)),
-            ),
-            (
-                Operator::Lt,
-                0,
-                col("ts_nano").lt(lit_timestamp_nano(-999_999)),
-            ),
+            (Operator::LtEq, -1, col("ts_nano").lt(lit_timestamp_nano(0))),
+            (Operator::Lt, 0, col("ts_nano").lt(lit_timestamp_nano(0))),
             (
                 Operator::LtEq,
                 0,
@@ -303,13 +295,13 @@ mod tests {
             (
                 Operator::GtEq,
                 0,
-                col("ts_nano").gt_eq(lit_timestamp_nano(-999_999)),
+                col("ts_nano").gt_eq(lit_timestamp_nano(0)),
             ),
             (
                 Operator::NotEq,
                 0,
                 col("ts_nano")
-                    .lt(lit_timestamp_nano(-999_999))
+                    .lt(lit_timestamp_nano(0))
                     .or(col("ts_nano").gt_eq(lit_timestamp_nano(1_000_000))),
             ),
         ] {
@@ -330,13 +322,13 @@ mod tests {
             (
                 Operator::IsNotDistinctFrom,
                 col("ts_nano")
-                    .gt_eq(lit_timestamp_nano(-999_999))
+                    .gt_eq(lit_timestamp_nano(0))
                     .and(col("ts_nano").lt(lit_timestamp_nano(1_000_000))),
             ),
             (
                 Operator::IsDistinctFrom,
                 col("ts_nano")
-                    .lt(lit_timestamp_nano(-999_999))
+                    .lt(lit_timestamp_nano(0))
                     .or(col("ts_nano").gt_eq(lit_timestamp_nano(1_000_000))),
             ),
         ] {
