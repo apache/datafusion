@@ -1005,11 +1005,20 @@ impl ListingTable {
             .try_filter(move |file| {
                 future::ready(seen_files.insert(file.object_meta.location.clone()))
             });
-        // collect the statistics and ordering if required by the config
+        // Collect the statistics and ordering if required by the config.
+        // An adapter that is not equivalent to the default can change values
+        // relative to the file statistics (the same reason file-level pruning
+        // is disabled for adapters below), so statistics-based optimizations
+        // must not trust them.
+        let collect_statistics = ctx.config().collect_statistics()
+            && self
+                .expr_adapter_factory
+                .as_ref()
+                .is_none_or(|factory| factory.is_equivalent_to_default());
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
-                let (statistics, ordering) = if ctx.config().collect_statistics() {
+                let (statistics, ordering) = if collect_statistics {
                     self.do_collect_statistics_and_ordering(ctx, store, &part_file)
                         .await?
                 } else {
