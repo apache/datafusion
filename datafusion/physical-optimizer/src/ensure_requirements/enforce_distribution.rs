@@ -1929,6 +1929,12 @@ pub fn ensure_distribution_with_stats(
             match &requirement {
                 Distribution::SinglePartition => {
                     child = add_merge_on_top(child);
+                    // The limit depends on the merge added for a marked child,
+                    // so an ancestor does not replace it.
+                    if marked_children[child_idx] && is_sort_preserving_merge(&child.plan)
+                    {
+                        child.data = false;
+                    }
                 }
                 Distribution::HashPartitioned(_) | Distribution::KeyPartitioned(_) => {
                     let child_partitions =
