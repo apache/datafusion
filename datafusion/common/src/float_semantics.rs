@@ -26,9 +26,13 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, make_array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, GenericListArray, GenericListViewArray, MapArray,
+    OffsetSizeTrait, make_array,
+};
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type,
+    ArrowPrimitiveType, DataType, FieldRef, Float16Type, Float32Type, Float64Type,
 };
 use half::f16;
 
@@ -131,6 +135,26 @@ pub fn normalize(array: ArrayRef) -> ArrayRef {
         DataType::Float16 => normalize_primitive::<Float16Type>(array),
         DataType::Float32 => normalize_primitive::<Float32Type>(array),
         DataType::Float64 => normalize_primitive::<Float64Type>(array),
+        DataType::List(f) if has_float_leaf(f.data_type()) => {
+            let field = Arc::clone(f);
+            normalize_list::<i32>(array, field)
+        }
+        DataType::LargeList(f) if has_float_leaf(f.data_type()) => {
+            let field = Arc::clone(f);
+            normalize_list::<i64>(array, field)
+        }
+        DataType::ListView(f) if has_float_leaf(f.data_type()) => {
+            let field = Arc::clone(f);
+            normalize_list_view::<i32>(array, field)
+        }
+        DataType::LargeListView(f) if has_float_leaf(f.data_type()) => {
+            let field = Arc::clone(f);
+            normalize_list_view::<i64>(array, field)
+        }
+        DataType::Map(f, ordered) if has_float_leaf(f.data_type()) => {
+            let (field, ordered) = (Arc::clone(f), *ordered);
+            normalize_map(array, field, ordered)
+        }
         dt if has_float_leaf(dt) => {
             let data = array.to_data();
             let children = data
@@ -154,6 +178,79 @@ pub fn normalize(array: ArrayRef) -> ArrayRef {
         }
         _ => array,
     }
+}
+
+// A sliced list, list view or map keeps its whole child array, so these only
+// normalize the range of the child that the array references.
+
+fn normalize_list<O: OffsetSizeTrait>(array: ArrayRef, field: FieldRef) -> ArrayRef {
+    let list = array.as_list::<O>();
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let values = list.values().slice(start, end - start);
+    let normalized = normalize(Arc::clone(&values));
+    if Arc::ptr_eq(&normalized, &values) {
+        return array;
+    }
+    Arc::new(GenericListArray::<O>::new(
+        field,
+        rebase_offsets(list.offsets()),
+        normalized,
+        list.nulls().cloned(),
+    ))
+}
+
+fn normalize_list_view<O: OffsetSizeTrait>(array: ArrayRef, field: FieldRef) -> ArrayRef {
+    let list = array.as_list_view::<O>();
+    let views = || list.value_offsets().iter().zip(list.value_sizes());
+    let start = views().map(|(o, _)| o.as_usize()).min().unwrap_or(0);
+    let end = views()
+        .map(|(o, s)| o.as_usize() + s.as_usize())
+        .max()
+        .unwrap_or(0);
+    let values = list.values().slice(start, end - start);
+    let normalized = normalize(Arc::clone(&values));
+    if Arc::ptr_eq(&normalized, &values) {
+        return array;
+    }
+    let offsets = list
+        .value_offsets()
+        .iter()
+        .map(|o| O::usize_as(o.as_usize() - start))
+        .collect();
+    Arc::new(GenericListViewArray::<O>::new(
+        field,
+        offsets,
+        list.sizes().clone(),
+        normalized,
+        list.nulls().cloned(),
+    ))
+}
+
+fn normalize_map(array: ArrayRef, field: FieldRef, ordered: bool) -> ArrayRef {
+    let map = array.as_map();
+    let offsets = map.value_offsets();
+    let start = offsets[0] as usize;
+    let end = offsets[map.len()] as usize;
+    let entries: ArrayRef = Arc::new(map.entries().slice(start, end - start));
+    let normalized = normalize(Arc::clone(&entries));
+    if Arc::ptr_eq(&normalized, &entries) {
+        return array;
+    }
+    Arc::new(MapArray::new(
+        field,
+        rebase_offsets(map.offsets()),
+        normalized.as_struct().clone(),
+        map.nulls().cloned(),
+        ordered,
+    ))
+}
+
+/// Shifts `offsets` so that they start at zero.
+fn rebase_offsets<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>) -> OffsetBuffer<O> {
+    let start = offsets[0];
+    OffsetBuffer::new(offsets.iter().map(|o| *o - start).collect())
 }
 
 /// Like [`normalize`], but borrows the array and so always copies the values
@@ -213,8 +310,8 @@ mod tests {
     use super::*;
     use crate::{Result, ScalarValue};
     use arrow::array::{
-        DictionaryArray, Float16Array, Float32Array, Float64Array, Int8Array, Int32Array,
-        ListArray,
+        DictionaryArray, Float16Array, Float32Array, Float64Array, Float64Builder,
+        Int8Array, Int32Array, Int32Builder, ListArray, ListViewArray, MapBuilder,
     };
     use arrow::datatypes::{Field, Int8Type, Int32Type};
 
@@ -323,6 +420,60 @@ mod tests {
         assert_ne!(result_values_ptr, values_ptr.wrapping_add(1));
         assert_float64_values(&result, &[Some(0.0), None, Some(2.0)]);
         assert_float64_values(&parent, floats);
+    }
+
+    #[test]
+    fn normalize_only_rewrites_the_referenced_child_range() {
+        let item = Arc::new(Field::new_list_field(DataType::Float64, true));
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![-0.0, -0.0, 1.0, -0.0]));
+        let offsets = OffsetBuffer::new(vec![0, 1, 3, 4].into());
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::clone(&item),
+            offsets,
+            Arc::clone(&values),
+            None,
+        ));
+        let list_view: ArrayRef = Arc::new(ListViewArray::new(
+            item,
+            vec![0, 1, 3].into(),
+            vec![1, 2, 1].into(),
+            values,
+            None,
+        ));
+
+        for array in [list.slice(1, 1), list_view.slice(1, 1)] {
+            let result = normalize(Arc::clone(&array));
+            let child = make_array(result.to_data().child_data()[0].clone());
+            assert_float64_values(&child, &[Some(0.0), Some(1.0)]);
+            assert_eq!(result.len(), 1);
+        }
+
+        // `-0.0` outside the slice does not cause a copy
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![-0.0, 1.0]));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Float64, true)),
+            OffsetBuffer::new(vec![0, 1, 2].into()),
+            values,
+            None,
+        ));
+        let slice = list.slice(1, 1);
+        assert!(Arc::ptr_eq(&normalize(Arc::clone(&slice)), &slice));
+    }
+
+    #[test]
+    fn normalize_sliced_map() {
+        let mut builder =
+            MapBuilder::new(None, Int32Builder::new(), Float64Builder::new());
+        for value in [-0.0, -0.0, -0.0] {
+            builder.keys().append_value(1);
+            builder.values().append_value(value);
+            builder.append(true).unwrap();
+        }
+        let array: ArrayRef = Arc::new(builder.finish().slice(1, 1));
+
+        let result = normalize(array);
+        let values = result.as_map().entries().column(1);
+        assert_float64_values(values, &[Some(0.0)]);
     }
 
     #[test]
