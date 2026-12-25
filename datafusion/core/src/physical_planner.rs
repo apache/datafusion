@@ -468,7 +468,7 @@ impl DefaultPhysicalPlanner {
             for expr in node.expressions() {
                 expr.apply(|e| {
                     if let Expr::ScalarSubquery(sq) = e
-                        && sq.outer_ref_columns.is_empty()
+                        && !sq.is_correlated()
                     {
                         subqueries.insert(sq.clone());
                     }
