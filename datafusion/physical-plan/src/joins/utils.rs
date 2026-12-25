@@ -678,14 +678,14 @@ fn estimate_join_cardinality(
                     )
                 })
                 .unzip();
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut left_column_statistics,
                 &left_side,
                 &left_keys,
                 null_equality,
                 null_matches,
             );
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut right_column_statistics,
                 &right_side,
                 &right_keys,
@@ -966,13 +966,14 @@ struct JoinSideRows {
 }
 
 /// Estimates the null counts of one side's columns in the output of a join
-/// that keeps both sides' columns. A join repeats and drops rows, so a null
-/// count scales with the rows that carry the column, and padding adds NULLs.
+/// that keeps both sides' columns, and marks their other statistics inexact. A
+/// join repeats and drops rows, so a null count scales with the rows that carry
+/// the column, and padding adds NULLs.
 /// NULL keys never match under `NullEqualsNothing`, so only the unmatched rows
 /// of a preserved side keep them, each once. The same holds for null-safe keys
 /// whose opposite key has exactly zero NULLs. Each `keys` entry contains the
 /// column index and the opposite key's input null count.
-fn estimate_join_null_counts(
+fn estimate_join_side_column_statistics(
     column_statistics: &mut [ColumnStatistics],
     side: &JoinSideRows,
     keys: &[(usize, Precision<usize>)],
@@ -1010,9 +1011,16 @@ fn estimate_join_null_counts(
         };
         // Padding is an estimate. An unknown contribution from matched rows
         // stays unknown rather than being treated as zero.
-        column_stats.null_count = match side.padded {
+        let null_count = match side.padded {
             Some(padded) => own_nulls.add(&Precision::Inexact(padded)),
             None => own_nulls,
+        };
+        // The join can drop or repeat any input row, so no other input value is
+        // exact for the output. `AggregateStatistics` answers `COUNT(DISTINCT)`
+        // and `SUM` from exact values without looking at the row count.
+        *column_stats = ColumnStatistics {
+            null_count,
+            ..std::mem::take(column_stats).to_inexact()
         };
     }
 }

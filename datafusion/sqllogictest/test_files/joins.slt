@@ -7071,3 +7071,64 @@ DROP TABLE shj_precision_rhs;
 
 statement ok
 RESET datafusion.execution.batch_size;
+
+# A key column has one distinct value per input row, but a join can drop input
+# rows. COUNT(DISTINCT) must count the join output, not return the input's count.
+statement ok
+COPY (SELECT value AS id, value AS v FROM generate_series(1, 100))
+TO 'test_files/scratch/joins/key_distinct_fact.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT value AS id FROM generate_series(1, 10))
+TO 'test_files/scratch/joins/key_distinct_dim.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_fact (id BIGINT NOT NULL, v BIGINT, PRIMARY KEY (id), UNIQUE (v))
+STORED AS PARQUET LOCATION 'test_files/scratch/joins/key_distinct_fact.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_dim (id BIGINT NOT NULL, PRIMARY KEY (id))
+STORED AS PARQUET LOCATION 'test_files/scratch/joins/key_distinct_dim.parquet';
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_fact f JOIN key_distinct_dim d ON f.v = d.id;
+----
+10 10
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_fact f RIGHT JOIN key_distinct_dim d ON f.v = d.id;
+----
+10 10
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_dim d LEFT JOIN key_distinct_fact f ON f.v = d.id;
+----
+10 10
+
+# The other side of the cross join has no rows
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT f.v)
+FROM key_distinct_fact f CROSS JOIN (SELECT id FROM key_distinct_dim WHERE id % 2 = 7) d;
+----
+0 0
+
+statement ok
+set datafusion.optimizer.prefer_hash_join = false;
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_fact f RIGHT JOIN key_distinct_dim d ON f.v = d.id;
+----
+10 10
+
+statement ok
+reset datafusion.optimizer.prefer_hash_join;
+
+statement ok
+DROP TABLE key_distinct_fact;
+
+statement ok
+DROP TABLE key_distinct_dim;
