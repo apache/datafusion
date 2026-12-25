@@ -200,6 +200,10 @@ impl OptimizerRule for ExtractLeafExpressions {
         "extract_leaf_expressions"
     }
 
+    fn phase(&self) -> crate::OptimizerPhase {
+        crate::OptimizerPhase::Finalize
+    }
+
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -857,6 +861,10 @@ impl PushDownLeafProjections {
 impl OptimizerRule for PushDownLeafProjections {
     fn name(&self) -> &str {
         "push_down_leaf_projections"
+    }
+
+    fn phase(&self) -> crate::OptimizerPhase {
+        crate::OptimizerPhase::Finalize
     }
 
     fn apply_order(&self) -> Option<ApplyOrder> {
@@ -1606,32 +1614,47 @@ mod tests {
     /// 3. **After Pushdown** - + PushDownLeafProjections
     /// 4. **Optimized** - + final OptimizeProjections
     fn format_optimization_stages(plan: &LogicalPlan) -> Result<String> {
-        let run = |rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>| -> Result<String> {
+        let run_on = |input: &LogicalPlan,
+                      rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>|
+         -> Result<LogicalPlan> {
             let ctx = OptimizerContext::new().with_max_passes(1);
             let optimizer = Optimizer::with_rules(rules);
-            let optimized = optimizer.optimize(plan.clone(), &ctx, |_, _| {})?;
-            Ok(format!("{optimized}"))
+            optimizer.optimize(input.clone(), &ctx, |_, _| {})
         };
 
-        let original = run(vec![Arc::new(OptimizeProjections::new())])?;
+        let original_plan = run_on(plan, vec![Arc::new(OptimizeProjections::new())])?;
+        let original = format!("{original_plan}");
 
-        let after_extract = run(vec![
-            Arc::new(OptimizeProjections::new()),
-            Arc::new(ExtractLeafExpressions::new()),
-        ])?;
+        let after_extract = format!(
+            "{}",
+            run_on(
+                &original_plan,
+                vec![Arc::new(ExtractLeafExpressions::new())]
+            )?
+        );
 
-        let after_pushdown = run(vec![
-            Arc::new(OptimizeProjections::new()),
-            Arc::new(ExtractLeafExpressions::new()),
-            Arc::new(PushDownLeafProjections::new()),
-        ])?;
+        let after_pushdown = format!(
+            "{}",
+            run_on(
+                &original_plan,
+                vec![
+                    Arc::new(ExtractLeafExpressions::new()),
+                    Arc::new(PushDownLeafProjections::new()),
+                ],
+            )?
+        );
 
-        let optimized = run(vec![
-            Arc::new(OptimizeProjections::new()),
-            Arc::new(ExtractLeafExpressions::new()),
-            Arc::new(PushDownLeafProjections::new()),
-            Arc::new(OptimizeProjections::new()),
-        ])?;
+        let optimized = format!(
+            "{}",
+            run_on(
+                &original_plan,
+                vec![
+                    Arc::new(ExtractLeafExpressions::new()),
+                    Arc::new(PushDownLeafProjections::new()),
+                    Arc::new(OptimizeProjections::new()),
+                ],
+            )?
+        );
 
         let mut out = format!("## Original Plan\n{original}");
 
@@ -3695,7 +3718,7 @@ mod tests {
         insta::assert_snapshot!(format!("{optimized}"), @r#"
         Projection: __datafusion_extracted_2 AS leaf_udf(v.user,Utf8("status")), v.user, v.id
           SubqueryAlias: v
-            Projection: test.user, test.id, __datafusion_extracted_2
+            Projection: test.id, test.user, __datafusion_extracted_2
               Filter: __datafusion_extracted_1 IS NOT NULL
                 Projection: leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_1, test.id, test.user, leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_2
                   TableScan: test projection=[id, user]
@@ -3761,17 +3784,20 @@ mod tests {
         // over the `SubqueryAlias`.
         let ctx = OptimizerContext::new();
         let optimized = Optimizer::new().optimize(plan, &ctx, |_, _| {})?;
+        // With leaf extraction running in `OptimizerPhase::Finalize`,
+        // `EliminateOuterJoin` finishes before extraction, so the opaque
+        // `leaf_udf(c.user, 't') IS NOT NULL` keeps the Left Join intact.
         insta::assert_snapshot!(format!("{optimized}"), @r#"
         Projection: __datafusion_extracted_1 AS leaf_udf(p.user,Utf8("a")), count(Int32(1))
           Aggregate: groupBy=[[__datafusion_extracted_1]], aggr=[[count(Int32(1))]]
-            Projection: p.__datafusion_extracted_1 AS __datafusion_extracted_1
-              Inner Join: p.id = c.id
-                SubqueryAlias: p
-                  Projection: test.id, leaf_udf(test.user, Utf8("a")) AS __datafusion_extracted_1
-                    TableScan: test projection=[id, user]
-                SubqueryAlias: c
-                  Projection: right.id
-                    Filter: __datafusion_extracted_2 IS NOT NULL
+            Projection: __datafusion_extracted_1
+              Filter: __datafusion_extracted_2 IS NOT NULL
+                Projection: __datafusion_extracted_2, __datafusion_extracted_1
+                  Left Join: p.id = c.id
+                    SubqueryAlias: p
+                      Projection: test.id, leaf_udf(test.user, Utf8("a")) AS __datafusion_extracted_1
+                        TableScan: test projection=[id, user]
+                    SubqueryAlias: c
                       Projection: right.id, leaf_udf(right.user, Utf8("t")) AS __datafusion_extracted_2
                         TableScan: right projection=[id, user]
         "#);
