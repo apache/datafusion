@@ -177,3 +177,78 @@ query TII
 ----
 apples 2 123
 bananas 5 NULL
+
+# WHERE pipe with window functions (acts like QUALIFY, keeping schema unchanged)
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(k, v)
+|> WHERE row_number() OVER (PARTITION BY k ORDER BY v DESC) = 1;
+----
+1 20
+2 30
+
+# WHERE pipe evaluates window functions over every row entering the stage, so
+# apples keeps rank 1 although the other predicate removes it
+query TI
+(
+  SELECT 'apples' AS item, 2 AS sales
+  UNION ALL
+  SELECT 'bananas' AS item, 5 AS sales
+  UNION ALL
+  SELECT 'apples' AS item, 7 AS sales
+  UNION ALL
+  SELECT 'cherries' AS item, 4 AS sales
+)
+|> AGGREGATE SUM(sales) AS total_sales GROUP BY item
+|> WHERE row_number() OVER (ORDER BY total_sales DESC, item ASC) <= 2 AND item != 'apples'
+|> ORDER BY total_sales DESC;
+----
+bananas 5
+
+# WHERE pipe with multiple window functions
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30), (2, 5)) AS t(k, v)
+|> WHERE row_number() OVER (PARTITION BY k ORDER BY v DESC) = 1 AND sum(v) OVER (PARTITION BY k) >= 31;
+----
+2 30
+
+# WHERE pipe with window functions over different partition keys, where filtering
+# on k first would make sum(k) too small
+query II
+SELECT * FROM (VALUES (1, 10), (1, 20), (1, 30), (2, 20), (2, 30)) AS t(k, v)
+|> WHERE row_number() OVER (PARTITION BY k ORDER BY v) <= 2 AND sum(k) OVER (PARTITION BY v) >= 3 AND k = 1;
+----
+1 20
+
+# WHERE pipe evaluates its window function even when an earlier stage projected
+# the same call (x = 2 had rank 2 there and has rank 1 here)
+query II
+SELECT x, row_number() OVER (ORDER BY x)
+FROM (VALUES (1), (2), (3)) t(x)
+|> WHERE x > 1
+|> WHERE row_number() OVER (ORDER BY x) = 1;
+----
+2 2
+
+# WHERE pipe window function when an input column has the name of its hidden column
+query I
+SELECT x AS __pipe_where_window_0
+FROM (VALUES (1), (2), (3)) t(x)
+|> WHERE row_number() OVER (ORDER BY __pipe_where_window_0 DESC) = 1;
+----
+3
+
+# WHERE pipe with window functions keeps a zero-column input schema
+query I
+SELECT count(*) FROM (
+  (SELECT FROM (VALUES (1), (2)) t(x)
+   |> WHERE row_number() OVER () = 1)
+  UNION ALL
+  (SELECT FROM (VALUES (3)) s(y))
+) u;
+----
+2
+
+# WHERE pipe still rejects aggregate functions directly
+statement error Aggregate functions are not allowed in the WHERE clause
+SELECT * FROM test
+|> WHERE sum(a) > 1;
