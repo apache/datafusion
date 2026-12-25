@@ -13,12 +13,14 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use datafusion_datasource_parquet::metadata::DFParquetMetadata;
+use datafusion_datasource_parquet::metadata::{
+    DFParquetMetadata, ordering_from_parquet_metadata,
+};
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::basic::ColumnOrder;
 use parquet::data_type::ByteArray;
 use parquet::file::metadata::{
-    ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
+    ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::{Statistics as ParquetStatistics, ValueStatistics};
 
@@ -295,5 +297,60 @@ fn string_value(column_idx: usize, row_group: usize, row: usize) -> String {
     format!("s{column_idx:04}_{row_group:04}_{row:04}")
 }
 
-criterion_group!(benches, parquet_metadata_statistics);
+fn parquet_metadata_ordering(c: &mut Criterion) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    let spec = BenchmarkSpec {
+        columns: 2,
+        row_groups: 1,
+        metadata: MetadataState::None,
+    };
+    let unordered = make_synthetic_metadata(&schema, spec, |_, _, _| None);
+    let keys = (0..2)
+        .map(|column_idx| SortingColumn {
+            column_idx,
+            descending: false,
+            nulls_first: false,
+        })
+        .collect();
+    let sorted = unordered
+        .row_group(0)
+        .clone()
+        .into_builder()
+        .set_sorting_columns(Some(keys))
+        .build()
+        .unwrap();
+    let ordered = unordered
+        .clone()
+        .into_builder()
+        .set_row_groups(vec![sorted])
+        .build();
+    let mut group = c.benchmark_group("parquet_metadata_ordering");
+    for (name, metadata, a, b) in [
+        ("no_ordering", &unordered, DataType::Int32, DataType::Int32),
+        ("identity", &ordered, DataType::Int32, DataType::Int32),
+        ("widen", &ordered, DataType::Int64, DataType::Int32),
+        ("unsafe_first", &ordered, DataType::Utf8, DataType::Int32),
+        ("unsafe_second", &ordered, DataType::Int32, DataType::Utf8),
+    ] {
+        let table = Arc::new(Schema::new(vec![
+            Field::new("a", a, false),
+            Field::new("b", b, false),
+        ]));
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                ordering_from_parquet_metadata(black_box(metadata), black_box(&table))
+                    .unwrap()
+            })
+        });
+    }
+}
+
+criterion_group!(
+    benches,
+    parquet_metadata_statistics,
+    parquet_metadata_ordering
+);
 criterion_main!(benches);

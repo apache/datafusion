@@ -18,6 +18,8 @@ use datafusion::common::Result;
 use datafusion::datasource::listing::{
     ListingTable, ListingTableConfig, ListingTableConfigExt,
 };
+use datafusion::logical_expr::Operator;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::DataFusionError;
 use datafusion_common::ScalarValue;
@@ -42,6 +44,74 @@ async fn write_parquet(batch: RecordBatch, store: Arc<dyn ObjectStore>, path: &s
     }
     let data = out.into_inner().freeze();
     store.put(&Path::from(path), data.into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_adapter_reverses_parquet_ordering() -> Result<()> {
+    #[derive(Debug)]
+    struct ReverseValues;
+
+    impl PhysicalExprAdapterFactory for ReverseValues {
+        fn create(
+            &self,
+            _: SchemaRef,
+            _: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            Ok(Arc::new(Self))
+        }
+    }
+
+    impl PhysicalExprAdapter for ReverseValues {
+        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+            expr.transform(|expr| {
+                if expr.is::<Column>() {
+                    let reversed = expressions::BinaryExpr::new(
+                        expressions::lit(10_i32),
+                        Operator::Minus,
+                        expr,
+                    );
+                    Ok(Transformed::yes(Arc::new(reversed) as Arc<dyn PhysicalExpr>))
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })
+            .data()
+        }
+    }
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_collect_statistics(true),
+    );
+    let url = ObjectStoreUrl::parse("memory://")?;
+    ctx.register_object_store(url.as_ref(), Arc::new(InMemory::new()));
+    ctx.sql(
+        "COPY (SELECT column1::INT AS a FROM (VALUES (1), (2), (3)) ORDER BY a) \
+             TO 'memory:///sorted.parquet' STORED AS PARQUET",
+    )
+    .await?
+    .collect()
+    .await?;
+    let config =
+        ListingTableConfig::new(ListingTableUrl::parse("memory:///sorted.parquet")?)
+            .infer_options(&ctx.state())
+            .await?
+            .infer_schema(&ctx.state())
+            .await?
+            .with_expr_adapter_factory(Arc::new(ReverseValues));
+    ctx.register_table("t", Arc::new(ListingTable::try_new(config)?))?;
+    let df = ctx.sql("SELECT a FROM t ORDER BY a").await?;
+    let plan = df.create_physical_plan().await?;
+    assert!(plan.is::<SortExec>());
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_batches_eq!(
+        [
+            "+---+", "| a |", "+---+", "| 7 |", "| 8 |", "| 9 |", "+---+"
+        ],
+        &batches
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]

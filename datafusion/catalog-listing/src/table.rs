@@ -401,17 +401,22 @@ impl ListingTable {
         self.options.format.file_source(table_schema)
     }
 
-    /// Creates output ordering from user-specified file_sort_order or derives
-    /// from file orderings when user doesn't specify.
+    /// Uses the declared `file_sort_order` or infers the common ordering of the files.
     ///
-    /// If user specified `file_sort_order`, that takes precedence.
-    /// Otherwise, attempts to derive common ordering from file orderings in
-    /// the provided file groups.
+    /// Neither ordering is reliable when a custom expression adapter can
+    /// change the values read from the files.
     pub fn try_create_output_ordering(
         &self,
         execution_props: &ExecutionProps,
         file_groups: &[FileGroup],
     ) -> datafusion_common::Result<Vec<LexOrdering>> {
+        if self
+            .expr_adapter_factory
+            .as_ref()
+            .is_some_and(|factory| !factory.is_equivalent_to_default())
+        {
+            return Ok(vec![]);
+        }
         // If user specified sort order, use that
         if !self.options.file_sort_order.is_empty() {
             return create_lex_ordering(
