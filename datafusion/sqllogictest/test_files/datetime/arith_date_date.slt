@@ -17,3 +17,36 @@ query T
 SELECT arrow_typeof('2001-10-01'::date - '2001-09-28'::date)
 ----
 Int64
+
+# Parquet statistics give the filter bounded date ranges, and the difference of
+# two ranges must be `Int64` days like the query result, not a `Duration`.
+query I
+COPY (
+    SELECT
+        DATE '2023-01-01' AS a,
+        DATE '2023-01-20' AS b,
+        arrow_cast(DATE '2023-01-01', 'Date64') AS a64,
+        arrow_cast(DATE '2023-01-20', 'Date64') AS b64
+)
+TO 'test_files/scratch/arith_date_date/dates.parquet'
+STORED AS PARQUET;
+----
+1
+
+statement ok
+CREATE EXTERNAL TABLE date_range
+STORED AS PARQUET
+LOCATION 'test_files/scratch/arith_date_date/dates.parquet';
+
+query DD
+SELECT a, b FROM date_range WHERE b - a > 5;
+----
+2023-01-01 2023-01-20
+
+query DD
+SELECT a, b FROM date_range WHERE b64 - a64 > 5;
+----
+2023-01-01 2023-01-20
+
+statement ok
+DROP TABLE date_range;

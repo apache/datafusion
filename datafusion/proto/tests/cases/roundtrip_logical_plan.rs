@@ -44,9 +44,9 @@ use datafusion::execution::FunctionRegistry;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::expr_fn::{
-    approx_median, approx_percentile_cont, approx_percentile_cont_with_weight, count,
-    count_distinct, covar_pop, covar_samp, first_value, grouping, max, median, min,
-    stddev, stddev_pop, sum, var_pop, var_sample,
+    approx_median, approx_percentile_cont, approx_percentile_cont_with_weight,
+    approx_top_k, count, count_distinct, covar_pop, covar_samp, first_value, grouping,
+    max, median, min, stddev, stddev_pop, sum, var_pop, var_sample,
 };
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::functions_nested::map::map;
@@ -58,7 +58,7 @@ use datafusion::functions_window::rank::rank_udwf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::*;
 use datafusion::test_util::{TestTableFactory, TestTableProvider};
-use datafusion_common::config::TableOptions;
+use datafusion_common::config::{ConfigNonZeroUsize, TableOptions};
 use datafusion_common::format::{
     ExplainAnalyzeCategories, ExplainFormat, MetricCategory, MetricType,
 };
@@ -1397,6 +1397,9 @@ async fn roundtrip_default_codec_parquet() -> Result<()> {
     let mut parquet_format = table_options.parquet;
     parquet_format.global.bloom_filter_on_read = true;
     parquet_format.global.created_by = "DefaultCodecTest".to_string();
+    parquet_format
+        .global
+        .maximum_buffered_record_batches_per_stream = ConfigNonZeroUsize::try_new(4)?;
 
     let file_type = format_as_file_type(Arc::new(
         ParquetFormatFactory::new_with_options(parquet_format.clone()),
@@ -1431,6 +1434,13 @@ async fn roundtrip_default_codec_parquet() -> Result<()> {
             let decoded = pq.options.as_ref().unwrap();
             assert!(decoded.global.bloom_filter_on_read);
             assert_eq!("DefaultCodecTest", decoded.global.created_by);
+            assert_eq!(
+                decoded
+                    .global
+                    .maximum_buffered_record_batches_per_stream
+                    .get(),
+                4
+            );
         }
         _ => panic!("Expected CopyTo plan"),
     }
@@ -1715,6 +1725,7 @@ async fn roundtrip_expr_api() -> Result<()> {
         stddev_pop(lit(2.2)),
         approx_distinct(lit(2)),
         approx_median(lit(2)),
+        approx_top_k(col("a"), lit(3)),
         approx_percentile_cont(lit(2).sort(true, false), lit(0.5), None),
         approx_percentile_cont(lit(2).sort(true, false), lit(0.5), Some(lit(50))),
         approx_percentile_cont_with_weight(
@@ -2852,6 +2863,70 @@ fn roundtrip_alias_metadata() {
         ctx.clone(),
     );
     roundtrip_expr_test(col("c1").alias("plain"), ctx);
+}
+
+#[test]
+fn roundtrip_literal_with_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+    use datafusion_proto::protobuf::logical_expr_node::ExprType;
+
+    let metadata = FieldMetadata::from(HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ("description".to_string(), "identifier".to_string()),
+    ]));
+
+    let ctx = SessionContext::new();
+    let codec = DefaultLogicalExtensionCodec {};
+
+    for value in [
+        ScalarValue::FixedSizeBinary(16, Some(vec![1; 16])),
+        ScalarValue::FixedSizeBinary(16, None),
+        ScalarValue::Int32(Some(42)),
+        ScalarValue::Int32(None),
+    ] {
+        let expr = Expr::Literal(value.clone(), Some(metadata.clone()));
+        roundtrip_expr_test(expr.clone(), ctx.clone());
+
+        let bytes = serialize_expr(&expr, &codec).unwrap().encode_to_vec();
+        let decoded_proto = protobuf::LogicalExprNode::decode(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded_proto.expr_type,
+            Some(ExprType::LiteralWithMetadata(_))
+        ));
+        let decoded =
+            from_proto::parse_expr(&decoded_proto, ctx.task_ctx().as_ref(), &codec)
+                .unwrap();
+        assert_eq!(decoded, expr);
+
+        // Plain literals keep using the legacy Literal variant for compatibility.
+        let plain = Expr::Literal(value.clone(), None);
+        let plain_proto = serialize_expr(&plain, &codec).unwrap();
+        assert!(matches!(plain_proto.expr_type, Some(ExprType::Literal(_))));
+        roundtrip_expr_test(plain, ctx.clone());
+
+        // Empty metadata also uses the legacy Literal variant.
+        let empty_meta = Expr::Literal(value, Some(FieldMetadata::new_empty()));
+        let empty_meta_proto = serialize_expr(&empty_meta, &codec).unwrap();
+        assert!(matches!(
+            empty_meta_proto.expr_type,
+            Some(ExprType::Literal(_))
+        ));
+    }
+
+    // Reject LiteralWithMetadata missing its required value.
+    let missing_value = protobuf::LogicalExprNode {
+        expr_type: Some(ExprType::LiteralWithMetadata(protobuf::LiteralNode {
+            value: None,
+            metadata: HashMap::new(),
+        })),
+    };
+    let err = from_proto::parse_expr(&missing_value, ctx.task_ctx().as_ref(), &codec)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Missing required field value"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -155,7 +155,10 @@ where
         return Ok(new_empty_array(&DataType::Struct(fields.clone())));
     }
     let offsets = array.offsets();
-    let lengths = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+    let lengths = offsets
+        .array_windows()
+        .map(|&[start, end]| end - start)
+        .collect();
     let lengths = PrimitiveArray::<L>::new(lengths, array.nulls().cloned());
 
     let (start, len) = offset_span(offsets);

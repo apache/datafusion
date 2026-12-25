@@ -406,6 +406,10 @@ impl ExecutionPlan for SortPreservingMergeExec {
         Ok(Arc::new(stats.with_fetch(self.fetch, 0, 1)?))
     }
 
+    fn only_changes_distribution(&self) -> bool {
+        true
+    }
+
     fn cardinality_effect(&self) -> CardinalityEffect {
         if self.fetch.is_none() {
             CardinalityEffect::Equal

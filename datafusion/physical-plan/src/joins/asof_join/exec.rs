@@ -61,6 +61,9 @@ impl AsOfMatchExpr {
 }
 
 /// A broadcast sort-merge ASOF join that emits one row for every left row.
+///
+/// Before projection, the [output schema](JoinType#output-schema)
+/// follows the rules for a left outer join.
 #[derive(Debug)]
 pub struct AsOfJoinExec {
     pub(super) left: Arc<dyn ExecutionPlan>,

@@ -277,10 +277,9 @@ impl<'a> DisplayableExecutionPlan<'a> {
     ///
     /// ```text
     /// ProjectionExec: expr=[a]
-    ///   CoalesceBatchesExec: target_batch_size=8192
-    ///     FilterExec: a < 5
-    ///       RepartitionExec: partitioning=RoundRobinBatch(16)
-    ///         DataSourceExec: source=...",
+    ///   FilterExec: a < 5
+    ///     RepartitionExec: partitioning=RoundRobinBatch(16)
+    ///       DataSourceExec: source=...",
     /// ```
     pub fn indent(&self, verbose: bool) -> impl fmt::Display + 'a {
         let format_type = if verbose {
@@ -288,48 +287,23 @@ impl<'a> DisplayableExecutionPlan<'a> {
         } else {
             DisplayFormatType::Default
         };
-        struct Wrapper<'a> {
-            format_type: DisplayFormatType,
-            plan: &'a dyn ExecutionPlan,
-            show_metrics: ShowMetrics,
-            show_statistics: bool,
-            registry: StatisticsRegistry,
-            show_schema: bool,
-            show_equivalences: bool,
-            metric_types: Vec<MetricType>,
-            metric_categories: Option<Vec<MetricCategory>>,
-            metric_names: Option<Vec<String>>,
-        }
-        impl fmt::Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let mut visitor = IndentVisitor {
-                    t: self.format_type,
-                    f,
-                    indent: 0,
-                    show_metrics: self.show_metrics,
-                    show_statistics: self.show_statistics,
-                    registry: self.registry.clone(),
-                    show_schema: self.show_schema,
-                    show_equivalences: self.show_equivalences,
-                    metric_types: &self.metric_types,
-                    metric_categories: self.metric_categories.as_deref(),
-                    metric_names: self.metric_names.as_deref(),
-                };
-                accept(self.plan, &mut visitor)
-            }
-        }
-        Wrapper {
-            format_type,
-            plan: self.inner,
-            show_metrics: self.show_metrics,
-            show_statistics: self.show_statistics,
-            registry: self.registry.clone(),
-            show_schema: self.show_schema,
-            show_equivalences: self.show_equivalences,
-            metric_types: self.metric_types.clone(),
-            metric_categories: self.metric_categories.clone(),
-            metric_names: self.metric_names.clone(),
-        }
+        let this = self.clone();
+        fmt::from_fn(move |f| {
+            let mut visitor = IndentVisitor {
+                t: format_type,
+                f,
+                indent: 0,
+                show_metrics: this.show_metrics,
+                show_statistics: this.show_statistics,
+                registry: this.registry.clone(),
+                show_schema: this.show_schema,
+                show_equivalences: this.show_equivalences,
+                metric_types: &this.metric_types,
+                metric_categories: this.metric_categories.as_deref(),
+                metric_names: this.metric_names.as_deref(),
+            };
+            accept(this.inner, &mut visitor)
+        })
     }
 
     /// Returns a `format`able structure that produces graphviz format for execution plan, which can
@@ -344,76 +318,45 @@ impl<'a> DisplayableExecutionPlan<'a> {
     // }
     /// ```
     pub fn graphviz(&self) -> impl fmt::Display + 'a {
-        struct Wrapper<'a> {
-            plan: &'a dyn ExecutionPlan,
-            show_metrics: ShowMetrics,
-            show_statistics: bool,
-            registry: StatisticsRegistry,
-            metric_types: Vec<MetricType>,
-            metric_categories: Option<Vec<MetricCategory>>,
-            metric_names: Option<Vec<String>>,
-        }
-        impl fmt::Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let t = DisplayFormatType::Default;
+        let this = self.clone();
+        fmt::from_fn(move |f| {
+            let t = DisplayFormatType::Default;
 
-                let mut visitor = GraphvizVisitor {
-                    f,
-                    t,
-                    show_metrics: self.show_metrics,
-                    show_statistics: self.show_statistics,
-                    registry: self.registry.clone(),
-                    metric_types: &self.metric_types,
-                    metric_categories: self.metric_categories.as_deref(),
-                    metric_names: self.metric_names.as_deref(),
-                    graphviz_builder: GraphvizBuilder::default(),
-                    parents: Vec::new(),
-                };
+            let mut visitor = GraphvizVisitor {
+                f,
+                t,
+                show_metrics: this.show_metrics,
+                show_statistics: this.show_statistics,
+                registry: this.registry.clone(),
+                metric_types: &this.metric_types,
+                metric_categories: this.metric_categories.as_deref(),
+                metric_names: this.metric_names.as_deref(),
+                graphviz_builder: GraphvizBuilder::default(),
+                parents: Vec::new(),
+            };
 
-                visitor.start_graph()?;
+            visitor.start_graph()?;
 
-                accept(self.plan, &mut visitor)?;
+            accept(this.inner, &mut visitor)?;
 
-                visitor.end_graph()?;
-                Ok(())
-            }
-        }
-
-        Wrapper {
-            plan: self.inner,
-            show_metrics: self.show_metrics,
-            show_statistics: self.show_statistics,
-            registry: self.registry.clone(),
-            metric_types: self.metric_types.clone(),
-            metric_categories: self.metric_categories.clone(),
-            metric_names: self.metric_names.clone(),
-        }
+            visitor.end_graph()?;
+            Ok(())
+        })
     }
 
     /// Formats the plan using a ASCII art like tree
     ///
     /// See [`DisplayFormatType::TreeRender`] for more details.
     pub fn tree_render(&self) -> impl fmt::Display + 'a {
-        struct Wrapper<'a> {
-            plan: &'a dyn ExecutionPlan,
-            maximum_render_width: usize,
-            show_equivalences: bool,
-        }
-        impl fmt::Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let mut visitor = TreeRenderVisitor {
-                    f,
-                    maximum_render_width: self.maximum_render_width,
-                    show_equivalences: self.show_equivalences,
-                };
-                visitor.visit(self.plan)
-            }
-        }
-        Wrapper {
-            plan: self.inner,
-            maximum_render_width: self.tree_maximum_render_width,
-            show_equivalences: self.show_equivalences,
-        }
+        let this = self.clone();
+        fmt::from_fn(move |f| {
+            let mut visitor = TreeRenderVisitor {
+                f,
+                maximum_render_width: this.tree_maximum_render_width,
+                show_equivalences: this.show_equivalences,
+            };
+            visitor.visit(this.inner)
+        })
     }
 
     /// Returns a `format`able structure that produces PostgreSQL-style JSON
@@ -431,104 +374,59 @@ impl<'a> DisplayableExecutionPlan<'a> {
     /// When a summary has been set via [`Self::set_summary`], `"Total Rows"`
     /// and `"Duration"` fields are attached at the root.
     pub fn pgjson(&self, verbose: bool) -> impl fmt::Display + 'a {
-        struct Wrapper<'a> {
-            plan: &'a dyn ExecutionPlan,
-            verbose: bool,
-            show_metrics: ShowMetrics,
-            show_schema: bool,
-            metric_types: Vec<MetricType>,
-            metric_categories: Option<Vec<MetricCategory>>,
-            metric_names: Option<Vec<String>>,
-            summary: Option<AnalyzeSummary>,
-        }
-        impl fmt::Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let mut visitor = PgJsonExecutionPlanVisitor {
-                    verbose: self.verbose,
-                    show_metrics: self.show_metrics,
-                    show_schema: self.show_schema,
-                    metric_types: &self.metric_types,
-                    metric_categories: self.metric_categories.as_deref(),
-                    metric_names: self.metric_names.as_deref(),
-                    objects: HashMap::new(),
-                    parent_ids: Vec::new(),
-                    next_id: 0,
-                    root: None,
-                };
-                accept(self.plan, &mut visitor).map_err(|_| fmt::Error)?;
-                let root = visitor.root.ok_or(fmt::Error)?;
-                let doc = [PgJsonRoot {
-                    plan: root,
-                    total_rows: self.summary.and_then(|s| s.total_rows),
-                    duration: self
-                        .summary
-                        .and_then(|s| s.duration)
-                        .map(|d| format!("{d:?}")),
-                }];
-                write!(
-                    f,
-                    "{}",
-                    serde_json::to_string_pretty(&doc).map_err(|_| fmt::Error)?
-                )
-            }
-        }
-
-        Wrapper {
-            plan: self.inner,
-            verbose,
-            show_metrics: self.show_metrics,
-            show_schema: self.show_schema,
-            metric_types: self.metric_types.clone(),
-            metric_categories: self.metric_categories.clone(),
-            metric_names: self.metric_names.clone(),
-            summary: self.summary,
-        }
+        let this = self.clone();
+        fmt::from_fn(move |f| {
+            let mut visitor = PgJsonExecutionPlanVisitor {
+                verbose,
+                show_metrics: this.show_metrics,
+                show_schema: this.show_schema,
+                metric_types: &this.metric_types,
+                metric_categories: this.metric_categories.as_deref(),
+                metric_names: this.metric_names.as_deref(),
+                objects: HashMap::new(),
+                parent_ids: Vec::new(),
+                next_id: 0,
+                root: None,
+            };
+            accept(this.inner, &mut visitor).map_err(|_| fmt::Error)?;
+            let root = visitor.root.ok_or(fmt::Error)?;
+            let doc = [PgJsonRoot {
+                plan: root,
+                total_rows: this.summary.and_then(|s| s.total_rows),
+                duration: this
+                    .summary
+                    .and_then(|s| s.duration)
+                    .map(|d| format!("{d:?}")),
+            }];
+            write!(
+                f,
+                "{}",
+                serde_json::to_string_pretty(&doc).map_err(|_| fmt::Error)?
+            )
+        })
     }
 
     /// Return a single-line summary of the root of the plan
     /// Example: `ProjectionExec: expr=[a@0 as a]`.
     pub fn one_line(&self) -> impl fmt::Display + 'a {
-        struct Wrapper<'a> {
-            plan: &'a dyn ExecutionPlan,
-            show_metrics: ShowMetrics,
-            show_statistics: bool,
-            registry: StatisticsRegistry,
-            show_schema: bool,
-            metric_types: Vec<MetricType>,
-            metric_categories: Option<Vec<MetricCategory>>,
-            metric_names: Option<Vec<String>>,
-        }
-
-        impl fmt::Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let mut visitor = IndentVisitor {
-                    f,
-                    t: DisplayFormatType::Default,
-                    indent: 0,
-                    show_metrics: self.show_metrics,
-                    show_statistics: self.show_statistics,
-                    registry: self.registry.clone(),
-                    show_schema: self.show_schema,
-                    show_equivalences: false,
-                    metric_types: &self.metric_types,
-                    metric_categories: self.metric_categories.as_deref(),
-                    metric_names: self.metric_names.as_deref(),
-                };
-                visitor.pre_visit(self.plan)?;
-                Ok(())
-            }
-        }
-
-        Wrapper {
-            plan: self.inner,
-            show_metrics: self.show_metrics,
-            show_statistics: self.show_statistics,
-            registry: self.registry.clone(),
-            show_schema: self.show_schema,
-            metric_types: self.metric_types.clone(),
-            metric_categories: self.metric_categories.clone(),
-            metric_names: self.metric_names.clone(),
-        }
+        let this = self.clone();
+        fmt::from_fn(move |f| {
+            let mut visitor = IndentVisitor {
+                f,
+                t: DisplayFormatType::Default,
+                indent: 0,
+                show_metrics: this.show_metrics,
+                show_statistics: this.show_statistics,
+                registry: this.registry.clone(),
+                show_schema: this.show_schema,
+                show_equivalences: false,
+                metric_types: &this.metric_types,
+                metric_categories: this.metric_categories.as_deref(),
+                metric_names: this.metric_names.as_deref(),
+            };
+            visitor.pre_visit(this.inner)?;
+            Ok(())
+        })
     }
 }
 
@@ -708,15 +606,7 @@ impl ExecutionPlanVisitor for GraphvizVisitor<'_, '_> {
     fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> Result<bool, Self::Error> {
         let id = self.graphviz_builder.next_id();
 
-        struct Wrapper<'a>(&'a dyn ExecutionPlan, DisplayFormatType);
-
-        impl fmt::Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-                self.0.fmt_as(self.1, f)
-            }
-        }
-
-        let label = { format!("{}", Wrapper(plan, self.t)) };
+        let label = fmt::from_fn(|f| plan.fmt_as(self.t, f)).to_string();
 
         let metrics = match self.show_metrics {
             ShowMetrics::None => "".to_string(),
@@ -1044,9 +934,6 @@ impl ExecutionPlanVisitor for PgJsonExecutionPlanVisitor<'_> {
 /// The rendered output looks like this:
 /// ```text
 /// ┌───────────────────────────┐
-/// │    CoalesceBatchesExec    │
-/// └─────────────┬─────────────┘
-/// ┌─────────────┴─────────────┐
 /// │        HashJoinExec       ├──────────────┐
 /// └─────────────┬─────────────┘              │
 /// ┌─────────────┴─────────────┐┌─────────────┴─────────────┐
