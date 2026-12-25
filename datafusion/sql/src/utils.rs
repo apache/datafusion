@@ -237,25 +237,36 @@ pub(crate) fn resolve_positions_to_exprs(
     expr: Expr,
     select_exprs: &[Expr],
 ) -> Result<Expr> {
-    match expr {
-        // sql_expr_to_logical_expr maps number to i64
-        // https://github.com/apache/datafusion/blob/8d175c759e17190980f270b5894348dc4cff9bbf/datafusion/src/sql/planner.rs#L882-L887
-        Expr::Literal(ScalarValue::Int64(Some(position)), _)
-            if position > 0_i64 && position <= select_exprs.len() as i64 =>
-        {
-            let index = (position - 1) as usize;
-            let select_expr = &select_exprs[index];
-            Ok(match select_expr {
-                Expr::Alias(Alias { expr, .. }) => *expr.clone(),
-                _ => select_expr.clone(),
-            })
-        }
-        Expr::Literal(ScalarValue::Int64(Some(position)), _) => plan_err!(
+    // Integer literal widths depend on the dialect. Keep the original expression
+    // for non-integer and NULL literals, which are not ordinal references.
+    let position = match &expr {
+        Expr::Literal(ScalarValue::Int8(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::Int16(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::Int32(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::Int64(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::UInt8(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::UInt16(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::UInt32(Some(n)), _) => Some(i128::from(*n)),
+        Expr::Literal(ScalarValue::UInt64(Some(n)), _) => Some(i128::from(*n)),
+        _ => None,
+    };
+    let Some(position) = position else {
+        return Ok(expr);
+    };
+    if let Some(select_expr) = usize::try_from(position - 1)
+        .ok()
+        .and_then(|index| select_exprs.get(index))
+    {
+        Ok(match select_expr {
+            Expr::Alias(Alias { expr, .. }) => *expr.clone(),
+            _ => select_expr.clone(),
+        })
+    } else {
+        plan_err!(
             "Cannot find column with position {} in SELECT clause. Valid columns: 1 to {}",
             position,
             select_exprs.len()
-        ),
-        _ => Ok(expr),
+        )
     }
 }
 
@@ -1180,6 +1191,25 @@ mod tests {
         // Assert 1 resolved as first column in select list
         let resolved = resolve_positions_to_exprs(lit(1i64), &select_exprs)?;
         assert_eq!(resolved, col("c1"));
+
+        // Dialects may parse small integer literals using a narrower width.
+        for position in [
+            lit(1i8),
+            lit(1i16),
+            lit(1i32),
+            lit(1i64),
+            lit(1u8),
+            lit(1u16),
+            lit(1u32),
+            lit(1u64),
+        ] {
+            assert_eq!(
+                resolve_positions_to_exprs(position, &select_exprs)?,
+                col("c1")
+            );
+        }
+        assert!(resolve_positions_to_exprs(lit(u64::MAX), &select_exprs).is_err());
+        assert!(resolve_positions_to_exprs(lit(0i32), &select_exprs).is_err());
 
         // Assert error if index out of select clause bounds
         let resolved = resolve_positions_to_exprs(lit(-1i64), &select_exprs);

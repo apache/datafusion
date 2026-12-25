@@ -25,6 +25,8 @@ pub mod functions;
 pub mod other;
 
 pub use datafusion_expr_common::type_coercion::binary;
+#[doc(hidden)]
+pub use datafusion_expr_common::type_coercion::numeric;
 
 use arrow::datatypes::DataType;
 /// Determine whether the given data type `dt` represents signed numeric values.
