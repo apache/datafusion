@@ -215,6 +215,26 @@ impl RuntimeEnv {
     /// Retrieves a `ObjectStore` instance for a url by consulting the
     /// registry. See [`ObjectStoreRegistry::get_store`] for more
     /// details.
+    ///
+    /// `url` is typically an [`ObjectStoreUrl`] or a `ListingTableUrl`. A plain
+    /// [`Url`] can not be passed directly because it does not implement
+    /// `AsRef<Url>`.
+    ///
+    /// # Example: Look up a registered object store with an [`ObjectStoreUrl`]
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion_execution::object_store::ObjectStoreUrl;
+    /// # use datafusion_execution::runtime_env::RuntimeEnv;
+    /// # use object_store::memory::InMemory;
+    /// # let runtime_env = RuntimeEnv::default();
+    /// let url = ObjectStoreUrl::parse("s3://my_bucket").unwrap();
+    /// // use an in-memory store in place of a real S3 client
+    /// runtime_env.register_object_store(url.as_ref(), Arc::new(InMemory::new()));
+    /// // retrieve the store registered for `s3://my_bucket`
+    /// let store = runtime_env.object_store(&url).unwrap();
+    /// ```
+    ///
+    /// [`ObjectStoreUrl`]: crate::object_store::ObjectStoreUrl
     pub fn object_store(&self, url: impl AsRef<Url>) -> Result<Arc<dyn ObjectStore>> {
         self.object_store_registry.get_store(url.as_ref())
     }
