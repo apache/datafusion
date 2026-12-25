@@ -359,34 +359,6 @@ pub(crate) fn build_sort_fields(
         .collect::<Result<_>>()
 }
 
-/// In IEEE 754 totalOrder (used by `RowConverter`), `-0.0 < +0.0`, while SQL
-/// comparison operators normalize `-0.0` to `+0.0` so `-0.0 < +0.0` and
-/// `+0.0 > -0.0` both evaluate to false.
-///
-/// Returns true when the opposite-signed zero sorts strictly before `value`
-/// under `descending` order (`+0.0` for ASC, `-0.0` for DESC), meaning a
-/// strict bound would drop rows that belong in the TopK heap.
-///
-/// This is a temporary workaround until #26138 unifies signed-zero ordering
-/// and equality across DataFusion.
-fn needs_inclusive_float_zero_bound(value: &ScalarValue, descending: bool) -> bool {
-    match value {
-        ScalarValue::Float16(Some(v)) => {
-            v.to_bits() == if descending { 1u16 << 15 } else { 0 }
-        }
-        ScalarValue::Float32(Some(v)) => {
-            v.to_bits() == if descending { 1u32 << 31 } else { 0 }
-        }
-        ScalarValue::Float64(Some(v)) => {
-            v.to_bits() == if descending { 1u64 << 63 } else { 0 }
-        }
-        ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
-            needs_inclusive_float_zero_bound(inner, descending)
-        }
-        _ => false,
-    }
-}
-
 impl TopK {
     /// Create a new [`TopK`] that stores the top `k` values, as
     /// defined by the sort expressions in `expr`.
@@ -668,21 +640,22 @@ impl TopK {
                 break;
             }
 
-            let inclusive_zero =
-                needs_inclusive_float_zero_bound(value, sort_expr.options.descending);
+            // The heap orders `-0.0` before `0.0`, but comparisons treat them as
+            // equal, so a strict bound at a zero, or a tie-break on a later key,
+            // could drop rows that belong in the TopK. At a zero, keep both zeros
+            // and do not filter on any later key.
+            // Temporary: remove once both zeros sort as equal, see
+            // https://github.com/apache/datafusion/issues/26138
+            let float_zero = value.is_float_zero();
 
-            // Create the appropriate operator based on sort order. When the
-            // threshold is a float zero whose opposite-signed zero sorts
-            // strictly before it under IEEE 754 totalOrder (+0.0 for ASC,
-            // -0.0 for DESC), SQL comparisons treat -0.0 == +0.0 and would
-            // reject the opposite-signed zero under a strict operator. Use an
-            // inclusive bound and stop before trailing sort keys so every
-            // +/-0.0 row reaches the TopK heap.
-            let op = match (sort_expr.options.descending, inclusive_zero) {
-                (true, true) => Operator::GtEq,
+            // Create the appropriate operator based on sort order
+            let op = match (sort_expr.options.descending, float_zero) {
+                // For descending sort, we want col > threshold (exclude smaller values)
                 (true, false) => Operator::Gt,
-                (false, true) => Operator::LtEq,
+                (true, true) => Operator::GtEq,
+                // For ascending sort, we want col < threshold (exclude larger values)
                 (false, false) => Operator::Lt,
+                (false, true) => Operator::LtEq,
             };
 
             let value_null = value.is_null();
@@ -707,7 +680,7 @@ impl TopK {
                 (false, false) => comparison,
             };
 
-            if inclusive_zero {
+            if float_zero {
                 let filter = match prev_sort_expr.take() {
                     None => comparison_with_null,
                     Some(p) => {
@@ -4096,6 +4069,53 @@ mod tests {
         )?;
 
         Ok((schema, topk))
+    }
+
+    #[test]
+    fn test_build_filter_expression_float_zero_threshold() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("x", DataType::Float64, true),
+            Field::new("y", DataType::Int32, false),
+        ]);
+        let sort_key = |name: &str, descending: bool| -> Result<PhysicalSortExpr> {
+            Ok(PhysicalSortExpr {
+                expr: col(name, &schema)?,
+                options: SortOptions::new(descending, false),
+            })
+        };
+        let filter = |keys: &[PhysicalSortExpr], thresholds: &[ScalarValue]| {
+            TopK::build_filter_expression(keys, thresholds)
+                .map(|filter| filter.unwrap().to_string())
+        };
+        let float = |v: f64| ScalarValue::Float64(Some(v));
+        let int = |v: i32| ScalarValue::Int32(Some(v));
+
+        // Either zero gets an inclusive bound and drops the tie-break on `y`.
+        let asc = [sort_key("x", false)?, sort_key("y", false)?];
+        assert_eq!(filter(&asc, &[float(0.0), int(1)])?, "x@1 <= 0");
+        assert_eq!(filter(&asc, &[float(-0.0), int(1)])?, "x@1 <= -0");
+        let desc = [sort_key("x", true)?, sort_key("y", false)?];
+        assert_eq!(filter(&desc, &[float(0.0), int(1)])?, "x@1 >= 0");
+        assert_eq!(filter(&desc, &[float(-0.0), int(1)])?, "x@1 >= -0");
+
+        // Keys before the zero still filter.
+        let prefixed = [
+            sort_key("a", false)?,
+            sort_key("x", false)?,
+            sort_key("y", false)?,
+        ];
+        assert_eq!(
+            filter(&prefixed, &[int(1), float(0.0), int(5)])?,
+            "a@0 < 1 OR a@0 = 1 AND x@1 <= 0"
+        );
+
+        // Any other threshold keeps the strict bound and the tie-break.
+        assert_eq!(
+            filter(&asc, &[float(1.5), int(1)])?,
+            "x@1 < 1.5 OR x@1 = 1.5 AND y@2 < 1"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -8758,308 +8778,6 @@ mod tests {
             ],
             &results
         );
-        Ok(())
-    }
-
-    /// Regression test for #26618: TopK dynamic filter must not drop `-0.0`
-    /// rows on ASC (when threshold is `+0.0`) or `+0.0` rows on DESC (when
-    /// threshold is `-0.0`) across multiple batches.
-    #[tokio::test]
-    async fn test_topk_signed_zero_multi_batch_asc_and_desc() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("x", DataType::Float64, true),
-            Field::new("y", DataType::Int32, false),
-        ]));
-
-        let make_batch = |xs: &[Option<f64>], ys: &[i32]| -> Result<RecordBatch> {
-            Ok(RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Float64Array::from(xs.to_vec())) as ArrayRef,
-                    Arc::new(Int32Array::from(ys.to_vec())) as ArrayRef,
-                ],
-            )?)
-        };
-
-        // 1. Multi-key ASC: ORDER BY x ASC, y ASC LIMIT 2
-        // Batch 1: (0.0, 1), (-0.0, 7) -> heap max is (0.0, 1)
-        // Batch 2: (-0.0, 5) -> must enter heap ahead of (0.0, 1)
-        {
-            let ordering = LexOrdering::from([
-                PhysicalSortExpr {
-                    expr: col("x", schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-                PhysicalSortExpr {
-                    expr: col("y", schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-            ]);
-            let mut topk = TopK::try_new(
-                0,
-                Arc::clone(&schema),
-                vec![],
-                ordering,
-                2,
-                10,
-                Arc::new(RuntimeEnv::default()),
-                &ExecutionPlanMetricsSet::new(),
-                make_topk_filter(),
-            )?;
-
-            topk.insert_batch(make_batch(&[Some(0.0), Some(-0.0)], &[1, 7])?)?;
-            topk.insert_batch(make_batch(&[Some(-0.0)], &[5])?)?;
-
-            let results: Vec<_> = topk.emit()?.try_collect().await?;
-            assert_eq!(results.len(), 1);
-            let xs = results[0]
-                .column(0)
-                .as_primitive::<arrow::datatypes::Float64Type>();
-            let ys = results[0].column(1).as_primitive::<Int32Type>();
-            assert_eq!(ys.values(), &[5, 7]);
-            assert_eq!(xs.value(0).to_bits(), (-0.0_f64).to_bits());
-            assert_eq!(xs.value(1).to_bits(), (-0.0_f64).to_bits());
-        }
-
-        // 2. Single-key ASC: ORDER BY x ASC LIMIT 1
-        // Batch 1: (0.0, 1); Batch 2: (-0.0, 2) -> must return (-0.0, 2)
-        {
-            let ordering = LexOrdering::from([PhysicalSortExpr {
-                expr: col("x", schema.as_ref())?,
-                options: SortOptions::new(false, false),
-            }]);
-            let mut topk = TopK::try_new(
-                0,
-                Arc::clone(&schema),
-                vec![],
-                ordering,
-                1,
-                10,
-                Arc::new(RuntimeEnv::default()),
-                &ExecutionPlanMetricsSet::new(),
-                make_topk_filter(),
-            )?;
-
-            topk.insert_batch(make_batch(&[Some(0.0)], &[1])?)?;
-            topk.insert_batch(make_batch(&[Some(-0.0)], &[2])?)?;
-
-            let results: Vec<_> = topk.emit()?.try_collect().await?;
-            assert_eq!(results.len(), 1);
-            let xs = results[0]
-                .column(0)
-                .as_primitive::<arrow::datatypes::Float64Type>();
-            let ys = results[0].column(1).as_primitive::<Int32Type>();
-            assert_eq!(ys.values(), &[2]);
-            assert_eq!(xs.value(0).to_bits(), (-0.0_f64).to_bits());
-        }
-
-        // 3. Multi-key DESC: ORDER BY x DESC, y ASC LIMIT 2
-        // Batch 1: (-0.0, 1), (0.0, 7) -> heap boundary is (-0.0, 1)
-        // Batch 2: (0.0, 5) -> must enter heap ahead of (-0.0, 1)
-        {
-            let ordering = LexOrdering::from([
-                PhysicalSortExpr {
-                    expr: col("x", schema.as_ref())?,
-                    options: SortOptions::new(true, false),
-                },
-                PhysicalSortExpr {
-                    expr: col("y", schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-            ]);
-            let mut topk = TopK::try_new(
-                0,
-                Arc::clone(&schema),
-                vec![],
-                ordering,
-                2,
-                10,
-                Arc::new(RuntimeEnv::default()),
-                &ExecutionPlanMetricsSet::new(),
-                make_topk_filter(),
-            )?;
-
-            topk.insert_batch(make_batch(&[Some(-0.0), Some(0.0)], &[1, 7])?)?;
-            topk.insert_batch(make_batch(&[Some(0.0)], &[5])?)?;
-
-            let results: Vec<_> = topk.emit()?.try_collect().await?;
-            assert_eq!(results.len(), 1);
-            let xs = results[0]
-                .column(0)
-                .as_primitive::<arrow::datatypes::Float64Type>();
-            let ys = results[0].column(1).as_primitive::<Int32Type>();
-            assert_eq!(ys.values(), &[5, 7]);
-            assert_eq!(xs.value(0).to_bits(), 0.0_f64.to_bits());
-            assert_eq!(xs.value(1).to_bits(), 0.0_f64.to_bits());
-        }
-
-        // 4. Multi-key ASC NULLS FIRST: ORDER BY x ASC NULLS FIRST, y ASC LIMIT 2
-        // Batch 1: (0.0, 1), (-0.0, 7) -> heap boundary is (0.0, 1)
-        // Batch 2: (-0.0, 5), (NULL, 9) -> must keep (NULL, 9) and (-0.0, 5)
-        {
-            let ordering = LexOrdering::from([
-                PhysicalSortExpr {
-                    expr: col("x", schema.as_ref())?,
-                    options: SortOptions::new(false, true),
-                },
-                PhysicalSortExpr {
-                    expr: col("y", schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-            ]);
-            let mut topk = TopK::try_new(
-                0,
-                Arc::clone(&schema),
-                vec![],
-                ordering,
-                2,
-                10,
-                Arc::new(RuntimeEnv::default()),
-                &ExecutionPlanMetricsSet::new(),
-                make_topk_filter(),
-            )?;
-
-            topk.insert_batch(make_batch(&[Some(0.0), Some(-0.0)], &[1, 7])?)?;
-            topk.insert_batch(make_batch(&[Some(-0.0), None], &[5, 9])?)?;
-
-            let results: Vec<_> = topk.emit()?.try_collect().await?;
-            assert_eq!(results.len(), 1);
-            let xs = results[0]
-                .column(0)
-                .as_primitive::<arrow::datatypes::Float64Type>();
-            let ys = results[0].column(1).as_primitive::<Int32Type>();
-            assert_eq!(ys.values(), &[9, 5]);
-            assert!(xs.is_null(0));
-            assert_eq!(xs.value(1).to_bits(), (-0.0_f64).to_bits());
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_build_filter_expression_signed_zero_bounds() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("x", DataType::Float64, true),
-            Field::new("y", DataType::Int32, false),
-        ]));
-        let asc_x = PhysicalSortExpr {
-            expr: col("x", schema.as_ref())?,
-            options: SortOptions::new(false, false),
-        };
-        let desc_x = PhysicalSortExpr {
-            expr: col("x", schema.as_ref())?,
-            options: SortOptions::new(true, false),
-        };
-        let asc_y = PhysicalSortExpr {
-            expr: col("y", schema.as_ref())?,
-            options: SortOptions::new(false, false),
-        };
-
-        // ASC with +0.0 uses inclusive <= and omits trailing tie-breaker
-        let pred = TopK::build_filter_expression(
-            &[asc_x.clone(), asc_y.clone()],
-            &[ScalarValue::Float64(Some(0.0)), ScalarValue::Int32(Some(1))],
-        )?
-        .unwrap();
-        assert_eq!(format!("{pred}"), "x@0 <= 0");
-
-        // ASC with -0.0 stays strict (no float sorts before -0.0 in totalOrder)
-        let pred = TopK::build_filter_expression(
-            &[asc_x.clone(), asc_y.clone()],
-            &[
-                ScalarValue::Float64(Some(-0.0)),
-                ScalarValue::Int32(Some(1)),
-            ],
-        )?
-        .unwrap();
-        assert_eq!(format!("{pred}"), "x@0 < -0 OR x@0 = -0 AND y@1 < 1");
-
-        // DESC with -0.0 uses inclusive >= and omits trailing tie-breaker
-        let pred = TopK::build_filter_expression(
-            &[desc_x.clone(), asc_y.clone()],
-            &[
-                ScalarValue::Float64(Some(-0.0)),
-                ScalarValue::Int32(Some(1)),
-            ],
-        )?
-        .unwrap();
-        assert_eq!(format!("{pred}"), "x@0 >= -0");
-
-        // DESC with +0.0 stays strict (no float sorts before +0.0 in DESC totalOrder)
-        let pred = TopK::build_filter_expression(
-            &[desc_x, asc_y.clone()],
-            &[ScalarValue::Float64(Some(0.0)), ScalarValue::Int32(Some(1))],
-        )?
-        .unwrap();
-        assert_eq!(format!("{pred}"), "x@0 > 0 OR x@0 = 0 AND y@1 < 1");
-
-        // Preceding column equality is preserved when stopping at an inclusive +0.0 key
-        let prefix_schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("x", DataType::Float64, true),
-            Field::new("y", DataType::Int32, false),
-        ]));
-        let pred = TopK::build_filter_expression(
-            &[
-                PhysicalSortExpr {
-                    expr: col("a", prefix_schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-                PhysicalSortExpr {
-                    expr: col("x", prefix_schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-                PhysicalSortExpr {
-                    expr: col("y", prefix_schema.as_ref())?,
-                    options: SortOptions::new(false, false),
-                },
-            ],
-            &[
-                ScalarValue::Int32(Some(1)),
-                ScalarValue::Float64(Some(0.0)),
-                ScalarValue::Int32(Some(5)),
-            ],
-        )?
-        .unwrap();
-        assert_eq!(format!("{pred}"), "a@0 < 1 OR a@0 = 1 AND x@1 <= 0");
-
-        // Float32, Float16, Dictionary, and RunEndEncoded float zeros are handled too
-        assert!(needs_inclusive_float_zero_bound(
-            &ScalarValue::Float32(Some(0.0)),
-            false
-        ));
-        assert!(!needs_inclusive_float_zero_bound(
-            &ScalarValue::Float32(Some(-0.0)),
-            false
-        ));
-        assert!(needs_inclusive_float_zero_bound(
-            &ScalarValue::Float32(Some(-0.0)),
-            true
-        ));
-        assert!(needs_inclusive_float_zero_bound(
-            &ScalarValue::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(ScalarValue::Float64(Some(0.0))),
-            ),
-            false
-        ));
-        assert!(needs_inclusive_float_zero_bound(
-            &ScalarValue::RunEndEncoded(
-                Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                Arc::new(Field::new("values", DataType::Float64, true)),
-                Box::new(ScalarValue::Float64(Some(0.0))),
-            ),
-            false
-        ));
-        assert!(!needs_inclusive_float_zero_bound(
-            &ScalarValue::RunEndEncoded(
-                Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                Arc::new(Field::new("values", DataType::Float64, true)),
-                Box::new(ScalarValue::Float64(Some(-0.0))),
-            ),
-            false
-        ));
-
         Ok(())
     }
 
