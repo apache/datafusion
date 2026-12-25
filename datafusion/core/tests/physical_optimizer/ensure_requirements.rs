@@ -1791,8 +1791,10 @@ fn test_keep_sort_above_local_limit() -> Result<()> {
     Ok(())
 }
 
-/// Sorts a sort-merge join of two `(a, b)` inputs on `a = a` that emits only
-/// `projection`.
+/// A sort above `left JOIN right ON left.a = right.a`, where both inputs have
+/// columns `(a, b)` and the sort-merge join outputs only `projection`, given as
+/// indexes into `[left.a, left.b, right.a, right.b]` (for a semi join, into the
+/// columns of the side it keeps).
 fn sort_over_projected_sort_merge_join(
     join_type: JoinType,
     projection: Vec<usize>,
