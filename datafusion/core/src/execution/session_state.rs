@@ -161,6 +161,7 @@ struct SessionStateInner {
     sql_dialect: Option<Arc<dyn SqlParserDialect + Send + Sync>>,
     /// Responsible for optimizing a logical plan
     optimizer: Optimizer,
+    default_optimizer: bool,
     /// Responsible for optimizing a physical execution plan
     physical_optimizers: PhysicalOptimizer,
     /// Responsible for planning `LogicalPlan`s, and `ExecutionPlan`
@@ -504,15 +505,16 @@ impl SessionState {
         &mut self,
         optimizer_rule: Arc<dyn OptimizerRule + Send + Sync>,
     ) {
-        Arc::make_mut(&mut self.inner)
-            .optimizer
-            .rules
-            .push(optimizer_rule);
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.default_optimizer = false;
+        inner.optimizer.rules.push(optimizer_rule);
     }
 
     /// Removes an optimizer rule by name, returning `true` if it existed.
     pub(crate) fn remove_optimizer_rule(&mut self, name: &str) -> bool {
-        let optimizer = &mut Arc::make_mut(&mut self.inner).optimizer;
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.default_optimizer = false;
+        let optimizer = &mut inner.optimizer;
         let original_len = optimizer.rules.len();
         optimizer.rules.retain(|r| r.name() != name);
         optimizer.rules.len() < original_len
@@ -927,7 +929,19 @@ impl SessionState {
         &self,
         logical_plan: &LogicalPlan,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let logical_plan = self.optimize(logical_plan)?;
+        let logical_plan = if self.inner.default_optimizer
+            && matches!(logical_plan, LogicalPlan::Union(_))
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let analyzed = self.inner.analyzer.execute_and_check(
+                logical_plan.clone(),
+                &self.options(),
+                |_, _| {},
+            )?;
+            Box::pin(super::parallel_union::optimize(analyzed, self)).await?
+        } else {
+            self.optimize(logical_plan)?
+        };
         self.inner
             .query_planner
             .create_physical_plan(&logical_plan, self)
@@ -1879,6 +1893,7 @@ impl SessionStateBuilder {
             type_planner,
             #[cfg(feature = "sql")]
             sql_dialect,
+            default_optimizer: optimizer.is_none() && optimizer_rules.is_none(),
             optimizer: optimizer.unwrap_or_default(),
             physical_optimizers: physical_optimizers.unwrap_or_default(),
             query_planner: query_planner
