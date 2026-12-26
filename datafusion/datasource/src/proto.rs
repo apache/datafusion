@@ -70,26 +70,14 @@ impl TryFrom<&PartitionedFile> for protobuf::PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &PartitionedFile) -> Result<Self> {
-        if let Some(extension) = file.extensions.iter().next() {
-            return not_impl_err!(
-                "PartitionedFile '{}' has the extension {}, which can only be \
-                 serialized as part of a FileScanConfig",
-                file.path(),
-                extension.type_name()
-            );
-        }
-        if file.ordering.is_some() {
-            return not_impl_err!(
-                "PartitionedFile '{}' has an ordering, which can only be \
-                 serialized as part of a FileScanConfig",
-                file.path()
-            );
-        }
-        encode_without_context(file)
+        encode_partitioned_file(file, None)
     }
 }
 
-fn encode_without_context(file: &PartitionedFile) -> Result<protobuf::PartitionedFile> {
+fn encode_partitioned_file(
+    file: &PartitionedFile,
+    ctx: Option<&ExecutionPlanEncodeCtx<'_>>,
+) -> Result<protobuf::PartitionedFile> {
     let PartitionedFile {
         object_meta:
             ObjectMeta {
@@ -102,13 +90,38 @@ fn encode_without_context(file: &PartitionedFile) -> Result<protobuf::Partitione
         partition_values,
         range,
         statistics,
-        // The caller encodes these (they need an `ExecutionPlanEncodeCtx`).
-        extensions: _,
-        ordering: _,
+        extensions,
+        ordering,
         metadata_size_hint,
         table_reference: _,
         arrow_schema,
     } = file;
+
+    let extensions = match ctx {
+        Some(ctx) => encode_extensions(location, extensions, ctx)?,
+        None => {
+            if let Some(extension) = extensions.iter().next() {
+                return not_impl_err!(
+                    "PartitionedFile '{location}' has the extension {}, which can only \
+                     be serialized as part of a FileScanConfig",
+                    extension.type_name()
+                );
+            }
+            vec![]
+        }
+    };
+    let ordering = match (ordering, ctx) {
+        (Some(ordering), Some(ctx)) => {
+            optional_ordering_try_to_proto(Some(ordering), &ctx.expr_ctx())?
+        }
+        (Some(_), None) => {
+            return not_impl_err!(
+                "PartitionedFile '{location}' has an ordering, which can only be \
+                 serialized as part of a FileScanConfig"
+            );
+        }
+        (None, _) => vec![],
+    };
 
     let last_modified_ns = last_modified.timestamp_nanos_opt().ok_or_else(|| {
         DataFusionError::Plan(format!(
@@ -138,8 +151,8 @@ fn encode_without_context(file: &PartitionedFile) -> Result<protobuf::Partitione
                 })
             })
             .transpose()?,
-        extensions: vec![],
-        ordering: vec![],
+        extensions,
+        ordering,
     })
 }
 
@@ -147,25 +160,14 @@ impl TryFrom<&protobuf::PartitionedFile> for PartitionedFile {
     type Error = DataFusionError;
 
     fn try_from(file: &protobuf::PartitionedFile) -> Result<Self> {
-        if !file.extensions.is_empty() {
-            return not_impl_err!(
-                "PartitionedFile '{}' has extensions, which can only be deserialized as \
-                 part of a FileScanConfig",
-                file.path
-            );
-        }
-        if !file.ordering.is_empty() {
-            return not_impl_err!(
-                "PartitionedFile '{}' has an ordering, which can only be deserialized as \
-                 part of a FileScanConfig",
-                file.path
-            );
-        }
-        decode_without_context(file)
+        decode_partitioned_file(file, None)
     }
 }
 
-fn decode_without_context(file: &protobuf::PartitionedFile) -> Result<PartitionedFile> {
+fn decode_partitioned_file(
+    file: &protobuf::PartitionedFile,
+    ctx: Option<(&Schema, &ExecutionPlanDecodeCtx<'_>)>,
+) -> Result<PartitionedFile> {
     let protobuf::PartitionedFile {
         path,
         size,
@@ -175,10 +177,34 @@ fn decode_without_context(file: &protobuf::PartitionedFile) -> Result<Partitione
         statistics,
         arrow_schema,
         metadata_size_hint,
-        // The caller decodes these (they need an `ExecutionPlanDecodeCtx`).
-        extensions: _,
-        ordering: _,
+        extensions: proto_extensions,
+        ordering: proto_ordering,
     } = file;
+
+    let extensions = match ctx {
+        Some((_, ctx)) => decode_extensions(path, proto_extensions, ctx)?,
+        None => {
+            if !proto_extensions.is_empty() {
+                return not_impl_err!(
+                    "PartitionedFile '{path}' has extensions, which can only be \
+                     deserialized as part of a FileScanConfig"
+                );
+            }
+            FileExtensions::new()
+        }
+    };
+    let ordering = match (proto_ordering.is_empty(), ctx) {
+        (true, _) => None,
+        (false, Some((schema, ctx))) => {
+            optional_ordering_try_from_proto(proto_ordering, &ctx.expr_ctx(schema))?
+        }
+        (false, None) => {
+            return not_impl_err!(
+                "PartitionedFile '{path}' has an ordering, which can only be \
+                 deserialized as part of a FileScanConfig"
+            );
+        }
+    };
 
     Ok(PartitionedFile {
         object_meta: ObjectMeta {
@@ -202,8 +228,8 @@ fn decode_without_context(file: &protobuf::PartitionedFile) -> Result<Partitione
             .as_ref()
             .map(|proto_stats| proto_stats.try_into().map(Arc::new))
             .transpose()?,
-        ordering: None,
-        extensions: FileExtensions::new(),
+        ordering,
+        extensions,
         metadata_size_hint: metadata_size_hint
             .map(|hint| {
                 usize::try_from(hint).map_err(|_| {
@@ -227,10 +253,11 @@ fn decode_without_context(file: &protobuf::PartitionedFile) -> Result<Partitione
 }
 
 fn encode_extensions(
-    file: &PartitionedFile,
+    path: &Path,
+    extensions: &FileExtensions,
     ctx: &ExecutionPlanEncodeCtx<'_>,
 ) -> Result<Vec<protobuf::FileExtensionNode>> {
-    let mut extensions: Vec<_> = file.extensions.iter().collect();
+    let mut extensions: Vec<_> = extensions.iter().collect();
     // The map has no order, and the same plan must encode to the same bytes.
     extensions.sort_unstable_by_key(|extension| extension.type_name());
 
@@ -239,21 +266,32 @@ fn encode_extensions(
         .filter_map(|extension| extension.try_to_proto(ctx).transpose())
         .collect::<Result<_>>()
         .map_err(|e| {
-            e.context(format!(
-                "Cannot serialize the extensions of file '{}'",
-                file.path()
-            ))
+            e.context(format!("Cannot serialize the extensions of file '{path}'"))
         })
 }
 
-fn decode_extension(
-    node: &protobuf::FileExtensionNode,
+fn decode_extensions(
+    path: &str,
+    nodes: &[protobuf::FileExtensionNode],
     ctx: &ExecutionPlanDecodeCtx<'_>,
-) -> Result<Arc<dyn FileExtension>> {
-    ctx.decode_file_extension(node)?
-        .downcast::<Arc<dyn FileExtension>>()
-        .map(|extension| *extension)
-        .map_err(|_| internal_datafusion_err!("expected an Arc<dyn FileExtension>"))
+) -> Result<FileExtensions> {
+    let mut extensions = FileExtensions::new();
+    for node in nodes {
+        let extension = ctx
+            .decode_file_extension(node)?
+            .downcast::<Arc<dyn FileExtension>>()
+            .map(|extension| *extension)
+            .map_err(|_| {
+                internal_datafusion_err!("expected an Arc<dyn FileExtension>")
+            })?;
+        if let Some(previous) = extensions.insert_dyn(extension) {
+            return plan_err!(
+                "PartitionedFile '{path}' has the extension {} more than once",
+                previous.type_name()
+            );
+        }
+    }
+    Ok(extensions)
 }
 
 /// Encode a file group of a scan, with the extensions and orderings of its files.
@@ -261,19 +299,9 @@ pub(crate) fn encode_file_group(
     group: &FileGroup,
     ctx: &ExecutionPlanEncodeCtx<'_>,
 ) -> Result<protobuf::FileGroup> {
-    let expr_ctx = ctx.expr_ctx();
     let files = group
         .iter()
-        .map(|file| {
-            Ok(protobuf::PartitionedFile {
-                extensions: encode_extensions(file, ctx)?,
-                ordering: optional_ordering_try_to_proto(
-                    file.ordering.as_ref(),
-                    &expr_ctx,
-                )?,
-                ..encode_without_context(file)?
-            })
-        })
+        .map(|file| encode_partitioned_file(file, Some(ctx)))
         .collect::<Result<_>>()?;
     Ok(protobuf::FileGroup { files })
 }
@@ -284,26 +312,10 @@ pub(crate) fn decode_file_group(
     schema: &Schema,
     ctx: &ExecutionPlanDecodeCtx<'_>,
 ) -> Result<FileGroup> {
-    let expr_ctx = ctx.expr_ctx(schema);
     let files = group
         .files
         .iter()
-        .map(|file| {
-            let mut decoded = decode_without_context(file)?;
-            for node in &file.extensions {
-                let extension = decode_extension(node, ctx)?;
-                if let Some(previous) = decoded.extensions.insert_dyn(extension) {
-                    return plan_err!(
-                        "PartitionedFile '{}' has the extension {} more than once",
-                        file.path,
-                        previous.type_name()
-                    );
-                }
-            }
-            decoded.ordering =
-                optional_ordering_try_from_proto(&file.ordering, &expr_ctx)?;
-            Ok(decoded)
-        })
+        .map(|file| decode_partitioned_file(file, Some((schema, ctx))))
         .collect::<Result<_>>()?;
     Ok(FileGroup::new(files))
 }
