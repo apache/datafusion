@@ -1,0 +1,2668 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for `datafusion.optimizer.dependent_join_decorrelation` and the rule
+# `DecorrelateDependentJoins`.
+
+statement ok
+SET datafusion.catalog.information_schema = true;
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation after_existing
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'EXCLUSIVE';
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation exclusive
+
+statement error Invalid dependent join decorrelation mode: on\. Expected one of: off, after_existing, exclusive
+SET datafusion.optimizer.dependent_join_decorrelation = 'on';
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation off
+
+statement ok
+RESET datafusion.catalog.information_schema;
+
+statement ok
+CREATE TABLE t(a INT) AS VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE u(b INT) AS VALUES (1), (10);
+
+# With `after_existing`, the existing rules still decorrelate the subqueries
+# they handle.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+# With `exclusive`, the existing rules leave every subquery to
+# DecorrelateDependentJoins. A subquery that it declines stays in the plan.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+query I
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a LIMIT 1);
+----
+1
+
+query error Physical plan does not support logical expression Exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY u.b HAVING u.b > min(t.a));
+
+# The rule declines this subquery in the first optimizer pass, and
+# `push_down_filter` then moves the filter that holds it below the alias `o`.
+# In the second pass, the outer reference `o.a` names a column that the
+# filter's input doesn't have, so the rule declines again instead of leaving
+# the reference in the plan (#28407).
+query error Physical plan does not support logical expression Exists
+SELECT o.a FROM t AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.b = o.a GROUP BY u.b HAVING u.b > min(o.a));
+
+# DecorrelateDependentJoins removes a dependent join whose right input reads no
+# binding. Expected rows from DuckDB.
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+----
+1
+2
+NULL
+
+query I rowsort
+SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+----
+
+query I rowsort
+SELECT a FROM t WHERE a > 1 AND NOT EXISTS (SELECT 1 FROM u WHERE u.b > 50);
+----
+2
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT a FROM t WHERE a = 2);
+----
+1
+2
+NULL
+
+query TT
+EXPLAIN SELECT a FROM t WHERE a > 1 AND NOT EXISTS (SELECT 1 FROM u WHERE u.b > 50);
+----
+logical_plan
+01)LeftAnti Join:
+02)--Filter: t.a > Int32(1)
+03)----TableScan: t projection=[a]
+04)--SubqueryAlias: __dj_right_1
+05)----Projection:
+06)------Filter: u.b > Int32(50)
+07)--------TableScan: u projection=[b]
+physical_plan
+01)NestedLoopJoinExec: join_type=RightAnti
+02)--FilterExec: b@0 > 50, projection=[]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)----FilterExec: a@0 > 1
+06)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A correlated scalar subquery over an aggregate without GROUP BY. Expected
+# rows from DuckDB.
+query II rowsort
+SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+----
+1 1
+2 NULL
+NULL NULL
+
+query TT
+EXPLAIN SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+----
+logical_plan
+01)Projection: t.a, __dj_scalar_1 AS max(u.b)
+02)--MaterializedCte: name=__dj_domain_3
+03)----Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+04)------Projection: t.a AS __dj_binding_2
+05)--------TableScan: t projection=[a]
+06)----Projection: t.a, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+07)------Left Join: t.a = __dj_right_7.__dj_binding_2
+08)--------TableScan: t projection=[a]
+09)--------SubqueryAlias: __dj_right_7
+10)----------Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int32(NULL) ELSE __dj_grouped_5.max(u.b) END AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+11)------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+12)--------------SubqueryAlias: __dj_domain_scan_4
+13)----------------MaterializedCteScan: name=__dj_domain_3
+14)--------------SubqueryAlias: __dj_grouped_5
+15)----------------Projection: __dj_binding_2, max(u.b) AS max(u.b), Boolean(true) AS __dj_present_6
+16)------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(u.b)]]
+17)--------------------Inner Join: u.b = __dj_binding_2
+18)----------------------TableScan: u projection=[b]
+19)----------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[a@0 as a, __dj_scalar_1@1 as max(u.b)]
+02)--MaterializedCteExec: name=__dj_domain_3
+03)----AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+04)------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+05)--------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+06)----------ProjectionExec: expr=[a@0 as __dj_binding_2]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+08)----HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, a@0)], projection=[a@2, __dj_scalar_1@0], NullsEqual: true
+09)------CoalescePartitionsExec
+10)--------ProjectionExec: expr=[CASE WHEN __dj_present_6@0 IS NULL THEN NULL ELSE max(u.b)@1 END as __dj_scalar_1, __dj_binding_2@2 as __dj_binding_2]
+11)----------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_present_6@3, max(u.b)@2, __dj_binding_2@0], NullsEqual: true
+12)------------CoalescePartitionsExec
+13)--------------MaterializedCteScanExec: name=__dj_domain_3
+14)------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, max(u.b)@1 as max(u.b), true as __dj_present_6]
+15)--------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[max(u.b)]
+16)----------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+17)------------------AggregateExec: mode=Partial, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[max(u.b)]
+18)--------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+19)----------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, b@0)], projection=[b@1, __dj_binding_2@0]
+20)------------------------CoalescePartitionsExec
+21)--------------------------MaterializedCteScanExec: name=__dj_domain_3
+22)------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+23)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# correlated_count_with_having_on_outer_column in subquery_decorrelation.slt.
+# With `after_existing`, ScalarSubqueryToJoin raises an error for it before
+# DecorrelateDependentJoins runs. Expected rows from DuckDB.
+query III
+SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d) ORDER BY x.d, x.a;
+----
+1 1 1
+2 1 NULL
+1 9 NULL
+
+# A `LATERAL` join becomes a dependent join of kind inner. Expected rows
+# from DuckDB.
+query II
+SELECT a, s.b FROM t, LATERAL (SELECT b FROM u WHERE u.b = t.a) AS s;
+----
+1 1
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+# With `off`, DecorrelatePredicateSubquery decorrelates this subquery only in
+# the second optimizer pass. With `after_existing`, DecorrelateDependentJoins
+# decorrelates it in the first pass, after the existing rules have declined it,
+# and the plan is the same apart from the name of the alias.
+statement ok
+CREATE TABLE v(c INT, d INT) AS VALUES (1, 1), (2, 3);
+
+query TT
+EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
+----
+logical_plan
+01)LeftSemi Join: t.a = __correlated_sq_2.d
+02)--TableScan: t projection=[a]
+03)--SubqueryAlias: __correlated_sq_2
+04)----Projection: v.d
+05)------RightSemi Join: u.b = v.c
+06)--------TableScan: u projection=[b]
+07)--------TableScan: v projection=[c, d]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(d@0, a@0)]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b@0, c@0)], projection=[d@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query TT
+EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
+----
+logical_plan
+01)LeftSemi Join: t.a = __dj_right_1.d
+02)--TableScan: t projection=[a]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: v.d
+05)------RightSemi Join: u.b = v.c
+06)--------TableScan: u projection=[b]
+07)--------TableScan: v projection=[c, d]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(d@0, a@0)]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b@0, c@0)], projection=[d@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE v;
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE u;
+
+# DecorrelateDependentJoins pushes a dependent join through `Filter`,
+# `Projection` and `Union`. The existing rules don't decorrelate a subquery with
+# a correlated `UNION ALL` branch, so with `after_existing` these go through
+# DecorrelateDependentJoins. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE t1(a INT, b INT) AS VALUES (1, 10), (1, 11), (2, 20), (3, 30), (NULL, 40), (4, NULL);
+
+statement ok
+CREATE TABLE t2(a INT, b INT) AS VALUES (1, 10), (NULL, 0), (4, 99);
+
+statement ok
+CREATE TABLE t3(a INT, b INT) AS VALUES (3, 30), (5, 50);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I rowsort
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+1
+1
+3
+4
+
+query TT
+EXPLAIN SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+logical_plan
+01)MaterializedCte: name=__dj_domain_2
+02)--Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+03)----Projection: t1.a AS __dj_binding_1
+04)------TableScan: t1 projection=[a]
+05)--LeftSemi Join: t1.a = __dj_right_3.__dj_binding_1
+06)----TableScan: t1 projection=[a]
+07)----SubqueryAlias: __dj_right_3
+08)------Union
+09)--------Projection: __dj_binding_1
+10)----------Inner Join: t2.a = __dj_binding_1
+11)------------TableScan: t2 projection=[a]
+12)------------MaterializedCteScan: name=__dj_domain_2
+13)--------Projection: __dj_binding_1
+14)----------Inner Join: t3.a = __dj_binding_1
+15)------------TableScan: t3 projection=[a]
+16)------------MaterializedCteScan: name=__dj_domain_2
+physical_plan
+01)MaterializedCteExec: name=__dj_domain_2
+02)--AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+03)----RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+04)------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------ProjectionExec: expr=[a@0 as __dj_binding_1]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_1@0, a@0)], NullsEqual: true
+08)----CoalescePartitionsExec
+09)------UnionExec
+10)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_1@0, a@0)], projection=[__dj_binding_1@0]
+11)----------CoalescePartitionsExec
+12)------------MaterializedCteScanExec: name=__dj_domain_2
+13)----------DataSourceExec: partitions=1, partition_sizes=[1]
+14)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_1@0, a@0)], projection=[__dj_binding_1@0]
+15)----------CoalescePartitionsExec
+16)------------MaterializedCteScanExec: name=__dj_domain_2
+17)----------DataSourceExec: partitions=1, partition_sizes=[1]
+18)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+2 20
+NULL 40
+
+# The binding NULL has a match in t2, so the final join must treat NULL as
+# equal to NULL.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a IS NOT DISTINCT FROM t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+NULL 40
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b = t1.b UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b = t1.b);
+----
+1 10
+3 30
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a > t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < t1.a);
+----
+1 10
+1 11
+2 20
+3 30
+4 NULL
+
+# Outer columns in the select lists of the branches.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t1.b FROM t2 WHERE t2.a = t1.a UNION ALL SELECT t3.b + t1.b FROM t3 WHERE t3.a = t1.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+
+query I rowsort
+SELECT a FROM t1 WHERE a > 1 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+3
+4
+
+# A left input of scans, filters, projections and aliases with deterministic
+# expressions is evaluated twice: once for the binding domain and once for the
+# final join. Only the binding domain is materialized.
+query II rowsort
+SELECT o.a, o.b FROM t1 AS o WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = o.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = o.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+
+query TT
+EXPLAIN SELECT o.a, o.b FROM t1 AS o WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = o.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = o.a);
+----
+logical_plan
+01)MaterializedCte: name=__dj_domain_2
+02)--Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+03)----Projection: o.a AS __dj_binding_1
+04)------SubqueryAlias: o
+05)--------TableScan: t1 projection=[a]
+06)--LeftSemi Join: o.a = __dj_right_3.__dj_binding_1
+07)----SubqueryAlias: o
+08)------TableScan: t1 projection=[a, b]
+09)----SubqueryAlias: __dj_right_3
+10)------Union
+11)--------Projection: __dj_binding_1
+12)----------Inner Join: t2.a = __dj_binding_1
+13)------------TableScan: t2 projection=[a]
+14)------------MaterializedCteScan: name=__dj_domain_2
+15)--------Projection: __dj_binding_1
+16)----------Inner Join: t3.a = __dj_binding_1
+17)------------TableScan: t3 projection=[a]
+18)------------MaterializedCteScan: name=__dj_domain_2
+physical_plan
+01)MaterializedCteExec: name=__dj_domain_2
+02)--AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+03)----RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+04)------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------ProjectionExec: expr=[a@0 as __dj_binding_1]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_1@0, a@0)], NullsEqual: true
+08)----CoalescePartitionsExec
+09)------UnionExec
+10)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_1@0, a@0)], projection=[__dj_binding_1@0]
+11)----------CoalescePartitionsExec
+12)------------MaterializedCteScanExec: name=__dj_domain_2
+13)----------DataSourceExec: partitions=1, partition_sizes=[1]
+14)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_1@0, a@0)], projection=[__dj_binding_1@0]
+15)----------CoalescePartitionsExec
+16)------------MaterializedCteScanExec: name=__dj_domain_2
+17)----------DataSourceExec: partitions=1, partition_sizes=[1]
+18)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A left input with a volatile expression could return different rows each
+# time it is evaluated, so it is materialized.
+query II rowsort
+SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+
+query TT
+EXPLAIN SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
+----
+logical_plan
+01)MaterializedCte: name=__dj_left_1
+02)--SubqueryAlias: s
+03)----Projection: t1.a, t1.b
+04)------Filter: r >= Float64(0)
+05)--------Projection: t1.a, t1.b, random() AS r
+06)----------TableScan: t1 projection=[a, b]
+07)--MaterializedCte: name=__dj_domain_3
+08)----Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+09)------Projection: s.a AS __dj_binding_2
+10)--------MaterializedCteScan: name=__dj_left_1 projection=[a]
+11)----LeftSemi Join: s.a = __dj_right_4.__dj_binding_2
+12)------MaterializedCteScan: name=__dj_left_1
+13)------SubqueryAlias: __dj_right_4
+14)--------Union
+15)----------Projection: __dj_binding_2
+16)------------Inner Join: t2.a = __dj_binding_2
+17)--------------TableScan: t2 projection=[a]
+18)--------------MaterializedCteScan: name=__dj_domain_3
+19)----------Projection: __dj_binding_2
+20)------------Inner Join: t3.a = __dj_binding_2
+21)--------------TableScan: t3 projection=[a]
+22)--------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)MaterializedCteExec: name=__dj_left_1
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----FilterExec: r@2 >= 0, projection=[a@0, b@1]
+04)------ProjectionExec: expr=[a@0 as a, b@1 as b, random() as r]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+06)--MaterializedCteExec: name=__dj_domain_3
+07)----AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+08)------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+09)--------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+10)----------ProjectionExec: expr=[a@0 as __dj_binding_2]
+11)------------MaterializedCteScanExec: name=__dj_left_1, projection=[a]
+12)----HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(a@0, __dj_binding_2@0)], NullsEqual: true
+13)------CoalescePartitionsExec
+14)--------MaterializedCteScanExec: name=__dj_left_1
+15)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+16)--------UnionExec
+17)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, a@0)], projection=[__dj_binding_2@0]
+18)------------CoalescePartitionsExec
+19)--------------MaterializedCteScanExec: name=__dj_domain_3
+20)------------DataSourceExec: partitions=1, partition_sizes=[1]
+21)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, a@0)], projection=[__dj_binding_2@0]
+22)------------CoalescePartitionsExec
+23)--------------MaterializedCteScanExec: name=__dj_domain_3
+24)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The other conjuncts of the filter go below the dependent join. The left input
+# is then the comma join with its join condition, which push_down_filter turns
+# into an inner join inside the materialized left input, not a cross join.
+query III rowsort
+SELECT t1.a, t1.b, t2.b FROM t1, t2 WHERE t1.a = t2.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.b = t2.b + 40);
+----
+1 10 10
+1 11 10
+
+query TT
+EXPLAIN SELECT t1.a, t1.b, t2.b FROM t1, t2 WHERE t1.a = t2.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.b = t2.b + 40);
+----
+logical_plan
+01)MaterializedCte: name=__dj_left_1
+02)--Projection: t1.a, t1.b, t2.b
+03)----Inner Join: t1.a = t2.a
+04)------TableScan: t1 projection=[a, b]
+05)------TableScan: t2 projection=[a, b]
+06)--MaterializedCte: name=__dj_domain_4
+07)----Aggregate: groupBy=[[__dj_binding_2, __dj_binding_3]], aggr=[[]]
+08)------Projection: t1.a AS __dj_binding_2, t2.b AS __dj_binding_3
+09)--------MaterializedCteScan: name=__dj_left_1 projection=[a, b]
+10)----LeftSemi Join: t1.a = __dj_right_5.__dj_binding_2, t2.b = __dj_right_5.__dj_binding_3
+11)------MaterializedCteScan: name=__dj_left_1
+12)------SubqueryAlias: __dj_right_5
+13)--------Union
+14)----------Projection: __dj_binding_2, __dj_binding_3
+15)------------Inner Join: t3.a = __dj_binding_2
+16)--------------TableScan: t3 projection=[a]
+17)--------------MaterializedCteScan: name=__dj_domain_4
+18)----------Projection: __dj_binding_2, __dj_binding_3
+19)------------Inner Join: CAST(t3.b AS Int64) = CAST(__dj_binding_3 AS Int64) + Int64(40)
+20)--------------TableScan: t3 projection=[b]
+21)--------------MaterializedCteScan: name=__dj_domain_4
+physical_plan
+01)MaterializedCteExec: name=__dj_left_1
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)], projection=[a@2, b@3, b@1]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)------DataSourceExec: partitions=1, partition_sizes=[1]
+06)--MaterializedCteExec: name=__dj_domain_4
+07)----AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2, __dj_binding_3@1 as __dj_binding_3], aggr=[]
+08)------RepartitionExec: partitioning=Hash([__dj_binding_2@0, __dj_binding_3@1], 4), input_partitions=4
+09)--------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2, __dj_binding_3@1 as __dj_binding_3], aggr=[]
+10)----------ProjectionExec: expr=[a@0 as __dj_binding_2, b@1 as __dj_binding_3]
+11)------------MaterializedCteScanExec: name=__dj_left_1, projection=[a, b]
+12)----HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_2@0, a@0), (__dj_binding_3@1, b@2)], NullsEqual: true
+13)------CoalescePartitionsExec
+14)--------UnionExec
+15)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, a@0)], projection=[__dj_binding_2@0, __dj_binding_3@1]
+16)------------CoalescePartitionsExec
+17)--------------MaterializedCteScanExec: name=__dj_domain_4
+18)------------DataSourceExec: partitions=1, partition_sizes=[1]
+19)----------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(t3.b AS Int64)@1, __dj_binding_3 + Int64(40)@2)], projection=[__dj_binding_2@2, __dj_binding_3@3]
+20)------------ProjectionExec: expr=[b@0 as b, CAST(b@0 AS Int64) as CAST(t3.b AS Int64)]
+21)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+22)------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, __dj_binding_3@1 as __dj_binding_3, CAST(__dj_binding_3@1 AS Int64) + 40 as __dj_binding_3 + Int64(40)]
+23)--------------MaterializedCteScanExec: name=__dj_domain_4
+24)------MaterializedCteScanExec: name=__dj_left_1
+
+# A join whose condition reads a binding, below an aliased outer table.
+# Expected rows from DuckDB.
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II
+SELECT o.a, o.b FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t1 x ON t2.a = x.a AND x.a = o.a) ORDER BY o.a, o.b;
+----
+1 10
+1 11
+4 NULL
+
+# The outer subquery reads t1.a only inside the inner subquery. The reference
+# resolves to t1, so it is a binding of the outer dependent join, which
+# removes the inner one while it is pushed down. Expected rows from DuckDB.
+query II
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+----
+3 30
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+----
+logical_plan
+01)MaterializedCte: name=__dj_domain_2
+02)--Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+03)----Projection: t1.a AS __dj_binding_1
+04)------TableScan: t1 projection=[a]
+05)--LeftSemi Join: t1.a = __dj_right_4.__dj_binding_1
+06)----TableScan: t1 projection=[a, b]
+07)----SubqueryAlias: __dj_right_4
+08)------Projection: __dj_binding_1
+09)--------LeftSemi Join: t1.a = __dj_right_3.a Filter: __dj_right_3.b > t2.b
+10)----------Projection: t2.b, __dj_binding_1, __dj_binding_1 AS a
+11)------------Cross Join:
+12)--------------TableScan: t2 projection=[b]
+13)--------------MaterializedCteScan: name=__dj_domain_2
+14)----------SubqueryAlias: __dj_right_3
+15)------------TableScan: t3 projection=[a, b]
+physical_plan
+01)MaterializedCteExec: name=__dj_domain_2
+02)--AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+03)----RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+04)------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------ProjectionExec: expr=[a@0 as __dj_binding_1]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_1@0, a@0)], NullsEqual: true
+08)----HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(a@2, a@0)], filter=b@1 > b@0, projection=[__dj_binding_1@1]
+09)------ProjectionExec: expr=[b@1 as b, __dj_binding_1@0 as __dj_binding_1, __dj_binding_1@0 as a]
+10)--------CrossJoinExec
+11)----------CoalescePartitionsExec
+12)------------MaterializedCteScanExec: name=__dj_domain_2
+13)----------DataSourceExec: partitions=1, partition_sizes=[1]
+14)------DataSourceExec: partitions=1, partition_sizes=[1]
+15)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The push-down replaces the outer reference in the inner projection, whose
+# column has no alias. The outer projection reads it by its original name.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT * FROM (SELECT t2.b + t1.b FROM t2 WHERE t2.a = t1.a));
+----
+1 10
+1 11
+4 NULL
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+# When the right input reads bindings only in filters with a path of filters
+# and projections to the top, DecorrelateDependentJoins moves those conjuncts
+# into the join condition and builds no binding domain. The existing rules
+# decorrelate these subqueries too, so they run with `exclusive`. Expected rows
+# from DuckDB.
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b > 5);
+----
+1 10
+1 11
+4 NULL
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b > 5);
+----
+logical_plan
+01)LeftSemi Join: t1.a = __dj_right_1.a
+02)--TableScan: t1 projection=[a, b]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: t2.a
+05)------Filter: t2.b > Int32(5)
+06)--------TableScan: t2 projection=[a, b]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(a@0, a@0)]
+02)--FilterExec: b@1 > 5, projection=[a@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A non-equi conjunct that reads a binding, and NULLs on both sides.
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b <> t1.b);
+----
+1 10
+2 20
+3 30
+4 NULL
+NULL 40
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b <> t1.b);
+----
+logical_plan
+01)LeftAnti Join: t1.a = __dj_right_1.a Filter: __dj_right_1.b != t1.b
+02)--TableScan: t1 projection=[a, b]
+03)--SubqueryAlias: __dj_right_1
+04)----TableScan: t2 projection=[a, b]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(a@0, a@0)], filter=b@1 != b@0
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b AS x FROM t2 WHERE t2.a IS NOT DISTINCT FROM t1.a);
+----
+1 10
+1 11
+4 NULL
+NULL 40
+
+# A subquery inside the right input that reads only columns of the right input
+# stays in the plan, and is decorrelated in the next optimizer pass.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.b > t2.b));
+----
+1 10
+1 11
+
+# DecorrelateDependentJoins pushes a dependent join through an aggregate by
+# grouping by the columns of the binding domain as well. Without `GROUP BY`, a
+# binding without input rows still gets the aggregate's row, with the value on
+# empty input. Expected rows from DuckDB.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) = 0);
+----
+2 20
+3 30
+NULL 40
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) = 0);
+----
+logical_plan
+01)MaterializedCte: name=__dj_domain_2
+02)--Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+03)----Projection: t1.a AS __dj_binding_1
+04)------TableScan: t1 projection=[a]
+05)--LeftSemi Join: t1.a = __dj_right_6.__dj_binding_1
+06)----TableScan: t1 projection=[a, b]
+07)----SubqueryAlias: __dj_right_6
+08)------Projection: __dj_domain_scan_3.__dj_binding_1 AS __dj_binding_1
+09)--------Filter: CASE WHEN __dj_grouped_4.__dj_present_5 IS NULL THEN Int64(0) ELSE __dj_grouped_4.count(Int64(1)) END = Int64(0)
+10)----------Projection: __dj_domain_scan_3.__dj_binding_1, __dj_grouped_4.count(Int64(1)), __dj_grouped_4.__dj_present_5
+11)------------Left Join: __dj_domain_scan_3.__dj_binding_1 = __dj_grouped_4.__dj_binding_1
+12)--------------SubqueryAlias: __dj_domain_scan_3
+13)----------------MaterializedCteScan: name=__dj_domain_2
+14)--------------SubqueryAlias: __dj_grouped_4
+15)----------------Projection: __dj_binding_1, count(Int64(1)) AS count(Int64(1)), Boolean(true) AS __dj_present_5
+16)------------------Aggregate: groupBy=[[__dj_binding_1]], aggr=[[count(Int64(1))]]
+17)--------------------Projection: __dj_binding_1
+18)----------------------Inner Join: t2.a = __dj_binding_1
+19)------------------------TableScan: t2 projection=[a]
+20)------------------------MaterializedCteScan: name=__dj_domain_2
+physical_plan
+01)MaterializedCteExec: name=__dj_domain_2
+02)--AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+03)----RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+04)------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------ProjectionExec: expr=[a@0 as __dj_binding_1]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_1@0, a@0)], NullsEqual: true
+08)----CoalescePartitionsExec
+09)------FilterExec: CASE WHEN __dj_present_5@2 IS NULL THEN 0 ELSE count(Int64(1))@1 END = 0, projection=[__dj_binding_1@0]
+10)--------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_1@0, __dj_binding_1@0)], projection=[__dj_binding_1@3, count(Int64(1))@1, __dj_present_5@2], NullsEqual: true
+11)----------CoalescePartitionsExec
+12)------------ProjectionExec: expr=[__dj_binding_1@0 as __dj_binding_1, count(Int64(1))@1 as count(Int64(1)), true as __dj_present_5]
+13)--------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[count(Int64(1))]
+14)----------------RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=4
+15)------------------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[count(Int64(1))]
+16)--------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+17)----------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_1@0, a@0)], projection=[__dj_binding_1@0]
+18)------------------------CoalescePartitionsExec
+19)--------------------------MaterializedCteScanExec: name=__dj_domain_2
+20)------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+21)----------MaterializedCteScanExec: name=__dj_domain_2
+22)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT sum(t2.b) FROM t2 WHERE t2.a = t1.a HAVING sum(t2.b) IS NULL);
+----
+2 20
+3 30
+NULL 40
+
+# Wrong today with `off`: the existing rules return only the rows with a match.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING t1.a > 1);
+----
+2 20
+3 30
+4 NULL
+
+# An aggregate argument that reads a binding and a column of the subquery.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT sum(t2.b + t1.b) FROM t2 WHERE t2.a = t1.a HAVING sum(t2.b + t1.b) > 20);
+----
+1 11
+
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT t2.b FROM t2 WHERE t2.a = t1.a GROUP BY t2.b HAVING count(*) > 0);
+----
+2 20
+3 30
+NULL 40
+
+# SQL evaluates an aggregate over columns of the outer query only in the outer
+# query, where this one is not allowed. DuckDB: "WHERE clause cannot contain
+# aggregates". The rule declines it.
+query error Physical plan does not support logical expression Exists
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b FROM t2 GROUP BY t2.b HAVING t2.b > min(t1.b));
+
+# The pulled-up predicates read two columns named `a` of the right input. The
+# alias that the rule gives the right input renames the second one. Expected
+# rows from DuckDB.
+query II
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 x, t2 y WHERE x.a = t1.a AND y.a = t1.a + 3) ORDER BY a, b;
+----
+1 10
+1 11
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t3;
+
+# `max` doesn't read the left join's right input, so an earlier rule removes
+# the join, and with it the subquery's only outer reference. The subquery still
+# lists `so.b` in its outer reference columns, so the physical planner can't
+# plan it as uncorrelated. Expected rows from DuckDB.
+statement ok
+CREATE TABLE so(a INT, b INT) AS VALUES (1, 1), (2, NULL);
+
+statement ok
+CREATE TABLE si(a INT, b INT) AS VALUES (1, 5), (2, 7);
+
+statement ok
+CREATE TABLE sj(a INT, c INT) AS VALUES (1, 1);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II
+SELECT so.a, (SELECT max(si.b) FROM si LEFT JOIN (SELECT * FROM sj WHERE sj.c = so.b) j ON j.a = si.a) AS v FROM so ORDER BY so.a;
+----
+1 7
+2 7
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE so;
+
+statement ok
+DROP TABLE si;
+
+statement ok
+DROP TABLE sj;
+
+# A scalar subquery whose aggregate groups only by a column that the
+# correlation compares with the outer row returns at most one row per outer
+# row. An outer row without a group gets NULL, also from `count`. Expected rows
+# from DuckDB.
+statement ok
+CREATE TABLE go(a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL), (NULL, 4);
+
+statement ok
+CREATE TABLE gi(a INT, b INT) AS VALUES (1, 10), (1, 11), (2, 20), (NULL, 30);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II
+SELECT go.a, (SELECT max(gi.b) FROM gi WHERE gi.a = go.a AND gi.b <> 11 GROUP BY gi.a) AS v FROM go ORDER BY go.a;
+----
+1 10
+2 20
+3 NULL
+NULL NULL
+
+query II
+SELECT go.a, (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.a) AS v FROM go ORDER BY go.a;
+----
+1 2
+2 1
+3 NULL
+NULL NULL
+
+# Type coercion casts `gi.a` to the type of `go.b - 1`. The cast keeps distinct
+# values distinct, so the comparison still fixes the group.
+
+query II
+SELECT go.b, (SELECT sum(gi.b) FROM gi WHERE gi.a = go.b - 1 GROUP BY gi.a) AS v FROM go ORDER BY go.b;
+----
+1 NULL
+2 21
+4 NULL
+NULL NULL
+
+# Grouped by a column that the correlation compares with `<`, the subquery can
+# return several rows per outer row, so the rule declines it. DuckDB: "More
+# than one row returned by a subquery used as an expression".
+statement error Physical plan does not support logical expression ScalarSubquery
+SELECT go.a, (SELECT max(gi.b) FROM gi WHERE gi.a < go.a GROUP BY gi.a) AS v FROM go;
+
+# '1' and '01' are one value after the cast but two groups, so the rule
+# declines. DuckDB: "More than one row returned by a subquery used as an
+# expression".
+statement ok
+CREATE TABLE gs(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20);
+
+statement error Physical plan does not support logical expression ScalarSubquery
+SELECT go.a, (SELECT max(gs.v) FROM gs WHERE CAST(gs.k AS INT) = go.a GROUP BY gs.k) AS v FROM go;
+
+statement ok
+DROP TABLE gs;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE go;
+
+statement ok
+DROP TABLE gi;
+
+# DecorrelateDependentJoins pushes a dependent join through grouping sets by
+# putting the columns of D in every set. An empty grouping set returns a row on
+# empty input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE gso(a INT, c INT) AS VALUES (1, 1), (2, 2), (3, 9), (4, NULL);
+
+statement ok
+CREATE TABLE gsi(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 2), (NULL, 2), (5, NULL);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# `IN`: the empty set's row has a NULL `b`, which matches nothing.
+query II
+SELECT a, c FROM gso WHERE c IN (SELECT gsi.b FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+1 1
+2 2
+
+# `NOT IN`: for an outer row without matching input rows, the empty set still
+# returns a row with a NULL `b`, so the result is NULL.
+query II
+SELECT a, c FROM gso WHERE c NOT IN (SELECT gsi.b FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+
+# `EXISTS`: the empty set returns a row even for an outer row without input
+# rows.
+query II
+SELECT a, c FROM gso WHERE EXISTS (SELECT 1 FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+1 1
+2 2
+3 9
+4 NULL
+
+# `NOT EXISTS` without an empty set.
+query II
+SELECT a, c FROM gso WHERE NOT EXISTS (SELECT 1 FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), (gsi.a))) ORDER BY a, c;
+----
+3 9
+4 NULL
+
+# The empty set's `count(*)` is 0 for an outer row without input rows.
+query IIB
+SELECT a, c, c IN (SELECT count(*) FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) AS m FROM gso ORDER BY a, c;
+----
+1 1 false
+2 2 true
+3 9 false
+4 NULL NULL
+
+# `ROLLUP`.
+query II
+SELECT a, c FROM gso WHERE 2 IN (SELECT count(*) FROM gsi WHERE gsi.a = gso.a GROUP BY ROLLUP (gsi.a, gsi.b)) ORDER BY a, c;
+----
+
+# `GROUPING()` over `CUBE` reads the grouping id, whose layout the push-down
+# keeps.
+query II
+SELECT a, (SELECT sum(g) FROM (SELECT GROUPING(gsi.a, gsi.b) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY CUBE (gsi.a, gsi.b)) s) AS v FROM gso ORDER BY a, v;
+----
+1 7
+2 7
+3 3
+4 3
+
+# Two empty sets give an outer row without input rows two rows.
+query II
+SELECT a, (SELECT count(*) FROM (SELECT GROUPING(gsi.b) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), (), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 3
+2 3
+3 2
+4 2
+
+# The empty set's `count(*)` on empty input.
+query II
+SELECT a, (SELECT max(n) FROM (SELECT count(*) AS n FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.a), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 2
+2 2
+3 0
+4 0
+
+# Identical sets differ only in the ordinal of the grouping id.
+query IT
+SELECT a, (SELECT string_agg(CAST(g AS VARCHAR), '|' ORDER BY g) FROM (SELECT GROUPING(gsi.a) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.a), (gsi.a), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 0|0|0|0|1
+2 0|0|0|0|1
+3 1
+4 1
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE gso;
+
+statement ok
+DROP TABLE gsi;
+
+# Mark joins and IN. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE mo(id INT, k INT, p INT) AS VALUES (1, 1, 10), (2, NULL, 10), (3, 3, 30), (4, 2, 10), (5, NULL, NULL), (6, 1, NULL), (7, 4, 40), (8, 1, 99);
+
+statement ok
+CREATE TABLE mi(k INT, v INT) AS VALUES (1, 10), (NULL, 10), (NULL, NULL), (2, 20), (3, NULL), (3, 31), (4, 40);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# `EXISTS` under `OR` becomes a dependent join of kind mark.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 1 OR EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+3
+4
+6
+7
+8
+
+# `EXISTS` and `NOT EXISTS` in a projection.
+query IBB
+SELECT mo.id, EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) AS e, NOT EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k AND mi.v > 15) AS ne FROM mo ORDER BY mo.id;
+----
+1 true true
+2 false true
+3 true false
+4 true false
+5 false true
+6 true true
+7 true false
+8 true true
+
+# `IN` under `OR`. Row 5 has a NULL `IN` value, which the `OR` keeps.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+5
+7
+
+# `IN` in a projection follows three-valued logic: NULL when the value is
+# NULL and the subquery returns rows (row 6), or when the subquery returns
+# NULL and no match (row 3). FALSE when the subquery returns no rows, also
+# for a NULL value (row 5).
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a projection.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 true
+6 NULL
+7 false
+8 true
+
+# `NOT IN` in a `WHERE` conjunct drops the rows whose result is NULL.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+# An uncorrelated `NOT IN` whose subquery returns NULL returns no rows.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi) ORDER BY mo.id;
+----
+
+# Without the NULL, the rows whose value is not NULL and matches nothing.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.v IS NOT NULL) ORDER BY mo.id;
+----
+3
+8
+
+# A binding compared with `IS NOT DISTINCT FROM`: a NULL binding (rows 2, 5)
+# reads the subquery's rows with NULL keys.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k IS NOT DISTINCT FROM mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 false
+3 NULL
+4 true
+5 NULL
+6 NULL
+7 false
+8 true
+
+# The right input reads a binding in its projection, so the rule builds D.
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a `WHERE` conjunct, through D.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+query TT
+EXPLAIN SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+logical_plan
+01)Sort: mo.id ASC NULLS LAST
+02)--Projection: mo.id
+03)----Filter: NOT __dj_right_2.mark
+04)------Projection: mo.id, __dj_right_2.mark
+05)--------LeftMark Join: mo.p = __dj_right_2.v, mo.k = __dj_right_2.k null_aware
+06)----------TableScan: mo projection=[id, k, p]
+07)----------SubqueryAlias: __dj_right_2
+08)------------Projection: mi.v, mi.k
+09)--------------TableScan: mi projection=[k, v]
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----FilterExec: NOT mark@1, projection=[id@0]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(p@2, v@0), (k@1, k@1)], projection=[id@0, mark@3], null_aware
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT mo.id, mo.p IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+logical_plan
+01)Sort: mo.id ASC NULLS LAST
+02)--Projection: mo.id, __dj_mark_1 AS r
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: mo.k AS __dj_binding_2
+06)----------TableScan: mo projection=[k]
+07)------Projection: mo.id, __dj_right_4.mark AS __dj_mark_1
+08)--------LeftMark Join: mo.p = __dj_right_4.mi.v + outer_ref(mo.k) - outer_ref(mo.k) Filter: mo.k IS NOT DISTINCT FROM __dj_right_4.__dj_binding_2 null_aware
+09)----------TableScan: mo projection=[id, k, p]
+10)----------SubqueryAlias: __dj_right_4
+11)------------Projection: mi.v + __dj_binding_2 - __dj_binding_2 AS mi.v + outer_ref(mo.k) - outer_ref(mo.k), __dj_binding_2
+12)--------------Inner Join: mi.k = __dj_binding_2
+13)----------------TableScan: mi projection=[k, v]
+14)----------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[id@0 as id, __dj_mark_1@1 as r]
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+04)------MaterializedCteExec: name=__dj_domain_3
+05)--------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+06)----------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+07)------------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+08)--------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+10)--------ProjectionExec: expr=[id@0 as id, mark@1 as __dj_mark_1]
+11)----------HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(p@2, mi.v + outer_ref(mo.k) - outer_ref(mo.k)@0)], filter=k@0 IS NOT DISTINCT FROM __dj_binding_2@1, projection=[id@0, mark@3], null_aware
+12)------------DataSourceExec: partitions=1, partition_sizes=[1]
+13)------------ProjectionExec: expr=[v@1 + __dj_binding_2@2 - __dj_binding_2@2 as mi.v + outer_ref(mo.k) - outer_ref(mo.k), __dj_binding_2@2 as __dj_binding_2]
+14)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+15)----------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@0)], projection=[k@1, v@2, __dj_binding_2@0]
+16)------------------CoalescePartitionsExec
+17)--------------------MaterializedCteScanExec: name=__dj_domain_3
+18)------------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The null-aware mark join reads its first join key as the `IN` value. Here
+# the `IN` comparison is also the correlation, so after the pull-up it is the
+# only key. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na1(id INT) AS VALUES (1), (2), (NULL), (4);
+
+statement ok
+CREATE TABLE na2(id INT) AS VALUES (1), (NULL), (5);
+
+query I
+SELECT id FROM na1 WHERE id NOT IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) ORDER BY id;
+----
+2
+4
+NULL
+
+query IB
+SELECT id, id IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) AS m FROM na1 ORDER BY id;
+----
+1 true
+2 false
+4 false
+NULL false
+
+# A constant `IN` value can't be a join key, so the rule projects it as a
+# column of the left input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na_in(id INT, g INT) AS VALUES (1, 1), (NULL, 2);
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in WHERE na_in.g = o.g) ORDER BY g;
+----
+1
+
+query IB
+SELECT g, 3 IN (SELECT id FROM na_in WHERE na_in.g = o.g) AS m FROM (VALUES (1), (2)) AS o(g) ORDER BY g;
+----
+1 false
+2 NULL
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in) ORDER BY g;
+----
+
+statement ok
+DROP TABLE na1;
+
+statement ok
+DROP TABLE na2;
+
+statement ok
+DROP TABLE na_in;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE mo;
+
+statement ok
+DROP TABLE mi;
+
+# Limits. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# A limit above a sort keeps the first rows of each binding in the sort's
+# order. The projection between the limit and the sort drops `i.id`.
+query II
+SELECT o.id, (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.id DESC LIMIT 1) AS last_v FROM lo o ORDER BY o.id;
+----
+1 20
+2 40
+3 NULL
+4 NULL
+
+# `OFFSET`, with a binding compared with `IS NOT DISTINCT FROM`: row 4 reads
+# the rows with a NULL key.
+query II
+SELECT o.id, (SELECT i.v FROM li i WHERE i.k IS NOT DISTINCT FROM o.k ORDER BY i.id LIMIT 1 OFFSET 1) AS second_v FROM lo o ORDER BY o.id;
+----
+1 30
+2 NULL
+3 NULL
+4 60
+
+# A limit of two rows below an aggregate.
+query II
+SELECT o.id, (SELECT sum(v) FROM (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.v DESC LIMIT 2)) AS top2 FROM lo o ORDER BY o.id;
+----
+1 50
+2 40
+3 NULL
+4 NULL
+
+# A limit in an `IN` subquery.
+query I
+SELECT o.id FROM lo o WHERE 30 IN (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.id LIMIT 2) ORDER BY o.id;
+----
+1
+
+# `LIMIT 0` returns no rows for any binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i WHERE i.k = o.k ORDER BY i.id LIMIT 0) ORDER BY o.id;
+----
+
+# The sort reads a binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY abs(i.v - o.t) LIMIT 2)) AS near FROM lo o ORDER BY o.id;
+----
+1 2
+2 1
+3 0
+4 0
+
+# The nearest value, by a sort that reads a binding.
+query II
+SELECT o.id, (SELECT max(v) FROM (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY abs(i.v - o.t) LIMIT 1)) AS nearest FROM lo o ORDER BY o.id;
+----
+1 10
+2 40
+3 NULL
+4 NULL
+
+query TT
+EXPLAIN SELECT o.id, (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.id DESC LIMIT 1) AS last_v FROM lo o ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id, __dj_scalar_1 AS last_v
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: o.k AS __dj_binding_2
+06)----------SubqueryAlias: o
+07)------------TableScan: lo projection=[k]
+08)------Projection: o.id, __dj_right_5.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: o.k = __dj_right_5.__dj_binding_2
+10)----------SubqueryAlias: o
+11)------------TableScan: lo projection=[id, k]
+12)----------SubqueryAlias: __dj_right_5
+13)------------Projection: i.v AS __dj_scalar_1, __dj_binding_2
+14)--------------Filter: __dj_row_number_4 > UInt64(0) AND __dj_row_number_4 <= UInt64(1)
+15)----------------Projection: i.v, __dj_binding_2, __dj_row_number_4
+16)------------------WindowAggr: windowExpr=[[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id DESC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __dj_row_number_4]]
+17)--------------------Projection: i.v, i.id, __dj_binding_2
+18)----------------------Inner Join: i.k = __dj_binding_2
+19)------------------------SubqueryAlias: i
+20)--------------------------TableScan: li projection=[id, k, v]
+21)------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __dj_scalar_1@1 as last_v]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MaterializedCteExec: name=__dj_domain_3
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, k@1)], projection=[id@2, __dj_scalar_1@0], NullsEqual: true
+10)--------CoalescePartitionsExec
+11)----------ProjectionExec: expr=[v@0 as __dj_scalar_1, __dj_binding_2@1 as __dj_binding_2]
+12)------------FilterExec: __dj_row_number_4@2 > 0 AND __dj_row_number_4@2 <= 1, projection=[v@0, __dj_binding_2@1]
+13)--------------ProjectionExec: expr=[v@0 as v, __dj_binding_2@2 as __dj_binding_2, __dj_row_number_4@3 as __dj_row_number_4]
+14)----------------BoundedWindowAggExec: wdw=[__dj_row_number_4: Field { "__dj_row_number_4": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+15)------------------SortExec: expr=[__dj_binding_2@2 ASC NULLS LAST, id@1 DESC], preserve_partitioning=[true]
+16)--------------------RepartitionExec: partitioning=Hash([__dj_binding_2@2], 4), input_partitions=1
+17)----------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@1)], projection=[v@3, id@1, __dj_binding_2@0]
+18)------------------------CoalescePartitionsExec
+19)--------------------------MaterializedCteScanExec: name=__dj_domain_3
+20)------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+21)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# Windows. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The window numbers the rows of each binding separately.
+query II
+SELECT o.id, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.k = o.k)) AS n FROM lo o ORDER BY o.id;
+----
+1 3
+2 1
+3 NULL
+4 NULL
+
+# A filter on a window's result.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT i.v, rank() OVER (ORDER BY i.v DESC) AS r FROM li i WHERE i.k = o.k) WHERE r = 1 AND v > 25) ORDER BY o.id;
+----
+1
+2
+
+# A window with a partitioning of its own, and a binding compared with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, (SELECT max(s) FROM (SELECT sum(i.v) OVER (PARTITION BY i.v > 15 ORDER BY i.id) AS s FROM li i WHERE i.k IS NOT DISTINCT FROM o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 50
+2 40
+3 NULL
+4 110
+
+# A window over all rows of a binding.
+query II
+SELECT o.id, (SELECT sum(c) FROM (SELECT count(*) OVER () AS c FROM li i WHERE i.k = o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 9
+2 1
+3 NULL
+4 NULL
+
+query TT
+EXPLAIN SELECT o.id, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.k = o.k)) AS n FROM lo o ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id, __dj_scalar_1 AS n
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: o.k AS __dj_binding_2
+06)----------SubqueryAlias: o
+07)------------TableScan: lo projection=[k]
+08)------Projection: o.id, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: o.k = __dj_right_7.__dj_binding_2
+10)----------SubqueryAlias: o
+11)------------TableScan: lo projection=[id, k]
+12)----------SubqueryAlias: __dj_right_7
+13)------------Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN UInt64(NULL) ELSE __dj_grouped_5.max(rn) END AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+14)--------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+15)----------------SubqueryAlias: __dj_domain_scan_4
+16)------------------MaterializedCteScan: name=__dj_domain_3
+17)----------------SubqueryAlias: __dj_grouped_5
+18)------------------Projection: __dj_binding_2, max(rn) AS max(rn), Boolean(true) AS __dj_present_6
+19)--------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(rn)]]
+20)----------------------Projection: row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, __dj_binding_2
+21)------------------------WindowAggr: windowExpr=[[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+22)--------------------------Projection: i.id, __dj_binding_2
+23)----------------------------Inner Join: i.k = __dj_binding_2
+24)------------------------------SubqueryAlias: i
+25)--------------------------------TableScan: li projection=[id, k]
+26)------------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __dj_scalar_1@1 as n]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MaterializedCteExec: name=__dj_domain_3
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, k@1)], projection=[id@2, __dj_scalar_1@0], NullsEqual: true
+10)--------CoalescePartitionsExec
+11)----------ProjectionExec: expr=[CASE WHEN __dj_present_6@0 IS NULL THEN NULL ELSE max(rn)@1 END as __dj_scalar_1, __dj_binding_2@2 as __dj_binding_2]
+12)------------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_present_6@3, max(rn)@2, __dj_binding_2@0], NullsEqual: true
+13)--------------CoalescePartitionsExec
+14)----------------MaterializedCteScanExec: name=__dj_domain_3
+15)--------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, max(rn)@1 as max(rn), true as __dj_present_6]
+16)----------------AggregateExec: mode=SinglePartitioned, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[max(rn)], group_clustering_mode=Full
+17)------------------ProjectionExec: expr=[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn, __dj_binding_2@1 as __dj_binding_2]
+18)--------------------BoundedWindowAggExec: wdw=[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+19)----------------------SortExec: expr=[__dj_binding_2@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[true]
+20)------------------------RepartitionExec: partitioning=Hash([__dj_binding_2@1], 4), input_partitions=1
+21)--------------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@1)], projection=[id@1, __dj_binding_2@0]
+22)----------------------------CoalescePartitionsExec
+23)------------------------------MaterializedCteScanExec: name=__dj_domain_3
+24)----------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+25)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# Inner joins whose condition reads a binding. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The condition of an inner join reads a binding. The rule pulls the
+# conjunct up into the condition of the dependent join, as for a filter.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k = o.k) ORDER BY o.id;
+----
+1
+2
+
+# A conjunct of the join condition that is not an equality.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+2
+
+# An inner join in an `IN` subquery.
+query I
+SELECT o.id FROM lo o WHERE o.id IN (SELECT i.id FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+4
+
+# Two inner joins, the outer one with a conjunct that reads a binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id JOIN lo x ON x.k = i.k AND x.t = o.t) ORDER BY o.id;
+----
+1
+2
+
+# A binding compared with `IS NOT DISTINCT FROM` in a join condition.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k IS NOT DISTINCT FROM o.k) ORDER BY o.id;
+----
+3
+
+# The plan has no domain: the join condition holds every conjunct that reads
+# a binding.
+query TT
+EXPLAIN SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k = o.k) ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id
+03)----LeftSemi Join: o.k = __dj_right_1.k
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k]
+06)------SubqueryAlias: __dj_right_1
+07)--------Projection: i.k
+08)----------LeftSemi Join: i.id = j.id
+09)------------SubqueryAlias: i
+10)--------------TableScan: li projection=[id, k]
+11)------------SubqueryAlias: j
+12)--------------TableScan: lj projection=[id]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(k@0, k@1)], projection=[id@0]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(id@0, id@0)], projection=[k@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+06)----FilterExec: DynamicFilter [ empty ]
+07)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
+# Joins below an aggregate or an outer join, which the predicate pull-up
+# doesn't go through. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The input of the join that reads a binding gets D.
+query II
+SELECT o.id, (SELECT sum(i.v + j.w) FROM li i JOIN lj j ON i.id = j.id WHERE i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 60
+2 65
+3 NULL
+4 NULL
+
+# The join condition reads a binding, and neither input does: the left input
+# gets D.
+query II
+SELECT o.id, (SELECT count(*) FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) AS s FROM lo o ORDER BY o.id;
+----
+1 3
+2 0
+3 4
+4 4
+
+# The left join keeps the rows of its left input without a match, so they
+# are kept for each binding: the left input gets D.
+query II
+SELECT o.id, (SELECT count(*) FROM lj j LEFT JOIN li i ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 5
+2 5
+3 5
+4 5
+
+# A left join below a filter that compares a binding with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, (SELECT count(j.w) FROM li i LEFT JOIN lj j ON i.id = j.id WHERE i.k IS NOT DISTINCT FROM o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 2
+2 1
+3 0
+4 1
+
+# The right join keeps the rows of its right input without a match: the
+# right input gets D.
+query II
+SELECT o.id, (SELECT count(*) FROM li i RIGHT JOIN lj j ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 5
+2 5
+3 5
+4 5
+
+# The full join keeps the rows of both inputs without a match, so both get
+# D, and the join matches their columns of D, with NULL equal to NULL.
+query II
+SELECT o.id, (SELECT count(*) FROM li i FULL JOIN lj j ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 9
+2 10
+3 11
+4 11
+
+query TT
+EXPLAIN SELECT o.id, (SELECT count(*) FROM li i FULL JOIN lj j ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id, __dj_scalar_1 AS s
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: o.k AS __dj_binding_2
+06)----------SubqueryAlias: o
+07)------------TableScan: lo projection=[k]
+08)------Projection: o.id, __dj_right_8.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: o.k = __dj_right_8.__dj_binding_2
+10)----------SubqueryAlias: o
+11)------------TableScan: lo projection=[id, k]
+12)----------SubqueryAlias: __dj_right_8
+13)------------Projection: CASE WHEN __dj_grouped_6.__dj_present_7 IS NULL THEN Int64(0) ELSE __dj_grouped_6.count(Int64(1)) END AS __dj_scalar_1, __dj_domain_scan_5.__dj_binding_2 AS __dj_binding_2
+14)--------------Left Join: __dj_domain_scan_5.__dj_binding_2 = __dj_grouped_6.__dj_binding_2
+15)----------------SubqueryAlias: __dj_domain_scan_5
+16)------------------MaterializedCteScan: name=__dj_domain_3
+17)----------------SubqueryAlias: __dj_grouped_6
+18)------------------Projection: __dj_binding_2, count(Int64(1)) AS count(Int64(1)), Boolean(true) AS __dj_present_7
+19)--------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[count(Int64(1))]]
+20)----------------------Projection: CASE WHEN __dj_binding_2 IS NULL THEN __dj_binding_4 ELSE __dj_binding_2 END AS __dj_binding_2
+21)------------------------Full Join: i.id = j.id Filter: i.k = __dj_binding_2 AND __dj_binding_2 IS NOT DISTINCT FROM __dj_binding_4
+22)--------------------------Cross Join:
+23)----------------------------SubqueryAlias: i
+24)------------------------------TableScan: li projection=[id, k]
+25)----------------------------MaterializedCteScan: name=__dj_domain_3
+26)--------------------------Projection: j.id, __dj_binding_2 AS __dj_binding_4
+27)----------------------------Cross Join:
+28)------------------------------SubqueryAlias: j
+29)--------------------------------TableScan: lj projection=[id]
+30)------------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __dj_scalar_1@1 as s]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MaterializedCteExec: name=__dj_domain_3
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, k@1)], projection=[id@2, __dj_scalar_1@0], NullsEqual: true
+10)--------CoalescePartitionsExec
+11)----------ProjectionExec: expr=[CASE WHEN __dj_present_7@0 IS NULL THEN 0 ELSE count(Int64(1))@1 END as __dj_scalar_1, __dj_binding_2@2 as __dj_binding_2]
+12)------------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_present_7@3, count(Int64(1))@2, __dj_binding_2@0], NullsEqual: true
+13)--------------CoalescePartitionsExec
+14)----------------MaterializedCteScanExec: name=__dj_domain_3
+15)--------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, count(Int64(1))@1 as count(Int64(1)), true as __dj_present_7]
+16)----------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[count(Int64(1))]
+17)------------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+18)--------------------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[count(Int64(1))]
+19)----------------------ProjectionExec: expr=[CASE WHEN __dj_binding_2@0 IS NULL THEN __dj_binding_4@1 ELSE __dj_binding_2@0 END as __dj_binding_2]
+20)------------------------HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, id@0)], filter=k@0 = __dj_binding_2@1 AND __dj_binding_2@1 IS NOT DISTINCT FROM __dj_binding_4@2, projection=[__dj_binding_2@4, __dj_binding_4@1]
+21)--------------------------ProjectionExec: expr=[id@1 as id, __dj_binding_2@0 as __dj_binding_4]
+22)----------------------------CrossJoinExec
+23)------------------------------CoalescePartitionsExec
+24)--------------------------------MaterializedCteScanExec: name=__dj_domain_3
+25)------------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+26)--------------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+27)----------------------------ProjectionExec: expr=[id@1 as id, k@2 as k, __dj_binding_2@0 as __dj_binding_2]
+28)------------------------------CrossJoinExec
+29)--------------------------------CoalescePartitionsExec
+30)----------------------------------MaterializedCteScanExec: name=__dj_domain_3
+31)--------------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+32)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
+# Derived tables. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# A derived table with a filter that reads a binding. The rule pulls the
+# conjunct up through the alias.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k AND li.v > 25) x) ORDER BY o.id;
+----
+1
+2
+
+# A binding compared with `IS NOT DISTINCT FROM` inside the derived table, and
+# another above it.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x WHERE x.v > o.t) ORDER BY o.id;
+----
+2
+3
+
+# A derived table that renames its column.
+query I
+SELECT o.id FROM lo o WHERE o.t IN (SELECT x.a FROM (SELECT li.v + 2 FROM li WHERE li.k = o.k) AS x(a)) ORDER BY o.id;
+----
+1
+
+# Two nested derived tables, each with a filter that reads a binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT * FROM li WHERE li.k = o.k) y WHERE y.v < o.t) x) ORDER BY o.id;
+----
+1
+2
+
+# A derived table with two columns named `v`: the alias renames the second,
+# and the pulled-up conjunct reads the column of `b`.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT a.v, b.v FROM li a JOIN li b ON a.id = b.id + 1 WHERE b.k = o.k) x) ORDER BY o.id;
+----
+1
+2
+
+# The plan has no domain.
+query TT
+EXPLAIN SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k AND li.v > 25) x) ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id
+03)----LeftSemi Join: o.k = __dj_right_1.k
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k]
+06)------SubqueryAlias: __dj_right_1
+07)--------SubqueryAlias: x
+08)----------Projection: li.k
+09)------------Filter: li.v > Int32(25)
+10)--------------TableScan: li projection=[k, v]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(k@0, k@1)], projection=[id@0]
+02)--FilterExec: v@1 > 25, projection=[k@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)----FilterExec: DynamicFilter [ empty ]
+06)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# Derived tables below operators that the predicate pull-up doesn't go
+# through. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# An aggregate over a derived table: the dependent join is pushed below the
+# alias, and the columns of D keep their own names above it.
+query II
+SELECT o.id, (SELECT sum(x.v) FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x) AS s FROM lo o ORDER BY o.id;
+----
+1 60
+2 40
+3 NULL
+4 110
+
+# Two nested derived tables below an aggregate.
+query II
+SELECT o.id, (SELECT max(y.w) FROM (SELECT x.v AS w FROM (SELECT li.v FROM li WHERE li.k = o.k) AS x) AS y) AS s FROM lo o ORDER BY o.id;
+----
+1 30
+2 40
+3 NULL
+4 NULL
+
+# A derived table that renames its columns, below a filter that reads a
+# binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT * FROM li WHERE li.k = o.k) AS x(a, b, c) WHERE x.c > o.t) AS s FROM lo o ORDER BY o.id;
+----
+1 2
+2 0
+3 0
+4 0
+
+# A full join of two derived tables that each read a binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT * FROM li WHERE li.k = o.k) i FULL JOIN (SELECT * FROM lj WHERE lj.w > o.t) j ON i.id = j.id) AS s FROM lo o ORDER BY o.id;
+----
+1 6
+2 1
+3 5
+4 5
+
+query TT
+EXPLAIN SELECT o.id, (SELECT sum(x.v) FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x) AS s FROM lo o ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id, __dj_scalar_1 AS s
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: o.k AS __dj_binding_2
+06)----------SubqueryAlias: o
+07)------------TableScan: lo projection=[k]
+08)------Projection: o.id, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: o.k = __dj_right_7.__dj_binding_2
+10)----------SubqueryAlias: o
+11)------------TableScan: lo projection=[id, k]
+12)----------SubqueryAlias: __dj_right_7
+13)------------Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int64(NULL) ELSE __dj_grouped_5.sum(x.v) END AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+14)--------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+15)----------------SubqueryAlias: __dj_domain_scan_4
+16)------------------MaterializedCteScan: name=__dj_domain_3
+17)----------------SubqueryAlias: __dj_grouped_5
+18)------------------Projection: __dj_binding_2, sum(x.v) AS sum(x.v), Boolean(true) AS __dj_present_6
+19)--------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[sum(CAST(x.v AS Int64))]]
+20)----------------------Projection: x.v, x.__dj_binding_2 AS __dj_binding_2
+21)------------------------SubqueryAlias: x
+22)--------------------------Projection: li.v, __dj_binding_2
+23)----------------------------Inner Join: li.k = __dj_binding_2
+24)------------------------------TableScan: li projection=[k, v]
+25)------------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __dj_scalar_1@1 as s]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MaterializedCteExec: name=__dj_domain_3
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------ProjectionExec: expr=[k@0 as __dj_binding_2]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, k@1)], projection=[id@2, __dj_scalar_1@0], NullsEqual: true
+10)--------CoalescePartitionsExec
+11)----------ProjectionExec: expr=[CASE WHEN __dj_present_6@0 IS NULL THEN NULL ELSE sum(x.v)@1 END as __dj_scalar_1, __dj_binding_2@2 as __dj_binding_2]
+12)------------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_present_6@3, sum(x.v)@2, __dj_binding_2@0], NullsEqual: true
+13)--------------CoalescePartitionsExec
+14)----------------MaterializedCteScanExec: name=__dj_domain_3
+15)--------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, sum(x.v)@1 as sum(x.v), true as __dj_present_6]
+16)----------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[sum(x.v)]
+17)------------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+18)--------------------AggregateExec: mode=Partial, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[sum(x.v)]
+19)----------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+20)------------------------ProjectionExec: expr=[v@1 as v, __dj_binding_2@2 as __dj_binding_2]
+21)--------------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@0)], projection=[k@1, v@2, __dj_binding_2@0], NullsEqual: true
+22)----------------------------CoalescePartitionsExec
+23)------------------------------MaterializedCteScanExec: name=__dj_domain_3
+24)----------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+25)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
+# Nested subqueries. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE nt(a INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE nv(c INT, d INT) AS VALUES (1, 1), (2, 3), (3, 7), (NULL, 5);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# A reference two levels up: the middle subquery doesn't read `o.a` itself,
+# so its dependent join passes the reference on to the outer one.
+query I
+SELECT a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the outer `nt`, because the middle
+# query names its table `m`.
+query I
+SELECT a FROM nt WHERE EXISTS (SELECT 1 FROM nt AS m WHERE m.a > 1 AND EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the middle `nt`, the nearest
+# enclosing query whose input has the column, so every outer row qualifies.
+query I
+SELECT nt.a FROM nt WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+NULL
+
+# Each subquery reads only the query directly around it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+
+# The innermost subquery reads both enclosing queries: removing the outer
+# dependent join through D removes the nested one with it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c >= o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d - o.a)) ORDER BY o.a;
+----
+1
+2
+
+# A scalar subquery inside a scalar subquery, reading the outer query.
+query II
+SELECT o.a, (SELECT count(*) FROM nv WHERE nv.d > (SELECT max(i.a) FROM nt AS i WHERE i.a <= o.a)) AS n FROM nt AS o ORDER BY o.a;
+----
+1 3
+2 3
+3 2
+NULL 0
+
+# `NOT EXISTS` inside `NOT EXISTS`.
+query I
+SELECT o.a FROM nt AS o WHERE NOT EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND NOT EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+NULL
+
+query TT
+EXPLAIN SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c >= o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d - o.a)) ORDER BY o.a;
+----
+logical_plan
+01)Sort: o.a ASC NULLS LAST
+02)--MaterializedCte: name=__dj_domain_2
+03)----Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+04)------Projection: o.a AS __dj_binding_1
+05)--------SubqueryAlias: o
+06)----------TableScan: nt projection=[a]
+07)----LeftSemi Join: o.a = __dj_right_4.__dj_binding_1
+08)------SubqueryAlias: o
+09)--------TableScan: nt projection=[a]
+10)------SubqueryAlias: __dj_right_4
+11)--------Projection: __dj_binding_1
+12)----------LeftSemi Join: nv.d - o.a = __dj_right_3.a
+13)------------Projection: nv.d, __dj_binding_1, __dj_binding_1 AS a
+14)--------------Inner Join:  Filter: nv.c >= __dj_binding_1
+15)----------------TableScan: nv projection=[c, d]
+16)----------------MaterializedCteScan: name=__dj_domain_2
+17)------------SubqueryAlias: __dj_right_3
+18)--------------SubqueryAlias: i
+19)----------------TableScan: nt projection=[a]
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----MaterializedCteExec: name=__dj_domain_2
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+07)------------ProjectionExec: expr=[a@0 as __dj_binding_1]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(a@0, __dj_binding_1@0)], NullsEqual: true
+10)--------DataSourceExec: partitions=1, partition_sizes=[1]
+11)--------HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(a@0, nv.d - o.a@3)], projection=[__dj_binding_1@1]
+12)----------DataSourceExec: partitions=1, partition_sizes=[1]
+13)----------ProjectionExec: expr=[d@0 as d, __dj_binding_1@1 as __dj_binding_1, a@2 as a, d@0 - a@2 as nv.d - o.a]
+14)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+15)--------------ProjectionExec: expr=[d@0 as d, __dj_binding_1@1 as __dj_binding_1, __dj_binding_1@1 as a]
+16)----------------NestedLoopJoinExec: join_type=Inner, filter=c@0 >= __dj_binding_1@1, projection=[d@2, __dj_binding_1@0]
+17)------------------CoalescePartitionsExec
+18)--------------------MaterializedCteScanExec: name=__dj_domain_2
+19)------------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE nt;
+
+statement ok
+DROP TABLE nv;
+
+# LATERAL. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# An inner `LATERAL` join with a correlated filter.
+query II
+SELECT o.id, s.v FROM lo o, LATERAL (SELECT i.v FROM li i WHERE i.k = o.k) AS s ORDER BY o.id, s.v;
+----
+1 10
+1 20
+1 30
+2 40
+
+# A left `LATERAL` join keeps the rows without a result, with NULLs.
+query II
+SELECT o.id, s.v FROM lo o LEFT JOIN LATERAL (SELECT i.v FROM li i WHERE i.k = o.k AND i.v > o.t) AS s ON true ORDER BY o.id, s.v;
+----
+1 20
+1 30
+2 NULL
+3 NULL
+4 NULL
+
+# `count(*)` returns 0 for a row without matches.
+query II
+SELECT o.id, s.c FROM lo o, LATERAL (SELECT count(*) AS c FROM li i WHERE i.k = o.k) AS s ORDER BY o.id;
+----
+1 3
+2 1
+3 0
+4 0
+
+# The largest value for each row, with a binding compared with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, s.v FROM lo o, LATERAL (SELECT i.v FROM li i WHERE i.k IS NOT DISTINCT FROM o.k ORDER BY i.v DESC LIMIT 1) AS s ORDER BY o.id;
+----
+1 30
+2 40
+4 60
+
+# The `ON` condition of a left `LATERAL` join reads both inputs.
+query II
+SELECT o.id, s.v FROM lo o LEFT JOIN LATERAL (SELECT i.v FROM li i WHERE i.k = o.k) AS s ON s.v > o.t ORDER BY o.id, s.v;
+----
+1 20
+1 30
+2 NULL
+3 NULL
+4 NULL
+
+# The select list of the `LATERAL` subquery reads the outer row.
+query II
+SELECT o.id, s.w FROM lo o, LATERAL (SELECT i.v + o.t AS w FROM li i WHERE i.k = o.k) AS s ORDER BY o.id, s.w;
+----
+1 22
+1 32
+1 42
+2 140
+
+# A grouped aggregate returns no row for a row without matches, so the left
+# join fills in NULL.
+query II
+SELECT o.id, s.m FROM lo o LEFT JOIN LATERAL (SELECT max(i.v) AS m FROM li i WHERE i.k = o.k GROUP BY i.k) AS s ON true ORDER BY o.id;
+----
+1 30
+2 40
+3 NULL
+4 NULL
+
+query TT
+EXPLAIN SELECT o.id, s.v FROM lo o LEFT JOIN LATERAL (SELECT i.v FROM li i WHERE i.k = o.k AND i.v > o.t) AS s ON true ORDER BY o.id, s.v;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST, s.v ASC NULLS LAST
+02)--Projection: o.id, __dj_right_1.v AS v
+03)----Left Join: o.k = __dj_right_1.k Filter: __dj_right_1.v > o.t
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k, t]
+06)------SubqueryAlias: __dj_right_1
+07)--------SubqueryAlias: s
+08)----------Projection: i.v, i.k
+09)------------SubqueryAlias: i
+10)--------------TableScan: li projection=[k, v]
+physical_plan
+01)SortExec: expr=[id@0 ASC NULLS LAST, v@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--HashJoinExec: mode=CollectLeft, join_type=Right, on=[(k@1, k@1)], filter=v@1 > t@0, projection=[id@2, v@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# The cases in section 6 of lateral_join.slt, which fail there because the
+# existing rules don't decorrelate them. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lji(i INTEGER) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE ljt1(id INTEGER, val TEXT) AS VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+CREATE TABLE ljt2(id INTEGER, t1_id INTEGER, data TEXT) AS VALUES   (10, 1, 'x'),   (20, 1, 'y'),   (30, 2, 'z');
+
+statement ok
+CREATE TABLE ljt3(id INTEGER, t2_id INTEGER) AS VALUES (100, 10), (200, 20), (300, 30);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query II rowsort
+SELECT * FROM (SELECT 42) t(a) CROSS JOIN LATERAL (SELECT t.a + 1) ljt2(b);
+----
+42 43
+
+query II rowsort
+SELECT * FROM (VALUES (42), (84)) t(a), LATERAL (SELECT t.a + 1) ljt2(b);
+----
+42 43
+84 85
+
+query II
+SELECT i1.i, sub.s FROM lji i1, LATERAL (SELECT SUM(i2.i + i1.i) AS s FROM lji i2) sub ORDER BY i1.i;
+----
+1 9
+2 12
+3 15
+NULL NULL
+
+query III
+SELECT i1.i, sub1.j, sub2.k FROM lji i1, LATERAL (SELECT i1.i * 2 AS j) sub1, LATERAL (SELECT sub1.j + 1 AS k) sub2 ORDER BY i1.i;
+----
+1 2 3
+2 4 5
+3 6 7
+NULL NULL NULL
+
+query II
+SELECT i1.i, sub.b FROM lji i1 LEFT JOIN LATERAL (SELECT i1.i AS b WHERE i1.i IN (1, 3)) sub ON (i1.i = sub.b) ORDER BY i1.i;
+----
+1 1
+2 NULL
+3 3
+NULL NULL
+
+query II
+SELECT i1.i, sub.b FROM lji i1 LEFT JOIN LATERAL (SELECT i1.i AS b) sub ON (i1.i = sub.b) ORDER BY i1.i;
+----
+1 1
+2 2
+3 3
+NULL NULL
+
+query II
+SELECT i1.i, sub.b FROM lji i1 LEFT JOIN LATERAL (SELECT i1.i + 1 AS b) sub ON (i1.i = sub.b) ORDER BY i1.i;
+----
+1 NULL
+2 NULL
+3 NULL
+NULL NULL
+
+query ITI
+SELECT ljt1.id, ljt1.val, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) < 2 ) AS sub ORDER BY ljt1.id;
+----
+2 b 1
+3 c 0
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) > 1 ) AS sub ORDER BY ljt1.id;
+----
+1 2
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING max(ljt2.id) > 15 ) AS sub ORDER BY ljt1.id;
+----
+1 2
+2 1
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) > ljt1.id ) AS sub ORDER BY ljt1.id;
+----
+1 2
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1 LEFT JOIN LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) > ljt1.id ) AS sub ON true ORDER BY ljt1.id;
+----
+1 2
+2 NULL
+3 NULL
+
+query III
+SELECT ljt1.id, sub.x, sub.y FROM ljt1, LATERAL ( SELECT ljt3.id AS x, ljt2.t1_id AS y FROM ljt3 LEFT JOIN (SELECT * FROM ljt2 WHERE ljt2.t1_id = ljt1.id) AS ljt2 ON ljt3.t2_id = ljt2.id ) AS sub ORDER BY ljt1.id, sub.x;
+----
+1 100 1
+1 200 1
+1 300 NULL
+2 100 NULL
+2 200 NULL
+2 300 2
+3 100 NULL
+3 200 NULL
+3 300 NULL
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE lji;
+
+statement ok
+DROP TABLE ljt1;
+
+statement ok
+DROP TABLE ljt2;
+
+statement ok
+DROP TABLE ljt3;
+
+# Subqueries in conditional branches. A subquery runs only for the rows that
+# reach it, so it must not raise an error for a binding that only other rows
+# have. DuckDB evaluates these subqueries for every row and raises the
+# errors, so the expected rows are derived by hand from the tables.
+
+statement ok
+CREATE TABLE gt(a INT, b INT) AS VALUES (0, NULL), (1, 1), (2, 1);
+
+statement ok
+CREATE TABLE gu(k INT, v INT) AS VALUES (0, 5), (1, 10), (2, 20);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# The subquery divides by `gt.a`, which is 0 only in a row that doesn't take
+# the branch. D holds only the bindings of the rows that take it.
+query II
+SELECT a, CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+query TT
+EXPLAIN SELECT a, CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+logical_plan
+01)Sort: gt.a ASC NULLS LAST
+02)--Projection: gt.a, CASE WHEN gt.a != Int32(0) THEN __dj_scalar_1 ELSE Int64(-1) END AS x
+03)----MaterializedCte: name=__dj_domain_3
+04)------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[]]
+05)--------Projection: gt.a AS __dj_binding_2
+06)----------Filter: gt.a != Int32(0) IS TRUE
+07)------------TableScan: gt projection=[a]
+08)------Projection: gt.a, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+09)--------Left Join: gt.a = __dj_right_7.__dj_binding_2
+10)----------TableScan: gt projection=[a]
+11)----------SubqueryAlias: __dj_right_7
+12)------------Projection: Int64(10) / CAST(__dj_domain_scan_4.__dj_binding_2 AS Int64) + CAST(CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int32(NULL) ELSE __dj_grouped_5.max(gu.v) END AS Int64) AS __dj_scalar_1, __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+13)--------------Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+14)----------------SubqueryAlias: __dj_domain_scan_4
+15)------------------MaterializedCteScan: name=__dj_domain_3
+16)----------------SubqueryAlias: __dj_grouped_5
+17)------------------Projection: __dj_binding_2, max(gu.v) AS max(gu.v), Boolean(true) AS __dj_present_6
+18)--------------------Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(gu.v)]]
+19)----------------------Projection: gu.v, __dj_binding_2
+20)------------------------Inner Join: gu.k = __dj_binding_2
+21)--------------------------TableScan: gu projection=[k, v]
+22)--------------------------MaterializedCteScan: name=__dj_domain_3
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[a@0 as a, CASE WHEN a@0 != 0 THEN __dj_scalar_1@1 ELSE -1 END as x]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------MaterializedCteExec: name=__dj_domain_3
+06)----------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+07)------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+08)--------------AggregateExec: mode=Partial, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[]
+09)----------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)------------------ProjectionExec: expr=[a@0 as __dj_binding_2]
+11)--------------------FilterExec: (a@0 != 0) IS NOT DISTINCT FROM true
+12)----------------------DataSourceExec: partitions=1, partition_sizes=[1]
+13)----------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(__dj_binding_2@1, a@0)], projection=[a@2, __dj_scalar_1@0], NullsEqual: true
+14)------------CoalescePartitionsExec
+15)--------------ProjectionExec: expr=[10 / CAST(__dj_binding_2@0 AS Int64) + CAST(CASE WHEN __dj_present_6@1 IS NULL THEN NULL ELSE max(gu.v)@2 END AS Int64) as __dj_scalar_1, __dj_binding_2@0 as __dj_binding_2]
+16)----------------HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__dj_binding_2@0, __dj_binding_2@0)], projection=[__dj_binding_2@0, __dj_present_6@3, max(gu.v)@2], NullsEqual: true
+17)------------------CoalescePartitionsExec
+18)--------------------MaterializedCteScanExec: name=__dj_domain_3
+19)------------------ProjectionExec: expr=[__dj_binding_2@0 as __dj_binding_2, max(gu.v)@1 as max(gu.v), true as __dj_present_6]
+20)--------------------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_2@0 as __dj_binding_2], aggr=[max(gu.v)]
+21)----------------------RepartitionExec: partitioning=Hash([__dj_binding_2@0], 4), input_partitions=4
+22)------------------------AggregateExec: mode=Partial, gby=[__dj_binding_2@1 as __dj_binding_2], aggr=[max(gu.v)]
+23)--------------------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+24)----------------------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__dj_binding_2@0, k@0)], projection=[v@2, __dj_binding_2@0]
+25)------------------------------CoalescePartitionsExec
+26)--------------------------------MaterializedCteScanExec: name=__dj_domain_3
+27)------------------------------DataSourceExec: partitions=1, partition_sizes=[1]
+28)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The predicate that divides by `gt.a` moves up to the join. The guard comes
+# first in the join's filter, so the join doesn't evaluate the division for
+# the row that doesn't take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 10 / gt.a > 1) ELSE false END AS x FROM gt ORDER BY a;
+----
+0 false
+1 true
+2 true
+
+query TT
+EXPLAIN SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 10 / gt.a > 1) ELSE false END AS x FROM gt ORDER BY a;
+----
+logical_plan
+01)Sort: gt.a ASC NULLS LAST
+02)--Projection: gt.a, CASE WHEN gt.a != Int32(0) THEN __dj_right_2.mark ELSE Boolean(false) END AS x
+03)----LeftMark Join: gt.a = __dj_right_2.k Filter: gt.a != Int32(0) IS TRUE AND CASE WHEN gt.a != Int32(0) IS TRUE THEN Int64(10) / CAST(gt.a AS Int64) > Int64(1) END
+04)------TableScan: gt projection=[a]
+05)------SubqueryAlias: __dj_right_2
+06)--------Projection: gu.k
+07)----------Filter: __common_expr_2 AND CASE WHEN __common_expr_2 THEN Int64(10) / CAST(gu.k AS Int64) > Int64(1) END AND __common_expr_2 AND CASE WHEN __common_expr_2 THEN Int64(10) / CAST(gu.k AS Int64) > Int64(1) END
+08)------------Projection: gu.k != Int32(0) IS TRUE AS __common_expr_2, gu.k
+09)--------------TableScan: gu projection=[k]
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[a@0 as a, CASE WHEN a@0 != 0 THEN mark@1 ELSE false END as x]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, a@0)], filter=(a@0 != 0) IS NOT DISTINCT FROM true AND CASE WHEN (a@0 != 0) IS NOT DISTINCT FROM true THEN 10 / CAST(a@0 AS Int64) > 1 END
+06)----------FilterExec: __common_expr_2@0 AND CASE WHEN __common_expr_2@0 THEN 10 / CAST(k@1 AS Int64) > 1 END AND __common_expr_2@0 AND CASE WHEN __common_expr_2@0 THEN 10 / CAST(k@1 AS Int64) > 1 END, projection=[k@1]
+07)------------ProjectionExec: expr=[(k@0 != 0) IS NOT DISTINCT FROM true as __common_expr_2, k@0 as k]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A subquery in a later `WHEN` condition. The guard evaluates `10 / a` only
+# for the rows for which `a = 0` isn't true, as the `CASE` does.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 WHEN 10 / a > 6 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -2 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 -2
+
+# The `IN` comparison becomes a join key, which the join evaluates for every
+# row, so it reads `10 / a` only for the rows that take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN 10 / a IN (SELECT v FROM gu WHERE gu.k >= gt.a) END AS x FROM gt ORDER BY a;
+----
+0 NULL
+1 true
+2 false
+
+# Each branch has a dependent join and a D of its own, so the binding 0 is in
+# the first subquery's D and not in the second's.
+query II
+SELECT a, CASE WHEN a = 0 THEN (SELECT count(*) FROM gu WHERE gu.k = gt.a) WHEN a > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 1
+1 20
+2 25
+
+# A subquery in `ELSE`.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A condition that is NULL isn't true, so the row with `b` NULL doesn't take
+# the branch.
+query II
+SELECT a, CASE WHEN b > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A subquery in a nested `CASE` gets the outer guard too.
+query II
+SELECT a, CASE WHEN a > 0 THEN CASE WHEN a < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE 0 END ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 0
+
+# A `CASE` with an operand compares it with each `WHEN` value.
+query II
+SELECT a, CASE a WHEN 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A `CASE` in a filter.
+query I
+SELECT a FROM gt WHERE CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) > 20 ELSE true END ORDER BY a;
+----
+0
+2
+
+# A row that takes the branch still gets the error.
+query error Divide by zero
+SELECT a, CASE WHEN a >= 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+# The guard would be evaluated twice, for D and in the `CASE`, and a volatile
+# guard can give two answers, so the rule declines it.
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, CASE WHEN random() < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE gt;
+
+statement ok
+DROP TABLE gu;
+
+# Subqueries in aggregate functions: in an argument, in a `FILTER` and in an
+# `ORDER BY` within the function. Expected rows from DuckDB, unless a comment
+# says otherwise.
+statement ok
+CREATE TABLE ao(k INT, g VARCHAR, f BOOLEAN) AS VALUES (0, 'p', false), (1, 'p', true), (2, 'p', false), (2, 'q', true), (3, 'q', NULL), (NULL, 'q', true);
+
+statement ok
+CREATE TABLE ai(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 5), (3, NULL);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 25
+q 5
+
+# Without `GROUP BY`, and a count that is 0 for an outer row without a match.
+query II
+SELECT count((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS c, sum((SELECT count(*) FROM ai WHERE ai.k = ao.k)) AS n FROM ao;
+----
+3 5
+
+query TI
+SELECT g, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 2
+
+query TI
+SELECT g, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k AND ai.v > 6)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 3
+
+query TI
+SELECT g, count(*) FILTER (WHERE ao.k IN (SELECT ai.k FROM ai WHERE ai.v > ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 1
+
+query TI
+SELECT g, count(*) FILTER (WHERE ao.k NOT IN (SELECT ai.v FROM ai WHERE ai.k = ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 3
+q 2
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) FILTER (WHERE f) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 20
+q 5
+
+query I
+SELECT count(DISTINCT (SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS c FROM ao;
+----
+2
+
+# A `HAVING` reads the aggregate's output by its name.
+query T
+SELECT g FROM ao GROUP BY g HAVING sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) > 20 ORDER BY g;
+----
+p
+
+query TI
+SELECT g, max((SELECT max(v) FROM ai WHERE ai.k = ao.k)) - min((SELECT min(v) FROM ai WHERE ai.k = ao.k)) AS d FROM ao GROUP BY g ORDER BY g;
+----
+p 15
+q 0
+
+# The argument is evaluated only for the rows that pass the `FILTER`, as for
+# `sum(10 / k) FILTER (WHERE k <> 0)`, so the row with k = 0 doesn't divide by
+# zero. Rows by hand: DuckDB evaluates the argument for every row and fails.
+query TI
+SELECT g, sum((SELECT 10 / ao.k + max(v) FROM ai WHERE ai.k = ao.k)) FILTER (WHERE ao.k <> 0) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 40
+q 10
+
+# A subquery in the argument and one in the `FILTER`.
+query TI
+SELECT g, sum(CAST(EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k) AS INT)) FILTER (WHERE (SELECT max(v) FROM ai WHERE ai.k = ao.k) > 5) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 1
+q NULL
+
+query TT
+SELECT g, string_agg(CAST(k AS VARCHAR), ',' ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) DESC NULLS LAST, k) AS l FROM ao GROUP BY g ORDER BY g;
+----
+p 1,2,0
+q 2,3
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS s FROM ao GROUP BY ROLLUP(g) ORDER BY g NULLS LAST;
+----
+p 25
+q 5
+NULL 30
+
+# Subqueries in `ORDER BY`. The analyzer rejects a correlated scalar subquery
+# in a `Sort`, so when the option is on an analyzer rule moves it into a
+# projection below the `Sort`. Expected rows from DuckDB.
+query IT
+SELECT k, g FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) DESC NULLS LAST, g, k NULLS LAST;
+----
+1 p
+2 p
+2 q
+0 p
+3 q
+NULL q
+
+# With a fetch.
+query I
+SELECT k FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) NULLS FIRST, k NULLS FIRST LIMIT 3;
+----
+NULL
+0
+3
+
+query TI
+SELECT g, k FROM ao ORDER BY EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k), g, k NULLS LAST;
+----
+p 0
+q NULL
+p 1
+p 2
+q 2
+q 3
+
+query IT
+SELECT k, g FROM ao ORDER BY ao.k IN (SELECT ai.k FROM ai WHERE ai.v > ao.k) DESC NULLS LAST, k NULLS LAST, g;
+----
+1 p
+2 p
+2 q
+0 p
+3 q
+NULL q
+
+# The subquery reads a column that the select list leaves out.
+query I
+SELECT k + 1 AS k1 FROM ao ORDER BY (SELECT count(*) FROM ai WHERE ai.k = ao.k), k1 NULLS LAST;
+----
+1
+NULL
+3
+3
+4
+2
+
+# Above an aggregate, the subquery reads a grouping column.
+query TI
+SELECT g, sum(k) AS s FROM ao GROUP BY g ORDER BY (SELECT count(*) FROM ai WHERE ai.v > CASE ao.g WHEN 'p' THEN 6 ELSE 0 END) DESC, g;
+----
+q 5
+p 3
+
+# In a subquery of its own.
+query I
+SELECT x.k FROM (SELECT k FROM ao WHERE k IS NOT NULL ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) LIMIT 2) x ORDER BY x.k;
+----
+2
+2
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+# With the option off, the analyzer still rejects it.
+query error Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes
+SELECT k FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k);
+
+statement ok
+DROP TABLE ao;
+
+statement ok
+DROP TABLE ai;

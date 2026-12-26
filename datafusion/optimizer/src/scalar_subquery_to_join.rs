@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    existing_decorrelation_disabled,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -77,6 +78,9 @@ impl OptimizerRule for ScalarSubqueryToJoin {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if existing_decorrelation_disabled(config) {
+            return Ok(Transformed::no(plan));
+        }
         match plan {
             LogicalPlan::Filter(filter) => {
                 let physical_uncorrelated = config

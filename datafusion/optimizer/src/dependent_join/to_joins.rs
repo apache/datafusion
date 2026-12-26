@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! Replaces dependent joins with ordinary joins: the second phase of
+//! [`DecorrelateDependentJoins`](super::DecorrelateDependentJoins).
+//!
+//! The rule walks the plan from the top down and calls
+//! [`remove_dependent_join`] for each [`DependentJoin`] that the first phase,
+//! in [`super::from_subqueries`], created. Each function that can fail to
+//! remove a dependent join returns a [`Removal`]: the replacement plan, or the
+//! reason why the rule refuses. A refusal goes up unchanged, and the rule then
+//! returns its input plan.
+//!
+//! # The three steps of [`remove_dependent_join`]
+//!
+//! 1. Choose the join type from the kind, and refuse what the rule can't
+//!    remove yet: a scalar subquery that [`returns_one_row_per_binding`]
+//!    can't show to return at most one row per binding, a subquery expression
+//!    inside the right input that reads the left input
+//!    ([`find_left_column_read_by_subquery`]), or a volatile guard.
+//! 2. The fast path: if every expression of the right input that reads a
+//!    binding is a conjunct that [`pull_up`] can move up to the join, join on
+//!    those conjuncts ([`join_on_pulled_up_predicates`]). [`PulledUp`] holds the
+//!    right input without the conjuncts, and the conjuncts.
+//! 3. The general path, through the binding domain $D$ (Neumann and Kemper
+//!    2015). Refuse if the right input still contains a correlated subquery
+//!    expression ([`find_correlated_subquery`]). Otherwise build $D$, the
+//!    distinct bindings of the left input for which the guard is true, push
+//!    the dependent join down the right input with [`Domain::push_down`],
+//!    and join the left input with the result on the bindings, NULL equal to
+//!    NULL.
+//!
+//! The rest of this module serves those steps:
+//!
+//! | Item                     | Purpose                                                                                       |
+//! | ------------------------ | --------------------------------------------------------------------------------------------- |
+//! | [`SharedLeft`]           | Reads the left input twice, once for $D$ and once for the join: evaluated twice if that is cheap and deterministic ([`can_evaluate_twice`]), materialized otherwise |
+//! | [`AliasedRight`]         | Puts the new right input under a fresh alias, so its columns can't clash with those of the left input, and finds a column by its position before the alias |
+//! | [`join_inputs`]          | Builds the join for both paths: keys, condition, pulled-up predicates, guard, and the null-aware mark join for `IN` |
+//! | [`evaluate_under_guard`] | Evaluates the parts of the condition and of the pulled-up predicates that read only the left input under the guard |
+//! | [`restore_schema`]       | Gives the join the schema of the dependent join it replaces                                   |
+//!
+//! # The push-down
+//!
+//! [`Domain::push_down`] returns $D \bowtie^{dep} R$ without dependent join:
+//! for each row of $D$, the rows of $R$ for that binding, with the columns of
+//! $D$ added. It has one function for each operator it can push through. A
+//! subtree that reads no binding becomes a cross join with $D$, and at any
+//! other operator that reads a binding, the push-down refuses.
+//!
+//! When the push-down meets the dependent join of a nested subquery, it pushes
+//! $D$ into that join's left input and calls [`remove_dependent_join`] on it
+//! right away (`Domain::push_through_dependent_join`). The two functions call
+//! each other recursively, and that is how the general path removes the
+//! dependent joins nested in a right input. After the fast path, the walk of
+//! the rule reaches them in the new plan and removes them itself.
+//!
+//! # Examples
+//!
+//! These plans are the output of the rule (`logical_plan after
+//! decorrelate_dependent_joins` in `EXPLAIN VERBOSE`), for tables `t1(a, k, v)`
+//! and `t2(k, v)`.
+//!
+//! The fast path: for
+//! `SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = t1.k)`,
+//! [`pull_up`] moves `t2.k = outer_ref(t1.k)` up to the join, and adds `t2.k`
+//! to the subquery's projection:
+//!
+//! ```text
+//! Projection: t1.a
+//!   LeftSemi Join:  Filter: __dj_right_1.k = t1.k
+//!     TableScan: t1
+//!     SubqueryAlias: __dj_right_1
+//!       Projection: Int64(1), t2.k
+//!         TableScan: t2
+//! ```
+//!
+//! The general path, continuing the example of [`super::from_subqueries`]:
+//! [`pull_up`] can't pass the aggregate, so the rule builds $D$
+//! (`__dj_domain_3`) from the rows that take the `THEN`. The left input is a
+//! plain scan, so [`SharedLeft`] reads it twice. The push-down cross joins the
+//! scan of `t2` with $D$, replaces the outer reference with `__dj_binding_2`,
+//! groups by it, and adds a row for each binding without input rows, in which
+//! `max` is NULL (the left join of `__dj_domain_scan_4` with `__dj_grouped_5`).
+//! [`restore_schema`] adds the projection above the final left join.
+//!
+//! ```text
+//! Projection: t1.a, CASE WHEN t1.a > Int32(1) THEN __dj_scalar_1 END AS CASE WHEN t1.a > Int64(1) THEN max(t2.v) END
+//!   MaterializedCte: name=__dj_domain_3
+//!     Distinct:
+//!       Projection: t1.k AS __dj_binding_2
+//!         Filter: t1.a > Int32(1) IS TRUE
+//!           TableScan: t1
+//!     Projection: t1.a, t1.k, t1.v, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+//!       Left Join: t1.k = __dj_right_7.__dj_binding_2
+//!         TableScan: t1
+//!         SubqueryAlias: __dj_right_7
+//!           Projection: max(t2.v) AS __dj_scalar_1, __dj_binding_2
+//!             Projection: max(t2.v), __dj_binding_2
+//!               Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int32(NULL) ELSE __dj_grouped_5.max(t2.v) END AS max(t2.v), __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+//!                 Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+//!                   SubqueryAlias: __dj_domain_scan_4
+//!                     MaterializedCteScan: name=__dj_domain_3
+//!                   SubqueryAlias: __dj_grouped_5
+//!                     Projection: __dj_binding_2, max(t2.v) AS max(t2.v), Boolean(true) AS __dj_present_6
+//!                       Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(t2.v)]]
+//!                         Filter: t2.k = __dj_binding_2
+//!                           Cross Join:
+//!                             TableScan: t2
+//!                             MaterializedCteScan: name=__dj_domain_3
+//! ```
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, NullEquality, Result, internal_err,
+};
+use datafusion_expr::expr::{BinaryExpr, Case};
+use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::logical_plan::{FetchType, Projection, SubqueryAlias};
+use datafusion_expr::registry::FunctionRegistry;
+use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::{
+    Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCteBuilder, Operator, binary_expr, lit,
+};
+
+use crate::decorrelate::is_partitionable_equality;
+use crate::decorrelate_predicate_subquery::key_may_be_null_in_scope;
+use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
+
+use super::node::{DependentJoin, DependentJoinKind};
+use super::pull_up::{PulledUp, pull_up};
+use super::push_down::Domain;
+use super::{Names, Removal};
+
+/// Replaces a dependent join with ordinary joins.
+///
+/// If the right input reads bindings only in filters that can move up to the
+/// join, the dependent join becomes an ordinary join with those filters as its
+/// condition. Otherwise the right input is evaluated once for each row of the
+/// binding domain $D$, and a join matches the results to the rows of the left
+/// input (Neumann and Kemper 2015, §3.2):
+///
+/// $L \bowtie^{dep} R \equiv L \bowtie_{L =_{A(D)} D} (D \bowtie^{dep} R)$
+pub(super) fn remove_dependent_join(
+    join: &DependentJoin,
+    names: &Names,
+    registry: Option<&dyn FunctionRegistry>,
+) -> Result<Removal> {
+    let join_type = match &join.kind {
+        DependentJoinKind::Semi => JoinType::LeftSemi,
+        DependentJoinKind::Anti => JoinType::LeftAnti,
+        DependentJoinKind::Mark { .. } => JoinType::LeftMark,
+        // DataFusion has no join that fails when a row of the left input finds
+        // a second match. Until it has one, the rule accepts only a right input
+        // that returns at most one row for each binding, for which a left join
+        // gives the same rows.
+        DependentJoinKind::Single if returns_one_row_per_binding(&join.right) => {
+            JoinType::Left
+        }
+        DependentJoinKind::Single => {
+            return Ok(Removal::Declined(format!(
+                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY or grouped by columns fixed by outer references, or in a limit of one row",
+                join.right.display()
+            )));
+        }
+        DependentJoinKind::Inner => JoinType::Inner,
+        DependentJoinKind::Left => JoinType::Left,
+    };
+
+    // The bindings are the outer references of the right input's own
+    // operators. A subquery inside the right input can read columns of the
+    // left input as well, which no binding stands for.
+    if let Some(column) = find_left_column_read_by_subquery(join)? {
+        return Ok(Removal::Declined(format!(
+            "a subquery inside the {} subquery reads the column {} of the left input `{}`",
+            join.kind,
+            column.flat_name(),
+            join.left.display()
+        )));
+    }
+
+    // The guard is evaluated twice: for D and in the expression that reads
+    // the subquery's column. A volatile guard can be true in one and false in
+    // the other.
+    if let Some(guard) = join.guard.as_ref().filter(|guard| guard.is_volatile()) {
+        return Ok(Removal::Declined(format!(
+            "the guard {guard} of the {} subquery is volatile",
+            join.kind
+        )));
+    }
+
+    // If the right input reads bindings only in filters that can move up to
+    // the join, join on those filters and build no D.
+    if let Some(pulled_up) = pull_up(
+        Arc::unwrap_or_clone(Arc::clone(&join.right)),
+        &join.bindings,
+    )? {
+        return join_on_pulled_up_predicates(join, join_type, pulled_up, names);
+    }
+
+    if let Some(subquery) = find_correlated_subquery(&join.right)? {
+        return Ok(Removal::Declined(format!(
+            "the {} subquery contains the correlated subquery `{subquery}`",
+            join.kind
+        )));
+    }
+
+    // Build D from the rows of the left input for which the guard is true, so
+    // that the right input is evaluated only for bindings that the original
+    // expression evaluates it for. Each binding gets a column with a fresh
+    // name, which no column of the right input has.
+    let left = SharedLeft::new(Arc::unwrap_or_clone(Arc::clone(&join.left)), names)?;
+    let bindings = join
+        .bindings
+        .iter()
+        .map(|column| (column.clone(), names.next("binding")))
+        .collect::<Vec<_>>();
+    let mut guarded_left = LogicalPlanBuilder::from(left.read());
+    if let Some(guard) = &join.guard {
+        guarded_left = guarded_left.filter(guard.clone())?;
+    }
+    let domain_body = guarded_left
+        .project(
+            bindings
+                .iter()
+                .map(|(column, name)| Expr::Column(column.clone()).alias(name)),
+        )?
+        .distinct()?
+        .build()?;
+    let domain_cte = MaterializedCteBuilder::new(names.next("domain"), domain_body);
+
+    let domain = Domain {
+        cte: &domain_cte,
+        bindings: &bindings,
+        names,
+        registry,
+    };
+    let right = match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&join.right)))? {
+        Removal::Removed(right) => right,
+        declined @ Removal::Declined(_) => return Ok(declined),
+    };
+
+    // Match each row of the left input with the results for its bindings.
+    let right = AliasedRight::new(right, &names.next("right"))?;
+    let keys = bindings
+        .iter()
+        .map(|(column, name)| {
+            Ok((
+                column.clone(),
+                right.column(&Column::new_unqualified(name))?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // D holds only the bindings of the rows for which the guard is true.
+    let joined = match join_inputs(
+        left.read(),
+        &right,
+        join,
+        join_type,
+        keys,
+        vec![],
+        None,
+        names,
+    )? {
+        Removal::Removed(joined) => joined,
+        declined @ Removal::Declined(_) => return Ok(declined),
+    };
+
+    let plan = domain_cte.build(joined)?.into();
+    Ok(Removal::Removed(left.wrap(plan)?))
+}
+
+/// Joins the left input of `join` with the right input from which [`pull_up()`]
+/// removed the predicates that read bindings, on those predicates.
+fn join_on_pulled_up_predicates(
+    join: &DependentJoin,
+    join_type: JoinType,
+    pulled_up: PulledUp,
+    names: &Names,
+) -> Result<Removal> {
+    let PulledUp { plan, predicates } = pulled_up;
+    let right = AliasedRight::new(plan, &names.next("right"))?;
+    join_inputs(
+        Arc::unwrap_or_clone(Arc::clone(&join.left)),
+        &right,
+        join,
+        join_type,
+        vec![],
+        predicates,
+        // Without D, nothing else restricts the right input to the rows for
+        // which the guard is true.
+        join.guard.as_ref(),
+        names,
+    )
+}
+
+/// Builds the join that replaces `join`, with the schema of `join`.
+///
+/// The join matches each row of `left` with the rows of `right` whose `keys`
+/// are equal, and for which the condition of `join` and the `predicates` are
+/// true. The condition and the predicates read the columns of `left` as outer
+/// references, and those of the right input as columns of the plan before
+/// the alias.
+///
+/// If `guard` is given, the join matches only the rows of `left` for which it
+/// is true. The parts of the condition and of the predicates that read only
+/// `left` are evaluated only for the rows for which the guard of `join` is
+/// true, given or not: a join key, which `ExtractEquijoinPredicate` takes from
+/// the equalities of the filter, is evaluated for every row.
+///
+/// In `keys`, NULL equals NULL: a row of D stands for one combination of
+/// binding values, including combinations that contain NULL.
+///
+/// Declines if `join` needs a null-aware mark join and its `IN` comparison
+/// wouldn't become the first join key, which that join reads as the `IN`
+/// value.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two callers build the keys, predicates and guard differently"
+)]
+fn join_inputs(
+    left: LogicalPlan,
+    right: &AliasedRight,
+    join: &DependentJoin,
+    join_type: JoinType,
+    keys: Vec<(Column, Column)>,
+    predicates: Vec<Expr>,
+    guard: Option<&Expr>,
+    names: &Names,
+) -> Result<Removal> {
+    let read = |expr: Expr| -> Result<Expr> {
+        let expr = right.read_in(expr)?;
+        match &join.guard {
+            Some(join_guard) => {
+                evaluate_under_guard(expr, join_guard, join.left.schema())
+            }
+            None => Ok(expr),
+        }
+    };
+
+    // The comparison of `IN` needs a null-aware mark join only if its value or
+    // the subquery's column can be NULL for a row in the scope of an outer row,
+    // as in `DecorrelatePredicateSubquery`: `x IN (SELECT y FROM t WHERE y = x)`
+    // can't be UNKNOWN.
+    let in_comparison = match (&join.kind, &join.condition) {
+        (DependentJoinKind::Mark { .. }, Some(condition)) => {
+            let Expr::BinaryExpr(BinaryExpr {
+                left: value,
+                op: Operator::Eq,
+                right: subquery_column,
+            }) = condition
+            else {
+                return internal_err!(
+                    "the condition of a mark join is not `value = column`"
+                );
+            };
+            let value = strip_outer_reference(value.as_ref().clone());
+            let null_aware = key_may_be_null_in_scope(
+                value.nullable(join.left.schema())?,
+                &value,
+                true,
+                &predicates,
+            ) || key_may_be_null_in_scope(
+                subquery_column.nullable(&right.unaliased)?,
+                subquery_column,
+                false,
+                &predicates,
+            );
+            null_aware.then_some((value, subquery_column.as_ref().clone()))
+        }
+        _ => None,
+    };
+
+    let Some((value, subquery_column)) = in_comparison else {
+        let mut filter = join
+            .condition
+            .iter()
+            .cloned()
+            .chain(predicates)
+            .map(read)
+            .collect::<Result<Vec<_>>>()?;
+        // The guard comes first: an `AND` evaluates a conjunct that fails only
+        // on the rows that the conjuncts before it don't decide.
+        if let Some(guard) = guard {
+            filter.insert(0, guard.clone());
+        }
+        // The builder refuses a semi or anti join without a condition, so an
+        // empty condition is `true`, as in `DecorrelatePredicateSubquery`.
+        if keys.is_empty() && filter.is_empty() {
+            filter.push(lit(true));
+        }
+        // `ExtractEquijoinPredicate` moves the equalities of the filter to the
+        // keys only if the join compares keys with NULL equal to nothing.
+        let null_equality = if keys.is_empty() {
+            NullEquality::NullEqualsNothing
+        } else {
+            NullEquality::NullEqualsNull
+        };
+        let (left_keys, right_keys): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+        let joined = LogicalPlanBuilder::from(left)
+            .join_detailed(
+                right.plan.clone(),
+                join_type,
+                (left_keys, right_keys),
+                conjunction(filter),
+                null_equality,
+            )?
+            .build()?;
+        return Ok(Removal::Removed(restore_schema(joined, join, right)?));
+    };
+
+    // A null-aware mark join gives the three-valued result of the comparison.
+    // It reads its first key as the `IN` value and compares its other keys with
+    // NULL equal to nothing, so the keys of D go in the filter.
+    //
+    // A constant value can't be a join key, so it becomes a column of the left
+    // input, as in `DecorrelatePredicateSubquery`.
+    let (left, value) = if value.column_refs().is_empty() {
+        let name = names.next("value");
+        let projected = LogicalPlanBuilder::from(left)
+            .project(
+                join.left
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .map(Expr::Column)
+                    .chain([value.alias(&name)]),
+            )?
+            .build()?;
+        (projected, Expr::Column(Column::new_unqualified(name)))
+    } else {
+        (left, value)
+    };
+    let comparison = match &join.guard {
+        Some(join_guard) => evaluate_under_guard(value, join_guard, join.left.schema())?,
+        None => value,
+    }
+    .eq(Expr::Column(right.column(match &subquery_column {
+        Expr::Column(column) => column,
+        _ => return internal_err!("the subquery column of `IN` is not a column"),
+    })?));
+    // A guard before the comparison consists of `IS TRUE` and `IS NOT TRUE`
+    // terms, so it holds no equality.
+    let filter = guard
+        .cloned()
+        .into_iter()
+        .chain([comparison.clone()])
+        .chain(
+            predicates
+                .into_iter()
+                .map(read)
+                .collect::<Result<Vec<_>>>()?,
+        )
+        .chain(keys.into_iter().map(|(left_key, right_key)| {
+            binary_expr(
+                Expr::Column(left_key),
+                Operator::IsNotDistinctFrom,
+                Expr::Column(right_key),
+            )
+        }))
+        .collect::<Vec<_>>();
+
+    // `ExtractEquijoinPredicate` takes the keys from the equalities of the
+    // filter in order, and leaves an equality over types it can't hash in the
+    // filter. If the comparison wouldn't be the first key, the join would read
+    // another key as the `IN` value.
+    let filter = conjunction(filter);
+    let (equijoin_keys, _) = split_eq_and_noneq_join_predicate(
+        filter.clone().unwrap_or_else(|| lit(true)),
+        left.schema(),
+        right.plan.schema(),
+    )?;
+    let Expr::BinaryExpr(BinaryExpr {
+        left: comparison_value,
+        right: comparison_column,
+        ..
+    }) = &comparison
+    else {
+        return internal_err!("the comparison of `IN` is not an equality");
+    };
+    if equijoin_keys.first()
+        != Some(&(
+            comparison_value.as_ref().clone(),
+            comparison_column.as_ref().clone(),
+        ))
+    {
+        return Ok(Removal::Declined(format!(
+            "the comparison {comparison} of the IN subquery doesn't become the first key of its null-aware join"
+        )));
+    }
+
+    let joined = LogicalPlanBuilder::from(left)
+        .join_detailed_with_options(
+            right.plan.clone(),
+            join_type,
+            (Vec::<Column>::new(), Vec::<Column>::new()),
+            filter,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?
+        .build()?;
+    let LogicalPlan::Join(joined) = joined else {
+        return internal_err!("the builder returned a plan that is not a join");
+    };
+    let joined = LogicalPlan::Join(joined.with_null_aware_value_keys(1));
+    Ok(Removal::Removed(restore_schema(joined, join, right)?))
+}
+
+/// Replaces each largest part of `expr` that reads columns of `left_schema`
+/// and no other columns, and that isn't a column itself, with `CASE WHEN guard
+/// THEN part END`, which evaluates the part only for the rows for which
+/// `guard` is true.
+fn evaluate_under_guard(
+    expr: Expr,
+    guard: &Expr,
+    left_schema: &DFSchema,
+) -> Result<Expr> {
+    expr.transform_down(|expr| {
+        let columns = expr.column_refs();
+        let reads_only_left = !columns.is_empty()
+            && columns.iter().all(|column| left_schema.has_column(column));
+        if !reads_only_left || matches!(expr, Expr::Column(_)) {
+            return Ok(Transformed::no(expr));
+        }
+        let guarded = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(guard.clone()), Box::new(expr))],
+            None,
+        ));
+        Ok(Transformed::new(guarded, true, TreeNodeRecursion::Jump))
+    })
+    .data()
+}
+
+/// The right input of the join that replaces a dependent join, under an alias
+/// that keeps its columns apart from those of the left input when both read
+/// the same table.
+///
+/// The alias renames the columns whose names repeat (`k`, `k:1`), so a column
+/// of the aliased plan is found by its position in the plan before the alias.
+struct AliasedRight {
+    plan: LogicalPlan,
+    alias: String,
+    unaliased: DFSchemaRef,
+}
+
+impl AliasedRight {
+    fn new(plan: LogicalPlan, alias: &str) -> Result<Self> {
+        let unaliased = Arc::clone(plan.schema());
+        let plan = LogicalPlanBuilder::from(plan).alias(alias)?.build()?;
+        Ok(Self {
+            plan,
+            alias: alias.to_string(),
+            unaliased,
+        })
+    }
+
+    /// Returns the column of the aliased plan that is `column` of the plan
+    /// before the alias.
+    fn column(&self, column: &Column) -> Result<Column> {
+        let index = self.unaliased.index_of_column(column)?;
+        Ok(Column::from(self.plan.schema().qualified_field(index)))
+    }
+
+    /// Rewrites `expr`, which reads the columns of the left input as outer
+    /// references and those of the plan before the alias as columns, to read
+    /// both as columns of the join.
+    fn read_in(&self, expr: Expr) -> Result<Expr> {
+        expr.transform_up(|expr| match expr {
+            Expr::Column(column) => {
+                Ok(Transformed::yes(Expr::Column(self.column(&column)?)))
+            }
+            Expr::OuterReferenceColumn(_, column) => {
+                Ok(Transformed::yes(Expr::Column(column)))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .data()
+    }
+}
+
+/// Returns `joined`, the join that replaces `join`, with the schema of `join`.
+///
+/// For a kind that returns the columns of the right input, `joined` also
+/// returns the columns that the rule added to the right input, and returns the
+/// right input's columns under the alias of `right`.
+fn restore_schema(
+    joined: LogicalPlan,
+    join: &DependentJoin,
+    right: &AliasedRight,
+) -> Result<LogicalPlan> {
+    let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
+    let right_columns = match &join.kind {
+        DependentJoinKind::Semi | DependentJoinKind::Anti => return Ok(joined),
+        // `LeftMark` names its column `mark` and qualifies it with the alias
+        // of the right input.
+        DependentJoinKind::Mark { column } => {
+            vec![
+                Expr::Column(Column::new(Some(right.alias.as_str()), "mark"))
+                    .alias(column),
+            ]
+        }
+        DependentJoinKind::Inner
+        | DependentJoinKind::Left
+        | DependentJoinKind::Single => {
+            join.right
+                .schema()
+                .iter()
+                .map(|(qualifier, field)| {
+                    let column = right.column(&Column::from((qualifier, field)))?;
+                    Ok(Expr::Column(column)
+                        .alias_qualified(qualifier.cloned(), field.name()))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
+    LogicalPlanBuilder::from(joined)
+        .project(left_columns.chain(right_columns))?
+        .build()
+}
+
+/// Returns true if `plan` ends in an aggregate or in a limit of at most one
+/// row, through operators that return at most as many rows as their input, so
+/// that it returns at most one row for each binding.
+///
+/// The aggregate has no `GROUP BY`, or groups only by columns that filters
+/// directly below it fix for each binding, as in
+/// `WHERE t2.a = t1.a GROUP BY t2.a`: for one binding, all its input rows then
+/// have the same group key.
+fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(Projection { input, .. })
+        | LogicalPlan::Filter(Filter { input, .. })
+        | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => {
+            returns_one_row_per_binding(input)
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            let fixed = columns_fixed_by_outer_references(&aggregate.input);
+            aggregate.group_expr.iter().all(|expr| match expr {
+                Expr::Column(column) => fixed.contains(column),
+                _ => false,
+            })
+        }
+        LogicalPlan::Limit(limit) => {
+            matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1))))
+        }
+        LogicalPlan::Sort(sort) => matches!(sort.fetch, Some(0 | 1)),
+        _ => false,
+    }
+}
+
+/// Returns the columns that the filters at the top of `plan` fix for each
+/// binding: a column whose equality with an expression that reads no column
+/// of the subquery keeps the rows of one binding in one group, see
+/// [`is_partitionable_equality`].
+fn columns_fixed_by_outer_references(plan: &LogicalPlan) -> HashSet<Column> {
+    let mut fixed = HashSet::new();
+    let mut plan = plan;
+    while let LogicalPlan::Filter(filter) = plan {
+        for conjunct in split_conjunction(&filter.predicate) {
+            if is_partitionable_equality(conjunct, filter.input.schema()) {
+                fixed.extend(conjunct.column_refs().into_iter().cloned());
+            }
+        }
+        plan = &filter.input;
+    }
+    fixed
+}
+
+/// How the rule reads the left input of a dependent join twice: once to build
+/// $D$, and once for the join that replaces the dependent join.
+enum SharedLeft {
+    /// The left input is evaluated twice. It's cheap to evaluate again and
+    /// returns the same rows each time.
+    EvaluatedTwice(LogicalPlan),
+    /// The left input is materialized, so that it is evaluated once.
+    Materialized(MaterializedCteBuilder),
+}
+
+impl SharedLeft {
+    /// Evaluates `left` twice if it consists only of scans, filters,
+    /// projections and aliases whose expressions are deterministic, and
+    /// materializes it otherwise.
+    fn new(left: LogicalPlan, names: &Names) -> Result<Self> {
+        if can_evaluate_twice(&left)? {
+            Ok(Self::EvaluatedTwice(left))
+        } else {
+            Ok(Self::Materialized(MaterializedCteBuilder::new(
+                names.next("left"),
+                left,
+            )))
+        }
+    }
+
+    /// A plan that returns the rows of the left input.
+    fn read(&self) -> LogicalPlan {
+        match self {
+            Self::EvaluatedTwice(left) => left.clone(),
+            Self::Materialized(cte) => cte.scan().into(),
+        }
+    }
+
+    /// Wraps `plan`, which reads the left input through [`Self::read`], so
+    /// that the left input is evaluated for it.
+    fn wrap(self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        match self {
+            Self::EvaluatedTwice(_) => Ok(plan),
+            Self::Materialized(cte) => Ok(cte.build(plan)?.into()),
+        }
+    }
+}
+
+/// Returns true if `plan` is cheap to evaluate a second time and returns the
+/// same rows each time.
+///
+/// A scan with a `fetch` returns any rows up to the limit, and a subquery
+/// expression can be expensive or volatile itself, so neither qualifies.
+fn can_evaluate_twice(plan: &LogicalPlan) -> Result<bool> {
+    let disqualified = plan.exists(|node| {
+        let shape_qualifies = match node {
+            LogicalPlan::TableScan(scan) => scan.fetch.is_none(),
+            LogicalPlan::Filter(_)
+            | LogicalPlan::Projection(_)
+            | LogicalPlan::SubqueryAlias(_) => true,
+            _ => false,
+        };
+        if !shape_qualifies {
+            return Ok(true);
+        }
+        let mut has_subquery = false;
+        node.apply_subqueries(|_| {
+            has_subquery = true;
+            Ok(TreeNodeRecursion::Stop)
+        })?;
+        let mut has_volatile_expression = false;
+        node.apply_expressions(|expr| {
+            has_volatile_expression = expr.is_volatile();
+            Ok(if has_volatile_expression {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(has_subquery || has_volatile_expression)
+    })?;
+    Ok(!disqualified)
+}
+
+/// Returns a column of the left input of `join` that a subquery inside its
+/// right input reads, at any depth.
+///
+/// A column that both the left input and the right input provide counts as a
+/// column of the left input, so the rule declines a dependent join that it
+/// could remove.
+fn find_left_column_read_by_subquery(join: &DependentJoin) -> Result<Option<Column>> {
+    let left_schema = join.left.schema();
+    let mut found = None;
+    join.right.apply(|node| {
+        node.apply_subqueries(|subquery| {
+            subquery.apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    expr.apply(|expr| {
+                        if let Expr::OuterReferenceColumn(_, column) = expr
+                            && left_schema.has_column(column)
+                        {
+                            found = Some(column.clone());
+                            return Ok(TreeNodeRecursion::Stop);
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })
+        })
+    })?;
+    Ok(found)
+}
+
+/// Returns the first subquery expression in `plan` whose subquery reads
+/// columns of an enclosing query.
+fn find_correlated_subquery(plan: &LogicalPlan) -> Result<Option<String>> {
+    let mut found = None;
+    plan.apply(|node| {
+        node.apply_subqueries(|subquery| match subquery {
+            LogicalPlan::Subquery(subquery) if !subquery.outer_ref_columns.is_empty() => {
+                found = Some(subquery.subquery.display().to_string());
+                Ok(TreeNodeRecursion::Stop)
+            }
+            _ => Ok(TreeNodeRecursion::Continue),
+        })
+    })?;
+    Ok(found)
+}

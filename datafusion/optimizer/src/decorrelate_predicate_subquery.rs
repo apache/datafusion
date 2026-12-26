@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    existing_decorrelation_disabled,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -54,6 +55,9 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if existing_decorrelation_disabled(config) {
+            return Ok(Transformed::no(plan));
+        }
         let plan = plan
             .map_subqueries(|subquery| {
                 subquery.transform_down(|p| self.rewrite(p, config))
@@ -716,7 +720,7 @@ fn type_may_hide_null(data_type: &DataType) -> bool {
 /// outer key only if it names outer columns alone. A subquery column can have
 /// the same qualified name as an outer column (`FROM t AS a` inside a query
 /// over `a`), and it must not be read as the outer key.
-fn key_may_be_null_in_scope(
+pub(crate) fn key_may_be_null_in_scope(
     nullable: bool,
     key: &Expr,
     key_is_outer: bool,

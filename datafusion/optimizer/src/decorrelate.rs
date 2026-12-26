@@ -7,10 +7,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::OptimizerConfig;
 use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
 
+use datafusion_common::config::DependentJoinDecorrelation;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
@@ -1202,7 +1204,7 @@ fn can_pullup_over_aggregation(expr: &Expr) -> bool {
 ///   keeps the two apart.
 /// - `col` is cast only by a cast that keeps distinct values distinct. A lossy
 ///   cast lets several `col` values match one outer row, see #26014.
-fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
+pub(crate) fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
     let Some((col_side, other)) = split_column_equality(expr) else {
         return false;
     };
@@ -1519,6 +1521,15 @@ fn filter_exprs_evaluation_result_on_empty_batch(
         None
     };
     Ok(pull_up_expr)
+}
+
+/// Returns true if `datafusion.optimizer.dependent_join_decorrelation` is
+/// `exclusive`, in which case the rules `DecorrelatePredicateSubquery`,
+/// `ScalarSubqueryToJoin` and `DecorrelateLateralJoin` leave the plan
+/// unchanged, so that every subquery goes through `DecorrelateDependentJoins`.
+pub(crate) fn existing_decorrelation_disabled(config: &dyn OptimizerConfig) -> bool {
+    config.options().optimizer.dependent_join_decorrelation
+        == DependentJoinDecorrelation::Exclusive
 }
 
 #[cfg(test)]
