@@ -2151,3 +2151,33 @@ prod 10
 
 statement ok
 drop table leaf_merge_source;
+
+# A NULL field sorts last regardless of input order.
+query ??
+select min(s), max(s)
+from (select named_struct('a', x) as s from (values (null), (30), (5)) t(x));
+----
+{a: 5} {a: NULL}
+
+query ??
+select min(s), max(s)
+from (select named_struct('a', x) as s from (values (30), (null), (5)) t(x));
+----
+{a: 5} {a: NULL}
+
+query I??
+select g, min(s), max(s)
+from (
+  select g, named_struct('a', x) as s
+  from (values (1, null), (1, 30), (1, 5), (2, 30), (2, null), (2, 5)) t(g, x)
+)
+group by g order by g;
+----
+1 {a: 5} {a: NULL}
+2 {a: 5} {a: NULL}
+
+query ??
+select min(s), max(s)
+from (select named_struct('a', [x]) as s from (values (30), (5)) t(x));
+----
+{a: [5]} {a: [30]}

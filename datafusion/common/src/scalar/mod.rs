@@ -67,6 +67,7 @@ use arrow::array::{
     downcast_array, downcast_run_array, make_comparator, new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::compute::SortOptions;
 use arrow::compute::kernels::cast::{CastOptions, cast_with_options};
 use arrow::compute::kernels::numeric::{
     add, add_wrapping, div, mul, mul_wrapping, rem, sub, sub_wrapping,
@@ -913,19 +914,6 @@ fn partial_cmp_list(arr1: &dyn Array, arr2: &dyn Array) -> Option<Ordering> {
     Some(arr1.len().cmp(&arr2.len()))
 }
 
-fn flatten<'a>(array: &'a StructArray, columns: &mut Vec<&'a ArrayRef>) {
-    for i in 0..array.num_columns() {
-        let column = array.column(i);
-        if let Some(nested_struct) = column.as_any().downcast_ref::<StructArray>() {
-            // If it's a nested struct, recursively expand
-            flatten(nested_struct, columns);
-        } else {
-            // If it's a primitive type, add directly
-            columns.push(column);
-        }
-    }
-}
-
 pub fn partial_cmp_struct(s1: &StructArray, s2: &StructArray) -> Option<Ordering> {
     if s1.len() != s2.len() {
         return None;
@@ -935,26 +923,15 @@ pub fn partial_cmp_struct(s1: &StructArray, s2: &StructArray) -> Option<Ordering
         return None;
     }
 
-    let mut expanded_columns1 = Vec::with_capacity(s1.num_columns());
-    let mut expanded_columns2 = Vec::with_capacity(s2.num_columns());
-
-    flatten(s1, &mut expanded_columns1);
-    flatten(s2, &mut expanded_columns2);
-
-    for col_index in 0..expanded_columns1.len() {
-        let arr1 = expanded_columns1[col_index];
-        let arr2 = expanded_columns2[col_index];
-
-        let lt_res = arrow::compute::kernels::cmp::lt(arr1, arr2).ok()?;
-        let eq_res = arrow::compute::kernels::cmp::eq(arr1, arr2).ok()?;
-
-        for j in 0..lt_res.len() {
-            if lt_res.is_valid(j) && lt_res.value(j) {
-                return Some(Ordering::Less);
-            }
-            if eq_res.is_valid(j) && !eq_res.value(j) {
-                return Some(Ordering::Greater);
-            }
+    let options = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    let comparator = make_comparator(s1, s2, options).ok()?;
+    for index in 0..s1.len() {
+        let ordering = comparator(index, index);
+        if ordering != Ordering::Equal {
+            return Some(ordering);
         }
     }
     Some(Ordering::Equal)
