@@ -962,6 +962,64 @@ async fn query_single_parquet_file() {
 }
 
 #[tokio::test]
+async fn query_single_parquet_file_without_column_index() {
+    // Without statistics, the writer adds an OffsetIndex but no ColumnIndex.
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .build();
+    let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..200));
+    let batch = RecordBatch::try_from_iter([("a", a)]).unwrap();
+    let mut buffer = vec![];
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    let metadata = writer.close().unwrap();
+    let column = metadata.row_group(0).column(0);
+    assert_eq!(column.column_index_range(), None);
+    assert!(column.offset_index_range().is_some());
+
+    let test = Test::new()
+        // Read only the footer length first, so that each metadata read is a
+        // separate request.
+        .with_parquet_metadata_size_hint(Some(8))
+        .with_bytes("/parquet_table.parquet", buffer)
+        .await
+        .register_parquet("parquet_table", "/parquet_table.parquet")
+        .await;
+    // The last request reads the OffsetIndex.
+    assert_snapshot!(
+        test.requests(),
+        @r"
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=1382-1390
+    - GET  (ranges) path=parquet_table.parquet ranges=1055-1382
+    - GET  (ranges) path=parquet_table.parquet ranges=1043-1055
+    "
+    );
+
+    // The query reuses the cached OffsetIndex, and reads only the data.
+    assert_snapshot!(
+        test.query("select count(distinct a) from parquet_table").await,
+        @r"
+    ------- Query Output (1 rows) -------
+    +---------------------------------+
+    | count(DISTINCT parquet_table.a) |
+    +---------------------------------+
+    | 200                             |
+    +---------------------------------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 2
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=4-1043
+    "
+    );
+}
+
+#[tokio::test]
 async fn projected_parquet_ranges_across_files() -> datafusion_common::Result<()> {
     // Keep both files in one scan partition, and read just the footer when
     // looking up metadata so those requests are distinct from column chunks.

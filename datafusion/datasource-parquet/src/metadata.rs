@@ -389,10 +389,11 @@ impl<'a> DFParquetMetadata<'a> {
                 .downcast_ref::<CachedParquetMetaData>()
         {
             let cached_metadata = Arc::clone(cached_parquet.parquet_metadata());
-            // Reuse the cache when it already has page index, or when the caller
-            // asked to skip page index I/O (footer-only metadata is sufficient).
-            if Self::metadata_has_page_index(cached_metadata.as_ref())
-                || page_index_policy == PageIndexPolicy::Skip
+            // Reuse the cache when the caller asked to skip page index I/O
+            // (footer-only metadata is sufficient), or when it already has page
+            // index.
+            if page_index_policy == PageIndexPolicy::Skip
+                || Self::metadata_has_page_index(cached_metadata.as_ref())
             {
                 return Ok(cached_metadata);
             }
@@ -428,14 +429,28 @@ impl<'a> DFParquetMetadata<'a> {
         })
     }
 
-    /// Check whether `metadata` already has both the column index and the
-    /// offset index populated (see [`ParquetMetaData::page_index`]).
+    /// Check whether `metadata` already has every page index structure that the
+    /// file contains (see [`ParquetMetaData::page_index`]).
     ///
     /// Used to decide whether page index I/O can be skipped.
     fn metadata_has_page_index(metadata: &ParquetMetaData) -> bool {
-        metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.is_complete())
+        let page_index = metadata.page_index();
+        let has_column_index = page_index.is_some_and(|index| index.has_column_indexes());
+        let has_offset_index = page_index.is_some_and(|index| index.has_offset_indexes());
+        if has_column_index && has_offset_index {
+            return true;
+        }
+        // Writers can omit either index, for example the column index when
+        // statistics are disabled. An index that the footer does not reference
+        // is not missing.
+        !metadata
+            .row_groups()
+            .iter()
+            .flat_map(|row_group| row_group.columns())
+            .any(|column| {
+                (!has_column_index && column.column_index_range().is_some())
+                    || (!has_offset_index && column.offset_index_range().is_some())
+            })
     }
 
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
@@ -2662,6 +2677,33 @@ mod tests {
                 "memory://bucket-a/t/x.parquet",
                 "memory://bucket-b/t/x.parquet"
             ]
+        );
+        Ok(())
+    }
+
+    /// A cached footer without page indexes does not satisfy a request for the
+    /// page indexes that the file contains.
+    #[tokio::test]
+    async fn test_page_index_is_loaded_for_cached_footer() -> Result<()> {
+        let store = InMemory::new();
+        let path = Path::from("x.parquet");
+        put_single_value_file(&store, &path, 1).await;
+        let object_meta = store.head(&path).await?;
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+        let url = ObjectStoreUrl::parse("memory://bucket")?;
+        let df_metadata = DFParquetMetadata::new(&store, &object_meta)
+            .with_file_metadata_cache(Some((cache, url)))
+            .with_page_index_policy(Some(PageIndexPolicy::Skip));
+        assert!(df_metadata.fetch_metadata().await?.page_index().is_none());
+
+        let metadata = df_metadata
+            .with_page_index_policy(Some(PageIndexPolicy::Optional))
+            .fetch_metadata()
+            .await?;
+        assert!(
+            metadata
+                .page_index()
+                .is_some_and(|index| index.is_complete())
         );
         Ok(())
     }
