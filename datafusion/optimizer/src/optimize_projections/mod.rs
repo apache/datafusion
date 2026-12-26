@@ -129,7 +129,7 @@ fn optimize_projections(
     // their parents' required indices.
     match plan {
         LogicalPlan::Projection(proj) => {
-            return merge_consecutive_projections(proj)?
+            return merge_consecutive_projections(proj, &indices)?
                 .transform_data(|proj| {
                     rewrite_projection_given_requirements(proj, config, &indices)
                 })?
@@ -574,6 +574,8 @@ fn optimize_subqueries(
 /// # Parameters
 ///
 /// * `proj` - A reference to the `Projection` to be merged.
+/// * `indices` - The expressions of `proj` that its parent requires. The caller must
+///   remove the other expressions afterwards.
 ///
 /// # Returns
 ///
@@ -583,7 +585,10 @@ fn optimize_subqueries(
 ///   merged projection.
 /// - `Ok(None)`: Signals that merge is not beneficial (and has not taken place).
 /// - `Err(error)`: An error occurred during the function call.
-fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Projection>> {
+fn merge_consecutive_projections(
+    proj: Projection,
+    indices: &RequiredIndices,
+) -> Result<Transformed<Projection>> {
     // Collapse the whole chain in one pass; otherwise an N-deep chain needs
     // N outer optimizer passes to fully fold.
     let mut current = proj;
@@ -591,7 +596,7 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
     loop {
         let Transformed {
             data, transformed, ..
-        } = merge_consecutive_projections_one_level(current)?;
+        } = merge_consecutive_projections_one_level(current, indices)?;
         current = data;
         if !transformed {
             break;
@@ -607,6 +612,7 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
 
 fn merge_consecutive_projections_one_level(
     proj: Projection,
+    indices: &RequiredIndices,
 ) -> Result<Transformed<Projection>> {
     let Projection {
         expr,
@@ -620,8 +626,8 @@ fn merge_consecutive_projections_one_level(
 
     // Count usages (referrals) of each projection expression in its input fields:
     let mut column_referral_map = HashMap::<&Column, usize>::new();
-    for expr in &expr {
-        expr.add_column_ref_counts(&mut column_referral_map);
+    for &idx in indices.indices() {
+        expr[idx].add_column_ref_counts(&mut column_referral_map);
     }
 
     // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge
@@ -1507,6 +1513,23 @@ mod tests {
         assert_eq!(12, plan_string.matches("Int32(1)").count());
         assert_eq!(1, plan_string.matches("Projection:").count());
         Ok(())
+    }
+
+    /// `z` also reads `x`, but nothing requires `z`. So `x` has one use, and the
+    /// projections merge in the same pass that removes `z`.
+    #[test]
+    fn merge_counts_only_required_uses() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![(col("a") + col("b")).alias("x")])?
+            .project(vec![col("x").alias("y"), col("x").alias("z")])?
+            .sort(vec![col("y").sort(true, false)])?
+            .project(vec![col("y")])?
+            .build()?;
+        assert_optimized_plan_equal!(plan, @r"
+        Sort: y ASC NULLS LAST
+          Projection: test.a + test.b AS y
+            TableScan: test projection=[a, b]
+        ")
     }
 
     #[test]
