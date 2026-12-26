@@ -26,7 +26,8 @@ use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::join_index::LookupScratch;
 use crate::joins::utils::{
     BuildProbeJoinMetrics, ColumnIndex, JoinFilter, adjust_indices_by_join_type,
-    apply_join_filter_to_indices, build_batch_empty_build_side, build_batch_from_indices,
+    apply_join_filter_to_indices, build_batch_empty_build_side,
+    build_batch_from_indices_with_dedup, compute_duplicate_column_sources,
 };
 
 /// Join semantics and output settings for one probe partition.
@@ -106,6 +107,9 @@ pub(super) struct BatchedJoinProcessorConfig {
 /// ```
 pub(super) struct BatchedJoinProcessor {
     context: BatchedJoinProcessorConfig,
+    /// Precomputed duplicate `(side, index)` map for `context.column_indices`;
+    /// `None` when every output column is distinct.
+    duplicate_column_sources: Option<Vec<Option<usize>>>,
     metrics: BuildProbeJoinMetrics,
     /// Build-side rows, and raw hash index
     build: Arc<RegularJoinLeftData>,
@@ -174,6 +178,8 @@ impl BatchedJoinProcessor {
         } else {
             Phase::Probing
         };
+        let duplicate_column_sources =
+            compute_duplicate_column_sources(&context.column_indices);
         let lookup_scratch = LookupScratch::new();
         let pair_buffers = PairBuffer::new();
         Self {
@@ -187,6 +193,7 @@ impl BatchedJoinProcessor {
                 context.fetch,
             ),
             context,
+            duplicate_column_sources,
             metrics,
             phase,
         }
@@ -264,13 +271,14 @@ impl BatchedJoinProcessor {
                         continue;
                     }
                     let probe_indices = UInt32Array::new_null(indices.len());
-                    build_batch_from_indices(
+                    build_batch_from_indices_with_dedup(
                         &self.context.schema,
                         &self.build.data.batch,
                         empty_probe,
                         &UInt64Array::from(indices),
                         &probe_indices,
                         &self.context.column_indices,
+                        self.duplicate_column_sources.as_deref(),
                         JoinSide::Left,
                         self.context.kind.join_type(),
                         None,
@@ -399,13 +407,14 @@ impl BatchedJoinProcessor {
             (build_indices, probe_indices)
         };
 
-        let output = build_batch_from_indices(
+        let output = build_batch_from_indices_with_dedup(
             &context.schema,
             &build.data.batch,
             input,
             &build_indices,
             &probe_indices,
             &context.column_indices,
+            self.duplicate_column_sources.as_deref(),
             JoinSide::Left,
             context.kind.join_type(),
             None,
