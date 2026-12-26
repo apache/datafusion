@@ -99,6 +99,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             return not_impl_err!("Recursive CTEs are not enabled");
         }
 
+        crate::query::reject_unsupported_query_clauses(
+            &cte_query.locks,
+            &cte_query.for_clause,
+            &cte_query.settings,
+            &cte_query.format_clause,
+        )?;
+
         let (left_expr, right_expr, set_quantifier) = match *cte_query.body {
             SetExpr::SetOperation {
                 op: SetOperator::Union,

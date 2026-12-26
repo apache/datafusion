@@ -99,6 +99,13 @@ CREATE VIEW locking_clause_v AS SELECT * FROM aggregate_test_100 FOR UPDATE
 statement error Locking clause is not supported yet
 EXPLAIN SELECT * FROM aggregate_test_100 FOR UPDATE
 
+# Recursive CTEs plan their UNION body directly, so they need the same check.
+statement error Locking clause is not supported yet
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3 FOR UPDATE) SELECT * FROM t
+
+statement error SETTINGS clause is not supported yet
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3 SETTINGS max_threads = 1) SELECT * FROM t
+
 # FOR JSON / FOR XML / FOR BROWSE, SETTINGS and FORMAT clauses must not be
 # silently ignored either: the result would not have the requested shape
 # or settings.
