@@ -80,7 +80,7 @@ use datafusion_execution::registry::SerializerRegistry;
 use datafusion_expr::HigherOrderUDF;
 pub use datafusion_expr::execution_props::ExecutionProps;
 #[cfg(feature = "sql")]
-use datafusion_expr::planner::RelationPlanner;
+use datafusion_expr::planner::{RelationPlanner, TypePlanner};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
     Expr, UserDefinedLogicalNode, WindowUDF,
@@ -1774,6 +1774,15 @@ impl SessionContext {
         self.state.write().register_relation_planner(planner)
     }
 
+    #[cfg(feature = "sql")]
+    /// Registers a [`TypePlanner`] to customize SQL type planning.
+    ///
+    /// Planners are asked in reverse registration order, allowing newer
+    /// planners to take precedence over existing ones.
+    pub fn register_type_planner(&self, planner: Arc<dyn TypePlanner>) -> Result<()> {
+        self.state.write().register_type_planner(planner)
+    }
+
     /// Deregisters a UDF within this context.
     pub fn deregister_udf(&self, name: &str) {
         self.state.write().deregister_udf(name).ok();
@@ -2898,7 +2907,7 @@ mod tests {
     async fn custom_type_planner() -> Result<()> {
         let state = SessionStateBuilder::new()
             .with_default_features()
-            .with_type_planner(Arc::new(MyTypePlanner {}))
+            .with_type_planners(vec![Arc::new(MyTypePlanner {})])
             .build();
         let ctx = SessionContext::new_with_state(state);
         let result = ctx
@@ -2986,6 +2995,69 @@ mod tests {
         .await?;
 
         Ok(ctx)
+    }
+
+    #[tokio::test]
+    async fn register_type_planners() -> Result<()> {
+        let ctx = SessionContext::new();
+        ctx.register_type_planner(Arc::new(MyTypePlanner {}))?;
+        ctx.register_type_planner(Arc::new(MyIntTypePlanner {}))?;
+        ctx.register_type_planner(Arc::new(DatetimeSecondsTypePlanner {}))?;
+
+        let result = ctx
+            .sql(
+                "SELECT arrow_typeof(CAST(1 AS my_int)) AS my_int, \
+                 arrow_typeof(CAST('2021-01-01' AS DATETIME(3))) AS datetime",
+            )
+            .await?
+            .collect()
+            .await?;
+        assert_snapshot!(batches_to_string(&result), @r"
+        +--------+--------------+
+        | my_int | datetime     |
+        +--------+--------------+
+        | Int32  | Timestamp(s) |
+        +--------+--------------+
+        ");
+
+        // An error from a planner is returned as is
+        let err = ctx.sql("SELECT CAST(1 AS my_int(8))").await.unwrap_err();
+        assert_snapshot!(
+            err.strip_backtrace(),
+            @"Error during planning: my_int does not take arguments"
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MyIntTypePlanner {}
+
+    impl TypePlanner for MyIntTypePlanner {
+        fn plan_type_field(&self, sql_type: &ast::DataType) -> Result<Option<FieldRef>> {
+            match sql_type {
+                ast::DataType::Custom(name, args) if name.to_string() == "my_int" => {
+                    if !args.is_empty() {
+                        return plan_err!("my_int does not take arguments");
+                    }
+                    Ok(Some(DataType::Int32.into_nullable_field_ref()))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct DatetimeSecondsTypePlanner {}
+
+    impl TypePlanner for DatetimeSecondsTypePlanner {
+        fn plan_type_field(&self, sql_type: &ast::DataType) -> Result<Option<FieldRef>> {
+            match sql_type {
+                ast::DataType::Datetime(_) => Ok(Some(
+                    DataType::Timestamp(TimeUnit::Second, None).into_nullable_field_ref(),
+                )),
+                _ => Ok(None),
+            }
+        }
     }
 
     #[derive(Debug)]

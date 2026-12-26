@@ -154,7 +154,7 @@ struct SessionStateInner {
     relation_planners: Vec<Arc<dyn RelationPlanner>>,
     /// Provides support for customizing the SQL type planning
     #[cfg(feature = "sql")]
-    type_planner: Option<Arc<dyn TypePlanner>>,
+    type_planners: Vec<Arc<dyn TypePlanner>>,
     /// Optional [`sqlparser`] dialect object used to parse SQL. When set, it
     /// takes precedence over the dialect name in the session config.
     #[cfg(feature = "sql")]
@@ -260,7 +260,7 @@ impl Debug for SessionState {
         let ret = ret.field("relation_planners", &self.inner.relation_planners);
 
         #[cfg(feature = "sql")]
-        let ret = ret.field("type_planner", &self.inner.type_planner);
+        let ret = ret.field("type_planners", &self.inner.type_planners);
         #[cfg(feature = "sql")]
         let ret = ret.field("sql_dialect", &self.inner.sql_dialect);
 
@@ -827,6 +827,26 @@ impl SessionState {
         Ok(())
     }
 
+    #[cfg(feature = "sql")]
+    /// Returns the registered type planners in priority order.
+    pub fn type_planners(&self) -> &[Arc<dyn TypePlanner>] {
+        &self.inner.type_planners
+    }
+
+    #[cfg(feature = "sql")]
+    /// Registers a [`TypePlanner`] to customize SQL type planning.
+    ///
+    /// Newly registered planners are given higher priority than existing ones.
+    pub fn register_type_planner(
+        &mut self,
+        planner: Arc<dyn TypePlanner>,
+    ) -> datafusion_common::Result<()> {
+        Arc::make_mut(&mut self.inner)
+            .type_planners
+            .insert(0, planner);
+        Ok(())
+    }
+
     /// Returns the [`QueryPlanner`] for this session
     pub fn query_planner(&self) -> &Arc<dyn QueryPlanner + Send + Sync> {
         &self.inner.query_planner
@@ -1215,7 +1235,7 @@ pub struct SessionStateBuilder {
     #[cfg(feature = "sql")]
     relation_planners: Option<Vec<Arc<dyn RelationPlanner>>>,
     #[cfg(feature = "sql")]
-    type_planner: Option<Arc<dyn TypePlanner>>,
+    type_planners: Option<Vec<Arc<dyn TypePlanner>>>,
     #[cfg(feature = "sql")]
     sql_dialect: Option<Arc<dyn SqlParserDialect + Send + Sync>>,
     optimizer: Option<Optimizer>,
@@ -1279,7 +1299,7 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             relation_planners: None,
             #[cfg(feature = "sql")]
-            type_planner: None,
+            type_planners: None,
             #[cfg(feature = "sql")]
             sql_dialect: None,
             optimizer: None,
@@ -1354,7 +1374,7 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             relation_planners: Some(existing.relation_planners),
             #[cfg(feature = "sql")]
-            type_planner: existing.type_planner,
+            type_planners: Some(existing.type_planners),
             #[cfg(feature = "sql")]
             sql_dialect: existing.sql_dialect,
             optimizer: Some(existing.optimizer),
@@ -1521,10 +1541,25 @@ impl SessionStateBuilder {
         self
     }
 
-    /// Set the [`TypePlanner`] used to customize the behavior of the SQL planner.
+    /// Replace the [`TypePlanner`]s with `type_planner`.
     #[cfg(feature = "sql")]
+    #[deprecated(
+        since = "57.0.0",
+        note = "Use with_type_planners() or SessionState::register_type_planner()"
+    )]
     pub fn with_type_planner(mut self, type_planner: Arc<dyn TypePlanner>) -> Self {
-        self.type_planner = Some(type_planner);
+        self.type_planners = Some(vec![type_planner]);
+        self
+    }
+
+    #[cfg(feature = "sql")]
+    /// Sets the [`TypePlanner`]s used to customize SQL type planning, in
+    /// priority order.
+    pub fn with_type_planners(
+        mut self,
+        type_planners: Vec<Arc<dyn TypePlanner>>,
+    ) -> Self {
+        self.type_planners = Some(type_planners);
         self
     }
 
@@ -1833,7 +1868,7 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             relation_planners,
             #[cfg(feature = "sql")]
-            type_planner,
+            type_planners,
             #[cfg(feature = "sql")]
             sql_dialect,
             optimizer,
@@ -1876,7 +1911,7 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             relation_planners: relation_planners.unwrap_or_default(),
             #[cfg(feature = "sql")]
-            type_planner,
+            type_planners: type_planners.unwrap_or_default(),
             #[cfg(feature = "sql")]
             sql_dialect,
             optimizer: optimizer.unwrap_or_default(),
@@ -2075,10 +2110,10 @@ impl SessionStateBuilder {
         &mut self.relation_planners
     }
 
-    /// Returns the current type_planner value
     #[cfg(feature = "sql")]
-    pub fn type_planner(&mut self) -> &mut Option<Arc<dyn TypePlanner>> {
-        &mut self.type_planner
+    /// Returns a mutable reference to the current [`TypePlanner`] list.
+    pub fn type_planners(&mut self) -> &mut Option<Vec<Arc<dyn TypePlanner>>> {
+        &mut self.type_planners
     }
 
     /// Returns the current sql_dialect value
@@ -2232,7 +2267,7 @@ impl Debug for SessionStateBuilder {
             .field("cache_factory", &self.cache_factory)
             .field("expr_planners", &self.expr_planners);
         #[cfg(feature = "sql")]
-        let ret = ret.field("type_planner", &self.type_planner);
+        let ret = ret.field("type_planners", &self.type_planners);
         #[cfg(feature = "sql")]
         let ret = ret.field("sql_dialect", &self.sql_dialect);
         ret.field("query_planners", &self.query_planner)
@@ -2283,12 +2318,8 @@ impl ContextProvider for SessionContextProvider<'_> {
         self.state.relation_planners()
     }
 
-    fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
-        if let Some(type_planner) = &self.state.inner.type_planner {
-            Some(Arc::clone(type_planner))
-        } else {
-            None
-        }
+    fn get_type_planners(&self) -> &[Arc<dyn TypePlanner>] {
+        self.state.type_planners()
     }
 
     fn get_table_source(
