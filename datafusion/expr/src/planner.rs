@@ -4,9 +4,11 @@
 
 //! [`ContextProvider`] and [`ExprPlanner`] APIs to customize SQL query planning
 
+use indexmap::IndexMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::arguments::ArgumentName;
 use crate::expr::NullTreatment;
 #[cfg(feature = "sql")]
 use crate::logical_plan::LogicalPlan;
@@ -40,12 +42,34 @@ pub trait ContextProvider {
     }
 
     /// Getter for a table function
+    #[deprecated(
+        since = "57.0.0",
+        note = "Implement `ContextProvider::get_table_function_source_with_names` instead"
+    )]
     fn get_table_function_source(
         &self,
         _name: &str,
         _args: Vec<Expr>,
     ) -> Result<Arc<dyn TableSource>> {
         not_impl_err!("Table Functions are not supported")
+    }
+
+    /// Getter for a table function with optional named arguments.
+    ///
+    /// `arg_names` maps each supplied name to its expression index in `args`.
+    fn get_table_function_source_with_names(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        arg_names: IndexMap<ArgumentName, usize>,
+    ) -> Result<Arc<dyn TableSource>> {
+        if !arg_names.is_empty() {
+            return datafusion_common::plan_err!(
+                "Table functions with named arguments are not supported by this ContextProvider"
+            );
+        }
+        #[expect(deprecated)]
+        self.get_table_function_source(name, args)
     }
 
     /// Provides an intermediate table that is used to expose a recursive CTE

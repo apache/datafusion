@@ -230,6 +230,146 @@ async fn test_udtf_type_coercion() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_udtf_named_arguments() -> Result<()> {
+    use datafusion::datasource::MemTable;
+    use datafusion_expr::arguments::ArgumentName;
+    use indexmap::IndexMap;
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct RecordedCall {
+        arg_names: IndexMap<ArgumentName, usize>,
+        exprs: Vec<Expr>,
+    }
+
+    #[derive(Debug, Default)]
+    struct NamedArgsTableFunc {
+        calls: Arc<Mutex<Vec<RecordedCall>>>,
+    }
+
+    impl TableFunctionImpl for NamedArgsTableFunc {
+        fn supports_named_args(&self) -> bool {
+            true
+        }
+
+        fn call_with_args(
+            &self,
+            args: TableFunctionArgs,
+        ) -> Result<Arc<dyn TableProvider>> {
+            self.calls.lock().unwrap().push(RecordedCall {
+                arg_names: args.arg_names().clone(),
+                exprs: args.exprs().to_vec(),
+            });
+            let schema = Arc::new(arrow::datatypes::Schema::empty());
+            Ok(Arc::new(MemTable::try_new(schema, vec![vec![]])?))
+        }
+    }
+
+    let func = Arc::new(NamedArgsTableFunc::default());
+    let ctx = SessionContext::new();
+    ctx.register_udtf("named_args_udtf", Arc::clone(&func) as _);
+
+    ctx.sql("SELECT * FROM named_args_udtf('a.csv', format => 'csv', header => true)")
+        .await?;
+    ctx.sql("SELECT * FROM named_args_udtf(delimiter => ';', \"Path\" => 'b.csv')")
+        .await?;
+    ctx.sql("SELECT * FROM named_args_udtf('c.csv')").await?;
+
+    {
+        let calls = func.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+
+        assert_eq!(
+            calls[0].arg_names,
+            IndexMap::from([
+                (
+                    ArgumentName {
+                        value: "format".to_string(),
+                        is_quoted: false,
+                    },
+                    1,
+                ),
+                (
+                    ArgumentName {
+                        value: "header".to_string(),
+                        is_quoted: false,
+                    },
+                    2,
+                ),
+            ])
+        );
+        assert_eq!(
+            calls[0].exprs,
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some("a.csv".to_string())), None),
+                Expr::Literal(ScalarValue::Utf8(Some("csv".to_string())), None),
+                Expr::Literal(ScalarValue::Boolean(Some(true)), None),
+            ]
+        );
+
+        assert_eq!(
+            calls[1].arg_names,
+            IndexMap::from([
+                (
+                    ArgumentName {
+                        value: "delimiter".to_string(),
+                        is_quoted: false,
+                    },
+                    0,
+                ),
+                (
+                    ArgumentName {
+                        value: "Path".to_string(),
+                        is_quoted: true,
+                    },
+                    1,
+                ),
+            ])
+        );
+        assert_eq!(
+            calls[1].exprs,
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some(";".to_string())), None),
+                Expr::Literal(ScalarValue::Utf8(Some("b.csv".to_string())), None),
+            ]
+        );
+
+        assert!(calls[2].arg_names.is_empty());
+        assert_eq!(
+            calls[2].exprs,
+            vec![Expr::Literal(
+                ScalarValue::Utf8(Some("c.csv".to_string())),
+                None
+            )]
+        );
+    }
+
+    // Positional-only UDTFs (supports_named_args() == false) reject named arguments
+    #[derive(Debug)]
+    struct PositionalOnlyTableFunc;
+
+    impl TableFunctionImpl for PositionalOnlyTableFunc {
+        fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            let schema = Arc::new(arrow::datatypes::Schema::empty());
+            Ok(Arc::new(MemTable::try_new(schema, vec![vec![]])?))
+        }
+    }
+
+    ctx.register_udtf("pos_only_udtf", Arc::new(PositionalOnlyTableFunc));
+    let err = ctx
+        .sql("SELECT * FROM pos_only_udtf(x => 1)")
+        .await
+        .expect_err("positional-only UDTF should reject named arguments");
+    assert!(
+        err.to_string()
+            .contains("pos_only_udtf does not support named arguments, got 'x'"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
 fn read_csv_batches(csv_path: impl AsRef<Path>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let mut file = File::open(csv_path)?;
     let (schema, _) = Format::default()
