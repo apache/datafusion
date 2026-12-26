@@ -1880,3 +1880,25 @@ fn test_push_sort_through_reordering_sort_merge_join() -> Result<()> {
     ");
     Ok(())
 }
+
+/// The projection swaps the right input's columns, so `[a@1, b@0]` above the
+/// join is `[a@0, b@1]` in the right input.
+#[test]
+fn test_push_sort_to_right_input_of_sort_merge_join() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort =
+        sort_over_projected_sort_merge_join(JoinType::Right, vec![3, 2], ordering)?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortMergeJoinExec: join_type=Right, on=[(a@0, a@0)], projection=[b@3, a@2]
+        RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+          MockMultiPartitionExec
+        SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
