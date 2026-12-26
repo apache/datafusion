@@ -127,87 +127,79 @@ impl DdlStatement {
     ///
     /// See [crate::LogicalPlan::display] for an example
     pub fn display(&self) -> impl Display + '_ {
-        struct Wrapper<'a>(&'a DdlStatement);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self.0 {
-                    DdlStatement::CreateExternalTable(ce) => {
-                        let name = &ce.name;
-                        let constraints = &ce.constraints;
-                        if constraints.is_empty() {
-                            write!(f, "CreateExternalTable: {name:?}")
-                        } else {
-                            write!(f, "CreateExternalTable: {name:?} {constraints}")
-                        }
-                    }
-                    DdlStatement::CreateMemoryTable(CreateMemoryTable {
-                        name,
-                        constraints,
-                        ..
-                    }) => {
-                        if constraints.is_empty() {
-                            write!(f, "CreateMemoryTable: {name:?}")
-                        } else {
-                            write!(f, "CreateMemoryTable: {name:?} {constraints}")
-                        }
-                    }
-                    DdlStatement::CreateView(CreateView { name, .. }) => {
-                        write!(f, "CreateView: {name:?}")
-                    }
-                    DdlStatement::CreateCatalogSchema(CreateCatalogSchema {
-                        schema_name,
-                        ..
-                    }) => {
-                        write!(f, "CreateCatalogSchema: {schema_name:?}")
-                    }
-                    DdlStatement::CreateCatalog(CreateCatalog {
-                        catalog_name, ..
-                    }) => {
-                        write!(f, "CreateCatalog: {catalog_name:?}")
-                    }
-                    DdlStatement::CreateExternalCatalog(ce) => {
-                        write!(f, "CreateExternalCatalog: {:?}", ce.catalog_name)
-                    }
-                    DdlStatement::CreateIndex(CreateIndex { name, .. }) => {
-                        write!(f, "CreateIndex: {name:?}")
-                    }
-                    DdlStatement::DropTable(DropTable {
-                        name, if_exists, ..
-                    }) => {
-                        write!(f, "DropTable: {name:?} if not exist:={if_exists}")
-                    }
-                    DdlStatement::DropView(DropView {
-                        name, if_exists, ..
-                    }) => {
-                        write!(f, "DropView: {name:?} if not exist:={if_exists}")
-                    }
-                    DdlStatement::DropCatalogSchema(DropCatalogSchema {
-                        name,
-                        if_exists,
-                        cascade,
-                        ..
-                    }) => {
-                        write!(
-                            f,
-                            "DropCatalogSchema: {name:?} if not exist:={if_exists} cascade:={cascade}"
-                        )
-                    }
-                    DdlStatement::DropCatalog(DropCatalog {
-                        name, if_exists, ..
-                    }) => {
-                        write!(f, "DropCatalog: {name:?} if not exist:={if_exists}")
-                    }
-                    DdlStatement::CreateFunction(cf) => {
-                        let name = &cf.name;
-                        write!(f, "CreateFunction: name {name:?}")
-                    }
-                    DdlStatement::DropFunction(DropFunction { name, .. }) => {
-                        write!(f, "DropFunction: name {name:?}")
-                    }
+        fmt::from_fn(move |f| match self {
+            DdlStatement::CreateExternalTable(ce) => {
+                let name = &ce.name;
+                let constraints = &ce.constraints;
+                if constraints.is_empty() {
+                    write!(f, "CreateExternalTable: {name:?}")
+                } else {
+                    write!(f, "CreateExternalTable: {name:?} {constraints}")
                 }
             }
-        }
-        Wrapper(self)
+            DdlStatement::CreateMemoryTable(CreateMemoryTable {
+                name,
+                constraints,
+                ..
+            }) => {
+                if constraints.is_empty() {
+                    write!(f, "CreateMemoryTable: {name:?}")
+                } else {
+                    write!(f, "CreateMemoryTable: {name:?} {constraints}")
+                }
+            }
+            DdlStatement::CreateView(CreateView { name, .. }) => {
+                write!(f, "CreateView: {name:?}")
+            }
+            DdlStatement::CreateCatalogSchema(CreateCatalogSchema {
+                schema_name,
+                ..
+            }) => {
+                write!(f, "CreateCatalogSchema: {schema_name:?}")
+            }
+            DdlStatement::CreateCatalog(CreateCatalog { catalog_name, .. }) => {
+                write!(f, "CreateCatalog: {catalog_name:?}")
+            }
+            DdlStatement::CreateExternalCatalog(ce) => {
+                write!(f, "CreateExternalCatalog: {:?}", ce.catalog_name)
+            }
+            DdlStatement::CreateIndex(CreateIndex { name, .. }) => {
+                write!(f, "CreateIndex: {name:?}")
+            }
+            DdlStatement::DropTable(DropTable {
+                name, if_exists, ..
+            }) => {
+                write!(f, "DropTable: {name:?} if not exist:={if_exists}")
+            }
+            DdlStatement::DropView(DropView {
+                name, if_exists, ..
+            }) => {
+                write!(f, "DropView: {name:?} if not exist:={if_exists}")
+            }
+            DdlStatement::DropCatalogSchema(DropCatalogSchema {
+                name,
+                if_exists,
+                cascade,
+                ..
+            }) => {
+                write!(
+                    f,
+                    "DropCatalogSchema: {name:?} if not exist:={if_exists} cascade:={cascade}"
+                )
+            }
+            DdlStatement::DropCatalog(DropCatalog {
+                name, if_exists, ..
+            }) => {
+                write!(f, "DropCatalog: {name:?} if not exist:={if_exists}")
+            }
+            DdlStatement::CreateFunction(cf) => {
+                let name = &cf.name;
+                write!(f, "CreateFunction: name {name:?}")
+            }
+            DdlStatement::DropFunction(DropFunction { name, .. }) => {
+                write!(f, "DropFunction: name {name:?}")
+            }
+        })
     }
 }
 

@@ -886,31 +886,18 @@ where
     T::Item: Display,
     T::IntoIter: Clone,
 {
-    struct DisplayWrapper<I>(I)
-    where
-        I: Iterator + Clone,
-        I::Item: Display;
-
-    impl<I> Display for DisplayWrapper<I>
-    where
-        I: Iterator + Clone,
-        I::Item: Display,
-    {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            let mut iter = self.0.clone();
-            write!(f, "[")?;
-            if let Some(expr) = iter.next() {
-                write!(f, "{expr}")?;
-            }
-            for expr in iter {
-                write!(f, ", {expr}")?;
-            }
-            write!(f, "]")?;
-            Ok(())
+    let exprs = exprs.into_iter();
+    fmt::from_fn(move |f| {
+        let mut iter = exprs.clone();
+        write!(f, "[")?;
+        if let Some(expr) = iter.next() {
+            write!(f, "{expr}")?;
         }
-    }
-
-    DisplayWrapper(exprs.into_iter())
+        for expr in iter {
+            write!(f, ", {expr}")?;
+        }
+        write!(f, "]")
+    })
 }
 
 /// Prints a [`PhysicalExpr`] in a SQL-like format
@@ -949,18 +936,7 @@ where
 /// );
 /// ```
 pub fn fmt_sql(expr: &dyn PhysicalExpr) -> impl Display + '_ {
-    struct Wrapper<'a> {
-        expr: &'a dyn PhysicalExpr,
-    }
-
-    impl Display for Wrapper<'_> {
-        fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-            self.expr.fmt_sql(f)?;
-            Ok(())
-        }
-    }
-
-    Wrapper { expr }
+    fmt::from_fn(move |f| expr.fmt_sql(f))
 }
 
 /// Take a snapshot of the given `PhysicalExpr` if it is dynamic.

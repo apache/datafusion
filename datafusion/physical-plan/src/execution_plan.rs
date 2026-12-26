@@ -900,6 +900,37 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         CardinalityEffect::Unknown
     }
 
+    /// Returns `true` if this node exists to change how its input is
+    /// distributed: the number of partitions, or the partition each row is
+    /// in. [`RepartitionExec`], [`CoalescePartitionsExec`] and
+    /// [`SortPreservingMergeExec`] are such nodes.
+    ///
+    /// An optimizer rule that enforces distribution, such as
+    /// `EnsureRequirements`, can remove a node like this when it has no
+    /// [`fetch`](Self::fetch), and then add the nodes that the plan needs.
+    /// The nodes it adds are the three above, so a node that returns `true`
+    /// here:
+    ///
+    /// - must have exactly one child,
+    /// - must be safe to remove: without a fetch, it returns the rows of its
+    ///   input, and anything else it provides is added again when the plan
+    ///   requires it, and
+    /// - must not merge sorted partitions into one ordered partition, unless it
+    ///   is a [`SortPreservingMergeExec`]. A limit can depend on that order
+    ///   without declaring it, and `EnsureRequirements` does not recognize
+    ///   other merges there.
+    ///
+    /// The default follows [`Self::downcast_delegate`], and is `false` for a
+    /// node without one.
+    ///
+    /// [`RepartitionExec`]: crate::repartition::RepartitionExec
+    /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+    /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
+    fn only_changes_distribution(&self) -> bool {
+        self.downcast_delegate()
+            .is_some_and(|delegate| delegate.only_changes_distribution())
+    }
+
     /// Attempts to push down the given projection into the input of this `ExecutionPlan`.
     ///
     /// If the operator supports this optimization, the resulting plan will be:
@@ -3287,6 +3318,24 @@ mod tests {
             assert!(!plan.is::<RenamedEmptyExec>());
             assert!(plan.downcast_ref::<RenamedEmptyExec>().is_none());
         }
+    }
+
+    #[test]
+    fn test_only_changes_distribution_follows_downcast_delegate() {
+        let schema = Arc::new(Schema::empty());
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(crate::empty::EmptyExec::new(schema));
+        let coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&empty)));
+        assert!(!empty.only_changes_distribution());
+        assert!(coalesce.only_changes_distribution());
+
+        let wrapped_empty: Arc<dyn ExecutionPlan> =
+            Arc::new(DowncastDelegatingExec(empty));
+        let wrapped_coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(DowncastDelegatingExec(coalesce));
+        assert!(!wrapped_empty.only_changes_distribution());
+        assert!(wrapped_coalesce.only_changes_distribution());
     }
 
     /// A compilation test to ensure that the `ExecutionPlan::name()` method can

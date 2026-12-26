@@ -103,22 +103,18 @@ impl ConstExpr {
 
     /// Returns a [`Display`]able list of `ConstExpr`.
     pub fn format_list(input: &[ConstExpr]) -> impl Display + '_ {
-        struct DisplayableList<'a>(&'a [ConstExpr]);
-        impl Display for DisplayableList<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                let mut first = true;
-                for const_expr in self.0 {
-                    if first {
-                        first = false;
-                    } else {
-                        write!(f, ",")?;
-                    }
-                    write!(f, "{const_expr}")?;
+        std::fmt::from_fn(move |f| {
+            let mut first = true;
+            for const_expr in input {
+                if first {
+                    first = false;
+                } else {
+                    write!(f, ",")?;
                 }
-                Ok(())
+                write!(f, "{const_expr}")?;
             }
-        }
-        DisplayableList(input)
+            Ok(())
+        })
     }
 }
 

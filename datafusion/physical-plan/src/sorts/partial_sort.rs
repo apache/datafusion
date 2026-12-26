@@ -42,7 +42,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::sorts::sort::sort_batch;
@@ -67,7 +67,7 @@ use datafusion_execution::{RecordBatchStream, TaskContext};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 use log::trace;
 
 /// Sort execution plan for inputs that are already partially sorted.
@@ -524,7 +524,7 @@ impl CompletedPrefixes {
     fn new(batches: Vec<RecordBatch>, prefix_ends: Vec<usize>) -> Self {
         debug_assert!(!batches.is_empty());
         debug_assert!(batches.iter().all(|batch| batch.num_rows() > 0));
-        debug_assert!(prefix_ends.windows(2).all(|ends| ends[0] < ends[1]));
+        debug_assert!(prefix_ends.array_windows().all(|[a, b]| a < b));
 
         let mut total_rows = 0;
         let batch_ends = batches

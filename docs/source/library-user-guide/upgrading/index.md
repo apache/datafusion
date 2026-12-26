@@ -34,6 +34,35 @@ trait.
 [#28009]: https://github.com/apache/datafusion/pull/28009
 [`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
 
+### `OutputRequirementExec` stays in the plan until the physical planner's final check
+
+`PhysicalOptimizer::new()` no longer includes
+`OutputRequirements::new_remove_mode()`, so that the physical planner can check
+the query's `ORDER BY` after every rule ([#26481]). If you add physical
+optimizer rules or run the rules yourself:
+
+- A rule that matches on the root node must look through
+  `OutputRequirementExec`:
+
+  ```rust,ignore
+  let root = match plan.downcast_ref::<OutputRequirementExec>() {
+      Some(marker) => marker.input(),
+      None => plan,
+  };
+  ```
+
+- A rule that breaks the query's `ORDER BY` now fails planning. If it adds a
+  node above the sort, that node must report the order it keeps in its plan
+  properties.
+- Do not position rules relative to the removal rule, which is gone from the
+  list.
+- If you run the rules without the physical planner, run
+  `OutputRequirements::new_remove_mode()` and then `ProjectionPushdown` after
+  them to get the plan the planner produces. The removal is required before
+  serializing the plan with `datafusion-proto`.
+
+[#26481]: https://github.com/apache/datafusion/issues/26481
+
 ### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 
 Remove any explicit setting of `datafusion.execution.coalesce_batches`
@@ -73,6 +102,16 @@ fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usiz
 ```
 
 [#28316]: https://github.com/apache/datafusion/pull/28316
+
+### `WindowAggExec` reserves memory
+
+`WindowAggExec` now reserves the memory of the rows it buffers, their
+concatenation and the window results ([#27868]). It cannot spill, so with a
+memory limit, a window query that needs more than the limit now fails with
+`ResourcesExhausted`. The results of each `PARTITION BY` partition, before they
+are concatenated, are not reserved yet.
+
+[#27868]: https://github.com/apache/datafusion/pull/27868
 
 ### Removed temporary aggregation migration flag
 
@@ -766,6 +805,34 @@ let functions = builder.scalar_functions().clone().unwrap_or_default();
 let functions = state.scalar_functions().clone();
 let builder = SessionStateBuilder::new_from_existing(state);
 ```
+
+### `PartitionedFile` extensions implement `FileExtension`
+
+`PartitionedFile::with_extension` and `PartitionedFile::extension` accept only
+types that implement the new `FileExtension` trait. `FileExtensions` is no longer
+an alias of `datafusion_common::extensions::Extensions`. Implement the trait for
+the types that you attach, and wrap a type from another crate:
+
+```rust,ignore
+// Before
+let file = file.with_extension(String::from("my metadata"));
+
+// After
+struct MyMetadata(String);
+impl FileExtension for MyMetadata {}
+
+let file = file.with_extension(MyMetadata("my metadata".into()));
+```
+
+`datafusion-proto` now serializes `ParquetAccessPlan` and `ParquetRowSelection`.
+Any other extension is an error unless it implements `FileExtension::try_to_proto`:
+
+- To send the extension, also implement `FileExtensionFromProto`, and register the
+  type on the session that decodes the plan.
+- To leave it out, return `Ok(None)`. Do this only if the scan returns the same rows
+  without the extension, for example because it is a cache.
+
+See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
 
 ## Past Upgrade Guides
 

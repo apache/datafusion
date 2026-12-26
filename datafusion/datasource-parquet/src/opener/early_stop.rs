@@ -6,13 +6,13 @@
 //! filter narrows after the scan has already started.
 
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use arrow::array::RecordBatch;
 use datafusion_common::Result;
 use datafusion_physical_plan::metrics::PruningMetrics;
 use datafusion_pruning::FilePruner;
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 
 /// Wraps an inner RecordBatchStream and a [`FilePruner`]
 ///

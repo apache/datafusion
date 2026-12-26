@@ -1609,8 +1609,8 @@ fn variable_size_list_values_row_number<T: ArrowPrimitiveType>(
         offsets[offsets.len() - 1].to_usize().unwrap() - offsets[0].to_usize().unwrap(),
     );
 
-    for (i, w) in offsets.windows(2).enumerate() {
-        let len = w[1].as_usize() - w[0].as_usize();
+    for (i, &[start, end]) in offsets.array_windows().enumerate() {
+        let len = end.as_usize() - start.as_usize();
         rows_number.extend(repeat_n(T::Native::usize_as(i), len));
     }
 

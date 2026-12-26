@@ -11,7 +11,7 @@ use std::cmp::{Ordering, min};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use super::utils::{compute_window_aggregates, create_schema};
 use super::view_buffers::{prune_array_prefix, prune_batch_prefix, view_column_indices};
@@ -68,8 +68,8 @@ use datafusion_physical_expr::window::{
     PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
     StandardWindowFunctionExpr,
 };
+use futures::StreamExt;
 use futures::stream::Stream;
-use futures::{StreamExt, ready};
 use hashbrown::hash_table::HashTable;
 use indexmap::IndexMap;
 use log::debug;
@@ -882,8 +882,8 @@ impl PartitionSearcher for LinearSearch {
         let gathered = take_record_batch(record_batch, &UInt32Array::from(permutation))?;
         Ok(keys
             .into_iter()
-            .zip(bounds.windows(2))
-            .map(|(key, bound)| (key, gathered.slice(bound[0], bound[1] - bound[0])))
+            .zip(bounds.array_windows())
+            .map(|(key, &[start, end])| (key, gathered.slice(start, end - start)))
             .collect())
     }
 
@@ -1856,7 +1856,7 @@ fn limit_effect(expr: &Arc<dyn WindowExpr>) -> LimitEffect {
 mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, ready};
     use std::time::Duration;
 
     use crate::common::collect;
@@ -1898,7 +1898,7 @@ mod tests {
     use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
 
     use futures::future::Shared;
-    use futures::{FutureExt, Stream, StreamExt, pin_mut, ready};
+    use futures::{FutureExt, Stream, StreamExt, pin_mut};
     use insta::assert_snapshot;
     use itertools::Itertools;
     use tokio::time::timeout;

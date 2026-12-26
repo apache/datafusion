@@ -532,14 +532,27 @@ fn stats_cartesian_product(
     let left_col_stats = left_stats.column_statistics;
     let right_col_stats = right_stats.column_statistics;
 
-    // the null counts must be multiplied by the row counts of the other side (if defined)
-    // Min, max and distinct_count on the other hand are invariants.
+    // An empty other side drops every row, so exact values stay exact only if the
+    // other side is known to have rows. Null counts don't need this: multiplying
+    // by the other side's row count already gives an exact 0 for an empty side.
+    let relax_exactness = |s: ColumnStatistics, other_row_count: Precision<usize>| {
+        if matches!(other_row_count, Precision::Exact(rows) if rows > 0) {
+            s
+        } else {
+            s.to_inexact()
+        }
+    };
+
+    // The null counts and sums must be multiplied by the row counts of the other side
+    // (if defined). Min, max and distinct_count keep their values.
     // Every field of an unknown column stays `Absent`.
     let scale = |other_row_count: Precision<usize>| {
         move |s: ColumnStatistics| {
+            let null_count = s.null_count.multiply(&other_row_count);
+            let s = relax_exactness(s, other_row_count);
             let widened_sum = s.sum_value.cast_to_sum_type();
             ColumnStatistics {
-                null_count: s.null_count.multiply(&other_row_count),
+                null_count,
                 distinct_count: s.distinct_count,
                 min_value: s.min_value,
                 max_value: s.max_value,
@@ -888,17 +901,17 @@ mod tests {
             total_byte_size: Precision::Absent,
             column_statistics: vec![
                 ColumnStatistics {
-                    distinct_count: Precision::Exact(5),
-                    max_value: Precision::Exact(ScalarValue::Int64(Some(21))),
-                    min_value: Precision::Exact(ScalarValue::Int64(Some(-4))),
+                    distinct_count: Precision::Inexact(5),
+                    max_value: Precision::Inexact(ScalarValue::Int64(Some(21))),
+                    min_value: Precision::Inexact(ScalarValue::Int64(Some(-4))),
                     sum_value: Precision::Absent, // we don't know the row count on the right
                     null_count: Precision::Absent, // we don't know the row count on the right
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
-                    distinct_count: Precision::Exact(1),
-                    max_value: Precision::Exact(ScalarValue::from("x")),
-                    min_value: Precision::Exact(ScalarValue::from("a")),
+                    distinct_count: Precision::Inexact(1),
+                    max_value: Precision::Inexact(ScalarValue::from("x")),
+                    min_value: Precision::Inexact(ScalarValue::from("a")),
                     sum_value: Precision::Absent,
                     null_count: Precision::Absent, // we don't know the row count on the right
                     byte_size: Precision::Absent,
