@@ -3000,6 +3000,181 @@ fn test_unparse_left_semi_join() -> Result<()> {
 }
 
 #[test]
+fn test_unparse_limit_above_join_with_limited_input() -> Result<()> {
+    // Limit: fetch=2
+    //   LeftSemi Join: r.a = __correlated_sq_1.a
+    //     Limit: fetch=3
+    //       TableScan: r projection=[a]
+    //     SubqueryAlias: __correlated_sq_1
+    //       TableScan: t projection=[a]
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let left = table_scan(Some("r"), &schema, Some(vec![0]))?
+        .limit(0, Some(3))?
+        .build()?;
+    let right = table_scan(Some("t"), &schema, Some(vec![0]))?.build()?;
+    let subquery = subquery_alias(right, "__correlated_sq_1")?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join_on(
+            subquery,
+            datafusion_expr::JoinType::LeftSemi,
+            vec![col("r.a").eq(col("__correlated_sq_1.a"))],
+        )?
+        .limit(0, Some(2))?
+        .build()?;
+
+    let unparser = Unparser::default();
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT r.a FROM (SELECT r.a FROM r LIMIT 3) AS r WHERE EXISTS (SELECT 1 FROM t AS __correlated_sq_1 WHERE (r.a = __correlated_sq_1.a)) LIMIT 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_limit_above_inner_join_with_limited_right_input() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let left = table_scan(Some("r"), &schema, Some(vec![0]))?.build()?;
+    let right = table_scan(Some("t"), &schema, Some(vec![0]))?
+        .limit(0, Some(3))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join_on(
+            right,
+            datafusion_expr::JoinType::Inner,
+            vec![col("r.a").eq(col("t.a"))],
+        )?
+        .limit(0, Some(2))?
+        .build()?;
+
+    let unparser = Unparser::default();
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT r.a, t.a FROM r INNER JOIN (SELECT t.a FROM t LIMIT 3) AS t ON (r.a = t.a) LIMIT 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_inner_join_with_limited_left_input() -> Result<()> {
+    // Without an outer Limit, inlining the input Limit would limit the join
+    // result instead of the left input.
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let left = table_scan(Some("r"), &schema, Some(vec![0]))?
+        .limit(0, Some(3))?
+        .build()?;
+    let right = table_scan(Some("t"), &schema, Some(vec![0]))?.build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join_on(
+            right,
+            datafusion_expr::JoinType::Inner,
+            vec![col("r.a").eq(col("t.a"))],
+        )?
+        .build()?;
+
+    let unparser = Unparser::default();
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT r.a, t.a FROM (SELECT r.a FROM r LIMIT 3) AS r INNER JOIN t ON (r.a = t.a)"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_limit_above_semi_join_with_limited_right_input() -> Result<()> {
+    // The right input's Limit belongs inside the EXISTS, not on the outer
+    // query.
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let left = table_scan(Some("r"), &schema, Some(vec![0]))?.build()?;
+    let right = table_scan(Some("t"), &schema, Some(vec![0]))?
+        .limit(0, Some(3))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join_on(
+            right,
+            datafusion_expr::JoinType::LeftSemi,
+            vec![col("r.a").eq(col("t.a"))],
+        )?
+        .limit(0, Some(2))?
+        .build()?;
+
+    let unparser = Unparser::default();
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT r.a FROM r WHERE EXISTS (SELECT 1 FROM (SELECT t.a FROM t LIMIT 3) AS t WHERE (r.a = t.a)) LIMIT 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_limit_above_right_semi_join_with_limited_input() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let left = table_scan(Some("t"), &schema, Some(vec![0]))?.build()?;
+    let right = table_scan(Some("r"), &schema, Some(vec![0]))?
+        .limit(0, Some(3))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join_on(
+            right,
+            datafusion_expr::JoinType::RightSemi,
+            vec![col("t.a").eq(col("r.a"))],
+        )?
+        .limit(0, Some(2))?
+        .build()?;
+
+    let unparser = Unparser::default();
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT r.a FROM (SELECT r.a FROM r LIMIT 3) AS r WHERE EXISTS (SELECT 1 FROM t WHERE (t.a = r.a)) LIMIT 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_unparse_limit_above_projected_join_with_limited_input() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let left = table_scan(Some("r"), &schema, Some(vec![0]))?
+        .limit(0, Some(3))?
+        .build()?;
+    let right = table_scan(Some("t"), &schema, Some(vec![0]))?.build()?;
+    let plan = LogicalPlanBuilder::from(left)
+        .join_on(
+            right,
+            datafusion_expr::JoinType::Inner,
+            vec![col("r.a").eq(col("t.a"))],
+        )?
+        .project(vec![col("r.a")])?
+        .limit(0, Some(2))?
+        .build()?;
+
+    let unparser = Unparser::default();
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT r.a FROM (SELECT r.a FROM r LIMIT 3) AS r INNER JOIN t ON (r.a = t.a) LIMIT 2"
+    );
+
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @r#"SELECT "r"."a" FROM (SELECT "r"."a" FROM "r" LIMIT 3) AS "r" INNER JOIN "t" ON ("r"."a" = "t"."a") LIMIT 2"#
+    );
+
+    let unparser = Unparser::new(&UnparserMySqlDialect {});
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT `r`.`a` FROM (SELECT `r`.`a` FROM `r` LIMIT 3) AS `r` INNER JOIN `t` ON (`r`.`a` = `t`.`a`) LIMIT 2"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_unparse_left_mark_join() -> Result<()> {
     // select t1.d from t1 where t1.d < 0 OR exists (select 1 from t2 where t1.c = t2.c)
     let schema = Schema::new(vec![
