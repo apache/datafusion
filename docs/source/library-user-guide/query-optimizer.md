@@ -303,22 +303,14 @@ fn find_joins(overall_plan: &LogicalPlan) -> Result<Vec<&Join>> {
 }
 ```
 
-### Subqueries in logical plans
+### Working with subqueries
 
-When writing an optimizer rule, look for subqueries in both expressions and
-plan inputs. For example, an `EXISTS` predicate stores the inner plan and its
-outer references in a [`Subquery`]. A subquery in the `FROM` clause is a
-relation. For `FROM (SELECT id FROM orders) o`, the SQL planner places the
-inner plan directly under `SubqueryAlias: o`.
+When writing an optimizer rule, it is important to remember that subqueries may
+appear in both expressions and as inputs. 
 
-`LATERAL` allows a subquery to reference columns from earlier relations in
-the `FROM` clause. When it does, the planner wraps the inner plan in
-`LogicalPlan::Subquery` to record those outer references.
+For example, when a subquery appears in `EXISTS` expression, the [`Subquery`]
+is stored in the `Expr` as shown below
 
-The following examples show the logical plans before optimization for two
-queries on `orders(id)` and `items(order_id, price)`. Both subqueries are
-_correlated_ because they refer to `o.id` from the outer query. Look for
-`outer_ref(o.id)` in each plan.
 
 ```rust
 # use datafusion::prelude::SessionContext;
@@ -334,6 +326,7 @@ let plan = state.create_logical_plan("
     WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
 ").await?;
 
+// Note the `EXISTS` expression itself holds the subquery in a `LogicalPlan::Subquery` node.
 insta::assert_snapshot!(plan.display_indent(), @"
 Projection: o.id
   Filter: EXISTS (<subquery>)
@@ -345,8 +338,51 @@ Projection: o.id
     SubqueryAlias: o
       TableScan: orders
 ");
+```
+
+A subquery may also appear as a relation in the `FROM` clause, for example in a `JOIN`:
+
+
+```rust
+# use datafusion::prelude::SessionContext;
+# #[tokio::main]
+# async fn main() -> datafusion::error::Result<()> {
+# let ctx = SessionContext::new();
+# ctx.sql("CREATE TABLE orders (id INT)").await?;
+# ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+let state = ctx.state();
 
 let plan = state.create_logical_plan("
+    SELECT o.id FROM orders JOIN (SELECT order_id, price FROM items i where price > 100) as sq ON sq.order_id = o.id
+").await?;
+
+
+insta::assert_snapshot!(plan.display_indent(), @"
+TODO
+");
+```
+
+Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds of subqueries.
+
+As explained in the [`Subquery`] documentation, subqueries can be *correlated**,
+meaning they reference columns from an outer query. Subqueries are implicitly
+correlated ` when they reference columns from an outer query, or they can be
+explicitly created using the [`LATERAL` syntax], which allows a subquery to
+reference columns from earlier relations in the `FROM` clause. 
+
+For example, the following query uses a lateral join to compute the price of items for each order:
+
+```rust
+# use datafusion::prelude::SessionContext;
+# #[tokio::main]
+# async fn main() -> datafusion::error::Result<()> {
+   # let ctx = SessionContext::new();
+   # ctx.sql("CREATE TABLE orders (id INT)").await?;
+   # ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+   let state = ctx.state();
+
+
+    let plan = state.create_logical_plan("
     SELECT o.id, s.price FROM orders o
     CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s
 ").await?;
@@ -367,20 +403,11 @@ Projection: o.id, s.price
 # }
 ```
 
-Both plans display a `Subquery` node, but following [`LogicalPlan::inputs`]
-reaches only the `LATERAL` subquery.
+In both cases, the optimizer must take care to preserve the correlation during
+rewrites.
 
-- In the first plan, the `EXISTS` predicate holds the subquery. The filter's
-  only input is the `orders` table aliased as `o`.
-- In the second plan, the `LATERAL` subquery is the right input of the join,
-  under the alias `s`.
-
-Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds of subqueries.
-It presents each subquery embedded in an expression to the visitor as a
-`LogicalPlan::Subquery` node.
 
 [`subquery`]: https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/struct.Subquery.html
-[`logicalplan::inputs`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.inputs
 [`logicalplan::apply_with_subqueries`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.apply_with_subqueries
 
 ### Rewriting expressions
