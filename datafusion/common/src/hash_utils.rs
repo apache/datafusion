@@ -85,11 +85,14 @@ use std::cell::RefCell;
 
 mod build_hasher;
 
-// Combines two hashes into one hash
+/// Folds `value_hash` into `row_hash`, the hash of the values before it.
+///
+/// The order matters: only `row_hash` is multiplied, so with the arguments
+/// swapped, values only add up and `(x, a, b)` and `(x, b, a)` hash the same.
 #[inline]
-pub fn combine_hashes(l: u64, r: u64) -> u64 {
-    let hash = (17 * 37u64).wrapping_add(l);
-    hash.wrapping_mul(37).wrapping_add(r)
+pub fn combine_hashes(row_hash: u64, value_hash: u64) -> u64 {
+    let hash = (17 * 37u64).wrapping_add(row_hash);
+    hash.wrapping_mul(37).wrapping_add(value_hash)
 }
 
 /// Maximum size for the thread-local hash buffer before truncation (4MB = 524,288 u64 elements).
@@ -208,7 +211,7 @@ fn hash_null<S: HashState>(
     if multi_col {
         for hash in hashes_buffer {
             // stable hash for null value
-            *hash = combine_hashes(random_state.hash_one(1), *hash);
+            *hash = combine_hashes(*hash, random_state.hash_one(1));
         }
     } else {
         for hash in hashes_buffer {
@@ -486,7 +489,7 @@ fn hash_array<T>(
         if rehash {
             for (i, hash) in hashes_buffer.iter_mut().enumerate() {
                 let value = unsafe { array.value_unchecked(i) };
-                *hash = combine_hashes(value.hash_one(random_state), *hash);
+                *hash = combine_hashes(*hash, value.hash_one(random_state));
             }
         } else {
             for (i, hash) in hashes_buffer.iter_mut().enumerate() {
@@ -498,7 +501,7 @@ fn hash_array<T>(
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] =
-                combine_hashes(value.hash_one(random_state), hashes_buffer[i]);
+                combine_hashes(hashes_buffer[i], value.hash_one(random_state));
         }
     } else {
         for i in array.nulls().unwrap().valid_indices() {
@@ -661,7 +664,7 @@ fn hash_dictionary_scatter<
             // SAFETY: `idx` is a valid Arrow dict key, in-bounds for `dict_hashes`.
             let dict_hash = unsafe { *dict_hashes.get_unchecked(idx) };
             *hash = if MULTI_COL {
-                combine_hashes(dict_hash, *hash)
+                combine_hashes(*hash, dict_hash)
             } else {
                 dict_hash
             };
@@ -1254,7 +1257,7 @@ fn hash_run_array_inner<
 
         if REHASH {
             for hash in run_slice.iter_mut() {
-                *hash = combine_hashes(value_hash, *hash);
+                *hash = combine_hashes(*hash, value_hash);
             }
         } else {
             run_slice.fill(value_hash);
@@ -1496,6 +1499,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "force_hash_collisions"))]
+    use std::collections::HashSet;
     #[cfg(not(feature = "force_hash_collisions"))]
     use std::hash::{BuildHasherDefault, Hasher};
     use std::sync::Arc;
@@ -1883,7 +1888,7 @@ mod tests {
             .unwrap();
         for (hash, value) in expected_hashes.iter_mut().zip(&values) {
             if let Some(value) = value {
-                *hash = combine_hashes(hash_builder.hash_one(value.as_bytes()), *hash);
+                *hash = combine_hashes(*hash, hash_builder.hash_one(value.as_bytes()));
             }
         }
 
@@ -3070,6 +3075,74 @@ mod tests {
         )?;
 
         assert_eq!(primitive_hashes, run_hashes);
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn multi_column_hash_depends_on_value_order() -> Result<()> {
+        const COLUMNS: usize = 5;
+        const ROWS: usize = 1 << COLUMNS;
+
+        // Row `i` holds bit `c` of `i` in column `c`, so each row is distinct and
+        // many rows hold the same values in a different order
+        let columns: Vec<BooleanArray> = (0..COLUMNS)
+            .map(|c| (0..ROWS).map(|i| Some((i >> c) & 1 == 1)).collect())
+            .collect();
+        let run_ends = Int32Array::from_iter_values(1..=ROWS as i32);
+
+        type FromBits<'a> = &'a dyn Fn(&BooleanArray) -> Result<ArrayRef>;
+        let from_bits: [(&str, FromBits); 6] = [
+            ("Boolean", &|bits| Ok(Arc::new(bits.clone()))),
+            ("Int32", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Int32)?)
+            }),
+            ("Utf8", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Utf8)?)
+            }),
+            ("Utf8View", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Utf8View)?)
+            }),
+            ("Dictionary", &|bits| {
+                let strings = arrow::compute::cast(bits, &DataType::Utf8)?;
+                let dictionary: DictionaryArray<Int32Type> =
+                    as_string_array(&strings)?.iter().collect();
+                Ok(Arc::new(dictionary))
+            }),
+            ("RunEndEncoded", &|bits| {
+                let strings = arrow::compute::cast(bits, &DataType::Utf8)?;
+                Ok(Arc::new(RunArray::try_new(&run_ends, &strings)?))
+            }),
+        ];
+
+        let random_state = RandomState::with_seed(0);
+        for (name, from_bits) in from_bits {
+            let arrays = columns.iter().map(from_bits).collect::<Result<Vec<_>>>()?;
+
+            let mut hashes = vec![0; ROWS];
+            create_hashes(&arrays, &random_state, &mut hashes)?;
+            let distinct: HashSet<_> = hashes.iter().collect();
+            assert_eq!(distinct.len(), ROWS, "{name}");
+
+            let mut hashes = vec![0; ROWS];
+            create_hashes_with_hasher(&arrays, &random_state, &mut hashes)?;
+            let distinct: HashSet<_> = hashes.iter().collect();
+            assert_eq!(distinct.len(), ROWS, "{name} with a custom hasher");
+
+            // A null in another row picks a different loop, which must hash the
+            // same key to the same value
+            let with_null = arrays
+                .iter()
+                .map(|array| {
+                    let null = new_null_array(array.data_type(), 1);
+                    arrow::compute::concat(&[array.as_ref(), null.as_ref()])
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut hashes_with_null = vec![0; ROWS + 1];
+            create_hashes_with_hasher(&with_null, &random_state, &mut hashes_with_null)?;
+            assert_eq!(hashes_with_null[..ROWS], hashes, "{name} with a null row");
+        }
 
         Ok(())
     }
