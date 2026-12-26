@@ -161,6 +161,7 @@ pub use datafusion_common::{JoinConstraint, JoinType};
 /// not visit subqueries embedded in expressions. Use
 /// [`LogicalPlan::apply_with_subqueries`] and
 /// [`LogicalPlan::rewrite_with_subqueries`] to include those subqueries.
+/// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
 ///
 /// You can also rewrite plans using the [`tree_node`] API. For example, to
 /// replace the filter predicate in a plan:
@@ -311,8 +312,7 @@ pub enum LogicalPlan {
     /// produces 0 or 1 row. This is used to implement SQL `SELECT`
     /// that has no values in the `FROM` clause.
     EmptyRelation(EmptyRelation),
-    /// Produces the output of running another query.  This is used to
-    /// implement SQL subqueries
+    /// A [`Subquery`] used as a relation, for example in a correlated `LATERAL` join.
     Subquery(Subquery),
     /// Aliased relation provides, or changes, the name of a relation.
     SubqueryAlias(SubqueryAlias),
@@ -514,7 +514,8 @@ impl LogicalPlan {
 
     /// Returns all inputs / children of this `LogicalPlan` node.
     ///
-    /// Note does not include inputs to inputs, or subqueries.
+    /// Returns only direct inputs. For [`Subquery`] plans embedded in
+    /// expressions, see [`Self::apply_subqueries`].
     pub fn inputs(&self) -> Vec<&LogicalPlan> {
         match self {
             LogicalPlan::Projection(Projection { input, .. }) => vec![input],
@@ -2816,7 +2817,17 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
     Ok(Arc::new(schema))
 }
 
-/// Aliased subquery
+/// Gives a relation a name and uses it to qualify the output columns.
+///
+/// Despite its name, `SubqueryAlias` can wrap any relation. For example, in
+/// `FROM orders AS o`, it wraps the table scan so the query can refer to
+/// `o.id`. No nested query is involved.
+///
+/// A [`Subquery`] holds a nested query plan and its outer references.
+/// In the correlated `LATERAL` example on [`Subquery`], the
+/// [`LogicalPlan::Subquery`] node records the reference to `o.id`.
+/// The `SubqueryAlias` above it gives the result the name `s`, so the
+/// outer query can refer to `s.price`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
@@ -5027,7 +5038,59 @@ impl PartialOrd for Join {
     }
 }
 
-/// Subquery
+/// A query nested inside another query, together with its outer references.
+///
+/// [`Self::subquery`] holds an inner [`LogicalPlan`]. The enclosing query
+/// can use it in an expression or as a relation.
+///
+/// See [Subqueries in logical plans] section of the library user guide for an introduction
+/// including example SQL and plans.
+///
+/// # Subqueries in expressions
+///
+/// The expression determines how to interpret the rows of the inner plan.
+///
+/// | SQL example                             | Expression               |
+/// | --------------------------------------- | ------------------------ |
+/// | `(SELECT max(price) FROM items)`        | [`Expr::ScalarSubquery`] |
+/// | `EXISTS (SELECT 1 FROM items)`          | [`Expr::Exists`]         |
+/// | `id IN (SELECT order_id FROM items)`    | [`Expr::InSubquery`]     |
+/// | `price > ALL (SELECT price FROM items)` | [`Expr::SetComparison`]  |
+///
+/// # Correlated subqueries
+///
+/// A subquery is *correlated* if it references a column from an outer query.
+///
+/// In `WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)`, the
+/// outer filter's [`Expr::Exists`] predicate stores the inner query in
+/// [`Exists::subquery`](crate::expr::Exists::subquery).
+///
+/// The inner filter compares a local column, `i.order_id` ([`Expr::Column`]),
+/// with a column from the outer query, `o.id` ([`Expr::OuterReferenceColumn`]).
+/// The SQL planner also records the reference to `o.id` in [`Self::outer_ref_columns`].
+/// An uncorrelated subquery has no outer references.
+///
+/// # Subqueries as relations
+///
+/// In a `LATERAL` join, the right input can refer to columns from the left input.
+/// For example, if the right input is `LATERAL (SELECT i.price FROM items i
+/// WHERE i.order_id = o.id) s`, the SQL planner wraps the inner plan in
+/// [`LogicalPlan::Subquery`]. The [`LogicalPlan::SubqueryAlias`] above it
+/// assigns the name `s`. If the lateral input has no outer references, the
+/// planner omits the [`LogicalPlan::Subquery`] wrapper.
+///
+/// [Subqueries in logical plans]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#subqueries-in-logical-plans
+///
+/// # Traversing subqueries
+///
+/// [`LogicalPlan::inputs`] includes relational inputs, so following it reaches
+/// the lateral subquery above. In the `EXISTS` example, the inner plan belongs
+/// to the filter predicate and is absent from the filter's inputs.
+/// Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds recursively.
+/// It presents each embedded subquery to the visitor as a [`LogicalPlan::Subquery`].
+///
+/// For more on decorrelation, see the
+/// [`decorrelate` module](https://docs.rs/datafusion-optimizer/latest/datafusion_optimizer/decorrelate/index.html).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct Subquery {
     /// The subquery
@@ -5073,6 +5136,18 @@ impl Subquery {
             spans: Spans::new(),
         }
     }
+
+    /// Returns `true` if this subquery references columns from an outer query scope.
+    ///
+    ///
+    ///
+    /// Correlated subqueries form a correlation scope boundary and must be
+    /// decorrelated before physical planning. Uncorrelated subqueries act as
+    /// plain (optionally aliased) relations.
+    pub fn is_correlated(&self) -> bool {
+        !self.outer_ref_columns.is_empty()
+    }
+
 }
 
 impl Debug for Subquery {

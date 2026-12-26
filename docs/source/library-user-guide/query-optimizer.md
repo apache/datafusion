@@ -265,13 +265,12 @@ There are a number of [utility methods][util] provided that take care of some co
 
 The [TreeNode API] provides a convenient way to recursively walk an expression or plan tree.
 
-For example, to find all subquery references in a logical plan, the following code can be used:
+For example, the following code finds `IN` subqueries in an expression.
 
 ```rust
 # use datafusion::prelude::*;
 # use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 # use datafusion::common::Result;
-// Return all subquery references in an expression
 fn extract_subquery_filters(expression: &Expr) -> Result<Vec<&Expr>> {
     let mut extracted = vec![];
     expression.apply(|expr| {
@@ -303,6 +302,80 @@ fn find_joins(overall_plan: &LogicalPlan) -> Result<Vec<&Join>> {
     Ok(extracted)
 }
 ```
+
+### Subqueries in logical plans
+
+When writing an optimizer rule, look for subqueries in both expressions and
+plan inputs. In both cases, the [`Subquery`] struct holds the inner logical
+plan and its outer references.
+
+The following examples show the logical plans before optimization
+for two queries on `orders(id)` and `items(order_id, price)`. Both subqueries
+are correlated because they refer to `o.id` from the outer query, shown as
+`outer_ref(o.id)` in the plans.
+
+```rust
+# use datafusion::prelude::SessionContext;
+# #[tokio::main]
+# async fn main() -> datafusion::error::Result<()> {
+# let ctx = SessionContext::new();
+# ctx.sql("CREATE TABLE orders (id INT)").await?;
+# ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+let state = ctx.state();
+
+let plan = state.create_logical_plan("
+    SELECT o.id FROM orders o
+    WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
+").await?;
+
+insta::assert_snapshot!(plan.display_indent(), @"
+Projection: o.id
+  Filter: EXISTS (<subquery>)
+    Subquery:
+      Projection: Int64(1)
+        Filter: i.order_id = outer_ref(o.id)
+          SubqueryAlias: i
+            TableScan: items
+    SubqueryAlias: o
+      TableScan: orders
+");
+
+let plan = state.create_logical_plan("
+    SELECT o.id, s.price FROM orders o
+    CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s
+").await?;
+
+insta::assert_snapshot!(plan.display_indent(), @"
+Projection: o.id, s.price
+  Cross Join:
+    SubqueryAlias: o
+      TableScan: orders
+    SubqueryAlias: s
+      Subquery:
+        Projection: i.price
+          Filter: i.order_id = outer_ref(o.id)
+            SubqueryAlias: i
+              TableScan: items
+");
+# Ok(())
+# }
+```
+
+Both plans display a `Subquery` node, but following [`LogicalPlan::inputs`]
+reaches only the `LATERAL` subquery.
+
+- In the first plan, the `EXISTS` predicate holds the subquery. The filter's
+  only input is the `orders` table aliased as `o`.
+- In the second plan, the `LATERAL` subquery is the right input of the join,
+  under the alias `s`.
+
+Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds of subqueries.
+It presents each subquery embedded in an expression to the visitor as a
+`LogicalPlan::Subquery` node.
+
+[`subquery`]: https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/struct.Subquery.html
+[`logicalplan::inputs`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.inputs
+[`logicalplan::apply_with_subqueries`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.apply_with_subqueries
 
 ### Rewriting expressions
 
