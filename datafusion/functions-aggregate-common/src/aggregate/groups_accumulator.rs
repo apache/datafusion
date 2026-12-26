@@ -617,10 +617,19 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
             }
         }
 
-        // create an array for each intermediate column
+        // create an array for each intermediate column, compacting view buffers
+        // so per-group scalar states do not retain one small buffer per group
+        // (https://github.com/apache/datafusion/issues/27851).
         let arrays = results
             .into_iter()
-            .map(ScalarValue::iter_to_array)
+            .map(|col| {
+                let arr = ScalarValue::iter_to_array(col)?;
+                if datafusion_common::utils::has_view_types(arr.data_type()) {
+                    Ok(compute::minify(arr.as_ref())?)
+                } else {
+                    Ok(arr)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
 
         // double check each array has the same length (aka the

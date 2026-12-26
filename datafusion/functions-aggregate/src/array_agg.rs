@@ -12,20 +12,17 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, ListArray, NullBufferBuilder, StructArray,
-    UInt32Array, make_array, new_empty_array,
+    UInt32Array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, cast_with_options, filter, take as take_array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use arrow::row::{OwnedRow, Row, RowConverter, Rows, SortField};
-use arrow_select::dictionary::garbage_collect_any_dictionary;
 
 use datafusion_common::cast::as_list_array;
 use datafusion_common::datatype::FieldExt;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
-use datafusion_common::scalar::copy_array_data;
-use datafusion_common::utils::map_dictionary_values;
 use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::utils::proxy::HashTableAllocExt;
 use datafusion_common::utils::{SingleRowListArrayBuilder, offset_span};
@@ -2061,7 +2058,7 @@ impl OrderSensitiveArrayAggAccumulator {
         let values = if skip_detach {
             values
         } else {
-            compact_payload(make_array(copy_array_data(&values.to_data())))?
+            arrow::compute::minify(values.as_ref())?
         };
 
         // Recheck the cap after compaction, which can shrink view and dictionary buffers.
@@ -2076,7 +2073,7 @@ impl OrderSensitiveArrayAggAccumulator {
                 // View concat shares input data buffers. Compact them so the
                 // tail does not retain one buffer per small input batch.
                 let merged = if compact_view_after_concat {
-                    compact_payload(merged)?
+                    arrow::compute::minify(merged.as_ref())?
                 } else {
                     merged
                 };
@@ -2106,40 +2103,6 @@ impl OrderSensitiveArrayAggAccumulator {
 
         debug_assert_eq!(self.entries.len(), self.ordering_rows.num_rows());
         Ok(Some(start..self.entries.len()))
-    }
-}
-
-/// Compact buffers that `copy_array_data` leaves shared with the input.
-/// Dictionary GC removes unused values without decoding the dictionary, while
-/// view GC copies only referenced bytes. Recurse into children so nested payloads
-/// cannot retain the source buffers either.
-fn compact_payload(array: ArrayRef) -> Result<ArrayRef> {
-    match array.data_type() {
-        DataType::Utf8View => Ok(Arc::new(array.as_string_view().gc())),
-        DataType::BinaryView => Ok(Arc::new(array.as_binary_view().gc())),
-        DataType::Dictionary(_, _) => {
-            let array = garbage_collect_any_dictionary(array.as_any_dictionary())?;
-            // GC can return the original values if every entry is referenced.
-            // Detach offset slices as well as any nested view/dictionary buffers.
-            map_dictionary_values(&array, |values| {
-                compact_payload(make_array(copy_array_data(&values.to_data())))
-            })
-        }
-        data_type if data_type.is_nested() => {
-            let data = array.to_data();
-            let children = data
-                .child_data()
-                .iter()
-                .map(|child| {
-                    compact_payload(make_array(child.clone()))
-                        .map(|array| array.to_data())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(make_array(
-                data.into_builder().child_data(children).build()?,
-            ))
-        }
-        _ => Ok(array),
     }
 }
 
@@ -2790,7 +2753,7 @@ mod tests {
         ]);
         acc.update_batch(&[Arc::clone(&input), input])?;
 
-        assert_eq!(acc.size(), 2195);
+        assert_eq!(acc.size(), 2147);
 
         Ok(())
     }

@@ -12,7 +12,7 @@ use arrow::array::{
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::datatypes::DataType;
-use datafusion_common::utils::{compact_view_buffers, has_view_types};
+use datafusion_common::utils::has_view_types;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::EmitTo;
 
@@ -378,7 +378,7 @@ impl ValueState for GenericValueState {
         // merge that copies a row out of this array clones every buffer, so
         // merging N groups costs O(N^2). Each value owns its bytes, so the
         // compacted array is no larger than the values were.
-        Ok(compact_view_buffers(array))
+        Ok(arrow::compute::minify(array.as_ref())?)
     }
 
     fn size(&self) -> usize {
