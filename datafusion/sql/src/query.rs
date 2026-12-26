@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
-use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
+use datafusion_common::{Constraints, DFSchema, Result, not_impl_err, plan_err};
 use datafusion_expr::expr::{Sort, WildcardOptions};
 
 use datafusion_expr::select_expr::SelectExpr;
@@ -14,9 +14,9 @@ use datafusion_expr::{
     CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
 };
 use sqlparser::ast::{
-    Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName, Offset,
-    OffsetRows, OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query, SelectInto,
-    SetExpr, SetOperator, SetQuantifier, TableAlias, Value,
+    ExceptSelectItem, Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName,
+    Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query,
+    SelectInto, SetExpr, SetOperator, SetQuantifier, TableAlias, Value,
 };
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
@@ -208,6 +208,24 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             ),
             PipeOperator::Join(join) => {
                 self.parse_relation_join(plan, join, planner_context)
+            }
+            PipeOperator::Drop { mut columns } => {
+                if columns.is_empty() {
+                    return plan_err!(
+                        "`DROP` pipe operator requires at least one column"
+                    );
+                }
+
+                let first_element = columns.remove(0);
+
+                let options = WildcardOptions {
+                    except: Some(ExceptSelectItem {
+                        first_element,
+                        additional_elements: columns,
+                    }),
+                    ..Default::default()
+                };
+                self.project(plan, vec![SelectExpr::Wildcard(options)], None)
             }
 
             x => not_impl_err!("`{x}` pipe operator is not supported yet"),
