@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::{EquivalenceProperties, column_range};
+use crate::equivalence::EquivalenceClass;
 use crate::equivalence::ordering::is_partial_const;
 use crate::expressions::{Column, Literal};
 use crate::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
@@ -414,17 +415,13 @@ impl<'a> SortKeyWalk<'a> {
                 .collect();
             with_new_children_if_necessary(Arc::clone(&node.expr), children)?
         };
-        let canonical = self
-            .props
-            .eq_group
-            .get_equivalence_class(&expr)
-            .and_then(|class| class.canonical_expr());
-        Ok(match canonical {
+        let class = self.props.eq_group.get_equivalence_class(&expr);
+        Ok(match class.and_then(|class| class.canonical_expr()) {
             // The children of the canonical expression are not the ones
             // above, so check it on its own:
             Some(canonical) => (Arc::clone(canonical), self.is_fixed(canonical)),
             None => {
-                let fixed = self.is_fixed_with(&expr, || {
+                let fixed = self.is_fixed_with(&expr, class, || {
                     node.children.iter().all(|child| child.data.fixed)
                 });
                 (expr, fixed)
@@ -450,24 +447,26 @@ impl<'a> SortKeyWalk<'a> {
     ///
     /// [normal form]: EquivalenceProperties#normal-form
     fn is_fixed(&self, expr: &Arc<dyn PhysicalExpr>) -> bool {
-        self.is_fixed_with(expr, || {
+        let class = self.props.eq_group.get_equivalence_class(expr);
+        self.is_fixed_with(expr, class, || {
             expr.children()
                 .into_iter()
                 .all(|child| self.is_fixed(child))
         })
     }
 
-    /// Like [`Self::is_fixed`], but asks `children_fixed` whether all the
-    /// children of `expr` are fixed, when that is needed.
+    /// Like [`Self::is_fixed`], but takes the equivalence `class` of `expr`,
+    /// if it is in one, and asks `children_fixed` whether all the children of
+    /// `expr` are fixed, when that is needed.
     fn is_fixed_with(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
+        class: Option<&EquivalenceClass>,
         children_fixed: impl FnOnce() -> bool,
     ) -> bool {
         if expr.is::<Literal>() || self.pinned.contains(expr) {
             return true;
         }
-        let class = self.props.eq_group.get_equivalence_class(expr);
         if class.is_some_and(|class| class.constant.is_some()) {
             return true;
         }
