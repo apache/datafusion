@@ -6874,6 +6874,45 @@ DROP TABLE shj_dst_lhs;
 statement ok
 DROP TABLE shj_dst_rhs;
 
+# The implicit cast to New York time moves 02:30 to 03:30 EDT, past 03:10.
+# The first left batch must not prune the right row at 03:10 (#28642).
+statement ok
+COPY (VALUES (1, '2023-03-12T02:30:00'), (1, '2023-03-12T03:10:00'))
+TO 'test_files/scratch/joins/shj_cast_dst_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+COPY (VALUES (1, '2023-03-12T07:10:00Z'), (1, '2023-03-12T08:00:00Z'))
+TO 'test_files/scratch/joins/shj_cast_dst_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_cast_dst_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_cast_dst_lhs.csv'
+OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_cast_dst_rhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_cast_dst_rhs.csv'
+OPTIONS ('format.has_header' 'false');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_cast_dst_lhs l JOIN shj_cast_dst_rhs r
+  ON l.k = r.k AND l.ts <= r.ts;
+----
+2023-03-12T02:30:00 2023-03-12T04:00:00-04:00
+2023-03-12T03:10:00 2023-03-12T03:10:00-04:00
+2023-03-12T03:10:00 2023-03-12T04:00:00-04:00
+
+statement ok
+DROP TABLE shj_cast_dst_lhs;
+
+statement ok
+DROP TABLE shj_cast_dst_rhs;
+
 statement ok
 RESET datafusion.execution.time_zone;
 
@@ -6928,6 +6967,30 @@ JOIN shj_time_rhs r
 
 statement ok
 DROP TABLE shj_time_lhs;
+
+# Casting to TIME drops the date, so 01:00 the next day still matches 23:00 (#28642).
+statement ok
+COPY (VALUES (1, '2023-01-30T23:30:00'), (1, '2023-01-31T01:00:00'))
+TO 'test_files/scratch/joins/shj_cast_time_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_cast_time_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_cast_time_lhs.csv'
+OPTIONS ('format.has_header' 'false');
+
+query PD rowsort
+SELECT l.ts, r.t
+FROM shj_cast_time_lhs l JOIN shj_time_rhs r
+  ON l.k = r.k AND CAST(l.ts AS TIME) <= r.t;
+----
+2023-01-30T23:30:00 23:59:00
+2023-01-31T01:00:00 23:00:00
+2023-01-31T01:00:00 23:59:00
+
+statement ok
+DROP TABLE shj_cast_time_lhs;
 
 statement ok
 DROP TABLE shj_time_rhs;
