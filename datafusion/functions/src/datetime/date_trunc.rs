@@ -782,9 +782,9 @@ fn date_column_preimage(
         return None;
     }
 
-    // The post-coercion literal is Timestamp(ns) with no tz. Anything not at
-    // midnight UTC can never equal date_trunc(g, date_col); bail so the
-    // unsimplified predicate runs and returns its (empty) result.
+    // The post-coercion literal is Timestamp(ns) with no tz. Only midnight
+    // UTC literals are rewritten here; anything else bails so the
+    // unsimplified predicate runs unchanged.
     let (ts_ns, Nanosecond, None) = lit_expr.as_literal()?.try_as_timestamp()? else {
         return None;
     };
@@ -793,6 +793,34 @@ fn date_column_preimage(
         return None;
     }
     let lower = dt.date();
+
+    // `Date64` preserves sub-day milliseconds, so a sub-day bucket is the
+    // corresponding millisecond range starting at midnight, not the whole
+    // day. (`Date32` values are always at midnight, so the whole-day
+    // interval below is exact for them.)
+    if inner_type == Date64 {
+        let step_ms = match granularity {
+            DatePart::Microsecond | DatePart::Millisecond => Some(1),
+            DatePart::Second => Some(1_000),
+            DatePart::Minute => Some(60_000),
+            DatePart::Hour => Some(3_600_000),
+            _ => None,
+        };
+        if let Some(step_ms) = step_ms {
+            let lower_ms = ts_ns.checked_div(1_000_000)?;
+            let upper_ms = lower_ms.checked_add(step_ms)?;
+            return Some(PreimageResult::Range {
+                expr: inner.as_ref().clone(),
+                interval: Box::new(
+                    Interval::try_new(
+                        ScalarValue::Date64(Some(lower_ms)),
+                        ScalarValue::Date64(Some(upper_ms)),
+                    )
+                    .ok()?,
+                ),
+            });
+        }
+    }
 
     let upper = date_preimage_upper(lower, granularity)?;
 
@@ -812,9 +840,11 @@ fn date_column_preimage(
 /// given granularity. Returns `None` if `lower` isn't aligned to the bucket
 /// boundary (e.g. month-granularity with day != 1).
 ///
-/// Date columns have day-level precision, so every value casts to midnight
-/// UTC. Since `date_trunc(any_g, midnight)` is still midnight, sub-day
-/// granularities collapse to a 1-day interval (same as `Day`).
+/// `Date32` values have day-level precision, so every value casts to
+/// midnight UTC. Since `date_trunc(any_g, midnight)` is still midnight,
+/// sub-day granularities collapse to a 1-day interval (same as `Day`).
+/// Sub-day `Date64` buckets are handled by the caller, as `Date64`
+/// preserves sub-day milliseconds.
 fn date_preimage_upper(lower: NaiveDate, granularity: DatePart) -> Option<NaiveDate> {
     match granularity {
         DatePart::Microsecond
