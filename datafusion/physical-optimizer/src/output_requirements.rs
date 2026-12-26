@@ -18,13 +18,11 @@ use datafusion_execution::TaskContext;
 use datafusion_physical_expr::Distribution;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion_physical_plan::execution_plan::{
-    Boundedness, replace_children_if_necessary,
+    Boundedness, CardinalityEffect, replace_children_if_necessary,
 };
-use datafusion_physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion_physical_plan::projection::{
     ProjectionExec, make_with_child, update_expr, update_ordering_requirement,
 };
-use datafusion_physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
@@ -32,6 +30,8 @@ use datafusion_physical_plan::{
     ExecutionPlanProperties, LimitBehavior, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream, StatisticsArgs,
 };
+
+use itertools::Itertools;
 
 /// OptimizerRule that preserves the final query output ordering and
 /// distribution requirements across physical plan rewrites.
@@ -445,21 +445,23 @@ fn require_top_ordering(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Executio
 
 /// Which child (if any) `require_top_ordering_helper` should descend into when
 /// searching for the operator that establishes the global ordering.
+///
+/// A node with several children qualifies when it outputs exactly the rows of
+/// one of them, in order. The others only do side work, such as computing a
+/// scalar subquery or filling a CTE buffer. Joins that keep the order of one
+/// side don't qualify: a sort below them may belong to a subquery.
 fn output_requirement_child(plan: &dyn ExecutionPlan) -> Option<usize> {
     if plan.children().len() == 1 {
-        Some(0)
-    } else if plan.downcast_ref::<ScalarSubqueryExec>().is_some() {
-        // `ScalarSubqueryExec` is multi-child but order-transparent on child 0
-        // (the main input); its other children are subquery plans that don't
-        // affect output ordering, so descend into child 0. Without this the
-        // search stops here and loses the query's global ORDER BY.
-        Some(0)
-    } else if plan.downcast_ref::<MaterializedCteExec>().is_some() {
-        // Its output is the output of its continuation (child 1).
-        Some(1)
-    } else {
-        None
+        return Some(0);
     }
+    if !matches!(plan.cardinality_effect(), CardinalityEffect::Equal) {
+        return None;
+    }
+    plan.maintains_input_order()
+        .into_iter()
+        .positions(|maintained| maintained)
+        .exactly_one()
+        .ok()
 }
 
 /// Helper function that adds an ancillary `OutputRequirementExec` to the given plan.

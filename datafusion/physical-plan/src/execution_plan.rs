@@ -2274,7 +2274,11 @@ pub enum CardinalityEffect {
     /// Unknown effect. This is the default
     Unknown,
     /// The operator is guaranteed to produce exactly one row for
-    /// each input row
+    /// each input row.
+    ///
+    /// A node with several children returns this only if its output is the
+    /// output of one of them, the only child for which
+    /// [`ExecutionPlan::maintains_input_order`] is `true`.
     Equal,
     /// The operator may produce fewer output rows than it receives input rows
     LowerEqual,
