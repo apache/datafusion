@@ -10,12 +10,12 @@
 //! [`ExecutionPlanEncodeCtx`](datafusion_physical_plan::proto::ExecutionPlanEncodeCtx) /
 //! [`ExecutionPlanDecodeCtx`](datafusion_physical_plan::proto::ExecutionPlanDecodeCtx)
 //! instead of the raw `PhysicalExtensionCodec` +
-//! `PhysicalProtoConverterExtension`. Every
-//! `FileSource::try_to_proto` hook (CSV, JSON, Arrow, Parquet, Avro) builds its
-//! `*ScanExecNode` around [`FileScanConfig::try_to_proto`] and decodes with
-//! [`FileScanConfig::try_from_proto`], keeping a single copy of the shared
-//! wire logic. Existing fields remain wire-compatible with the old central
-//! serializer; new options use optional fields with legacy defaults.
+//! `PhysicalProtoConverterExtension`. Every file scan (CSV, JSON, Arrow,
+//! Parquet, Avro) encodes its shared part with [`FileScanConfig::try_to_proto`]
+//! and decodes it with [`FileScanConfig::try_from_proto`], keeping a single
+//! copy of the shared wire logic. Existing fields remain wire-compatible with
+//! the old central serializer; new options use optional fields with legacy
+//! defaults.
 //!
 //! Child physical expressions (sort orderings, hash/range partitioning, and
 //! projection expressions) are (de)serialized through `ctx.encode_expr` /
@@ -43,14 +43,15 @@ use datafusion_proto_models::protobuf;
 use crate::file::FileSource;
 use crate::file_compression_type::FileCompressionType;
 use crate::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
+use crate::proto::{decode_file_group, encode_file_group};
 use crate::table_schema::TableSchema;
 
 impl FileScanConfig {
     /// Serialize the shared, format-agnostic part of a file scan into a
     /// [`protobuf::FileScanExecConf`].
     ///
-    /// Each concrete [`FileSource::try_to_proto`]
-    /// wraps the returned value in its own `*ScanExecNode`. Existing fields are
+    /// The value becomes the `base` of a `FileScanNode`, next to the
+    /// [`FileSource`]'s own `FileSourceNode`. Existing fields are
     /// byte-compatible with the former `serialize_file_scan_config` in
     /// `datafusion-proto`.
     pub fn try_to_proto(
@@ -71,9 +72,7 @@ impl FileScanConfig {
             file_source,
             batch_size,
             expr_adapter_factory,
-            // Serialized through `statistics()` so its pushed-filter policy
-            // remains centralized.
-            statistics: _,
+            statistics,
             output_partitioning,
         } = self;
 
@@ -90,7 +89,7 @@ impl FileScanConfig {
 
         let proto_file_groups = file_groups
             .iter()
-            .map(TryInto::try_into)
+            .map(|group| encode_file_group(group, ctx))
             .collect::<Result<Vec<_>>>()?;
 
         let mut proto_output_ordering = Vec::with_capacity(output_ordering.len());
@@ -139,11 +138,11 @@ impl FileScanConfig {
                     (*file_compression_type.get_variant()).into();
                 compression as i32
             });
-        let statistics = self.statistics();
-
+        // Serialize the original statistics so decoded scans retain trusted bounds.
+        // The decoded scan still applies the filter policy in `statistics()`.
         Ok(protobuf::FileScanExecConf {
             file_groups: proto_file_groups,
-            statistics: Some((&statistics).into()),
+            statistics: Some(statistics.into()),
             limit: limit
                 .map(|limit| usize_to_wire::<u32>(limit, "FileScanConfig", "limit"))
                 .transpose()?
@@ -221,7 +220,7 @@ impl FileScanConfig {
 
         let decoded_file_groups = file_groups
             .iter()
-            .map(TryInto::try_into)
+            .map(|group| decode_file_group(group, ctx))
             .collect::<Result<Vec<_>>>()?;
 
         let decoded_object_store_url = match object_store_url.is_empty() {

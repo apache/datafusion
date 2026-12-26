@@ -76,6 +76,31 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// `ExecutionPlan`'s output from its input. See [`Partitioning`] for more
 /// details on partitioning.
 ///
+/// ## Batch size
+///
+/// See the [streaming execution overview] for how operators process batches.
+///
+/// The configured [`batch_size`] is the target number of rows for each output batch
+/// AND the target number of rows for internal processing steps.
+///
+/// For example, a hash join with `batch_size` set to 100 should:
+///
+/// - Process matches in steps of 100 rows, even if one probe row has 1,000
+///   matches.
+/// - Coalesce output into batches of 100 rows.
+///
+/// All operators, including extension operators, should follow these rules.
+/// Document the rationale for any exceptions.
+///
+/// - Materialize temporary intermediate results in chunks of `batch_size` rows.
+/// - Coalesce small outputs and slice large outputs. Aim for batches close to
+///   `batch_size` rows.
+/// - Operators should assume input batches are near `batch_size`. They do not need
+///   to slice or coalesce input defensively, which keeps implementations
+///   simple.
+///
+/// See the [tuning guide] for advice on choosing a batch size.
+///
 /// # Properties
 ///
 /// Methods such as [`Self::schema`] and [`Self::properties`] communicate
@@ -107,7 +132,11 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// Independent concurrent executions of the same physical plan are currently
 /// unsupported. Cloning the plan's [`Arc`] shares its mutable state. For
 /// example, a scan could discard matching rows if another execution updates
-/// its dynamic filter. [#19351] tracks support for independent execution.
+/// its dynamic filter. [#19351] and [#28003] track support for independent
+/// execution.
+///
+/// Until then, [`DeduplicatingProtoConverter`] can be used to make a runnable
+/// deep copy of a plan.
 ///
 /// # Examples
 ///
@@ -116,12 +145,17 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// `ExecutionPlan` with memory tracking and spilling support.
 ///
 /// [execution overview]: https://docs.rs/datafusion/latest/datafusion/#execution
+/// [streaming execution overview]: https://docs.rs/datafusion/latest/datafusion/#streaming-execution
+/// [tuning guide]: https://datafusion.apache.org/user-guide/configs.html#batch-size
+/// [`batch_size`]: datafusion_common::config::ExecutionOptions::batch_size
 /// [`execute`]: ExecutionPlan::execute
 /// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
 /// [`required_input_ordering`]: ExecutionPlan::required_input_ordering
 /// [dynamic filters]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/
 /// [limitations]: reset_plan_states#limitations
 /// [#19351]: https://github.com/apache/datafusion/issues/19351
+/// [#28003]: https://github.com/apache/datafusion/issues/28003
+/// [`DeduplicatingProtoConverter`]: https://docs.rs/datafusion-proto/latest/datafusion_proto/physical_plan/struct.DeduplicatingProtoConverter.html
 /// [`datafusion-examples`]: https://github.com/apache/datafusion/tree/main/datafusion-examples
 /// [`memory_pool_execution_plan.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/execution_monitoring/memory_pool_execution_plan.rs
 pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
@@ -866,6 +900,37 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         CardinalityEffect::Unknown
     }
 
+    /// Returns `true` if this node exists to change how its input is
+    /// distributed: the number of partitions, or the partition each row is
+    /// in. [`RepartitionExec`], [`CoalescePartitionsExec`] and
+    /// [`SortPreservingMergeExec`] are such nodes.
+    ///
+    /// An optimizer rule that enforces distribution, such as
+    /// `EnsureRequirements`, can remove a node like this when it has no
+    /// [`fetch`](Self::fetch), and then add the nodes that the plan needs.
+    /// The nodes it adds are the three above, so a node that returns `true`
+    /// here:
+    ///
+    /// - must have exactly one child,
+    /// - must be safe to remove: without a fetch, it returns the rows of its
+    ///   input, and anything else it provides is added again when the plan
+    ///   requires it, and
+    /// - must not merge sorted partitions into one ordered partition, unless it
+    ///   is a [`SortPreservingMergeExec`]. A limit can depend on that order
+    ///   without declaring it, and `EnsureRequirements` does not recognize
+    ///   other merges there.
+    ///
+    /// The default follows [`Self::downcast_delegate`], and is `false` for a
+    /// node without one.
+    ///
+    /// [`RepartitionExec`]: crate::repartition::RepartitionExec
+    /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+    /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
+    fn only_changes_distribution(&self) -> bool {
+        self.downcast_delegate()
+            .is_some_and(|delegate| delegate.only_changes_distribution())
+    }
+
     /// Attempts to push down the given projection into the input of this `ExecutionPlan`.
     ///
     /// If the operator supports this optimization, the resulting plan will be:
@@ -1047,6 +1112,11 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     ///
     /// For transparent nodes (that preserve ordering), implement this to delegate to
     /// children and wrap the result with a new instance of this node.
+    ///
+    /// An `Exact` answer may have a different number of output partitions than this
+    /// node, as long as every partition is in the requested order. A caller must be
+    /// prepared for that, for example by merging the partitions where it needs a
+    /// single ordered stream. An `Inexact` answer keeps this node's partitioning.
     ///
     /// Default implementation returns `Unsupported`.
     fn try_pushdown_sort(
@@ -3248,6 +3318,24 @@ mod tests {
             assert!(!plan.is::<RenamedEmptyExec>());
             assert!(plan.downcast_ref::<RenamedEmptyExec>().is_none());
         }
+    }
+
+    #[test]
+    fn test_only_changes_distribution_follows_downcast_delegate() {
+        let schema = Arc::new(Schema::empty());
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(crate::empty::EmptyExec::new(schema));
+        let coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&empty)));
+        assert!(!empty.only_changes_distribution());
+        assert!(coalesce.only_changes_distribution());
+
+        let wrapped_empty: Arc<dyn ExecutionPlan> =
+            Arc::new(DowncastDelegatingExec(empty));
+        let wrapped_coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(DowncastDelegatingExec(coalesce));
+        assert!(!wrapped_empty.only_changes_distribution());
+        assert!(wrapped_coalesce.only_changes_distribution());
     }
 
     /// A compilation test to ensure that the `ExecutionPlan::name()` method can

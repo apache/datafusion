@@ -157,8 +157,11 @@ SELECT MIN(c) WITHIN GROUP (ORDER BY c) FROM (VALUES (1),(2)) as t(c);
 
 
 # https://github.com/apache/datafusion/issues/3353
-statement error DataFusion error: Schema error: Schema contains duplicate unqualified field name "approx_distinct\(aggregate_test_100\.c9\)"
+statement error
 SELECT approx_distinct(c9) count_c9, approx_distinct(cast(c9 as varchar)) count_c9_str FROM aggregate_test_100
+----
+DataFusion error: Schema error: Schema contains duplicate unqualified field name "approx_distinct(aggregate_test_100.c9)"
+
 
 # csv_query_approx_percentile_cont_with_weight
 statement error Function 'approx_percentile_cont_with_weight' failed to match any signature
@@ -171,8 +174,11 @@ statement error Function 'approx_percentile_cont_with_weight' failed to match an
 SELECT approx_percentile_cont_with_weight(c2, c1) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_100
 
 # csv_query_approx_percentile_cont_with_histogram_bins
-statement error DataFusion error: Error during planning: Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be UInt > 0 literal \(got data type Int64\)\.
+statement error
 SELECT c1, approx_percentile_cont(0.95, -1000) WITHIN GROUP (ORDER BY c3) AS c3_p95 FROM aggregate_test_100 GROUP BY 1 ORDER BY 1
+----
+DataFusion error: Error during planning: Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be UInt > 0 literal (got data type Int64).
+
 
 statement error Function 'approx_percentile_cont' failed to match any signature
 SELECT approx_percentile_cont(0.95, c1) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_100
@@ -183,11 +189,17 @@ SELECT approx_percentile_cont(c12) WITHIN GROUP (ORDER BY c12) FROM aggregate_te
 statement error DataFusion error: Error during planning: Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be a literal
 SELECT approx_percentile_cont(0.95, c5) WITHIN GROUP (ORDER BY c12) FROM aggregate_test_100
 
-statement error DataFusion error: Error during planning: \[IGNORE | RESPECT\] NULLS are not permitted for approx_percentile_cont
+statement error
 SELECT approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY c5) IGNORE NULLS FROM aggregate_test_100
+----
+DataFusion error: Error during planning: [IGNORE | RESPECT] NULLS are not permitted for approx_percentile_cont
 
-statement error DataFusion error: Error during planning: \[IGNORE | RESPECT\] NULLS are not permitted for approx_percentile_cont
+
+statement error
 SELECT approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY c5) RESPECT NULLS FROM aggregate_test_100
+----
+DataFusion error: Error during planning: [IGNORE | RESPECT] NULLS are not permitted for approx_percentile_cont
+
 
 statement error DataFusion error: This feature is not implemented: Only a single ordering expression is permitted in a WITHIN GROUP clause
 SELECT approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY c5, c12) FROM aggregate_test_100
@@ -421,28 +433,49 @@ GROUP BY g
 
 # With two different arguments there is no single field to group by, so
 # DISTINCT reaches the accumulator, which does not implement it.
-statement error DataFusion error: This feature is not implemented: CORR\(DISTINCT\) aggregations are not available
+statement error
 SELECT corr(DISTINCT x, y) FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x, y)
+----
+DataFusion error: This feature is not implemented: CORR(DISTINCT) aggregations are not available
 
-statement error DataFusion error: This feature is not implemented: CORR\(DISTINCT\) aggregations are not available
+
+statement error
 SELECT g, corr(DISTINCT x, y) FROM (VALUES (1, 1.0, 1.0), (1, 1.0, 1.0), (1, 2.0, 3.0)) t(g, x, y) GROUP BY g
+----
+DataFusion error: This feature is not implemented: CORR(DISTINCT) aggregations are not available
 
-statement error DataFusion error: This feature is not implemented: COVAR_SAMP\(DISTINCT\) aggregations are not available
+
+statement error
 SELECT covar_samp(DISTINCT x, y) FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x, y)
+----
+DataFusion error: This feature is not implemented: COVAR_SAMP(DISTINCT) aggregations are not available
 
-statement error DataFusion error: This feature is not implemented: COVAR_POP\(DISTINCT\) aggregations are not available
+
+statement error
 SELECT covar_pop(x, y), covar_pop(DISTINCT x, y) FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x, y)
+----
+DataFusion error: This feature is not implemented: COVAR_POP(DISTINCT) aggregations are not available
 
-statement error DataFusion error: This feature is not implemented: REGR_COUNT\(DISTINCT\) aggregations are not available
+
+statement error
 SELECT regr_count(x, y), regr_count(DISTINCT x, y) FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x, y)
+----
+DataFusion error: This feature is not implemented: REGR_COUNT(DISTINCT) aggregations are not available
+
 
 # Window functions build the accumulator through `create_sliding_accumulator`,
 # which must reject DISTINCT too.
-statement error DataFusion error: This feature is not implemented: CORR\(DISTINCT\) aggregations are not available
+statement error
 SELECT corr(DISTINCT x, y) OVER () FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x, y)
+----
+DataFusion error: This feature is not implemented: CORR(DISTINCT) aggregations are not available
 
-statement error DataFusion error: This feature is not implemented: REGR_SLOPE\(DISTINCT\) aggregations are not available
+
+statement error
 SELECT regr_slope(DISTINCT x, y) OVER () FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x, y)
+----
+DataFusion error: This feature is not implemented: REGR_SLOPE(DISTINCT) aggregations are not available
+
 
 # all_nulls_query_correlation
 query R
@@ -800,15 +833,24 @@ SELECT approx_median(distinct col_i8) FROM median_table
 ----
 100
 
-statement error DataFusion error: This feature is not implemented: APPROX_MEDIAN\(DISTINCT\) aggregations are not available
+statement error
 SELECT approx_median(col_i8), approx_median(distinct col_i8) FROM median_table
+----
+DataFusion error: This feature is not implemented: APPROX_MEDIAN(DISTINCT) aggregations are not available
+
 
 # null handling clauses not supported
-query error DataFusion error: Error during planning: \[IGNORE \| RESPECT\] NULLS are not permitted for median
+query error
 SELECT median(c2) IGNORE NULLS FROM aggregate_test_100
+----
+DataFusion error: Error during planning: [IGNORE | RESPECT] NULLS are not permitted for median
 
-query error DataFusion error: Error during planning: \[IGNORE \| RESPECT\] NULLS are not permitted for median
+
+query error
 SELECT median(c2) RESPECT NULLS FROM aggregate_test_100
+----
+DataFusion error: Error during planning: [IGNORE | RESPECT] NULLS are not permitted for median
+
 
 # median_i16
 query R
@@ -1229,6 +1271,30 @@ FROM distinct_pct_nulls ORDER BY id;
 
 statement ok
 DROP TABLE distinct_pct_nulls;
+
+# Issue #25266: percentile_cont does not round the interpolation weight for floats
+query RR
+SELECT percentile_cont(x, 2.5e-7), percentile_cont(2.5e-7) WITHIN GROUP (ORDER BY x)
+FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE))) AS t(x);
+----
+0.0000005 0.0000005
+
+# Issue #25267: percentile_cont does not overflow for finite Float64 extremes
+query RRR
+SELECT percentile_cont(x, 0.5), percentile_cont(0.5) WITHIN GROUP (ORDER BY x), median(x)
+FROM (VALUES (CAST(-1.7976931348623157e308 AS DOUBLE)), (CAST(1.7976931348623157e308 AS DOUBLE))) AS t(x);
+----
+0 0 0
+
+query IR
+SELECT id, percentile_cont(x, 0.5) OVER (
+    ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+)
+FROM (VALUES (1, CAST(-1.7976931348623157e308 AS DOUBLE)), (2, CAST(1.7976931348623157e308 AS DOUBLE))) AS t(id, x)
+ORDER BY id;
+----
+1 0
+2 0
 
 # percentile_cont for shorter floats
 
@@ -1915,11 +1981,17 @@ SELECT g, approx_distinct(arrow_cast(arrow_cast(i, 'Int8'), 'Dictionary(Int32, I
 statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Float64 is not implemented
 SELECT approx_distinct(arrow_cast(i, 'Float64')) FROM approx_distinct_group_test;
 
-statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Dictionary\(Int32, Float64\) is not implemented
+statement error
 SELECT approx_distinct(arrow_cast(i, 'Dictionary(Int32, Float64)')) FROM approx_distinct_group_test;
+----
+DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Dictionary(Int32, Float64) is not implemented
 
-statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Dictionary\(Int32, Float64\) is not implemented
+
+statement error
 SELECT g, approx_distinct(arrow_cast(i, 'Dictionary(Int32, Float64)')) FROM approx_distinct_group_test GROUP BY g;
+----
+DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Dictionary(Int32, Float64) is not implemented
+
 
 # RunEndEncoded: run-end encoded values must hash identically to the plain
 # values, so the counts below match the Utf8 / Int32 cases above.
@@ -1970,6 +2042,24 @@ SELECT approx_distinct(arrow_cast(i, 'RunEndEncoded("run_ends": non-null Int32, 
 statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type RunEndEncoded
 SELECT g, approx_distinct(arrow_cast(i, 'RunEndEncoded("run_ends": non-null Int32, "values": Float64)')) FROM approx_distinct_group_test GROUP BY g;
 
+# Floats inside a container are rejected, as bare floats
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(Float64\) is not implemented
+SELECT approx_distinct(l) FROM (VALUES ([1.5]), ([2.5])) t(l);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Struct\("a": Float64\) is not implemented
+SELECT approx_distinct(s) FROM (VALUES (named_struct('a', 1.5)), (named_struct('a', 2.5))) t(s);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Map\("entries": non-null Struct\("key": non-null Utf8, "value": Float64\), unsorted\) is not implemented
+SELECT approx_distinct(m) FROM (VALUES (map(['k'], [1.5])), (map(['k'], [2.5]))) t(m);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(List\(Float64\)\) is not implemented
+SELECT approx_distinct(l) FROM (VALUES ([[1.5]]), ([[2.5]])) t(l);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(Float64\) is not implemented
+SELECT g, approx_distinct(l) FROM (VALUES (1, [1.5]), (1, [2.5]), (2, [1.5])) t(g, l) GROUP BY g;
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(Float64\) is not implemented
+SELECT g, approx_distinct(l) FROM (VALUES (1, [1.5])) t(g, l) WHERE false GROUP BY g;
 
 # List
 statement ok
@@ -2542,8 +2632,11 @@ SELECT APPROX_PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) FROM (VALUES (CAST(
 ----
 NULL
 
-query error DataFusion error: Error during planning: Percentile value for 'APPROX_PERCENTILE_CONT' must be Float32 or Float64 \(got null\)
+query error
 SELECT APPROX_PERCENTILE_CONT(NULL) WITHIN GROUP (ORDER BY v) FROM (VALUES (CAST(NULL as INT))) as t (v);
+----
+DataFusion error: Error during planning: Percentile value for 'APPROX_PERCENTILE_CONT' must be Float32 or Float64 (got null)
+
 
 # percentile_cont_with_weight_with_nulls
 query R
@@ -2933,23 +3026,41 @@ SELECT g, percentile_cont(y, m) AS median FROM (SELECT t.x % 3 as g, t.x + 1 as 
 1 56
 2 66
 
-query error DataFusion error: Execution error: Percentile value must be between 0\.0 and 1\.0 inclusive, NaN is invalid
+query error
 SELECT approx_percentile_cont(x, m) FROM (VALUES (10,'NaN'::FLOAT),(20,'NaN'::FLOAT),(30,'NaN'::FLOAT),(40,'NaN'::FLOAT)) AS t(x,m)
+----
+DataFusion error: Execution error: Percentile value must be between 0.0 and 1.0 inclusive, NaN is invalid
 
-query error DataFusion error: Execution error: Percentile value must be between 0\.0 and 1\.0 inclusive, NaN is invalid
+
+query error
 SELECT percentile_cont(x, m) FROM (VALUES (10,'NaN'::FLOAT),(20,'NaN'::FLOAT),(30,'NaN'::FLOAT),(40,'NaN'::FLOAT)) AS t(x,m)
+----
+DataFusion error: Execution error: Percentile value must be between 0.0 and 1.0 inclusive, NaN is invalid
 
-query error DataFusion error: Execution error: Error during planning: Percentile value must be between 0\.0 and 1\.0 inclusive, inf is invalid
+
+query error
 SELECT approx_percentile_cont(x, m) FROM (VALUES (10,'+Inf'::FLOAT),(20,'+Inf'::FLOAT),(30,'+Inf'::FLOAT),(40,'+Inf'::FLOAT)) AS t(x,m)
+----
+DataFusion error: Execution error: Error during planning: Percentile value must be between 0.0 and 1.0 inclusive, inf is invalid
 
-query error DataFusion error: Execution error: Error during planning: Percentile value must be between 0\.0 and 1\.0 inclusive, inf is invalid
+
+query error
 SELECT percentile_cont(x, m) FROM (VALUES (10,'+Inf'::FLOAT),(20,'+Inf'::FLOAT),(30,'+Inf'::FLOAT),(40,'+Inf'::FLOAT)) AS t(x,m)
+----
+DataFusion error: Execution error: Error during planning: Percentile value must be between 0.0 and 1.0 inclusive, inf is invalid
 
-query error DataFusion error: Execution error: Error during planning: Percentile value must be between 0\.0 and 1\.0 inclusive, \-inf is invalid
+
+query error
 SELECT approx_percentile_cont(x, m) FROM (VALUES (10,'-Inf'::FLOAT),(20,'-Inf'::FLOAT),(30,'-Inf'::FLOAT),(40,'-Inf'::FLOAT)) AS t(x,m)
+----
+DataFusion error: Execution error: Error during planning: Percentile value must be between 0.0 and 1.0 inclusive, -inf is invalid
 
-query error DataFusion error: Execution error: Error during planning: Percentile value must be between 0\.0 and 1\.0 inclusive, \-inf is invalid
+
+query error
 SELECT percentile_cont(x, m) FROM (VALUES (10,'-Inf'::FLOAT),(20,'-Inf'::FLOAT),(30,'-Inf'::FLOAT),(40,'-Inf'::FLOAT)) AS t(x,m)
+----
+DataFusion error: Execution error: Error during planning: Percentile value must be between 0.0 and 1.0 inclusive, -inf is invalid
+
 
 # the percentile only has to be constant within a group, not across groups
 query IR
@@ -3885,6 +3996,76 @@ NULL Decimal128(14, 4)
 statement ok
 drop table t;
 
+# avg_decimal_rounds_half_away_from_zero
+# https://github.com/apache/datafusion/issues/27688
+statement ok
+create table t (g int, c1 decimal(10, 2), c2 decimal(50, 2)) as values
+  (1, 1, 1), (1, 2, 2), (1, 2, 2),
+  (2, -1, -1), (2, -2, -2), (2, -2, -2),
+  (3, 1, 1), (3, 1, 1), (3, 2, 2);
+
+query RT
+select avg(c1), arrow_typeof(avg(c1)) from t where g = 1;
+----
+1.666667 Decimal128(14, 6)
+
+query RT
+select avg(c2), arrow_typeof(avg(c2)) from t where g = 1;
+----
+1.666667 Decimal256(54, 6)
+
+query IRR
+select g, avg(c1), avg(c2) from t group by g order by g;
+----
+1 1.666667 1.666667
+2 -1.666667 -1.666667
+3 1.333333 1.333333
+
+# 0.08 / 3 with the duplicate removed, 0.10 / 4 without
+statement ok
+create table d (g int, c1 decimal(10, 2), c2 decimal(50, 2)) as values
+  (1, 0.01, 0.01), (1, 0.02, 0.02), (1, 0.02, 0.02), (1, 0.05, 0.05),
+  (2, -0.01, -0.01), (2, -0.02, -0.02), (2, -0.02, -0.02), (2, -0.05, -0.05);
+
+query RR
+select avg(distinct c1), avg(distinct c2) from d where g = 1;
+----
+0.026667 0.026667
+
+query IRR
+select g, avg(distinct c1), avg(distinct c2) from d group by g order by g;
+----
+1 0.026667 0.026667
+2 -0.026667 -0.026667
+
+statement ok
+drop table d;
+
+# a remainder of exactly one half: 1 / 32 = 0.03125
+query RR
+select avg(cast(case when value = 1 then 1 else 0 end as decimal(10, 0))),
+       avg(cast(case when value = 1 then -1 else 0 end as decimal(10, 0)))
+from generate_series(1, 32);
+----
+0.0313 -0.0313
+
+# sliding window frame, which retracts rows
+query IRR
+select g, c1, avg(c1) over (order by g, c1 rows between 2 preceding and current row) from t order by g, c1;
+----
+1 1.00 1.000000
+1 2.00 1.500000
+1 2.00 1.666667
+2 -2.00 0.666667
+2 -2.00 -0.666667
+2 -1.00 -1.666667
+3 1.00 -0.666667
+3 1.00 0.333333
+3 2.00 1.333333
+
+statement ok
+drop table t;
+
 # avg_i32
 statement ok
 create table t (c1 int) as values (1), (2), (3), (4), (5);
@@ -4637,11 +4818,17 @@ SELECT percentile_cont(-0.1) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_100
 statement error DataFusion error: Execution error: Percentile value for 'PERCENTILE_CONT' must be constant across the aggregation, found differing values 1 and 5
 SELECT percentile_cont(c2) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_100
 
-statement error DataFusion error: Error during planning: \[IGNORE | RESPECT\] NULLS are not permitted for percentile_cont
+statement error
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY c3) IGNORE NULLS FROM aggregate_test_100
+----
+DataFusion error: Error during planning: [IGNORE | RESPECT] NULLS are not permitted for percentile_cont
 
-statement error DataFusion error: Error during planning: \[IGNORE | RESPECT\] NULLS are not permitted for percentile_cont
+
+statement error
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY c3) RESPECT NULLS FROM aggregate_test_100
+----
+DataFusion error: Error during planning: [IGNORE | RESPECT] NULLS are not permitted for percentile_cont
+
 
 statement error DataFusion error: This feature is not implemented: Only a single ordering expression is permitted in a WITHIN GROUP clause
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY c3, c2) FROM aggregate_test_100
@@ -4752,7 +4939,7 @@ SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY c3 DESC) FROM aggregate_test
 query R
 SELECT percentile_cont(0.05) WITHIN GROUP (ORDER BY c3 DESC) FROM aggregate_test_100
 ----
-118.099998
+118.1
 
 # Test with GROUP BY
 query TR
@@ -4770,7 +4957,7 @@ SELECT c1, percentile_cont(0.95) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_
 a 65
 b 68
 c 118
-d 123.299998
+d 123.3
 e 112
 
 # Test with NULLs
@@ -4992,7 +5179,7 @@ SELECT percentile_cont(0.6) WITHIN GROUP (ORDER BY v DESC) FROM (VALUES (1), (2)
 query R
 SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v) FROM (VALUES (10), (20), (30), (40), (50)) as t (v)
 ----
-21.99999
+22
 
 # Show 0.7 descending (should be same as 0.3 ascending)
 query R
@@ -5276,8 +5463,8 @@ FROM (VALUES (arrow_cast(-999999999, 'Decimal32(9, 0)')), (arrow_cast(999999999,
 ----
 0 Decimal32(9, 0)
 
-# A fraction lower than `1 / den` returns zero numerator, so the interpolation
-# floors to the lower value
+# A fraction lower than `0.5 / den` rounds to a zero numerator, so the
+# interpolation returns the lower value
 query RT
 SELECT percentile_cont(0.0000001) WITHIN GROUP (ORDER BY v), arrow_typeof(percentile_cont(0.0000001) WITHIN GROUP (ORDER BY v))
 FROM (VALUES (arrow_cast(10.00, 'Decimal64(18, 2)')), (arrow_cast(20.00, 'Decimal64(18, 2)'))) as t (v)
@@ -5357,6 +5544,126 @@ SELECT percentile_cont(0.00009) WITHIN GROUP (ORDER BY v)
 FROM (VALUES (0), (999999999)) as t (v);
 ----
 89999.99991
+
+# The interpolation weight is computed in f64 and must not be truncated to just below
+# its intended value: for p = 0.3 and 5 rows the index is 0.3 * 4 = 1.2, but
+# 1.2 - 1 = 0.19999999999999996 in f64. The exact answer is 22 (DOUBLE gives 22),
+# not 21.99 / 21.9 / 21.
+statement ok
+CREATE TABLE t_pct_weight AS SELECT
+    column1 AS g,
+    column2 AS f,
+    arrow_cast(column2, 'Decimal32(9, 2)') AS d32,
+    arrow_cast(column2, 'Decimal64(18, 2)') AS d64,
+    arrow_cast(column2, 'Decimal128(10, 2)') AS d2,
+    arrow_cast(column2, 'Decimal128(10, 1)') AS d1,
+    arrow_cast(column2, 'Decimal128(10, 0)') AS d0,
+    arrow_cast(column2, 'Decimal256(40, 2)') AS d256
+FROM (VALUES
+    (1, 10.0), (1, 20.0), (1, 30.0), (1, 40.0), (1, 50.0),
+    (2, -50.0), (2, -40.0), (2, -30.0), (2, -20.0), (2, -10.0));
+
+query RRRRRRR
+SELECT
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY f),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d32),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d64),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d1),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d0),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d256)
+FROM t_pct_weight WHERE g = 1
+----
+22 22.00 22.00 22.00 22.0 22 22.00
+
+query RRRR
+SELECT
+    percentile_cont(0.7) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d2 DESC),
+    percentile_cont(0.1) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.9) WITHIN GROUP (ORDER BY d2)
+FROM t_pct_weight WHERE g = 1
+----
+38.00 38.00 14.00 46.00
+
+# Grouped (groups accumulator), including negative values
+query IRRRRR
+SELECT g,
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY f),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.7) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.7) WITHIN GROUP (ORDER BY d0),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d256)
+FROM t_pct_weight GROUP BY g ORDER BY g
+----
+1 22 22.00 38.00 38 22.00
+2 -38 -38.00 -22.00 -22 -38.00
+
+# DISTINCT accumulator
+query R
+SELECT percentile_cont(DISTINCT d2, 0.3) FROM t_pct_weight WHERE g = 1
+----
+22.00
+
+# Window functions, with growing and sliding frames
+query RRRR
+SELECT f,
+    percentile_cont(d2, 0.3) OVER (ORDER BY f ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+    percentile_cont(d2, 0.3) OVER (ORDER BY f ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+    percentile_cont(d2, 0.7) OVER (ORDER BY f ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+FROM t_pct_weight ORDER BY f
+----
+-50 -50.00 -50.00 -36.00
+-40 -47.00 -47.00 -29.00
+-30 -44.00 -44.00 -22.00
+-20 -41.00 -41.00 -12.00
+-10 -38.00 -38.00 6.00
+10 -35.00 -28.00 18.00
+20 -32.00 -18.00 28.00
+30 -29.00 -6.00 38.00
+40 -26.00 12.00 41.00
+50 -23.00 22.00 44.00
+
+statement ok
+DROP TABLE t_pct_weight;
+
+# The error of a truncated weight grows with `upper - lower`: 10^10 * 0.199999
+# would be off by 10000 units
+query R
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v)
+FROM (SELECT arrow_cast(column1, 'Decimal128(18, 0)') AS v
+      FROM (VALUES (0), (0), (10000000000), (10000000000), (10000000000)))
+----
+2000000000
+
+# A result that is not representable at the input scale is truncated toward zero,
+# for negative values too, so negating the input negates the result
+query RRRR
+SELECT median(v), median(-v), percentile_cont(0.25) WITHIN GROUP (ORDER BY v), percentile_cont(0.75) WITHIN GROUP (ORDER BY -v)
+FROM (VALUES (arrow_cast(1.01, 'Decimal128(10, 2)')), (arrow_cast(1.02, 'Decimal128(10, 2)'))) as t (v)
+----
+1.01 -1.01 1.01 -1.01
+
+# When `upper - lower` overflows i128, the interpolation is split into two
+# additive parts; it uses the same weight and truncation as the other path
+query R
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v)
+FROM (VALUES
+    (arrow_cast('-99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('-99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38,0)'))) as t (v)
+----
+-59999999999999999999999999999999999999
+
+query RR
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v), percentile_cont(0.7) WITHIN GROUP (ORDER BY v)
+FROM (VALUES
+    (arrow_cast('-99999999999999999999999999999999999.99', 'Decimal128(38,2)')),
+    (arrow_cast('99999999999999999999999999999999999.99', 'Decimal128(38,2)'))) as t (v)
+----
+-39999999999999999999999999999999999.99 39999999999999999999999999999999999.99
 
 
 # variance_single_value
@@ -9153,8 +9460,11 @@ logical_plan
 03)----TableScan: employee_csv projection=[state, salary]
 
 # fail if there is duplicate name
-query error DataFusion error: Schema error: Schema contains qualified field name employee_csv\.state and unqualified field name state which would be ambiguous
+query error
 select state, sum(salary) as state from employee_csv group by state;
+----
+DataFusion error: Schema error: Schema contains qualified field name employee_csv.state and unqualified field name state which would be ambiguous
+
 
 statement ok
 set datafusion.explain.logical_plan_only = false;
@@ -9314,13 +9624,19 @@ physical_plan
 07)------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # a volatile alias and an aggregate in the same conjunct cannot be split
-query error DataFusion error: Error during planning: HAVING clauses that reference an alias of a volatile expression cannot also contain aggregate or window functions\. Add the function to the SELECT list and reference it by alias, or use a subquery
+query error
 select v1, random() as r from having_test group by v1 having r > max(v2)
+----
+DataFusion error: Error during planning: HAVING clauses that reference an alias of a volatile expression cannot also contain aggregate or window functions. Add the function to the SELECT list and reference it by alias, or use a subquery
+
 
 # an OR predicate is planned as one filter. The volatile alias forces that
 # filter above the projection, but max(v2) is not available there
-query error DataFusion error: Error during planning: HAVING clauses that reference an alias of a volatile expression cannot also contain aggregate or window functions\. Add the function to the SELECT list and reference it by alias, or use a subquery
+query error
 select v1, random() as r from having_test group by v1 having r > 0.5 or max(v2) > 0
+----
+DataFusion error: Error during planning: HAVING clauses that reference an alias of a volatile expression cannot also contain aggregate or window functions. Add the function to the SELECT list and reference it by alias, or use a subquery
+
 
 # a group-by column conjunct splits off and plans below the projection even
 # when it is not in the SELECT list
@@ -9331,16 +9647,25 @@ select count(*) from (select v1, random() as r from having_test group by v1, v2 
 
 # a column that is not in the SELECT list cannot appear in the same conjunct
 # as a volatile alias reference
-query error DataFusion error: Error during planning: HAVING clauses that reference an alias of a volatile expression can only reference columns from the SELECT list, but having_test\.v2 is not in the SELECT list\. Use a subquery instead
+query error
 select v1, random() as r from having_test group by v1, v2 having r > 0.5 or v2 > 0
+----
+DataFusion error: Error during planning: HAVING clauses that reference an alias of a volatile expression can only reference columns from the SELECT list, but having_test.v2 is not in the SELECT list. Use a subquery instead
+
 
 # volatile alias in HAVING still requires aggregation
-query error DataFusion error: Error during planning: HAVING clause references: r > Float64\(0\.5\) must appear in the GROUP BY clause or be used in an aggregate function
+query error
 select random() as r from having_test having r > 0.5
+----
+DataFusion error: Error during planning: HAVING clause references: r > Float64(0.5) must appear in the GROUP BY clause or be used in an aggregate function
+
 
 # volatile alias in HAVING is not supported with DISTINCT ON
-query error DataFusion error: Error during planning: HAVING and QUALIFY expressions that reference aliases of volatile expressions are not supported with DISTINCT ON\. Use a subquery instead
+query error
 select distinct on (v1) v1, random() as r from having_test group by v1 having r > 0.5
+----
+DataFusion error: Error during planning: HAVING and QUALIFY expressions that reference aliases of volatile expressions are not supported with DISTINCT ON. Use a subquery instead
+
 
 statement ok
 drop table having_test
@@ -10519,6 +10844,153 @@ GROUP BY id ORDER BY id;
 statement ok
 DROP TABLE first_last_value_str_tests;
 
+#################
+# first_value / last_value ordered by a time zone aware timestamp
+#################
+
+# The grouped accumulator keeps the orderings in the arrow row format and
+# gives back the time zone aware type in its intermediate state. The rows are
+# split over two inputs so that partial states from different partitions are
+# merged.
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+CREATE TABLE first_last_tz_a AS
+SELECT column1 AS g, column2 AS v, arrow_cast(column3, 'Timestamp(Microsecond, Some("+05:00"))') AS ts
+FROM (VALUES
+  (1, 1, '2024-01-01T00:00:00Z'),
+  (1, 2, '2024-01-01T02:00:00Z'),
+  (2, 3, NULL),
+  (2, 4, '2024-01-01T03:00:00Z'),
+  (3, 5, '2024-01-01T01:00:00Z'));
+
+statement ok
+CREATE TABLE first_last_tz_b AS
+SELECT column1 AS g, column2 AS v, arrow_cast(column3, 'Timestamp(Microsecond, Some("+05:00"))') AS ts
+FROM (VALUES
+  (1, 6, '2023-12-31T23:00:00Z'),
+  (2, 7, '2024-01-01T04:00:00Z'),
+  (3, 8, '2024-01-01T01:00:00Z'),
+  (4, 9, NULL));
+
+statement ok
+CREATE VIEW first_last_tz AS
+SELECT * FROM first_last_tz_a UNION ALL SELECT * FROM first_last_tz_b;
+
+query IIIPP
+SELECT g,
+  first_value(v ORDER BY ts, v), last_value(v ORDER BY ts, v),
+  first_value(ts ORDER BY ts), last_value(ts ORDER BY ts)
+FROM first_last_tz GROUP BY g ORDER BY g;
+----
+1 6 2 2024-01-01T04:00:00+05:00 2024-01-01T07:00:00+05:00
+2 4 3 2024-01-01T08:00:00+05:00 NULL
+3 5 8 2024-01-01T06:00:00+05:00 2024-01-01T06:00:00+05:00
+4 9 9 NULL NULL
+
+# The time zone aware column is not the first ordering column
+query III
+SELECT g, first_value(v ORDER BY v % 2, ts), last_value(v ORDER BY v % 2, ts)
+FROM first_last_tz GROUP BY g ORDER BY g;
+----
+1 6 1
+2 4 3
+3 8 5
+4 9 9
+
+query IIP
+SELECT g, first_value(v ORDER BY ts DESC NULLS FIRST, v DESC), last_value(ts ORDER BY ts DESC NULLS FIRST, v DESC)
+FROM first_last_tz GROUP BY g ORDER BY g;
+----
+1 2 2024-01-01T04:00:00+05:00
+2 3 2024-01-01T08:00:00+05:00
+3 8 2024-01-01T06:00:00+05:00
+4 9 NULL
+
+query TT
+SELECT arrow_typeof(first_value(ts ORDER BY ts)), arrow_typeof(last_value(v ORDER BY ts))
+FROM first_last_tz GROUP BY g ORDER BY g LIMIT 1;
+----
+Timestamp(µs, "+05:00") Int64
+
+# DISTINCT ON is planned as first_value per column
+query IIP
+SELECT DISTINCT ON (g) g, v, ts FROM first_last_tz ORDER BY g, ts DESC, v;
+----
+1 2 2024-01-01T07:00:00+05:00
+2 3 NULL
+3 5 2024-01-01T06:00:00+05:00
+4 9 NULL
+
+statement ok
+DROP VIEW first_last_tz;
+
+statement ok
+DROP TABLE first_last_tz_a;
+
+statement ok
+DROP TABLE first_last_tz_b;
+
+# Other time units, several ordering columns with different time zones, and
+# IGNORE NULLS
+statement ok
+CREATE TABLE first_last_tz_u_a AS
+SELECT column1 AS g, column2 AS v,
+  arrow_cast(column3, 'Timestamp(Second, Some("UTC"))') AS ts_s,
+  arrow_cast(column4, 'Timestamp(Millisecond, Some("Europe/Berlin"))') AS ts_ms,
+  arrow_cast(column4, 'Timestamp(Nanosecond, Some("-03:00"))') AS ts_ns
+FROM (VALUES
+  (1, 1, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00.300Z'),
+  (1, NULL, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00.100Z'),
+  (2, 3, '2024-01-02T00:00:00Z', NULL),
+  (2, NULL, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00.500Z'));
+
+statement ok
+CREATE TABLE first_last_tz_u_b AS
+SELECT column1 AS g, column2 AS v,
+  arrow_cast(column3, 'Timestamp(Second, Some("UTC"))') AS ts_s,
+  arrow_cast(column4, 'Timestamp(Millisecond, Some("Europe/Berlin"))') AS ts_ms,
+  arrow_cast(column4, 'Timestamp(Nanosecond, Some("-03:00"))') AS ts_ns
+FROM (VALUES
+  (1, 5, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00.200Z'),
+  (2, 6, '2024-01-03T00:00:00Z', '2024-01-01T00:00:00.400Z'));
+
+statement ok
+CREATE VIEW first_last_tz_u AS
+SELECT * FROM first_last_tz_u_a UNION ALL SELECT * FROM first_last_tz_u_b;
+
+query IIIIP
+SELECT g, first_value(v ORDER BY ts_s, ts_ms DESC), last_value(v ORDER BY ts_s, ts_ms DESC),
+  first_value(v ORDER BY ts_ns), last_value(ts_ns ORDER BY ts_s, ts_ns)
+FROM first_last_tz_u GROUP BY g ORDER BY g;
+----
+1 1 NULL NULL 2023-12-31T21:00:00.300-03:00
+2 NULL 6 6 2023-12-31T21:00:00.400-03:00
+
+query IIIII
+SELECT g, first_value(v ORDER BY ts_ms, v) IGNORE NULLS, last_value(v ORDER BY ts_ms, v) IGNORE NULLS,
+  first_value(v ORDER BY ts_ms, v), last_value(v ORDER BY ts_ms, v)
+FROM first_last_tz_u GROUP BY g ORDER BY g;
+----
+1 5 1 NULL 1
+2 6 3 6 3
+
+query TT
+SELECT arrow_typeof(last_value(ts_ns ORDER BY ts_s, ts_ns)), arrow_typeof(first_value(ts_ms ORDER BY ts_ns))
+FROM first_last_tz_u GROUP BY g ORDER BY g LIMIT 1;
+----
+Timestamp(ns, "-03:00") Timestamp(ms, "Europe/Berlin")
+
+statement ok
+DROP VIEW first_last_tz_u;
+
+statement ok
+DROP TABLE first_last_tz_u_a;
+
+statement ok
+DROP TABLE first_last_tz_u_b;
+
 # MIN/MAX over a CAST projection folds from parquet statistics via the
 # aggregate-statistics optimizer. Non-CAST projections (multi-column or
 # self-referenced expressions) must keep returning correct results — guard
@@ -10565,11 +11037,17 @@ DROP TABLE hits_raw;
 statement ok
 CREATE TABLE nested_agg_t AS VALUES (1, 10.0), (1, 20.0), (2, 30.0);
 
-statement error DataFusion error: Error during planning: Aggregate function calls cannot be nested: 'sum\(nested_agg_t\.column2\)' is nested inside 'sum\(sum\(nested_agg_t\.column2\)\)'
+statement error
 SELECT column1, sum(sum(column2)) FROM nested_agg_t GROUP BY column1;
+----
+DataFusion error: Error during planning: Aggregate function calls cannot be nested: 'sum(nested_agg_t.column2)' is nested inside 'sum(sum(nested_agg_t.column2))'
 
-statement error DataFusion error: Error during planning: Aggregate function calls cannot be nested: 'count\(nested_agg_t\.column2\)' is nested inside 'sum\(count\(nested_agg_t\.column2\)\)'
+
+statement error
 SELECT column1, sum(count(column2)) FROM nested_agg_t GROUP BY column1;
+----
+DataFusion error: Error during planning: Aggregate function calls cannot be nested: 'count(nested_agg_t.column2)' is nested inside 'sum(count(nested_agg_t.column2))'
+
 
 statement error DataFusion error: Error during planning: Aggregate function calls cannot be nested
 SELECT sum(sum(column2)) FROM nested_agg_t;
@@ -10806,3 +11284,131 @@ b 3.000000 1 1
 
 statement ok
 DROP TABLE s_decimal_distinct;
+
+# Start nth_value with a swapped join below the aggregate test.
+# See https://github.com/apache/datafusion/issues/27458
+query I
+COPY (SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(ts, x))
+TO 'test_files/scratch/aggregate/nth_r.parquet'
+STORED AS PARQUET;
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (4), (3), (2), (1), (0)) AS t(k))
+TO 'test_files/scratch/aggregate/nth_l.parquet'
+STORED AS PARQUET;
+----
+5
+
+statement ok
+CREATE EXTERNAL TABLE r (ts INT, x VARCHAR)
+STORED AS PARQUET
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/aggregate/nth_r.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE l (k INT)
+STORED AS PARQUET
+WITH ORDER (k DESC)
+LOCATION 'test_files/scratch/aggregate/nth_l.parquet';
+
+# Query 1: planned with r as the probe side (ts ASC). JoinSelection then swaps
+# r to the build side, so the join output follows l's k DESC, i.e. ts DESC.
+query T
+SELECT nth_value(r.x, 2 ORDER BY r.ts) FROM l JOIN r ON l.k = r.ts;
+----
+b
+
+# Query 2: same physical plan, but r is already the build side when planned.
+query T
+SELECT nth_value(r.x, 2 ORDER BY r.ts) FROM r JOIN l ON l.k = r.ts;
+----
+b
+
+# first_value and last_value merge by comparing orderings, so the Final keeps
+# its names when the Partial reverses them into each other.
+query TT
+EXPLAIN SELECT first_value(r.x ORDER BY r.ts), last_value(r.x ORDER BY r.ts) FROM l JOIN r ON l.k = r.ts;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[first_value(r.x) ORDER BY [r.ts ASC NULLS LAST], last_value(r.x) ORDER BY [r.ts ASC NULLS LAST]]]
+02)--Projection: r.ts, r.x
+03)----Inner Join: l.k = r.ts
+04)------TableScan: l projection=[k]
+05)------TableScan: r projection=[ts, x]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[first_value(r.x) ORDER BY [r.ts ASC NULLS LAST], last_value(r.x) ORDER BY [r.ts ASC NULLS LAST]]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[last_value(r.x) ORDER BY [r.ts DESC NULLS FIRST], first_value(r.x) ORDER BY [r.ts DESC NULLS FIRST]]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ts@0, k@0)], projection=[ts@0, x@1]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate/nth_r.parquet]]}, projection=[ts, x], output_ordering=[ts@0 ASC NULLS LAST], file_type=parquet
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate/nth_l.parquet]]}, projection=[k], output_ordering=[k@0 DESC], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+statement ok
+DROP TABLE r;
+
+statement ok
+DROP TABLE l;
+
+# End nth_value with a swapped join below the aggregate test.
+
+# The Final must not take the Partial's pre-ordered last_value.
+statement ok
+set datafusion.execution.batch_size = 8;
+
+statement ok
+set datafusion.execution.target_partitions = 16;
+
+query I
+COPY (SELECT value::int AS ts, CAST(value AS VARCHAR) AS x FROM generate_series(1, 2000) ORDER BY value)
+TO 'test_files/scratch/aggregate/lv_r.parquet'
+STORED AS PARQUET;
+----
+2000
+
+query I
+COPY (SELECT value::int AS k FROM generate_series(0, 500) ORDER BY value DESC)
+TO 'test_files/scratch/aggregate/lv_l.parquet'
+STORED AS PARQUET;
+----
+501
+
+statement ok
+CREATE EXTERNAL TABLE lv_r (ts INT, x VARCHAR)
+STORED AS PARQUET
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/aggregate/lv_r.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE lv_l (k INT)
+STORED AS PARQUET
+WITH ORDER (k DESC)
+LOCATION 'test_files/scratch/aggregate/lv_l.parquet';
+
+query TT
+SELECT first_value(lv_r.x ORDER BY lv_r.ts), last_value(lv_r.x ORDER BY lv_r.ts)
+FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
+----
+1 500
+
+# The 10th row is in another partition than the first, so a reversed nth_value
+# must keep each value paired with its ORDER BY key in the partial state.
+query TT
+SELECT nth_value(lv_r.x, 10 ORDER BY lv_r.ts), nth_value(lv_r.x, 10 ORDER BY lv_r.ts DESC)
+FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
+----
+10 491
+
+statement ok
+DROP TABLE lv_r;
+
+statement ok
+DROP TABLE lv_l;
+
+statement ok
+reset datafusion.execution.batch_size;
+
+statement ok
+set datafusion.execution.target_partitions = 4;

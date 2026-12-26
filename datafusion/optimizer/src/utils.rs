@@ -11,7 +11,7 @@ use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
@@ -153,11 +153,20 @@ pub(crate) fn has_all_column_refs(
     // note can't use HashSet::intersect because of different types (owned vs References)
     column_refs
         .iter()
-        .filter(|c| {
-            schema_cols.contains(&ColumnReference::new(c.relation.as_ref(), c.name()))
-        })
+        .filter(|c| is_column_from_schema(c, schema_cols))
         .count()
         == column_refs.len()
+}
+
+/// Returns true if `column` is in `schema_cols`
+pub(crate) fn is_column_from_schema(
+    column: &Column,
+    schema_cols: &HashSet<ColumnReference>,
+) -> bool {
+    schema_cols.contains(&ColumnReference::new(
+        column.relation.as_ref(),
+        column.name(),
+    ))
 }
 
 pub(crate) fn replace_qualified_name(
@@ -304,8 +313,7 @@ fn evaluate_expr_with_null_column<'a>(
 /// the dummy column in `evaluate_expr_with_null_column`, and `Null` against a
 /// timestamp is short-circuited by `null_coercion` before the aware/naive rule.
 fn coerce(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    let mut expr_rewrite = TypeCoercionRewriter::new(schema);
-    expr.rewrite(&mut expr_rewrite).data()
+    TypeCoercionRewriter::new(schema).coerce_expr(expr)
 }
 
 #[cfg(test)]

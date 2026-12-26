@@ -72,18 +72,14 @@ pub fn validate_range_split_points(
         }
     }
 
-    for (idx, split_points) in split_points.windows(2).enumerate() {
-        if compare_rows(
-            split_points[0].values(),
-            split_points[1].values(),
-            sort_options,
-        )? == Ordering::Greater
+    for (idx, [prev, next]) in split_points.array_windows().enumerate() {
+        if compare_rows(prev.values(), next.values(), sort_options)? == Ordering::Greater
         {
             return _plan_err!(
                 "Range partitioning split points must be ordered: split point {idx} ({}) must be less than or equal to split point {} ({})",
-                split_points[0],
+                prev,
                 idx + 1,
-                split_points[1]
+                next
             );
         }
     }

@@ -12,17 +12,18 @@
 //! Hash join execution is being incrementally split into dedicated regular and
 //! existence join streams; see [#26361](https://github.com/apache/datafusion/issues/26361).
 //!
-//! Inner, left, right, and full joins use this stream only when
+//! For ordinary builds, inner, left, right, and full joins use this stream only when
 //! `datafusion.execution.enable_migration_hash_join = false`. Implement changes
 //! for these join types in [`BatchedJoinProcessor`], the default path, and keep
 //! this legacy fallback consistent.
+//! Prepared builds retain the executor chosen during preparation.
 //!
 //! Semi, anti, mark, and null-aware joins still use this stream by default.
 //!
 //! [`BatchedJoinProcessor`]: super::batched_join_processor::BatchedJoinProcessor
 
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::Map;
@@ -61,7 +62,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 
 /// Represents build-side of hash join.
 pub(super) enum BuildSide {
@@ -240,16 +241,16 @@ impl ProcessProbeBatchState {
 /// Container for HashJoinStreamState::EmitUnmatchedBuildRows related data
 #[derive(Debug, Clone)]
 pub(super) struct EmitUnmatchedBuildRowsState {
-    /// Snapshot of the build-side visited bitmap, one bit per build row.
+    /// The build-side visited bitmap, one bit per build row.
     ///
-    /// Taken once every probe partition has reported completion, so no
-    /// further updates to the shared bitmap are possible and the snapshot
-    /// can be scanned without holding its lock.
+    /// Taken from the shared builder once every probe partition has reported
+    /// completion, so no further updates to it are possible and it can be
+    /// scanned without holding its lock.
     visited: BooleanBuffer,
     /// Index of the next build row to examine
     cursor: usize,
     /// What every probe partition together saw, needed by the null-aware
-    /// post-processing of each chunk. Captured with the bitmap snapshot
+    /// post-processing of each chunk. Captured with the bitmap
     /// because [`JoinLeftData::report_probe_completed`] hands it out once.
     probe_summary: ProbeSideSummary,
 }
@@ -898,8 +899,13 @@ impl HashJoinStream {
                 self.join_type,
             )?)?;
             timer.done();
-            self.output_buffer.push_batch(result)?;
-            self.state = HashJoinStreamState::FetchProbeBatch;
+            self.state = match self.output_buffer.push_batch(result)? {
+                PushBatchStatus::LimitReached => {
+                    self.output_buffer.finish()?;
+                    HashJoinStreamState::Completed
+                }
+                PushBatchStatus::Continue => HashJoinStreamState::FetchProbeBatch,
+            };
 
             return Ok(StatefulStreamResult::Continue);
         }
@@ -1111,13 +1117,13 @@ impl HashJoinStream {
             return Ok(StatefulStreamResult::Continue);
         };
 
-        // Every probe partition has finished, so the bitmap is final: snapshot
-        // it once and release the lock for the whole emission phase.
+        // Every probe partition has finished, so take the final bitmap rather
+        // than copying it outside the build's reservation.
         let visited = build_side
             .left_data
             .visited_indices_bitmap()
             .lock()
-            .finish_cloned();
+            .finish();
 
         // The final build rows count as one logical input batch; the rows are
         // added chunk by chunk in `emit_unmatched_build_rows`.

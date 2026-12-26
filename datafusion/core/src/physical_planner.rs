@@ -36,7 +36,9 @@ use crate::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use crate::physical_plan::materialized_cte::{
     MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
 };
-use crate::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use crate::physical_plan::projection::{
+    ProjectionExec, ProjectionExpr, remove_unnecessary_projections,
+};
 use crate::physical_plan::repartition::RepartitionExec;
 use crate::physical_plan::sorts::sort::SortExec;
 use crate::physical_plan::union::UnionExec;
@@ -59,7 +61,9 @@ use datafusion_common::HashMap as DFHashMap;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::format::ExplainAnalyzeCategories;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     DFSchema, DFSchemaRef, ScalarValue, Statistics, exec_err, internal_datafusion_err,
     internal_err, not_impl_err, plan_err,
@@ -83,9 +87,9 @@ use datafusion_expr::physical_planning_context::{
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{
     Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
-    Filter, JoinType, MaterializedCte, MaterializedCteId, MaterializedCtePlan, Operator,
-    RecursiveQuery, Show, ShowKind, SkipType, StringifiedPlan, WindowFrame,
-    WindowFrameBound, WriteOp,
+    Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
+    SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
+    renumber_materialized_ctes,
 };
 use datafusion_physical_expr::aggregate::{
     AggregateFunctionExpr, LoweredAggregate, LoweredAggregateBuilder,
@@ -95,11 +99,14 @@ use datafusion_physical_expr::{
     LexOrdering, PhysicalSortExpr, create_physical_sort_exprs,
 };
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion_physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion_physical_optimizer::sanity_checker::{
     check_plan_tree_sanity, input_requirements_hold,
 };
 use datafusion_physical_plan::empty::EmptyExec;
-use datafusion_physical_plan::execution_plan::InvariantLevel;
+use datafusion_physical_plan::execution_plan::{
+    InvariantLevel, replace_children_if_necessary,
+};
 use datafusion_physical_plan::joins::PiecewiseMergeJoinExec;
 use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
@@ -227,6 +234,8 @@ impl DefaultPhysicalPlanner {
         {
             return Ok(plan);
         }
+        // The ids must be new for each planning run. See
+        // `renumber_materialized_ctes`.
         let renumbered = renumber_materialized_ctes(logical_plan)?;
         let logical_plan = renumbered.as_ref().unwrap_or(logical_plan);
         let plan = self
@@ -234,77 +243,6 @@ impl DefaultPhysicalPlanner {
             .await?;
         self.optimize_physical_plan(plan, session_state, |_, _| {})
     }
-}
-
-/// Give each occurrence of a [`MaterializedCte`] in `plan` a new id, and
-/// update the scans in its continuation, including the scans in subqueries.
-///
-/// The id is copied when a logical plan is cloned, so one CTE can occur more
-/// than once, for example when a view that declares it is referenced two
-/// times, or when a DataFrame is joined to itself. Each occurrence is a
-/// separate CTE, as in PostgreSQL.
-///
-/// The ids must also be new for each planning run, not only unique within
-/// `plan`. A table provider can plan a saved logical plan in its `scan`, as a
-/// [`ViewTable`] that is not inlined does. Each such scan is a separate
-/// planning run of the same saved plan, and its CTEs end up in the same
-/// physical plan as the CTEs of the outer run.
-///
-/// Returns `None` when `plan` has no materialized CTE.
-///
-/// [`ViewTable`]: crate::datasource::ViewTable
-fn renumber_materialized_ctes(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
-    let mut has_cte = false;
-    plan.apply_with_subqueries(|node| {
-        if matches!(
-            node,
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
-        ) {
-            has_cte = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if !has_cte {
-        return Ok(None);
-    }
-
-    plan.clone()
-        .transform_down_with_subqueries(|node| {
-            let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node else {
-                return Ok(Transformed::no(node));
-            };
-            let old_id = cte.id;
-            let new_id = MaterializedCteId::next();
-            let continuation = Arc::unwrap_or_clone(cte.continuation)
-                .transform_down_with_subqueries(|node| match node {
-                    // A nested occurrence of the same CTE owns the scans below
-                    // it, and is renumbered on its own.
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        ref nested,
-                    )) if nested.id == old_id => {
-                        Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
-                    }
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(mut scan))
-                        if scan.id == old_id =>
-                    {
-                        scan.id = new_id;
-                        Ok(Transformed::yes(LogicalPlan::MaterializedCte(
-                            MaterializedCtePlan::Scan(scan),
-                        )))
-                    }
-                    _ => Ok(Transformed::no(node)),
-                })?
-                .data;
-            Ok(Transformed::yes(LogicalPlan::MaterializedCte(
-                MaterializedCtePlan::Cte(MaterializedCte {
-                    id: new_id,
-                    continuation: Arc::new(continuation),
-                    ..cte
-                }),
-            )))
-        })
-        .map(|t| Some(t.data))
 }
 
 /// Points every [`MaterializedCteScanExec`] at the buffer of the
@@ -524,7 +462,6 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Subquery contains Arc with interior mutability but is intentionally used as hash key
     fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
         let mut subqueries = IndexSet::new();
         plan.apply(|node| {
@@ -947,8 +884,8 @@ impl DefaultPhysicalPlanner {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
                 // Unbound until `bind_materialized_cte_scans` runs on the whole plan.
                 let exec = MaterializedCteScanExec::new(
-                    scan.id.as_u64(),
-                    &scan.name,
+                    scan.id().as_u64(),
+                    scan.name(),
                     Arc::clone(scan.schema().inner()),
                     session.config().target_partitions(),
                 );
@@ -2044,11 +1981,11 @@ impl DefaultPhysicalPlanner {
                 if body.boundedness().is_unbounded() {
                     return plan_err!(
                         "MATERIALIZED CTE {} reads an unbounded source, which cannot be materialized",
-                        cte.name
+                        cte.name()
                     );
                 }
                 let buffer =
-                    Arc::new(MaterializedCteBuffer::new(cte.id.as_u64(), &cte.name));
+                    Arc::new(MaterializedCteBuffer::new(cte.id().as_u64(), cte.name()));
                 Arc::new(MaterializedCteExec::new(body, continuation, buffer))
             }
 
@@ -2825,7 +2762,6 @@ fn zero_rows_affected_exec(schema: Arc<Schema>) -> Result<Arc<dyn ExecutionPlan>
 /// A vector of unqualified filter expressions that can be passed to the TableProvider for execution.
 /// Returns an empty vector if no applicable filters are found.
 ///
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn extract_dml_filters(
     input: &Arc<LogicalPlan>,
     target: &TableReference,
@@ -3551,6 +3487,11 @@ impl DefaultPhysicalPlanner {
             ));
         }
 
+        // `OutputRequirementExec` holds the query's output requirements, so it
+        // stays until the check above, which is the only one to see them after
+        // the last rule.
+        let new_plan = remove_output_requirements(new_plan)?;
+
         debug!(
             "Optimized physical plan:\n{}\n",
             displayable(new_plan.as_ref()).indent(false)
@@ -3757,6 +3698,45 @@ fn tuple_err<T, R>(value: (Result<T>, Result<R>)) -> Result<(T, R)> {
         (Ok(_), Err(e1)) => Err(e1),
         (Err(e), Err(_)) => Err(e),
     }
+}
+
+/// Removes every [`OutputRequirementExec`]. A projection right above one could
+/// not move below it if it drops a column the marker's requirement names, so
+/// it is pushed down now, as `ProjectionPushdown` would have pushed it without
+/// the marker. The rest of the plan is left as the rules produced it.
+///
+/// This runs after the final check, which needs the marker, so its result is not
+/// checked again. It is not a rule, so `EXPLAIN VERBOSE` shows its effect only in
+/// the final plan.
+fn remove_output_requirements(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_down(|plan| {
+        if let Some(marker) = plan.downcast_ref::<OutputRequirementExec>() {
+            return Ok(Transformed::yes(marker.input()));
+        }
+        let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(marker) = projection.input().downcast_ref::<OutputRequirementExec>()
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let marker_input = marker.input();
+        let unblocked =
+            replace_children_if_necessary(Arc::clone(&plan), vec![marker_input])?;
+        let pushed = unblocked
+            .transform_down(|plan| {
+                let mut pushed = remove_unnecessary_projections(plan)?;
+                if !pushed.transformed {
+                    pushed.tnr = TreeNodeRecursion::Jump;
+                }
+                Ok(pushed)
+            })
+            .data()?;
+        Ok(Transformed::yes(pushed))
+    })
+    .data()
 }
 
 /// Adds context to an error from the final [`check_plan_tree_sanity`].

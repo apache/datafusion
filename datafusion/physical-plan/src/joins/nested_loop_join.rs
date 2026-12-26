@@ -84,6 +84,8 @@ use crate::spill::spill_manager::SpillManager;
 /// NestedLoopJoinExec is a build-probe join operator designed for joins that
 /// do not have equijoin keys in their `ON` clause.
 ///
+/// See the [join output schema](JoinType#output-schema) before projection.
+///
 /// # Execution Flow
 ///
 /// ```text
@@ -495,8 +497,7 @@ impl NestedLoopJoinExec {
         ))
         .build()?;
 
-        // For Semi/Anti joins, swap result will produce same output schema,
-        // no need to wrap them into additional projection
+        // Semi, anti, and mark joins keep their column order after a swap.
         let plan: Arc<dyn ExecutionPlan> = if matches!(
             self.join_type(),
             JoinType::LeftSemi
@@ -4866,10 +4867,9 @@ pub(crate) mod tests {
         ))
     }
 
-    async fn check_child_poll_time_excluded<F, Fut>(mut run: F) -> Result<()>
+    async fn check_child_poll_time_excluded<F>(mut run: F) -> Result<()>
     where
-        F: FnMut(Duration) -> Fut,
-        Fut: Future<Output = Result<(Duration, Duration)>>,
+        F: AsyncFnMut(Duration) -> Result<(Duration, Duration)>,
     {
         // Escalating the delay filters out fixed-size scheduler preemption without
         // masking the bug: an incorrectly scoped timer grows with every delay.

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::Result;
 use datafusion_common::ScalarValue;
@@ -26,6 +27,8 @@ use datafusion_physical_expr::expressions::{BinaryExpr, Column, col, lit};
 use datafusion_physical_expr::window::StandardWindowExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
+use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_physical_optimizer::window_topn::WindowTopN;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::displayable;
@@ -1328,5 +1331,94 @@ async fn custom_udwf_sibling_with_ranking_name_blocks_rewrite() -> Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(rks, vec![2; 10], "{return_type}");
     }
+    Ok(())
+}
+
+/// A session whose physical optimizer runs [`WindowTopN`] right after the rule
+/// named `after`, or after every other rule if `after` is `None`.
+fn session_with_window_topn_after(after: Option<&str>) -> SessionContext {
+    let mut rules = PhysicalOptimizer::new().rules;
+    let position = |rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>],
+                    name: &str| {
+        rules.iter().position(|rule| rule.name() == name).unwrap()
+    };
+    let window_topn = rules.remove(position(&rules, WindowTopN::new().name()));
+    let at = after.map_or(rules.len(), |name| position(&rules, name) + 1);
+    rules.insert(at, window_topn);
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().optimizer.enable_window_topn = true;
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_default_features()
+        .with_physical_optimizer_rules(rules)
+        .build();
+    SessionContext::new_with_state(state)
+}
+
+/// The top row of each `pk` ordered by `pk`, over a table with a NULL `pk`.
+async fn top_row_per_pk_ordered_by_pk(ctx: &SessionContext) -> Result<String> {
+    ctx.sql(
+        "CREATE TABLE t (pk INT, v INT, id INT) AS VALUES \
+         (1, 0, 1), (1, 1, 2), (NULL, 0, 3), (NULL, 1, 4), (2, 0, 5), (2, 1, 6)",
+    )
+    .await?
+    .collect()
+    .await?;
+
+    let batches = ctx
+        .sql(
+            "SELECT pk, rk, rn, id FROM (
+               SELECT pk, v, id,
+                      rank() OVER (PARTITION BY pk ORDER BY v) AS rk,
+                      row_number() OVER (PARTITION BY pk ORDER BY v) AS rn
+               FROM t
+             ) WHERE rn <= 1 ORDER BY pk",
+        )
+        .await?
+        .collect()
+        .await?;
+    Ok(datafusion_common::test_util::batches_to_string(&batches))
+}
+
+/// `EnsureRequirements` sorts the window's input by `pk ASC NULLS LAST` and
+/// relies on that order for the query's `ORDER BY pk`. `PartitionedTopKExec`
+/// would emit `pk` with `NULLS FIRST`, so after enforcement the window is kept
+/// and the NULL row comes last.
+#[tokio::test]
+async fn window_topn_after_enforcement_keeps_order_relied_on() -> Result<()> {
+    let ctx = session_with_window_topn_after(Some(EnsureRequirements::new().name()));
+    assert_snapshot!(
+        top_row_per_pk_ordered_by_pk(&ctx).await?,
+        @r"
+    +----+----+----+----+
+    | pk | rk | rn | id |
+    +----+----+----+----+
+    | 1  | 1  | 1  | 1  |
+    | 2  | 1  | 1  | 5  |
+    |    | 1  | 1  | 3  |
+    +----+----+----+----+
+    "
+    );
+    Ok(())
+}
+
+/// After every other rule, the plan still holds the `OutputRequirementExec`
+/// that records the `ORDER BY pk`, so the window is kept as it is after
+/// enforcement and the NULL row comes last.
+#[tokio::test]
+async fn window_topn_after_every_rule_keeps_order_relied_on() -> Result<()> {
+    let ctx = session_with_window_topn_after(None);
+    assert_snapshot!(
+        top_row_per_pk_ordered_by_pk(&ctx).await?,
+        @r"
+    +----+----+----+----+
+    | pk | rk | rn | id |
+    +----+----+----+----+
+    | 1  | 1  | 1  | 1  |
+    | 2  | 1  | 1  | 5  |
+    |    | 1  | 1  | 3  |
+    +----+----+----+----+
+    "
+    );
     Ok(())
 }

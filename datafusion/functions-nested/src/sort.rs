@@ -286,12 +286,12 @@ fn sort_rows_no_nulls<N: ArrowNativeTypeOp, O: OffsetSizeTrait>(
     // Copy all values into a mutable buffer
     let mut values = src_values[values_start..values_start + total_values].to_vec();
 
-    for (row_index, window) in offsets.windows(2).enumerate() {
+    for (row_index, &[start, end]) in offsets.array_windows().enumerate() {
         if list_nulls.is_some_and(|n| n.is_null(row_index)) {
             continue;
         }
-        let start = window[0].as_usize() - values_start;
-        let end = window[1].as_usize() - values_start;
+        let start = start.as_usize() - values_start;
+        let end = end.as_usize() - values_start;
         sort_row(&mut values[start..end], descending);
     }
 
@@ -312,9 +312,9 @@ fn sort_rows_with_nulls<N: ArrowNativeTypeOp, O: OffsetSizeTrait>(
     let mut out_values: Vec<N> = vec![N::default(); total_values];
     let mut validity = BooleanBufferBuilder::new(total_values);
 
-    for (row_index, window) in offsets.windows(2).enumerate() {
-        let start = window[0].as_usize();
-        let end = window[1].as_usize();
+    for (row_index, &[start, end]) in offsets.array_windows().enumerate() {
+        let start = start.as_usize();
+        let end = end.as_usize();
         let row_len = end - start;
         let out_start = start - values_start;
 
@@ -383,10 +383,7 @@ fn array_sort_non_primitive<OffsetSize: OffsetSizeTrait>(
 
     let mut sort_scratch: Vec<usize> = Vec::new();
 
-    for (row_index, window) in offsets.windows(2).enumerate() {
-        let start = window[0];
-        let end = window[1];
-
+    for (row_index, &[start, end]) in offsets.array_windows().enumerate() {
         if list_array.is_null(row_index) {
             new_offsets.push(new_offsets[row_index]);
             continue;

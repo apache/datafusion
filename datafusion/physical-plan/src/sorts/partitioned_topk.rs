@@ -574,20 +574,20 @@ impl ExecutionPlan for PartitionedTopKExec {
 ///    this operator instance.
 ///
 /// 2. **Emission** — `emit` drains all per-partition state in sorted
-///    partition-key order. `ROW_NUMBER` and `RANK` interleave the retained
-///    rows out of their shared store in `batch_size` chunks, so their output
-///    needs no coalescing; `DENSE_RANK` still coalesces. For `RANK`,
-///    boundary-tied rows are emitted after each partition's heap rows. For
-///    `DENSE_RANK`, rows are emitted from a K-bounded map of distinct ob
-///    keys, sorted ascending.
+///    partition-key order. All three interleave the retained rows out of
+///    their shared store in chunks of at most `batch_size` rows, so the output
+///    needs no coalescing. For `RANK`, boundary-tied rows are emitted after
+///    each partition's heap rows. For `DENSE_RANK`, rows are emitted group by
+///    group from the partition's K distinct ORDER BY values, in output order.
 ///
 /// # Cost
 ///
 /// - Time: O(N log K) where N = total rows, K = fetch
 /// - Memory: O(K × P × row_size) where P = number of distinct partitions
-///   plus, for RANK, the boundary ties' rows. `ROW_NUMBER` and `RANK` hold
-///   their rows by reference into gathered batches, so their constant is the
-///   store's compaction ratio, and one in-flight gather is pinned on top.
+///   plus the rows tied with them: for `RANK` the boundary ties, for
+///   `DENSE_RANK` every row of the K groups. All three hold their rows by
+///   reference into gathered batches, so their constant is the store's
+///   compaction ratio, and one in-flight gather is pinned on top.
 #[expect(clippy::too_many_arguments)]
 async fn do_partitioned_topk(
     partition_id: usize,
