@@ -105,6 +105,7 @@ use parking_lot::Mutex;
 
 use super::partitioned_hash_eval::SeededRandomState;
 
+mod optimizations;
 mod prepared;
 pub use prepared::PreparedHashJoinBuild;
 
@@ -1311,6 +1312,20 @@ impl HashJoinExec {
         self.null_equality
     }
 
+    fn partitioned_input_distribution_requirements(
+        &self,
+    ) -> InputDistributionRequirements {
+        let (left_expr, right_expr) = self
+            .on
+            .iter()
+            .map(|(l, r)| (Arc::clone(l), Arc::clone(r)))
+            .unzip();
+        InputDistributionRequirements::co_partitioned(vec![
+            Distribution::KeyPartitioned(left_expr),
+            Distribution::KeyPartitioned(right_expr),
+        ])
+    }
+
     /// Returns the dynamic filter expression produced by this hash join, if set.
     #[deprecated(
         since = "55.0.0",
@@ -1481,8 +1496,7 @@ impl HashJoinExec {
     }
 
     /// Returns a new `ExecutionPlan` that computes the same join as this one,
-    /// with the left and right inputs swapped using the  specified
-    /// `partition_mode`.
+    /// with the left and right inputs swapped, preserving the partition mode.
     ///
     /// # Notes:
     ///
@@ -1516,10 +1530,7 @@ impl HashJoinExec {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    pub fn swap_inputs(
-        &self,
-        partition_mode: PartitionMode,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+    pub fn swap_inputs(&self) -> Result<Arc<dyn ExecutionPlan>> {
         assert_or_internal_err!(
             self.dynamic_filter.is_none(),
             "Cannot swap HashJoinExec inputs after dynamic filters have been constructed. \
@@ -1545,7 +1556,6 @@ impl HashJoinExec {
                 self.projection.as_deref(),
                 self.join_type(),
             ))
-            .with_partition_mode(partition_mode)
             .build()?;
         // Semi / anti / mark joins output columns from one side only, so
         // swapping does not reorder them; an embedded projection already fixes
@@ -1691,15 +1701,7 @@ impl ExecutionPlan for HashJoinExec {
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
         match self.mode {
             PartitionMode::Partitioned => {
-                let (left_expr, right_expr) = self
-                    .on
-                    .iter()
-                    .map(|(l, r)| (Arc::clone(l), Arc::clone(r)))
-                    .unzip();
-                InputDistributionRequirements::co_partitioned(vec![
-                    Distribution::KeyPartitioned(left_expr),
-                    Distribution::KeyPartitioned(right_expr),
-                ])
+                self.partitioned_input_distribution_requirements()
             }
             PartitionMode::CollectLeft => InputDistributionRequirements::new(vec![
                 Distribution::SinglePartition,
@@ -12674,7 +12676,7 @@ mod tests {
     fn swap_for_separate_execution(
         left_anti: &HashJoinExec,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let swapped = left_anti.swap_inputs(PartitionMode::CollectLeft)?;
+        let swapped = left_anti.swap_inputs()?;
         let swapped = swapped.downcast_ref::<HashJoinExec>().unwrap();
         Ok(Arc::new(swapped.builder().reset_state().build()?))
     }
@@ -12936,7 +12938,7 @@ mod tests {
         )?
         .set_dynamic_filter(dynamic_filter)?;
 
-        let err = join.swap_inputs(PartitionMode::CollectLeft).unwrap_err();
+        let err = join.swap_inputs().unwrap_err();
         assert_contains!(
             err.to_string(),
             "Cannot swap HashJoinExec inputs after dynamic filters have been constructed"
