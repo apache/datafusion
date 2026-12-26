@@ -591,3 +591,26 @@ fn test_coercion_arithmetic_decimal_wide_integer() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_mixed_sign_integer_arithmetic_result_type() -> Result<()> {
+    // UInt64 and Int64 are coerced to Decimal128(20, 0), and the result of
+    // the arithmetic on those is wider than its operands
+    for (op, expected) in [
+        (Operator::Plus, DataType::Decimal128(21, 0)),
+        (Operator::Minus, DataType::Decimal128(21, 0)),
+    ] {
+        let coercer = BinaryTypeCoercer::new(&DataType::UInt64, &op, &DataType::Int64);
+        let (lhs, rhs) = coercer.get_input_types()?;
+        assert_eq!(lhs, DataType::Decimal128(20, 0));
+        assert_eq!(rhs, DataType::Decimal128(20, 0));
+        assert_eq!(coercer.get_result_type()?, expected);
+    }
+
+    // Same-width integers are unaffected
+    let coercer =
+        BinaryTypeCoercer::new(&DataType::Int32, &Operator::Plus, &DataType::Int32);
+    assert_eq!(coercer.get_result_type()?, DataType::Int32);
+
+    Ok(())
+}

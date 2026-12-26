@@ -1465,3 +1465,16 @@ SELECT arrow_cast(0.5, 'Decimal256(76, 70)') > 0,
        arrow_cast(0.5, 'Decimal256(76, 70)') > 5;
 ----
 true false false
+
+# VALUES rows must agree on type when an arithmetic expression mixes UInt64 and
+# Int64, which are coerced to a wider decimal
+query R
+VALUES (arrow_cast(1, 'UInt64') - (-1)), (42);
+----
+2
+42
+
+query T
+SELECT arrow_typeof(arrow_cast(1, 'UInt64') - (-1));
+----
+Decimal128(21, 0)
