@@ -857,6 +857,74 @@ fn extension_node_does_not_block_projection_pruning() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn lateral_left_join_on_preserves_left_qualifier() -> Result<()> {
+    // LEFT JOIN LATERAL ON keeps left-side column qualifier when inner table has same name.
+    let plan = test_sql(
+        "SELECT o.col_int32, t.col_uint32, s.col_uint32 \
+         FROM test o JOIN test t ON o.col_int32 = t.col_int32 \
+         LEFT JOIN LATERAL (\
+             SELECT t.col_uint32 FROM test t WHERE t.col_int32 = o.col_int32\
+         ) s ON t.col_uint32 = s.col_uint32",
+    )?;
+    assert_snapshot!(
+        format!("{plan}"),
+        @"
+    Projection: o.col_int32, t.col_uint32, s.col_uint32
+      Left Join: o.col_int32 = s.col_int32, t.col_uint32 = s.col_uint32
+        Projection: o.col_int32, t.col_uint32
+          Inner Join: o.col_int32 = t.col_int32
+            SubqueryAlias: o
+              Filter: test.col_int32 IS NOT NULL
+                TableScan: test projection=[col_int32]
+            SubqueryAlias: t
+              Filter: test.col_int32 IS NOT NULL
+                TableScan: test projection=[col_int32, col_uint32]
+        SubqueryAlias: s
+          Projection: t.col_uint32, t.col_int32
+            SubqueryAlias: t
+              Filter: test.col_int32 IS NOT NULL AND test.col_uint32 IS NOT NULL
+                TableScan: test projection=[col_int32, col_uint32]
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn lateral_inner_join_on_preserves_left_qualifier() -> Result<()> {
+    // INNER JOIN LATERAL ON keeps left-side column qualifier when inner table has same name.
+    let plan = test_sql(
+        "SELECT o.col_int32, t.col_uint32, s.col_uint32 \
+         FROM test o JOIN test t ON o.col_int32 = t.col_int32 \
+         INNER JOIN LATERAL (\
+             SELECT t.col_uint32 FROM test t WHERE t.col_int32 = o.col_int32\
+         ) s ON t.col_uint32 = s.col_uint32",
+    )?;
+    assert_snapshot!(
+        format!("{plan}"),
+        @"
+    Projection: o.col_int32, t.col_uint32, s.col_uint32
+      Inner Join: o.col_int32 = s.col_int32, t.col_uint32 = s.col_uint32
+        Projection: o.col_int32, t.col_uint32
+          Inner Join: o.col_int32 = t.col_int32
+            SubqueryAlias: o
+              Filter: test.col_int32 IS NOT NULL
+                TableScan: test projection=[col_int32]
+            SubqueryAlias: t
+              Filter: test.col_int32 IS NOT NULL AND test.col_uint32 IS NOT NULL
+                TableScan: test projection=[col_int32, col_uint32]
+        SubqueryAlias: s
+          Projection: t.col_uint32, t.col_int32
+            SubqueryAlias: t
+              Filter: test.col_int32 IS NOT NULL AND test.col_uint32 IS NOT NULL
+                TableScan: test projection=[col_int32, col_uint32]
+    "
+    );
+
+    Ok(())
+}
+
 #[derive(Default)]
 struct MyContextProvider {
     options: ConfigOptions,

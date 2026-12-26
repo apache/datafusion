@@ -136,24 +136,23 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
 
     // Re-wrap in SubqueryAlias if the original had one, preserving the alias name.
     // The SubqueryAlias re-qualifies all columns with the alias, so we must also
-    // rewrite column references in both the correlation and ON-clause filters.
-    let (right_plan, correlation_filter, original_join_filter) =
-        if let Some(ref alias) = alias {
-            let inner_schema = Arc::clone(rewritten_subquery.schema());
-            let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                Arc::new(rewritten_subquery),
-                alias.clone(),
-            )?);
-            let corr = correlation_filter
-                .map(|f| requalify_filter(f, &inner_schema, alias))
-                .transpose()?;
-            let on = original_join_filter
-                .map(|f| requalify_filter(f, &inner_schema, alias))
-                .transpose()?;
-            (right, corr, on)
-        } else {
-            (rewritten_subquery, correlation_filter, original_join_filter)
-        };
+    // rewrite column references in the correlation filter. The user's original
+    // ON clause (`original_join_filter`) was already bound against the aliased
+    // right schema, so it must not be requalified (doing so would corrupt left
+    // columns that share a qualifier and name with an inner table).
+    let (right_plan, correlation_filter) = if let Some(ref alias) = alias {
+        let inner_schema = Arc::clone(rewritten_subquery.schema());
+        let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::new(rewritten_subquery),
+            alias.clone(),
+        )?);
+        let corr = correlation_filter
+            .map(|f| requalify_filter(f, &inner_schema, alias))
+            .transpose()?;
+        (right, corr)
+    } else {
+        (rewritten_subquery, correlation_filter)
+    };
 
     let correlation_filter = correlation_filter.map(strip_outer_reference);
 
