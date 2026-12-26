@@ -127,10 +127,19 @@ impl Default for Avg {
 /// left, as before this budget was introduced.
 const AVG_SUM_HEADROOM_DIGITS: u8 = 13;
 
-/// The narrowest decimal that can accumulate `avg`'s sum over `data_type`, never
-/// narrower than `data_type` itself. Other types accumulate as themselves.
+/// The narrowest type that can accumulate `avg`'s sum over `data_type`.
+///
+/// Decimals widen to the narrowest decimal with [`AVG_SUM_HEADROOM_DIGITS`]
+/// digits of headroom. `Duration` accumulates in `Decimal128(38, 0)`: it stores
+/// `i64` ticks and has no wider native type, and 38 digits hold ~10^19 values
+/// of `i64::MAX` magnitude. `Decimal256(76, 0)` would only add the unreachable
+/// window between `10^38` and `i128::MAX`, at double the state width. Other
+/// types accumulate as themselves.
 fn avg_sum_data_type(data_type: &DataType) -> DataType {
     let (precision, scale, input_max_precision) = match data_type {
+        DataType::Duration(_) => {
+            return DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0);
+        }
         DataType::Decimal32(precision, scale) => {
             (*precision, *scale, DECIMAL32_MAX_PRECISION)
         }
@@ -425,41 +434,49 @@ impl AggregateUDFImpl for Avg {
             }
 
             (Duration(time_unit), Duration(_result_unit)) => {
-                let avg_fn = move |sum: i64, count: u64| Ok(sum / count as i64);
+                let sum_data_type = avg_sum_data_type(data_type);
 
+                // Every group sums in the widened state. A narrow `i64` fast
+                // path that promotes to `i128` on overflow would not engage
+                // once a group's total exceeds `i64` range, which nanosecond
+                // durations reach after a few thousand rows.
                 match time_unit {
-                    TimeUnit::Second => Ok(Box::new(AvgGroupsAccumulator::<
-                        DurationSecondType,
-                        _,
-                    >::new(
-                        data_type,
-                        args.return_type(),
-                        avg_fn,
-                    ))),
-                    TimeUnit::Millisecond => Ok(Box::new(AvgGroupsAccumulator::<
-                        DurationMillisecondType,
-                        _,
-                    >::new(
-                        data_type,
-                        args.return_type(),
-                        avg_fn,
-                    ))),
-                    TimeUnit::Microsecond => Ok(Box::new(AvgGroupsAccumulator::<
-                        DurationMicrosecondType,
-                        _,
-                    >::new(
-                        data_type,
-                        args.return_type(),
-                        avg_fn,
-                    ))),
-                    TimeUnit::Nanosecond => Ok(Box::new(AvgGroupsAccumulator::<
-                        DurationNanosecondType,
-                        _,
-                    >::new(
-                        data_type,
-                        args.return_type(),
-                        avg_fn,
-                    ))),
+                    TimeUnit::Second => {
+                        Ok(Box::new(AvgGroupsAccumulator::<
+                            DurationSecondType,
+                            _,
+                            Decimal128Type,
+                        >::new(
+                            &sum_data_type, args.return_type(), duration_avg
+                        )))
+                    }
+                    TimeUnit::Millisecond => {
+                        Ok(Box::new(AvgGroupsAccumulator::<
+                            DurationMillisecondType,
+                            _,
+                            Decimal128Type,
+                        >::new(
+                            &sum_data_type, args.return_type(), duration_avg
+                        )))
+                    }
+                    TimeUnit::Microsecond => {
+                        Ok(Box::new(AvgGroupsAccumulator::<
+                            DurationMicrosecondType,
+                            _,
+                            Decimal128Type,
+                        >::new(
+                            &sum_data_type, args.return_type(), duration_avg
+                        )))
+                    }
+                    TimeUnit::Nanosecond => {
+                        Ok(Box::new(AvgGroupsAccumulator::<
+                            DurationNanosecondType,
+                            _,
+                            Decimal128Type,
+                        >::new(
+                            &sum_data_type, args.return_type(), duration_avg
+                        )))
+                    }
                 }
             }
 
@@ -866,10 +883,174 @@ where
 /// An accumulator to compute the average for duration values
 #[derive(Debug)]
 struct DurationAvgAccumulator {
-    sum: Option<i64>,
+    /// Sums in `i128` so that the total of `i64` ticks can exceed `i64` range;
+    /// see [`avg_sum_data_type`].
+    sum: Option<i128>,
     count: u64,
     time_unit: TimeUnit,
     result_unit: TimeUnit,
+}
+
+/// Sums a batch of durations, widening to `i128`.
+///
+/// No per-element overflow check is needed: a single Arrow batch cannot
+/// overflow `i128` (max batch size × `i64::MAX` < `i128::MAX`). The running
+/// total in the accumulator is checked across batches instead.
+fn duration_sum<T>(values: &PrimitiveArray<T>) -> Option<i128>
+where
+    T: ArrowPrimitiveType<Native = i64>,
+{
+    if values.null_count() == values.len() {
+        return None;
+    }
+    if values.null_count() == 0 {
+        return Some(sum_i64_to_i128_no_nulls(values.values()));
+    }
+    // `null_count() > 0` guarantees `values.nulls()` is `Some`.
+    Some(sum_i64_to_i128_nulls(
+        values.values(),
+        values.nulls().unwrap(),
+    ))
+}
+
+/// Exact split-limb summation of `i64` values into `i128`.
+///
+/// Splitting each `v` into `lo = v as u32 as u64` (`[0, 2^32 - 1]`) and
+/// `hi = v >> 32` (`[-2^31, 2^31 - 1]`) satisfies `lo + (hi << 32) == v` for
+/// all `i64` values, and keeps the accumulation in 64-bit registers.
+///
+/// Two scalar accumulators are enough here: without a validity bitmap in the
+/// loop the compiler vectorizes this form, and spreading the values over
+/// [`LANES`] instead measured ~20% slower (see the nullable path, which needs
+/// the lanes to stay vectorized through the per-value masks).
+fn sum_i64_to_i128_no_nulls(values: &[i64]) -> i128 {
+    let mut total = 0i128;
+    for chunk in values.chunks(u32::MAX as usize) {
+        let mut lo: u64 = 0;
+        let mut hi: i64 = 0;
+        for &v in chunk {
+            lo += v as u32 as u64;
+            hi += v >> 32;
+        }
+        total += (lo as i128) + ((hi as i128) << 32);
+    }
+    total
+}
+
+/// Independent accumulators used by [`sum_i64_to_i128_nulls`], so the masked
+/// adds stay vectorized instead of forming one serial dependency chain.
+const LANES: usize = 8;
+
+/// Rows accumulated between folds of the nullable path's lane accumulators. Each lane sees
+/// `FLUSH_ROWS / LANES` values contributing at most `2^32 - 1` to the low limb
+/// and `2^31 - 1` to the high limb, so both limbs stay below `2^48` and no
+/// per-element overflow check is needed.
+const FLUSH_ROWS: usize = 1 << 19;
+
+#[inline]
+fn accumulate(lo: &mut [u64; LANES], hi: &mut [i64; LANES], group: &[i64; LANES]) {
+    for lane in 0..LANES {
+        let v = group[lane];
+        lo[lane] += v as u32 as u64;
+        hi[lane] += v >> 32;
+    }
+}
+
+#[inline]
+fn accumulate_masked(
+    lo: &mut [u64; LANES],
+    hi: &mut [i64; LANES],
+    group: &[i64; LANES],
+    validity: u8,
+) {
+    for lane in 0..LANES {
+        let v = group[lane] & (((validity >> lane) & 1) as i64).wrapping_neg();
+        lo[lane] += v as u32 as u64;
+        hi[lane] += v >> 32;
+    }
+}
+
+/// Folds the lane accumulators, each inside `2^48`, into one `i128`.
+#[inline]
+fn fold_lanes(lo: &[u64; LANES], hi: &[i64; LANES]) -> i128 {
+    let lo_sum: u64 = lo.iter().sum();
+    let hi_sum: i64 = hi.iter().sum();
+    (lo_sum as i128) + ((hi_sum as i128) << 32)
+}
+
+/// Split-limb summation of nullable `i64` values using 64-bit null chunks and
+/// branchless bitmasking.
+fn sum_i64_to_i128_nulls(values: &[i64], nulls: &NullBuffer) -> i128 {
+    let mut total = 0i128;
+    let mut lo = [0u64; LANES];
+    let mut hi = [0i64; LANES];
+    let bit_chunks = nulls.inner().bit_chunks();
+    let (val_chunks, remainder) = values.as_chunks::<64>();
+
+    for (index, (word, chunk)) in bit_chunks.iter().zip(val_chunks).enumerate() {
+        let groups = chunk.as_chunks::<LANES>().0;
+        if word == u64::MAX {
+            for group in groups {
+                accumulate(&mut lo, &mut hi, group);
+            }
+        } else if word != 0 {
+            // One validity byte per lane group, so every `accumulate_masked`
+            // call uses constant shifts and the adds stay vectorized.
+            for (group_index, group) in groups.iter().enumerate() {
+                accumulate_masked(
+                    &mut lo,
+                    &mut hi,
+                    group,
+                    (word >> (group_index * LANES)) as u8,
+                );
+            }
+        }
+        if (index + 1).is_multiple_of(FLUSH_ROWS / 64) {
+            total += fold_lanes(&lo, &hi);
+            lo = [0u64; LANES];
+            hi = [0i64; LANES];
+        }
+    }
+
+    let rem = bit_chunks.remainder_bits();
+    for (i, &v) in remainder.iter().enumerate() {
+        let v = v & (((rem >> i) & 1) as i64).wrapping_neg();
+        lo[i % LANES] += v as u32 as u64;
+        hi[i % LANES] += v >> 32;
+    }
+
+    total + fold_lanes(&lo, &hi)
+}
+
+#[inline]
+fn duration_avg(sum: i128, count: u64) -> Result<i64> {
+    if let (Ok(s), Ok(c)) = (i64::try_from(sum), i64::try_from(count)) {
+        // `count > 0` for non-null groups, so `i64::MIN / -1` is unreachable
+        return Ok(s / c);
+    }
+    i64::try_from(sum / count as i128).map_err(|_| {
+        exec_datafusion_err!("avg(Duration) result is not representable as a duration")
+    })
+}
+
+/// Sums the partial `Decimal128(38, 0)` sums of an `avg(Duration)` state array.
+fn duration_state_sum(values: &PrimitiveArray<Decimal128Type>) -> Result<Option<i128>> {
+    if values.null_count() == values.len() {
+        return Ok(None);
+    }
+
+    let mut sum = 0i128;
+    for value in values.iter().flatten() {
+        sum = sum.checked_add(value).ok_or_else(duration_sum_overflow)?;
+    }
+
+    Ok(Some(sum))
+}
+
+fn duration_sum_overflow() -> datafusion_common::DataFusionError {
+    exec_datafusion_err!(
+        "avg(Duration) sum exceeds the Decimal128(38, 0) accumulator range"
+    )
 }
 
 impl Accumulator for DurationAvgAccumulator {
@@ -878,15 +1059,25 @@ impl Accumulator for DurationAvgAccumulator {
         self.count += (array.len() - array.null_count()) as u64;
 
         let sum_value = match self.time_unit {
-            TimeUnit::Second => sum(array.as_primitive::<DurationSecondType>()),
-            TimeUnit::Millisecond => sum(array.as_primitive::<DurationMillisecondType>()),
-            TimeUnit::Microsecond => sum(array.as_primitive::<DurationMicrosecondType>()),
-            TimeUnit::Nanosecond => sum(array.as_primitive::<DurationNanosecondType>()),
+            TimeUnit::Second => duration_sum(array.as_primitive::<DurationSecondType>()),
+            TimeUnit::Millisecond => {
+                duration_sum(array.as_primitive::<DurationMillisecondType>())
+            }
+            TimeUnit::Microsecond => {
+                duration_sum(array.as_primitive::<DurationMicrosecondType>())
+            }
+            TimeUnit::Nanosecond => {
+                duration_sum(array.as_primitive::<DurationNanosecondType>())
+            }
         };
 
         if let Some(x) = sum_value {
-            let v = self.sum.get_or_insert(0);
-            *v += x;
+            self.sum = Some(
+                self.sum
+                    .unwrap_or(0)
+                    .checked_add(x)
+                    .ok_or_else(duration_sum_overflow)?,
+            );
         }
         Ok(())
     }
@@ -898,7 +1089,9 @@ impl Accumulator for DurationAvgAccumulator {
         let avg = if self.count == 0 {
             None
         } else {
-            self.sum.map(|sum| sum / self.count as i64)
+            self.sum
+                .map(|sum| duration_avg(sum, self.count))
+                .transpose()?
         };
 
         match self.result_unit {
@@ -921,35 +1114,29 @@ impl Accumulator for DurationAvgAccumulator {
         } else {
             (Some(self.count), self.sum)
         };
-        let duration_value = match self.time_unit {
-            TimeUnit::Second => ScalarValue::DurationSecond(sum),
-            TimeUnit::Millisecond => ScalarValue::DurationMillisecond(sum),
-            TimeUnit::Microsecond => ScalarValue::DurationMicrosecond(sum),
-            TimeUnit::Nanosecond => ScalarValue::DurationNanosecond(sum),
-        };
+        if let Some(sum) = sum {
+            Decimal128Type::validate_decimal_precision(sum, DECIMAL128_MAX_PRECISION, 0)
+                .map_err(|_| duration_sum_overflow())?;
+        }
 
-        Ok(vec![ScalarValue::UInt64(count), duration_value])
+        Ok(vec![
+            ScalarValue::UInt64(count),
+            ScalarValue::Decimal128(sum, DECIMAL128_MAX_PRECISION, 0),
+        ])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         self.count += sum(states[0].as_primitive::<UInt64Type>()).unwrap_or_default();
 
-        let sum_value = match self.time_unit {
-            TimeUnit::Second => sum(states[1].as_primitive::<DurationSecondType>()),
-            TimeUnit::Millisecond => {
-                sum(states[1].as_primitive::<DurationMillisecondType>())
-            }
-            TimeUnit::Microsecond => {
-                sum(states[1].as_primitive::<DurationMicrosecondType>())
-            }
-            TimeUnit::Nanosecond => {
-                sum(states[1].as_primitive::<DurationNanosecondType>())
-            }
-        };
+        let sum_value = duration_state_sum(states[1].as_primitive::<Decimal128Type>())?;
 
         if let Some(x) = sum_value {
-            let v = self.sum.get_or_insert(0);
-            *v += x;
+            self.sum = Some(
+                self.sum
+                    .unwrap_or(0)
+                    .checked_add(x)
+                    .ok_or_else(duration_sum_overflow)?,
+            );
         }
         Ok(())
     }
@@ -959,14 +1146,25 @@ impl Accumulator for DurationAvgAccumulator {
         self.count -= (array.len() - array.null_count()) as u64;
 
         let sum_value = match self.time_unit {
-            TimeUnit::Second => sum(array.as_primitive::<DurationSecondType>()),
-            TimeUnit::Millisecond => sum(array.as_primitive::<DurationMillisecondType>()),
-            TimeUnit::Microsecond => sum(array.as_primitive::<DurationMicrosecondType>()),
-            TimeUnit::Nanosecond => sum(array.as_primitive::<DurationNanosecondType>()),
+            TimeUnit::Second => duration_sum(array.as_primitive::<DurationSecondType>()),
+            TimeUnit::Millisecond => {
+                duration_sum(array.as_primitive::<DurationMillisecondType>())
+            }
+            TimeUnit::Microsecond => {
+                duration_sum(array.as_primitive::<DurationMicrosecondType>())
+            }
+            TimeUnit::Nanosecond => {
+                duration_sum(array.as_primitive::<DurationNanosecondType>())
+            }
         };
 
         if let Some(x) = sum_value {
-            self.sum = Some(self.sum.unwrap() - x);
+            self.sum = Some(
+                self.sum
+                    .unwrap_or(0)
+                    .checked_sub(x)
+                    .ok_or_else(duration_sum_overflow)?,
+            );
         }
         Ok(())
     }
@@ -1120,11 +1318,13 @@ where
             opt_filter,
             total_num_groups,
             |group_index, new_value| {
-                // SAFETY: group_index is guaranteed to be in bounds
+                // SAFETY: `NullState::accumulate` yields indices below the
+                // `total_num_groups` both vectors were resized to
                 let sum = unsafe { self.sums.get_unchecked_mut(group_index) };
                 *sum = add_avg_sum::<I, S>(*sum, new_value);
 
-                self.counts[group_index] += 1;
+                let count = unsafe { self.counts.get_unchecked_mut(group_index) };
+                *count += 1;
             },
         );
 
@@ -1266,7 +1466,7 @@ mod tests {
     use super::*;
     use arrow::array::{
         Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
-        DurationSecondArray, Float64Array,
+        DurationNanosecondArray, DurationSecondArray, Float64Array,
     };
     use arrow::datatypes::{Schema, i256};
 
@@ -1473,13 +1673,13 @@ mod tests {
                 sum_type: DataType::Decimal128(38, 0),
                 expected: ScalarValue::Decimal64(Some(150_000), 13, 4),
             },
-            // One duration unit suffices: all four units instantiate the same
-            // `S = I` generic code
+            // Duration has no wider native type, so the sum accumulates in
+            // `Decimal128(38, 0)`; all four units instantiate the same code
             AvgCase {
                 name: "duration_second",
                 values: Arc::new(DurationSecondArray::from(vec![10, 20])),
                 return_type: DataType::Duration(TimeUnit::Second),
-                sum_type: DataType::Duration(TimeUnit::Second),
+                sum_type: DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0),
                 expected: ScalarValue::DurationSecond(Some(15)),
             },
         ])
@@ -1627,6 +1827,251 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_accumulator_sums_beyond_i64() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        // Two separate batches: the running sum is 2 * i64::MAX, which does not
+        // fit in i64 but does fit in the i128 accumulator.
+        let values: ArrayRef = Arc::new(DurationSecondArray::from(vec![Some(i64::MAX)]));
+        acc.update_batch(std::slice::from_ref(&values))?;
+        acc.update_batch(std::slice::from_ref(&values))?;
+
+        assert_eq!(acc.evaluate()?, ScalarValue::DurationSecond(Some(i64::MAX)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_accumulator_merge_sums_beyond_i64() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        // Each partial state holds a sum of i64::MAX; merging them exceeds i64.
+        let partial_counts: ArrayRef = Arc::new(UInt64Array::from(vec![1]));
+        let partial_sums: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(i64::MAX as i128)])
+                .with_precision_and_scale(DECIMAL128_MAX_PRECISION, 0)?,
+        );
+        acc.merge_batch(&[Arc::clone(&partial_counts), Arc::clone(&partial_sums)])?;
+        acc.merge_batch(&[Arc::clone(&partial_counts), Arc::clone(&partial_sums)])?;
+
+        assert_eq!(acc.evaluate()?, ScalarValue::DurationSecond(Some(i64::MAX)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_accumulator_retract_sums_beyond_i64() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        // The intermediate sum -2 * 2^63 only fits in the i128 accumulator.
+        let seed: ArrayRef = Arc::new(DurationSecondArray::from(vec![
+            Some(i64::MIN),
+            Some(i64::MIN),
+        ]));
+        acc.update_batch(std::slice::from_ref(&seed))?;
+        let leaving: ArrayRef = Arc::new(DurationSecondArray::from(vec![Some(i64::MIN)]));
+        acc.retract_batch(std::slice::from_ref(&leaving))?;
+
+        assert_eq!(acc.evaluate()?, ScalarValue::DurationSecond(Some(i64::MIN)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_groups_accumulator_sums_beyond_i64() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_groups_accumulator(&input_type, &return_type)?;
+
+        let values: ArrayRef = Arc::new(DurationSecondArray::from(vec![
+            Some(i64::MAX),
+            Some(i64::MAX),
+        ]));
+        acc.update_batch(std::slice::from_ref(&values), &[0, 0], None, 1)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        assert_eq!(
+            ScalarValue::try_from_array(result.as_ref(), 0)?,
+            ScalarValue::DurationSecond(Some(i64::MAX))
+        );
+
+        Ok(())
+    }
+
+    /// 106_752 one-day durations overflow an `i64` tick sum, but their average
+    /// (one day) is representable.
+    #[test]
+    fn avg_duration_sums_one_day_over_i64_boundary() -> Result<()> {
+        const ONE_DAY_NS: i64 = 86_400_000_000_000;
+        const ROWS: usize = 106_752;
+
+        let input_type = DataType::Duration(TimeUnit::Nanosecond);
+        let return_type = DataType::Duration(TimeUnit::Nanosecond);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        let values: ArrayRef =
+            Arc::new(DurationNanosecondArray::from(vec![Some(ONE_DAY_NS); ROWS]));
+        acc.update_batch(std::slice::from_ref(&values))?;
+
+        assert_eq!(
+            acc.evaluate()?,
+            ScalarValue::DurationNanosecond(Some(ONE_DAY_NS))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_accumulator_retract_updates_average() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        let window: ArrayRef = Arc::new(DurationSecondArray::from(vec![
+            Some(10),
+            Some(20),
+            Some(30),
+        ]));
+        acc.update_batch(std::slice::from_ref(&window))?;
+        let leaving: ArrayRef = Arc::new(DurationSecondArray::from(vec![Some(10)]));
+        acc.retract_batch(std::slice::from_ref(&leaving))?;
+
+        // (10 + 20 + 30 - 10) / 2 = 25
+        assert_eq!(acc.evaluate()?, ScalarValue::DurationSecond(Some(25)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_all_null_returns_null() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        let values: ArrayRef =
+            Arc::new(DurationSecondArray::from(vec![None::<i64>, None, None]));
+        acc.update_batch(std::slice::from_ref(&values))?;
+
+        assert_eq!(acc.evaluate()?, ScalarValue::DurationSecond(None));
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_ignores_nulls() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        // Null slots hold unspecified bits that must not reach the sum.
+        let values: ArrayRef = Arc::new(DurationSecondArray::from(vec![
+            Some(i64::MAX),
+            None,
+            Some(i64::MAX),
+            None,
+        ]));
+        acc.update_batch(std::slice::from_ref(&values))?;
+
+        assert_eq!(acc.evaluate()?, ScalarValue::DurationSecond(Some(i64::MAX)));
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_matches_naive_sum_with_nulls() -> Result<()> {
+        // Values spanning the whole `i64` range with nulls interleaved, so the
+        // carry/negative bookkeeping in `duration_sum` sees real inputs.
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state as i64
+        };
+        // 1024 is a multiple of the 64-value null word, so add an odd tail to
+        // also exercise the bitmap remainder.
+        let values: Vec<Option<i64>> = (0..1024 + 37)
+            .map(|i| if i % 7 == 3 { None } else { Some(next()) })
+            .collect();
+
+        let expected_sum: i128 = values.iter().flatten().map(|v| *v as i128).sum();
+        let expected_count = values.iter().flatten().count() as i128;
+        let expected = (expected_sum / expected_count) as i64;
+
+        let input_type = DataType::Duration(TimeUnit::Nanosecond);
+        let return_type = DataType::Duration(TimeUnit::Nanosecond);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+        let array: ArrayRef = Arc::new(DurationNanosecondArray::from(values));
+        acc.update_batch(std::slice::from_ref(&array))?;
+
+        assert_eq!(
+            acc.evaluate()?,
+            ScalarValue::DurationNanosecond(Some(expected))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_sums_across_lane_flushes() -> Result<()> {
+        // More values than one flush window (`FLUSH_ROWS`), with nulls, so the
+        // lane accumulators are folded mid-batch and the total exceeds `i64`.
+        const VALUE: i64 = 86_400_000_000_000;
+        let rows = FLUSH_ROWS + 1_237;
+        let values: Vec<Option<i64>> = (0..rows)
+            .map(|i| if i % 3 == 0 { None } else { Some(VALUE) })
+            .collect();
+
+        let expected_sum: i128 = values.iter().flatten().map(|v| *v as i128).sum();
+        let expected_count = values.iter().flatten().count() as i128;
+        assert!(expected_sum > i64::MAX as i128);
+        let expected = (expected_sum / expected_count) as i64;
+
+        let input_type = DataType::Duration(TimeUnit::Nanosecond);
+        let return_type = DataType::Duration(TimeUnit::Nanosecond);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+        let array: ArrayRef = Arc::new(DurationNanosecondArray::from(values));
+        acc.update_batch(std::slice::from_ref(&array))?;
+
+        assert_eq!(
+            acc.evaluate()?,
+            ScalarValue::DurationNanosecond(Some(expected))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn avg_duration_state_roundtrip() -> Result<()> {
+        let input_type = DataType::Duration(TimeUnit::Second);
+        let return_type = DataType::Duration(TimeUnit::Second);
+        let mut acc = avg_accumulator(&input_type, &return_type)?;
+
+        let values: ArrayRef =
+            Arc::new(DurationSecondArray::from(vec![Some(100), Some(200)]));
+        acc.update_batch(std::slice::from_ref(&values))?;
+
+        // state() must emit [UInt64(count), Decimal128(38,0)(sum)]
+        let state = acc.state()?;
+        assert_eq!(state.len(), 2);
+        assert_eq!(state[0], ScalarValue::UInt64(Some(2)));
+        assert_eq!(state[1], ScalarValue::Decimal128(Some(300), 38, 0));
+
+        // Deserialize into a fresh accumulator
+        let mut acc2 = avg_accumulator(&input_type, &return_type)?;
+        let state_arrays: Vec<ArrayRef> = state
+            .iter()
+            .map(|s| s.to_array())
+            .collect::<Result<Vec<_>>>()?;
+        acc2.merge_batch(&state_arrays)?;
+
+        assert_eq!(acc2.evaluate()?, ScalarValue::DurationSecond(Some(150)));
         Ok(())
     }
 
