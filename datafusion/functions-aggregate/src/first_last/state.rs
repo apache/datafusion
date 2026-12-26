@@ -7,14 +7,30 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BinaryBuilder, BinaryViewBuilder,
-    BooleanBufferBuilder, LargeBinaryBuilder, LargeStringBuilder, PrimitiveArray,
-    StringBuilder, StringViewBuilder,
+    BooleanBufferBuilder, LargeBinaryBuilder, LargeStringBuilder, OffsetSizeTrait,
+    PrimitiveArray, StringBuilder, StringViewBuilder,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::datatypes::DataType;
 use datafusion_common::utils::{compact_view_buffers, has_view_types};
-use datafusion_common::{Result, ScalarValue, internal_err};
-use datafusion_expr::EmitTo;
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err};
+use datafusion_expr::{EmitTo, GroupSelection};
+
+fn checked_selected_value_length(current: usize, additional: usize) -> Result<usize> {
+    current
+        .checked_add(additional)
+        .ok_or_else(|| exec_datafusion_err!("First/last selected value length overflow"))
+}
+
+fn validate_selected_value_offset<O: OffsetSizeTrait>(total_len: usize) -> Result<()> {
+    if total_len > O::MAX_OFFSET {
+        let offset_type = if O::IS_LARGE { "i64" } else { "i32" };
+        return Err(exec_datafusion_err!(
+            "First/last selected value data exceeds {offset_type} offset capacity"
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) trait ValueState: Send + Sync {
     /// Resizes the state to accommodate `new_size` groups.
@@ -48,6 +64,8 @@ pub(crate) trait ValueState: Send + Sync {
     }
     /// Takes the accumulated state and returns it as an [`ArrayRef`], respecting the `emit_to` strategy.
     fn take(&mut self, emit_to: EmitTo) -> Result<ArrayRef>;
+    /// Materializes selected values without changing the stored state.
+    fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef>;
     /// Returns the estimated memory size of the state in bytes.
     fn size(&self) -> usize;
 }
@@ -67,6 +85,31 @@ impl<T: ArrowPrimitiveType + Send> PrimitiveValueState<T> {
             data_type,
         }
     }
+}
+
+/// Gathers validity or winner flags in selection order.
+pub(super) fn select_bits(
+    bits: &BooleanBufferBuilder,
+    selection: GroupSelection<'_>,
+) -> Result<BooleanBuffer> {
+    selection.validate_num_groups(bits.len())?;
+    Ok(selection.iter().map(|i| bits.get_bit(i)).collect())
+}
+
+/// Gathers primitive values or ordering keys, retaining the declared type.
+pub(super) fn select_primitive<T: ArrowPrimitiveType>(
+    values: &[T::Native],
+    valid: &BooleanBufferBuilder,
+    data_type: &DataType,
+    selection: GroupSelection<'_>,
+) -> Result<ArrayRef> {
+    selection.validate_num_groups(values.len())?;
+    let nulls = NullBuffer::new(select_bits(valid, selection)?);
+    let values = selection.iter().map(|i| values[i]).collect::<Vec<_>>();
+    Ok(Arc::new(
+        PrimitiveArray::<T>::new(values.into(), Some(nulls))
+            .with_data_type(data_type.clone()),
+    ))
 }
 
 impl<T: ArrowPrimitiveType + Send> ValueState for PrimitiveValueState<T> {
@@ -102,6 +145,10 @@ impl<T: ArrowPrimitiveType + Send> ValueState for PrimitiveValueState<T> {
             PrimitiveArray::<T>::new(values.into(), Some(null_buf))
                 .with_data_type(self.data_type.clone());
         Ok(Arc::new(array))
+    }
+
+    fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        select_primitive::<T>(&self.vals, &self.nulls, &self.data_type, selection)
     }
 
     fn size(&self) -> usize {
@@ -147,6 +194,65 @@ impl BytesValueState {
             data_type,
             total_capacity: 0,
         })
+    }
+
+    fn build_array<B: AsRef<[u8]>>(
+        &self,
+        values: impl Iterator<Item = Option<B>>,
+        len: usize,
+        total_len: usize,
+    ) -> Result<ArrayRef> {
+        fn as_str(bytes: &impl AsRef<[u8]>) -> &str {
+            // SAFETY: update copies string values only from valid UTF-8 arrays.
+            unsafe { std::str::from_utf8_unchecked(bytes.as_ref()) }
+        }
+
+        match self.data_type {
+            DataType::Utf8 => {
+                validate_selected_value_offset::<i32>(total_len)?;
+                let mut builder = StringBuilder::with_capacity(len, total_len);
+                for value in values {
+                    builder.append_option(value.as_ref().map(as_str));
+                }
+                Ok(Arc::new(builder.finish()))
+            }
+            DataType::LargeUtf8 => {
+                validate_selected_value_offset::<i64>(total_len)?;
+                let mut builder = LargeStringBuilder::with_capacity(len, total_len);
+                for value in values {
+                    builder.append_option(value.as_ref().map(as_str));
+                }
+                Ok(Arc::new(builder.finish()))
+            }
+            DataType::Utf8View => {
+                let mut builder = StringViewBuilder::with_capacity(len);
+                for value in values {
+                    builder.append_option(value.as_ref().map(as_str));
+                }
+                Ok(Arc::new(builder.finish()))
+            }
+            DataType::Binary => {
+                validate_selected_value_offset::<i32>(total_len)?;
+                let mut builder = BinaryBuilder::with_capacity(len, total_len);
+                builder.extend(values);
+                Ok(Arc::new(builder.finish()))
+            }
+            DataType::LargeBinary => {
+                validate_selected_value_offset::<i64>(total_len)?;
+                let mut builder = LargeBinaryBuilder::with_capacity(len, total_len);
+                builder.extend(values);
+                Ok(Arc::new(builder.finish()))
+            }
+            DataType::BinaryView => {
+                let mut builder = BinaryViewBuilder::with_capacity(len);
+                builder.extend(values);
+                Ok(Arc::new(builder.finish()))
+            }
+            _ => internal_err!(
+                "Unsupported data type for BytesValueState: {}",
+                self.data_type
+            ),
+        }
     }
 }
 
@@ -209,83 +315,25 @@ impl ValueState for BytesValueState {
             });
         self.total_capacity -= taken_capacity;
 
-        match self.data_type {
-            DataType::Utf8 => {
-                let mut builder = StringBuilder::with_capacity(values.len(), total_len);
-                for val in values {
-                    match val {
-                        Some(v) => builder.append_value(
-                            // SAFETY: The bytes were originally from a valid UTF-8 array in `update`
-                            unsafe { std::str::from_utf8_unchecked(&v) },
-                        ),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::LargeUtf8 => {
-                let mut builder =
-                    LargeStringBuilder::with_capacity(values.len(), total_len);
-                for val in values {
-                    match val {
-                        Some(v) => builder.append_value(
-                            // SAFETY: The bytes were originally from a valid UTF-8 array in `update`
-                            unsafe { std::str::from_utf8_unchecked(&v) },
-                        ),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Utf8View => {
-                let mut builder = StringViewBuilder::with_capacity(values.len());
-                for val in values {
-                    match val {
-                        Some(v) => builder.append_value(
-                            // SAFETY: The bytes were originally from a valid UTF-8 array in `update`
-                            unsafe { std::str::from_utf8_unchecked(&v) },
-                        ),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Binary => {
-                let mut builder = BinaryBuilder::with_capacity(values.len(), total_len);
-                for val in values {
-                    match val {
-                        Some(v) => builder.append_value(&v),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::LargeBinary => {
-                let mut builder =
-                    LargeBinaryBuilder::with_capacity(values.len(), total_len);
-                for val in values {
-                    match val {
-                        Some(v) => builder.append_value(&v),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::BinaryView => {
-                let mut builder = BinaryViewBuilder::with_capacity(values.len());
-                for val in values {
-                    match val {
-                        Some(v) => builder.append_value(&v),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            _ => internal_err!(
-                "Unsupported data type for BytesValueState: {}",
-                self.data_type
-            ),
-        }
+        // Drop each buffer as it is copied, rather than retaining all of them
+        // while the output view buffers grow.
+        let len = values.len();
+        self.build_array(values.into_iter(), len, total_len)
+    }
+
+    fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.vals.len())?;
+        let total_len = selection.iter().try_fold(0, |total, i| {
+            checked_selected_value_length(
+                total,
+                self.vals[i].as_ref().map_or(0, Vec::len),
+            )
+        })?;
+        self.build_array(
+            selection.iter().map(|i| self.vals[i].as_deref()),
+            selection.len(),
+            total_len,
+        )
     }
 
     fn size(&self) -> usize {
@@ -329,6 +377,26 @@ impl GenericValueState {
             total_size: 0,
         }
     }
+
+    fn build_array(
+        &self,
+        values: impl Iterator<Item = Option<ScalarValue>>,
+    ) -> Result<ArrayRef> {
+        let mut values = values.peekable();
+        if values.peek().is_none() {
+            return Ok(arrow::array::new_empty_array(&self.data_type));
+        }
+        let default = ScalarValue::try_from(&self.data_type)?;
+        let array = ScalarValue::iter_to_array(
+            values.map(|v| v.unwrap_or_else(|| default.clone())),
+        )?;
+        if !self.has_view_types {
+            return Ok(array);
+        }
+        // One view buffer per group makes merging N rows cost O(N^2)
+        // because extracting a single row clones every buffer.
+        Ok(compact_view_buffers(array))
+    }
 }
 
 impl ValueState for GenericValueState {
@@ -361,24 +429,12 @@ impl ValueState for GenericValueState {
         let taken_size: usize = taken.iter().flatten().map(|v| v.size()).sum();
         self.total_size -= taken_size;
 
-        let default = ScalarValue::try_from(&self.data_type)?;
-        let scalars = taken
-            .into_iter()
-            .map(|opt| opt.unwrap_or_else(|| default.clone()))
-            .collect::<Vec<_>>();
-        if scalars.is_empty() {
-            return Ok(arrow::array::new_empty_array(&self.data_type));
-        }
-        let array = ScalarValue::iter_to_array(scalars)?;
-        if !self.has_view_types {
-            return Ok(array);
-        }
-        // `update` compacted each value into its own data buffer, and
-        // `iter_to_array` keeps all of them: one buffer per group. A later
-        // merge that copies a row out of this array clones every buffer, so
-        // merging N groups costs O(N^2). Each value owns its bytes, so the
-        // compacted array is no larger than the values were.
-        Ok(compact_view_buffers(array))
+        self.build_array(taken.into_iter())
+    }
+
+    fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.vals.len())?;
+        self.build_array(selection.iter().map(|i| self.vals[i].clone()))
     }
 
     fn size(&self) -> usize {
@@ -416,6 +472,15 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Fields};
 
     #[test]
+    fn selected_value_length_checks_offset_capacity() {
+        assert!(checked_selected_value_length(usize::MAX, 1).is_err());
+        let max = i32::MAX as usize;
+        assert!(validate_selected_value_offset::<i32>(max).is_ok());
+        assert!(validate_selected_value_offset::<i32>(max + 1).is_err());
+        assert!(validate_selected_value_offset::<i64>(max + 1).is_ok());
+    }
+
+    #[test]
     fn test_bytes_value_state_utf8() -> Result<()> {
         let mut state = BytesValueState::try_new(DataType::Utf8)?;
         state.resize(2);
@@ -434,6 +499,16 @@ mod tests {
         // Overwrite group 0 with a longer string (checks capacity update logic)
         state.update(0, &array, 2)?;
         assert_eq!(state.total_capacity, state.total_capacity_calculated());
+
+        let selected =
+            state.build_preserving(GroupSelection::try_from_indices(&[1, 0, 1], 2)?)?;
+        assert_eq!(
+            selected.as_string::<i32>(),
+            &StringArray::from(vec!["world", "longer_string_than_hello", "world"])
+        );
+        let empty = state.build_preserving(GroupSelection::try_from_indices(&[], 2)?)?;
+        assert_eq!(empty.data_type(), &DataType::Utf8);
+        assert!(empty.is_empty());
 
         let result = state.take(EmitTo::All)?;
         let result = result.as_string::<i32>();
@@ -454,6 +529,8 @@ mod tests {
         state.resize(1);
         let array: ArrayRef = Arc::new(LargeStringArray::from(vec!["large_utf8"]));
         state.update(0, &array, 0)?;
+        let selected = state.build_preserving(GroupSelection::all(1))?;
+        assert_eq!(selected.as_string::<i64>().value(0), "large_utf8");
         let result = state.take(EmitTo::All)?;
         assert_eq!(result.as_string::<i64>().value(0), "large_utf8");
         Ok(())
@@ -465,6 +542,8 @@ mod tests {
         state.resize(1);
         let array: ArrayRef = Arc::new(StringViewArray::from(vec!["Utf8View"]));
         state.update(0, &array, 0)?;
+        let selected = state.build_preserving(GroupSelection::all(1))?;
+        assert_eq!(selected.as_string_view().value(0), "Utf8View");
         let result = state.take(EmitTo::All)?;
         assert_eq!(result.as_string_view().value(0), "Utf8View");
         Ok(())
@@ -476,6 +555,8 @@ mod tests {
         state.resize(1);
         let array: ArrayRef = Arc::new(BinaryArray::from(vec![b"binary" as &[u8]]));
         state.update(0, &array, 0)?;
+        let selected = state.build_preserving(GroupSelection::all(1))?;
+        assert_eq!(selected.as_binary::<i32>().value(0), b"binary");
         let result = state.take(EmitTo::All)?;
         assert_eq!(result.as_binary::<i32>().value(0), b"binary");
         Ok(())
@@ -488,6 +569,8 @@ mod tests {
         let array: ArrayRef =
             Arc::new(LargeBinaryArray::from(vec![b"large_binary" as &[u8]]));
         state.update(0, &array, 0)?;
+        let selected = state.build_preserving(GroupSelection::all(1))?;
+        assert_eq!(selected.as_binary::<i64>().value(0), b"large_binary");
         let result = state.take(EmitTo::All)?;
         assert_eq!(result.as_binary::<i64>().value(0), b"large_binary");
         Ok(())
@@ -503,6 +586,11 @@ mod tests {
 
         state.update(0, &array, 0)?;
 
+        let selected = state.build_preserving(GroupSelection::all(1))?;
+        assert_eq!(
+            selected.as_binary_view().value(0),
+            b"long_binary_value_to_test_view"
+        );
         let result = state.take(EmitTo::All)?;
         let result = result.as_binary_view();
         assert_eq!(result.value(0), b"long_binary_value_to_test_view");
@@ -620,6 +708,14 @@ mod tests {
             "size accounting drifted after overwrite"
         );
 
+        let selected =
+            state.build_preserving(GroupSelection::try_from_indices(&[1, 0, 1], 2)?)?;
+        let indices = Int32Array::from(vec![1, 2, 1]);
+        assert_eq!(
+            &selected,
+            &arrow::compute::take(array.as_ref(), &indices, None)?
+        );
+
         let result = state.take(EmitTo::All)?;
         let result = result.as_list::<i32>();
         assert_eq!(result.len(), 2);
@@ -691,12 +787,16 @@ mod tests {
             state.update(i, &struct_array, i)?;
         }
 
-        let out = state.take(EmitTo::All)?;
-        let out_names = out.as_struct().column(0).as_string_view();
-        assert_eq!(out_names, &names);
-        assert_eq!(out_names.data_buffers().len(), 1);
         let value_bytes: usize = names.iter().flatten().map(str::len).sum();
-        assert_eq!(out_names.data_buffers()[0].len(), value_bytes);
+        for out in [
+            state.build_preserving(GroupSelection::all(N))?,
+            state.take(EmitTo::All)?,
+        ] {
+            let out_names = out.as_struct().column(0).as_string_view();
+            assert_eq!(out_names, &names);
+            assert_eq!(out_names.data_buffers().len(), 1);
+            assert_eq!(out_names.data_buffers()[0].len(), value_bytes);
+        }
         Ok(())
     }
 
