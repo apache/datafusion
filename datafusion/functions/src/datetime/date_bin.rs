@@ -42,6 +42,8 @@ Calculates time intervals and returns the start of the interval nearest to the s
 
 For example, if you "bin" or "window" data into 15 minute intervals, an input timestamp of `2023-01-01T18:18:18Z` will be updated to the start time of the 15 minute bin it is in: `2023-01-01T18:15:00Z`.
 
+With the default origin, `date_bin(INTERVAL '1 day', ts)` starts each bin at midnight UTC. For a timestamp with a time zone, the result is displayed in that zone, so the bin can start on the previous local date. To group by local calendar day, use `date_trunc('day', ts)`.
+
 For timestamp inputs, binning beyond the supported numeric or calendar range returns an error. A NULL source or interval still produces NULL.
 "#,
     syntax_example = "date_bin(interval, expression[, origin_timestamp])",

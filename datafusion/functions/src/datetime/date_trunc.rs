@@ -133,7 +133,9 @@ impl DateTruncGranularityExt for DatePart {
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
-    description = "Truncates a timestamp or time value to a specified precision.",
+    description = r#"Truncates a timestamp or time value to a specified precision.
+
+For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in the timestamp's time zone. With its default origin, `date_bin(INTERVAL '1 day', ts)` uses midnight UTC. In the example below, 01:00 in Kolkata falls in a bin that started at 05:30 on the previous day."#,
     syntax_example = "date_trunc(precision, expression)",
     argument(
         name = "precision",
@@ -164,6 +166,14 @@ impl DateTruncGranularityExt for DatePart {
         description = "Timestamp or time expression to operate on. Can be a constant, column, or function."
     ),
     sql_example = r#"```sql
+> SELECT date_trunc('day', t) AS local_day,
+         date_bin(INTERVAL '1 day', t) AS utc_bin
+  FROM (SELECT TIMESTAMP '2024-01-01 01:00:00' AT TIME ZONE 'Asia/Kolkata' AS t);
++---------------------------+---------------------------+
+| local_day                 | utc_bin                   |
++---------------------------+---------------------------+
+| 2024-01-01T00:00:00+05:30 | 2023-12-31T05:30:00+05:30 |
++---------------------------+---------------------------+
 > SELECT date_trunc('month', '2024-05-15T10:30:00');
 +-------------------------------------------------------+
 | date_trunc(Utf8("month"),Utf8("2024-05-15T10:30:00")) |

@@ -2470,6 +2470,8 @@ Calculates time intervals and returns the start of the interval nearest to the s
 
 For example, if you "bin" or "window" data into 15 minute intervals, an input timestamp of `2023-01-01T18:18:18Z` will be updated to the start time of the 15 minute bin it is in: `2023-01-01T18:15:00Z`.
 
+With the default origin, `date_bin(INTERVAL '1 day', ts)` starts each bin at midnight UTC. For a timestamp with a time zone, the result is displayed in that zone, so the bin can start on the previous local date. To group by local calendar day, use `date_trunc('day', ts)`.
+
 For timestamp inputs, binning beyond the supported numeric or calendar range returns an error. A NULL source or interval still produces NULL.
 
 ```sql
@@ -2608,6 +2610,8 @@ extract(field FROM source)
 
 Truncates a timestamp or time value to a specified precision.
 
+For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in the timestamp's time zone. With its default origin, `date_bin(INTERVAL '1 day', ts)` uses midnight UTC. In the example below, 01:00 in Kolkata falls in a bin that started at 05:30 on the previous day.
+
 ```sql
 date_trunc(precision, expression)
 ```
@@ -2640,6 +2644,14 @@ date_trunc(precision, expression)
 #### Example
 
 ```sql
+> SELECT date_trunc('day', t) AS local_day,
+         date_bin(INTERVAL '1 day', t) AS utc_bin
+  FROM (SELECT TIMESTAMP '2024-01-01 01:00:00' AT TIME ZONE 'Asia/Kolkata' AS t);
++---------------------------+---------------------------+
+| local_day                 | utc_bin                   |
++---------------------------+---------------------------+
+| 2024-01-01T00:00:00+05:30 | 2023-12-31T05:30:00+05:30 |
++---------------------------+---------------------------+
 > SELECT date_trunc('month', '2024-05-15T10:30:00');
 +-------------------------------------------------------+
 | date_trunc(Utf8("month"),Utf8("2024-05-15T10:30:00")) |
