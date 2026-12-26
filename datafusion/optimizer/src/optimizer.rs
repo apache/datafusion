@@ -19,13 +19,15 @@ use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use datafusion_common::{DFSchema, DataFusionError, HashSet, Result, internal_err};
+#[expect(deprecated)]
+use datafusion_expr::SubqueryAlias;
 use datafusion_expr::dml::CopyTo;
 use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::{
     Aggregate, Analyze, CreateMemoryTable, CreateView, DdlStatement, Distinct,
     DistinctOn, DmlStatement, Explain, Expr, Extension, Filter, Join, Limit,
     MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort, Statement,
-    Subquery, SubqueryAlias, Union, Unnest, Window,
+    Subquery, Union, Unnest, Window,
 };
 
 use crate::common_subexpr_eliminate::CommonSubexprEliminate;
@@ -427,11 +429,14 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         | LogicalPlan::Aggregate(Aggregate { input, .. })
         | LogicalPlan::Sort(Sort { input, .. })
         | LogicalPlan::Limit(Limit { input, .. })
-        | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
         | LogicalPlan::Analyze(Analyze { input, .. })
         | LogicalPlan::Dml(DmlStatement { input, .. })
         | LogicalPlan::Copy(CopyTo { input, .. })
         | LogicalPlan::Unnest(Unnest { input, .. }) => f(Arc::make_mut(input))?,
+        #[expect(deprecated)]
+        LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => {
+            f(Arc::make_mut(input))?
+        }
         LogicalPlan::Subquery(Subquery { subquery, .. }) => f(Arc::make_mut(subquery))?,
         LogicalPlan::Join(Join { left, right, .. }) => {
             let l = f(Arc::make_mut(left))?;

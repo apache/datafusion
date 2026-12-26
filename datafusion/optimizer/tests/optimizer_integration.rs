@@ -62,15 +62,15 @@ fn recursive_cte_with_nested_subquery() -> Result<()> {
     assert_snapshot!(
         format!("{plan}"),
         @"
-    SubqueryAlias: numbers
+    Subquery: numbers
       RecursiveQuery: is_distinct=false
         Projection: sub.id AS id, sub.level AS level
-          SubqueryAlias: sub
+          Subquery: sub
             Projection: test.col_int32 AS id, Int64(1) AS level
               TableScan: test projection=[col_int32]
         Projection: t.col_int32, numbers.level + Int64(1)
           Inner Join: CAST(t.col_int32 AS Int64) = CAST(numbers.id AS Int64) + Int64(1)
-            SubqueryAlias: t
+            Subquery: t
               Filter: CAST(test.col_int32 AS Int64) IS NOT NULL
                 TableScan: test projection=[col_int32]
             Filter: CAST(numbers.id AS Int64) + Int64(1) IS NOT NULL
@@ -191,13 +191,13 @@ fn semi_join_with_join_filter() -> Result<()> {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     Projection: test.col_utf8
       LeftSemi Join: test.col_int32 = __correlated_sq_1.col_int32 Filter: test.col_uint32 != __correlated_sq_1.col_uint32
         Filter: test.col_int32 IS NOT NULL
           TableScan: test projection=[col_int32, col_uint32, col_utf8]
-        SubqueryAlias: __correlated_sq_1
-          SubqueryAlias: t2
+        Subquery: __correlated_sq_1
+          Subquery: t2
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32, col_uint32]
     "
@@ -215,12 +215,12 @@ fn anti_join_with_join_filter() -> Result<()> {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     Projection: test.col_utf8
       LeftAnti Join: test.col_int32 = __correlated_sq_1.col_int32 Filter: test.col_uint32 != __correlated_sq_1.col_uint32
         TableScan: test projection=[col_int32, col_uint32, col_utf8]
-        SubqueryAlias: __correlated_sq_1
-          SubqueryAlias: t2
+        Subquery: __correlated_sq_1
+          Subquery: t2
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32, col_uint32]
     "
@@ -236,13 +236,13 @@ fn where_exists_distinct() -> Result<()> {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     LeftSemi Join: test.col_int32 = __correlated_sq_1.col_int32
       Filter: test.col_int32 IS NOT NULL
         TableScan: test projection=[col_int32]
-      SubqueryAlias: __correlated_sq_1
+      Subquery: __correlated_sq_1
         Aggregate: groupBy=[[t2.col_int32]], aggr=[[]]
-          SubqueryAlias: t2
+          Subquery: t2
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32]
     "
@@ -260,13 +260,13 @@ fn intersect() -> Result<()> {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     LeftSemi Join: left.col_int32 = test.col_int32, left.col_utf8 = test.col_utf8
       LeftSemi Join: left.col_int32 = right.col_int32, left.col_utf8 = right.col_utf8
         Aggregate: groupBy=[[left.col_int32, left.col_utf8]], aggr=[[]]
-          SubqueryAlias: left
+          Subquery: left
             TableScan: test projection=[col_int32, col_utf8]
-        SubqueryAlias: right
+        Subquery: right
           TableScan: test projection=[col_int32, col_utf8]
       TableScan: test projection=[col_int32, col_utf8]
     "
@@ -329,12 +329,12 @@ fn join_keys_in_subquery_alias() {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     Inner Join: a.col_int32 = b.key
-      SubqueryAlias: a
+      Subquery: a
         Filter: test.col_int32 IS NOT NULL
           TableScan: test projection=[col_int32, col_uint32, col_utf8, col_date32, col_date64, col_ts_nano_none, col_ts_nano_utc]
-      SubqueryAlias: b
+      Subquery: b
         Projection: test.col_int32 AS key
           Filter: test.col_int32 IS NOT NULL
             TableScan: test projection=[col_int32]
@@ -349,17 +349,17 @@ fn join_keys_in_subquery_alias_1() {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     Inner Join: a.col_int32 = b.key
-      SubqueryAlias: a
+      Subquery: a
         Filter: test.col_int32 IS NOT NULL
           TableScan: test projection=[col_int32, col_uint32, col_utf8, col_date32, col_date64, col_ts_nano_none, col_ts_nano_utc]
-      SubqueryAlias: b
+      Subquery: b
         Projection: test.col_int32 AS key
           Inner Join: test.col_int32 = c.col_int32
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32]
-            SubqueryAlias: c
+            Subquery: c
               Filter: test.col_int32 IS NOT NULL
                 TableScan: test projection=[col_int32]
     "
@@ -390,12 +390,12 @@ fn test_same_name_but_not_ambiguous() {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     LeftSemi Join: t1.col_int32 = t2.col_int32
       Aggregate: groupBy=[[t1.col_int32]], aggr=[[]]
-        SubqueryAlias: t1
+        Subquery: t1
           TableScan: test projection=[col_int32]
-      SubqueryAlias: t2
+      Subquery: t2
         TableScan: test projection=[col_int32]
     "
     );
@@ -499,12 +499,12 @@ fn select_correlated_predicate_subquery_with_uppercase_ident() {
 
     assert_snapshot!(
     format!("{plan}"),
-    @r"
+    @"
     LeftSemi Join: test.col_int32 = __correlated_sq_1.COL_INT32
       Filter: test.col_int32 IS NOT NULL
         TableScan: test projection=[col_int32, col_uint32, col_utf8, col_date32, col_date64, col_ts_nano_none, col_ts_nano_utc]
-      SubqueryAlias: __correlated_sq_1
-        SubqueryAlias: T1
+      Subquery: __correlated_sq_1
+        Subquery: T1
           Projection: test.col_int32 AS COL_INT32
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32]
@@ -526,8 +526,8 @@ fn recursive_cte_outer_projection_pushdown() -> Result<()> {
     // recursive CTE, even though the outer query only requires col_int32
     assert_snapshot!(
         format!("{plan}"),
-        @r"
-    SubqueryAlias: nodes
+        @"
+    Subquery: nodes
       Projection: id
         RecursiveQuery: is_distinct=false
           Projection: test.col_int32 AS id, test.col_utf8 AS name, test.col_uint32 AS extra
@@ -551,14 +551,14 @@ fn recursive_cte_with_aliased_self_reference() -> Result<()> {
 
     assert_snapshot!(
         format!("{plan}"),
-        @r"
-    SubqueryAlias: nodes
+        @"
+    Subquery: nodes
       Projection: id
         RecursiveQuery: is_distinct=false
           Projection: test.col_int32 AS id, test.col_utf8 AS name
             TableScan: test projection=[col_int32, col_utf8]
           Projection: CAST(CAST(child.id AS Int64) + Int64(1) AS Int32), child.name
-            SubqueryAlias: child
+            Subquery: child
               Filter: nodes.id < Int32(3)
                 TableScan: nodes projection=[id, name]
     ",
@@ -585,8 +585,8 @@ fn recursive_cte_projection_pushdown_baseline() -> Result<()> {
     // and only the needed column is selected from the recursive table
     assert_snapshot!(
         format!("{plan}"),
-        @r"
-    SubqueryAlias: countdown
+        @"
+    Subquery: countdown
       RecursiveQuery: is_distinct=false
         Projection: test.col_int32 AS n
           Filter: test.col_int32 = Int32(5)

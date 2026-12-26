@@ -338,9 +338,9 @@ logical_plan
 03)----Aggregate: groupBy=[[f.f_dkey]], aggr=[[max(d.env), max(d.service), count(Int64(1)), sum(f.value)]]
 04)------Projection: f.value, f.f_dkey, d.env, d.service
 05)--------Inner Join: f.f_dkey = d.d_dkey
-06)----------SubqueryAlias: f
+06)----------Subquery: f
 07)------------TableScan: fact_table_ordered projection=[value, f_dkey]
-08)----------SubqueryAlias: d
+08)----------Subquery: d
 09)------------Filter: dimension_table.service = Utf8View("log")
 10)--------------TableScan: dimension_table projection=[d_dkey, env, service], partial_filters=[dimension_table.service = Utf8View("log")]
 physical_plan
@@ -391,9 +391,9 @@ logical_plan
 03)----Aggregate: groupBy=[[f.f_dkey]], aggr=[[max(d.env), max(d.service), count(Int64(1)), sum(f.value)]]
 04)------Projection: f.value, f.f_dkey, d.env, d.service
 05)--------Inner Join: f.f_dkey = d.d_dkey
-06)----------SubqueryAlias: f
+06)----------Subquery: f
 07)------------TableScan: fact_table_ordered projection=[value, f_dkey]
-08)----------SubqueryAlias: d
+08)----------Subquery: d
 09)------------Filter: dimension_table.service = Utf8View("log")
 10)--------------TableScan: dimension_table projection=[d_dkey, env, service], partial_filters=[dimension_table.service = Utf8View("log")]
 physical_plan
@@ -617,9 +617,9 @@ logical_plan
 01)Aggregate: groupBy=[[f.f_dkey, d.env]], aggr=[[sum(f.value)]]
 02)--Projection: f.value, f.f_dkey, d.env
 03)----Inner Join: f.f_dkey = d.d_dkey
-04)------SubqueryAlias: f
+04)------Subquery: f
 05)--------TableScan: fact_table projection=[value, f_dkey]
-06)------SubqueryAlias: d
+06)------Subquery: d
 07)--------TableScan: dimension_table_partitioned projection=[env, d_dkey]
 physical_plan
 01)AggregateExec: mode=FinalPartitioned, gby=[f_dkey@0 as f_dkey, env@1 as env], aggr=[sum(f.value)]
@@ -660,9 +660,9 @@ logical_plan
 01)Aggregate: groupBy=[[f.f_dkey, d.env]], aggr=[[sum(f.value)]]
 02)--Projection: f.value, f.f_dkey, d.env
 03)----Inner Join: f.f_dkey = d.d_dkey
-04)------SubqueryAlias: f
+04)------Subquery: f
 05)--------TableScan: fact_table projection=[value, f_dkey]
-06)------SubqueryAlias: d
+06)------Subquery: d
 07)--------TableScan: dimension_table_partitioned projection=[env, d_dkey]
 physical_plan
 01)AggregateExec: mode=FinalPartitioned, gby=[f_dkey@0 as f_dkey, env@1 as env], aggr=[sum(f.value)]
@@ -792,9 +792,9 @@ logical_plan
 01)Aggregate: groupBy=[[f.f_dkey, d.env]], aggr=[[sum(f.value)]]
 02)--Projection: f.value, f.f_dkey, d.env
 03)----Inner Join: f.f_dkey = d.d_dkey
-04)------SubqueryAlias: f
+04)------Subquery: f
 05)--------TableScan: fact_table projection=[value, f_dkey]
-06)------SubqueryAlias: d
+06)------Subquery: d
 07)--------TableScan: dimension_table_skewed projection=[env, d_dkey]
 physical_plan
 01)AggregateExec: mode=FinalPartitioned, gby=[f_dkey@0 as f_dkey, env@1 as env], aggr=[sum(f.value)]
@@ -848,9 +848,9 @@ logical_plan
 01)Aggregate: groupBy=[[f.f_dkey, d.env]], aggr=[[sum(f.value)]]
 02)--Projection: f.value, f.f_dkey, d.env
 03)----Inner Join: f.f_dkey = CAST(d.d_dkey AS Utf8View)
-04)------SubqueryAlias: f
+04)------Subquery: f
 05)--------TableScan: fact_table projection=[value, f_dkey]
-06)------SubqueryAlias: d
+06)------Subquery: d
 07)--------Projection: column1 AS d_dkey, column2 AS env
 08)----------Values: (Utf8("A"), Utf8("dev")), (Utf8("B"), Utf8("prod")), (Utf8("C"), Utf8("prod")), (Utf8("Z"), Utf8("none"))
 physical_plan
@@ -1024,9 +1024,9 @@ logical_plan
 01)Sort: f.f_dkey ASC NULLS LAST
 02)--Projection: f.f_dkey, f.value
 03)----Inner Join: f.f_dkey = d.d_dkey
-04)------SubqueryAlias: f
+04)------Subquery: f
 05)--------TableScan: pruning_fact projection=[value, f_dkey]
-06)------SubqueryAlias: d
+06)------Subquery: d
 07)--------Projection: pruning_dim.d_dkey
 08)----------Filter: pruning_dim.service = Utf8View("log")
 09)------------TableScan: pruning_dim projection=[service, d_dkey], partial_filters=[pruning_dim.service = Utf8View("log")]
@@ -1060,10 +1060,10 @@ logical_plan
 01)Sort: f.f_dkey ASC NULLS LAST
 02)--Projection: f.f_dkey, f.value
 03)----Inner Join: f.f_dkey = d.d_dkey
-04)------SubqueryAlias: f
+04)------Subquery: f
 05)--------Filter: pruning_fact.value != Int64(20)
 06)----------TableScan: pruning_fact projection=[value, f_dkey], partial_filters=[pruning_fact.value != Int64(20)]
-07)------SubqueryAlias: d
+07)------Subquery: d
 08)--------TableScan: pruning_dim projection=[d_dkey]
 physical_plan
 01)SortPreservingMergeExec: [f_dkey@0 ASC NULLS LAST]

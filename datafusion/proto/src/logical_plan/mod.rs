@@ -46,6 +46,8 @@ use datafusion_datasource_json::file_format::{
 #[cfg(feature = "parquet")]
 use datafusion_datasource_parquet::file_format::{ParquetFormat, ParquetFormatFactory};
 use datafusion_expr::dml::InsertOp;
+#[expect(deprecated)]
+use datafusion_expr::logical_plan::SubqueryAlias;
 use datafusion_expr::{
     AggregateUDF, DmlStatement, FetchType, HigherOrderUDF, MaterializedCte,
     MaterializedCtePlan, MaterializedCteScan, Operator, RangePartitioning,
@@ -57,8 +59,8 @@ use datafusion_expr::{
     logical_plan::{
         Aggregate, AsOfJoin, AsOfMatch, CreateCatalog, CreateCatalogSchema,
         CreateExternalTable, CreateView, DdlStatement, Distinct, EmptyRelation,
-        Extension, Filter, Join, Prepare, Projection, Repartition, Sort, SubqueryAlias,
-        TableScan, TableScanBuilder, Values, Window,
+        Extension, Filter, Join, Prepare, Projection, Repartition, Sort, TableScan,
+        TableScanBuilder, Values, Window,
     },
 };
 use datafusion_proto_common::protobuf_common;
@@ -118,9 +120,10 @@ where
 }
 
 macro_rules! dispatch_logical_plan {
-    ($plan:expr, { $($pattern:pat => $body:expr $(,)?)+ }) => {
+    ($plan:expr, { $($(#[$meta:meta])* $pattern:pat => $body:expr $(,)?)+ }) => {
         match $plan {
             $(
+                $(#[$meta])*
                 $pattern => serialize_logical_plan_arm(|| -> Result<LogicalPlanNode> {
                     $body
                 }),
@@ -597,10 +600,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                 match projection.optional_alias.as_ref() {
                     Some(a) => match a {
                         protobuf::projection_node::OptionalAlias::Alias(alias) => {
-                            Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                                Arc::new(new_proj),
-                                alias.clone(),
-                            )?))
+                            LogicalPlanBuilder::from(new_proj)
+                                .alias(alias.clone())?
+                                .build()
                         }
                     },
                     _ => Ok(new_proj),
@@ -2010,14 +2012,27 @@ impl AsLogicalPlan for LogicalPlanNode {
                 })
             }
             LogicalPlan::Subquery(subquery) => {
-                // Serialize the inner subquery plan directly — the
-                // LogicalPlan::Subquery wrapper is reconstructed during
-                // expression deserialization.
-                LogicalPlanNode::try_from_logical_plan(
+                let input = LogicalPlanNode::try_from_logical_plan(
                     &subquery.subquery,
                     extension_codec,
-                )
+                )?;
+                if let Some(alias) = subquery.alias() {
+                    // Reuse the SubqueryAliasNode wire format for backwards compatibility.
+                    Ok(LogicalPlanNode {
+                        logical_plan_type: Some(LogicalPlanType::SubqueryAlias(
+                            Box::new(protobuf::SubqueryAliasNode {
+                                input: Some(Box::new(input)),
+                                alias: Some(protobuf::TableReference::from(
+                                    alias.clone(),
+                                )),
+                            }),
+                        )),
+                    })
+                } else {
+                    Ok(input)
+                }
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
                 let input: LogicalPlanNode = LogicalPlanNode::try_from_logical_plan(
                     input.as_ref(),

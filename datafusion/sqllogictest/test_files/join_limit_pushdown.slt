@@ -148,7 +148,7 @@ logical_plan
 01)Limit: skip=0, fetch=2
 02)--LeftSemi Join: t2.x = __correlated_sq_1.a
 03)----TableScan: t2 projection=[x]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------TableScan: t1 projection=[a]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(x@0, a@0)], fetch=2
@@ -169,7 +169,7 @@ logical_plan
 01)Limit: skip=0, fetch=1
 02)--LeftAnti Join: t2.x = __correlated_sq_1.a
 03)----TableScan: t2 projection=[x]
-04)----SubqueryAlias: __correlated_sq_1
+04)----Subquery: __correlated_sq_1
 05)------TableScan: t1 projection=[a]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(x@0, a@0)], fetch=1

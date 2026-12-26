@@ -173,7 +173,7 @@ JOIN t4 ON g.a2 = t4.k2 AND g.a1 = t4.k1;
 logical_plan
 01)Projection: g.a1, g.a2, t4.v
 02)--Inner Join: g.a2 = t4.k2, g.a1 = t4.k1
-03)----SubqueryAlias: g
+03)----Subquery: g
 04)------Projection: t1.a AS a1, t2.a AS a2
 05)--------Aggregate: groupBy=[[t1.a, t2.a]], aggr=[[]]
 06)----------Cross Join:

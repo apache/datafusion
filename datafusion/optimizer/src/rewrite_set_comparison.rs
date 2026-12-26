@@ -164,11 +164,7 @@ fn exists_subquery(plan: Arc<LogicalPlan>, spans: Spans, filter: Expr) -> Result
     let plan = LogicalPlanBuilder::from(plan).filter(filter)?.build()?;
     let outer_ref_columns = plan.all_out_ref_exprs();
     Ok(Expr::Exists(Exists {
-        subquery: Subquery {
-            subquery: Arc::new(plan),
-            outer_ref_columns,
-            spans,
-        },
+        subquery: Subquery::new(Arc::new(plan), outer_ref_columns).with_spans(spans),
         negated: false,
     }))
 }
@@ -218,11 +214,7 @@ mod tests {
         let subquery_plan = LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
             .project(vec![col("sq.a")])?
             .build()?;
-        let subquery = Subquery {
-            subquery: Arc::new(subquery_plan),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        };
+        let subquery = Subquery::new(Arc::new(subquery_plan), vec![]);
         let predicate = Expr::SetComparison(SetComparison::new(
             Box::new(col("a")),
             subquery,

@@ -72,7 +72,7 @@ logical_plan
 02)--Filter: NOT __correlated_sq_1.mark IS NULL
 03)----LeftMark Join: outer_table.id = __correlated_sq_1.id null_aware
 04)------TableScan: outer_table projection=[id, value]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)FilterExec: NOT mark@2 IS NULL, projection=[id@0, value@1]
@@ -102,7 +102,7 @@ logical_plan
 03)----Projection: outer_table.value, __correlated_sq_1.mark
 04)------LeftMark Join: outer_table.id = __correlated_sq_1.id null_aware
 05)--------TableScan: outer_table projection=[id, value]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: inner_table_no_null projection=[id]
 physical_plan
 01)FilterExec: NOT mark@1 IS NULL, projection=[value@0]
@@ -211,7 +211,7 @@ logical_plan
 03)----Projection: outer_table.value, __correlated_sq_1.mark
 04)------LeftMark Join: outer_table.id = __correlated_sq_1.id
 05)--------TableScan: outer_table projection=[id, value]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)FilterExec: mark@1 OR value@0 = e, projection=[value@0]
@@ -250,7 +250,7 @@ logical_plan
 03)----Projection: outer_table.value, __correlated_sq_1.mark
 04)------LeftMark Join: outer_table.id = __correlated_sq_1.id
 05)--------TableScan: outer_table projection=[id, value]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)FilterExec: NOT mark@1 OR value@0 = b, projection=[value@0]
@@ -290,9 +290,9 @@ logical_plan
 04)------LeftMark Join:  Filter: outer_table.id = __correlated_sq_2.id IS NULL
 05)--------LeftMark Join:  Filter: outer_table.id = __correlated_sq_1.id IS TRUE
 06)----------TableScan: outer_table projection=[id, value]
-07)----------SubqueryAlias: __correlated_sq_1
+07)----------Subquery: __correlated_sq_1
 08)------------TableScan: inner_table_with_null projection=[id]
-09)--------SubqueryAlias: __correlated_sq_2
+09)--------Subquery: __correlated_sq_2
 10)----------TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)FilterExec: mark@1 IS NOT DISTINCT FROM true OR mark@2 IS NOT DISTINCT FROM true AND mark@1 IS DISTINCT FROM true AND NULL IS NULL, projection=[value@0]
@@ -325,9 +325,9 @@ logical_plan
 04)------LeftMark Join:  Filter: outer_table.id = __correlated_sq_2.id IS NULL
 05)--------LeftMark Join:  Filter: outer_table.id = __correlated_sq_1.id IS TRUE
 06)----------TableScan: outer_table projection=[id, value]
-07)----------SubqueryAlias: __correlated_sq_1
+07)----------Subquery: __correlated_sq_1
 08)------------TableScan: inner_table_no_null projection=[id]
-09)--------SubqueryAlias: __correlated_sq_2
+09)--------Subquery: __correlated_sq_2
 10)----------TableScan: inner_table_no_null projection=[id]
 physical_plan
 01)FilterExec: (mark@1 IS NOT DISTINCT FROM true OR mark@2 IS NOT DISTINCT FROM true AND mark@1 IS DISTINCT FROM true AND NULL) IS NOT DISTINCT FROM true, projection=[value@0]
@@ -368,7 +368,7 @@ logical_plan
 03)----Projection: outer_table.value, __correlated_sq_1.mark
 04)------LeftMark Join: outer_table.id = __correlated_sq_1.id null_aware
 05)--------TableScan: outer_table projection=[id, value]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)FilterExec: mark@1 IS NULL, projection=[value@0]
@@ -404,7 +404,7 @@ logical_plan
 02)--Filter: NOT __correlated_sq_1.mark IS NULL
 03)----LeftMark Join: outer_table.id = __correlated_sq_1.id null_aware
 04)------TableScan: outer_table projection=[id, value]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------TableScan: inner_table_with_null projection=[id]
 physical_plan
 01)FilterExec: NOT mark@2 IS NULL, projection=[id@0, value@1]
@@ -450,7 +450,7 @@ logical_plan
 03)----Projection: outer_table.value, __correlated_sq_1.mark
 04)------LeftMark Join:  Filter: outer_table.id < __correlated_sq_1.id
 05)--------TableScan: outer_table projection=[id, value]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: inner_table_no_null projection=[id]
 physical_plan
 01)FilterExec: mark@1 IS NOT DISTINCT FROM true, projection=[value@0]
@@ -516,7 +516,7 @@ logical_plan
 03)----Projection: outer_pushdown_table.value, __correlated_sq_1.mark
 04)------LeftMark Join: outer_pushdown_table.id = __correlated_sq_1.id, outer_pushdown_table.grp = __correlated_sq_1.grp null_aware
 05)--------TableScan: outer_pushdown_table projection=[id, grp, value]
-06)--------SubqueryAlias: __correlated_sq_1
+06)--------Subquery: __correlated_sq_1
 07)----------TableScan: inner_pushdown_table projection=[id, grp]
 physical_plan
 01)FilterExec: NOT mark@1 OR value@0 = zzz, projection=[value@0]
@@ -752,10 +752,10 @@ logical_plan
 01)Projection: o.id
 02)--Filter: o.z > Int32(35) OR __correlated_sq_1.mark
 03)----LeftMark Join: o.id = __correlated_sq_1.id Filter: __correlated_sq_1.z < o.z
-04)------SubqueryAlias: o
+04)------Subquery: o
 05)--------TableScan: nam_res_outer projection=[id, z]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: i
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: i
 08)----------TableScan: nam_res_inner projection=[id, z]
 physical_plan
 01)FilterExec: z@1 > 35 OR mark@2, projection=[id@0]
@@ -774,10 +774,10 @@ logical_plan
 01)Projection: o.id
 02)--Filter: o.z > Int32(35) OR NOT __correlated_sq_1.mark
 03)----LeftMark Join: o.id = __correlated_sq_1.id Filter: __correlated_sq_1.z < o.z null_aware
-04)------SubqueryAlias: o
+04)------Subquery: o
 05)--------TableScan: nam_res_outer projection=[id, z]
-06)------SubqueryAlias: __correlated_sq_1
-07)--------SubqueryAlias: i
+06)------Subquery: __correlated_sq_1
+07)--------Subquery: i
 08)----------TableScan: nam_res_inner projection=[id, z]
 physical_plan
 01)FilterExec: z@1 > 35 OR NOT mark@2, projection=[id@0]
@@ -924,8 +924,8 @@ logical_plan
 02)--Filter: __correlated_sq_1.mark OR nam_guard_outer.z > Int32(25)
 03)----LeftMark Join: nam_guard_outer.id = __correlated_sq_1.id
 04)------TableScan: nam_guard_outer projection=[id, z]
-05)------SubqueryAlias: __correlated_sq_1
-06)--------SubqueryAlias: i
+05)------Subquery: __correlated_sq_1
+06)--------Subquery: i
 07)----------TableScan: nam_guard_inner projection=[id]
 physical_plan
 01)FilterExec: mark@2 OR z@1 > 25, projection=[id@0]
@@ -950,11 +950,11 @@ logical_plan
 04)------LeftMark Join:  Filter: __correlated_sq_2.z > nam_guard_outer.z
 05)--------LeftMark Join: nam_guard_outer.id = __correlated_sq_1.id
 06)----------TableScan: nam_guard_outer projection=[id, z]
-07)----------SubqueryAlias: __correlated_sq_1
-08)------------SubqueryAlias: i
+07)----------Subquery: __correlated_sq_1
+08)------------Subquery: i
 09)--------------TableScan: nam_guard_inner projection=[id]
-10)--------SubqueryAlias: __correlated_sq_2
-11)----------SubqueryAlias: i
+10)--------Subquery: __correlated_sq_2
+11)----------Subquery: i
 12)------------TableScan: nam_guard_inner projection=[z]
 physical_plan
 01)FilterExec: mark@1 OR NOT mark@2, projection=[id@0]
@@ -977,9 +977,9 @@ logical_plan
 02)--Filter: __correlated_sq_1.mark OR nam_guard_outer.z > Int32(25)
 03)----LeftMark Join:
 04)------TableScan: nam_guard_outer projection=[id, z]
-05)------SubqueryAlias: __correlated_sq_1
+05)------Subquery: __correlated_sq_1
 06)--------Projection: CAST(i.id AS Int64)
-07)----------SubqueryAlias: i
+07)----------Subquery: i
 08)------------Filter: nam_guard_inner.id = Int32(3)
 09)--------------TableScan: nam_guard_inner projection=[id]
 physical_plan
@@ -1033,7 +1033,7 @@ logical_plan
 04)------LeftMark Join: __correlated_sq_1_value = __correlated_sq_1.id null_aware
 05)--------Projection: nmnull_o.x, Int32(NULL) AS __correlated_sq_1_value
 06)----------TableScan: nmnull_o projection=[x]
-07)--------SubqueryAlias: __correlated_sq_1
+07)--------Subquery: __correlated_sq_1
 08)----------TableScan: nmnull_i projection=[id]
 
 statement ok

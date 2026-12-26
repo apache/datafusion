@@ -56,9 +56,9 @@ FROM existence_left l RIGHT SEMI JOIN existence_right r ON l.threshold > r.k
 ----
 logical_plan
 01)RightSemi Join:  Filter: l.threshold > r.k
-02)--SubqueryAlias: l
+02)--Subquery: l
 03)----TableScan: existence_left projection=[threshold]
-04)--SubqueryAlias: r
+04)--Subquery: r
 05)----TableScan: existence_right projection=[payload, k, label]
 physical_plan
 01)NestedLoopJoinExec: join_type=RightSemi, filter=threshold@0 > k@1
@@ -71,9 +71,9 @@ FROM existence_left l RIGHT ANTI JOIN existence_right r ON l.threshold > r.k
 ----
 logical_plan
 01)RightAnti Join:  Filter: l.threshold > r.k
-02)--SubqueryAlias: l
+02)--Subquery: l
 03)----TableScan: existence_left projection=[threshold]
-04)--SubqueryAlias: r
+04)--Subquery: r
 05)----TableScan: existence_right projection=[payload, k, label]
 physical_plan
 01)NestedLoopJoinExec: join_type=RightAnti, filter=threshold@0 > k@1

@@ -8,9 +8,11 @@ use crate::logical_plan::consumer::expr::{
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{JoinType, NullEquality, not_impl_err, substrait_err};
+#[expect(deprecated)]
+use datafusion::logical_expr::SubqueryAlias;
 use datafusion::logical_expr::{
     Aggregate, Cast, Distinct, Expr, Limit, LogicalPlan, LogicalPlanBuilder, Projection,
-    Sort, SubqueryAlias, Union, requalify_sides_if_needed,
+    Sort, Union, requalify_sides_if_needed,
 };
 use std::sync::Arc;
 use substrait::proto::SetRel;
@@ -148,8 +150,10 @@ fn columns_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
         LogicalPlan::Limit(Limit { input, .. })
         | LogicalPlan::Sort(Sort { input, .. })
-        | LogicalPlan::Distinct(Distinct::All(input))
-        | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => Some(input),
+        | LogicalPlan::Distinct(Distinct::All(input)) => Some(input),
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() => Some(&sq.subquery),
+        #[expect(deprecated)]
+        LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => Some(input),
         LogicalPlan::Aggregate(aggregate) if removes_duplicates(aggregate) => {
             Some(&aggregate.input)
         }

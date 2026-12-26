@@ -559,8 +559,8 @@ explain with A as (
 logical_plan
 01)Projection: array_length(array_agg(DISTINCT a.foo)), sum(DISTINCT Int64(1))
 02)--Aggregate: groupBy=[[a.id]], aggr=[[array_agg(DISTINCT a.foo), sum(DISTINCT Int64(1))]]
-03)----SubqueryAlias: a
-04)------SubqueryAlias: a
+03)----Subquery: a
+04)------Subquery: a
 05)--------Union
 06)----------Projection: Int64(1) AS id, Int64(2) AS foo
 07)------------EmptyRelation: rows=1

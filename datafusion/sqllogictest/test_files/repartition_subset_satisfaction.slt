@@ -340,17 +340,17 @@ logical_plan
 01)Sort: a.env ASC NULLS LAST, a.time_bin ASC NULLS LAST
 02)--Projection: a.env, a.time_bin, avg(a.max_bin_value) AS avg_max_value
 03)----Aggregate: groupBy=[[a.env, a.time_bin]], aggr=[[avg(a.max_bin_value)]]
-04)------SubqueryAlias: a
+04)------Subquery: a
 05)--------Projection: date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 30000000000 }"),j.timestamp) AS time_bin, j.env, max(j.value) AS max_bin_value
 06)----------Aggregate: groupBy=[[j.f_dkey, date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 30000000000 }"), j.timestamp), j.env]], aggr=[[max(j.value)]]
-07)------------SubqueryAlias: j
+07)------------Subquery: j
 08)--------------Projection: f.f_dkey, d.env, f.timestamp, f.value
 09)----------------Inner Join: d.d_dkey = f.f_dkey
-10)------------------SubqueryAlias: d
+10)------------------Subquery: d
 11)--------------------Projection: dimension_table.env, dimension_table.d_dkey
 12)----------------------Filter: dimension_table.service = Utf8View("log")
 13)------------------------TableScan: dimension_table projection=[env, service, d_dkey], partial_filters=[dimension_table.service = Utf8View("log")]
-14)------------------SubqueryAlias: f
+14)------------------Subquery: f
 15)--------------------TableScan: fact_table_ordered projection=[timestamp, value, f_dkey]
 physical_plan
 01)SortPreservingMergeExec: [env@0 ASC NULLS LAST, time_bin@1 ASC NULLS LAST]
@@ -437,17 +437,17 @@ logical_plan
 01)Sort: a.env ASC NULLS LAST, a.time_bin ASC NULLS LAST
 02)--Projection: a.env, a.time_bin, avg(a.max_bin_value) AS avg_max_value
 03)----Aggregate: groupBy=[[a.env, a.time_bin]], aggr=[[avg(a.max_bin_value)]]
-04)------SubqueryAlias: a
+04)------Subquery: a
 05)--------Projection: date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 30000000000 }"),j.timestamp) AS time_bin, j.env, max(j.value) AS max_bin_value
 06)----------Aggregate: groupBy=[[j.f_dkey, date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 30000000000 }"), j.timestamp), j.env]], aggr=[[max(j.value)]]
-07)------------SubqueryAlias: j
+07)------------Subquery: j
 08)--------------Projection: f.f_dkey, d.env, f.timestamp, f.value
 09)----------------Inner Join: d.d_dkey = f.f_dkey
-10)------------------SubqueryAlias: d
+10)------------------Subquery: d
 11)--------------------Projection: dimension_table.env, dimension_table.d_dkey
 12)----------------------Filter: dimension_table.service = Utf8View("log")
 13)------------------------TableScan: dimension_table projection=[env, service, d_dkey], partial_filters=[dimension_table.service = Utf8View("log")]
-14)------------------SubqueryAlias: f
+14)------------------Subquery: f
 15)--------------------TableScan: fact_table_ordered projection=[timestamp, value, f_dkey]
 physical_plan
 01)SortPreservingMergeExec: [env@0 ASC NULLS LAST, time_bin@1 ASC NULLS LAST]

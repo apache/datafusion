@@ -342,7 +342,7 @@ ORDER BY a1;
 ----
 logical_plan
 01)Sort: s.a1 ASC NULLS LAST
-02)--SubqueryAlias: s
+02)--Subquery: s
 03)----Projection: t1.a AS a1, t1.b AS b1, t2.b AS b2
 04)------Inner Join: t1.a = t2.a Filter: t2.b = t1.b
 05)--------TableScan: t1 projection=[a, b]

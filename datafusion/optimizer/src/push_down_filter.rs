@@ -853,6 +853,22 @@ fn references_any_column(expr: &Expr, names: &HashSet<String>) -> bool {
     found
 }
 
+fn rewrite_filter_for_alias(
+    predicate: Expr,
+    input_schema: &DFSchema,
+    alias_schema: &DFSchema,
+) -> Result<Expr> {
+    let mut replace_map = HashMap::with_capacity(input_schema.fields().len());
+    for (i, (qualifier, field)) in input_schema.iter().enumerate() {
+        let (sub_qualifier, sub_field) = alias_schema.qualified_field(i);
+        replace_map.insert(
+            qualified_name(sub_qualifier, sub_field.name()),
+            Expr::Column(Column::new(qualifier.cloned(), field.name())),
+        );
+    }
+    replace_cols_by_name(predicate, &replace_map)
+}
+
 impl OptimizerRule for PushDownFilter {
     fn name(&self) -> &str {
         "push_down_filter"
@@ -988,21 +1004,26 @@ impl OptimizerRule for PushDownFilter {
                 sort.input = Arc::new(LogicalPlan::Filter(filter));
                 Ok(Transformed::yes(LogicalPlan::Sort(sort)))
             }
-            LogicalPlan::SubqueryAlias(mut subquery_alias) => {
-                let mut replace_map =
-                    HashMap::with_capacity(subquery_alias.input.schema().fields().len());
-                for (i, (qualifier, field)) in
-                    subquery_alias.input.schema().iter().enumerate()
-                {
-                    let (sub_qualifier, sub_field) =
-                        subquery_alias.schema.qualified_field(i);
-                    replace_map.insert(
-                        qualified_name(sub_qualifier, sub_field.name()),
-                        Expr::Column(Column::new(qualifier.cloned(), field.name())),
-                    );
+            LogicalPlan::Subquery(mut subquery) if !subquery.is_correlated() => {
+                if subquery.alias().is_some() {
+                    filter.predicate = rewrite_filter_for_alias(
+                        filter.predicate,
+                        subquery.subquery.schema(),
+                        subquery.schema(),
+                    )?;
                 }
 
-                filter.predicate = replace_cols_by_name(filter.predicate, &replace_map)?;
+                filter.input = std::mem::take(&mut subquery.subquery);
+                subquery.subquery = Arc::new(LogicalPlan::Filter(filter));
+                Ok(Transformed::yes(LogicalPlan::Subquery(subquery)))
+            }
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(mut subquery_alias) => {
+                filter.predicate = rewrite_filter_for_alias(
+                    filter.predicate,
+                    subquery_alias.input.schema(),
+                    &subquery_alias.schema,
+                )?;
                 filter.input = subquery_alias.input;
                 subquery_alias.input = Arc::new(LogicalPlan::Filter(filter));
                 Ok(Transformed::yes(LogicalPlan::SubqueryAlias(subquery_alias)))
@@ -1849,7 +1870,7 @@ mod tests {
     use arrow::datatypes::{Field, Metadata, Schema, SchemaRef};
     use async_trait::async_trait;
 
-    use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue, Spans};
+    use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
     use datafusion_expr::expr::{ScalarFunction, SetComparison, SetQuantifier};
     use datafusion_expr::logical_plan::table_scan;
     use datafusion_expr::{
@@ -2529,11 +2550,7 @@ mod tests {
         let outer_ref_columns = subquery.all_out_ref_exprs();
         let set_comparison = Expr::SetComparison(SetComparison::new(
             Box::new(col("test.a")),
-            Subquery {
-                subquery: Arc::new(subquery),
-                outer_ref_columns,
-                spans: Spans::new(),
-            },
+            Subquery::new(Arc::new(subquery), outer_ref_columns),
             Operator::Gt,
             SetQuantifier::Any,
         ));
@@ -2778,12 +2795,12 @@ mod tests {
         // filter appears below Union
         assert_optimized_plan_equal!(
             plan,
-            @r"
+            @"
         Union
-          SubqueryAlias: test2
+          Subquery: test2
             Projection: test.a AS b
               TableScan: test, full_filters=[test.a = Int64(1)]
-          SubqueryAlias: test2
+          Subquery: test2
             Projection: test.a AS b
               TableScan: test, full_filters=[test.a = Int64(1)]
         "
@@ -4122,12 +4139,12 @@ mod tests {
             .build()?;
 
         assert_snapshot!(plan,
-        @r"
+        @"
         Projection: b.a
           Filter: b.a = Int64(1)
-            SubqueryAlias: b
+            Subquery: b
               Projection: b.a
-                SubqueryAlias: b
+                Subquery: b
                   Projection: Int64(0) AS a
                     EmptyRelation: rows=1
         ",
@@ -4136,11 +4153,11 @@ mod tests {
         // still there.
         assert_optimized_plan_equal!(
             plan,
-            @r"
+            @"
         Projection: b.a
-          SubqueryAlias: b
+          Subquery: b
             Projection: b.a
-              SubqueryAlias: b
+              Subquery: b
                 Projection: Int64(0) AS a
                   Filter: Int64(0) = Int64(1)
                     EmptyRelation: rows=1
@@ -4688,10 +4705,10 @@ mod tests {
             .build()?;
 
         assert_snapshot!(plan,
-        @r"
+        @"
         Projection: t.a, t.r
           Filter: t.a > Int32(5) AND t.r > Float64(0.5)
-            SubqueryAlias: t
+            Subquery: t
               Projection: test1.a, sum(test1.b), TestScalarUDF() + Int32(1) AS r
                 Aggregate: groupBy=[[test1.a]], aggr=[[sum(test1.b)]]
                   TableScan: test1
@@ -4699,9 +4716,9 @@ mod tests {
         );
         assert_optimized_plan_equal!(
             plan,
-            @r"
+            @"
         Projection: t.a, t.r
-          SubqueryAlias: t
+          Subquery: t
             Filter: r > Float64(0.5)
               Projection: test1.a, sum(test1.b), TestScalarUDF() + Int32(1) AS r
                 Aggregate: groupBy=[[test1.a]], aggr=[[sum(test1.b)]]
@@ -4766,10 +4783,10 @@ mod tests {
             .build()?;
 
         assert_snapshot!(plan,
-        @r"
+        @"
         Projection: t.a, t.r
           Filter: t.r > Float64(0.8)
-            SubqueryAlias: t
+            Subquery: t
               Projection: test1.a AS a, TestScalarUDF() AS r
                 Inner Join: test1.a = test2.a
                   TableScan: test1
@@ -4778,9 +4795,9 @@ mod tests {
         );
         assert_optimized_plan_equal!(
             plan,
-            @r"
+            @"
         Projection: t.a, t.r
-          SubqueryAlias: t
+          Subquery: t
             Filter: r > Float64(0.8)
               Projection: test1.a AS a, TestScalarUDF() AS r
                 Inner Join: test1.a = test2.a
@@ -5501,5 +5518,29 @@ mod tests {
             TableScan: test
         "
         )
+    }
+
+    #[test]
+    fn filter_not_pushed_down_through_correlated_subquery() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let outer_ref = out_ref_col(DataType::UInt32, "outer_tbl.a");
+        let correlated_inner = LogicalPlanBuilder::from(table_scan)
+            .filter(col("test.a").eq(outer_ref.clone()))?
+            .build()?;
+        let correlated = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+            Arc::new(correlated_inner),
+            vec![outer_ref],
+            "sub",
+        )?);
+        let plan = LogicalPlanBuilder::from(correlated)
+            .filter(col("sub.b").gt(lit(10i64)))?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized =
+            optimizer.optimize(plan.clone(), &OptimizerContext::new(), |_, _| {})?;
+        // Filter stays above the correlated Subquery
+        assert!(matches!(optimized, LogicalPlan::Filter(_)));
+        Ok(())
     }
 }

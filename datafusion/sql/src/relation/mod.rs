@@ -8,14 +8,14 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
-    DFSchema, Diagnostic, Result, Span, Spans, TableReference, not_impl_err, plan_err,
+    DFSchema, Diagnostic, Result, Span, TableReference, not_impl_err, plan_err,
 };
-use datafusion_expr::builder::subquery_alias;
+#[expect(deprecated)]
+use datafusion_expr::SubqueryAlias;
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlannerContext, RelationPlanning,
 };
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, expr::Unnest};
-use datafusion_expr::{Subquery, SubqueryAlias};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery, expr::Unnest};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
 
 mod join;
@@ -342,21 +342,31 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         match plan {
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
-                subquery_alias(
-                    LogicalPlan::Subquery(Subquery {
-                        subquery: input,
-                        outer_ref_columns,
-                        spans: Spans::new(),
-                    }),
+                Ok(LogicalPlan::Subquery(Subquery::try_new_with_alias(
+                    input,
+                    outer_ref_columns,
                     alias,
-                )
+                )?))
             }
-            plan => Ok(LogicalPlan::Subquery(Subquery {
-                subquery: Arc::new(plan),
+            LogicalPlan::Subquery(subquery)
+                if !subquery.is_correlated() && subquery.alias().is_some() =>
+            {
+                let alias = subquery.alias().cloned().unwrap();
+                Ok(LogicalPlan::Subquery(
+                    Subquery::try_new_with_alias(
+                        subquery.subquery,
+                        outer_ref_columns,
+                        alias,
+                    )?
+                    .with_spans(subquery.spans),
+                ))
+            }
+            plan => Ok(LogicalPlan::Subquery(Subquery::new(
+                Arc::new(plan),
                 outer_ref_columns,
-                spans: Spans::new(),
-            })),
+            ))),
         }
     }
 }

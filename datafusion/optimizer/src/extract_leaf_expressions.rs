@@ -1415,19 +1415,32 @@ fn try_push_into_inputs(
 
     // Unnest may output a column with the same name but different value/type
     // than its input column. Name-based routing cannot distinguish those.
-    if matches!(node, LogicalPlan::Unnest(_)) {
+    // Correlated subqueries are scope boundaries.
+    if matches!(node, LogicalPlan::Unnest(_))
+        || matches!(node, LogicalPlan::Subquery(sq) if sq.is_correlated())
+    {
         return Ok(None);
     }
 
-    // SubqueryAlias remaps qualifiers between input and output.
+    // SubqueryAlias and aliased Subquery remap qualifiers between input and output.
     // Rewrite pairs/columns from alias-space to input-space before routing.
-    let remapped = if let LogicalPlan::SubqueryAlias(sa) = node {
-        remap_pairs_and_columns(pairs, columns_needed, &sa.schema, sa.input.schema())?
-    } else {
-        ExtractionTarget {
+    #[expect(deprecated)]
+    let remapped = match node {
+        LogicalPlan::SubqueryAlias(sa) => {
+            remap_pairs_and_columns(pairs, columns_needed, &sa.schema, sa.input.schema())?
+        }
+        LogicalPlan::Subquery(sq) if !sq.is_correlated() && sq.alias().is_some() => {
+            remap_pairs_and_columns(
+                pairs,
+                columns_needed,
+                sq.schema(),
+                sq.subquery.schema(),
+            )?
+        }
+        _ => ExtractionTarget {
             pairs: pairs.to_vec(),
             columns: columns_needed.clone(),
-        }
+        },
     };
     let pairs = &remapped.pairs[..];
     let columns_needed = &remapped.columns;
@@ -3129,7 +3142,7 @@ mod tests {
         assert_stages!(plan, @r#"
         ## Original Plan
         Projection: sub.id, leaf_udf(sub.user, Utf8("name"))
-          SubqueryAlias: sub
+          Subquery: sub
             Projection: test.id * UInt32(10) AS id, test.user
               Filter: test.id > UInt32(0)
                 TableScan: test projection=[id, user]
@@ -3139,7 +3152,7 @@ mod tests {
 
         ## After Pushdown
         Projection: sub.id, __datafusion_extracted_1 AS leaf_udf(sub.user,Utf8("name"))
-          SubqueryAlias: sub
+          Subquery: sub
             Projection: test.id * UInt32(10) AS id, test.user, __datafusion_extracted_1
               Filter: test.id > UInt32(0)
                 Projection: leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_1, test.id, test.user
@@ -3147,7 +3160,7 @@ mod tests {
 
         ## Optimized
         Projection: sub.id, __datafusion_extracted_1 AS leaf_udf(sub.user,Utf8("name"))
-          SubqueryAlias: sub
+          Subquery: sub
             Projection: test.id * UInt32(10) AS id, __datafusion_extracted_1
               Filter: test.id > UInt32(0)
                 Projection: leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_1, test.id
@@ -3171,7 +3184,7 @@ mod tests {
         assert_stages!(plan, @r#"
         ## Original Plan
         Projection: leaf_udf(sub.user, Utf8("name"))
-          SubqueryAlias: sub
+          Subquery: sub
             TableScan: test projection=[user]
 
         ## After Extraction
@@ -3179,13 +3192,13 @@ mod tests {
 
         ## After Pushdown
         Projection: __datafusion_extracted_1 AS leaf_udf(sub.user,Utf8("name"))
-          SubqueryAlias: sub
+          Subquery: sub
             Projection: leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_1, test.user
               TableScan: test projection=[user]
 
         ## Optimized
         Projection: __datafusion_extracted_1 AS leaf_udf(sub.user,Utf8("name"))
-          SubqueryAlias: sub
+          Subquery: sub
             Projection: leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_1
               TableScan: test projection=[user]
         "#)
@@ -3205,7 +3218,7 @@ mod tests {
         ## Original Plan
         Projection: leaf_udf(sub.user, Utf8("name"))
           Filter: leaf_udf(sub.user, Utf8("status")) = Utf8("active")
-            SubqueryAlias: sub
+            Subquery: sub
               TableScan: test projection=[user]
 
         ## After Extraction
@@ -3213,21 +3226,21 @@ mod tests {
           Projection: sub.user
             Filter: __datafusion_extracted_1 = Utf8("active")
               Projection: leaf_udf(sub.user, Utf8("status")) AS __datafusion_extracted_1, sub.user
-                SubqueryAlias: sub
+                Subquery: sub
                   TableScan: test projection=[user]
 
         ## After Pushdown
         Projection: __datafusion_extracted_2 AS leaf_udf(sub.user,Utf8("name"))
           Projection: sub.user, __datafusion_extracted_2
             Filter: __datafusion_extracted_1 = Utf8("active")
-              SubqueryAlias: sub
+              Subquery: sub
                 Projection: leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_1, leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_2, test.user
                   TableScan: test projection=[user]
 
         ## Optimized
         Projection: __datafusion_extracted_2 AS leaf_udf(sub.user,Utf8("name"))
           Filter: __datafusion_extracted_1 = Utf8("active")
-            SubqueryAlias: sub
+            Subquery: sub
               Projection: leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_1, leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_2
                 TableScan: test projection=[user]
         "#)
@@ -3246,8 +3259,8 @@ mod tests {
         assert_stages!(plan, @r#"
         ## Original Plan
         Projection: leaf_udf(outer_sub.user, Utf8("name"))
-          SubqueryAlias: outer_sub
-            SubqueryAlias: inner_sub
+          Subquery: outer_sub
+            Subquery: inner_sub
               TableScan: test projection=[user]
 
         ## After Extraction
@@ -3255,15 +3268,15 @@ mod tests {
 
         ## After Pushdown
         Projection: __datafusion_extracted_1 AS leaf_udf(outer_sub.user,Utf8("name"))
-          SubqueryAlias: outer_sub
-            SubqueryAlias: inner_sub
+          Subquery: outer_sub
+            Subquery: inner_sub
               Projection: leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_1, test.user
                 TableScan: test projection=[user]
 
         ## Optimized
         Projection: __datafusion_extracted_1 AS leaf_udf(outer_sub.user,Utf8("name"))
-          SubqueryAlias: outer_sub
-            SubqueryAlias: inner_sub
+          Subquery: outer_sub
+            Subquery: inner_sub
               Projection: leaf_udf(test.user, Utf8("name")) AS __datafusion_extracted_1
                 TableScan: test projection=[user]
         "#)
@@ -3280,7 +3293,7 @@ mod tests {
 
         assert_stages!(plan, @"
         ## Original Plan
-        SubqueryAlias: sub
+        Subquery: sub
           TableScan: test projection=[a, b]
 
         ## After Extraction
@@ -3694,7 +3707,7 @@ mod tests {
         // by a recovery projection, so `optimize_projections` succeeds.
         insta::assert_snapshot!(format!("{optimized}"), @r#"
         Projection: __datafusion_extracted_2 AS leaf_udf(v.user,Utf8("status")), v.user, v.id
-          SubqueryAlias: v
+          Subquery: v
             Projection: test.user, test.id, __datafusion_extracted_2
               Filter: __datafusion_extracted_1 IS NOT NULL
                 Projection: leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_1, test.id, test.user, leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_2
@@ -3766,10 +3779,10 @@ mod tests {
           Aggregate: groupBy=[[__datafusion_extracted_1]], aggr=[[count(Int32(1))]]
             Projection: p.__datafusion_extracted_1 AS __datafusion_extracted_1
               Inner Join: p.id = c.id
-                SubqueryAlias: p
+                Subquery: p
                   Projection: test.id, leaf_udf(test.user, Utf8("a")) AS __datafusion_extracted_1
                     TableScan: test projection=[id, user]
-                SubqueryAlias: c
+                Subquery: c
                   Projection: right.id
                     Filter: __datafusion_extracted_2 IS NOT NULL
                       Projection: right.id, leaf_udf(right.user, Utf8("t")) AS __datafusion_extracted_2

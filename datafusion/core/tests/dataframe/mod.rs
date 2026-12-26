@@ -2175,15 +2175,15 @@ async fn with_column_join_same_columns() -> Result<()> {
 
     assert_snapshot!(
         df_with_column.logical_plan(),
-        @r"
+        @"
     Projection: t1.c1, t2.c1, Boolean(true) AS new_column
       Limit: skip=0, fetch=1
         Sort: t1.c1 ASC NULLS FIRST
           Inner Join: t1.c1 = t2.c1
-            SubqueryAlias: t1
+            Subquery: t1
               Projection: aggregate_test_100.c1
                 TableScan: aggregate_test_100
-            SubqueryAlias: t2
+            Subquery: t2
               Projection: aggregate_test_100.c1
                 TableScan: aggregate_test_100
     "
@@ -2191,13 +2191,13 @@ async fn with_column_join_same_columns() -> Result<()> {
 
     assert_snapshot!(
         df_with_column.clone().into_optimized_plan().unwrap(),
-        @r"
+        @"
     Projection: t1.c1, t2.c1, Boolean(true) AS new_column
       Sort: t1.c1 ASC NULLS FIRST, fetch=1
         Inner Join: t1.c1 = t2.c1
-          SubqueryAlias: t1
+          Subquery: t1
             TableScan: aggregate_test_100 projection=[c1]
-          SubqueryAlias: t2
+          Subquery: t2
             TableScan: aggregate_test_100 projection=[c1]
     "
     );
@@ -2346,15 +2346,15 @@ async fn with_column_renamed_join() -> Result<()> {
 
     assert_snapshot!(
         df_renamed.logical_plan(),
-        @r"
+        @"
     Projection: t1.c1 AS AAA, t1.c2, t1.c3, t2.c1, t2.c2, t2.c3
       Limit: skip=0, fetch=1
         Sort: t1.c1 ASC NULLS FIRST, t1.c2 ASC NULLS FIRST, t1.c3 ASC NULLS FIRST, t2.c1 ASC NULLS FIRST, t2.c2 ASC NULLS FIRST, t2.c3 ASC NULLS FIRST
           Inner Join: t1.c1 = t2.c1
-            SubqueryAlias: t1
+            Subquery: t1
               Projection: aggregate_test_100.c1, aggregate_test_100.c2, aggregate_test_100.c3
                 TableScan: aggregate_test_100
-            SubqueryAlias: t2
+            Subquery: t2
               Projection: aggregate_test_100.c1, aggregate_test_100.c2, aggregate_test_100.c3
                 TableScan: aggregate_test_100
     "
@@ -2362,13 +2362,13 @@ async fn with_column_renamed_join() -> Result<()> {
 
     assert_snapshot!(
         df_renamed.clone().into_optimized_plan().unwrap(),
-        @r"
+        @"
     Projection: t1.c1 AS AAA, t1.c2, t1.c3, t2.c1, t2.c2, t2.c3
       Sort: t1.c1 ASC NULLS FIRST, t1.c2 ASC NULLS FIRST, t1.c3 ASC NULLS FIRST, t2.c1 ASC NULLS FIRST, t2.c2 ASC NULLS FIRST, t2.c3 ASC NULLS FIRST, fetch=1
         Inner Join: t1.c1 = t2.c1
-          SubqueryAlias: t1
+          Subquery: t1
             TableScan: aggregate_test_100 projection=[c1, c2, c3]
-          SubqueryAlias: t2
+          Subquery: t2
             TableScan: aggregate_test_100 projection=[c1, c2, c3]
     "
     );
@@ -3243,13 +3243,13 @@ async fn test_count_wildcard_on_where_in() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
-        @r"
+        @"
     +---------------+----------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                 |
     +---------------+----------------------------------------------------------------------------------------------------------------------+
     | logical_plan  | LeftSemi Join: CAST(t1.a AS Int64) = __correlated_sq_1.count(*)                                                      |
     |               |   TableScan: t1 projection=[a, b]                                                                                    |
-    |               |   SubqueryAlias: __correlated_sq_1                                                                                   |
+    |               |   Subquery: __correlated_sq_1                                                                                        |
     |               |     Projection: count(Int64(1)) AS count(*)                                                                          |
     |               |       Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                              |
     |               |         TableScan: t2 projection=[]                                                                                  |
@@ -3288,13 +3288,13 @@ async fn test_count_wildcard_on_where_in() -> Result<()> {
     // make sure sql plan same with df plan
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
-        @r"
+        @"
     +---------------+----------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                 |
     +---------------+----------------------------------------------------------------------------------------------------------------------+
     | logical_plan  | LeftSemi Join: CAST(t1.a AS Int64) = __correlated_sq_1.count(*)                                                      |
     |               |   TableScan: t1 projection=[a, b]                                                                                    |
-    |               |   SubqueryAlias: __correlated_sq_1                                                                                   |
+    |               |   Subquery: __correlated_sq_1                                                                                        |
     |               |     Aggregate: groupBy=[[]], aggr=[[count(Int64(1)) AS count(*)]]                                                    |
     |               |       TableScan: t2 projection=[]                                                                                    |
     | physical_plan | HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(count(*)@0, CAST(t1.a AS Int64)@2)], projection=[a@0, b@1] |
@@ -3322,13 +3322,13 @@ async fn test_count_wildcard_on_where_exist() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
-        @r"
+        @"
     +---------------+-----------------------------------------------------+
     | plan_type     | plan                                                |
     +---------------+-----------------------------------------------------+
     | logical_plan  | LeftSemi Join:                                      |
     |               |   TableScan: t1 projection=[a, b]                   |
-    |               |   SubqueryAlias: __correlated_sq_1                  |
+    |               |   Subquery: __correlated_sq_1                       |
     |               |     EmptyRelation: rows=1                           |
     | physical_plan | NestedLoopJoinExec: join_type=RightSemi             |
     |               |   PlaceholderRowExec                                |
@@ -3358,13 +3358,13 @@ async fn test_count_wildcard_on_where_exist() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
-        @r"
+        @"
     +---------------+-----------------------------------------------------+
     | plan_type     | plan                                                |
     +---------------+-----------------------------------------------------+
     | logical_plan  | LeftSemi Join:                                      |
     |               |   TableScan: t1 projection=[a, b]                   |
-    |               |   SubqueryAlias: __correlated_sq_1                  |
+    |               |   Subquery: __correlated_sq_1                       |
     |               |     EmptyRelation: rows=1                           |
     | physical_plan | NestedLoopJoinExec: join_type=RightSemi             |
     |               |   PlaceholderRowExec                                |
@@ -3625,7 +3625,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
-        @r"
+        @"
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                     |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
@@ -3634,7 +3634,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                          |
     |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                  |
     |               |         TableScan: t1 projection=[a, b]                                                                                  |
-    |               |         SubqueryAlias: __scalar_sq_1                                                                                     |
+    |               |         Subquery: __scalar_sq_1                                                                                          |
     |               |           Projection: count(Int64(1)) AS count(*), t2.a, Boolean(true) AS __always_true                                  |
     |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1))]]                                                        |
     |               |               TableScan: t2 projection=[a]                                                                               |
@@ -3680,7 +3680,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
-        @r"
+        @"
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                     |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
@@ -3689,7 +3689,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                          |
     |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                  |
     |               |         TableScan: t1 projection=[a, b]                                                                                  |
-    |               |         SubqueryAlias: __scalar_sq_1                                                                                     |
+    |               |         Subquery: __scalar_sq_1                                                                                          |
     |               |           Projection: count(*), t2.a, Boolean(true) AS __always_true                                                     |
     |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1)) AS count(*)]]                                            |
     |               |               TableScan: t2 projection=[a]                                                                               |
@@ -6737,8 +6737,8 @@ async fn test_alias() -> Result<()> {
         .into_unoptimized_plan()
         .display_indent_schema()
         .to_string();
-    assert_snapshot!(plan, @r"
-    SubqueryAlias: table_alias [a:Utf8, b:Int32, one:Int32]
+    assert_snapshot!(plan, @"
+    Subquery: table_alias [a:Utf8, b:Int32, one:Int32]
       Projection: test.a, test.b, Int32(1) AS one [a:Utf8, b:Int32, one:Int32]
         TableScan: test [a:Utf8, b:Int32]
     ");
@@ -6811,8 +6811,8 @@ async fn test_alias_empty() -> Result<()> {
         .into_unoptimized_plan()
         .display_indent_schema()
         .to_string();
-    assert_snapshot!(plan, @r"
-    SubqueryAlias:  [a:Utf8, b:Int32]
+    assert_snapshot!(plan, @"
+    Subquery:  [a:Utf8, b:Int32]
       TableScan: test [a:Utf8, b:Int32]
     ");
 
@@ -6846,9 +6846,9 @@ async fn test_alias_nested() -> Result<()> {
         .into_optimized_plan()?
         .display_indent_schema()
         .to_string();
-    assert_snapshot!(plan, @r"
-    SubqueryAlias: alias2 [a:Utf8, b:Int32, one:Int32]
-      SubqueryAlias: alias1 [a:Utf8, b:Int32, one:Int32]
+    assert_snapshot!(plan, @"
+    Subquery: alias2 [a:Utf8, b:Int32, one:Int32]
+      Subquery: alias1 [a:Utf8, b:Int32, one:Int32]
         Projection: test.a, test.b, Int32(1) AS one [a:Utf8, b:Int32, one:Int32]
           TableScan: test projection=[a, b] [a:Utf8, b:Int32]
     ");

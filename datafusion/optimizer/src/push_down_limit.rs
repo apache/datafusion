@@ -190,6 +190,13 @@ fn rewrite_limit(mut limit: Limit) -> Result<Transformed<LogicalPlan>> {
             proj.input = Arc::new(new_limit);
             Ok(Transformed::yes(LogicalPlan::Projection(proj)))
         }
+        LogicalPlan::Subquery(mut subquery) if !subquery.is_correlated() => {
+            // commute
+            limit.input = std::mem::take(&mut subquery.subquery);
+            subquery.subquery = Arc::new(LogicalPlan::Limit(limit));
+            Ok(Transformed::yes(LogicalPlan::Subquery(subquery)))
+        }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(mut subquery_alias) => {
             // commute
             limit.input = Arc::clone(&subquery_alias.input);
@@ -1325,8 +1332,8 @@ mod test {
 
         assert_optimized_plan_equal!(
             plan,
-            @r"
-        SubqueryAlias: a
+            @"
+        Subquery: a
           Limit: skip=1000, fetch=0
             TableScan: test, fetch=0
         "

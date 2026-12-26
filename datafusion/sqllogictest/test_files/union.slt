@@ -449,7 +449,7 @@ SELECT x.id FROM t1 AS x WHERE x.id = 2
 ----
 logical_plan
 01)Aggregate: groupBy=[[id]], aggr=[[]]
-02)--SubqueryAlias: x
+02)--Subquery: x
 03)----Filter: t1.id IN ([Int32(1), Int32(2)])
 04)------TableScan: t1 projection=[id]
 physical_plan
@@ -678,7 +678,7 @@ logical_plan
 03)----Projection: count(Int64(1)) AS count(*) AS cnt
 04)------Limit: skip=0, fetch=3
 05)--------Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-06)----------SubqueryAlias: a
+06)----------Subquery: a
 07)------------Projection:
 08)--------------Aggregate: groupBy=[[aggregate_test_100.c1]], aggr=[[]]
 09)----------------Projection: aggregate_test_100.c1
@@ -690,7 +690,7 @@ logical_plan
 15)----Projection: lead(b.c1,Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS cnt
 16)------Limit: skip=0, fetch=3
 17)--------WindowAggr: windowExpr=[[lead(b.c1, Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
-18)----------SubqueryAlias: b
+18)----------Subquery: b
 19)------------Projection: Int64(1) AS c1
 20)--------------EmptyRelation: rows=1
 physical_plan
@@ -835,11 +835,11 @@ logical_plan
 01)Union
 02)--Projection: count(Int64(1)) AS count(*) AS count, a.n
 03)----Aggregate: groupBy=[[a.n]], aggr=[[count(Int64(1))]]
-04)------SubqueryAlias: a
+04)------Subquery: a
 05)--------Projection: Int64(5) AS n
 06)----------EmptyRelation: rows=1
 07)--Projection: b.x AS count, b.y AS n
-08)----SubqueryAlias: b
+08)----Subquery: b
 09)------Projection: Int64(1) AS x, max(Int64(10)) AS y
 10)--------Aggregate: groupBy=[[]], aggr=[[max(Int64(10))]]
 11)----------EmptyRelation: rows=1
@@ -1121,7 +1121,7 @@ query TT
 explain SELECT * FROM v1;
 ----
 logical_plan
-01)SubqueryAlias: v1
+01)Subquery: v1
 02)--Union
 03)----Projection: CAST(u1.y AS Int64) AS y
 04)------TableScan: u1 projection=[y]

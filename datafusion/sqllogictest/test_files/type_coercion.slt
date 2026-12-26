@@ -184,12 +184,12 @@ logical_plan
 02)--Union
 03)----Projection: CAST(x.a AS Float64) AS a
 04)------Aggregate: groupBy=[[x.a]], aggr=[[]]
-05)--------SubqueryAlias: x
+05)--------Subquery: x
 06)----------Projection: Int64(1) AS a
 07)------------EmptyRelation: rows=1
 08)----Projection: x.a
 09)------Aggregate: groupBy=[[x.a]], aggr=[[]]
-10)--------SubqueryAlias: x
+10)--------Subquery: x
 11)----------Projection: Float64(1.1) AS a
 12)------------EmptyRelation: rows=1
 
@@ -203,12 +203,12 @@ logical_plan
 01)Union
 02)--Projection: CAST(Float64(0) + x.a AS Float64) AS Float64(0) + x.a
 03)----Aggregate: groupBy=[[CAST(Float64(0) + CAST(x.a AS Float64) AS Int32)]], aggr=[[]]
-04)------SubqueryAlias: x
+04)------Subquery: x
 05)--------Projection: Int64(1) AS a
 06)----------EmptyRelation: rows=1
 07)--Projection: Float64(2.1) + x.a AS Float64(0) + x.a
 08)----Aggregate: groupBy=[[Float64(2.1) + CAST(x.a AS Float64)]], aggr=[[]]
-09)------SubqueryAlias: x
+09)------Subquery: x
 10)--------Projection: Int64(1) AS a
 11)----------EmptyRelation: rows=1
 
@@ -222,12 +222,12 @@ logical_plan
 01)Union
 02)--Projection: CAST(x.a AS Float64) AS a1
 03)----Aggregate: groupBy=[[x.a]], aggr=[[]]
-04)------SubqueryAlias: x
+04)------Subquery: x
 05)--------Projection: Int64(1) AS a
 06)----------EmptyRelation: rows=1
 07)--Projection: x.a AS a1
 08)----Aggregate: groupBy=[[x.a]], aggr=[[]]
-09)------SubqueryAlias: x
+09)------Subquery: x
 10)--------Projection: Float64(1.1) AS a
 11)----------EmptyRelation: rows=1
 

@@ -47,7 +47,7 @@ logical_plan
 08)--------------TableScan: customer projection=[c_custkey, c_name]
 09)--------------TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate]
 10)----------TableScan: lineitem projection=[l_orderkey, l_quantity]
-11)------SubqueryAlias: __correlated_sq_1
+11)------Subquery: __correlated_sq_1
 12)--------Projection: lineitem.l_orderkey
 13)----------Filter: sum(lineitem.l_quantity) > Decimal128(300.00,25,2)
 14)------------Aggregate: groupBy=[[lineitem.l_orderkey]], aggr=[[sum(lineitem.l_quantity)]]

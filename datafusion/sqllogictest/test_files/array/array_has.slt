@@ -493,8 +493,8 @@ select count(*) from test WHERE needle IN ('7f4b18de3cfeb9b4ac78c381ee2ad278', '
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-03)----SubqueryAlias: test
-04)------SubqueryAlias: t
+03)----Subquery: test
+04)------Subquery: t
 05)--------Projection:
 06)----------Filter: substr(CAST(md5(CAST(generate_series().value AS Utf8View)) AS Utf8View), Int64(1), Int64(32)) IN ([Utf8View("7f4b18de3cfeb9b4ac78c381ee2ad278"), Utf8View("a"), Utf8View("b"), Utf8View("c")])
 07)------------TableScan: generate_series() projection=[value]
@@ -520,8 +520,8 @@ select count(*) from test WHERE needle = ANY(['7f4b18de3cfeb9b4ac78c381ee2ad278'
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-03)----SubqueryAlias: test
-04)------SubqueryAlias: t
+03)----Subquery: test
+04)------Subquery: t
 05)--------Projection:
 06)----------Filter: substr(CAST(md5(CAST(generate_series().value AS Utf8View)) AS Utf8View), Int64(1), Int64(32)) IN ([Utf8View("7f4b18de3cfeb9b4ac78c381ee2ad278"), Utf8View("a"), Utf8View("b"), Utf8View("c")])
 07)------------TableScan: generate_series() projection=[value]
@@ -547,8 +547,8 @@ select count(*) from test WHERE array_has(['7f4b18de3cfeb9b4ac78c381ee2ad278', '
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-03)----SubqueryAlias: test
-04)------SubqueryAlias: t
+03)----Subquery: test
+04)------Subquery: t
 05)--------Projection:
 06)----------Filter: substr(CAST(md5(CAST(generate_series().value AS Utf8View)) AS Utf8View), Int64(1), Int64(32)) IN ([Utf8View("7f4b18de3cfeb9b4ac78c381ee2ad278"), Utf8View("a"), Utf8View("b"), Utf8View("c")])
 07)------------TableScan: generate_series() projection=[value]
@@ -574,8 +574,8 @@ select count(*) from test WHERE array_has(arrow_cast(['7f4b18de3cfeb9b4ac78c381e
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-03)----SubqueryAlias: test
-04)------SubqueryAlias: t
+03)----Subquery: test
+04)------Subquery: t
 05)--------Projection:
 06)----------Filter: substr(CAST(md5(CAST(generate_series().value AS Utf8View)) AS Utf8View), Int64(1), Int64(32)) IN ([Utf8View("7f4b18de3cfeb9b4ac78c381ee2ad278"), Utf8View("a"), Utf8View("b"), Utf8View("c")])
 07)------------TableScan: generate_series() projection=[value]
@@ -601,8 +601,8 @@ select count(*) from test WHERE array_has(arrow_cast(['7f4b18de3cfeb9b4ac78c381e
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-03)----SubqueryAlias: test
-04)------SubqueryAlias: t
+03)----Subquery: test
+04)------Subquery: t
 05)--------Projection:
 06)----------Filter: substr(CAST(md5(CAST(generate_series().value AS Utf8View)) AS Utf8View), Int64(1), Int64(32)) IN ([Utf8View("7f4b18de3cfeb9b4ac78c381ee2ad278"), Utf8View("a"), Utf8View("b"), Utf8View("c")])
 07)------------TableScan: generate_series() projection=[value]
@@ -629,8 +629,8 @@ select count(*) from test WHERE array_has([needle], needle);
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
-03)----SubqueryAlias: test
-04)------SubqueryAlias: t
+03)----Subquery: test
+04)------Subquery: t
 05)--------Projection:
 06)----------Filter: substr(CAST(md5(CAST(generate_series().value AS Utf8View)) AS Utf8View), Int64(1), Int64(32)) IS NOT NULL
 07)------------TableScan: generate_series() projection=[value]

@@ -971,11 +971,9 @@ pub fn cast_subquery_columns(
             )?)
         }
     };
-    Ok(Subquery {
-        subquery: Arc::new(new_plan),
-        outer_ref_columns: subquery.outer_ref_columns,
-        spans: Spans::new(),
-    })
+    subquery
+        .try_with_plan(Arc::new(new_plan))
+        .map(|sq| sq.with_spans(Spans::new()))
 }
 
 #[cfg(test)]

@@ -263,7 +263,7 @@ pub use datafusion_common::{JoinConstraint, JoinType};
 ///
 /// [`TreeNodeRewriter`]: datafusion_common::tree_node::TreeNodeRewriter
 /// [plan walking example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/query_planning/plan_walk.rs
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+#[derive(Debug, Clone, PartialEq, PartialOrd, Hash)]
 pub enum LogicalPlan {
     /// Evaluates an arbitrary list of expressions (essentially a
     /// SELECT with an expression list) on its input.
@@ -315,6 +315,8 @@ pub enum LogicalPlan {
     /// implement SQL subqueries
     Subquery(Subquery),
     /// Aliased relation provides, or changes, the name of a relation.
+    #[deprecated(since = "57.0.0", note = "Use `LogicalPlan::Subquery` instead.")]
+    #[expect(deprecated)]
     SubqueryAlias(SubqueryAlias),
     /// Skip some number of rows, and then fetch some number of rows.
     Limit(Limit),
@@ -360,6 +362,10 @@ pub enum LogicalPlan {
     /// [`MaterializedCtePlan`].
     MaterializedCte(MaterializedCtePlan),
 }
+
+// Manual `Eq` impl avoids `#[derive(Eq)]` referencing the deprecated
+// `SubqueryAlias` payload outside `#[expect(deprecated)]`.
+impl Eq for LogicalPlan {}
 
 impl Default for LogicalPlan {
     fn default() -> Self {
@@ -410,7 +416,8 @@ impl LogicalPlan {
             LogicalPlan::Repartition(Repartition { input, .. }) => input.schema(),
             LogicalPlan::Limit(Limit { input, .. }) => input.schema(),
             LogicalPlan::Statement(statement) => statement.schema(),
-            LogicalPlan::Subquery(Subquery { subquery, .. }) => subquery.schema(),
+            LogicalPlan::Subquery(subquery) => subquery.schema(),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { schema, .. }) => schema,
             LogicalPlan::Explain(explain) => &explain.schema,
             LogicalPlan::Analyze(analyze) => &analyze.schema,
@@ -529,6 +536,7 @@ impl LogicalPlan {
             }
             LogicalPlan::Limit(Limit { input, .. }) => vec![input],
             LogicalPlan::Subquery(Subquery { subquery, .. }) => vec![subquery],
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => vec![input],
             LogicalPlan::Extension(extension) => extension.node.inputs(),
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
@@ -659,6 +667,7 @@ impl LogicalPlan {
             LogicalPlan::TableScan(table) => Ok(Some(Expr::Column(Column::from(
                 table.projected_schema.qualified_field(0),
             )))),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(subquery_alias) => {
                 let expr_opt = subquery_alias.input.head_output_expr()?;
                 expr_opt
@@ -676,6 +685,22 @@ impl LogicalPlan {
             }
             LogicalPlan::Extension(_)
             | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => Ok(None),
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+                match subquery.alias() {
+                    Some(alias) => {
+                        let expr_opt = subquery.subquery.head_output_expr()?;
+                        expr_opt
+                            .map(|expr| {
+                                Ok(Expr::Column(create_col_from_scalar_expr(
+                                    &expr,
+                                    alias.to_string(),
+                                )?))
+                            })
+                            .map_or(Ok(None), |v| v.map(Some))
+                    }
+                    None => Ok(None),
+                }
+            }
             LogicalPlan::Subquery(_) => Ok(None),
             LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Statement(_)
@@ -800,7 +825,10 @@ impl LogicalPlan {
                 },
                 join_constraint,
             )?)),
-            LogicalPlan::Subquery(_) => Ok(self),
+            LogicalPlan::Subquery(subquery) => {
+                subquery.recompute_schema().map(LogicalPlan::Subquery)
+            }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias {
                 input,
                 alias,
@@ -1148,20 +1176,12 @@ impl LogicalPlan {
                     *join_constraint,
                 )?))
             }
-            LogicalPlan::Subquery(Subquery {
-                outer_ref_columns,
-                spans,
-                ..
-            }) => {
+            LogicalPlan::Subquery(subquery) => {
                 self.assert_no_expressions(expr)?;
-                let input = self.only_input(inputs)?;
-                let subquery = LogicalPlanBuilder::from(input).build()?;
-                Ok(LogicalPlan::Subquery(Subquery {
-                    subquery: Arc::new(subquery),
-                    outer_ref_columns: outer_ref_columns.clone(),
-                    spans: spans.clone(),
-                }))
+                let input = Arc::new(self.only_input(inputs)?);
+                subquery.try_with_plan(input).map(LogicalPlan::Subquery)
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
                 self.assert_no_expressions(expr)?;
                 let input = self.only_input(inputs)?;
@@ -1600,7 +1620,11 @@ impl LogicalPlan {
                 produce_one_row, ..
             }) => Some(usize::from(*produce_one_row)),
             LogicalPlan::RecursiveQuery(_) => None,
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+                subquery.subquery.max_rows()
+            }
             LogicalPlan::Subquery(_) => None,
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => input.max_rows(),
             LogicalPlan::Limit(limit) => match limit.get_fetch_type() {
                 Ok(FetchType::Literal(s)) => s,
@@ -1633,8 +1657,9 @@ impl LogicalPlan {
         match self {
             LogicalPlan::Projection(Projection { input, .. })
             | LogicalPlan::Window(Window { input, .. })
-            | LogicalPlan::Repartition(Repartition { input, .. })
-            | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => input.min_rows(),
+            | LogicalPlan::Repartition(Repartition { input, .. }) => input.min_rows(),
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => input.min_rows(),
             LogicalPlan::Filter(_) => 0,
             LogicalPlan::Aggregate(Aggregate { group_expr, .. }) => {
                 // An ungrouped aggregate always produces one row, even for an
@@ -1725,6 +1750,7 @@ impl LogicalPlan {
             LogicalPlan::Union(_) => Ok(None),
             LogicalPlan::EmptyRelation(_) => Ok(None),
             LogicalPlan::Subquery(_) => Ok(None),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(_) => Ok(None),
             LogicalPlan::Statement(_) => Ok(None),
             LogicalPlan::Values(_) => Ok(None),
@@ -1765,6 +1791,7 @@ impl LogicalPlan {
             LogicalPlan::Union(_) => Ok(None),
             LogicalPlan::EmptyRelation(_) => Ok(None),
             LogicalPlan::Subquery(_) => Ok(None),
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(_) => Ok(None),
             LogicalPlan::Statement(_) => Ok(None),
             LogicalPlan::Values(_) => Ok(None),
@@ -2442,9 +2469,15 @@ impl LogicalPlan {
                     };
                     write!(f, "Limit: skip={skip_str}, fetch={fetch_str}")
                 }
-                LogicalPlan::Subquery(Subquery { .. }) => {
-                    write!(f, "Subquery:")
-                }
+                LogicalPlan::Subquery(subquery) => match subquery.alias() {
+                    Some(alias) => {
+                        write!(f, "Subquery: {alias}")
+                    }
+                    None => {
+                        write!(f, "Subquery:")
+                    }
+                },
+                #[expect(deprecated)]
                 LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
                     write!(f, "SubqueryAlias: {alias}")
                 }
@@ -2816,6 +2849,7 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
     Ok(Arc::new(schema))
 }
 
+#[deprecated(since = "57.0.0", note = "Use `Subquery` instead.")]
 /// Aliased subquery
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
@@ -2829,57 +2863,16 @@ pub struct SubqueryAlias {
     pub schema: DFSchemaRef,
 }
 
+#[expect(deprecated)]
 impl SubqueryAlias {
     pub fn try_new(
         plan: Arc<LogicalPlan>,
         alias: impl Into<TableReference>,
     ) -> Result<Self> {
-        let alias = alias.into();
-
-        // Since SubqueryAlias will replace all field qualification for the output schema of `plan`,
-        // no field must share the same column name as this would lead to ambiguity when referencing
-        // columns in parent logical nodes.
-
-        // Compute unique aliases, if any, for each column of the input's schema.
-        let aliases = unique_field_aliases(plan.schema().fields());
-        let is_projection_needed = aliases.iter().any(Option::is_some);
-
-        // Insert a projection node, if needed, to make sure aliases are applied.
-        let plan = if is_projection_needed {
-            let projection_expressions = aliases
-                .iter()
-                .zip(plan.schema().iter())
-                .map(|(alias, (qualifier, field))| {
-                    let column =
-                        Expr::Column(Column::new(qualifier.cloned(), field.name()));
-                    match alias {
-                        None => column,
-                        Some(alias) => {
-                            Expr::Alias(Alias::new(column, qualifier.cloned(), alias))
-                        }
-                    }
-                })
-                .collect();
-            let projection = Projection::try_new(projection_expressions, plan)?;
-            Arc::new(LogicalPlan::Projection(projection))
-        } else {
-            plan
-        };
-
-        // Requalify fields with the new `alias`.
-        let fields = plan.schema().fields().clone();
-        let meta_data = plan.schema().metadata().clone();
-        let func_dependencies = plan.schema().functional_dependencies().clone();
-
-        let schema = DFSchema::from_unqualified_fields(fields, meta_data)?;
-        let schema = schema.as_arrow();
-
-        let schema = DFSchemaRef::new(
-            DFSchema::try_from_qualified_schema(alias.clone(), schema)?
-                .with_functional_dependencies(func_dependencies)?,
-        );
+        let (input, SubqueryRelationAlias { alias, schema }) =
+            SubqueryRelationAlias::try_new(plan, alias)?;
         Ok(SubqueryAlias {
-            input: plan,
+            input,
             alias,
             schema,
         })
@@ -2887,6 +2880,7 @@ impl SubqueryAlias {
 }
 
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
+#[expect(deprecated)]
 impl PartialOrd for SubqueryAlias {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.input.partial_cmp(&other.input) {
@@ -5027,6 +5021,74 @@ impl PartialOrd for Join {
     }
 }
 
+/// Alias and requalified output schema paired together for an aliased [`Subquery`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SubqueryRelationAlias {
+    pub(super) alias: TableReference,
+    pub(super) schema: DFSchemaRef,
+}
+
+// Manual implementation needed because `DFSchema` does not implement `PartialOrd`.
+// Comparison excludes `schema`, then falls back to `==` on equality.
+impl PartialOrd for SubqueryRelationAlias {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.alias
+            .partial_cmp(&other.alias)
+            // TODO (https://github.com/apache/datafusion/issues/17477) avoid recomparing all fields
+            .filter(|cmp| *cmp != Ordering::Equal || self == other)
+    }
+}
+
+impl SubqueryRelationAlias {
+    pub(super) fn try_new(
+        plan: Arc<LogicalPlan>,
+        alias: impl Into<TableReference>,
+    ) -> Result<(Arc<LogicalPlan>, Self)> {
+        let alias = alias.into();
+
+        // Since aliasing replaces all field qualification for the output schema
+        // of `plan`, no two fields may share the same column name.
+        let aliases = unique_field_aliases(plan.schema().fields());
+        let is_projection_needed = aliases.iter().any(Option::is_some);
+
+        let plan = if is_projection_needed {
+            let projection_expressions = aliases
+                .iter()
+                .zip(plan.schema().iter())
+                .map(|(unique_alias, (qualifier, field))| {
+                    let column =
+                        Expr::Column(Column::new(qualifier.cloned(), field.name()));
+                    match unique_alias {
+                        None => column,
+                        Some(unique_alias) => Expr::Alias(Alias::new(
+                            column,
+                            qualifier.cloned(),
+                            unique_alias,
+                        )),
+                    }
+                })
+                .collect();
+            let projection = Projection::try_new(projection_expressions, plan)?;
+            Arc::new(LogicalPlan::Projection(projection))
+        } else {
+            plan
+        };
+
+        let fields = plan.schema().fields().clone();
+        let meta_data = plan.schema().metadata().clone();
+        let func_dependencies = plan.schema().functional_dependencies().clone();
+
+        let schema = DFSchema::from_unqualified_fields(fields, meta_data)?;
+        let schema = schema.as_arrow();
+
+        let schema = DFSchemaRef::new(
+            DFSchema::try_from_qualified_schema(alias.clone(), schema)?
+                .with_functional_dependencies(func_dependencies)?,
+        );
+        Ok((plan, Self { alias, schema }))
+    }
+}
+
 /// Subquery
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct Subquery {
@@ -5036,6 +5098,9 @@ pub struct Subquery {
     pub outer_ref_columns: Vec<Expr>,
     /// Span information for subquery projection columns
     pub spans: Spans,
+    // Boxed so `Option<Box<_>>` adds 8 bytes instead of 56+, preserving
+    // `size_of::<Expr>()` and `size_of::<LogicalPlan>()`.
+    pub(super) alias: Option<Box<SubqueryRelationAlias>>,
 }
 
 impl Normalizeable for Subquery {
@@ -5048,6 +5113,7 @@ impl NormalizeEq for Subquery {
     fn normalize_eq(&self, other: &Self) -> bool {
         // TODO: may be implement NormalizeEq for LogicalPlan?
         *self.subquery == *other.subquery
+            && self.alias == other.alias
             && self.outer_ref_columns.len() == other.outer_ref_columns.len()
             && self
                 .outer_ref_columns
@@ -5058,6 +5124,154 @@ impl NormalizeEq for Subquery {
 }
 
 impl Subquery {
+    /// Creates an unaliased [`Subquery`] with empty [`Spans`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow::datatypes::{DataType, Field, Schema};
+    /// # use datafusion_common::Result;
+    /// # use datafusion_expr::{Subquery, table_scan};
+    /// # fn main() -> Result<()> {
+    /// let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    /// let plan = table_scan(Some("t1"), &schema, None)?.build()?;
+    ///
+    /// let subquery = Subquery::new(Arc::new(plan), vec![]);
+    ///
+    /// assert!(subquery.alias().is_none());
+    /// assert!(!subquery.is_correlated());
+    /// assert_eq!(subquery.schema().field_names(), vec!["t1.a"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn new(subquery: Arc<LogicalPlan>, outer_ref_columns: Vec<Expr>) -> Self {
+        Self {
+            subquery,
+            outer_ref_columns,
+            spans: Spans::new(),
+            alias: None,
+        }
+    }
+
+    /// Creates a [`Subquery`] whose output columns are qualified by `alias`.
+    ///
+    /// Requalifies the output schema with `alias`, preserving schema metadata
+    /// and functional dependencies. Inserts a [`Projection`] only when input
+    /// columns share duplicate names so each column stays unambiguous under
+    /// `alias`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the requalified schema or deduplicating
+    /// [`Projection`] cannot be built.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow::datatypes::{DataType, Field, Schema};
+    /// # use datafusion_common::{Result, TableReference};
+    /// # use datafusion_expr::{Subquery, table_scan};
+    /// # fn main() -> Result<()> {
+    /// let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    /// let plan = table_scan(Some("t1"), &schema, None)?.build()?;
+    ///
+    /// let subquery = Subquery::try_new_with_alias(Arc::new(plan), vec![], "t")?;
+    ///
+    /// assert_eq!(subquery.alias(), Some(&TableReference::bare("t")));
+    /// assert_eq!(subquery.schema().field_names(), vec!["t.a"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_new_with_alias(
+        subquery: Arc<LogicalPlan>,
+        outer_ref_columns: Vec<Expr>,
+        alias: impl Into<TableReference>,
+    ) -> Result<Self> {
+        let (subquery, alias) = SubqueryRelationAlias::try_new(subquery, alias)?;
+        Ok(Self {
+            subquery,
+            outer_ref_columns,
+            spans: Spans::new(),
+            alias: Some(Box::new(alias)),
+        })
+    }
+
+    /// Attaches projection [`Spans`] to this [`Subquery`].
+    pub fn with_spans(mut self, spans: Spans) -> Self {
+        self.spans = spans;
+        self
+    }
+
+    /// Returns the optional alias for this subquery relation.
+    pub fn alias(&self) -> Option<&TableReference> {
+        self.alias.as_deref().map(|a| &a.alias)
+    }
+
+    /// Returns the output schema of this [`Subquery`].
+    ///
+    /// When an alias is set, returns the schema qualified by that alias;
+    /// otherwise returns the inner plan's schema.
+    pub fn schema(&self) -> &DFSchemaRef {
+        match &self.alias {
+            Some(alias) => &alias.schema,
+            None => self.subquery.schema(),
+        }
+    }
+
+    /// Returns `true` if this subquery references columns from an outer query scope.
+    ///
+    /// Correlated subqueries form a correlation scope boundary and must be
+    /// decorrelated before physical planning. Uncorrelated subqueries act as
+    /// plain (optionally aliased) relations.
+    pub fn is_correlated(&self) -> bool {
+        !self.outer_ref_columns.is_empty()
+    }
+
+    /// Replaces the inner plan while preserving outer references, spans, and
+    /// any alias (recomputing the aliased output schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the aliased output schema cannot be recomputed.
+    pub fn try_with_plan(&self, plan: Arc<LogicalPlan>) -> Result<Self> {
+        match &self.alias {
+            Some(alias) => {
+                let (subquery, alias) =
+                    SubqueryRelationAlias::try_new(plan, alias.alias.clone())?;
+                Ok(Self {
+                    subquery,
+                    outer_ref_columns: self.outer_ref_columns.clone(),
+                    spans: self.spans.clone(),
+                    alias: Some(Box::new(alias)),
+                })
+            }
+            None => Ok(Self {
+                subquery: plan,
+                outer_ref_columns: self.outer_ref_columns.clone(),
+                spans: self.spans.clone(),
+                alias: None,
+            }),
+        }
+    }
+
+    pub(super) fn recompute_schema(self) -> Result<Self> {
+        match self.alias {
+            Some(alias) => {
+                let (subquery, alias) =
+                    SubqueryRelationAlias::try_new(self.subquery, alias.alias)?;
+                Ok(Self {
+                    subquery,
+                    outer_ref_columns: self.outer_ref_columns,
+                    spans: self.spans,
+                    alias: Some(Box::new(alias)),
+                })
+            }
+            None => Ok(self),
+        }
+    }
+
     pub fn try_from_expr(plan: &Expr) -> Result<&Subquery> {
         match plan {
             Expr::ScalarSubquery(it) => Ok(it),
@@ -5067,11 +5281,9 @@ impl Subquery {
     }
 
     pub fn with_plan(&self, plan: Arc<LogicalPlan>) -> Subquery {
-        Subquery {
-            subquery: plan,
-            outer_ref_columns: self.outer_ref_columns.clone(),
-            spans: Spans::new(),
-        }
+        self.try_with_plan(plan)
+            .expect("failed to requalify subquery schema")
+            .with_spans(Spans::new())
     }
 }
 
@@ -7876,6 +8088,197 @@ mod tests {
             assert!(scan.filters.is_empty());
             assert_eq!((scan.skip, scan.fetch), (skip, fetch));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_subquery_alias_schema_and_deduplication() -> Result<()> {
+        let mut metadata = HashMap::new();
+        metadata.insert("k".to_string(), "v".to_string());
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("name", DataType::Utf8, true),
+            ],
+            metadata.clone(),
+        );
+        let source = Arc::new(LogicalTableSource::new(Arc::new(schema.clone())));
+        let unique_df_schema = Arc::new(
+            DFSchema::try_from_qualified_schema("t1", &schema)?
+                .with_functional_dependencies(
+                    FunctionalDependencies::new_from_constraints(
+                        Some(&Constraints::new_unverified(vec![Constraint::Unique(
+                            vec![0],
+                        )])),
+                        2,
+                    ),
+                )?,
+        );
+        let scan = Arc::new(LogicalPlan::TableScan(TableScan {
+            table_name: TableReference::bare("t1"),
+            source,
+            projection: None,
+            projected_schema: Arc::clone(&unique_df_schema),
+            filters: vec![],
+            fetch: None,
+            skip: None,
+            statistics_requests: Box::default(),
+        }));
+
+        // Unique column names: no extra Projection is inserted; metadata and FDs are kept.
+        let aliased = Subquery::try_new_with_alias(Arc::clone(&scan), vec![], "s")?;
+        assert_eq!(aliased.alias(), Some(&TableReference::bare("s")));
+        assert!(matches!(
+            aliased.subquery.as_ref(),
+            LogicalPlan::TableScan(_)
+        ));
+        assert_eq!(aliased.schema().field_names(), vec!["s.id", "s.name"]);
+        assert_eq!(aliased.schema().metadata(), &metadata);
+        assert_eq!(
+            aliased.schema().functional_dependencies(),
+            unique_df_schema.functional_dependencies()
+        );
+
+        #[expect(deprecated)]
+        {
+            let legacy = SubqueryAlias::try_new(Arc::clone(&scan), "s")?;
+            assert_eq!(aliased.subquery, legacy.input);
+            assert_eq!(aliased.schema(), &legacy.schema);
+        }
+
+        // Duplicate column names: a deduplicating Projection is inserted.
+        let left = table_scan(Some("t1"), &schema, Some(vec![0]))?.build()?;
+        let right = table_scan(Some("t2"), &schema, Some(vec![0]))?.build()?;
+        let join = Arc::new(LogicalPlanBuilder::from(left).cross_join(right)?.build()?);
+        let deduped = Subquery::try_new_with_alias(Arc::clone(&join), vec![], "j")?;
+        assert!(matches!(
+            deduped.subquery.as_ref(),
+            LogicalPlan::Projection(_)
+        ));
+        assert_eq!(deduped.schema().field_names(), vec!["j.id", "j.id:1"]);
+
+        #[expect(deprecated)]
+        {
+            let legacy_deduped = SubqueryAlias::try_new(join, "j")?;
+            assert_eq!(deduped.subquery, legacy_deduped.input);
+            assert_eq!(deduped.schema(), &legacy_deduped.schema);
+        }
+
+        // Unaliased subquery returns inner schema.
+        let outer_ref = crate::out_ref_col(DataType::Int32, "outer_t.x");
+        let unaliased = Subquery::new(Arc::clone(&scan), vec![outer_ref]);
+        assert_eq!(unaliased.alias(), None);
+        assert_eq!(unaliased.schema(), scan.schema());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_subquery_is_correlated_and_plan_methods() -> Result<()> {
+        let one_row = Arc::new(
+            LogicalPlanBuilder::values(vec![vec![lit(1)]])?
+                .project(vec![col("column1")])?
+                .build()?,
+        );
+        let outer_ref = crate::out_ref_col(DataType::Int32, "outer_t.x");
+
+        let unaliased = Subquery::new(Arc::clone(&one_row), vec![]);
+        let aliased = Subquery::try_new_with_alias(Arc::clone(&one_row), vec![], "sub")?;
+        let correlated =
+            Subquery::try_new_with_alias(Arc::clone(&one_row), vec![outer_ref], "lat")?;
+
+        assert!(!unaliased.is_correlated());
+        assert!(!aliased.is_correlated());
+        assert!(correlated.is_correlated());
+
+        let unaliased_plan = LogicalPlan::Subquery(unaliased);
+        let aliased_plan = LogicalPlan::Subquery(aliased);
+        let correlated_plan = LogicalPlan::Subquery(correlated);
+
+        // max_rows delegates for uncorrelated subqueries only.
+        assert_eq!(unaliased_plan.max_rows(), Some(1));
+        assert_eq!(aliased_plan.max_rows(), Some(1));
+        assert_eq!(correlated_plan.max_rows(), None);
+
+        // head_output_expr qualifies output for uncorrelated aliased subqueries only.
+        assert_eq!(unaliased_plan.head_output_expr()?, None);
+        assert_eq!(
+            aliased_plan.head_output_expr()?,
+            Some(Expr::Column(Column::new(Some("sub"), "column1")))
+        );
+        assert_eq!(correlated_plan.head_output_expr()?, None);
+
+        // Display and PgJson include alias when set.
+        assert!(
+            aliased_plan
+                .display_indent()
+                .to_string()
+                .starts_with("Subquery: sub\n")
+        );
+        assert!(
+            unaliased_plan
+                .display_indent()
+                .to_string()
+                .starts_with("Subquery:\n")
+        );
+        assert!(
+            aliased_plan
+                .display_pg_json()
+                .to_string()
+                .contains("\"Alias\": \"sub\"")
+        );
+        assert!(
+            !unaliased_plan
+                .display_pg_json()
+                .to_string()
+                .contains("\"Alias\"")
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_subquery_recompute_schema_and_ordering() -> Result<()> {
+        let schema1 = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let schema2 = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let scan1 = Arc::new(table_scan(Some("t1"), &schema1, None)?.build()?);
+        let scan2 = Arc::new(table_scan(Some("t2"), &schema2, None)?.build()?);
+
+        let sq = Subquery::try_new_with_alias(Arc::clone(&scan1), vec![], "s")?;
+
+        // try_with_plan and LogicalPlan::with_new_exprs recompute the aliased schema.
+        let updated = sq.try_with_plan(Arc::clone(&scan2))?;
+        assert_eq!(updated.schema().field_names(), vec!["s.a", "s.b"]);
+
+        let rebuilt = LogicalPlan::Subquery(sq.clone())
+            .with_new_exprs(vec![], vec![(*scan2).clone()])?;
+        assert_eq!(rebuilt.schema().field_names(), vec!["s.a", "s.b"]);
+
+        // recompute_schema refreshes stale aliased schema after direct child replacement.
+        let mut stale = sq.clone();
+        stale.subquery = Arc::clone(&scan2);
+        assert_eq!(stale.schema().field_names(), vec!["s.a"]);
+        let refreshed = LogicalPlan::Subquery(stale).recompute_schema()?;
+        assert_eq!(refreshed.schema().field_names(), vec!["s.a", "s.b"]);
+
+        // NormalizeEq, Eq, and PartialOrd account for alias and schema differences.
+        let other_alias = Subquery::try_new_with_alias(Arc::clone(&scan1), vec![], "z")?;
+        assert!(!sq.normalize_eq(&other_alias));
+        assert_eq!(sq.partial_cmp(&other_alias), Some(Ordering::Less));
+
+        let mut stale_same_alias = sq.clone();
+        stale_same_alias.subquery = Arc::clone(&scan1);
+        let mut different_schema_same_alias = updated;
+        different_schema_same_alias.subquery = Arc::clone(&scan1);
+        assert_ne!(stale_same_alias, different_schema_same_alias);
+        assert_eq!(
+            stale_same_alias.partial_cmp(&different_schema_same_alias),
+            None
+        );
+
         Ok(())
     }
 }

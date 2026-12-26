@@ -112,8 +112,8 @@ fn inline_scan_projection_test() -> Result<()> {
 
     assert_snapshot!(
         format!("{plan}"),
-        @r"
-    SubqueryAlias: ?table?
+        @"
+    Subquery: ?table?
       Projection: a
         EmptyRelation: rows=0
     "

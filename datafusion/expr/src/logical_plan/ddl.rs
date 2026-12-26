@@ -1211,11 +1211,7 @@ mod test {
                 .unwrap()
                 .build()
                 .unwrap();
-            nested_body = Expr::ScalarSubquery(Subquery {
-                subquery: Arc::new(plan),
-                outer_ref_columns: vec![],
-                spans: Default::default(),
-            });
+            nested_body = Expr::ScalarSubquery(Subquery::new(Arc::new(plan), vec![]));
         }
         let err = create(Some(nested_body), None).unwrap_err();
         assert_eq!(

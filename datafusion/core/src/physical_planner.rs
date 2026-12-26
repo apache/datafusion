@@ -1339,14 +1339,18 @@ impl DefaultPhysicalPlanner {
                 let new_sort = SortExec::new(ordering, physical_input).with_fetch(*fetch);
                 Arc::new(new_sort)
             }
-            // The optimizer's decorrelation passes remove Subquery nodes
-            // for supported patterns. This error is hit for correlated
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+                children.one()?
+            }
+            // The optimizer's decorrelation passes remove correlated Subquery
+            // nodes for supported patterns. This error is hit for correlated
             // patterns that the optimizer cannot (yet) decorrelate.
             LogicalPlan::Subquery(_) => {
                 return not_impl_err!(
                     "Physical plan does not support undecorrelated Subquery"
                 );
             }
+            #[expect(deprecated)]
             LogicalPlan::SubqueryAlias(_) => children.one()?,
             LogicalPlan::Limit(limit) => {
                 let input = children.one()?;
@@ -2627,12 +2631,20 @@ fn collect_dml_target_refs(
 ) -> Result<Vec<TableReference>> {
     let mut allowed_refs = vec![target.clone()];
     input.apply(|node| {
-        if let LogicalPlan::SubqueryAlias(alias) = node
-            // Check if this alias points to the target table
-            && let LogicalPlan::TableScan(scan) = alias.input.as_ref()
+        let aliased = match node {
+            LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => subquery
+                .alias()
+                .map(|alias| (alias, subquery.subquery.as_ref())),
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(alias) => {
+                Some((&alias.alias, alias.input.as_ref()))
+            }
+            _ => None,
+        };
+        if let Some((alias, LogicalPlan::TableScan(scan))) = aliased
             && scan.table_name.resolved_eq(target)
         {
-            allowed_refs.push(TableReference::bare(alias.alias.to_string()));
+            allowed_refs.push(TableReference::bare(alias.to_string()));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -2699,7 +2711,6 @@ fn classify_dml_input(
             // hold no row restriction of their own.
             LogicalPlan::TableScan(_)
             | LogicalPlan::Projection(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Repartition(_)
             // A `Limit` carries no predicate, so it reaches the provider as no
@@ -2710,6 +2721,8 @@ fn classify_dml_input(
             // A subquery expression that survives to this point fails later,
             // when the provider compiles the filter it belongs to.
             | LogicalPlan::Subquery(_) => {}
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => {}
             // Everything else either restricts or multiplies the rows of the
             // target table in a way that no filter list can express.
             other => {
@@ -2812,7 +2825,6 @@ fn extract_dml_filters(
             }
             // Plans with inputs (may contain filters in children)
             LogicalPlan::Projection(_)
-            | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Union(_)
@@ -2825,6 +2837,8 @@ fn extract_dml_filters(
                 // Filter information may appear in child nodes; continue traversal
                 // to extract filters from Filter/TableScan nodes deeper in the plan
             }
+            #[expect(deprecated)]
+            LogicalPlan::SubqueryAlias(_) => {}
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -3955,7 +3969,6 @@ mod tests {
     };
     use datafusion_execution::TaskContext;
     use datafusion_execution::runtime_env::RuntimeEnv;
-    use datafusion_expr::builder::subquery_alias;
     use datafusion_expr::dml::MergeIntoClause;
     use datafusion_expr::expr::AggregateFunctionParams;
     use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -6180,9 +6193,10 @@ digraph {
             vec![Column::new(Some("right"), "a")],
         );
 
-        let join = left.join(right, JoinType::Full, join_keys, None)?.build()?;
-
-        let alias = subquery_alias(join, "alias")?;
+        let alias = left
+            .join(right, JoinType::Full, join_keys, None)?
+            .alias("alias")?
+            .build()?;
 
         let planner = DefaultPhysicalPlanner::default();
 
@@ -6487,5 +6501,33 @@ digraph {
 
         assert_eq!(plan.schema(), schema);
         assert!(plan.is::<EmptyExec>());
+    }
+
+    #[tokio::test]
+    async fn test_plan_correlated_aliased_subquery_rejected() -> Result<()> {
+        let state = make_session_state();
+        let planner = DefaultPhysicalPlanner::default();
+        let scan = LogicalPlanBuilder::empty(false)
+            .project(vec![lit(1_i32).alias("a")])?
+            .build()?;
+
+        let outer_ref = Expr::OuterReferenceColumn(
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Column::from_name("x"),
+        );
+        let correlated = LogicalPlan::Subquery(Subquery::try_new_with_alias(
+            Arc::new(scan),
+            vec![outer_ref],
+            "s",
+        )?);
+        let err = planner
+            .create_physical_plan(&correlated, &state)
+            .await
+            .unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "Physical plan does not support undecorrelated Subquery"
+        );
+        Ok(())
     }
 }

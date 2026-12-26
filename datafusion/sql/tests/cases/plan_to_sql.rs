@@ -42,8 +42,7 @@ use std::{fmt, vec};
 
 use crate::common::{MockContextProvider, MockSessionState};
 use datafusion_expr::builder::{
-    project, subquery_alias, table_scan_with_filter_and_fetch, table_scan_with_filters,
-    table_source,
+    project, table_scan_with_filter_and_fetch, table_scan_with_filters, table_source,
 };
 use datafusion_functions::core::planner::CoreFunctionPlanner;
 use datafusion_functions::unicode::planner::UnicodeFunctionPlanner;
@@ -2945,8 +2944,9 @@ fn test_unparse_left_anti_join() -> Result<()> {
     //     TableScan: t2 projection=[c]
 
     let table_scan1 = table_scan(Some("t1"), &schema, Some(vec![0, 1]))?.build()?;
-    let table_scan2 = table_scan(Some("t2"), &schema, Some(vec![0]))?.build()?;
-    let subquery = subquery_alias(table_scan2, "__correlated_sq_1")?;
+    let subquery = table_scan(Some("t2"), &schema, Some(vec![0]))?
+        .alias("__correlated_sq_1")?
+        .build()?;
     let plan = LogicalPlanBuilder::from(table_scan1)
         .project(vec![col("t1.d")])?
         .join_on(
@@ -2979,8 +2979,9 @@ fn test_unparse_left_semi_join() -> Result<()> {
     //     TableScan: t2 projection=[c]
 
     let table_scan1 = table_scan(Some("t1"), &schema, Some(vec![0, 1]))?.build()?;
-    let table_scan2 = table_scan(Some("t2"), &schema, Some(vec![0]))?.build()?;
-    let subquery = subquery_alias(table_scan2, "__correlated_sq_1")?;
+    let subquery = table_scan(Some("t2"), &schema, Some(vec![0]))?
+        .alias("__correlated_sq_1")?
+        .build()?;
     let plan = LogicalPlanBuilder::from(table_scan1)
         .project(vec![col("t1.d")])?
         .join_on(
@@ -3013,8 +3014,9 @@ fn test_unparse_left_mark_join() -> Result<()> {
     //       SubqueryAlias: __correlated_sq_1
     //         TableScan: t2 projection=[c]
     let table_scan1 = table_scan(Some("t1"), &schema, Some(vec![0, 1]))?.build()?;
-    let table_scan2 = table_scan(Some("t2"), &schema, Some(vec![0]))?.build()?;
-    let subquery = subquery_alias(table_scan2, "__correlated_sq_1")?;
+    let subquery = table_scan(Some("t2"), &schema, Some(vec![0]))?
+        .alias("__correlated_sq_1")?
+        .build()?;
     let plan = LogicalPlanBuilder::from(table_scan1)
         .join_on(
             subquery,
@@ -3121,10 +3123,14 @@ fn test_unparse_cross_join_with_table_scan_projection() -> Result<()> {
     //     TableScan: test projection=[v]
     //   SubqueryAlias: t2
     //     TableScan: test projection=[v]
-    let table_scan1 = table_scan(Some("test"), &schema, Some(vec![1]))?.build()?;
-    let table_scan2 = table_scan(Some("test"), &schema, Some(vec![1]))?.build()?;
-    let plan = LogicalPlanBuilder::from(subquery_alias(table_scan1, "t1")?)
-        .cross_join(subquery_alias(table_scan2, "t2")?)?
+    let table_scan1 = table_scan(Some("test"), &schema, Some(vec![1]))?
+        .alias("t1")?
+        .build()?;
+    let table_scan2 = table_scan(Some("test"), &schema, Some(vec![1]))?
+        .alias("t2")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(table_scan1)
+        .cross_join(table_scan2)?
         .build()?;
     let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
     let sql = unparser.plan_to_sql(&plan)?;
@@ -3146,11 +3152,15 @@ fn test_unparse_inner_join_with_table_scan_projection() -> Result<()> {
     //     TableScan: test projection=[v]
     //   SubqueryAlias: t2
     //     TableScan: test projection=[v]
-    let table_scan1 = table_scan(Some("test"), &schema, Some(vec![1]))?.build()?;
-    let table_scan2 = table_scan(Some("test"), &schema, Some(vec![1]))?.build()?;
-    let plan = LogicalPlanBuilder::from(subquery_alias(table_scan1, "t1")?)
+    let table_scan1 = table_scan(Some("test"), &schema, Some(vec![1]))?
+        .alias("t1")?
+        .build()?;
+    let table_scan2 = table_scan(Some("test"), &schema, Some(vec![1]))?
+        .alias("t2")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(table_scan1)
         .join_on(
-            subquery_alias(table_scan2, "t2")?,
+            table_scan2,
             datafusion_expr::JoinType::Inner,
             vec![col("t1.v").eq(col("t2.v"))],
         )?
@@ -3375,11 +3385,15 @@ fn test_unparse_left_semi_join_with_table_scan_projection() -> Result<()> {
     //     TableScan: test projection=[v]
     //   SubqueryAlias: t2
     //     TableScan: test projection=[v]
-    let table_scan1 = table_scan(Some("test"), &schema, Some(vec![1]))?.build()?;
-    let table_scan2 = table_scan(Some("test"), &schema, Some(vec![1]))?.build()?;
-    let plan = LogicalPlanBuilder::from(subquery_alias(table_scan1, "t1")?)
+    let table_scan1 = table_scan(Some("test"), &schema, Some(vec![1]))?
+        .alias("t1")?
+        .build()?;
+    let table_scan2 = table_scan(Some("test"), &schema, Some(vec![1]))?
+        .alias("t2")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(table_scan1)
         .join_on(
-            subquery_alias(table_scan2, "t2")?,
+            table_scan2,
             datafusion_expr::JoinType::LeftSemi,
             vec![col("t1.v").eq(col("t2.v"))],
         )?
@@ -4342,13 +4356,13 @@ fn test_unparse_manual_join_with_subquery_aggregate() -> Result<()> {
 
     // Build the right side: SELECT max(j2_id) AS max_id FROM j2
     let right_scan = table_scan(Some("j2"), &j2_schema, None)?.build()?;
-    let right_agg = LogicalPlanBuilder::from(right_scan)
+    let right_subquery = LogicalPlanBuilder::from(right_scan)
         .aggregate(
             vec![] as Vec<Expr>,
             vec![max(col("j2.j2_id")).alias("max_id")],
         )?
+        .alias("b")?
         .build()?;
-    let right_subquery = subquery_alias(right_agg, "b")?;
 
     // Build the full plan: SELECT j1.j1_string FROM j1 JOIN (...) AS b ON j1.j1_id = b.max_id
     let left_scan = table_scan(Some("j1"), &j1_schema, None)?.build()?;

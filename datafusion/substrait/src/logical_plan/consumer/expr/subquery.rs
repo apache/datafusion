@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use datafusion::common::{DFSchema, Spans, substrait_datafusion_err, substrait_err};
+use datafusion::common::{DFSchema, substrait_datafusion_err, substrait_err};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Subquery};
 use std::sync::Arc;
@@ -64,11 +64,7 @@ pub async fn from_subquery(
                                     )
                                     .await?,
                             ),
-                            subquery: Subquery {
-                                subquery: Arc::new(haystack_expr),
-                                outer_ref_columns: outer_refs,
-                                spans: Spans::new(),
-                            },
+                            subquery: Subquery::new(Arc::new(haystack_expr), outer_refs),
                             negated: false,
                         }))
                     } else {
@@ -87,11 +83,10 @@ pub async fn from_subquery(
                 )
                 .await?;
                 let outer_ref_columns = plan.all_out_ref_exprs();
-                Ok(Expr::ScalarSubquery(Subquery {
-                    subquery: Arc::new(plan),
+                Ok(Expr::ScalarSubquery(Subquery::new(
+                    Arc::new(plan),
                     outer_ref_columns,
-                    spans: Spans::new(),
-                }))
+                )))
             }
             SubqueryType::SetPredicate(predicate) => {
                 match predicate.predicate_op() {
@@ -107,11 +102,7 @@ pub async fn from_subquery(
                         .await?;
                         let outer_ref_columns = plan.all_out_ref_exprs();
                         Ok(Expr::Exists(Exists::new(
-                            Subquery {
-                                subquery: Arc::new(plan),
-                                outer_ref_columns,
-                                spans: Spans::new(),
-                            },
+                            Subquery::new(Arc::new(plan), outer_ref_columns),
                             false,
                         )))
                     }
@@ -162,11 +153,7 @@ pub async fn from_subquery(
 
                 Ok(Expr::SetComparison(SetComparison::new(
                     Box::new(left_expr),
-                    Subquery {
-                        subquery: Arc::new(plan),
-                        outer_ref_columns,
-                        spans: Spans::new(),
-                    },
+                    Subquery::new(Arc::new(plan), outer_ref_columns),
                     comparison_op,
                     reduction_op,
                 )))

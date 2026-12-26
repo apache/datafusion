@@ -34,7 +34,7 @@ logical_plan
 06)----------Projection: orders.o_orderkey, orders.o_orderpriority
 07)------------Filter: orders.o_orderdate >= Date32("1993-07-01") AND orders.o_orderdate < Date32("1993-10-01")
 08)--------------TableScan: orders projection=[o_orderkey, o_orderdate, o_orderpriority], partial_filters=[orders.o_orderdate >= Date32("1993-07-01"), orders.o_orderdate < Date32("1993-10-01")]
-09)----------SubqueryAlias: __correlated_sq_1
+09)----------Subquery: __correlated_sq_1
 10)------------Projection: lineitem.l_orderkey
 11)--------------Filter: lineitem.l_receiptdate > lineitem.l_commitdate
 12)----------------TableScan: lineitem projection=[l_orderkey, l_commitdate, l_receiptdate], partial_filters=[lineitem.l_receiptdate > lineitem.l_commitdate]

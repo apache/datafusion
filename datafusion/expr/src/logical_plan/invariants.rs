@@ -174,7 +174,7 @@ pub fn check_subquery_expr(
             );
         }
         // Correlated scalar subquery must be aggregated to return at most one row
-        if !subquery.outer_ref_columns.is_empty() {
+        if subquery.is_correlated() {
             match strip_inner_query(inner_plan) {
                 LogicalPlan::Aggregate(agg) => {
                     check_aggregation_in_scalar_subquery(inner_plan, agg)
@@ -315,8 +315,15 @@ fn check_inner_plan(inner_plan: &LogicalPlan) -> Result<()> {
         | LogicalPlan::Limit(_)
         | LogicalPlan::Values(_)
         | LogicalPlan::Subquery(_)
-        | LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Unnest(_) => {
+            inner_plan.apply_children(|plan| {
+                check_inner_plan(plan)?;
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(())
+        }
+        #[expect(deprecated)]
+        LogicalPlan::SubqueryAlias(_) => {
             inner_plan.apply_children(|plan| {
                 check_inner_plan(plan)?;
                 Ok(TreeNodeRecursion::Continue)
@@ -408,6 +415,10 @@ fn strip_inner_query(inner_plan: &LogicalPlan) -> &LogicalPlan {
         LogicalPlan::Projection(projection) => {
             strip_inner_query(projection.input.as_ref())
         }
+        LogicalPlan::Subquery(subquery) if !subquery.is_correlated() => {
+            strip_inner_query(subquery.subquery.as_ref())
+        }
+        #[expect(deprecated)]
         LogicalPlan::SubqueryAlias(alias) => strip_inner_query(alias.input.as_ref()),
         other => other,
     }

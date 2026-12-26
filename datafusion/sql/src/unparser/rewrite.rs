@@ -133,12 +133,10 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
                 let input =
                     datafusion_expr::LogicalPlanBuilder::from(Arc::clone(&filter.input))
                         .project(project_exprs)?
+                        .alias(qualifier)?
                         .build()?;
 
-                let subquery_alias =
-                    datafusion_expr::SubqueryAlias::try_new(Arc::new(input), qualifier)?;
-
-                filter.input = Arc::new(LogicalPlan::SubqueryAlias(subquery_alias));
+                filter.input = Arc::new(input);
                 Ok(Transformed::yes(LogicalPlan::Filter(filter)))
             } else {
                 Ok(Transformed::no(LogicalPlan::Filter(filter)))
@@ -291,7 +289,7 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
     }
 }
 
-/// This logic is to work out the columns and inner query for SubqueryAlias plan for some types of
+/// This logic is to work out the columns and inner query for an aliased subquery plan for some types of
 /// subquery or unnest
 /// - `(SELECT column_a as a from table) AS A`
 /// - `(SELECT column_a from table) AS A (a)`
@@ -319,12 +317,14 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
 /// Caveat: this won't handle the case like `select * from (select 1, 2) AS a (b, c)`
 /// as the parser gives a wrong plan which has mismatch `Int(1)` types: Literal and
 /// Column in the Projections. Once the parser side is fixed, this logic should work
-pub(super) fn subquery_alias_inner_query_and_columns(
-    subquery_alias: &datafusion_expr::SubqueryAlias,
+pub(super) fn subquery_inner_query_and_columns(
+    plan: &LogicalPlan,
 ) -> (&LogicalPlan, Vec<Ident>) {
-    let plan: &LogicalPlan = subquery_alias.input.as_ref();
-
-    if let LogicalPlan::Subquery(subquery) = plan {
+    // Only peel an unaliased inner Subquery (e.g. `SubqueryAlias(Subquery(unnest))`);
+    // an aliased inner Subquery is a distinct nested relation.
+    if let LogicalPlan::Subquery(subquery) = plan
+        && subquery.alias().is_none()
+    {
         let (inner_projection, Some(column)) =
             find_unnest_column_alias(subquery.subquery.as_ref())
         else {
@@ -573,17 +573,47 @@ mod tests {
         let outer_plan = LogicalPlanBuilder::from(inner_plan)
             .project(Vec::<Expr>::new())
             .unwrap()
-            .alias("sub")
+            .build()
+            .unwrap();
+
+        // should return early without panicking
+        let (_plan, columns) = subquery_inner_query_and_columns(&outer_plan);
+        assert!(columns.is_empty());
+    }
+
+    #[test]
+    fn test_subquery_inner_query_and_columns_only_peels_unaliased_subquery() {
+        let inner = LogicalPlanBuilder::empty(true)
+            .project(vec![datafusion_expr::lit(1).alias("UNNEST(x)")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let proj = LogicalPlanBuilder::from(inner)
+            .project(vec![
+                Expr::Column(Column::new_unqualified("UNNEST(x)")).alias("c1"),
+            ])
             .unwrap()
             .build()
             .unwrap();
 
-        let LogicalPlan::SubqueryAlias(subquery_alias) = &outer_plan else {
-            panic!("expected SubqueryAlias");
-        };
+        let unaliased = LogicalPlan::Subquery(datafusion_expr::Subquery::new(
+            Arc::new(proj.clone()),
+            vec![],
+        ));
+        let (peeled, cols) = subquery_inner_query_and_columns(&unaliased);
+        assert!(matches!(peeled, LogicalPlan::Projection(_)));
+        assert_eq!(cols, vec![Ident::new("c1")]);
 
-        // should return early without panicking
-        let (_plan, columns) = subquery_alias_inner_query_and_columns(subquery_alias);
-        assert!(columns.is_empty());
+        let aliased = LogicalPlan::Subquery(
+            datafusion_expr::Subquery::try_new_with_alias(
+                Arc::new(proj),
+                vec![],
+                "inner",
+            )
+            .unwrap(),
+        );
+        let (kept, cols) = subquery_inner_query_and_columns(&aliased);
+        assert!(matches!(kept, LogicalPlan::Subquery(_)));
+        assert!(cols.is_empty());
     }
 }

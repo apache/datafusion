@@ -29,7 +29,7 @@ logical_plan
 01)Sort: custdist DESC NULLS FIRST, c_orders.c_count DESC NULLS FIRST, fetch=10
 02)--Projection: c_orders.c_count, count(Int64(1)) AS count(*) AS custdist
 03)----Aggregate: groupBy=[[c_orders.c_count]], aggr=[[count(Int64(1))]]
-04)------SubqueryAlias: c_orders
+04)------Subquery: c_orders
 05)--------Projection: count(orders.o_orderkey) AS c_count
 06)----------Aggregate: groupBy=[[customer.c_custkey]], aggr=[[count(orders.o_orderkey)]]
 07)------------Projection: customer.c_custkey, orders.o_orderkey

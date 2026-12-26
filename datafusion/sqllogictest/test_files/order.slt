@@ -1051,7 +1051,7 @@ logical_plan
 01)Sort: l ASC NULLS LAST
 02)--Projection: log(Float64(0.5), t.x) AS l
 03)----Sort: t.x ASC NULLS LAST, fetch=10
-04)------SubqueryAlias: t
+04)------Subquery: t
 05)--------Projection: column1 AS x
 06)----------Values: (Float64(1)), (Float64(2)), (Float64(4)), (Float64(8))
 physical_plan
@@ -1077,7 +1077,7 @@ logical_plan
 01)Sort: l ASC NULLS LAST
 02)--Projection: log(Float64(2), t.x) AS l
 03)----Sort: t.x ASC NULLS LAST, fetch=10
-04)------SubqueryAlias: t
+04)------Subquery: t
 05)--------Projection: column1 AS x
 06)----------Values: (Float64(1)), (Float64(2)), (Float64(4)), (Float64(8))
 physical_plan
@@ -1273,16 +1273,16 @@ ORDER BY 1, 2;
 logical_plan
 01)Sort: m ASC NULLS LAST, t ASC NULLS LAST
 02)--Union
-03)----SubqueryAlias: u
+03)----Subquery: u
 04)------Projection: Int64(0) AS m, m0.t
 05)--------Aggregate: groupBy=[[m0.t]], aggr=[[]]
-06)----------SubqueryAlias: m0
+06)----------Subquery: m0
 07)------------Projection: column1 AS t
 08)--------------Values: (Int64(0)), (Int64(1)), (Int64(2))
-09)----SubqueryAlias: v
+09)----Subquery: v
 10)------Projection: Int64(1) AS m, m1.t
 11)--------Aggregate: groupBy=[[m1.t]], aggr=[[]]
-12)----------SubqueryAlias: m1
+12)----------Subquery: m1
 13)------------Projection: column1 AS t
 14)--------------Values: (Int64(0)), (Int64(1))
 physical_plan
@@ -1894,10 +1894,10 @@ limit 2;
 logical_plan
 01)Sort: d ASC NULLS LAST, c ASC NULLS LAST, a ASC NULLS LAST, a0 ASC NULLS LAST, b ASC NULLS LAST, fetch=2
 02)--Union
-03)----SubqueryAlias: t1
+03)----Subquery: t1
 04)------Projection: ordered_table.b, ordered_table.c, ordered_table.a, Int32(NULL) AS a0, ordered_table.d
 05)--------TableScan: ordered_table projection=[a, b, c, d]
-06)----SubqueryAlias: t2
+06)----Subquery: t2
 07)------Projection: ordered_table.b, ordered_table.c, Int32(NULL) AS a, ordered_table.a0, ordered_table.d
 08)--------TableScan: ordered_table projection=[a0, b, c, d]
 physical_plan
@@ -2531,7 +2531,7 @@ logical_plan
 01)Sort: s.k DESC NULLS FIRST
 02)--Projection: s.k, s.a
 03)----Inner Join: s.a = probe_constant_u.a
-04)------SubqueryAlias: s
+04)------Subquery: s
 05)--------Projection: probe_constant_t.a, Int64(-2) AS k
 06)----------Inner Join:  Filter: probe_constant_t.b != probe_constant_v.x
 07)------------TableScan: probe_constant_t projection=[a, b]
@@ -2568,7 +2568,7 @@ logical_plan
 03)----Projection: s.a, s.k
 04)------Inner Join: probe_constant_u.a = s.a
 05)--------TableScan: probe_constant_u projection=[a]
-06)--------SubqueryAlias: s
+06)--------Subquery: s
 07)----------Projection: probe_constant_t.a, Utf8("x") AS k
 08)------------TableScan: probe_constant_t projection=[a]
 physical_plan
@@ -2593,10 +2593,10 @@ logical_plan
 01)Sort: s.k DESC NULLS FIRST, u.a ASC NULLS LAST
 02)--Projection: u.a, s.k
 03)----Left Join: u.a = CAST(s.a AS Int64)
-04)------SubqueryAlias: u
+04)------Subquery: u
 05)--------Projection: column1 AS a
 06)----------Values: (Int64(1)), (Int64(10))
-07)------SubqueryAlias: s
+07)------Subquery: s
 08)--------Projection: probe_constant_t.a, Utf8("x") AS k
 09)----------TableScan: probe_constant_t projection=[a]
 physical_plan
@@ -2943,7 +2943,7 @@ ORDER BY a + b;
 logical_plan
 01)Sort: s ASC NULLS LAST
 02)--Projection: u.a, u.a + u.b AS s
-03)----SubqueryAlias: u
+03)----Subquery: u
 04)------Projection: column1 AS a, column2 AS b
 05)--------Values: (Int64(1), Int64(2)), (Int64(3), Int64(4))
 

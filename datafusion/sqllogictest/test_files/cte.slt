@@ -18,7 +18,7 @@ query TT
 EXPLAIN WITH "NUMBERS" AS (SELECT 1 as a, 2 as b, 3 as c) SELECT "NUMBERS".* FROM "NUMBERS"
 ----
 logical_plan
-01)SubqueryAlias: NUMBERS
+01)Subquery: NUMBERS
 02)--Projection: Int64(1) AS a, Int64(2) AS b, Int64(3) AS c
 03)----EmptyRelation: rows=1
 physical_plan
@@ -149,7 +149,7 @@ EXPLAIN WITH RECURSIVE nodes AS (
 SELECT * FROM nodes
 ----
 logical_plan
-01)SubqueryAlias: nodes
+01)Subquery: nodes
 02)--RecursiveQuery: is_distinct=false
 03)----Projection: Int64(1) AS id
 04)------EmptyRelation: rows=1
@@ -238,7 +238,7 @@ EXPLAIN WITH RECURSIVE t(n) AS (
 SELECT * FROM t
 ----
 logical_plan
-01)SubqueryAlias: t
+01)Subquery: t
 02)--RecursiveQuery: is_distinct=false
 03)----Projection: Int64(1) AS n
 04)------EmptyRelation: rows=1
@@ -378,7 +378,7 @@ ORDER BY time, name, account_balance
 ----
 logical_plan
 01)Sort: balances.time ASC NULLS LAST, balances.name ASC NULLS LAST, balances.account_balance ASC NULLS LAST
-02)--SubqueryAlias: balances
+02)--Subquery: balances
 03)----RecursiveQuery: is_distinct=false
 04)------TableScan: balance projection=[time, name, account_balance]
 05)------Projection: balances.time + Int64(1) AS time, balances.name, balances.account_balance + Int64(10) AS account_balance
@@ -973,7 +973,7 @@ explain WITH RECURSIVE recursive_cte AS (
 SELECT * FROM recursive_cte;
 ----
 logical_plan
-01)SubqueryAlias: recursive_cte
+01)Subquery: recursive_cte
 02)--RecursiveQuery: is_distinct=false
 03)----Projection: Int64(1) AS val
 04)------EmptyRelation: rows=1
@@ -982,7 +982,7 @@ logical_plan
 07)--------Projection:
 08)----------Filter: recursive_cte.val < Int64(2)
 09)------------TableScan: recursive_cte projection=[val]
-10)--------SubqueryAlias: sub_cte
+10)--------Subquery: sub_cte
 11)----------EmptyRelation: rows=1
 physical_plan
 01)RecursiveQueryExec: name=recursive_cte, is_distinct=false
@@ -1297,7 +1297,7 @@ query TT
 explain with numbers(a,b,c) as (select 1 as x, 2 as y, 3 as z) select * from numbers;
 ----
 logical_plan
-01)SubqueryAlias: numbers
+01)Subquery: numbers
 02)--Projection: Int64(1) AS a, Int64(2) AS b, Int64(3) AS c
 03)----EmptyRelation: rows=1
 physical_plan
@@ -1308,7 +1308,7 @@ query TT
 explain with numbers(a,b,c) as (select 1,2,3) select * from numbers;
 ----
 logical_plan
-01)SubqueryAlias: numbers
+01)Subquery: numbers
 02)--Projection: Int64(1) AS a, Int64(2) AS b, Int64(3) AS c
 03)----EmptyRelation: rows=1
 physical_plan
@@ -1319,7 +1319,7 @@ query TT
 explain with numbers as (select 1 as a, 2 as b, 3 as c) select * from numbers;
 ----
 logical_plan
-01)SubqueryAlias: numbers
+01)Subquery: numbers
 02)--Projection: Int64(1) AS a, Int64(2) AS b, Int64(3) AS c
 03)----EmptyRelation: rows=1
 physical_plan
@@ -1335,8 +1335,8 @@ explain with cte as (select * from person) SELECT * FROM person WHERE EXISTS (SE
 logical_plan
 01)LeftSemi Join: person.id = __correlated_sq_1.id
 02)--TableScan: person projection=[id, name]
-03)--SubqueryAlias: __correlated_sq_1
-04)----SubqueryAlias: cte
+03)--Subquery: __correlated_sq_1
+04)----Subquery: cte
 05)------TableScan: person projection=[id]
 physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(id@0, id@0)]
@@ -1356,9 +1356,9 @@ query TT
 explain SELECT * FROM j1, LATERAL (SELECT 1) AS j2;
 ----
 logical_plan
-01)Cross Join: 
+01)Cross Join:
 02)--TableScan: j1 projection=[a]
-03)--SubqueryAlias: j2
+03)--Subquery: j2
 04)----Projection: Int64(1)
 05)------EmptyRelation: rows=1
 physical_plan
@@ -1379,7 +1379,7 @@ explain WITH RECURSIVE numbers AS (
 ) select * from numbers;
 ----
 logical_plan
-01)SubqueryAlias: numbers
+01)Subquery: numbers
 02)--RecursiveQuery: is_distinct=false
 03)----Projection: Int64(1) AS n
 04)------EmptyRelation: rows=1
@@ -1404,7 +1404,7 @@ explain WITH RECURSIVE numbers AS (
 ) select * from numbers;
 ----
 logical_plan
-01)SubqueryAlias: numbers
+01)Subquery: numbers
 02)--RecursiveQuery: is_distinct=false
 03)----Projection: Int64(1) AS n
 04)------EmptyRelation: rows=1
@@ -1460,7 +1460,7 @@ from r
 limit 5;
 ----
 logical_plan
-01)SubqueryAlias: r
+01)Subquery: r
 02)--Limit: skip=0, fetch=5
 03)----RecursiveQuery: is_distinct=false
 04)------Projection: Int64(0) AS k, Int64(0) AS v
@@ -1512,14 +1512,14 @@ EXPLAIN WITH RECURSIVE trans AS (
 ) SELECT * FROM trans
 ----
 logical_plan
-01)SubqueryAlias: trans
+01)Subquery: trans
 02)--RecursiveQuery: is_distinct=true
 03)----TableScan: closure projection=[start, end]
 04)----Projection: l.start, r.end
 05)------Inner Join: l.end = r.start
-06)--------SubqueryAlias: l
+06)--------Subquery: l
 07)----------TableScan: trans projection=[start, end]
-08)--------SubqueryAlias: r
+08)--------Subquery: r
 09)----------TableScan: closure projection=[start, end]
 physical_plan
 01)RecursiveQueryExec: name=trans, is_distinct=true
@@ -1885,7 +1885,7 @@ order by 1, 2;
 ----
 logical_plan
 01)Sort: r.k ASC NULLS LAST, r.v1 ASC NULLS LAST
-02)--SubqueryAlias: r
+02)--Subquery: r
 03)----RecursiveQuery: is_distinct=false
 04)------TableScan: test projection=[k, v1]
 05)------Projection: r.k * Int64(10), r.v1

@@ -3921,14 +3921,13 @@ mod test {
             )
             .unwrap(),
         );
-        let subquery = Subquery {
-            subquery: Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+        let subquery = Subquery::new(
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: subquery_schema,
             })),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        };
+            vec![],
+        );
 
         let in_subquery = Expr::InSubquery(InSubquery {
             expr: Box::new(Expr::Placeholder(Placeholder {
@@ -3969,14 +3968,13 @@ mod test {
             )
             .unwrap(),
         );
-        let subquery = Subquery {
-            subquery: Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+        let subquery = Subquery::new(
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: subquery_schema,
             })),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        };
+            vec![],
+        );
 
         let not_in_subquery = Expr::InSubquery(InSubquery {
             expr: Box::new(Expr::Placeholder(Placeholder {
@@ -4023,14 +4021,13 @@ mod test {
             )
             .unwrap(),
         );
-        let subquery = Subquery {
-            subquery: Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+        let subquery = Subquery::new(
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: subquery_schema,
             })),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        };
+            vec![],
+        );
 
         let set_cmp = Expr::SetComparison(SetComparison {
             expr: Box::new(Expr::Placeholder(Placeholder {
@@ -4076,14 +4073,13 @@ mod test {
             )
             .unwrap(),
         );
-        let subquery = Subquery {
-            subquery: Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+        let subquery = Subquery::new(
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: subquery_schema,
             })),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        };
+            vec![],
+        );
 
         let set_cmp = Expr::SetComparison(SetComparison {
             expr: Box::new(Expr::Placeholder(Placeholder {
@@ -4477,14 +4473,13 @@ mod test {
 
     #[test]
     fn test_display_set_comparison() {
-        let subquery = Subquery {
-            subquery: Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+        let subquery = Subquery::new(
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: Arc::new(DFSchema::empty()),
             })),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        };
+            vec![],
+        );
 
         let expr = Expr::SetComparison(SetComparison::new(
             Box::new(Expr::Column(Column::from_name("a"))),
