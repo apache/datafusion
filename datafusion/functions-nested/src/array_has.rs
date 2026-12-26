@@ -9,9 +9,11 @@ use arrow::array::{
     Datum, MAX_INLINE_VIEW_LEN, Scalar, StringArrayType, StringViewArray,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+use arrow::compute::SortOptions;
 use arrow::datatypes::DataType;
 use arrow::downcast_primitive_array;
 use arrow::row::{RowConverter, Rows, SortField};
+use arrow_ord::ord::make_comparator;
 use datafusion_common::cast::{as_fixed_size_list_array, as_generic_list_array};
 use datafusion_common::utils::string_utils::string_array_to_vec;
 use datafusion_common::utils::take_function_args;
@@ -30,6 +32,7 @@ use crate::make_array::make_array_udf;
 use crate::utils::make_scalar_function;
 
 use hashbrown::HashSet;
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -407,6 +410,16 @@ fn array_has_dispatch_for_array(
                 &offsets,
                 combined_nulls.as_ref(),
             )),
+            (DataType::Dictionary(_, value_type), _)
+                if !value_type.is_nested() && !value_type.is_floating() =>
+            {
+                Some(array_has_array_comparator(
+                    visible_values,
+                    needle,
+                    &offsets,
+                    combined_nulls.as_ref(),
+                )?)
+            }
             _ => None,
         }
     };
@@ -435,6 +448,37 @@ fn array_has_dispatch_for_array(
 /// Average list length past which the element-null path loses to the per-row
 /// `eq` kernel and bails to it (empirically measured).
 const NULL_FAST_PATH_MAX_LEN: usize = 512;
+
+/// Same-type comparator path for dictionary elements.
+///
+/// Arrow's `eq` kernel compares a scalar against a dictionary by scanning the
+/// dictionary's entire values array, which makes `array_has` quadratic when
+/// each row introduces new dictionary values. `make_comparator` compares two
+/// dictionaries in O(1) per element via `compare_dict`.
+fn array_has_array_comparator(
+    visible_values: &dyn Array,
+    needle: &dyn Array,
+    offsets: &[usize],
+    combined_nulls: Option<&NullBuffer>,
+) -> Result<BooleanBuffer> {
+    let cmp = make_comparator(visible_values, needle, SortOptions::default())?;
+    let element_nulls = visible_values.logical_nulls();
+    let needle_nulls = needle.logical_nulls();
+    let num_rows = offsets.len() - 1;
+    Ok(BooleanBuffer::collect_bool(num_rows, |i| {
+        if combined_nulls.is_some_and(|n| n.is_null(i))
+            || needle_nulls.as_ref().is_some_and(|n| n.is_null(i))
+        {
+            return false;
+        }
+        let start = offsets[i];
+        let end = offsets[i + 1];
+        (start..end).any(|j| {
+            element_nulls.as_ref().is_none_or(|n| n.is_valid(j))
+                && cmp(j, i) == Ordering::Equal
+        })
+    }))
+}
 
 /// Primitive fast path, two branches on element validity:
 ///
@@ -1764,6 +1808,156 @@ mod tests {
         assert_eq!(
             result.as_boolean().iter().collect::<Vec<_>>(),
             vec![Some(false), Some(true)]
+        );
+    }
+
+    #[test]
+    fn test_array_has_dictionary_array_needle() {
+        use arrow::array::{DictionaryArray, Float64Array, StringArray};
+        use arrow::buffer::NullBuffer;
+
+        let make_dict_list = |rows: Vec<Option<Vec<Option<&str>>>>| -> ArrayRef {
+            let mut offsets = vec![0i32];
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            let mut list_nulls = Vec::new();
+            for row in rows {
+                match row {
+                    Some(items) => {
+                        list_nulls.push(true);
+                        for item in items {
+                            match item {
+                                Some(s) => {
+                                    keys.push(Some(values.len() as i32));
+                                    values.push(s);
+                                }
+                                None => keys.push(None),
+                            }
+                        }
+                        offsets.push(keys.len() as i32);
+                    }
+                    None => {
+                        list_nulls.push(false);
+                        offsets.push(keys.len() as i32);
+                    }
+                }
+            }
+            let dict = DictionaryArray::new(
+                Int32Array::from(keys),
+                Arc::new(StringArray::from(values)),
+            );
+            let field = Arc::new(Field::new("item", dict.data_type().clone(), true));
+            Arc::new(ListArray::new(
+                field,
+                OffsetBuffer::new(offsets.into()),
+                Arc::new(dict),
+                Some(NullBuffer::from(list_nulls)),
+            ))
+        };
+
+        let invoke = |haystack: ArrayRef, needle: ArrayRef| -> ArrayRef {
+            let num_rows = haystack.len();
+            let return_type = DataType::Boolean;
+            ArrayHas::new()
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(haystack),
+                        ColumnarValue::Array(needle),
+                    ],
+                    arg_fields: vec![],
+                    number_rows: num_rows,
+                    return_field: Arc::new(Field::new("return", return_type, true)),
+                    config_options: Arc::new(ConfigOptions::default()),
+                })
+                .unwrap()
+                .into_array(num_rows)
+                .unwrap()
+        };
+
+        let haystack = make_dict_list(vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![Some("c"), None]),
+            None,
+            Some(vec![Some("d")]),
+            Some(vec![Some("e"), Some("f")]),
+        ]);
+        let needle: ArrayRef = Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![Some(0), Some(1), Some(2), None, Some(3)]),
+            Arc::new(StringArray::from(vec!["b", "z", "x", "f"])),
+        ));
+        let out = invoke(Arc::clone(&haystack), needle);
+        assert_eq!(
+            out.as_boolean().iter().collect::<Vec<_>>(),
+            vec![Some(true), Some(false), None, None, Some(true)]
+        );
+
+        // Sliced haystack checks offset rebasing.
+        let needle_sliced: ArrayRef = Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![Some(0), Some(1)]),
+            Arc::new(StringArray::from(vec!["c", "a"])),
+        ));
+        let out_sliced = invoke(haystack.slice(1, 2), needle_sliced);
+        assert_eq!(
+            out_sliced.as_boolean().iter().collect::<Vec<_>>(),
+            vec![Some(true), None]
+        );
+
+        // Float dictionaries stay on the eq fallback (matches compare_with_eq semantics).
+        let float_dict = DictionaryArray::new(
+            Int32Array::from(vec![Some(0)]),
+            Arc::new(Float64Array::from(vec![f64::NAN])),
+        );
+        let float_field =
+            Arc::new(Field::new("item", float_dict.data_type().clone(), true));
+        let float_haystack: ArrayRef = Arc::new(ListArray::new(
+            float_field,
+            OffsetBuffer::new(vec![0i32, 1].into()),
+            Arc::new(float_dict),
+            None,
+        ));
+        let float_needle: ArrayRef = Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![Some(0)]),
+            Arc::new(Float64Array::from(vec![f64::NAN])),
+        ));
+        let out_nan = invoke(float_haystack, float_needle);
+        assert_eq!(
+            out_nan.as_boolean().iter().collect::<Vec<_>>(),
+            vec![Some(true)]
+        );
+
+        // Mismatched types (dictionary haystack, plain Utf8 needle) stay on eq fallback.
+        let plain_needle: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("a"), Some("d")]));
+        let out_mixed = invoke(haystack.slice(0, 2), plain_needle);
+        assert_eq!(
+            out_mixed.as_boolean().iter().collect::<Vec<_>>(),
+            vec![Some(true), Some(false)]
+        );
+
+        // Valid dictionary key pointing to a NULL dictionary value must not match.
+        let dict_with_null_val = DictionaryArray::new(
+            Int32Array::from(vec![Some(0), Some(1)]),
+            Arc::new(StringArray::from(vec![None, Some("ok")])),
+        );
+        let null_val_field = Arc::new(Field::new(
+            "item",
+            dict_with_null_val.data_type().clone(),
+            true,
+        ));
+        let null_val_haystack: ArrayRef = Arc::new(ListArray::new(
+            null_val_field,
+            OffsetBuffer::new(vec![0i32, 2].into()),
+            Arc::new(dict_with_null_val),
+            None,
+        ));
+        let null_val_needle: ArrayRef = Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![Some(0)]),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+        ));
+        let out_null_val = invoke(null_val_haystack, null_val_needle);
+        assert_eq!(
+            out_null_val.as_boolean().iter().collect::<Vec<_>>(),
+            vec![Some(false)]
         );
     }
 }
