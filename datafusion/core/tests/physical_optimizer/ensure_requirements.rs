@@ -1790,3 +1790,49 @@ fn test_keep_sort_above_local_limit() -> Result<()> {
     ");
     Ok(())
 }
+
+/// Regression test for #18989: an empty multi-partition table with
+/// Sort -> Aggregate -> Sort -> Aggregate used to fail `SanityCheckPlan` because
+/// `parallelize_sorts` removed the `CoalescePartitionsExec` that satisfied the
+/// final aggregate's key-partitioning requirement.
+#[tokio::test]
+async fn test_empty_multipartition_sort_aggregate_sort_aggregate() -> Result<()> {
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::{SessionContext, col};
+    use datafusion_functions_aggregate::count::count_udaf;
+
+    let ctx = SessionContext::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("value", DataType::Float64, false),
+    ]));
+    let mem_table = MemTable::try_new(schema, vec![vec![], vec![]])?;
+    ctx.register_table("metrics", Arc::new(mem_table))?;
+
+    let df = ctx
+        .table("metrics")
+        .await?
+        .aggregate(
+            vec![col("region"), col("ts")],
+            vec![count_udaf().call(vec![col("value")])],
+        )?
+        .sort(vec![
+            col("region").sort(true, true),
+            col("ts").sort(true, true),
+        ])?
+        .aggregate(
+            vec![col("ts")],
+            vec![count_udaf().call(vec![col("count(metrics.value)")])],
+        )?
+        .sort(vec![col("ts").sort(true, true)])?;
+
+    let plan = df.create_physical_plan().await?;
+    let config = ConfigOptions::default();
+    check_plan_tree_sanity(&plan, &config.optimizer)?;
+
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 0);
+    Ok(())
+}
