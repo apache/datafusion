@@ -640,13 +640,22 @@ impl TopK {
                 break;
             }
 
+            // The heap orders `-0.0` before `0.0`, but comparisons treat them as
+            // equal, so a strict bound at a zero, or a tie-break on a later key,
+            // could drop rows that belong in the TopK. At a zero, keep both zeros
+            // and do not filter on any later key.
+            // Temporary: remove once both zeros sort as equal, see
+            // https://github.com/apache/datafusion/issues/26138
+            let float_zero = value.is_float_zero();
+
             // Create the appropriate operator based on sort order
-            let op = if sort_expr.options.descending {
+            let op = match (sort_expr.options.descending, float_zero) {
                 // For descending sort, we want col > threshold (exclude smaller values)
-                Operator::Gt
-            } else {
+                (true, false) => Operator::Gt,
+                (true, true) => Operator::GtEq,
                 // For ascending sort, we want col < threshold (exclude larger values)
-                Operator::Lt
+                (false, false) => Operator::Lt,
+                (false, true) => Operator::LtEq,
             };
 
             let value_null = value.is_null();
@@ -670,6 +679,17 @@ impl TopK {
                 (false, true) => is_not_null(Arc::clone(&sort_expr.expr))?,
                 (false, false) => comparison,
             };
+
+            if float_zero {
+                let filter = match prev_sort_expr.take() {
+                    None => comparison_with_null,
+                    Some(p) => {
+                        Arc::new(BinaryExpr::new(p, Operator::And, comparison_with_null))
+                    }
+                };
+                filters.push(filter);
+                break;
+            }
 
             let mut eq_expr = Arc::new(BinaryExpr::new(
                 Arc::clone(&sort_expr.expr),
@@ -4049,6 +4069,53 @@ mod tests {
         )?;
 
         Ok((schema, topk))
+    }
+
+    #[test]
+    fn test_build_filter_expression_float_zero_threshold() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("x", DataType::Float64, true),
+            Field::new("y", DataType::Int32, false),
+        ]);
+        let sort_key = |name: &str, descending: bool| -> Result<PhysicalSortExpr> {
+            Ok(PhysicalSortExpr {
+                expr: col(name, &schema)?,
+                options: SortOptions::new(descending, false),
+            })
+        };
+        let filter = |keys: &[PhysicalSortExpr], thresholds: &[ScalarValue]| {
+            TopK::build_filter_expression(keys, thresholds)
+                .map(|filter| filter.unwrap().to_string())
+        };
+        let float = |v: f64| ScalarValue::Float64(Some(v));
+        let int = |v: i32| ScalarValue::Int32(Some(v));
+
+        // Either zero gets an inclusive bound and drops the tie-break on `y`.
+        let asc = [sort_key("x", false)?, sort_key("y", false)?];
+        assert_eq!(filter(&asc, &[float(0.0), int(1)])?, "x@1 <= 0");
+        assert_eq!(filter(&asc, &[float(-0.0), int(1)])?, "x@1 <= -0");
+        let desc = [sort_key("x", true)?, sort_key("y", false)?];
+        assert_eq!(filter(&desc, &[float(0.0), int(1)])?, "x@1 >= 0");
+        assert_eq!(filter(&desc, &[float(-0.0), int(1)])?, "x@1 >= -0");
+
+        // Keys before the zero still filter.
+        let prefixed = [
+            sort_key("a", false)?,
+            sort_key("x", false)?,
+            sort_key("y", false)?,
+        ];
+        assert_eq!(
+            filter(&prefixed, &[int(1), float(0.0), int(5)])?,
+            "a@0 < 1 OR a@0 = 1 AND x@1 <= 0"
+        );
+
+        // Any other threshold keeps the strict bound and the tie-break.
+        assert_eq!(
+            filter(&asc, &[float(1.5), int(1)])?,
+            "x@1 < 1.5 OR x@1 = 1.5 AND y@2 < 1"
+        );
+        Ok(())
     }
 
     #[tokio::test]
