@@ -7115,6 +7115,41 @@ FROM key_distinct_fact f CROSS JOIN (SELECT id FROM key_distinct_dim WHERE id % 
 ----
 0 0
 
+# A known empty side leaves no rows to count, so count(col) needs no execution
+statement ok
+COPY (SELECT value AS id FROM generate_series(1, 10) WHERE value > 10)
+TO 'test_files/scratch/joins/key_distinct_empty.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_empty STORED AS PARQUET
+LOCATION 'test_files/scratch/joins/key_distinct_empty.parquet';
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT count(f.v) FROM key_distinct_fact f CROSS JOIN key_distinct_empty e;
+----
+physical_plan
+01)ProjectionExec: expr=[0 as count(f.v)]
+02)--PlaceholderRowExec
+
+query TT
+EXPLAIN SELECT count(f.v) FROM key_distinct_empty e CROSS JOIN key_distinct_fact f;
+----
+physical_plan
+01)ProjectionExec: expr=[0 as count(f.v)]
+02)--PlaceholderRowExec
+
+statement ok
+reset datafusion.explain.physical_plan_only;
+
+query II
+SELECT count(f.v), sum(f.c)
+FROM (SELECT v, 1 AS c FROM key_distinct_fact) f CROSS JOIN key_distinct_empty e;
+----
+0 NULL
+
 # An outer join keeps every key of its preserved side, but a LIMIT above it can
 # drop some. The join is estimated at 100 rows, which fits the LIMIT, but returns
 # 9802: each of the first 99 ids matches 99 rows, so 500 rows hold 6 ids.
@@ -7174,3 +7209,6 @@ DROP TABLE key_distinct_dim;
 
 statement ok
 DROP TABLE key_distinct_skew;
+
+statement ok
+DROP TABLE key_distinct_empty;

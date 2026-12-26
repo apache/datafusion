@@ -533,7 +533,8 @@ fn stats_cartesian_product(
     let right_col_stats = right_stats.column_statistics;
 
     // An empty other side drops every row, so exact values stay exact only if the
-    // other side is known to have rows.
+    // other side is known to have rows. Null counts don't need this: multiplying
+    // by the other side's row count already gives an exact 0 for an empty side.
     let relax_exactness = |s: ColumnStatistics, other_row_count: Precision<usize>| {
         if matches!(other_row_count, Precision::Exact(rows) if rows > 0) {
             s
@@ -542,15 +543,16 @@ fn stats_cartesian_product(
         }
     };
 
-    // the null counts must be multiplied by the row counts of the other side (if defined)
-    // Min, max and distinct_count on the other hand are invariants.
+    // The null counts and sums must be multiplied by the row counts of the other side
+    // (if defined). Min, max and distinct_count keep their values.
     let cross_join_stats = left_col_stats
         .into_iter()
         .map(|s| {
+            let null_count = s.null_count.multiply(&right_row_count);
             let s = relax_exactness(s, right_row_count);
             let widened_sum = s.sum_value.cast_to_sum_type();
             ColumnStatistics {
-                null_count: s.null_count.multiply(&right_row_count),
+                null_count,
                 distinct_count: s.distinct_count,
                 min_value: s.min_value,
                 max_value: s.max_value,
@@ -568,10 +570,11 @@ fn stats_cartesian_product(
             }
         })
         .chain(right_col_stats.into_iter().map(|s| {
+            let null_count = s.null_count.multiply(&left_row_count);
             let s = relax_exactness(s, left_row_count);
             let widened_sum = s.sum_value.cast_to_sum_type();
             ColumnStatistics {
-                null_count: s.null_count.multiply(&left_row_count),
+                null_count,
                 distinct_count: s.distinct_count,
                 min_value: s.min_value,
                 max_value: s.max_value,
