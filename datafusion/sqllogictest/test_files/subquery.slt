@@ -5251,26 +5251,22 @@ SELECT o.a, EXISTS (
   SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) FROM t27691 o ORDER BY o.a;
 
-# Below an Unnest, the aggregate is still pulled up. These queries give no
-# row for an outer row without a match either way.
-query I
+# Below an Unnest, a regrouped scalar aggregate stays correlated to avoid
+# wrong results (see #27829).
+# Expected: 1, 2.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT o.a FROM t27691 o WHERE o.a IN (
   SELECT unnest(make_array(m)) FROM (SELECT max(a) m FROM t27691_i WHERE a = o.a) e
 ) ORDER BY o.a;
-----
-1
-2
 
-query I
+# Expected: 1, 2.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (
     SELECT unnest(make_array(c)) v
     FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
   ) y WHERE v > 0
 ) ORDER BY o.a;
-----
-1
-2
 
 # An aggregate without GROUP BY that reads no outer column does not.
 query I
@@ -5307,6 +5303,36 @@ query error DataFusion error: This feature is not implemented: Physical plan doe
 SELECT (
   SELECT count(*) FROM (SELECT a AS x FROM t27691_i) e, t27691_u u WHERE e.x < o.a
 ) FROM t27691 o;
+
+# EXISTS / NOT EXISTS / IN over unnest of a correlated count(*) without GROUP BY
+# stay correlated rather than dropping outer rows with no match.
+# See https://github.com/apache/datafusion/issues/27829
+# Expected: 1, 2, 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
+# Expected: no rows.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a FROM t27691 o WHERE NOT EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
+# Expected: (1, true), (2, true), (4, true).
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
+SELECT o.a, EXISTS (
+  SELECT unnest(make_array(c, c))
+  FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) FROM t27691 o ORDER BY o.a;
+
+# Expected: 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
+SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
+  SELECT unnest(make_array(c)) FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
 
 statement ok
 DROP TABLE t27691;
