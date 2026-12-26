@@ -9,8 +9,7 @@ use std::mem::size_of;
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
-use arrow::buffer::BooleanBuffer;
+use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::ArrowNumericType;
 use datafusion_common::{Result, ScalarValue, internal_err};
 
@@ -97,7 +96,9 @@ pub struct ArrayMap {
     // If next is empty, it means there are no duplicate keys (no conflicts).
     // It uses the same chain-based conflict resolution as [`JoinHashMapType`].
     next: Vec<u32>,
-    num_of_distinct_key: usize,
+    // One build row index per distinct key, so that listing the keys does not
+    // read every slot of `data`.
+    distinct_rows: Vec<u32>,
 }
 
 impl ArrayMap {
@@ -137,8 +138,10 @@ impl ArrayMap {
             return usize::MAX;
         }
         let size = (range + 1) as usize;
-        size.saturating_mul(size_of::<u32>())
-            .saturating_add(num_rows.saturating_mul(size_of::<u32>()))
+        // `data`, `next` and `distinct_rows`
+        size.saturating_add(num_rows)
+            .saturating_add(num_rows.min(size))
+            .saturating_mul(size_of::<u32>())
     }
 
     pub fn calculate_range(min_val: u64, max_val: u64) -> u64 {
@@ -169,7 +172,8 @@ impl ArrayMap {
 
         let mut data: Vec<u32> = vec![0; size];
         let mut next: Vec<u32> = vec![];
-        let mut num_of_distinct_key = 0;
+        // Do not grow the vector past the estimate, which the caller reserved.
+        let mut distinct_rows: Vec<u32> = Vec::with_capacity(array.len().min(size));
 
         downcast_supported_integer!(
             array.data_type() => (
@@ -178,7 +182,7 @@ impl ArrayMap {
                 min_val,
                 &mut data,
                 &mut next,
-                &mut num_of_distinct_key
+                &mut distinct_rows
             )
         )?;
 
@@ -186,7 +190,7 @@ impl ArrayMap {
             data,
             offset: min_val,
             next,
-            num_of_distinct_key,
+            distinct_rows,
         })
     }
 
@@ -195,7 +199,7 @@ impl ArrayMap {
         offset_val: u64,
         data: &mut [u32],
         next: &mut Vec<u32>,
-        num_of_distinct_key: &mut usize,
+        distinct_rows: &mut Vec<u32>,
     ) -> Result<()>
     where
         T::Native: AsPrimitive<u64>,
@@ -215,7 +219,7 @@ impl ArrayMap {
                     }
                     next[i] = data[idx]
                 } else {
-                    *num_of_distinct_key += 1;
+                    distinct_rows.push(i as u32);
                 }
                 data[idx] = (i) as u32 + 1;
             }
@@ -223,13 +227,19 @@ impl ArrayMap {
         Ok(())
     }
 
+    /// The index of one build row for each distinct key.
+    pub(crate) fn distinct_rows(&self) -> impl Iterator<Item = u32> + '_ {
+        self.distinct_rows.iter().copied()
+    }
+
     pub fn num_of_distinct_key(&self) -> usize {
-        self.num_of_distinct_key
+        self.distinct_rows.len()
     }
 
     /// Returns the memory usage of this [`ArrayMap`] in bytes.
     pub fn size(&self) -> usize {
-        self.data.capacity() * size_of::<u32>() + self.next.capacity() * size_of::<u32>()
+        (self.data.capacity() + self.next.capacity() + self.distinct_rows.capacity())
+            * size_of::<u32>()
     }
 
     pub fn get_matched_indices_with_limit_offset(
@@ -374,43 +384,6 @@ impl ArrayMap {
         }
         Ok(None)
     }
-
-    pub fn contain_keys(&self, probe_side_keys: &[ArrayRef]) -> Result<BooleanArray> {
-        if probe_side_keys.len() != 1 {
-            return internal_err!(
-                "ArrayMap join expects 1 join key, but got {}",
-                probe_side_keys.len()
-            );
-        }
-        let array = &probe_side_keys[0];
-
-        downcast_supported_integer!(
-            array.data_type() => (
-                contain_keys_helper,
-                self,
-                array
-            )
-        )
-    }
-
-    fn contain_keys_helper<T: ArrowNumericType>(
-        &self,
-        array: &ArrayRef,
-    ) -> Result<BooleanArray>
-    where
-        T::Native: AsPrimitive<u64>,
-    {
-        let arr = array.as_primitive::<T>();
-        let buffer = BooleanBuffer::collect_bool(arr.len(), |i| {
-            if arr.is_null(i) {
-                return false;
-            }
-            // SAFETY: i is within bounds [0, arr.len())
-            let key: u64 = unsafe { arr.value_unchecked(i) }.as_();
-            self.get_value(key).is_some()
-        });
-        Ok(BooleanArray::new(buffer, None))
-    }
 }
 
 #[cfg(test)]
@@ -420,6 +393,39 @@ mod tests {
     use arrow::array::Int64Array;
     use arrow::array::UInt64Array;
     use std::sync::Arc;
+
+    #[test]
+    fn distinct_rows_has_one_row_per_key() -> Result<()> {
+        let build: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(3),
+            Some(1),
+            None,
+            Some(3),
+            Some(1),
+        ]));
+        let map = ArrayMap::try_new(&build, 1, 3)?;
+        // One row for each of the keys 3 and 1.
+        let mut rows: Vec<u32> = map.distinct_rows().collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [3, 4]);
+        Ok(())
+    }
+
+    /// The join reserves the estimate and never measures the map.
+    #[test]
+    fn size_is_at_most_the_estimate() -> Result<()> {
+        let unique: Vec<i32> = (0..1025).collect();
+        let one_duplicate: Vec<i32> = (0..1025).chain([0]).collect();
+        let many_duplicates: Vec<i32> = (0..5000).map(|i| i % 10).collect();
+        for keys in [unique, one_duplicate, many_duplicates] {
+            let max = *keys.iter().max().unwrap() as u64;
+            let estimate = ArrayMap::estimate_memory_size(0, max, keys.len());
+            let build: ArrayRef = Arc::new(Int32Array::from(keys));
+            let size = ArrayMap::try_new(&build, 0, max)?.size();
+            assert!(size <= estimate, "size {size}, estimate {estimate}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_array_map_limit_offset_duplicate_elements() -> Result<()> {
@@ -545,12 +551,6 @@ mod tests {
         assert_eq!(matched_probe_indices, vec![0]);
         assert_eq!(matched_build_indices, vec![3]);
         assert!(next.is_none());
-
-        let contains = map.contain_keys(&probe)?;
-        assert!(contains.value(0));
-        assert!(!contains.value(1));
-        assert!(!contains.value(2));
-        assert!(!contains.value(3));
 
         Ok(())
     }

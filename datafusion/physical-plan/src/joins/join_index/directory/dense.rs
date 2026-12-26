@@ -8,7 +8,8 @@ use std::mem::size_of;
 
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
-use arrow::datatypes::{ArrowPrimitiveType, DataType};
+use arrow::datatypes::ArrowPrimitiveType;
+use datafusion_common::hash_utils::RandomState;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use num_traits::AsPrimitive;
@@ -17,6 +18,7 @@ use super::super::matches::{
     LookupResult, MatchHandle, MatchHandles, MatchedGroups, RowId, bitmap_bytes,
 };
 use super::Probe;
+use super::integer::integer_hasher;
 use crate::joins::array_map::ArrayMap;
 
 // Plain loops let the build body inline and give NULL-free arrays a separate path.
@@ -67,6 +69,8 @@ pub(super) struct DenseIntegerDirectory<T> {
     is_group: Option<BooleanBuffer>,
     /// Distinct matchable build keys.
     distinct: usize,
+    /// See [`integer_hasher`].
+    hash_key: fn(u64, &RandomState) -> u64,
     /// Every matchable build key has at most one row.
     build_unique: bool,
 }
@@ -114,6 +118,9 @@ impl<T: RowId> DenseIntegerDirectory<T> {
         if valid.is_none() && key_array.null_count() > 0 {
             return internal_err!("Dense join index cannot store NULL keys");
         }
+        let Some(hash_key) = integer_hasher(key_array.data_type()) else {
+            return internal_err!("Dense join index requires an integer key");
+        };
         let len = range as usize + 1;
         let bytes = len
             .checked_mul(size_of::<T>())
@@ -197,6 +204,7 @@ impl<T: RowId> DenseIntegerDirectory<T> {
             slots,
             is_group,
             distinct,
+            hash_key,
             build_unique: num_groups == 0,
         };
         Ok((dense, MatchedGroups { offsets, rows }))
@@ -280,33 +288,35 @@ impl<T: RowId> DenseIntegerDirectory<T> {
         }))
     }
 
-    /// Dynamic filters need membership only. Read the typed keys directly, so
-    /// filtering allocates only its Boolean output, with no integer-key copy.
-    pub(super) fn contain_keys(&self, array: &ArrayRef) -> Result<BooleanArray> {
-        macro_rules! contains {
-            ($type:ty) => {{
-                let array = array.as_primitive::<$type>();
-                let has_nulls = array.null_count() > 0;
-                let values = BooleanBuffer::collect_bool(array.len(), |row| {
-                    if has_nulls && array.is_null(row) {
-                        false
-                    } else {
-                        self.get(array.value(row).as_()).is_some()
-                    }
-                });
-                Ok(BooleanArray::new(values, None))
-            }};
-        }
-        match array.data_type() {
-            DataType::Int8 => contains!(arrow::datatypes::Int8Type),
-            DataType::Int16 => contains!(arrow::datatypes::Int16Type),
-            DataType::Int32 => contains!(arrow::datatypes::Int32Type),
-            DataType::Int64 => contains!(arrow::datatypes::Int64Type),
-            DataType::UInt8 => contains!(arrow::datatypes::UInt8Type),
-            DataType::UInt16 => contains!(arrow::datatypes::UInt16Type),
-            DataType::UInt32 => contains!(arrow::datatypes::UInt32Type),
-            DataType::UInt64 => contains!(arrow::datatypes::UInt64Type),
-            _ => internal_err!("Dense join index requires integer keys"),
+    /// See [`JoinIndexMap::for_each_distinct_hash`](super::super::JoinIndexMap::for_each_distinct_hash).
+    ///
+    /// The position of a slot gives its key, so this reads no build row. It
+    /// reads every slot, like [`Self::build`]. Each partition of a hash
+    /// partitioned build can span the whole key range, so most slots can be
+    /// empty.
+    pub(super) fn for_each_distinct_hash(
+        &self,
+        random_state: &RandomState,
+        f: &mut dyn FnMut(u64),
+    ) {
+        const CHUNK: usize = 64;
+        for (index, chunk) in self.slots.chunks(CHUNK).enumerate() {
+            // No early exit, so that the compiler can vectorize this
+            let used = chunk
+                .iter()
+                .fold(false, |used, slot| used | (slot.as_index() != 0));
+            if !used {
+                continue;
+            }
+            for (position, slot) in chunk.iter().enumerate() {
+                if slot.as_index() != 0 {
+                    let position = (index * CHUNK + position) as u64;
+                    f((self.hash_key)(
+                        self.offset.wrapping_add(position),
+                        random_state,
+                    ));
+                }
+            }
         }
     }
 

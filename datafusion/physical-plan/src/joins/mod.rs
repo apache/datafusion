@@ -7,7 +7,6 @@
 use core::fmt;
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
-use std::sync::Arc;
 
 use arrow::array::BooleanBufferBuilder;
 pub use asof_join::{AsOfJoinExec, AsOfMatchExpr};
@@ -20,7 +19,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 ///
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-pub use hash_join::HashTableLookupExpr;
+pub use hash_join::BloomFilterExpr;
 pub use hash_join::{
     HashExpr, HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild, SeededRandomState,
 };
@@ -98,37 +97,23 @@ impl Map {
     }
 }
 
-/// A [`Map`] and the reservation for its memory, which the dynamic filter
-/// shares for as long as the plan lives. Held together, the memory stays
-/// reserved until the last holder drops the map.
+/// A [`Map`] and the reservation for its memory. Held together, the memory
+/// stays reserved until the last holder drops the map.
 pub(crate) struct ReservedMap {
-    /// Shared, as [`HashTableLookupExpr::new`] takes one and compares by it.
-    map: Arc<Map>,
+    map: Map,
     /// Also charged for data kept with the map, such as the pruning bitmap.
-    /// `None` for a map built outside a join; see [`HashTableLookupExpr::new`].
     // Keep the reservation after the map it accounts for.
-    reservation: Option<MemoryReservation>,
+    reservation: MemoryReservation,
 }
 
 impl ReservedMap {
     /// Wraps `map` with the reservation it was charged to.
     pub(crate) fn new(map: Map, reservation: MemoryReservation) -> Self {
-        Self {
-            map: Arc::new(map),
-            reservation: Some(reservation),
-        }
-    }
-
-    /// Wraps a map that was not charged to a pool.
-    pub(crate) fn unreserved(map: Arc<Map>) -> Self {
-        Self {
-            map,
-            reservation: None,
-        }
+        Self { map, reservation }
     }
 
     pub(crate) fn reserved_bytes(&self) -> usize {
-        self.reservation.as_ref().map_or(0, MemoryReservation::size)
+        self.reservation.size()
     }
 }
 
