@@ -2254,6 +2254,9 @@ impl Expr {
                     scalar_arguments: &scalar_arguments,
                 })
             }
+            // An uncorrelated scalar subquery does not depend on outer rows, so
+            // moving it past a join or guard does not change its input.
+            Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
             Expr::Negative(_)
             | Expr::SimilarTo(_)
             | Expr::HigherOrderFunction(_)
@@ -2261,7 +2264,6 @@ impl Expr {
             | Expr::WindowFunction(_)
             | Expr::Exists(_)
             | Expr::InSubquery(_)
-            | Expr::ScalarSubquery(_)
             | Expr::SetComparison(_)
             | Expr::GroupingSet(_)
             | Expr::Unnest(_)

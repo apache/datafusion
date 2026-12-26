@@ -61,7 +61,7 @@ impl CastPredicatePreimage {
 /// widenings, and unwrapping `Dictionary` values into an infallible target.
 pub fn is_infallible_cast(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
-    if from == to {
+    if from == to || is_lossless_decimal_cast(from, to) {
         return true;
     }
     match (from, to) {

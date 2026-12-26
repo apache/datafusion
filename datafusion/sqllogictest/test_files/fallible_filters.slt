@@ -22,6 +22,21 @@
 statement ok
 CREATE TABLE t AS VALUES ('num', '50', 2), ('text', 'abc', 0);
 
+statement ok
+CREATE TABLE k_num (kind TEXT) AS VALUES ('num');
+
+statement ok
+CREATE TABLE k_text (kind TEXT) AS VALUES ('text');
+
+statement ok
+CREATE TABLE k_flag (kind TEXT, flag INT) AS VALUES ('num', 1);
+
+statement ok
+CREATE TABLE k_target (kind TEXT, target INT) AS VALUES ('num', 50);
+
+statement ok
+CREATE TABLE k_id (id INT) AS VALUES (1);
+
 # Case 1: reorder_predicates must not move a fallible cast ahead of a regex guard.
 query I
 SELECT count(*) FROM t WHERE column2 ~ '^[0-9]+$' AND CAST(column2 AS INT) = 50;
@@ -38,7 +53,7 @@ SELECT count(*) FROM t WHERE column1 LIKE 'nu%' AND 100 / column3 = 50;
 query I
 SELECT count(*)
 FROM t
-JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+JOIN k_num k ON t.column1 = k.kind
 WHERE CAST(t.column2 AS INT) = 50;
 ----
 1
@@ -47,7 +62,7 @@ WHERE CAST(t.column2 AS INT) = 50;
 query I
 SELECT count(*)
 FROM t
-JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+JOIN k_num k ON t.column1 = k.kind
 WHERE 100 / t.column3 = 50;
 ----
 1
@@ -71,7 +86,7 @@ WHERE CAST(t_valid.column1 AS INT) = 50;
 query I
 SELECT count(*)
 FROM t
-JOIN (VALUES ('num', 1)) k(kind, flag) ON t.column1 = k.kind
+JOIN k_flag k ON t.column1 = k.kind
 WHERE (CAST(t.column2 AS INT) = 50 AND k.flag = 1)
    OR (CAST(t.column2 AS INT) = 60 AND k.flag = 2);
 ----
@@ -80,7 +95,7 @@ WHERE (CAST(t.column2 AS INT) = 50 AND k.flag = 1)
 # Case 2: right-only fallible WHERE predicate stays above the join.
 query I
 SELECT count(*)
-FROM (VALUES ('num')) k(kind)
+FROM k_num k
 JOIN t ON k.kind = t.column1
 WHERE CAST(t.column2 AS INT) = 50;
 ----
@@ -90,14 +105,14 @@ WHERE CAST(t.column2 AS INT) = 50;
 query I
 SELECT count(*)
 FROM t
-JOIN (VALUES ('num')) k(kind)
+JOIN k_num k
   ON t.column1 = k.kind AND CAST(t.column2 AS INT) = 50;
 ----
 1
 
 query I
 SELECT count(*)
-FROM (VALUES ('num')) k(kind)
+FROM k_num k
 JOIN t
   ON k.kind = t.column1 AND CAST(t.column2 AS INT) = 50;
 ----
@@ -107,7 +122,7 @@ JOIN t
 query I
 SELECT count(*)
 FROM t
-JOIN (VALUES ('num', 50)) k(kind, target) ON t.column1 = k.kind
+JOIN k_target k ON t.column1 = k.kind
 WHERE CAST(t.column2 AS INT) = k.target;
 ----
 1
@@ -115,7 +130,7 @@ WHERE CAST(t.column2 AS INT) = k.target;
 # Case 2: outer, semi, and anti joins with fallible filters.
 query I
 SELECT count(*)
-FROM (VALUES ('num')) k(kind)
+FROM k_num k
 LEFT JOIN t ON k.kind = t.column1
 WHERE CAST(t.column2 AS INT) = 50;
 ----
@@ -124,7 +139,7 @@ WHERE CAST(t.column2 AS INT) = 50;
 query I
 SELECT count(*)
 FROM t
-RIGHT JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+RIGHT JOIN k_num k ON t.column1 = k.kind
 WHERE CAST(t.column2 AS INT) = 50;
 ----
 1
@@ -132,7 +147,7 @@ WHERE CAST(t.column2 AS INT) = 50;
 query I
 SELECT count(*)
 FROM t
-WHERE EXISTS (SELECT 1 FROM (VALUES ('num')) k(kind) WHERE k.kind = t.column1)
+WHERE EXISTS (SELECT 1 FROM k_num k WHERE k.kind = t.column1)
   AND CAST(t.column2 AS INT) = 50;
 ----
 1
@@ -140,33 +155,42 @@ WHERE EXISTS (SELECT 1 FROM (VALUES ('num')) k(kind) WHERE k.kind = t.column1)
 query I
 SELECT count(*)
 FROM t
-WHERE NOT EXISTS (SELECT 1 FROM (VALUES ('text')) k(kind) WHERE k.kind = t.column1)
+WHERE NOT EXISTS (SELECT 1 FROM k_text k WHERE k.kind = t.column1)
   AND CAST(t.column2 AS INT) = 50;
 ----
 1
 
 # Case 2: power(0.0, -1.0) and substr(s, 1, -1) are fallible and must stay above joins.
+statement ok
+CREATE TABLE t_power (id INT, base DOUBLE, exp DOUBLE) AS VALUES (1, 2.0, -1.0), (2, 0.0, -1.0);
+
 query I
 SELECT count(*)
-FROM (VALUES (1, 2.0, -1.0), (2, 0.0, -1.0)) p(id, base, exp)
-JOIN (VALUES (1)) k(id) ON p.id = k.id
+FROM t_power p
+JOIN k_id k ON p.id = k.id
 WHERE power(p.base, p.exp) > 0.0;
 ----
 1
 
+statement ok
+CREATE TABLE t_substr (id INT, val TEXT, n BIGINT) AS VALUES (1, 'hello', 2), (2, 'hello', -1);
+
 query I
 SELECT count(*)
-FROM (VALUES (1, 'hello', 2), (2, 'hello', -1)) s(id, val, n)
-JOIN (VALUES (1)) k(id) ON s.id = k.id
+FROM t_substr s
+JOIN k_id k ON s.id = k.id
 WHERE substr(s.val, 1, s.n) = 'he';
 ----
 1
 
 # Case 2: Aggregate HAVING guard before a fallible group-key predicate.
+statement ok
+CREATE TABLE t_agg AS VALUES ('50'), ('50'), ('abc');
+
 query I
 SELECT count(*) FROM (
   SELECT column1 AS s, count(*) AS cnt
-  FROM (VALUES ('50'), ('50'), ('abc')) a
+  FROM t_agg
   GROUP BY column1
   HAVING count(*) > 1 AND CAST(column1 AS INT) = 50
 );
@@ -177,24 +201,30 @@ SELECT count(*) FROM (
 query I
 SELECT count(*) FROM (
   SELECT column1 AS s, row_number() OVER (PARTITION BY column1) AS rn
-  FROM (VALUES ('50'), ('50'), ('abc')) a
+  FROM t_agg
 ) WHERE rn > 1 AND CAST(s AS INT) = 50;
 ----
 1
 
 # Case 2: Unnest drops empty-array rows and guards unnest-column filters.
-query I
-SELECT count(*) FROM (
-  SELECT column1 AS s, unnest(column2) AS u
-  FROM (VALUES ('50', [1]), ('abc', [])) a
-) WHERE CAST(s AS INT) = 50;
-----
-1
+statement ok
+CREATE TABLE t_unnest1 AS VALUES ('50', [1]), ('abc', []);
 
 query I
 SELECT count(*) FROM (
   SELECT column1 AS s, unnest(column2) AS u
-  FROM (VALUES ('50', [1]), ('abc', [2])) a
+  FROM t_unnest1
+) WHERE CAST(s AS INT) = 50;
+----
+1
+
+statement ok
+CREATE TABLE t_unnest2 AS VALUES ('50', [1]), ('abc', [2]);
+
+query I
+SELECT count(*) FROM (
+  SELECT column1 AS s, unnest(column2) AS u
+  FROM t_unnest2
 ) WHERE u = 1 AND CAST(s AS INT) = 50;
 ----
 1
@@ -208,10 +238,13 @@ SELECT count(*) FROM (
 0
 
 # Case 2: Expression shapes (abs(INT_MIN), negation, modulo, COALESCE/NOT/TRY_CAST wrapping fallible children).
+statement ok
+CREATE TABLE t_nums (id INT, x INT) AS VALUES (1, 5), (2, -2147483648);
+
 query I
 SELECT count(*)
-FROM (VALUES (1, 5), (2, -2147483648)) nums(id, x)
-JOIN (VALUES (1)) k(id) ON nums.id = k.id
+FROM t_nums nums
+JOIN k_id k ON nums.id = k.id
 WHERE abs(nums.x) = 5 AND -nums.x = -5;
 ----
 1
@@ -219,7 +252,7 @@ WHERE abs(nums.x) = 5 AND -nums.x = -5;
 query I
 SELECT count(*)
 FROM t
-JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+JOIN k_num k ON t.column1 = k.kind
 WHERE COALESCE(CAST(t.column2 AS INT), 0) = 50
   AND NOT (CAST(t.column2 AS INT) = 99)
   AND TRY_CAST(100 / t.column3 AS VARCHAR) = '50'
@@ -231,33 +264,30 @@ WHERE COALESCE(CAST(t.column2 AS INT), 0) = 50
 query TT
 EXPLAIN SELECT count(*)
 FROM t
-JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+JOIN k_num k ON t.column1 = k.kind
 WHERE lower(t.column1) = 'num' AND CAST(t.column3 AS BIGINT) = 2;
 ----
 logical_plan
 01)Projection: count(Int64(1)) AS count(*)
 02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
 03)----Projection:
-04)------Inner Join: t.column1 = k.kind
+04)------Inner Join: CAST(t.column1 AS Utf8View) = k.kind
 05)--------Projection: t.column1
 06)----------Filter: t.column3 = Int64(2) AND lower(t.column1) = Utf8("num")
 07)------------TableScan: t projection=[column1, column3]
 08)--------SubqueryAlias: k
-09)----------Projection: column1 AS kind
-10)------------Filter: lower(column1) = Utf8("num")
-11)--------------Values: (Utf8("num"))
+09)----------TableScan: k_num projection=[kind]
 physical_plan
 01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
 02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
 03)----CoalescePartitionsExec
 04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
-05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(kind@0, column1@0)], projection=[]
-06)----------ProjectionExec: expr=[column1@0 as kind]
-07)------------FilterExec: lower(column1@0) = num
-08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
-09)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-10)------------FilterExec: column3@1 = 2 AND lower(column1@0) = num, projection=[column1@0]
-11)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(kind@0, CAST(t.column1 AS Utf8View)@1)], projection=[]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------ProjectionExec: expr=[column1@0 as column1, CAST(column1@0 AS Utf8View) as CAST(t.column1 AS Utf8View)]
+08)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+09)--------------FilterExec: column3@1 = 2 AND lower(column1@0) = num, projection=[column1@0]
+10)----------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Case 3: Parquet row filter reordering must keep fallible conjuncts after guards.
 query I
@@ -347,7 +377,40 @@ statement ok
 DROP TABLE t;
 
 statement ok
+DROP TABLE k_num;
+
+statement ok
+DROP TABLE k_text;
+
+statement ok
+DROP TABLE k_flag;
+
+statement ok
+DROP TABLE k_target;
+
+statement ok
+DROP TABLE k_id;
+
+statement ok
 DROP TABLE t_valid;
 
 statement ok
 DROP TABLE t_mixed;
+
+statement ok
+DROP TABLE t_power;
+
+statement ok
+DROP TABLE t_substr;
+
+statement ok
+DROP TABLE t_agg;
+
+statement ok
+DROP TABLE t_unnest1;
+
+statement ok
+DROP TABLE t_unnest2;
+
+statement ok
+DROP TABLE t_nums;
