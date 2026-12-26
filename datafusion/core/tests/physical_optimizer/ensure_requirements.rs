@@ -43,7 +43,7 @@ use datafusion_physical_plan::{
 use datafusion_physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
 
-use datafusion_common::{JoinType, NullEquality};
+use datafusion_common::{Constraint, Constraints, JoinType, NullEquality};
 use datafusion_physical_expr::Distribution;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -72,6 +72,18 @@ impl MockMultiPartitionExec {
             vec![Arc::new(Column::new("a", 0))],
             partition_count,
         ))
+    }
+
+    fn with_primary_key_on_a(self) -> Self {
+        let mut properties = PlanProperties::clone(&self.properties);
+        properties
+            .eq_properties
+            .set_constraints(Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                vec![0],
+            )]));
+        Self {
+            properties: Arc::new(properties),
+        }
     }
 
     fn with_partitioning(partitioning: Partitioning) -> Self {
@@ -1970,6 +1982,34 @@ fn test_push_sort_through_right_mark_sort_merge_join() -> Result<()> {
         RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
           MockMultiPartitionExec
         SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// Ordering the left input by its primary key `a` also orders it by `[a, b]`, so
+/// no sort is added there, but the join only reports that its output is ordered
+/// by `a`.
+#[test]
+fn test_keep_sort_above_sort_merge_join_with_primary_key_input() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort = sort_over_sort_merge_join(
+        MockMultiPartitionExec::new(1).with_primary_key_on_a(),
+        MockMultiPartitionExec::new(1),
+        JoinType::Left,
+        vec![1, 0],
+        ordering,
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortExec: expr=[a@1 ASC NULLS LAST, b@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=Left, on=[(a@0, a@0)], projection=[b@1, a@0]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
           RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
             MockMultiPartitionExec
     ");

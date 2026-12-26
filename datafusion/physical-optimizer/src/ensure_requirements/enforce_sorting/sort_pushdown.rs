@@ -810,10 +810,15 @@ fn try_pushdown_requirements_to_join(
     let mut smj_required_orderings = smj.required_input_ordering();
 
     let ordering = LexOrdering::new(sort_exprs.clone());
+    // If the input already satisfies `sort_exprs`, for example `[a, b]` when it is
+    // sorted on its primary key `a`, no sort is added there. The join's output
+    // ordering would not change, so keep the sort above the join.
     let (new_left_ordering, new_right_ordering) = match push_side {
         JoinSide::Left => {
             let mut left_eq_properties = smj.left().equivalence_properties().clone();
-            left_eq_properties.reorder(sort_exprs)?;
+            if !left_eq_properties.reorder(sort_exprs)? {
+                return Ok(None);
+            }
             let Some(left_requirement) = smj_required_orderings.swap_remove(0) else {
                 return Ok(None);
             };
@@ -827,7 +832,9 @@ fn try_pushdown_requirements_to_join(
         }
         JoinSide::Right => {
             let mut right_eq_properties = smj.right().equivalence_properties().clone();
-            right_eq_properties.reorder(sort_exprs)?;
+            if !right_eq_properties.reorder(sort_exprs)? {
+                return Ok(None);
+            }
             let Some(right_requirement) = smj_required_orderings.swap_remove(1) else {
                 return Ok(None);
             };
