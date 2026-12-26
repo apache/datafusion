@@ -200,6 +200,36 @@ SELECT k, (SELECT max(v) FROM d d2 WHERE d2.k = d.k GROUP BY d2.k, d2.v) FROM d 
 statement ok
 DROP TABLE d;
 
+statement ok
+CREATE TABLE pk (k INT, v INT, PRIMARY KEY (k)) AS VALUES (1, 10);
+
+# correlated_scalar_subquery_group_by_primary_key
+# The planner adds i.v to the GROUP BY because i.k determines it
+query I
+SELECT (SELECT max(v) FROM pk AS i WHERE i.k = pk.k GROUP BY i.k) FROM pk;
+----
+10
+
+statement ok
+DROP TABLE pk;
+
+statement ok
+CREATE TABLE pk2 (a INT, b INT, v INT, PRIMARY KEY (a, b)) AS VALUES (1, 1, 10);
+
+# correlated_scalar_subquery_group_by_composite_primary_key
+query I
+SELECT (SELECT max(v) FROM pk2 AS i WHERE i.a = pk2.a AND i.b = pk2.b GROUP BY i.a, i.b) FROM pk2;
+----
+10
+
+# correlated_scalar_subquery_group_by_part_of_composite_primary_key
+# i.b is not correlated, so one outer row can produce several groups
+query error A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
+SELECT (SELECT max(v) FROM pk2 AS i WHERE i.a = pk2.a GROUP BY i.a, i.b) FROM pk2;
+
+statement ok
+DROP TABLE pk2;
+
 # https://github.com/apache/datafusion/issues/16134
 statement ok
 set datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
