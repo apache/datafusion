@@ -221,19 +221,23 @@ const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
 /// Below this size a batch is never charged, whatever its row count.
 const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
 
-/// Bytes to reserve for a batch that waits between operators: the bytes its rows
-/// reference, or 0 unless they exceed both [`MAX_IN_FLIGHT_STATE_BYTES_PER_ROW`]
-/// per row and [`MIN_CHARGED_STATE_BATCH_BYTES`]. [`CoalescePartitionsExec`] applies
-/// it to every queued batch, not only aggregate states.
-///
-/// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
-pub(crate) fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+    let buffer_bytes =
+        datafusion_common::utils::memory::get_record_batch_memory_size(batch);
+    in_flight_batch_reservation_bytes(batch, buffer_bytes)
+}
+
+/// Bytes to reserve for a batch waiting between operators, capped at its
+/// unique buffer size. The coalesce queue also needs that size to distinguish
+/// batches charged in full from slices.
+pub(crate) fn in_flight_batch_reservation_bytes(
+    batch: &RecordBatch,
+    buffer_bytes: usize,
+) -> usize {
     let in_flight_bytes = batch
         .num_rows()
         .saturating_mul(MAX_IN_FLIGHT_STATE_BYTES_PER_ROW)
         .max(MIN_CHARGED_STATE_BATCH_BYTES);
-    let buffer_bytes =
-        datafusion_common::utils::memory::get_record_batch_memory_size(batch);
     if buffer_bytes <= in_flight_bytes {
         return 0;
     }
@@ -242,7 +246,8 @@ pub(crate) fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usi
     let sizes = crate::spill::spilled_row_sizes::SpilledRowSizes::new(batch);
     let bytes = (0..batch.num_rows())
         .map(|row| sizes.row(row))
-        .fold(0usize, usize::saturating_add);
+        .fold(0usize, usize::saturating_add)
+        .min(buffer_bytes);
     if bytes > in_flight_bytes { bytes } else { 0 }
 }
 

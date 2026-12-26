@@ -285,6 +285,31 @@ impl RecordBatchMemoryTracker {
         self.memory_usage - previous_memory_usage
     }
 
+    /// Bytes the buffers in `batch` would add to this tracker. A failed
+    /// reservation must not raise the largest capacity seen at a shared address.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn additional_buffer_bytes(&self, batch: &RecordBatchMemoryCounter) -> usize {
+        let buffers = &batch.counted_buffers;
+        let additional = |(&id, &capacity): (&NonZero<usize>, &usize)| {
+            capacity.saturating_sub(self.counted_buffers.capacity(id))
+        };
+        if let Some(overflow) = &buffers.overflow {
+            return overflow.iter().map(additional).sum();
+        }
+        buffers.inline[..buffers.len]
+            .iter()
+            .flatten()
+            .zip(&buffers.capacities)
+            .map(additional)
+            .sum()
+    }
+
     /// Count `array`, returning the memory used by its buffers that were not
     /// already retained.
     pub fn count_array(&mut self, array: &dyn Array) -> usize {
@@ -709,6 +734,16 @@ impl Default for BufferIdMap {
 }
 
 impl BufferIdMap {
+    fn capacity(&self, id: NonZero<usize>) -> usize {
+        if let Some(overflow) = &self.overflow {
+            return overflow.get(&id).map_or(0, |&(_, capacity)| capacity);
+        }
+        self.ids[..self.len]
+            .iter()
+            .position(|&entry| entry == Some(id))
+            .map_or(0, |index| self.capacities[index])
+    }
+
     /// Increment the reference count for `buffer_id`, returning the bytes of
     /// `capacity` not already counted for it.
     #[inline(always)]
@@ -1317,16 +1352,22 @@ mod record_batch_tests {
         for promote in [false, true] {
             let arrays = custom_allocation_arrays(&[16, 1024]);
             let mut tracker = RecordBatchMemoryTracker::new();
+            let mut candidate = RecordBatchMemoryCounter::new();
             let fillers = inline_filler_arrays();
             if promote {
                 for array in &fillers {
                     tracker.count_array(array.as_ref());
+                    candidate.count_array(array.as_ref());
                 }
             }
             let base = tracker.memory_usage();
 
             assert_eq!(tracker.count_array(arrays[0].as_ref()), small);
+            candidate.count_array(arrays[1].as_ref());
+            assert_eq!(tracker.additional_buffer_bytes(&candidate), large - small);
+            assert_eq!(tracker.memory_usage(), base + small);
             assert_eq!(tracker.count_array(arrays[1].as_ref()), large - small);
+            assert_eq!(tracker.additional_buffer_bytes(&candidate), 0);
             assert_eq!(tracker.counted_buffers.overflow.is_some(), promote);
             // Released at its largest capacity once the last array goes.
             assert_eq!(tracker.uncount_array(arrays[0].as_ref()), 0);
