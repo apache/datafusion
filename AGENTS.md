@@ -91,7 +91,8 @@ and [Review the Performance](docs/source/contributor-guide/pr_review.md#review-t
 
 Treat bottlenecks inferred from code inspection as hypotheses until you verify
 them with a profile. Use [`samply`](docs/source/library-user-guide/profiling.md)
-to identify where a workload spends CPU time before proposing an optimization.
+to identify where a workload spends CPU time before proposing a
+[performance improvement](docs/source/contributor-guide/index.md#performance-improvements).
 
 Help the user verify your findings. Share the exact commands to reproduce the
 profiles and point out which threads and call paths to inspect in the flame graph.
