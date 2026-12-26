@@ -778,8 +778,10 @@ fn handle_sort_merge_join(
             JoinSide::Left,
         ),
         Some((JoinSide::Right, ordering)) => {
-            let right_offset =
-                join.schema().fields.len() - join.right().schema().fields.len();
+            let right_offset = match join.join_type() {
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => 0,
+                _ => join.left().schema().fields().len(),
+            };
             let ordering =
                 add_offset_to_physical_sort_exprs(ordering, -(right_offset as isize))?;
             try_pushdown_requirements_to_join(
@@ -883,13 +885,16 @@ fn expr_source_side(
     // TODO: Handle the case where a prefix of the ordering comes from the left
     //       and a suffix from the right.
     let left_columns_len = join.left().schema().fields().len();
+    // The mark column comes from neither input.
+    let all_from_input = |ordering: &[PhysicalSortExpr], input_columns_len: usize| {
+        ordering.iter().all(|e| {
+            e.expr
+                .downcast_ref::<Column>()
+                .is_some_and(|c| c.index() < input_columns_len)
+        })
+    };
     match join.join_type() {
-        JoinType::Inner
-        | JoinType::Left
-        | JoinType::Right
-        | JoinType::Full
-        | JoinType::LeftMark
-        | JoinType::RightMark => {
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
             let eq_group = join.properties().equivalence_properties().eq_group();
             let mut right_ordering = ordering.clone();
             let (mut valid_left, mut valid_right) = (true, true);
@@ -938,14 +943,14 @@ fn expr_source_side(
                 None
             }
         }
-        JoinType::LeftSemi | JoinType::LeftAnti => ordering
-            .iter()
-            .all(|e| e.expr.is::<Column>())
-            .then_some((JoinSide::Left, ordering)),
-        JoinType::RightSemi | JoinType::RightAnti => ordering
-            .iter()
-            .all(|e| e.expr.is::<Column>())
-            .then_some((JoinSide::Right, ordering)),
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+            all_from_input(&ordering, left_columns_len)
+                .then_some((JoinSide::Left, ordering))
+        }
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+            all_from_input(&ordering, join.right().schema().fields().len())
+                .then_some((JoinSide::Right, ordering))
+        }
     }
 }
 
