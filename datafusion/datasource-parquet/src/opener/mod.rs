@@ -354,10 +354,10 @@ impl Morselizer for ParquetMorselizer {
 /// PruneWithStatistics
 ///        |
 ///        v
-///   LoadPageIndex?   (skipped when all surviving row groups are fully matched)
+///  LoadBloomFilters? (skipped when Bloom filters cannot prune surviving row groups)
 ///        |
 ///        v
-///  LoadBloomFilters
+///   LoadPageIndex?   (skipped when surviving row groups do not need the page index)
 ///        |
 ///        v
 ///   BuildStream
@@ -388,10 +388,10 @@ enum ParquetOpenState {
     PrepareFilters(Box<MetadataLoadedParquetOpen>),
     /// Pruning Row Groups
     PruneWithStatistics(Box<FiltersPreparedParquetOpen>),
-    /// Loading [Parquet Page Index](https://parquet.apache.org/docs/file-format/pageindex/)
-    LoadPageIndex(BoxFuture<'static, Result<RowGroupsPrunedParquetOpen>>),
     /// Loading bloom filters required for row-group pruning
     LoadBloomFilters(BoxFuture<'static, Result<RowGroupsPrunedParquetOpen>>),
+    /// Loading [Parquet Page Index](https://parquet.apache.org/docs/file-format/pageindex/)
+    LoadPageIndex(BoxFuture<'static, Result<RowGroupsPrunedParquetOpen>>),
     /// Builds the final reader stream
     ///
     /// TODO: split state as this currently does both I/O and CPU work.
@@ -411,9 +411,9 @@ impl fmt::Debug for ParquetOpenState {
             ParquetOpenState::PruneFile(_) => "PruneFile",
             ParquetOpenState::LoadMetadata(_) => "LoadMetadata",
             ParquetOpenState::PrepareFilters(_) => "PrepareFilters",
-            ParquetOpenState::LoadPageIndex(_) => "LoadPageIndex",
             ParquetOpenState::PruneWithStatistics(_) => "PruneWithStatistics",
             ParquetOpenState::LoadBloomFilters(_) => "LoadBloomFilters",
+            ParquetOpenState::LoadPageIndex(_) => "LoadPageIndex",
             ParquetOpenState::BuildStream(_) => "BuildStream",
             ParquetOpenState::Ready(_) => "Ready",
             ParquetOpenState::Done => "Done",
@@ -523,7 +523,8 @@ struct FiltersPreparedParquetOpen {
 
 /// State of [`ParquetOpenState`]
 ///
-/// Result of CPU-only row-group pruning before optional bloom-filter I/O.
+/// Result of CPU-only row-group pruning before optional bloom-filter and
+/// page-index I/O.
 struct RowGroupsPrunedParquetOpen {
     prepared: FiltersPreparedParquetOpen,
     row_groups: RowGroupAccessPlanFilter,
@@ -642,39 +643,23 @@ impl ParquetOpenState {
                 )))
             }
             ParquetOpenState::PruneWithStatistics(prepared) => {
-                let mut prepared_row_groups = (*prepared).prune_row_groups()?;
+                let prepared_row_groups = (*prepared).prune_row_groups()?;
                 if prepared_row_groups.row_groups.is_fully_pruned() {
                     return Ok(ParquetOpenState::Done);
                 }
-                if prepared_row_groups.should_load_page_index()? {
-                    Ok(ParquetOpenState::LoadPageIndex(
-                        prepared_row_groups.load_page_index().boxed(),
-                    ))
-                } else {
-                    if prepared_row_groups
-                        .prepared
-                        .page_pruning_predicate
-                        .is_some()
-                        && !prepared_row_groups.row_groups.is_empty()
-                    {
-                        let prepared = &prepared_row_groups.prepared.loaded.prepared;
-                        ParquetFileMetrics::add_page_index_load_skipped(
-                            &prepared.metrics,
-                            prepared.partition_index,
-                            &prepared.file_name,
-                            1,
-                        );
-                    }
+                if prepared_row_groups.should_load_bloom_filters() {
                     Ok(ParquetOpenState::LoadBloomFilters(
                         prepared_row_groups.load_bloom_filters().boxed(),
                     ))
+                } else {
+                    prepared_row_groups.into_page_index_or_build_stream()
                 }
-            }
-            ParquetOpenState::LoadPageIndex(future) => {
-                Ok(ParquetOpenState::LoadPageIndex(future))
             }
             ParquetOpenState::LoadBloomFilters(future) => {
                 Ok(ParquetOpenState::LoadBloomFilters(future))
+            }
+            ParquetOpenState::LoadPageIndex(future) => {
+                Ok(ParquetOpenState::LoadPageIndex(future))
             }
             ParquetOpenState::BuildStream(prepared) => {
                 Ok(ParquetOpenState::Ready(prepared.build_stream()?))
@@ -781,20 +766,18 @@ impl MorselPlanner for ParquetMorselPlanner {
                     Ok(ParquetOpenState::PrepareFilters(Box::new(future.await?)))
                 })))
             }
-            ParquetOpenState::LoadPageIndex(future) => {
-                Ok(Some(Self::schedule_io(async move {
-                    Ok(ParquetOpenState::LoadBloomFilters(
-                        future.await?.load_bloom_filters().boxed(),
-                    ))
-                })))
-            }
             ParquetOpenState::LoadBloomFilters(future) => {
                 Ok(Some(Self::schedule_io(async move {
                     let pruned = future.await?;
                     if pruned.row_groups.is_fully_pruned() {
                         return Ok(ParquetOpenState::Done);
                     }
-                    Ok(ParquetOpenState::BuildStream(Box::new(pruned)))
+                    pruned.into_page_index_or_build_stream()
+                })))
+            }
+            ParquetOpenState::LoadPageIndex(future) => {
+                Ok(Some(Self::schedule_io(async move {
+                    Ok(ParquetOpenState::BuildStream(Box::new(future.await?)))
                 })))
             }
             ParquetOpenState::Ready(stream) => {
@@ -1367,6 +1350,45 @@ impl FiltersPreparedParquetOpen {
 }
 
 impl RowGroupsPrunedParquetOpen {
+    /// Returns true if Bloom filter pruning can run on any surviving row group.
+    fn should_load_bloom_filters(&self) -> bool {
+        self.prepared.loaded.prepared.enable_bloom_filter
+            && self
+                .prepared
+                .pruning_predicate
+                .as_ref()
+                .is_some_and(|p| !p.predicate().literal_guarantees().is_empty())
+            && !self.row_groups.is_empty()
+            && self
+                .row_groups
+                .row_group_indexes()
+                .any(|idx| !self.row_groups.access_plan().is_fully_matched(idx))
+    }
+
+    /// Transitions to [`ParquetOpenState::LoadPageIndex`] when surviving row
+    /// groups benefit from page indexes, or directly to
+    /// [`ParquetOpenState::BuildStream`] otherwise.
+    fn into_page_index_or_build_stream(mut self) -> Result<ParquetOpenState> {
+        if self.should_load_page_index()? {
+            Ok(ParquetOpenState::LoadPageIndex(
+                self.load_page_index().boxed(),
+            ))
+        } else {
+            if self.prepared.page_pruning_predicate.is_some()
+                && !self.row_groups.is_empty()
+            {
+                let prepared = &self.prepared.loaded.prepared;
+                ParquetFileMetrics::add_page_index_load_skipped(
+                    &prepared.metrics,
+                    prepared.partition_index,
+                    &prepared.file_name,
+                    1,
+                );
+            }
+            Ok(ParquetOpenState::BuildStream(Box::new(self)))
+        }
+    }
+
     /// Returns true if the reader would benefit from a page index load, given
     /// the current pruning predicate and row group access plan.
     ///
@@ -1508,14 +1530,9 @@ impl RowGroupsPrunedParquetOpen {
 
     /// Load bloom filters needed for pruning when enabled and a pruning predicate exists.
     async fn load_bloom_filters(mut self) -> Result<RowGroupsPrunedParquetOpen> {
-        if let Some(predicate) =
-            self.prepared.pruning_predicate.as_ref().map(|p| p.as_ref())
-            && self.prepared.loaded.prepared.enable_bloom_filter
-            && !self.row_groups.is_empty()
-            && self
-                .row_groups
-                .row_group_indexes()
-                .any(|idx| !self.row_groups.access_plan().is_fully_matched(idx))
+        if self.should_load_bloom_filters()
+            && let Some(predicate) =
+                self.prepared.pruning_predicate.as_ref().map(|p| p.as_ref())
         {
             // Use the existing reader for bloom filter I/O;
             // replace with a fresh reader for decoding below.
@@ -5868,6 +5885,460 @@ mod test {
             count_batches_and_rows(open_file(&morselizer, file).await.unwrap()).await;
         assert_eq!(rows, 10);
         assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 0);
+    }
+
+    #[derive(Debug)]
+    struct RecordingObjectStore {
+        inner: Arc<dyn ObjectStore>,
+        file_size: u64,
+        ranges: Arc<parking_lot::Mutex<Vec<std::ops::Range<u64>>>>,
+    }
+
+    impl RecordingObjectStore {
+        fn new(inner: Arc<dyn ObjectStore>, file_size: u64) -> Self {
+            Self {
+                inner,
+                file_size,
+                ranges: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded_ranges(&self) -> Vec<std::ops::Range<u64>> {
+            self.ranges.lock().clone()
+        }
+
+        fn clear(&self) {
+            self.ranges.lock().clear();
+        }
+    }
+
+    impl fmt::Display for RecordingObjectStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RecordingObjectStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RecordingObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if !options.head {
+                let range = match &options.range {
+                    Some(object_store::GetRange::Bounded(r)) => r.clone(),
+                    Some(object_store::GetRange::Offset(offset)) => {
+                        *offset..self.file_size
+                    }
+                    Some(object_store::GetRange::Suffix(suffix)) => {
+                        self.file_size.saturating_sub(*suffix)..self.file_size
+                    }
+                    None => 0..self.file_size,
+                };
+                self.ranges.lock().push(range);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            self.ranges.lock().extend(ranges.iter().cloned());
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    fn ranges_overlap(a: &std::ops::Range<u64>, b: &std::ops::Range<u64>) -> bool {
+        a.start < b.end && a.end > b.start
+    }
+
+    fn extract_bloom_and_page_index_ranges(
+        bytes: &bytes::Bytes,
+    ) -> (Vec<std::ops::Range<u64>>, Vec<std::ops::Range<u64>>) {
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(bytes)
+            .unwrap();
+        let mut bloom_ranges = Vec::new();
+        let mut page_index_ranges = Vec::new();
+        for rg in metadata.row_groups() {
+            for col in rg.columns() {
+                if let (Some(offset), Some(len)) =
+                    (col.bloom_filter_offset(), col.bloom_filter_length())
+                {
+                    let start = u64::try_from(offset).unwrap();
+                    let len = u64::try_from(len).unwrap();
+                    bloom_ranges.push(start..start + len);
+                }
+                if let Some(range) = col.column_index_range() {
+                    page_index_ranges.push(range);
+                }
+                if let Some(range) = col.offset_index_range() {
+                    page_index_ranges.push(range);
+                }
+            }
+        }
+        (bloom_ranges, page_index_ranges)
+    }
+
+    async fn build_bloom_and_page_index_fixture(
+        filename: &str,
+        batches: Vec<RecordBatch>,
+    ) -> (
+        Arc<RecordingObjectStore>,
+        SchemaRef,
+        PartitionedFile,
+        Vec<std::ops::Range<u64>>,
+        Vec<std::ops::Range<u64>>,
+    ) {
+        let inner = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let schema = batches[0].schema();
+        let max_rg_rows = batches.iter().map(RecordBatch::num_rows).max().unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(max_rg_rows))
+            .set_data_page_row_count_limit(10)
+            .set_write_batch_size(10)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_bloom_filter_enabled(true)
+            .build();
+        let data_len =
+            write_parquet_batches(Arc::clone(&inner), filename, batches, Some(props))
+                .await;
+        let file_bytes = inner
+            .get(&Path::from(filename))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let (bloom_ranges, page_index_ranges) =
+            extract_bloom_and_page_index_ranges(&file_bytes);
+        assert!(
+            !bloom_ranges.is_empty() && !page_index_ranges.is_empty(),
+            "fixture must contain both bloom filter and page index ranges"
+        );
+        let store = Arc::new(RecordingObjectStore::new(inner, data_len as u64));
+        let file = PartitionedFile::new(filename.to_string(), data_len as u64);
+        (store, schema, file, bloom_ranges, page_index_ranges)
+    }
+
+    fn page_index_pruning_metrics(metrics: &ExecutionPlanMetricsSet) -> (usize, usize) {
+        match metrics.clone_inner().sum_by_name("page_index_pages_pruned") {
+            Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) => (pruning_metrics.pruned(), pruning_metrics.matched()),
+            Some(_) => panic!("page_index_pages_pruned is not a pruning metric"),
+            None => (0, 0),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bloom_filter_prunes_before_page_index_load() {
+        // RG 0: even numbers 0..=100 excluding 50 (min 0, max 100, 5 pages of 10 rows)
+        // RG 1: odd numbers 1..=99 (min 1, max 99, 5 pages of 10 rows)
+        let rg0_vals: Vec<i32> = (0..=100).step_by(2).filter(|&v| v != 50).collect();
+        let rg1_vals: Vec<i32> = (1..=99).step_by(2).collect();
+        let (store, schema, file, bloom_ranges, page_index_ranges) =
+            build_bloom_and_page_index_fixture(
+                "bloom_before_pi.parquet",
+                vec![
+                    record_batch!(("a", Int32, rg0_vals)).unwrap(),
+                    record_batch!(("a", Int32, rg1_vals)).unwrap(),
+                ],
+            )
+            .await;
+
+        // Case 1: Bloom filter prunes all row groups -> 0 Page Index reads.
+        {
+            store.clear();
+            let metrics = ExecutionPlanMetricsSet::new();
+            let predicate = logical2physical(&col("a").eq(lit(50i32)), &schema);
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store) as Arc<dyn ObjectStore>)
+                .with_schema(Arc::clone(&schema))
+                .with_predicate(predicate)
+                .with_enable_page_index(true)
+                .with_enable_bloom_filter(true)
+                .with_row_group_stats_pruning(true)
+                .with_pushdown_filters(true)
+                .with_metrics(metrics.clone())
+                .build();
+
+            let (_, rows) = count_batches_and_rows(
+                open_file(&morselizer, file.clone()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(rows, 0);
+            assert_eq!(bloom_filter_pruning_metrics(&metrics), (2, 0));
+            assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 0);
+
+            let ranges = store.recorded_ranges();
+            let bloom_reads = ranges
+                .iter()
+                .filter(|r| bloom_ranges.iter().any(|b| ranges_overlap(r, b)))
+                .count();
+            let pi_reads = ranges
+                .iter()
+                .filter(|r| page_index_ranges.iter().any(|p| ranges_overlap(r, p)))
+                .count();
+            assert_eq!(
+                bloom_reads, 2,
+                "both row groups must evaluate bloom filters"
+            );
+            assert_eq!(
+                pi_reads, 0,
+                "page index must not be fetched when bloom filters prune all row groups"
+            );
+        }
+
+        // Case 2: Bloom filter prunes RG 0, RG 1 survives -> Page Index loads
+        // after Bloom filters and prunes non-matching pages in RG 1.
+        {
+            store.clear();
+            let metrics = ExecutionPlanMetricsSet::new();
+            let predicate = logical2physical(&col("a").eq(lit(51i32)), &schema);
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store) as Arc<dyn ObjectStore>)
+                .with_schema(Arc::clone(&schema))
+                .with_predicate(predicate)
+                .with_enable_page_index(true)
+                .with_enable_bloom_filter(true)
+                .with_row_group_stats_pruning(true)
+                .with_pushdown_filters(true)
+                .with_metrics(metrics.clone())
+                .build();
+
+            let stream = open_file(&morselizer, file.clone()).await.unwrap();
+            assert_eq!(collect_int32_values(stream).await, vec![51]);
+            assert_eq!(bloom_filter_pruning_metrics(&metrics), (1, 1));
+            let (pages_pruned, pages_matched) = page_index_pruning_metrics(&metrics);
+            assert!(
+                pages_pruned > 0,
+                "surviving row group must still prune pages"
+            );
+            assert_eq!(pages_matched, 1);
+
+            let ranges = store.recorded_ranges();
+            let last_bloom_idx = ranges
+                .iter()
+                .rposition(|r| bloom_ranges.iter().any(|b| ranges_overlap(r, b)))
+                .expect("bloom filter read must occur");
+            let first_pi_idx = ranges
+                .iter()
+                .position(|r| page_index_ranges.iter().any(|p| ranges_overlap(r, p)))
+                .expect("page index read must occur for surviving row group");
+            assert!(
+                last_bloom_idx < first_pi_idx,
+                "bloom filter reads must precede page index reads: {ranges:?}"
+            );
+        }
+
+        // Case 3: Bloom filter pruning disabled -> 0 Bloom reads, Page Index
+        // still loads and prunes pages accurately.
+        {
+            store.clear();
+            let metrics = ExecutionPlanMetricsSet::new();
+            let predicate = logical2physical(&col("a").eq(lit(51i32)), &schema);
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store) as Arc<dyn ObjectStore>)
+                .with_schema(Arc::clone(&schema))
+                .with_predicate(predicate)
+                .with_enable_page_index(true)
+                .with_enable_bloom_filter(false)
+                .with_row_group_stats_pruning(true)
+                .with_pushdown_filters(true)
+                .with_metrics(metrics.clone())
+                .build();
+
+            let stream = open_file(&morselizer, file.clone()).await.unwrap();
+            assert_eq!(collect_int32_values(stream).await, vec![51]);
+            assert_eq!(bloom_filter_pruning_metrics(&metrics), (0, 0));
+            let (pages_pruned, _) = page_index_pruning_metrics(&metrics);
+            assert!(
+                pages_pruned > 0,
+                "page index must prune when bloom is disabled"
+            );
+
+            let ranges = store.recorded_ranges();
+            let bloom_reads = ranges
+                .iter()
+                .filter(|r| bloom_ranges.iter().any(|b| ranges_overlap(r, b)))
+                .count();
+            let pi_reads = ranges
+                .iter()
+                .filter(|r| page_index_ranges.iter().any(|p| ranges_overlap(r, p)))
+                .count();
+            assert_eq!(bloom_reads, 0);
+            assert!(pi_reads > 0);
+        }
+
+        // Case 4: Cold CachedParquetFileReaderFactory with all row groups pruned
+        // by Bloom filters -> 0 Page Index reads and cache stays footer-only.
+        {
+            store.clear();
+            let metadata_cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::<
+                FileMetadataCacheKey,
+                CachedFileMetadataEntry,
+            >::new(
+                64 * 1024 * 1024
+            ));
+            let metrics = ExecutionPlanMetricsSet::new();
+            let predicate = logical2physical(&col("a").eq(lit(50i32)), &schema);
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store) as Arc<dyn ObjectStore>)
+                .with_schema(Arc::clone(&schema))
+                .with_predicate(predicate)
+                .with_enable_page_index(true)
+                .with_enable_bloom_filter(true)
+                .with_row_group_stats_pruning(true)
+                .with_pushdown_filters(true)
+                .with_metrics(metrics.clone())
+                .with_parquet_file_reader_factory(Arc::new(
+                    CachedParquetFileReaderFactory::new(
+                        Arc::clone(&store) as Arc<dyn ObjectStore>,
+                        ObjectStoreUrl::local_filesystem(),
+                        Arc::clone(&metadata_cache),
+                    ),
+                ))
+                .build();
+
+            let (_, rows) =
+                count_batches_and_rows(open_file(&morselizer, file).await.unwrap()).await;
+            assert_eq!(rows, 0);
+            assert_eq!(bloom_filter_pruning_metrics(&metrics), (2, 0));
+
+            let ranges = store.recorded_ranges();
+            let pi_reads = ranges
+                .iter()
+                .filter(|r| page_index_ranges.iter().any(|p| ranges_overlap(r, p)))
+                .count();
+            assert_eq!(pi_reads, 0);
+
+            let cached = metadata_cache
+                .get(&FileMetadataCacheKey::new(
+                    &ObjectStoreUrl::local_filesystem(),
+                    Path::from("bloom_before_pi.parquet"),
+                ))
+                .expect("metadata cache should contain the file");
+            assert_eq!(
+                cached
+                    .file_metadata
+                    .extra_info()
+                    .get("page_index")
+                    .map(String::as_str),
+                Some("false"),
+                "cached metadata must remain footer-only when bloom filters prune the file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bloom_filter_partial_pruning_skips_page_index_when_remaining_fully_matched()
+     {
+        // RG 0: all 50s -> fully matched by row-group stats for `a = 50`.
+        // RG 1: even numbers 0..=100 excluding 50 -> survives stats, pruned by Bloom filter.
+        let rg0_vals = vec![50i32; 50];
+        let rg1_vals: Vec<i32> = (0..=100).step_by(2).filter(|&v| v != 50).collect();
+        let (store, schema, file, bloom_ranges, page_index_ranges) =
+            build_bloom_and_page_index_fixture(
+                "bloom_partial_fully_matched.parquet",
+                vec![
+                    record_batch!(("a", Int32, rg0_vals)).unwrap(),
+                    record_batch!(("a", Int32, rg1_vals)).unwrap(),
+                ],
+            )
+            .await;
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let predicate = logical2physical(&col("a").eq(lit(50i32)), &schema);
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_schema(Arc::clone(&schema))
+            .with_predicate(predicate)
+            .with_enable_page_index(true)
+            .with_enable_bloom_filter(true)
+            .with_row_group_stats_pruning(true)
+            .with_pushdown_filters(true)
+            .with_metrics(metrics.clone())
+            .build();
+
+        let (_, rows) =
+            count_batches_and_rows(open_file(&morselizer, file).await.unwrap()).await;
+        assert_eq!(rows, 50);
+        assert_eq!(bloom_filter_pruning_metrics(&metrics), (1, 0));
+        assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
+
+        let ranges = store.recorded_ranges();
+        let bloom_reads = ranges
+            .iter()
+            .filter(|r| bloom_ranges.iter().any(|b| ranges_overlap(r, b)))
+            .count();
+        let pi_reads = ranges
+            .iter()
+            .filter(|r| page_index_ranges.iter().any(|p| ranges_overlap(r, p)))
+            .count();
+        assert_eq!(bloom_reads, 1, "only the non-fully-matched RG reads Bloom");
+        assert_eq!(
+            pi_reads, 0,
+            "page index must be skipped once surviving row groups are all fully matched"
+        );
     }
 
     async fn fully_matched_split_test_file(
