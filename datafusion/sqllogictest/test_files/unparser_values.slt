@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+query II rowsort
+SELECT p.k, b.k
+FROM (VALUES (0), (0)) AS b(k)
+RIGHT JOIN (VALUES (0), (NULL)) AS p(k) ON b.k = p.k;
+----
+0 0
+0 0
+NULL NULL
+
+query IT rowsort
+VALUES (1, 'a'), (2, 'b');
+----
+1 a
+2 b
+
+query I rowsort
+SELECT * FROM (VALUES (1), (2)) AS t(k) WHERE k > 1;
+----
+2

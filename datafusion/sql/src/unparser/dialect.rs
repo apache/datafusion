@@ -202,6 +202,12 @@ pub trait Dialect: Send + Sync {
         false
     }
 
+    /// Whether `VALUES` rows are rendered with an explicit `ROW` keyword,
+    /// as in MySQL's `VALUES ROW(1), ROW(2)` table constructor.
+    fn values_explicit_row(&self) -> bool {
+        false
+    }
+
     /// The division operator for the dialect
     /// Most dialect uses ` BinaryOperator::Divide` (/)
     /// But DuckDB dialect uses `BinaryOperator::DuckIntegerDivide` (//)
@@ -754,6 +760,10 @@ impl Dialect for MySqlDialect {
         true
     }
 
+    fn values_explicit_row(&self) -> bool {
+        true
+    }
+
     fn scalar_function_to_sql_overrides(
         &self,
         unparser: &Unparser,
@@ -1043,6 +1053,7 @@ pub struct CustomDialect {
     date32_cast_dtype: ast::DataType,
     supports_column_alias_in_table_alias: bool,
     requires_derived_table_alias: bool,
+    values_explicit_row: bool,
     division_operator: BinaryOperator,
     window_func_support_window_frame: bool,
     full_qualified_col: bool,
@@ -1081,6 +1092,7 @@ impl Default for CustomDialect {
             date32_cast_dtype: ast::DataType::Date,
             supports_column_alias_in_table_alias: true,
             requires_derived_table_alias: false,
+            values_explicit_row: false,
             division_operator: BinaryOperator::Divide,
             window_func_support_window_frame: true,
             full_qualified_col: false,
@@ -1215,6 +1227,10 @@ impl Dialect for CustomDialect {
         self.requires_derived_table_alias
     }
 
+    fn values_explicit_row(&self) -> bool {
+        self.values_explicit_row
+    }
+
     fn division_operator(&self) -> BinaryOperator {
         self.division_operator.clone()
     }
@@ -1278,6 +1294,7 @@ pub struct CustomDialectBuilder {
     date32_cast_dtype: ast::DataType,
     supports_column_alias_in_table_alias: bool,
     requires_derived_table_alias: bool,
+    values_explicit_row: bool,
     division_operator: BinaryOperator,
     window_func_support_window_frame: bool,
     full_qualified_col: bool,
@@ -1322,6 +1339,7 @@ impl CustomDialectBuilder {
             date32_cast_dtype: ast::DataType::Date,
             supports_column_alias_in_table_alias: true,
             requires_derived_table_alias: false,
+            values_explicit_row: false,
             division_operator: BinaryOperator::Divide,
             window_func_support_window_frame: true,
             full_qualified_col: false,
@@ -1358,6 +1376,7 @@ impl CustomDialectBuilder {
             supports_column_alias_in_table_alias: self
                 .supports_column_alias_in_table_alias,
             requires_derived_table_alias: self.requires_derived_table_alias,
+            values_explicit_row: self.values_explicit_row,
             division_operator: self.division_operator,
             window_func_support_window_frame: self.window_func_support_window_frame,
             full_qualified_col: self.full_qualified_col,
@@ -1538,6 +1557,11 @@ impl CustomDialectBuilder {
         requires_derived_table_alias: bool,
     ) -> Self {
         self.requires_derived_table_alias = requires_derived_table_alias;
+        self
+    }
+
+    pub fn with_values_explicit_row(mut self, values_explicit_row: bool) -> Self {
+        self.values_explicit_row = values_explicit_row;
         self
     }
 
