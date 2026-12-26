@@ -242,6 +242,19 @@ fn rewrite(f: &Filter) -> Option<LogicalPlan> {
     if all.len() != shared.len() + 1 {
         return None;
     }
+    // Listing scans have no cardinality estimate here. A range alone can
+    // retain the whole dimension and force a sort of the entire fact table.
+    // Require a point predicate before paying for the window.
+    if !unmatched.iter().any(|term| {
+        matches!(term, Expr::BinaryExpr(b) if b.op == Operator::Eq &&
+            matches!((&*b.left, &*b.right),
+                (Expr::Column(_), Expr::Literal(..)) |
+                (Expr::Literal(..), Expr::Column(_))))
+    }) {
+        return None;
+    }
+    // Apply dimension predicates once, below ROW_NUMBER.
+    outer.retain(|term| !unmatched.contains(term));
     // Assign a separate partition to each qualifying dimension row. Duplicated
     // dimension keys must not duplicate the rows used in a decimal AVG state.
     let ordinal = "__correlated_dimension_row";
@@ -381,6 +394,22 @@ mod tests {
                 .to_string()
                 .contains("__correlated_partition_avg")
         );
+        for predicate in ["d.k <= 3", "d.tag >= 8", "d.tag <> 0", "d.tag = d.tag"] {
+            let plan = ctx
+                .sql(&format!(
+                    "SELECT f.x FROM f,d WHERE {predicate} AND d.k=f.k
+                 AND f.x > (SELECT 1.3*avg(f.x) FROM f WHERE f.k=d.k)"
+                ))
+                .await?
+                .into_optimized_plan()?;
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("__correlated_partition_avg"),
+                "{predicate}"
+            );
+        }
         Ok(())
     }
 }
