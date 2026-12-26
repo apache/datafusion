@@ -436,8 +436,14 @@ impl LogicalPlanBuilder {
             for (i, row) in values.iter().enumerate() {
                 let value = &row[j];
                 let metadata = value.metadata(&schema)?;
-                if let Some(ref cm) = common_metadata {
-                    if &metadata != cm {
+                if let Some(cm) = &mut common_metadata {
+                    // A row without metadata is compatible with a row that has
+                    // some: the missing metadata does not describe the value, so
+                    // the metadata found on the other rows applies to the column.
+                    // Conflicting non-empty metadata is still an error.
+                    if cm.is_empty() {
+                        *cm = metadata;
+                    } else if !metadata.is_empty() && &metadata != cm {
                         return plan_err!(
                             "Inconsistent metadata across values list at row {i} column {j}. Was {:?} but found {:?}",
                             cm,
@@ -445,7 +451,7 @@ impl LogicalPlanBuilder {
                         );
                     }
                 } else {
-                    common_metadata = Some(metadata.clone());
+                    common_metadata = Some(metadata);
                 }
                 if !nullable && value.nullable(&schema)? {
                     nullable = true;
@@ -3522,6 +3528,22 @@ mod tests {
         ])?
         .build()?;
         assert_eq!(*values.schema().field(0).metadata(), metadata.to_hashmap());
+
+        // A row without metadata is compatible with rows that carry it; the
+        // column keeps the metadata found on the other rows.
+        for values in [
+            vec![
+                vec![lit(1)],
+                vec![lit_with_metadata(2, Some(metadata.clone()))],
+            ],
+            vec![
+                vec![lit_with_metadata(1, Some(metadata.clone()))],
+                vec![lit(2)],
+            ],
+        ] {
+            let values = LogicalPlanBuilder::values(values)?.build()?;
+            assert_eq!(*values.schema().field(0).metadata(), metadata.to_hashmap());
+        }
 
         // Do not allow VALUES with different metadata mixed together
         let metadata2: HashMap<String, String> =
