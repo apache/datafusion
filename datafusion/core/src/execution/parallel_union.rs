@@ -69,9 +69,10 @@ pub(super) async fn optimize(
         .map(|input| {
             let state = state.clone();
             SpawnedTask::spawn(async move {
-                state
-                    .optimizer()
-                    .optimize(Arc::unwrap_or_clone(input), &state, |_, _| {})
+                // UNION coercion can strip qualifiers from the input schema.
+                // Restore them before checking standalone optimizer invariants.
+                let input = Arc::unwrap_or_clone(input).recompute_schema()?;
+                state.optimizer().optimize(input, &state, |_, _| {})
             })
         })
         .collect();
@@ -101,16 +102,22 @@ mod tests {
         );
         for t in ["a", "b", "c", "d"] {
             ctx.sql(&format!(
-                "CREATE TABLE {t} AS SELECT * FROM (VALUES (1), (1), (2)) t(column1)"
+                "CREATE TABLE {t} AS SELECT * FROM (VALUES (1), (1), (2)) t(k)"
             ))
             .await?
             .collect()
             .await?;
         }
-        let query = "SELECT a.column1 AS k, count(*) AS n FROM a JOIN b ON a.column1=b.column1 GROUP BY a.column1
-            UNION ALL SELECT c.column1, count(*) FROM c JOIN d ON c.column1=d.column1 GROUP BY c.column1";
+        let query = "SELECT a.k AS k, count(*) AS n FROM a JOIN b ON a.k=b.k GROUP BY a.k
+            UNION ALL SELECT c.k, count(*) FROM c JOIN d ON c.k=d.k GROUP BY c.k";
         for (sql, eligible) in [
             (query.to_owned(), true),
+            (
+                query
+                    .replace("a.k AS k", "a.k")
+                    .replace("count(*) FROM", "count(*) AS n FROM"),
+                true,
+            ),
             (query.replace("JOIN d ON", "JOIN b d ON"), false),
         ] {
             let df = ctx.sql(&sql).await?;
