@@ -5,7 +5,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::utils::{add_sort_above_with_distribution, is_sort, is_union, is_window};
+use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -15,7 +15,8 @@ use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionMapping;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
-    Distribution, EquivalenceProperties, add_offset_to_physical_sort_exprs,
+    AcrossPartitions, Distribution, EquivalenceProperties, PhysicalExpr,
+    add_offset_to_physical_sort_exprs,
 };
 use datafusion_physical_expr_common::sort_expr::{
     LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
@@ -213,6 +214,41 @@ fn stronger_distribution(a: &Distribution, b: &Distribution) -> Distribution {
     }
 }
 
+/// Returns the keys of `sort` as written, without the redundant ones. A key is
+/// redundant if it is constant, or if it is equal to another key.
+///
+/// Do not use `output_ordering()` here. It can replace a key with a different
+/// expression that is equal to it only because of the current input. The parent
+/// still requires the key as written. If a later rule rewrites the input and
+/// loses the equality, the plan fails the sanity check.
+fn minimal_sort_keys(sort: &SortExec) -> LexOrdering {
+    let eq_properties = &sort.properties().eq_properties;
+    let mut keys: Vec<PhysicalSortExpr> = vec![];
+    let mut normalized: Vec<Arc<dyn PhysicalExpr>> = vec![];
+    for key in sort.expr() {
+        let normal = eq_properties
+            .eq_group()
+            .normalize_expr(Arc::clone(&key.expr));
+        if let Some(AcrossPartitions::Uniform(_)) =
+            eq_properties.is_expr_constant(&normal)
+        {
+            continue;
+        }
+        match normalized.iter().position(|seen| seen.eq(&normal)) {
+            // Both keys are in the query, so prefer the one that is free to evaluate.
+            Some(idx) if key.expr.is::<Column>() && !keys[idx].expr.is::<Column>() => {
+                keys[idx].expr = Arc::clone(&key.expr);
+            }
+            Some(_) => {}
+            None => {
+                keys.push(key.clone());
+                normalized.push(normal);
+            }
+        }
+    }
+    LexOrdering::new(keys).unwrap_or_else(|| sort.expr().clone())
+}
+
 fn pushdown_sorts_helper(
     mut sort_push_down: SortPushDown,
 ) -> Result<Transformed<SortPushDown>> {
@@ -224,10 +260,8 @@ fn pushdown_sorts_helper(
     else {
         // If there are no ordering requirements from the parent, nothing to do
         // unless we have a sort.
-        if is_sort(&plan) {
-            let Some(sort_ordering) = plan.output_ordering().cloned() else {
-                return internal_err!("SortExec should have output ordering");
-            };
+        if let Some(sort) = plan.downcast_ref::<SortExec>() {
+            let sort_ordering = minimal_sort_keys(sort);
             // The sort is unnecessary, just propagate the stricter fetch and
             // ordering requirements.
             let fetch = min_fetch(plan.fetch(), parent_fetch);
@@ -261,10 +295,8 @@ fn pushdown_sorts_helper(
     let satisfy_parent =
         eqp.ordering_satisfy_requirement(parent_requirement.first().clone())?;
 
-    if is_sort(&plan) {
-        let Some(sort_ordering) = plan.output_ordering().cloned() else {
-            return internal_err!("SortExec should have output ordering");
-        };
+    if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        let sort_ordering = minimal_sort_keys(sort);
 
         let sort_fetch = plan.fetch();
         let parent_is_stricter = eqp.requirements_compatible(
