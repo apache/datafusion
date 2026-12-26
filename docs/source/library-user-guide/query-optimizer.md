@@ -327,6 +327,7 @@ let plan = state.create_logical_plan("
 ").await?;
 
 // Note the `EXISTS` expression itself holds the subquery in a `LogicalPlan::Subquery` node.
+// outer_ref(o.id) is a reference to a column in the outer query
 insta::assert_snapshot!(plan.display_indent(), @"
 Projection: o.id
   Filter: EXISTS (<subquery>)
@@ -338,10 +339,12 @@ Projection: o.id
     SubqueryAlias: o
       TableScan: orders
 ");
+# Ok(())
+# }
 ```
 
-A subquery may also appear as a relation in the `FROM` clause, for example in a `JOIN`:
-
+A subquery in the `FROM` clause can also serve as a relation. In the following
+query, the subquery is the right input.
 
 ```rust
 # use datafusion::prelude::SessionContext;
@@ -353,40 +356,45 @@ A subquery may also appear as a relation in the `FROM` clause, for example in a 
 let state = ctx.state();
 
 let plan = state.create_logical_plan("
-    SELECT o.id FROM orders JOIN (SELECT order_id, price FROM items i where price > 100) as sq ON sq.order_id = o.id
+    SELECT o.id FROM orders o
+    JOIN (SELECT order_id, price FROM items i WHERE price > 100) AS sq
+      ON sq.order_id = o.id
 ").await?;
 
-
 insta::assert_snapshot!(plan.display_indent(), @"
-TODO
+Projection: o.id
+  Inner Join:  Filter: sq.order_id = o.id
+    SubqueryAlias: o
+      TableScan: orders
+    SubqueryAlias: sq
+      Projection: i.order_id, i.price
+        Filter: i.price > Int64(100)
+          SubqueryAlias: i
+            TableScan: items
 ");
+# Ok(())
+# }
 ```
 
-Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds of subqueries.
-
-As explained in the [`Subquery`] documentation, subqueries can be *correlated**,
-meaning they reference columns from an outer query. Subqueries are implicitly
-correlated ` when they reference columns from an outer query, or they can be
-explicitly created using the [`LATERAL` syntax], which allows a subquery to
-reference columns from earlier relations in the `FROM` clause. 
-
-For example, the following query uses a lateral join to compute the price of items for each order:
+A subquery is _correlated_ when it references a column from an outer query.
+The [`LATERAL`](../user-guide/sql/select.md#lateral-join) syntax lets a subquery reference
+columns from earlier relations in the `FROM` clause. 
 
 ```rust
 # use datafusion::prelude::SessionContext;
 # #[tokio::main]
 # async fn main() -> datafusion::error::Result<()> {
-   # let ctx = SessionContext::new();
-   # ctx.sql("CREATE TABLE orders (id INT)").await?;
-   # ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
-   let state = ctx.state();
+# let ctx = SessionContext::new();
+# ctx.sql("CREATE TABLE orders (id INT)").await?;
+# ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+let state = ctx.state();
 
-
-    let plan = state.create_logical_plan("
+let plan = state.create_logical_plan("
     SELECT o.id, s.price FROM orders o
     CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s
 ").await?;
 
+// Note outer_ref(o.id) is a reference to the outer relation
 insta::assert_snapshot!(plan.display_indent(), @"
 Projection: o.id, s.price
   Cross Join:
@@ -403,11 +411,12 @@ Projection: o.id, s.price
 # }
 ```
 
-In both cases, the optimizer must take care to preserve the correlation during
-rewrites.
+When working with subqueries, the optimizer must take care to preserve the correlation during
+rewrites. See [`logicalplan::apply_with_subqueries`] to visit all subqueries in a plan.
 
 
 [`subquery`]: https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/struct.Subquery.html
+[`logicalplan::inputs`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.inputs
 [`logicalplan::apply_with_subqueries`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.apply_with_subqueries
 
 ### Rewriting expressions

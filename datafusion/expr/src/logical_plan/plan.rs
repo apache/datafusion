@@ -5043,7 +5043,7 @@ impl PartialOrd for Join {
 /// [`Self::subquery`] holds an inner [`LogicalPlan`] that the enclosing query
 /// can use as an expression or relation.
 ///
-/// See the [Subqueries in logical plans] section of the library user guide for
+/// See the [Working with subqueries] section of the library user guide for
 /// an introduction including example SQL and plans.
 ///
 /// # Subqueries in expressions
@@ -5072,7 +5072,7 @@ impl PartialOrd for Join {
 /// FROM (SELECT id FROM orders) o JOIN items i ON o.id = i.order_id
 /// ```
 ///
-/// [Subqueries in logical plans]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#subqueries-in-logical-plans
+/// [Working with subqueries]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#working-with-subqueries
 ///
 /// # Correlated subqueries
 ///
