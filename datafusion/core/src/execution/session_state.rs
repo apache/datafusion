@@ -2707,7 +2707,6 @@ mod tests {
     use datafusion_execution::config::SessionConfig;
     use datafusion_expr::Expr;
     use datafusion_expr::HigherOrderUDF;
-    use datafusion_optimizer::Optimizer;
     use datafusion_optimizer::optimizer::OptimizerRule;
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
     use datafusion_session::Session;
@@ -2966,7 +2965,7 @@ mod tests {
 
         assert_eq!(
             state.optimizers().len(),
-            Optimizer::default().rules.len() + 1
+            SessionStateBuilder::new().build().optimizers().len() + 1
         );
     }
 
