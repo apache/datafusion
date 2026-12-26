@@ -36,11 +36,6 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
         }
     }
 
-    /// The referenced buffers.
-    pub(crate) fn kept(&self) -> &[Buffer] {
-        &self.kept
-    }
-
     /// Whether the array scanned already references every entry it lists and
     /// lists no buffer twice, so [`Self::apply`] would drop no entry.
     pub(crate) fn is_unchanged(&self) -> bool {

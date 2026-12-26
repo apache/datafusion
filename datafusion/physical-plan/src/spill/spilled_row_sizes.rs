@@ -4,33 +4,21 @@
 
 //! Per-row sizes of a batch once it is written to a spill file.
 
-use arrow::array::{
-    AnyDictionaryArray, Array, ArrayRef, AsArray, RecordBatch, downcast_integer_array,
-    make_array,
-};
-use arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{ArrowNativeType, DataType};
-use arrow_data::MAX_INLINE_VIEW_LEN;
-
-use super::VIEW_SIZE_BYTES;
+use arrow::array::{AnyDictionaryArray, Array, AsArray, RecordBatch};
+use arrow::datatypes::DataType;
 
 /// Estimates how many bytes each row of a batch takes once written to a spill
-/// file, where view arrays are compacted (see [`super::gc_view_arrays`]), and
-/// so are the dictionaries of [`Self::compacted_columns`].
+/// file, where columns are compacted via [`arrow::compute::minify`].
 ///
-/// A row counts its fixed-width values, the offsets and bytes of its
-/// variable-width values, the elements of its nested values, and the values
-/// that the keys of compacted dictionaries reference. Buffers that every row
-/// shares, such as validity bitmaps and the values of other dictionaries, are
-/// not counted. Each view counts the bytes of its value, and each key the
-/// value it references, so rows that share bytes are counted as if compaction
-/// copied them, although it can write shared bytes only once.
+/// Uses [`arrow::compute::row_sizes`] for all columns except dense shared
+/// dictionaries (where fewer than half the keys are unique), which charge only
+/// their key width because consecutive batches can share the dictionary.
 pub(crate) struct SpilledRowSizes {
-    /// Bytes that every row takes in the fixed-width columns
-    fixed: usize,
-    /// The other columns
-    variable: Vec<ColumnSize>,
-    /// See [`Self::max_row`]
+    /// Per-row byte sizes across all columns
+    rows: Vec<u64>,
+    /// Fixed row size when every row has the same size
+    fixed: Option<usize>,
+    /// Maximum size in bytes of any row
     max_row: usize,
     /// See [`Self::compacted_columns`]
     compacted_columns: Vec<usize>,
@@ -38,25 +26,36 @@ pub(crate) struct SpilledRowSizes {
 
 impl SpilledRowSizes {
     pub(crate) fn new(batch: &RecordBatch) -> Self {
-        let mut fixed = 0;
-        let mut variable = vec![];
+        let mut rows = vec![0u64; batch.num_rows()];
         let mut compacted_columns = vec![];
+        let mut all_fixed = true;
+
         for (index, column) in batch.columns().iter().enumerate() {
-            let column = ColumnSize::new(column.as_ref());
-            if column.compacted() {
+            if has_compacted_dictionary(column.as_ref()) {
                 compacted_columns.push(index);
             }
-            match column.fixed() {
-                Some(width) => fixed += width,
-                None => variable.push(column),
+            if let DataType::Dictionary(key, _) = column.data_type()
+                && !should_compact(column.as_any_dictionary())
+            {
+                let width = key.primitive_width().unwrap_or_default() as u64;
+                for size in &mut rows {
+                    *size = size.saturating_add(width);
+                }
+                continue;
             }
+            if !is_fixed_width(column.data_type()) {
+                all_fixed = false;
+            }
+            let _ = arrow::compute::row_sizes(column.as_ref(), &mut rows);
         }
-        let max_row = variable.iter().fold(fixed, |bytes, column| {
-            bytes.saturating_add(column.max_row())
-        });
+
+        let max_row = rows.iter().copied().max().unwrap_or_default() as usize;
+        let fixed =
+            all_fixed.then(|| rows.first().copied().unwrap_or_default() as usize);
+
         Self {
+            rows,
             fixed,
-            variable,
             max_row,
             compacted_columns,
         }
@@ -64,14 +63,12 @@ impl SpilledRowSizes {
 
     /// Returns the size in bytes of row `row`.
     pub(crate) fn row(&self, row: usize) -> usize {
-        self.variable.iter().fold(self.fixed, |bytes, column| {
-            bytes + column.rows(row, row + 1)
-        })
+        self.rows[row] as usize
     }
 
     /// Returns the size in bytes of every row, if they all have the same size.
     pub(crate) fn fixed(&self) -> Option<usize> {
-        self.variable.is_empty().then_some(self.fixed)
+        self.fixed
     }
 
     /// Returns an upper bound on the size in bytes of any row.
@@ -83,171 +80,39 @@ impl SpilledRowSizes {
     /// Their rows count the values their keys reference, so batches taken
     /// from them must be compacted to hold only those values (see
     /// [`super::gc_columns`]).
-    ///
-    /// `take` keeps every value of a dictionary, so a batch of a few rows
-    /// would otherwise hold the values of all rows, such as the `array_agg`
-    /// states of every group. Compacting writes a value once per batch that
-    /// references it, while a dictionary that consecutive batches share is
-    /// written only once, so values that many keys reference stay shared.
     pub(crate) fn compacted_columns(&self) -> &[usize] {
         &self.compacted_columns
     }
 }
 
-/// Size model of one column, see [`SpilledRowSizes`].
-enum ColumnSize {
-    /// Every row takes the same number of bytes.
-    Fixed(usize),
-    /// An offset per row, plus the bytes between consecutive offsets.
-    Bytes(Offsets),
-    /// A view per row, plus the bytes of values too long to be inlined.
-    Views(ScalarBuffer<u128>),
-    /// An offset per row, plus the elements between consecutive offsets.
-    List(Offsets, Box<ColumnSize>),
-    /// A fixed number of elements per row.
-    FixedSizeList(usize, Box<ColumnSize>),
-    /// A row of each field.
-    Struct(Vec<ColumnSize>),
-    /// A key of the given width per row, plus the value it references unless
-    /// the key is null. Only dictionaries that are compacted are sized this
-    /// way, the others take the bytes of their keys only.
-    Dictionary(usize, ArrayRef, Box<ColumnSize>),
+fn is_fixed_width(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null | DataType::Boolean | DataType::FixedSizeBinary(_) => true,
+        DataType::FixedSizeList(field, _) => is_fixed_width(field.data_type()),
+        DataType::Struct(fields) => {
+            fields.iter().all(|f| is_fixed_width(f.data_type()))
+        }
+        dt => dt.primitive_width().is_some(),
+    }
 }
 
-impl ColumnSize {
-    fn new(array: &dyn Array) -> Self {
-        match array.data_type() {
-            DataType::Utf8 => Self::Bytes(array.as_string::<i32>().offsets().into()),
-            DataType::LargeUtf8 => Self::Bytes(array.as_string::<i64>().offsets().into()),
-            DataType::Binary => Self::Bytes(array.as_binary::<i32>().offsets().into()),
-            DataType::LargeBinary => {
-                Self::Bytes(array.as_binary::<i64>().offsets().into())
-            }
-            DataType::Utf8View => Self::Views(array.as_string_view().views().clone()),
-            DataType::BinaryView => Self::Views(array.as_binary_view().views().clone()),
-            DataType::List(_) => {
-                let list = array.as_list::<i32>();
-                Self::List(list.offsets().into(), Box::new(Self::new(list.values())))
-            }
-            DataType::LargeList(_) => {
-                let list = array.as_list::<i64>();
-                Self::List(list.offsets().into(), Box::new(Self::new(list.values())))
-            }
-            DataType::Map(_, _) => {
-                let map = array.as_map();
-                Self::List(map.offsets().into(), Box::new(Self::new(map.entries())))
-            }
-            DataType::FixedSizeList(_, size) => Self::FixedSizeList(
-                *size as usize,
-                Box::new(Self::new(array.as_fixed_size_list().values())),
-            ),
-            DataType::Struct(_) => Self::Struct(
-                array
-                    .as_struct()
-                    .columns()
-                    .iter()
-                    .map(|field| Self::new(field.as_ref()))
-                    .collect(),
-            ),
-            DataType::Dictionary(key, _) => {
-                let width = key.primitive_width().unwrap_or_default();
-                let dictionary = array.as_any_dictionary();
-                if should_compact(dictionary) {
-                    Self::Dictionary(
-                        width,
-                        make_array(dictionary.keys().to_data()),
-                        Box::new(Self::new(dictionary.values().as_ref())),
-                    )
-                } else {
-                    Self::Fixed(width)
-                }
-            }
-            DataType::FixedSizeBinary(size) => Self::Fixed(*size as usize),
-            DataType::Null | DataType::Boolean => Self::Fixed(0),
-            data_type => Self::Fixed(data_type.primitive_width().unwrap_or_else(|| {
-                // Other layouts are spread evenly over their rows
-                let bytes = array.to_data().get_slice_memory_size().unwrap_or_default();
-                bytes / array.len().max(1)
-            })),
+fn has_compacted_dictionary(array: &dyn Array) -> bool {
+    match array.data_type() {
+        DataType::Dictionary(_, _) => should_compact(array.as_any_dictionary()),
+        DataType::List(_) => has_compacted_dictionary(array.as_list::<i32>().values()),
+        DataType::LargeList(_) => {
+            has_compacted_dictionary(array.as_list::<i64>().values())
         }
-    }
-
-    /// Returns whether this column has a dictionary that is compacted.
-    fn compacted(&self) -> bool {
-        match self {
-            Self::Dictionary(_, _, _) => true,
-            Self::List(_, values) | Self::FixedSizeList(_, values) => values.compacted(),
-            Self::Struct(fields) => fields.iter().any(Self::compacted),
-            Self::Fixed(_) | Self::Bytes(_) | Self::Views(_) => false,
+        DataType::Map(_, _) => has_compacted_dictionary(array.as_map().entries()),
+        DataType::FixedSizeList(_, _) => {
+            has_compacted_dictionary(array.as_fixed_size_list().values())
         }
-    }
-
-    /// Returns the size in bytes of every row, if they all have the same size.
-    fn fixed(&self) -> Option<usize> {
-        match self {
-            Self::Fixed(width) => Some(*width),
-            Self::FixedSizeList(size, values) => values.fixed().map(|width| size * width),
-            Self::Struct(fields) => fields.iter().map(Self::fixed).sum(),
-            Self::Bytes(_)
-            | Self::Views(_)
-            | Self::List(_, _)
-            | Self::Dictionary(_, _, _) => None,
-        }
-    }
-
-    /// Returns an upper bound on the size in bytes of a row.
-    fn max_row(&self) -> usize {
-        match self {
-            Self::Fixed(width) => *width,
-            Self::Bytes(offsets) => offsets.width() + offsets.max_len(),
-            Self::Views(views) => views
-                .iter()
-                .copied()
-                .map(view_bytes)
-                .max()
-                .unwrap_or_default(),
-            Self::List(offsets, values) => offsets
-                .width()
-                .saturating_add(offsets.max_len().saturating_mul(values.max_row())),
-            Self::FixedSizeList(size, values) => size.saturating_mul(values.max_row()),
-            Self::Struct(fields) => fields
-                .iter()
-                .fold(0, |bytes, field| bytes.saturating_add(field.max_row())),
-            Self::Dictionary(width, _, values) => width.saturating_add(values.max_row()),
-        }
-    }
-
-    /// Returns the size in bytes of rows `start..end`.
-    fn rows(&self, start: usize, end: usize) -> usize {
-        let num_rows = end - start;
-        match self {
-            Self::Fixed(width) => num_rows * width,
-            Self::Bytes(offsets) => {
-                num_rows * offsets.width() + offsets.get(end) - offsets.get(start)
-            }
-            Self::Views(views) => views[start..end].iter().copied().map(view_bytes).sum(),
-            Self::List(offsets, values) => {
-                num_rows * offsets.width()
-                    + values.rows(offsets.get(start), offsets.get(end))
-            }
-            Self::FixedSizeList(size, values) => values.rows(start * size, end * size),
-            Self::Struct(fields) => {
-                fields.iter().map(|field| field.rows(start, end)).sum()
-            }
-            Self::Dictionary(width, keys, values) => {
-                let value_bytes = downcast_integer_array!(
-                    keys => (start..end)
-                        .filter(|&row| keys.is_valid(row))
-                        .map(|row| {
-                            let key = keys.value(row).as_usize();
-                            values.rows(key, key + 1)
-                        })
-                        .sum::<usize>(),
-                    data_type => unreachable!("dictionary keys of type {data_type}")
-                );
-                num_rows * width + value_bytes
-            }
-        }
+        DataType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .any(|c| has_compacted_dictionary(c.as_ref())),
+        _ => false,
     }
 }
 
@@ -259,66 +124,6 @@ fn should_compact(dictionary: &dyn AnyDictionaryArray) -> bool {
     keys.len() - keys.null_count() < 2 * dictionary.values().len()
 }
 
-/// Returns the size in bytes of a view, plus its value unless it is inlined.
-fn view_bytes(view: u128) -> usize {
-    let len = view as u32;
-    if len > MAX_INLINE_VIEW_LEN {
-        VIEW_SIZE_BYTES + len as usize
-    } else {
-        VIEW_SIZE_BYTES
-    }
-}
-
-/// The offsets of a variable-width or list column.
-enum Offsets {
-    Small(ScalarBuffer<i32>),
-    Large(ScalarBuffer<i64>),
-}
-
-impl Offsets {
-    /// Returns the size in bytes of one offset.
-    fn width(&self) -> usize {
-        match self {
-            Self::Small(_) => size_of::<i32>(),
-            Self::Large(_) => size_of::<i64>(),
-        }
-    }
-
-    fn get(&self, index: usize) -> usize {
-        match self {
-            Self::Small(offsets) => offsets[index] as usize,
-            Self::Large(offsets) => offsets[index] as usize,
-        }
-    }
-
-    /// Returns the largest distance between consecutive offsets.
-    fn max_len(&self) -> usize {
-        match self {
-            Self::Small(offsets) => offsets
-                .array_windows()
-                .map(|&[start, end]| (end - start) as usize)
-                .max(),
-            Self::Large(offsets) => offsets
-                .array_windows()
-                .map(|&[start, end]| (end - start) as usize)
-                .max(),
-        }
-        .unwrap_or_default()
-    }
-}
-
-impl From<&OffsetBuffer<i32>> for Offsets {
-    fn from(offsets: &OffsetBuffer<i32>) -> Self {
-        Self::Small(offsets.inner().clone())
-    }
-}
-
-impl From<&OffsetBuffer<i64>> for Offsets {
-    fn from(offsets: &OffsetBuffer<i64>) -> Self {
-        Self::Large(offsets.inner().clone())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,7 +131,7 @@ mod tests {
         ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Int32Array,
         Int64Array, ListArray, StringArray, StringViewArray, StructArray,
     };
-    use arrow::buffer::Buffer;
+    use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{Field, Int32Type, Int64Type};
     use std::sync::Arc;
 
@@ -367,11 +172,11 @@ mod tests {
         ));
         let booleans: ArrayRef = Arc::new(BooleanArray::from(vec![true, false]));
         let strings: ArrayRef = Arc::new(StringArray::from(vec!["a", "bbbb"]));
-        // 8 bytes of Int64 and 3 of FixedSizeBinary(3). The bits of booleans
-        // are not counted.
+        // 8 bytes of Int64, 3 of FixedSizeBinary(3), plus 1 byte for the boolean
+        // bitmap charged to row 0 by `arrow::compute::row_sizes`.
         let columns = vec![Arc::clone(&ints), fixed, booleans];
-        assert_eq!(row_sizes(columns.clone()), (vec![11, 11], 11));
-        assert_eq!(SpilledRowSizes::new(&batch(columns)).fixed(), Some(11));
+        assert_eq!(row_sizes(columns.clone()), (vec![12, 11], 12));
+        assert_eq!(SpilledRowSizes::new(&batch(columns)).fixed(), Some(12));
         assert_eq!(
             SpilledRowSizes::new(&batch(vec![ints, strings])).fixed(),
             None
@@ -426,11 +231,7 @@ mod tests {
             Arc::new(values),
             None,
         ));
-        // The bound takes two elements, the most in a row, of the largest size
-        assert_eq!(
-            row_sizes(vec![list]),
-            (vec![4 + 36 + 16, 4 + 46], 4 + 2 * 46)
-        );
+        assert_eq!(row_sizes(vec![list]), (vec![4 + 36 + 16, 4 + 46], 4 + 36 + 16));
     }
 
     #[test]
@@ -456,11 +257,11 @@ mod tests {
             Arc::new(values),
         ));
         // A 4 byte key, plus the 4 byte offset and the bytes of the value it
-        // references. A null key references none.
+        // references (and 1 byte of null bitmap on row 0). A null key references none.
         let long_row = 4 + 4 + 23;
         assert_eq!(
             row_sizes(vec![Arc::clone(&dictionary)]),
-            (vec![4 + 4 + 2, 4, long_row], long_row)
+            (vec![4 + 4 + 2 + 1, 4, long_row], long_row)
         );
         let sizes = SpilledRowSizes::new(&batch(vec![dictionary]));
         assert_eq!(sizes.compacted_columns(), [0]);
@@ -500,11 +301,9 @@ mod tests {
             Arc::new(values),
             None,
         ));
-        // An offset, plus a key, an offset and the bytes of the value of each
-        // element. The bound takes two elements of the largest size.
         assert_eq!(
             row_sizes(vec![Arc::clone(&list)]),
-            (vec![4 + 28 + 13, 4 + 38, 4], 4 + 2 * 38)
+            (vec![4 + 28 + 13, 4 + 38, 4], 4 + 28 + 13)
         );
         let sizes = SpilledRowSizes::new(&batch(vec![list]));
         assert_eq!(sizes.compacted_columns(), [0]);
@@ -519,6 +318,7 @@ mod tests {
             Arc::new(Field::new_list_field(dictionary, true)),
             2,
         ));
-        assert_eq!(row_sizes(vec![list]), (vec![4, 4], 4));
+        // 4 bytes per offset plus 1 byte of null bitmap on row 0
+        assert_eq!(row_sizes(vec![list]), (vec![5, 4], 5));
     }
 }
