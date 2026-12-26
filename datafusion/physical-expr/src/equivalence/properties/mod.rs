@@ -1378,7 +1378,8 @@ impl EquivalenceProperties {
     /// # Returns
     ///
     /// A [`DependencyMap`] representing the dependency map, where each
-    /// \[`DependencyNode`\] contains dependencies for the key [`PhysicalSortExpr`].
+    /// \[`DependencyNode`\] holds the predecessor chains for the key
+    /// [`PhysicalSortExpr`].
     ///
     /// # Example
     ///
@@ -1391,10 +1392,6 @@ impl EquivalenceProperties {
     /// b ASC: Node {Some(b_new ASC), prefixes: [[a ASC]]}
     /// c ASC: Node {None, prefixes: [[a ASC]]}
     /// ```
-    ///
-    /// Each key records the full chain that precedes it in each ordering (not
-    /// just the immediate predecessor), so prefixes from different orderings are
-    /// never spliced together.
     fn construct_dependency_map(
         &self,
         oeq_class: OrderingEquivalenceClass,

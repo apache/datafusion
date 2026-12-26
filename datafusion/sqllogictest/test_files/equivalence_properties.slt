@@ -769,8 +769,76 @@ EXPLAIN SELECT * FROM shared_key ORDER BY x, b, c;
 ----
 physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shared_key.csv]]}, projection=[a, b, x, c], output_orderings=[[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], [x@2 ASC NULLS LAST, b@1 ASC NULLS LAST, c@3 ASC NULLS LAST]], file_type=csv, has_header=false
 
+# (a, b) is itself a declared ordering, so its Sort is eliminated too.
+query TT
+EXPLAIN SELECT * FROM shared_key ORDER BY a, b;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shared_key.csv]]}, projection=[a, b, x, c], output_orderings=[[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], [x@2 ASC NULLS LAST, b@1 ASC NULLS LAST, c@3 ASC NULLS LAST]], file_type=csv, has_header=false
+
 statement ok
 DROP TABLE shared_key;
+
+###
+### Two declared orderings sharing a LEADING key: chaining IS valid
+### (guards against an over-aggressive fix for #28705)
+###
+
+# Sorted by (a, b) and by (b, c). Because b leads the second ordering, c is
+# ordered within a b group, and an (a, b) group sits inside a b group, so the
+# data IS ordered by (a, b, c) and the Sort can be removed.
+statement ok
+COPY (VALUES (1, 1, 1), (1, 2, 2), (2, 2, 3))
+TO 'test_files/scratch/equivalence_properties/leading_chain.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE leading_chain (a INT, b INT, c INT)
+STORED AS CSV
+WITH ORDER (a, b)
+WITH ORDER (b, c)
+LOCATION 'test_files/scratch/equivalence_properties/leading_chain.csv'
+OPTIONS ('format.has_header' 'false');
+
+query TT
+EXPLAIN SELECT * FROM leading_chain ORDER BY a, b, c;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/leading_chain.csv]]}, projection=[a, b, c], output_orderings=[[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], [b@1 ASC NULLS LAST, c@2 ASC NULLS LAST]], file_type=csv, has_header=false
+
+statement ok
+DROP TABLE leading_chain;
+
+###
+### A key that leads one ordering and is preceded in another keeps its own
+### ordering after projection (#28705)
+###
+
+# Sorted by (b) and by (a, b, c). b leads the first ordering, so ORDER BY b
+# needs no Sort; the longer declared ordering is preserved too.
+statement ok
+COPY (VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3))
+TO 'test_files/scratch/equivalence_properties/leads_and_preceded.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE leads_and_preceded (a INT, b INT, c INT)
+STORED AS CSV
+WITH ORDER (b)
+WITH ORDER (a, b, c)
+LOCATION 'test_files/scratch/equivalence_properties/leads_and_preceded.csv'
+OPTIONS ('format.has_header' 'false');
+
+query TT
+EXPLAIN SELECT * FROM leads_and_preceded ORDER BY b;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/leads_and_preceded.csv]]}, projection=[a, b, c], output_orderings=[[b@1 ASC NULLS LAST], [a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST]], file_type=csv, has_header=false
+
+query TT
+EXPLAIN SELECT * FROM leads_and_preceded ORDER BY a, b, c;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/leads_and_preceded.csv]]}, projection=[a, b, c], output_orderings=[[b@1 ASC NULLS LAST], [a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST]], file_type=csv, has_header=false
+
+statement ok
+DROP TABLE leads_and_preceded;
 
 statement ok
 set datafusion.execution.target_partitions = 4;

@@ -114,8 +114,8 @@ pub struct DependencyMap {
 impl DependencyMap {
     /// Records that `sort_expr` (projected to `target_sort_expr`) occurs in one
     /// declared ordering preceded by `prefix` (the full chain before it, in
-    /// order). A key seen in several orderings accumulates one prefix per
-    /// occurrence.
+    /// order). A key seen in several orderings keeps one entry per distinct
+    /// chain.
     pub fn insert(
         &mut self,
         sort_expr: PhysicalSortExpr,
@@ -126,7 +126,13 @@ impl DependencyMap {
             target: target_sort_expr,
             prefixes: Vec::new(),
         });
-        node.prefixes.push(prefix);
+        // The same predecessor chain can be recorded for a key more than once
+        // (the key occurs, with that same chain, in several order-equivalent
+        // declared orderings). Store each distinct chain once so the later
+        // enumeration tracks distinct chains, not occurrences.
+        if !node.prefixes.contains(&prefix) {
+            node.prefixes.push(prefix);
+        }
     }
 }
 
@@ -151,24 +157,15 @@ impl Display for DependencyMap {
 /// Represents a node in the dependency map used to construct projected orderings.
 ///
 /// A `DependencyNode` contains information about a particular sort expression,
-/// including its target sort expression and a set of dependencies on other sort
-/// expressions.
-///
-/// # Fields
-///
-/// - `target`: An optional `PhysicalSortExpr` representing the target sort
-///   expression associated with the node. It is `None` if the sort expression
-///   cannot be projected.
-/// - `prefixes`: one entry per declared ordering the key occurs in, each the
-///   full chain of keys that precede it in that ordering.
+/// including its target sort expression and the predecessor chains it has in
+/// the declared orderings it occurs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyNode {
+    /// The projected target for this key, or `None` if it cannot be projected.
     pub(crate) target: Option<PhysicalSortExpr>,
-    /// The full predecessor chain this key has in each declared ordering it
-    /// occurs in, in source space. A chain is the keys that precede this one in
-    /// that ordering, in order. Keeping the whole chain (rather than only the
-    /// immediate predecessor) is what prevents splicing a prefix from one
-    /// ordering onto a key from another, see [`construct_prefix_orderings`].
+    /// One entry per distinct predecessor chain the key has across the declared
+    /// orderings it occurs in: the keys that precede it, in order, in source
+    /// space. See [`construct_prefix_orderings`] for why the whole chain is kept.
     pub(crate) prefixes: Vec<Vec<PhysicalSortExpr>>,
 }
 
@@ -241,12 +238,15 @@ pub fn referred_dependencies(
         .collect()
 }
 
-/// Returns the orderings that precede `relevant_sort_expr`: one per declared
-/// ordering it occurs in, each that ordering's full prefix mapped to target
-/// space. Because every prefix is kept whole and never spliced across orderings,
-/// a key can only ever follow the exact chain it followed in some declared
-/// ordering (see [`issue 28705`]). A prefix with a key that does not project is
-/// dropped, as the ordering cannot be expressed on the output.
+/// Returns the orderings that precede `relevant_sort_expr`: one per distinct
+/// predecessor chain it has across the declared orderings it occurs in, each
+/// that chain's full prefix mapped to target space. Because every prefix is kept
+/// whole and never spliced across orderings, a key can only ever follow the
+/// exact chain it followed in some declared ordering (see [`issue 28705`]).
+///
+/// If the key leads some declared ordering (an empty predecessor chain), no
+/// prefixes are returned, so the caller emits the bare key: it is ordered on its
+/// own and needs no prefix.
 ///
 /// [`issue 28705`]: https://github.com/apache/datafusion/issues/28705
 ///
@@ -258,10 +258,15 @@ pub fn construct_prefix_orderings(
     relevant_sort_expr: &PhysicalSortExpr,
     dependency_map: &DependencyMap,
 ) -> Vec<LexOrdering> {
-    dependency_map
+    let node = dependency_map
         .get(relevant_sort_expr)
-        .expect("no relevant sort expr found")
-        .prefixes
+        .expect("no relevant sort expr found");
+    // An empty chain means the key leads some declared ordering; returning no
+    // prefixes lets the caller emit the bare key (see this function's doc).
+    if node.prefixes.iter().any(Vec::is_empty) {
+        return vec![];
+    }
+    node.prefixes
         .iter()
         .filter_map(|chain| {
             let targets = chain
@@ -322,6 +327,14 @@ pub fn generate_dependency_orderings(
                     })
                 })
         })
+        // The cartesian product and permutations above enumerate the same
+        // ordering along many paths, so deduplicate: the count then tracks the
+        // distinct orderings rather than the enumeration paths. Exact duplicates
+        // would be removed later by `OrderingEquivalenceClass` anyway, but that
+        // pass is quadratic, so collapsing them here keeps its input small. This
+        // leaves the set of orderings, and every `ordering_satisfy` answer,
+        // unchanged; only which equivalent ordering ends up first can differ.
+        .unique()
         .collect()
 }
 
@@ -1880,88 +1893,45 @@ mod tests {
         Ok(())
     }
 
-    /// Projects every column of `schema` to itself.
-    fn identity_projection(
-        schema: &SchemaRef,
-        properties: &EquivalenceProperties,
-    ) -> Result<EquivalenceProperties> {
-        let exprs = schema
-            .fields()
-            .iter()
-            .map(|f| Ok((col(f.name(), schema)?, f.name().to_string())))
-            .collect::<Result<Vec<_>>>()?;
-        let mapping = ProjectionMapping::try_new(exprs, schema)?;
-        let out_schema = output_schema(&mapping, schema)?;
-        Ok(properties.project(&mapping, out_schema))
-    }
-
-    fn satisfies(
-        properties: &EquivalenceProperties,
-        schema: &SchemaRef,
-        columns: &[&str],
-    ) -> Result<bool> {
-        let requirement = columns
-            .iter()
-            .map(|c| Ok(PhysicalSortExpr::new_default(col(c, schema)?)))
-            .collect::<Result<Vec<_>>>()?;
-        properties.ordering_satisfy(requirement)
-    }
-
-    /// Two orderings may share a key that is not the leading key of its
-    /// ordering. Here `[a, b]` and `[x, b, c]` share `b`, which `x` precedes in
-    /// the second ordering. Projecting (even the identity projection a file scan
-    /// applies) must not conclude that the data is also ordered by `[a, b, c]`:
-    /// `c` is ordered only within equal `(x, b)` groups, and an `(a, b)` group
-    /// can span several `x` values. See
-    /// <https://github.com/apache/datafusion/issues/28705>.
+    /// The enumeration reaches the same ordering along several paths;
+    /// [`generate_dependency_orderings`] deduplicates, so the result has no
+    /// repeats. Two dependencies that share one predecessor chain collapse to a
+    /// single ordering rather than two.
     #[test]
-    fn project_does_not_chain_orderings_through_a_shared_non_leading_key() -> Result<()> {
+    fn generate_dependency_orderings_deduplicates() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int32, true),
+            Field::new("c0", DataType::Int32, true),
+            Field::new("c1", DataType::Int32, true),
+        ]));
+        let p = parse_sort_expr("p", &schema);
+        let c0 = parse_sort_expr("c0", &schema);
+        let c1 = parse_sort_expr("c1", &schema);
+        let mut dependency_map = DependencyMap::default();
+        dependency_map.insert(p.clone(), Some(p.clone()), vec![]);
+        dependency_map.insert(c0.clone(), Some(c0.clone()), vec![p.clone()]);
+        dependency_map.insert(c1.clone(), Some(c1.clone()), vec![p.clone()]);
+        let mut dependencies = Dependencies::default();
+        dependencies.insert(c0);
+        dependencies.insert(c1);
+        let orderings = generate_dependency_orderings(&dependencies, &dependency_map);
+        assert_eq!(orderings.len(), 1);
+    }
+
+    /// The same predecessor chain can reach a key through several
+    /// order-equivalent occurrences; [`DependencyMap::insert`] stores it once so
+    /// the later enumeration tracks distinct chains, not occurrences.
+    #[test]
+    fn dependency_map_insert_deduplicates_prefixes() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, true),
             Field::new("b", DataType::Int32, true),
-            Field::new("x", DataType::Int32, true),
-            Field::new("c", DataType::Int32, true),
         ]));
-        let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
-        properties
-            .add_ordering([parse_sort_expr("a", &schema), parse_sort_expr("b", &schema)]);
-        properties.add_ordering([
-            parse_sort_expr("x", &schema),
-            parse_sort_expr("b", &schema),
-            parse_sort_expr("c", &schema),
-        ]);
-
-        let projected = identity_projection(&schema, &properties)?;
-
-        // The spurious ordering must not be derived...
-        assert!(!satisfies(&projected, &schema, &["a", "b", "c"])?);
-        // ...while the genuine ones still are.
-        assert!(satisfies(&projected, &schema, &["x", "b", "c"])?);
-        assert!(satisfies(&projected, &schema, &["a", "b"])?);
-
-        Ok(())
-    }
-
-    /// When the shared key leads its ordering, chaining is valid: `[a, b]` and
-    /// `[b, c]` do imply `[a, b, c]`, because an `(a, b)` group is contained in
-    /// a `b` group, within which `c` is ordered. This guards against a fix that
-    /// is too aggressive.
-    #[test]
-    fn project_keeps_ordering_chained_through_a_shared_leading_key() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int32, true),
-            Field::new("b", DataType::Int32, true),
-            Field::new("c", DataType::Int32, true),
-        ]));
-        let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
-        properties
-            .add_ordering([parse_sort_expr("a", &schema), parse_sort_expr("b", &schema)]);
-        properties
-            .add_ordering([parse_sort_expr("b", &schema), parse_sort_expr("c", &schema)]);
-
-        let projected = identity_projection(&schema, &properties)?;
-
-        assert!(satisfies(&projected, &schema, &["a", "b", "c"])?);
-        Ok(())
+        let a = parse_sort_expr("a", &schema);
+        let b = parse_sort_expr("b", &schema);
+        let mut map = DependencyMap::default();
+        map.insert(b.clone(), Some(b.clone()), vec![a.clone()]);
+        map.insert(b.clone(), Some(b.clone()), vec![a.clone()]);
+        assert_eq!(map.get(&b).unwrap().prefixes.len(), 1);
     }
 }

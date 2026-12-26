@@ -613,6 +613,13 @@ impl PartialEq for LexOrdering {
     }
 }
 impl Eq for LexOrdering {}
+impl Hash for LexOrdering {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Consistent with `PartialEq`, which compares only `exprs`; `set` is
+        // derived from `exprs`.
+        self.exprs.hash(state);
+    }
+}
 impl PartialOrd for LexOrdering {
     /// There is a partial ordering among `LexOrdering` objects. For example, the
     /// ordering `[a ASC]` is coarser (less) than ordering `[a ASC, b ASC]`.
