@@ -133,9 +133,7 @@ impl DateTruncGranularityExt for DatePart {
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
-    description = r#"Truncates a timestamp or time value to a specified precision.
-
-For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in the timestamp's time zone. With its default origin, `date_bin(INTERVAL '1 day', ts)` uses midnight UTC. In the example below, 01:00 in Kolkata falls in a bin that started at 05:30 on the previous day."#,
+    description = "Truncates a timestamp or time value to a specified precision.",
     syntax_example = "date_trunc(precision, expression)",
     argument(
         name = "precision",
@@ -165,7 +163,9 @@ For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in th
         name = "expression",
         description = "Timestamp or time expression to operate on. Can be a constant, column, or function."
     ),
-    sql_example = r#"```sql
+    sql_example = r#"For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in the timestamp's time zone. With its default origin, `date_bin(INTERVAL '1 day', ts)` uses midnight UTC. In the example below, 01:00 in Kolkata falls in a bin that started at 05:30 on the previous day.
+
+```sql
 > SELECT date_trunc('day', t) AS local_day,
          date_bin(INTERVAL '1 day', t) AS utc_bin
   FROM (SELECT TIMESTAMP '2024-01-01 01:00:00' AT TIME ZONE 'Asia/Kolkata' AS t);

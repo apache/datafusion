@@ -2610,8 +2610,6 @@ extract(field FROM source)
 
 Truncates a timestamp or time value to a specified precision.
 
-For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in the timestamp's time zone. With its default origin, `date_bin(INTERVAL '1 day', ts)` uses midnight UTC. In the example below, 01:00 in Kolkata falls in a bin that started at 05:30 on the previous day.
-
 ```sql
 date_trunc(precision, expression)
 ```
@@ -2642,6 +2640,8 @@ date_trunc(precision, expression)
 - **expression**: Timestamp or time expression to operate on. Can be a constant, column, or function.
 
 #### Example
+
+For a timestamp with a time zone, `date_trunc('day', ts)` returns midnight in the timestamp's time zone. With its default origin, `date_bin(INTERVAL '1 day', ts)` uses midnight UTC. In the example below, 01:00 in Kolkata falls in a bin that started at 05:30 on the previous day.
 
 ```sql
 > SELECT date_trunc('day', t) AS local_day,
