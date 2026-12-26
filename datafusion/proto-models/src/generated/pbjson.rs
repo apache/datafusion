@@ -20631,6 +20631,9 @@ impl serde::Serialize for PartitionedFile {
         if !self.extensions.is_empty() {
             len += 1;
         }
+        if !self.ordering.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PartitionedFile", len)?;
         if !self.path.is_empty() {
             struct_ser.serialize_field("path", &self.path)?;
@@ -20665,6 +20668,9 @@ impl serde::Serialize for PartitionedFile {
         if !self.extensions.is_empty() {
             struct_ser.serialize_field("extensions", &self.extensions)?;
         }
+        if !self.ordering.is_empty() {
+            struct_ser.serialize_field("ordering", &self.ordering)?;
+        }
         struct_ser.end()
     }
 }
@@ -20688,6 +20694,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             "metadata_size_hint",
             "metadataSizeHint",
             "extensions",
+            "ordering",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -20701,6 +20708,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             ArrowSchema,
             MetadataSizeHint,
             Extensions,
+            Ordering,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -20731,6 +20739,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             "arrowSchema" | "arrow_schema" => Ok(GeneratedField::ArrowSchema),
                             "metadataSizeHint" | "metadata_size_hint" => Ok(GeneratedField::MetadataSizeHint),
                             "extensions" => Ok(GeneratedField::Extensions),
+                            "ordering" => Ok(GeneratedField::Ordering),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -20759,6 +20768,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                 let mut arrow_schema__ = None;
                 let mut metadata_size_hint__ = None;
                 let mut extensions__ = None;
+                let mut ordering__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Path => {
@@ -20821,6 +20831,12 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             }
                             extensions__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Ordering => {
+                            if ordering__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ordering"));
+                            }
+                            ordering__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(PartitionedFile {
@@ -20833,6 +20849,7 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                     arrow_schema: arrow_schema__,
                     metadata_size_hint: metadata_size_hint__,
                     extensions: extensions__.unwrap_or_default(),
+                    ordering: ordering__.unwrap_or_default(),
                 })
             }
         }

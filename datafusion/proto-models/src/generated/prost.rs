@@ -2583,6 +2583,8 @@ pub struct PartitionedFile {
     pub metadata_size_hint: ::core::option::Option<u64>,
     #[prost(message, repeated, tag = "9")]
     pub extensions: ::prost::alloc::vec::Vec<FileExtensionNode>,
+    #[prost(message, repeated, tag = "10")]
+    pub ordering: ::prost::alloc::vec::Vec<PhysicalSortExprNode>,
 }
 /// An entry of `PartitionedFile::extensions`.
 #[derive(Clone, PartialEq, ::prost::Message)]
