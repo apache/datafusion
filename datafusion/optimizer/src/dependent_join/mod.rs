@@ -4,6 +4,10 @@
 
 //! [`DecorrelateDependentJoins`] decorrelates subqueries through dependent
 //! joins.
+//!
+//! The rule works in two phases: [`from_subqueries`] replaces subqueries with
+//! dependent joins, and [`to_joins`] replaces the dependent joins with ordinary
+//! joins.
 
 mod from_subqueries;
 mod node;
