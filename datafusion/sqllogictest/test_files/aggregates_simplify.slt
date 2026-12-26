@@ -692,6 +692,12 @@ FROM (
 ----
 NULL Int64 NULL UInt64 NULL Float64 NULL Decimal128(15, 2)
 
+# The sum statistic of a negative float over zero rows is -0.0
+query R
+SELECT sum(c) FROM (SELECT arrow_cast(-1.5, 'Float64') AS c FROM sum_stats_empty);
+----
+NULL
+
 # The other aggregates over the same input
 query IIIII
 SELECT sum(c), sum(DISTINCT c), min(c), max(c), count(c)

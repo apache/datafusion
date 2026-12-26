@@ -426,6 +426,16 @@ impl AggregateUDFImpl for Sum {
             .column_statistics
             .get(col_expr.index())?;
 
+        // Replacing SUM with a literal is only valid for exact statistics.
+        // `cast_to_sum_type` also widens small integer stats to the SQL SUM
+        // return type, e.g. Int32 statistics become an Int64 SUM value.
+        let Precision::Exact(val) = col_stats.sum_value.cast_to_sum_type() else {
+            return None;
+        };
+        if val.is_null() {
+            return None;
+        }
+
         // SUM is NULL when there is no non-null value to add, but `sum_value` can
         // be 0 in that case: a constant column has a sum of `value * num_rows`.
         let has_values = match (statistics_args.statistics.num_rows, col_stats.null_count)
@@ -438,16 +448,6 @@ impl AggregateUDFImpl for Sum {
         };
         if has_values == Some(false) {
             return ScalarValue::try_from(statistics_args.return_type).ok();
-        }
-
-        // Replacing SUM with a literal is only valid for exact statistics.
-        // `cast_to_sum_type` also widens small integer stats to the SQL SUM
-        // return type, e.g. Int32 statistics become an Int64 SUM value.
-        let Precision::Exact(val) = col_stats.sum_value.cast_to_sum_type() else {
-            return None;
-        };
-        if val.is_null() {
-            return None;
         }
         // A non-zero sum implies a non-null value, but a sum of 0 does not.
         if has_values.is_none()
