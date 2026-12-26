@@ -3547,6 +3547,7 @@ mod tests {
         null_count: Precision<usize>,
     ) -> ColumnStatistics {
         ColumnStatistics {
+            distinct_count_upper_bound: None,
             distinct_count,
             min_value: min.map(ScalarValue::from),
             max_value: max.map(ScalarValue::from),
@@ -3708,6 +3709,7 @@ mod tests {
             build_join_schema(&left_schema, &right_schema, &JoinType::Inner);
         let key_stats = create_column_stats(Exact(1), Exact(100), Exact(100), Exact(0));
         let decimal_stats = ColumnStatistics {
+            distinct_count_upper_bound: None,
             min_value: Exact(ScalarValue::Decimal128(Some(100), 15, 2)),
             max_value: Exact(ScalarValue::Decimal128(Some(5000), 15, 2)),
             distinct_count: Exact(50),
@@ -3716,6 +3718,7 @@ mod tests {
             byte_size: Absent,
         };
         let integer_stats = ColumnStatistics {
+            distinct_count_upper_bound: None,
             min_value: Exact(ScalarValue::Int32(Some(1))),
             max_value: Exact(ScalarValue::Int32(Some(50))),
             distinct_count: Exact(50),
@@ -5248,6 +5251,7 @@ mod tests {
                 total_byte_size: Absent,
                 column_statistics: vec![
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Exact(7_196),
                         min_value: Exact(ScalarValue::from(1_i64)),
                         max_value: Exact(ScalarValue::from(432_187_i64)),
@@ -5256,6 +5260,7 @@ mod tests {
                         byte_size: Exact(3_457_496),
                     },
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Exact(7_196),
                         min_value: Exact(ScalarValue::from(1_i64)),
                         max_value: Exact(ScalarValue::from(432_187_i64)),
@@ -5353,6 +5358,7 @@ mod tests {
                 total_byte_size: Absent,
                 column_statistics: vec![
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Exact(0),
                         min_value: Exact(ScalarValue::from(1_i64)),
                         max_value: Exact(ScalarValue::from(100_i64)),
@@ -5361,6 +5367,7 @@ mod tests {
                         byte_size: Exact(800),
                     },
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Exact(0),
                         min_value: Absent,
                         max_value: Absent,
@@ -5493,6 +5500,7 @@ mod tests {
                 total_byte_size: Absent,
                 column_statistics: vec![
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Exact(7_196),
                         min_value: Exact(ScalarValue::from(1_i64)),
                         max_value: Exact(ScalarValue::from(432_187_i64)),
@@ -5501,6 +5509,7 @@ mod tests {
                         byte_size: Exact(3_457_496),
                     },
                     ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Exact(7_196),
                         min_value: Exact(ScalarValue::from(1_i64)),
                         max_value: Exact(ScalarValue::from(432_187_i64)),
@@ -5819,6 +5828,7 @@ mod tests {
     fn test_max_distinct_count_no_overflow_when_null_count_exceeds_num_rows() {
         let num_rows = Exact(2);
         let stats = ColumnStatistics {
+            distinct_count_upper_bound: None,
             distinct_count: Absent,
             null_count: Exact(5),
             min_value: Absent,
