@@ -3780,7 +3780,7 @@ mod tests {
         );
 
         // unsupported cases
-        assert_no_change(regex_match(col("c1"), lit("foo.*")));
+        assert_no_change(regex_match(col("c1"), lit("foo.*bar")));
         assert_no_change(regex_match(col("c1"), lit("(foo)")));
         assert_no_change(regex_match(col("c1"), lit("%")));
         assert_no_change(regex_match(col("c1"), lit("_")));
@@ -3913,6 +3913,70 @@ mod tests {
             col("c1").like(lit("foo%")).or(col("c1").like(lit("%bar"))),
         );
 
+        // a part that may match nothing at the edge of the pattern is dropped
+        assert_change(
+            regex_match(col("c1"), lit("foo.*")),
+            col("c1").like(lit("%foo%")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit(".*foo")),
+            col("c1").like(lit("%foo%")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit(".*foo.*")),
+            col("c1").like(lit("%foo%")),
+        );
+        assert_change(
+            regex_not_match(col("c1"), lit(".*foo.*")),
+            col("c1").not_like(lit("%foo%")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit("^foo.*")),
+            col("c1").like(lit("foo%")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit(".*foo$")),
+            col("c1").like(lit("%foo")),
+        );
+        // not at the edge, or it must match at least once
+        assert_no_change(regex_match(col("c1"), lit("^.*foo")));
+        assert_no_change(regex_match(col("c1"), lit("foo.*$")));
+        assert_no_change(regex_match(col("c1"), lit(".+foo")));
+
+        assert_change(
+            regex_imatch(col("c1"), lit(".*foo.*")),
+            col("c1").ilike(lit("%foo%")),
+        );
+        // a backslash in the text to match: kept as a regex
+        assert_no_change(regex_match(col("c1"), lit(r"a\\c.*")));
+        assert_no_change(regex_match(col("c1"), lit(r".*a\\c")));
+        assert_no_change(regex_match(col("c1"), lit(r"^a\\c.*")));
+        assert_no_change(regex_match(col("c1"), lit(r".*a\\c$")));
+        assert_no_change(regex_match(col("c1"), lit(r"a\\x?")));
+        // a backslash that only escapes the `.`: the text has no backslash
+        assert_change(
+            regex_match(col("c1"), lit(r".*foo\.com.*")),
+            col("c1").like(lit("%foo.com%")),
+        );
+
+        // `ILIKE` cannot match a part of the pattern case-sensitively
+        assert_no_change(regex_imatch(col("c1"), lit(".*(?-i:foo).*")));
+        assert_no_change(regex_imatch(col("c1"), lit("(?-i:foo)")));
+        assert_no_change(regex_imatch(col("c1"), lit("(?-i)foo")));
+        assert_no_change(regex_imatch(col("c1"), lit("(?s-i:foo)")));
+        assert_no_change(regex_imatch(col("c1"), lit("^(?-i:foo)")));
+        assert_no_change(regex_imatch(col("c1"), lit("bar|(?-i:foo)")));
+        assert_no_change(regex_not_imatch(col("c1"), lit("(?-i:foo)")));
+        // other groups, and operators that are case-sensitive anyway
+        assert_change(
+            regex_imatch(col("c1"), lit("(?:foo)")),
+            col("c1").ilike(lit("%foo%")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit("(?-i:foo)")),
+            col("c1").like(lit("%foo%")),
+        );
+
         // OR-chain
         assert_change(
             regex_match(col("c1"), lit("foo|bar|baz")),
@@ -3956,7 +4020,7 @@ mod tests {
 
     #[test]
     fn test_simplify_not_regex_match() {
-        let pattern = || lit("foo.*");
+        let pattern = || lit("foo.*bar");
 
         // NOT (c1 ~ pattern)  --> c1 !~ pattern
         assert_eq!(
