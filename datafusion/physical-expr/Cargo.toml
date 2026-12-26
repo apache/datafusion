@@ -85,6 +85,10 @@ name = "binary_op"
 
 [[bench]]
 harness = false
+name = "hash_expr"
+
+[[bench]]
+harness = false
 name = "simplify"
 
 [[bench]]
