@@ -745,7 +745,8 @@ mod tests {
                     min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
                     max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
         ))
     }

@@ -310,7 +310,9 @@ mod tests {
     use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
     use datafusion_common::instant::Instant;
     use datafusion_common::stats::Precision;
-    use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
+    use datafusion_common::{
+        ColumnStatistics, ColumnStatisticsMap, ScalarValue, Statistics,
+    };
     use datafusion_expr::ColumnarValue;
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -1210,7 +1212,7 @@ mod tests {
                     CacheEntryInfo {
                         value: cached_value_1,
                         hits: 0,
-                        size_bytes: 373,
+                        size_bytes: 93,
                         expires: None,
                     }
                 ),
@@ -1219,7 +1221,7 @@ mod tests {
                     CacheEntryInfo {
                         value: cached_value_2,
                         hits: 0,
-                        size_bytes: 373,
+                        size_bytes: 93,
                         expires: None,
                     }
                 ),
@@ -1312,6 +1314,9 @@ mod tests {
         )]);
         let schema = Schema::new(vec![Field::new("s", array.data_type().clone(), false)]);
         let mut stats = Statistics::new_unknown(&schema);
+        // Stores the one entry first, so the entry list has exactly one slot.
+        stats.column_statistics =
+            ColumnStatisticsMap::from_entries(1, [(0, ColumnStatistics::new_unknown())]);
         let meta = create_test_meta("test.parquet", 100);
         let key = TableScopedPath {
             path: meta.location.clone(),
@@ -1322,7 +1327,7 @@ mod tests {
         let struct_bytes = arc_refcounts + array.get_array_memory_size();
         let stats_overhead = arc_refcounts
             + size_of::<Statistics>()
-            + stats.column_statistics.capacity() * size_of::<ColumnStatistics>();
+            + size_of::<(usize, ColumnStatistics)>();
         let budget = key.path.as_ref().len()
             + meta.location.as_ref().len()
             + stats_overhead
@@ -1405,7 +1410,7 @@ mod tests {
         let stats = Statistics {
             num_rows: Precision::Exact(100),
             total_byte_size: Precision::Exact(100),
-            column_statistics: vec![column_statistics.clone()],
+            column_statistics: vec![column_statistics.clone()].into(),
         };
         let mut ctx = DFHeapSizeCtx::default();
         let object_meta = create_test_meta(file_name, stats.heap_size(&mut ctx) as u64);

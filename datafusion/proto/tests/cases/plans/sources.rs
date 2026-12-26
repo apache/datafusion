@@ -272,7 +272,8 @@ fn roundtrip_parquet_exec_with_pruning_predicate() -> Result<()> {
                 ColumnStatistics::new_unknown()
                     .with_min_value(Precision::Exact(ScalarValue::from(1_i64)))
                     .with_max_value(Precision::Exact(ScalarValue::from(100_i64))),
-            ],
+            ]
+            .into(),
         })
         .build();
 
@@ -408,7 +409,7 @@ fn roundtrip_parquet_exec_attaches_cached_reader_factory_after_roundtrip() -> Re
             .with_statistics(Statistics {
                 num_rows: Precision::Inexact(100),
                 total_byte_size: Precision::Inexact(1024),
-                column_statistics: Statistics::unknown_column(&file_schema),
+                column_statistics: Statistics::unknown_column(&file_schema).into(),
             })
             .build();
     let exec_plan = DataSourceExec::from_data_source(scan_config);
@@ -477,7 +478,7 @@ fn roundtrip_arrow_scan() -> Result<()> {
             .with_statistics(Statistics {
                 num_rows: Precision::Inexact(100),
                 total_byte_size: Precision::Inexact(1024),
-                column_statistics: Statistics::unknown_column(&file_schema),
+                column_statistics: Statistics::unknown_column(&file_schema).into(),
             })
             .build();
 
@@ -989,7 +990,8 @@ fn roundtrip_parquet_exec_with_custom_predicate_expr() -> Result<()> {
                 total_byte_size: Precision::Inexact(1024),
                 column_statistics: Statistics::unknown_column(&Arc::new(Schema::new(
                     vec![Field::new("col", DataType::Utf8, false)],
-                ))),
+                )))
+                .into(),
             })
             .build();
 

@@ -2153,7 +2153,8 @@ mod tests {
                     max_value: Precision::Exact(ScalarValue::Int32(Some(26))),
                     ..Default::default()
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -2358,7 +2359,8 @@ mod tests {
         ]);
         let input = Arc::new(StatisticsExec::new(
             Statistics {
-                column_statistics: vec![Default::default(); input_schema.fields().len()],
+                column_statistics: vec![Default::default(); input_schema.fields().len()]
+                    .into(),
                 ..Default::default()
             },
             input_schema.clone(),
@@ -2438,7 +2440,8 @@ mod tests {
         ]);
         let input = Arc::new(StatisticsExec::new(
             Statistics {
-                column_statistics: vec![Default::default(); input_schema.fields().len()],
+                column_statistics: vec![Default::default(); input_schema.fields().len()]
+                    .into(),
                 ..Default::default()
             },
             input_schema.clone(),
@@ -2504,7 +2507,8 @@ mod tests {
         ]);
         let input = Arc::new(StatisticsExec::new(
             Statistics {
-                column_statistics: vec![Default::default(); input_schema.fields().len()],
+                column_statistics: vec![Default::default(); input_schema.fields().len()]
+                    .into(),
                 ..Default::default()
             },
             input_schema.clone(),
@@ -2566,7 +2570,8 @@ mod tests {
         let input_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let input = Arc::new(StatisticsExec::new(
             Statistics {
-                column_statistics: vec![Default::default(); input_schema.fields().len()],
+                column_statistics: vec![Default::default(); input_schema.fields().len()]
+                    .into(),
                 ..Default::default()
             },
             input_schema.clone(),
@@ -2611,7 +2616,8 @@ mod tests {
         let input_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
         let input = Arc::new(StatisticsExec::new(
             Statistics {
-                column_statistics: vec![Default::default(); input_schema.fields().len()],
+                column_statistics: vec![Default::default(); input_schema.fields().len()]
+                    .into(),
                 ..Default::default()
             },
             input_schema.clone(),
@@ -2661,7 +2667,8 @@ mod tests {
 
         let input = Arc::new(StatisticsExec::new(
             Statistics {
-                column_statistics: vec![Default::default(); input_schema.fields().len()],
+                column_statistics: vec![Default::default(); input_schema.fields().len()]
+                    .into(),
                 ..Default::default()
             },
             input_schema.as_ref().clone(),

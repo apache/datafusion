@@ -1739,7 +1739,7 @@ mod tests {
         let statistics = datafusion_common::Statistics {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![ColumnStatistics::new_unknown()],
+            column_statistics: vec![ColumnStatistics::new_unknown()].into(),
         };
         let exprs: Vec<Arc<dyn datafusion_physical_expr::PhysicalExpr>> =
             vec![Arc::new(expressions::Column::new("b", 1))];

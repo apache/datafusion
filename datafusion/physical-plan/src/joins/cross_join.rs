@@ -545,11 +545,11 @@ fn stats_cartesian_product(
 
     // The null counts and sums must be multiplied by the row counts of the other side
     // (if defined). Min, max and distinct_count keep their values.
-    let cross_join_stats = left_col_stats
-        .into_iter()
-        .map(|s| {
-            let null_count = s.null_count.multiply(&right_row_count);
-            let s = relax_exactness(s, right_row_count);
+    // Every field of an unknown column stays `Absent`.
+    let scale = |other_row_count: Precision<usize>| {
+        move |s: ColumnStatistics| {
+            let null_count = s.null_count.multiply(&other_row_count);
+            let s = relax_exactness(s, other_row_count);
             let widened_sum = s.sum_value.cast_to_sum_type();
             ColumnStatistics {
                 null_count,
@@ -560,7 +560,7 @@ fn stats_cartesian_product(
                     .get_value()
                     // Cast the row count into the same type as any existing sum value
                     .and_then(|v| {
-                        Precision::<ScalarValue>::from(right_row_count)
+                        Precision::<ScalarValue>::from(other_row_count)
                             .cast_to(&v.data_type())
                             .ok()
                     })
@@ -568,30 +568,10 @@ fn stats_cartesian_product(
                     .unwrap_or(Precision::Absent),
                 byte_size: Precision::Absent,
             }
-        })
-        .chain(right_col_stats.into_iter().map(|s| {
-            let null_count = s.null_count.multiply(&left_row_count);
-            let s = relax_exactness(s, left_row_count);
-            let widened_sum = s.sum_value.cast_to_sum_type();
-            ColumnStatistics {
-                null_count,
-                distinct_count: s.distinct_count,
-                min_value: s.min_value,
-                max_value: s.max_value,
-                sum_value: widened_sum
-                    .get_value()
-                    // Cast the row count into the same type as any existing sum value
-                    .and_then(|v| {
-                        Precision::<ScalarValue>::from(left_row_count)
-                            .cast_to(&v.data_type())
-                            .ok()
-                    })
-                    .map(|row_count| widened_sum.multiply(&row_count))
-                    .unwrap_or(Precision::Absent),
-                byte_size: Precision::Absent,
-            }
-        }))
-        .collect();
+        }
+    };
+    let mut cross_join_stats = left_col_stats.map_known(scale(right_row_count));
+    cross_join_stats.append(right_col_stats.map_known(scale(left_row_count)));
 
     Statistics {
         num_rows,
@@ -811,7 +791,8 @@ mod tests {
                     null_count: Precision::Exact(3),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         let right = Statistics {
@@ -824,7 +805,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(20))),
                 null_count: Precision::Exact(2),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = stats_cartesian_product(left, right);
@@ -863,7 +845,8 @@ mod tests {
                     null_count: Precision::Exact(2 * left_row_count),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(result, expected);
@@ -893,7 +876,8 @@ mod tests {
                     null_count: Precision::Exact(3),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         let right = Statistics {
@@ -906,7 +890,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(20))),
                 null_count: Precision::Exact(2),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = stats_cartesian_product(left, right);
@@ -941,7 +926,8 @@ mod tests {
                     null_count: Precision::Exact(2 * left_row_count),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(result, expected);
@@ -962,7 +948,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::UInt32(Some(7))),
                 null_count: Precision::Exact(0),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let right = Statistics {
@@ -975,7 +962,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::UInt32(Some(11))),
                 null_count: Precision::Exact(0),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = stats_cartesian_product(left, right);

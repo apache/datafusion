@@ -79,7 +79,8 @@ mod tests {
                     distinct_count: Precision::Inexact(95),
                     byte_size: Precision::Inexact(2048),
                 },
-            ],
+            ]
+            .into(),
         };
 
         let bytes = serialize_statistics(&original);
@@ -100,7 +101,8 @@ mod tests {
                 sum_value: Precision::Inexact(ScalarValue::Float64(Some(63.0))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let bytes = serialize_statistics(&original);

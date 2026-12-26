@@ -1212,7 +1212,8 @@ mod tests {
         let statistics = datafusion_common::Statistics {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![datafusion_common::ColumnStatistics::default()],
+            column_statistics: vec![datafusion_common::ColumnStatistics::default()]
+                .into(),
         };
         let return_type = DataType::Int64;
         let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("b", 1))];

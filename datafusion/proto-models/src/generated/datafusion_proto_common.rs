@@ -1039,8 +1039,18 @@ pub struct Statistics {
     pub num_rows: ::core::option::Option<Precision>,
     #[prost(message, optional, tag = "2")]
     pub total_byte_size: ::core::option::Option<Precision>,
+    /// With `column_count` set: the statistics of the columns in
+    /// `column_stats_indices`, in the same order. Every other column has unknown
+    /// statistics.
+    /// Without `column_count`: the statistics of every column, in column order.
     #[prost(message, repeated, tag = "3")]
     pub column_stats: ::prost::alloc::vec::Vec<ColumnStats>,
+    /// The number of columns.
+    #[prost(uint64, optional, tag = "5")]
+    pub column_count: ::core::option::Option<u64>,
+    /// The column index of each entry of `column_stats`, in increasing order.
+    #[prost(uint64, repeated, tag = "6")]
+    pub column_stats_indices: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ColumnStats {

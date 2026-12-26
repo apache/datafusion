@@ -1253,7 +1253,7 @@ mod tests {
         let body_statistics = Statistics {
             num_rows: Precision::Exact(100),
             total_byte_size: Precision::Exact(800),
-            column_statistics: vec![column(1, 50, 7, 40), column(-3, 3, 0, 7)],
+            column_statistics: vec![column(1, 50, 7, 40), column(-3, 3, 0, 7)].into(),
         };
         let body = StatisticsExec::new(body_statistics.clone(), schema.clone());
         let context = StatisticsContext::new();
@@ -1287,7 +1287,7 @@ mod tests {
         assert_eq!(statistics.num_rows, Precision::Exact(100));
         assert_eq!(
             statistics.column_statistics,
-            vec![body_statistics.column_statistics[1].clone()]
+            vec![body_statistics.column_statistics[1].clone()].into()
         );
         Ok(())
     }

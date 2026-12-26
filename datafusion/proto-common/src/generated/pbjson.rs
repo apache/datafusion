@@ -7224,7 +7224,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             if dictionary_read_max_distinct_values__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("dictionaryReadMaxDistinctValues"));
                             }
-                            dictionary_read_max_distinct_values__ =
+                            dictionary_read_max_distinct_values__ = 
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -9595,6 +9595,12 @@ impl serde::Serialize for Statistics {
         if !self.column_stats.is_empty() {
             len += 1;
         }
+        if self.column_count.is_some() {
+            len += 1;
+        }
+        if !self.column_stats_indices.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion_common.Statistics", len)?;
         if let Some(v) = self.num_rows.as_ref() {
             struct_ser.serialize_field("numRows", v)?;
@@ -9604,6 +9610,14 @@ impl serde::Serialize for Statistics {
         }
         if !self.column_stats.is_empty() {
             struct_ser.serialize_field("columnStats", &self.column_stats)?;
+        }
+        if let Some(v) = self.column_count.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("columnCount", ToString::to_string(&v).as_str())?;
+        }
+        if !self.column_stats_indices.is_empty() {
+            struct_ser.serialize_field("columnStatsIndices", &self.column_stats_indices.iter().map(ToString::to_string).collect::<Vec<_>>())?;
         }
         struct_ser.end()
     }
@@ -9621,6 +9635,10 @@ impl<'de> serde::Deserialize<'de> for Statistics {
             "totalByteSize",
             "column_stats",
             "columnStats",
+            "column_count",
+            "columnCount",
+            "column_stats_indices",
+            "columnStatsIndices",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -9628,6 +9646,8 @@ impl<'de> serde::Deserialize<'de> for Statistics {
             NumRows,
             TotalByteSize,
             ColumnStats,
+            ColumnCount,
+            ColumnStatsIndices,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -9652,6 +9672,8 @@ impl<'de> serde::Deserialize<'de> for Statistics {
                             "numRows" | "num_rows" => Ok(GeneratedField::NumRows),
                             "totalByteSize" | "total_byte_size" => Ok(GeneratedField::TotalByteSize),
                             "columnStats" | "column_stats" => Ok(GeneratedField::ColumnStats),
+                            "columnCount" | "column_count" => Ok(GeneratedField::ColumnCount),
+                            "columnStatsIndices" | "column_stats_indices" => Ok(GeneratedField::ColumnStatsIndices),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -9674,6 +9696,8 @@ impl<'de> serde::Deserialize<'de> for Statistics {
                 let mut num_rows__ = None;
                 let mut total_byte_size__ = None;
                 let mut column_stats__ = None;
+                let mut column_count__ = None;
+                let mut column_stats_indices__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::NumRows => {
@@ -9694,12 +9718,31 @@ impl<'de> serde::Deserialize<'de> for Statistics {
                             }
                             column_stats__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ColumnCount => {
+                            if column_count__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("columnCount"));
+                            }
+                            column_count__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::ColumnStatsIndices => {
+                            if column_stats_indices__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("columnStatsIndices"));
+                            }
+                            column_stats_indices__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
                     }
                 }
                 Ok(Statistics {
                     num_rows: num_rows__,
                     total_byte_size: total_byte_size__,
                     column_stats: column_stats__.unwrap_or_default(),
+                    column_count: column_count__,
+                    column_stats_indices: column_stats_indices__.unwrap_or_default(),
                 })
             }
         }

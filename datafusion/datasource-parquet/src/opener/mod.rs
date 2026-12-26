@@ -2016,9 +2016,8 @@ fn constant_columns_from_stats(
 
     for (idx, column_stats) in statistics
         .column_statistics
-        .iter()
-        .take(file_schema.fields().len())
-        .enumerate()
+        .iter_known()
+        .take_while(|(idx, _)| *idx < file_schema.fields().len())
     {
         let field = file_schema.field(idx);
         if let Some(value) =
@@ -2802,7 +2801,8 @@ mod test {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         (statistics, schema)
     }
@@ -2829,7 +2829,8 @@ mod test {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let constants = constant_columns_from_stats(Some(&statistics), &schema);

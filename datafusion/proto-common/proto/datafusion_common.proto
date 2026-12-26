@@ -676,9 +676,17 @@ enum PrecisionInfo {
 message Statistics {
   Precision num_rows = 1;
   Precision total_byte_size = 2;
+  // With `column_count` set: the statistics of the columns in
+  // `column_stats_indices`, in the same order. Every other column has unknown
+  // statistics.
+  // Without `column_count`: the statistics of every column, in column order.
   repeated ColumnStats column_stats = 3;
   // total_rows was removed - field 4 is reserved
   reserved 4;
+  // The number of columns.
+  optional uint64 column_count = 5;
+  // The column index of each entry of `column_stats`, in increasing order.
+  repeated uint64 column_stats_indices = 6;
 }
 
 message ColumnStats {

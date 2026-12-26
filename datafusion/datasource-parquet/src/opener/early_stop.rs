@@ -171,7 +171,8 @@ mod tests {
                     .with_min_value(Precision::Exact(ScalarValue::Int32(Some(1))))
                     .with_max_value(Precision::Exact(ScalarValue::Int32(Some(9))))
                     .with_null_count(Precision::Exact(0)),
-            ],
+            ]
+            .into(),
         };
         PartitionedFile::new("test.parquet".to_string(), 1_000)
             .with_statistics(Arc::new(statistics))

@@ -1196,7 +1196,8 @@ mod tests {
                     min_value: Precision::Absent,
                     sum_value: Precision::Absent,
                     byte_size: Precision::Absent,
-                },],
+                },]
+                .into(),
             }
         );
 
