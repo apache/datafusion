@@ -233,6 +233,64 @@ fn parquet_schema_provider_requires_extension_codec() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct ForwardingMorselizerFactory;
+
+impl datafusion_datasource_parquet::source::ParquetMorselizerFactory
+    for ForwardingMorselizerFactory
+{
+    fn create_morselizer(
+        &self,
+        args: datafusion_datasource_parquet::source::ParquetMorselizerArgs<'_>,
+    ) -> Result<Box<dyn datafusion_datasource::morsel::Morselizer>> {
+        use datafusion::datasource::physical_plan::FileSource;
+        args.source
+            .create_morselizer(args.object_store, args.base_config, args.partition)
+    }
+}
+
+#[tokio::test]
+async fn parquet_morselizer_factory_is_not_dropped_by_default_codecs() -> Result<()> {
+    use datafusion::datasource::file_format::parquet::ParquetFormat;
+
+    let ctx = SessionContext::new();
+    let path = format!(
+        "{}/alltypes_plain.parquet",
+        datafusion_common::test_util::parquet_test_data()
+    );
+    for (custom, table) in [(false, "stock"), (true, "custom")] {
+        let mut format = ParquetFormat::new();
+        if custom {
+            format =
+                format.with_morselizer_factory(Arc::new(ForwardingMorselizerFactory));
+        }
+        let options = ListingOptions::new(Arc::new(format));
+        ctx.register_listing_table(table, &path, options, None, None)
+            .await?;
+        let df = ctx.table(table).await?;
+
+        let logical = datafusion_proto::bytes::logical_plan_to_bytes(df.logical_plan());
+        let physical = PhysicalPlanNode::try_from_physical_plan(
+            df.create_physical_plan().await?,
+            &DefaultPhysicalExtensionCodec {},
+        );
+        if custom {
+            datafusion_common::assert_contains!(
+                logical.unwrap_err().to_string(),
+                "unknown file format"
+            );
+            datafusion_common::assert_contains!(
+                physical.unwrap_err().to_string(),
+                "extension codec failed"
+            );
+        } else {
+            logical?;
+            physical?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn roundtrip_parquet_exec_with_pruning_predicate() -> Result<()> {
     let file_schema =

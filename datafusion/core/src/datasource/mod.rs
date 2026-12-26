@@ -31,6 +31,7 @@ pub use datafusion_catalog::stream;
 pub use datafusion_catalog::view;
 pub use datafusion_datasource::file;
 pub use datafusion_datasource::file_extension;
+pub use datafusion_datasource::morsel;
 pub use datafusion_datasource::projection;
 pub use datafusion_datasource::schema_adapter;
 pub use datafusion_datasource::sink;

@@ -54,7 +54,7 @@ use datafusion_session::Session;
 use crate::metadata::{DFParquetMetadata, lex_ordering_to_sorting_columns};
 use crate::reader::CachedParquetFileReaderFactory;
 use crate::schema_coercion::{demote_dictionary_columns, dictionary_reads_enabled};
-use crate::source::ParquetSource;
+use crate::source::{ParquetMorselizerFactory, ParquetSource};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_datasource::source::DataSourceExec;
@@ -136,6 +136,7 @@ impl Debug for ParquetFormatFactory {
 #[derive(Debug, Default)]
 pub struct ParquetFormat {
     options: TableParquetOptions,
+    morselizer_factory: Option<Arc<dyn ParquetMorselizerFactory>>,
 }
 
 impl ParquetFormat {
@@ -193,6 +194,24 @@ impl ParquetFormat {
     pub fn with_options(mut self, options: TableParquetOptions) -> Self {
         self.options = options;
         self
+    }
+
+    /// Open files with a custom `Morselizer`; see [`ParquetMorselizerFactory`].
+    ///
+    /// The default codecs return an error for plans using a factory. A custom
+    /// physical extension codec can serialize physical plans, but logical plans
+    /// that scan a listing table with a factory cannot be serialized.
+    pub fn with_morselizer_factory(
+        mut self,
+        morselizer_factory: Arc<dyn ParquetMorselizerFactory>,
+    ) -> Self {
+        self.morselizer_factory = Some(morselizer_factory);
+        self
+    }
+
+    /// Get the factory set by [`Self::with_morselizer_factory`]
+    pub fn morselizer_factory(&self) -> Option<&Arc<dyn ParquetMorselizerFactory>> {
+        self.morselizer_factory.as_ref()
     }
 
     /// Parquet options
@@ -769,10 +788,12 @@ impl FileFormat for ParquetFormat {
     }
 
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
-        Arc::new(
-            ParquetSource::new(table_schema)
-                .with_table_parquet_options(self.options.clone()),
-        )
+        let mut source = ParquetSource::new(table_schema)
+            .with_table_parquet_options(self.options.clone());
+        if let Some(factory) = &self.morselizer_factory {
+            source = source.with_morselizer_factory(Arc::clone(factory));
+        }
+        Arc::new(source)
     }
 }
 

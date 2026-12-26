@@ -44,6 +44,9 @@
 //! - `parquet_idx`
 //!   (file: parquet_index.rs, desc: Create a secondary index)
 //!
+//! - `parquet_morselizer`
+//!   (file: parquet_morselizer.rs, desc: Choose how to read each Parquet file of a scan)
+//!
 //! - `partitioned_file_schema`
 //!   (file: partitioned_file_schema.rs, desc: Provide an explicit arrow schema for a PartitionedFile)
 //!
@@ -63,6 +66,7 @@ mod parquet_encrypted;
 mod parquet_encrypted_with_kms;
 mod parquet_exec_visitor;
 mod parquet_index;
+mod parquet_morselizer;
 mod partitioned_file_schema;
 mod query_http_csv;
 mod remote_catalog;
@@ -85,6 +89,7 @@ enum ExampleKind {
     ParquetEncWithKms,
     ParquetExecVisitor,
     ParquetIdx,
+    ParquetMorselizer,
     PartitionedFileSchema,
     QueryHttpCsv,
     RemoteCatalog,
@@ -127,6 +132,9 @@ impl ExampleKind {
                 parquet_exec_visitor::parquet_exec_visitor().await?
             }
             ExampleKind::ParquetIdx => parquet_index::parquet_index().await?,
+            ExampleKind::ParquetMorselizer => {
+                parquet_morselizer::parquet_morselizer().await?
+            }
             ExampleKind::PartitionedFileSchema => {
                 partitioned_file_schema::read_partitioned_file().await?
             }
