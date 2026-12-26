@@ -50,8 +50,7 @@ impl SpilledRowSizes {
         }
 
         let max_row = rows.iter().copied().max().unwrap_or_default() as usize;
-        let fixed =
-            all_fixed.then(|| rows.first().copied().unwrap_or_default() as usize);
+        let fixed = all_fixed.then(|| rows.first().copied().unwrap_or_default() as usize);
 
         Self {
             rows,
@@ -89,9 +88,7 @@ fn is_fixed_width(data_type: &DataType) -> bool {
     match data_type {
         DataType::Null | DataType::Boolean | DataType::FixedSizeBinary(_) => true,
         DataType::FixedSizeList(field, _) => is_fixed_width(field.data_type()),
-        DataType::Struct(fields) => {
-            fields.iter().all(|f| is_fixed_width(f.data_type()))
-        }
+        DataType::Struct(fields) => fields.iter().all(|f| is_fixed_width(f.data_type())),
         dt => dt.primitive_width().is_some(),
     }
 }
@@ -231,7 +228,10 @@ mod tests {
             Arc::new(values),
             None,
         ));
-        assert_eq!(row_sizes(vec![list]), (vec![4 + 36 + 16, 4 + 46], 4 + 36 + 16));
+        assert_eq!(
+            row_sizes(vec![list]),
+            (vec![4 + 36 + 16, 4 + 46], 4 + 36 + 16)
+        );
     }
 
     #[test]

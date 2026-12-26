@@ -492,19 +492,9 @@ pub fn compact_dictionary<K: ArrowDictionaryKeyType>(
     Ok(DictionaryArray::try_new(keys, values)?)
 }
 
-/// Recursively compacts the backing buffers of any [`StringViewArray`] or
-/// [`BinaryViewArray`] nested within `array`.
+/// Recursively compacts the backing buffers of any [`arrow::array::StringViewArray`] or
+/// [`arrow::array::BinaryViewArray`] nested within `array`.
 ///
-/// View-typed arrays keep an `Arc` reference to their original backing
-/// buffers, so a single scalar extracted from a large batch still retains
-/// the entire buffer.  Calling [`.gc()`][StringViewArray::gc] copies only
-/// the bytes that are actually referenced by the surviving views, releasing
-/// the rest.
-///
-/// Container types (`List`, `LargeList`, `FixedSizeList`, `ListView`,
-/// `LargeListView`, `Struct`, `Map`) are handled by recursing into their
-/// child / values arrays and reconstructing the parent with the compacted
-/// children.  All other types are returned unchanged.
 /// Drops unreferenced buffer data and merges small view buffers recursively
 /// via [`arrow::compute::minify`].
 ///
@@ -1569,6 +1559,7 @@ mod tests {
     use crate::ScalarValue::Null;
     use arrow::{
         array::{Float64Array, Int32Array, NullArray, StringArray},
+        compute::kernels::length::length,
         datatypes::{Int8Type, Int32Type, UInt8Type},
     };
     #[cfg(feature = "sql")]

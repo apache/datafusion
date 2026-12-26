@@ -22,9 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, ready};
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, BufferSpec, GenericByteViewArray, layout, make_array,
-};
+use arrow::array::{Array, ArrayRef, AsArray, BufferSpec, GenericByteViewArray, layout};
 use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
 use arrow::datatypes::{ByteViewType, Schema, SchemaRef};
@@ -800,10 +798,6 @@ fn get_max_alignment_for_schema(schema: &Schema) -> usize {
     max_alignment
 }
 
-/// Size of a single view structure in StringView/BinaryView arrays (in bytes).
-/// Each view is 16 bytes: 4 bytes length + 4 bytes prefix + 8 bytes buffer ID/offset.
-const VIEW_SIZE_BYTES: usize = 16;
-
 /// Compacts view buffers and oversized dictionaries before spilling.
 ///
 /// # Why GC is needed
@@ -1040,10 +1034,10 @@ mod tests {
         StructArray,
     };
     use arrow::buffer::OffsetBuffer;
-    use arrow_data::ArrayDataBuilder;
     use arrow::compute::cast;
     use arrow::datatypes::{DataType, Field, Int32Type};
     use arrow::ipc::reader::StreamReader;
+    use arrow_data::ArrayDataBuilder;
     use datafusion_execution::runtime_env::RuntimeEnv;
     use futures::StreamExt as _;
     use std::io::Cursor;
