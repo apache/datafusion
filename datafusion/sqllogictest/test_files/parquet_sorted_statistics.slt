@@ -827,6 +827,82 @@ NULL
 statement ok
 DROP TABLE bounds_missing;
 
+# Bounds propagate through to_timestamp_* and to_unixtime so overflow-checked
+# arithmetic can eliminate SortExec when the input range is safe, and preserve
+# SortExec when the converted range can still overflow.
+query TT
+EXPLAIN SELECT to_unixtime(to_timestamp_seconds(a)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(to_timestamp_seconds(a@0)) + 1 as x], file_type=parquet
+
+query TT
+EXPLAIN SELECT to_unixtime(to_timestamp_millis(a)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(to_timestamp_millis(a@0)) + 1 as x], file_type=parquet
+
+query TT
+EXPLAIN SELECT to_unixtime(to_timestamp_micros(a)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(to_timestamp_micros(a@0)) + 1 as x], file_type=parquet
+
+query TT
+EXPLAIN SELECT to_unixtime(to_timestamp_nanos(a)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(to_timestamp_nanos(a@0)) + 1 as x], file_type=parquet
+
+query TT
+EXPLAIN SELECT to_unixtime(a) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(a@0) + 1 as x], file_type=parquet
+
+query TT
+EXPLAIN SELECT to_unixtime(u) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(u@2) + 1 as x], file_type=parquet
+
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+query TT
+EXPLAIN SELECT to_unixtime(to_timestamp_micros(a)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(to_timestamp_micros(a@0)) + 1 as x], file_type=parquet
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+query TT
+EXPLAIN SELECT to_unixtime(to_timestamp_seconds(b)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan
+01)SortExec: expr=[x@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(to_timestamp_seconds(b@1)) + 1 as x], file_type=parquet
+
+query TT
+EXPLAIN SELECT to_unixtime(CAST(a AS DOUBLE)) + 1 AS x
+FROM arithmetic_bounds
+ORDER BY x;
+----
+physical_plan
+01)SortExec: expr=[x@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[to_unixtime(CAST(a@0 AS Float64)) + 1 as x], file_type=parquet
+
 statement ok
 DROP TABLE arithmetic_bounds;
 
