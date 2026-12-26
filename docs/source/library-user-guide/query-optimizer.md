@@ -306,7 +306,7 @@ fn find_joins(overall_plan: &LogicalPlan) -> Result<Vec<&Join>> {
 ### Working with subqueries
 
 When writing an optimizer rule, it is important to remember that subqueries may
-appear in both expressions and as inputs. 
+appear in both expressions and as inputs.
 
 For example, when a subquery appears in an `EXISTS` expression, the [`Subquery`]
 is stored in the `Expr` as shown below.

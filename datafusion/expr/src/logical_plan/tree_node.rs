@@ -1001,7 +1001,7 @@ impl LogicalPlan {
 
     /// Calls `f` on each subquery in this node's expressions, such as
     /// `IN (SELECT ...)`, wrapping it in [`LogicalPlan::Subquery`].
-    /// 
+    ///
     /// To visit the plan recursively, see [`Self::apply_with_subqueries`].
     ///
     /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
