@@ -69,3 +69,30 @@ ORDER BY id;
 1 10 10 10 10 10 6
 2 NULL NULL NULL NULL NULL 6
 3 30 30 30 30 30 6
+
+# NULL offset returns NULL, not the current value or the default value
+query IIIIII
+SELECT id, v,
+       LEAD(v, NULL, -7) OVER (ORDER BY id),
+       LAG(v, NULL, -7) OVER (ORDER BY id),
+       LEAD(v, CAST(NULL AS BIGINT)) IGNORE NULLS OVER (ORDER BY id DESC),
+       LAG(v, CAST(NULL AS BIGINT), -7) IGNORE NULLS OVER (ORDER BY id DESC)
+FROM lead_lag_input
+ORDER BY id;
+----
+1 10 NULL NULL NULL NULL
+2 NULL NULL NULL NULL NULL
+3 30 NULL NULL NULL NULL
+
+# The batch evaluator has the same NULL-offset behavior
+query IIIII
+SELECT id, v,
+       LEAD(v, NULL, -7) OVER (ORDER BY id),
+       LAG(v, NULL, -7) OVER (ORDER BY id),
+       SUM(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM lead_lag_input
+ORDER BY id;
+----
+1 10 NULL NULL 6
+2 NULL NULL NULL 6
+3 30 NULL NULL 6
