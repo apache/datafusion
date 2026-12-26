@@ -37,6 +37,10 @@ create_func!(ApproxPercentileCont, approx_percentile_cont_udaf);
 // state field index for the percentile argument
 pub const STATE_PERCENTILE_IDX: usize = 6;
 
+/// Values to buffer before merging them into the digest. Kept small because
+/// every group can hold a buffer.
+const BUFFER_SIZE: usize = 16;
+
 /// Computes the approximate percentile continuous of a set of numbers
 pub fn approx_percentile_cont(
     order_by: Sort,
@@ -328,6 +332,7 @@ impl AggregateUDFImpl for ApproxPercentileCont {
 #[derive(Debug)]
 pub struct ApproxPercentileAccumulator {
     digest: TDigest,
+    buffer: Vec<f64>,
     percentile: PercentileParam,
     return_type: DataType,
 }
@@ -336,6 +341,7 @@ impl ApproxPercentileAccumulator {
     pub fn new(percentile: PercentileParam, return_type: DataType) -> Self {
         Self {
             digest: TDigest::new(DEFAULT_MAX_SIZE),
+            buffer: vec![],
             percentile,
             return_type,
         }
@@ -348,6 +354,7 @@ impl ApproxPercentileAccumulator {
     ) -> Self {
         Self {
             digest: TDigest::new(max_size),
+            buffer: vec![],
             percentile,
             return_type,
         }
@@ -360,6 +367,15 @@ impl ApproxPercentileAccumulator {
         percentile_array: &ArrayRef,
     ) -> Result<()> {
         self.percentile.resolve(percentile_array)
+    }
+
+    fn flush(&mut self) {
+        if !self.buffer.is_empty() {
+            // Free the buffer so idle groups don't keep its capacity
+            let mut values = std::mem::take(&mut self.buffer);
+            values.sort_unstable_by(f64::total_cmp);
+            self.digest = self.digest.merge_sorted_f64(&values);
+        }
     }
 
     // pub(crate) for approx_percentile_cont_with_weight
@@ -405,6 +421,7 @@ impl ApproxPercentileAccumulator {
 
 impl Accumulator for ApproxPercentileAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.flush();
         let mut state: Vec<ScalarValue> =
             self.digest.to_scalar_state().into_iter().collect();
         state.push(ScalarValue::Float64(self.percentile.get().ok()));
@@ -421,13 +438,15 @@ impl Accumulator for ApproxPercentileAccumulator {
         if values.null_count() > 0 {
             values = filter(&values, &is_not_null(&values)?)?;
         }
-        let sorted_values = &arrow::compute::sort(&values, None)?;
-        let sorted_values = ApproxPercentileAccumulator::convert_to_float(sorted_values)?;
-        self.digest = self.digest.merge_sorted_f64(&sorted_values);
+        self.buffer.extend(Self::convert_to_float(&values)?);
+        if self.buffer.len() >= BUFFER_SIZE {
+            self.flush();
+        }
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.flush();
         if self.digest.count() == 0.0 {
             return ScalarValue::try_from(self.return_type.clone());
         }
@@ -465,6 +484,7 @@ impl Accumulator for ApproxPercentileAccumulator {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        self.flush();
         self.merge_digests(&states);
 
         Ok(())
@@ -472,6 +492,7 @@ impl Accumulator for ApproxPercentileAccumulator {
 
     fn size(&self) -> usize {
         size_of_val(self) + self.digest.size() - size_of_val(&self.digest)
+            + self.buffer.capacity() * size_of::<f64>()
             + self.return_type.size()
             - size_of_val(&self.return_type)
     }
@@ -479,14 +500,20 @@ impl Accumulator for ApproxPercentileAccumulator {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+    use std::sync::Arc;
+
+    use arrow::array::Float64Array;
     use arrow::datatypes::DataType;
 
+    use datafusion_common::{Result, ScalarValue};
+    use datafusion_expr::Accumulator;
     use datafusion_functions_aggregate_common::tdigest::TDigest;
 
-    use crate::approx_percentile_cont::ApproxPercentileAccumulator;
+    use crate::approx_percentile_cont::{ApproxPercentileAccumulator, BUFFER_SIZE};
     use crate::utils::{PercentileParam, PercentileParamState};
 
-    fn make_accumulator() -> ApproxPercentileAccumulator {
+    fn make_accumulator(max_size: usize) -> ApproxPercentileAccumulator {
         ApproxPercentileAccumulator::new_with_max_size(
             PercentileParam {
                 aggregate_fn_name: "APPROX_PERCENTILE_CONT".to_string(),
@@ -494,7 +521,7 @@ mod tests {
                 is_desc: false,
             },
             DataType::Float64,
-            100,
+            max_size,
         )
     }
 
@@ -513,11 +540,72 @@ mod tests {
         let t1 = TDigest::merge_digests(&digests);
         let t2 = TDigest::merge_digests(&digests);
 
-        let mut accumulator = make_accumulator();
+        let mut accumulator = make_accumulator(100);
 
         accumulator.merge_digests(&[t1]);
         assert_eq!(accumulator.digest.count(), 50_000.0);
         accumulator.merge_digests(&[t2]);
         assert_eq!(accumulator.digest.count(), 100_000.0);
+    }
+
+    fn update_one_by_one(
+        acc: &mut ApproxPercentileAccumulator,
+        values: RangeInclusive<usize>,
+    ) -> Result<()> {
+        for v in values.rev() {
+            let batch = Float64Array::from(vec![Some(v as f64), None]);
+            acc.update_batch(&[Arc::new(batch)])?;
+        }
+        Ok(())
+    }
+
+    fn assert_median(acc: &mut ApproxPercentileAccumulator, count: usize) -> Result<()> {
+        let expected = (count + 1) as f64 / 2.0;
+        // Twice, because `evaluate` changes the state
+        for _ in 0..2 {
+            let ScalarValue::Float64(Some(median)) = acc.evaluate()? else {
+                panic!("expected a Float64 median");
+            };
+            assert!((median - expected).abs() <= 0.05 * expected, "{median}");
+            assert_eq!(acc.digest.count(), count as f64);
+            assert_eq!(acc.buffer.capacity(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_flush_buffered_values() -> Result<()> {
+        let n = BUFFER_SIZE;
+        let mut acc = make_accumulator(100);
+        update_one_by_one(&mut acc, 1..=n - 1)?;
+        assert_eq!(acc.digest.count(), 0.0);
+        assert!(acc.size() >= acc.digest.size() + (n - 1) * size_of::<f64>());
+        assert_median(&mut acc, n - 1)?;
+
+        update_one_by_one(&mut acc, n..=2 * n - 1)?;
+        assert_eq!(acc.digest.count(), (2 * n - 1) as f64);
+
+        update_one_by_one(&mut acc, 2 * n..=2 * n + 9)?;
+        acc.state()?;
+        assert_eq!(acc.digest.count(), (2 * n + 9) as f64);
+        assert_median(&mut acc, 2 * n + 9)
+    }
+
+    #[test]
+    fn test_merge_batch_with_buffered_values() -> Result<()> {
+        let mut acc = make_accumulator(1000);
+        update_one_by_one(&mut acc, 1..=10)?;
+
+        // An empty state must not reset `max_size`
+        let mut other = make_accumulator(1000);
+        for count in [10, 21] {
+            let state = other.state()?;
+            let state = state.iter().map(ScalarValue::to_array);
+            acc.merge_batch(&state.collect::<Result<Vec<_>>>()?)?;
+            assert_eq!(acc.max_size(), 1000);
+            assert_median(&mut acc, count)?;
+            update_one_by_one(&mut other, 11..=21)?;
+        }
+        Ok(())
     }
 }
