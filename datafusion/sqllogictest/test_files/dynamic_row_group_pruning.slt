@@ -35,7 +35,10 @@ CREATE TABLE source_data AS VALUES
   (12), (13), (14);
 
 statement ok
-COPY (SELECT column1 as v FROM source_data)
+COPY (
+  SELECT column1 AS v, CASE WHEN column1 >= 4 THEN column1 END AS tenant
+  FROM source_data
+)
 TO 'test_files/scratch/dynamic_row_group_pruning/data.parquet'
 STORED AS PARQUET
 OPTIONS (
@@ -86,6 +89,28 @@ explain analyze select v from t order by v desc limit 3;
 Plan with Metrics
 01)SortExec: TopK(fetch=3), expr=[v@0 DESC], preserve_partitioning=[false], filter=[v@0 IS NULL OR v@0 > 12], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
 02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_row_group_pruning/data.parquet]]}, projection=[v], file_type=parquet, predicate=DynamicFilter [ v@0 IS NULL OR v@0 > 12 ], sort_order_for_reorder=[v@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@0 > 0 OR v_null_count@0 != row_count@2 AND v_max@1 > 12, required_guarantees=[], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=5 total → 5 matched, page_index_pages_pruned=0 total → 0 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=4, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+# Read in file order so RG 0 sets the threshold to (NULL, 1).
+# RG 1 has a better row with a NULL tenant (v = 3). The last three
+# groups have no NULL tenants and can be skipped despite their larger v.
+statement ok
+SET datafusion.optimizer.enable_sort_pushdown = false;
+
+query II
+SELECT v, tenant FROM t ORDER BY tenant DESC NULLS FIRST, v DESC LIMIT 2;
+----
+3 NULL
+2 NULL
+
+query TT
+EXPLAIN ANALYZE SELECT v, tenant FROM t ORDER BY tenant DESC NULLS FIRST, v DESC LIMIT 2;
+----
+Plan with Metrics
+01)SortExec: TopK(fetch=2), <slt:ignore>
+02)--DataSourceExec: <slt:ignore>row_groups_pruned_dynamic_filter=3,<slt:ignore>
+
+statement ok
+RESET datafusion.optimizer.enable_sort_pushdown;
 
 # `EXPLAIN ANALYZE` with a *static* predicate must surface the
 # `row_filter_skipped_fully_matched` metric with a non-zero value — this
