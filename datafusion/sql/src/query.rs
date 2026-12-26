@@ -5,18 +5,19 @@
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::select::Disallowed;
 
 use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
-use datafusion_expr::expr::{Sort, WildcardOptions};
+use datafusion_expr::expr::Sort;
 
-use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::{
     CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
 };
 use sqlparser::ast::{
-    Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName, Offset,
-    OffsetRows, OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query, SelectInto,
-    SetExpr, SetOperator, SetQuantifier, TableAlias, Value,
+    Expr as SQLExpr, ExprWithAlias, ExprWithAliasAndOrderBy, Ident, LimitClause,
+    ObjectName, Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
+    PipeOperator, Query, SelectInto, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    TableAlias, Value,
 };
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
@@ -119,16 +120,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             PipeOperator::Where { expr } => {
                 self.plan_selection(Some(expr), plan, planner_context)
             }
-            PipeOperator::OrderBy { exprs } => {
-                let sort_exprs = self.order_by_to_sort_expr(
-                    exprs,
-                    plan.schema(),
-                    planner_context,
-                    true,
-                    None,
-                )?;
-                self.order_by(plan, sort_exprs)
-            }
+            PipeOperator::OrderBy { exprs } => self.select_parts_to_plan(
+                plan,
+                vec![SelectItem::Wildcard(Default::default())],
+                vec![],
+                exprs,
+                Disallowed::Aggregates {
+                    operator: "|> ORDER BY",
+                },
+                planner_context,
+            ),
             PipeOperator::Limit { expr, offset } => self.limit(
                 plan,
                 Some(LimitClause::LimitOffset {
@@ -141,21 +142,31 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }),
                 planner_context,
             ),
-            PipeOperator::Select { exprs } => {
-                let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
-                let select_exprs =
-                    self.prepare_select_exprs(&plan, exprs, empty_from, planner_context)?;
-                self.project(plan, select_exprs, None)
-            }
+            PipeOperator::Select { exprs } => self.select_parts_to_plan(
+                plan,
+                exprs,
+                vec![],
+                vec![],
+                Disallowed::Aggregates {
+                    operator: "|> SELECT",
+                },
+                planner_context,
+            ),
             PipeOperator::Extend { exprs } => {
-                let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
-                let extend_exprs =
-                    self.prepare_select_exprs(&plan, exprs, empty_from, planner_context)?;
-                let all_exprs =
-                    std::iter::once(SelectExpr::Wildcard(WildcardOptions::default()))
-                        .chain(extend_exprs)
+                let projection =
+                    std::iter::once(SelectItem::Wildcard(Default::default()))
+                        .chain(exprs)
                         .collect();
-                self.project(plan, all_exprs, None)
+                self.select_parts_to_plan(
+                    plan,
+                    projection,
+                    vec![],
+                    vec![],
+                    Disallowed::Aggregates {
+                        operator: "|> EXTEND",
+                    },
+                    planner_context,
+                )
             }
             PipeOperator::As { alias } => self.apply_table_alias(
                 plan,
@@ -312,7 +323,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
-    /// Handle AGGREGATE pipe operator
+    /// Plans `|> AGGREGATE a GROUP BY g` as `SELECT g, a GROUP BY g`, ordered
+    /// by the items that have an ordering suffix, grouping items first
     fn pipe_operator_aggregate(
         &self,
         plan: LogicalPlan,
@@ -320,35 +332,55 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         group_by_expr: Vec<ExprWithAliasAndOrderBy>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
-        let plan_schema = plan.schema();
-        let process_expr =
-            |expr_with_alias_and_order_by: ExprWithAliasAndOrderBy,
-             planner_context: &mut PlannerContext| {
-                let expr_with_alias = expr_with_alias_and_order_by.expr;
-                let sql_expr = expr_with_alias.expr;
-                let alias = expr_with_alias.alias;
-
-                let df_expr = self.sql_to_expr(sql_expr, plan_schema, planner_context)?;
-
-                match alias {
-                    Some(alias_ident) => df_expr.alias_if_changed(alias_ident.value),
-                    None => Ok(df_expr),
+        let mut projection = vec![];
+        let mut order_by = vec![];
+        let mut grouping_items = vec![];
+        for item in group_by_expr {
+            let ExprWithAliasAndOrderBy {
+                expr: ExprWithAlias { expr, alias },
+                order_by: options,
+            } = item;
+            let key = (
+                self.sql_to_expr(
+                    expr.clone(),
+                    plan.schema(),
+                    &mut planner_context.clone(),
+                )?,
+                alias.as_ref().map(|alias| alias.value.clone()),
+            );
+            let position = match grouping_items.iter().position(|item| *item == key) {
+                Some(index) => index + 1,
+                None => {
+                    grouping_items.push(key);
+                    projection.push(pipe_select_item(expr, alias));
+                    projection.len()
                 }
             };
-
-        let aggr_exprs: Vec<Expr> = full_table_exprs
-            .into_iter()
-            .map(|e| process_expr(e, planner_context))
-            .collect::<Result<Vec<_>>>()?;
-
-        let group_by_exprs: Vec<Expr> = group_by_expr
-            .into_iter()
-            .map(|e| process_expr(e, planner_context))
-            .collect::<Result<Vec<_>>>()?;
-
-        LogicalPlanBuilder::from(plan)
-            .aggregate(group_by_exprs, aggr_exprs)?
-            .build()
+            push_pipe_order_by(&mut order_by, position, options);
+        }
+        // Grouping by position keeps each grouping item an expression, as pipe
+        // syntax requires: a SELECT reads an integer literal in GROUP BY as an
+        // ordinal, but here `GROUP BY 2` groups by the constant 2
+        let group_by = (1..=projection.len()).map(position_expr).collect();
+        for item in full_table_exprs {
+            let ExprWithAliasAndOrderBy {
+                expr: ExprWithAlias { expr, alias },
+                order_by: options,
+            } = item;
+            projection.push(pipe_select_item(expr, alias));
+            push_pipe_order_by(&mut order_by, projection.len(), options);
+        }
+        self.select_parts_to_plan(
+            plan,
+            projection,
+            group_by,
+            order_by,
+            Disallowed::WindowFunctions {
+                operator: "|> AGGREGATE",
+                help: "Compute the window function with |> EXTEND before |> AGGREGATE",
+            },
+            planner_context,
+        )
     }
 
     /// Wrap the logical plan in a `SelectInto`
@@ -419,4 +451,34 @@ pub(crate) fn to_order_by_exprs_with_select(
         return to_order_by_exprs(order_by, 0);
     };
     to_order_by_exprs(order_by, select_exprs.len())
+}
+
+fn position_expr(position: usize) -> SQLExpr {
+    SQLExpr::value(Value::Number(position.to_string(), false))
+}
+
+fn push_pipe_order_by(
+    order_by: &mut Vec<OrderByExpr>,
+    position: usize,
+    options: OrderByOptions,
+) {
+    if options.sort.is_some() || options.nulls_first.is_some() {
+        order_by.push(OrderByExpr {
+            expr: position_expr(position),
+            options,
+            with_fill: None,
+        });
+    }
+}
+
+/// Quoting the alias keeps its case: `|> AGGREGATE` names its output columns
+/// exactly as written, unlike a SELECT, which normalizes unquoted aliases
+fn pipe_select_item(expr: SQLExpr, alias: Option<Ident>) -> SelectItem {
+    match alias {
+        Some(alias) => SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::with_quote('"', alias.value),
+        },
+        None => SelectItem::UnnamedExpr(expr),
+    }
 }
