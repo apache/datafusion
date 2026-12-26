@@ -213,6 +213,33 @@ physical_plan
 03)----FilterExec: id@0 = b@2, projection=[b@2, v@1]
 04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 
+# The same prefix must survive when the filter feeds TopK directly.
+query TT
+EXPLAIN SELECT b, v FROM cast_union WHERE id = b ORDER BY b, v LIMIT 3;
+----
+physical_plan
+01)SortExec: TopK(fetch=3), expr=[b@0 ASC NULLS LAST, v@1 ASC NULLS LAST], preserve_partitioning=[false], sort_prefix=[b@0 ASC NULLS LAST]
+02)--FilterExec: id@0 = b@2, projection=[b@2, v@1]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+# The left input needs its scan order to keep x sorted. On the right, x is
+# constant, so the scan can reorder row groups to find the largest b first.
+query TT
+EXPLAIN SELECT CAST(b AS BIGINT) AS x, v AS y FROM cast_union WHERE id = b
+UNION ALL SELECT v, b FROM cast_union WHERE v = 0
+ORDER BY x, y DESC LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [x@0 ASC NULLS LAST, y@1 DESC], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[x@0 ASC NULLS LAST, y@1 DESC], preserve_partitioning=[true], sort_prefix=[x@0 ASC NULLS LAST]
+03)----UnionExec
+04)------ProjectionExec: expr=[CAST(b@0 AS Int64) as x, v@1 as y]
+05)--------FilterExec: id@0 = b@2, projection=[b@2, v@1]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+07)------ProjectionExec: expr=[CAST(v@0 AS Int64) as x, b@1 as y]
+08)--------FilterExec: v@0 = 0
+09)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[v, b], file_type=parquet, predicate=v@1 = 0 AND DynamicFilter [ empty ], sort_order_for_reorder=[v@0 ASC NULLS LAST, b@1 DESC], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@2 != row_count@3 AND v_min@0 <= 0 AND 0 <= v_max@1, required_guarantees=[v in (0)]
+
 statement ok
 DROP TABLE cast_union;
 

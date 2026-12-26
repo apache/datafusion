@@ -19,7 +19,7 @@
 //!    - **Blocking nodes** return `Unsupported` to stop pushdown
 //! 4. Based on the result:
 //!    - `Exact`: Remove the Sort operator (data source guarantees perfect ordering)
-//!    - `Inexact`: Keep Sort but use optimized input (enables early termination for TopK)
+//!    - `Inexact`: Keep Sort and use the optimized input if it preserves useful ordering
 //!    - `Unsupported`: No change
 //!
 //! ## Capabilities
@@ -49,18 +49,25 @@ use crate::limit_pushdown::push_down_limits;
 use crate::optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
 };
+use crate::projection_pushdown::keeps_orderings;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_plan::SortOrderPushdownResult;
 use datafusion_physical_plan::buffer::BufferExec;
+use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::statistics::StatisticsContext;
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_physical_plan::union::UnionExec;
+use datafusion_physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
+};
+use std::any::Any;
 use std::sync::Arc;
 
 /// A PhysicalOptimizerRule that attempts to push down sort requirements to data sources.
@@ -170,14 +177,15 @@ fn pushdown_sorts(
                             .with_fetch(spm.fetch());
                     return Ok(Transformed::yes(Arc::new(new_spm)));
                 }
-                SortOrderPushdownResult::Inexact { inner }
-                    if inner.output_partitioning().partition_count()
-                        != input_partitions =>
-                {
-                    // `Inexact` must keep the partitioning; the sort relies on it.
-                    return Ok(Transformed::no(plan));
-                }
                 SortOrderPushdownResult::Inexact { inner } => {
+                    let Some(inner) = select_inexact_input(sort_child, inner)? else {
+                        // Do not revisit this sort as a standalone TopK.
+                        return Ok(Transformed::new(
+                            plan,
+                            false,
+                            TreeNodeRecursion::Jump,
+                        ));
+                    };
                     let new_sort = SortExec::new(required_ordering.clone(), inner)
                         .with_fetch(sort_child.fetch())
                         .with_preserve_partitioning(true);
@@ -268,29 +276,25 @@ fn pushdown_sorts(
                     Ok(Transformed::yes(inner))
                 }
             }
-            SortOrderPushdownResult::Inexact { inner }
-                if inner.output_partitioning().partition_count() != input_partitions =>
-            {
-                // `Inexact` must keep the partitioning; the sort above relies on it.
-                Ok(Transformed::no(plan))
-            }
             SortOrderPushdownResult::Inexact { inner } => {
-                // Data source is optimized for the ordering but not perfectly sorted
-                // Keep the Sort operator but use the optimized input
-                // Benefits: TopK queries can terminate early, better cache locality
-                // A standalone multi-partition TopK still needs a global
-                // merge; otherwise a later coalesce can concatenate
-                // locally sorted partitions.
-                let preserve_partitioning = sort_exec.preserve_partitioning();
-                let needs_global_topk =
-                    preserve_partitioning && sort_exec.fetch().is_some();
-                let input_partitions = inner.output_partitioning().partition_count();
-                let new_sort: Arc<dyn ExecutionPlan> = Arc::new(
-                    SortExec::new(required_ordering.clone(), inner)
-                        .with_fetch(sort_exec.fetch())
-                        .with_preserve_partitioning(preserve_partitioning),
-                );
-                if needs_global_topk && input_partitions > 1 {
+                // A standalone multi-partition TopK still needs a global merge
+                // even when the input rewrite would lose useful ordering.
+                let needs_global_topk = sort_exec.preserve_partitioning()
+                    && sort_exec.fetch().is_some()
+                    && input_partitions > 1;
+                let new_sort: Arc<dyn ExecutionPlan> =
+                    match select_inexact_input(sort_exec, inner)? {
+                        Some(inner) => Arc::new(
+                            SortExec::new(required_ordering.clone(), inner)
+                                .with_fetch(sort_exec.fetch())
+                                .with_preserve_partitioning(
+                                    sort_exec.preserve_partitioning(),
+                                ),
+                        ),
+                        None if needs_global_topk => Arc::clone(&plan),
+                        None => return Ok(Transformed::no(plan)),
+                    };
+                if needs_global_topk {
                     let new_spm =
                         SortPreservingMergeExec::new(required_ordering.clone(), new_sort)
                             .with_fetch(sort_exec.fetch());
@@ -313,6 +317,86 @@ fn pushdown_sorts(
         }
     })
     .data()
+}
+
+/// A fully ordered input lets SortExec pass batches through. With a fetch,
+/// even a partial prefix lets TopK stop early. Check at the sort's input
+/// because intervening operators can infer ordering the scan cannot see.
+fn select_inexact_input(
+    sort: &SortExec,
+    inner: Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let input = sort.input();
+    if inner.output_partitioning().partition_count()
+        != input.output_partitioning().partition_count()
+    {
+        return Ok(None);
+    }
+
+    let (prefix, satisfied) = input
+        .equivalence_properties()
+        .extract_common_sort_prefix(sort.expr().clone())?;
+    if satisfied {
+        // A pass-through sort can expose a longer ordering to its parent.
+        let preserved = inner
+            .equivalence_properties()
+            .ordering_satisfy(sort.expr().clone())?
+            && keeps_orderings(input, &inner)?;
+        return Ok(preserved.then_some(inner));
+    }
+    if sort.fetch().is_none() || prefix.is_empty() {
+        return Ok(Some(inner));
+    }
+
+    let preserves_prefix = |plan: &Arc<dyn ExecutionPlan>| -> Result<bool> {
+        let (new_prefix, satisfied) = plan
+            .equivalence_properties()
+            .extract_common_sort_prefix(sort.expr().clone())?;
+        Ok(satisfied || new_prefix.starts_with(&prefix))
+    };
+    if preserves_prefix(&inner)? {
+        return Ok(Some(inner));
+    }
+
+    let mixed = preserve_union_prefix(input, &inner, &prefix)?;
+    Ok((!Arc::ptr_eq(input, &mixed) && preserves_prefix(&mixed)?).then_some(mixed))
+}
+
+/// UnionExec rewrites its inputs independently, in order. Keep rewrites
+/// that preserve the common prefix even if another branch loses it.
+fn preserve_union_prefix(
+    input: &Arc<dyn ExecutionPlan>,
+    candidate: &Arc<dyn ExecutionPlan>,
+    prefix: &[PhysicalSortExpr],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    // Only pair concrete nodes. A delegating wrapper may have different children.
+    let before = input.as_ref() as &dyn Any;
+    let after = candidate.as_ref() as &dyn Any;
+    if before.type_id() == after.type_id()
+        && (before.is::<BufferExec>() || before.is::<CooperativeExec>())
+    {
+        let child =
+            preserve_union_prefix(input.children()[0], candidate.children()[0], prefix)?;
+        return replace_children_if_necessary(Arc::clone(input), vec![child]);
+    }
+    let (Some(old), Some(new)) = (
+        before.downcast_ref::<UnionExec>(),
+        after.downcast_ref::<UnionExec>(),
+    ) else {
+        return Ok(Arc::clone(input));
+    };
+    let mut inputs = old.inputs().clone();
+    for (child, rewritten) in inputs.iter_mut().zip(new.inputs()) {
+        if child.output_partitioning().partition_count()
+            == rewritten.output_partitioning().partition_count()
+            && rewritten
+                .equivalence_properties()
+                .ordering_satisfy(prefix.iter().cloned())?
+        {
+            *child = Arc::clone(rewritten);
+        }
+    }
+    replace_children_if_necessary(Arc::clone(input), inputs)
 }
 
 /// Whether a merge with `merge_fetch` returns the same rows when the
@@ -352,4 +436,47 @@ fn partition_buffer_capacity(
 /// input's current order, so changing that order would change which rows it keeps.
 fn input_has_fetch(input: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     input.exists(|node| Ok(node.fetch().is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{binary, col, lit};
+    use datafusion_physical_plan::filter::FilterExec;
+    use datafusion_physical_plan::test::TestMemoryExec;
+
+    #[test]
+    fn inexact_pushdown_preserves_normalized_ordering() -> Result<()> {
+        let names = ["a", "b", "c"];
+        let schema = Arc::new(Schema::new(
+            names.map(|name| Arc::new(Field::new(name, DataType::Int64, false))),
+        ));
+        let [a, b, c] =
+            names.map(|name| PhysicalSortExpr::new_default(col(name, &schema).unwrap()));
+        let scan = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?;
+        let predicate = binary(Arc::clone(&a.expr), Operator::Eq, lit(1i64), &schema)?;
+        let by_b: Arc<dyn ExecutionPlan> = Arc::new(
+            scan.clone()
+                .try_with_sort_information(vec![[b.clone()].into()])?,
+        );
+        let by_a: Arc<dyn ExecutionPlan> =
+            Arc::new(scan.try_with_sort_information(vec![[a.clone()].into()])?);
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, Arc::clone(&by_b))?);
+
+        // A constant key satisfies the entire ordering with an empty prefix.
+        let sort = SortExec::new([a.clone()].into(), Arc::clone(&input));
+        assert!(select_inexact_input(&sort, by_b)?.is_none());
+        assert!(select_inexact_input(&sort, Arc::clone(&input))?.is_some());
+
+        // TopK can stop within ties on a using [b]. An equally long prefix
+        // of [a] loses that benefit. A sort without a fetch uses neither.
+        let sort = SortExec::new([a, b, c].into(), input);
+        assert!(select_inexact_input(&sort, Arc::clone(&by_a))?.is_some());
+        let topk = sort.with_fetch(Some(3));
+        assert!(select_inexact_input(&topk, by_a)?.is_none());
+        Ok(())
+    }
 }
