@@ -77,6 +77,156 @@ WHERE (CAST(t.column2 AS INT) = 50 AND k.flag = 1)
 ----
 1
 
+# Case 2: right-only fallible WHERE predicate stays above the join.
+query I
+SELECT count(*)
+FROM (VALUES ('num')) k(kind)
+JOIN t ON k.kind = t.column1
+WHERE CAST(t.column2 AS INT) = 50;
+----
+1
+
+# Case 2: single-sided fallible ON filter predicates stay out of scan pushdown.
+query I
+SELECT count(*)
+FROM t
+JOIN (VALUES ('num')) k(kind)
+  ON t.column1 = k.kind AND CAST(t.column2 AS INT) = 50;
+----
+1
+
+query I
+SELECT count(*)
+FROM (VALUES ('num')) k(kind)
+JOIN t
+  ON k.kind = t.column1 AND CAST(t.column2 AS INT) = 50;
+----
+1
+
+# Case 2: cross-table fallible equality in WHERE must not be promoted to a hash join key ahead of ON.
+query I
+SELECT count(*)
+FROM t
+JOIN (VALUES ('num', 50)) k(kind, target) ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = k.target;
+----
+1
+
+# Case 2: outer, semi, and anti joins with fallible filters.
+query I
+SELECT count(*)
+FROM (VALUES ('num')) k(kind)
+LEFT JOIN t ON k.kind = t.column1
+WHERE CAST(t.column2 AS INT) = 50;
+----
+1
+
+query I
+SELECT count(*)
+FROM t
+RIGHT JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = 50;
+----
+1
+
+query I
+SELECT count(*)
+FROM t
+WHERE EXISTS (SELECT 1 FROM (VALUES ('num')) k(kind) WHERE k.kind = t.column1)
+  AND CAST(t.column2 AS INT) = 50;
+----
+1
+
+query I
+SELECT count(*)
+FROM t
+WHERE NOT EXISTS (SELECT 1 FROM (VALUES ('text')) k(kind) WHERE k.kind = t.column1)
+  AND CAST(t.column2 AS INT) = 50;
+----
+1
+
+# Case 2: power(0.0, -1.0) and substr(s, 1, -1) are fallible and must stay above joins.
+query I
+SELECT count(*)
+FROM (VALUES (1, 2.0, -1.0), (2, 0.0, -1.0)) p(id, base, exp)
+JOIN (VALUES (1)) k(id) ON p.id = k.id
+WHERE power(p.base, p.exp) > 0.0;
+----
+1
+
+query I
+SELECT count(*)
+FROM (VALUES (1, 'hello', 2), (2, 'hello', -1)) s(id, val, n)
+JOIN (VALUES (1)) k(id) ON s.id = k.id
+WHERE substr(s.val, 1, s.n) = 'he';
+----
+1
+
+# Case 2: Aggregate HAVING guard before a fallible group-key predicate.
+query I
+SELECT count(*) FROM (
+  SELECT column1 AS s, count(*) AS cnt
+  FROM (VALUES ('50'), ('50'), ('abc')) a
+  GROUP BY column1
+  HAVING count(*) > 1 AND CAST(column1 AS INT) = 50
+);
+----
+1
+
+# Case 2: Window output guard before a fallible partition-key predicate.
+query I
+SELECT count(*) FROM (
+  SELECT column1 AS s, row_number() OVER (PARTITION BY column1) AS rn
+  FROM (VALUES ('50'), ('50'), ('abc')) a
+) WHERE rn > 1 AND CAST(s AS INT) = 50;
+----
+1
+
+# Case 2: Unnest drops empty-array rows and guards unnest-column filters.
+query I
+SELECT count(*) FROM (
+  SELECT column1 AS s, unnest(column2) AS u
+  FROM (VALUES ('50', [1]), ('abc', [])) a
+) WHERE CAST(s AS INT) = 50;
+----
+1
+
+query I
+SELECT count(*) FROM (
+  SELECT column1 AS s, unnest(column2) AS u
+  FROM (VALUES ('50', [1]), ('abc', [2])) a
+) WHERE u = 1 AND CAST(s AS INT) = 50;
+----
+1
+
+# Case 2: Projection with a volatile guard before a fallible predicate.
+query I
+SELECT count(*) FROM (
+  SELECT column2 AS s, random() AS r FROM t
+) WHERE r > 2.0 AND CAST(s AS INT) = 50;
+----
+0
+
+# Case 2: Expression shapes (abs(INT_MIN), negation, modulo, COALESCE/NOT/TRY_CAST wrapping fallible children).
+query I
+SELECT count(*)
+FROM (VALUES (1, 5), (2, -2147483648)) nums(id, x)
+JOIN (VALUES (1)) k(id) ON nums.id = k.id
+WHERE abs(nums.x) = 5 AND -nums.x = -5;
+----
+1
+
+query I
+SELECT count(*)
+FROM t
+JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+WHERE COALESCE(CAST(t.column2 AS INT), 0) = 50
+  AND NOT (CAST(t.column2 AS INT) = 99)
+  AND TRY_CAST(100 / t.column3 AS VARCHAR) = '50'
+  AND 100 % t.column3 = 0;
+----
+1
+
 # Case 2: infallible UDF and lossless widening cast still push down below joins.
 query TT
 EXPLAIN SELECT count(*)
@@ -115,7 +265,8 @@ COPY (
   SELECT CASE WHEN i % 100 = 0 THEN 'num' ELSE 'text-' || md5(CAST(i AS VARCHAR)) END AS kind,
          CASE WHEN i % 100 = 0 THEN '50' ELSE 'abc' END AS s,
          CASE WHEN i % 100 = 0 THEN 2 ELSE 0 END AS denom,
-         CASE WHEN i % 100 = 0 THEN 10 ELSE 2147483647 END AS big
+         CASE WHEN i % 100 = 0 THEN 10 ELSE 2147483647 END AS big,
+         CASE WHEN i % 100 = 0 THEN named_struct('x', 1) ELSE NULL END AS st
   FROM generate_series(1, 10000) g(i)
 ) TO 'test_files/scratch/fallible_filters/t.parquet' STORED AS PARQUET;
 ----
@@ -149,6 +300,37 @@ WHERE kind = 'num' AND 100 / denom = 50;
 query I
 SELECT count(*) FROM t_parquet
 WHERE kind = 'num' AND big + 1 = 11;
+----
+100
+
+# TRY_CAST wrapping a fallible child is still fallible.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND TRY_CAST(100 / denom AS VARCHAR) = '50';
+----
+100
+
+# Unpushable whole-struct guard before a fallible conjunct must not be bypassed.
+query I
+SELECT count(*) FROM t_parquet
+WHERE st IS NOT NULL AND CAST(s AS INT) = 50;
+----
+100
+
+# Volatile guard before a fallible conjunct must not be bypassed at TableScan pushdown.
+query I
+SELECT count(*) FROM t_parquet
+WHERE random() > 2.0 AND CAST(s AS INT) = 50;
+----
+0
+
+statement ok
+SET datafusion.execution.parquet.reorder_filters = false;
+
+# Unpushable whole-struct guard also stays ahead of fallible conjunct when reorder_filters = false.
+query I
+SELECT count(*) FROM t_parquet
+WHERE st IS NOT NULL AND CAST(s AS INT) = 50;
 ----
 100
 

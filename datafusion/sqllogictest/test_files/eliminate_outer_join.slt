@@ -784,10 +784,10 @@ where power(2, t2.y) > 100;
 ----
 logical_plan
 01)Projection: t1.a
-02)--Inner Join: t1.a = t2.x
-03)----TableScan: t1 projection=[a]
-04)----Projection: t2.x
-05)------Filter: power(Float64(2), CAST(t2.y AS Float64)) > Float64(100)
+02)--Filter: power(Float64(2), CAST(t2.y AS Float64)) > Float64(100)
+03)----Projection: t1.a, t2.y
+04)------Inner Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a]
 06)--------TableScan: t2 projection=[x, y]
 
 query I rowsort

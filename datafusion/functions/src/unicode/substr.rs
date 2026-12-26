@@ -105,8 +105,19 @@ impl ScalarUDFImpl for SubstrFunc {
         "substr"
     }
 
-    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
-        false
+    fn is_fallible(&self, args: datafusion_expr::ReturnFieldArgs) -> bool {
+        use datafusion_common::ScalarValue;
+        // `substr` errors on `start == i64::MIN` and on negative `count`.
+        let safe_start = matches!(
+            args.scalar_arguments.get(1),
+            Some(Some(ScalarValue::Int64(Some(start)))) if *start != i64::MIN
+        );
+        let safe_count = match args.scalar_arguments.get(2) {
+            None => true,
+            Some(Some(ScalarValue::Int64(Some(count)))) => *count >= 0,
+            _ => false,
+        };
+        !(safe_start && safe_count)
     }
 
     fn signature(&self) -> &Signature {

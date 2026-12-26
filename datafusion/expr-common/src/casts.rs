@@ -3702,4 +3702,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_is_infallible_cast() {
+        use DataType::*;
+        for (from, to, expected) in [
+            (Int32, Int32, true),
+            (Null, Int32, true),
+            (Null, Utf8, true),
+            (Int8, Int64, true),
+            (Int32, Int64, true),
+            (Int64, Int32, false),
+            (Int32, UInt32, false),
+            (UInt8, Int16, true),
+            (UInt32, Int64, true),
+            (UInt64, Int64, false),
+            (Int64, Float64, true),
+            (Float32, Float64, true),
+            (Float64, Float32, false),
+            (Utf8, Utf8View, true),
+            (Utf8, LargeUtf8, true),
+            (LargeUtf8, Utf8, false),
+            (Utf8, Int32, false),
+            (Binary, Utf8, false),
+            (Utf8, Binary, true),
+            (Dictionary(Box::new(Int32), Box::new(Utf8)), Utf8View, true),
+            (Dictionary(Box::new(Int32), Box::new(Utf8)), Int32, false),
+            (Int32, Date32, true),
+            (Date32, Int32, true),
+            (Int64, Date64, true),
+            (Date64, Int64, true),
+        ] {
+            assert_eq!(is_infallible_cast(&from, &to), expected, "{from} -> {to}");
+        }
+    }
 }

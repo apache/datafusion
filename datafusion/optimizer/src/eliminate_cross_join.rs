@@ -342,11 +342,17 @@ fn find_inner_join(
                     right_input.schema(),
                 )?;
 
-                // Save join keys
+                // Save join keys. Do not promote a fallible equality into `on`
+                // once an earlier join key already guards it.
                 if let Some((valid_l, valid_r)) = key_pair
                     && can_hash(&valid_l.get_type(left_input.schema())?)
                 {
-                    join_keys.push((valid_l, valid_r));
+                    let guarded_fallible = !join_keys.is_empty()
+                        && (valid_l.is_fallible(left_input.schema().as_ref())
+                            || valid_r.is_fallible(right_input.schema().as_ref()));
+                    if !guarded_fallible {
+                        join_keys.push((valid_l, valid_r));
+                    }
                 }
             }
 

@@ -1087,7 +1087,10 @@ impl OptimizerRule for PushDownFilter {
                     let contains_struct_columns =
                         unnest_struct_columns.iter().any(|c| accum.contains(c));
 
-                    if contains_list_columns || contains_struct_columns {
+                    if contains_list_columns
+                        || contains_struct_columns
+                        || predicate.is_fallible(unnest.schema.as_ref())
+                    {
                         unnest_predicates.push(predicate);
                     } else {
                         non_unnest_predicates.push(predicate);
@@ -1184,9 +1187,12 @@ impl OptimizerRule for PushDownFilter {
                 for expr in predicates {
                     let cols = expr.column_refs();
                     // A grand total emits a row even when the predicate empties its input.
+                    // Do not push a fallible predicate ahead of an earlier guard that stays above.
                     if !expr.is_volatile()
                         && !emits_on_empty
                         && cols.iter().all(|c| group_expr_columns.contains(c))
+                        && (keep_predicates.is_empty()
+                            || !expr.is_fallible(agg.schema.as_ref()))
                     {
                         push_predicates.push(replace_cols_by_column(expr, &replace_map)?);
                     } else {
@@ -1263,9 +1269,12 @@ impl OptimizerRule for PushDownFilter {
                 let mut push_predicates = vec![];
                 for expr in predicates {
                     // A volatile predicate has to stay above the window: pushing it
-                    // changes which rows the window function sees.
+                    // changes which rows the window function sees. A fallible predicate
+                    // also stays above if an earlier guard stayed above.
                     if !expr.is_volatile()
                         && reads_only_partition_keys(&expr, &potential_partition_keys)?
+                        && (keep_predicates.is_empty()
+                            || !expr.is_fallible(window.schema.as_ref()))
                     {
                         push_predicates.push(expr);
                     } else {
@@ -1314,15 +1323,24 @@ impl OptimizerRule for PushDownFilter {
                 // changing left values, so deterministic left-only predicates
                 // can run before matching. Right or mixed predicates must stay
                 // above the join because unmatched right fields are NULL-padded.
-                let (push_predicates, keep_predicates): (Vec<_>, Vec<_>) =
-                    split_conjunction_owned(filter.predicate)
-                        .into_iter()
-                        .partition(|predicate| {
-                            !predicate.is_volatile()
-                                && predicate.column_refs().iter().all(|column| {
-                                    join.left.schema().is_column_from_schema(column)
-                                })
-                        });
+                // A fallible predicate also stays above if an earlier guard stays above.
+                let mut push_predicates = vec![];
+                let mut keep_predicates = vec![];
+                for predicate in split_conjunction_owned(filter.predicate) {
+                    let is_left_only = predicate
+                        .column_refs()
+                        .iter()
+                        .all(|column| join.left.schema().is_column_from_schema(column));
+                    if !predicate.is_volatile()
+                        && is_left_only
+                        && (keep_predicates.is_empty()
+                            || !predicate.is_fallible(join.schema.as_ref()))
+                    {
+                        push_predicates.push(predicate);
+                    } else {
+                        keep_predicates.push(predicate);
+                    }
+                }
 
                 // Every matching pair has equal key values, so a deterministic
                 // predicate that refers only to left keys also holds for the
@@ -1562,7 +1580,10 @@ fn rewrite_projection(
     let mut push_predicates = vec![];
     let mut keep_predicates = vec![];
     for expr in predicates {
-        if contains_column(&expr, &non_pushable_map) {
+        if contains_column(&expr, &non_pushable_map)
+            || (!keep_predicates.is_empty()
+                && expr.is_fallible(projection.schema.as_ref()))
+        {
             keep_predicates.push(expr);
         } else {
             push_predicates.push(expr);
@@ -1602,11 +1623,22 @@ fn push_down_into_table_scan<'a>(
     }
 
     // The result of a scalar subquery is not available until execution, and a
-    // volatile predicate must run once per row of the filter.
-    let (positions, predicates): (Vec<usize>, Vec<&Expr>) = candidates
-        .into_iter()
-        .filter(|(_, p)| !p.contains_scalar_subquery() && !p.is_volatile())
-        .unzip();
+    // volatile predicate must run once per row of the filter. Once any guard
+    // stays above the scan, later fallible predicates must also stay above it.
+    let mut positions = vec![];
+    let mut predicates = vec![];
+    let mut saw_guard = false;
+    for (position, predicate) in candidates {
+        if predicate.contains_scalar_subquery() || predicate.is_volatile() {
+            saw_guard = true;
+            continue;
+        }
+        if saw_guard && predicate.is_fallible(scan.projected_schema.as_ref()) {
+            continue;
+        }
+        positions.push(position);
+        predicates.push(predicate);
+    }
     if predicates.is_empty() {
         return Ok(None);
     }
@@ -1622,16 +1654,22 @@ fn push_down_into_table_scan<'a>(
 
     let mut exact = HashSet::new();
     let mut accepted = vec![];
+    let mut saw_unsupported = false;
     for ((position, predicate), support) in
         positions.into_iter().zip(predicates).zip(supported)
     {
+        if saw_unsupported && predicate.is_fallible(scan.projected_schema.as_ref()) {
+            continue;
+        }
         match support {
             TableProviderFilterPushDown::Exact => {
                 exact.insert(position);
                 accepted.push(predicate);
             }
             TableProviderFilterPushDown::Inexact => accepted.push(predicate),
-            TableProviderFilterPushDown::Unsupported => {}
+            TableProviderFilterPushDown::Unsupported => {
+                saw_unsupported = true;
+            }
         }
     }
 

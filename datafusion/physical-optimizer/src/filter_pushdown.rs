@@ -24,7 +24,7 @@ use crate::PhysicalOptimizerRule;
 
 use datafusion_common::{Result, assert_eq_or_internal_err, config::ConfigOptions};
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion_physical_expr_common::physical_expr::{is_fallible, is_volatile};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion_physical_plan::filter_pushdown::{
@@ -447,8 +447,19 @@ fn push_down_filters(
     let mut self_filters_pushdown_supports = Vec::with_capacity(children.len());
     let mut new_children = Vec::with_capacity(children.len());
 
-    // Filter out expressions that are not allowed for pushdown
-    let parent_filtered = FilteredVec::new(&parent_predicates, allow_pushdown_for_expr);
+    // Filter out expressions that are not allowed for pushdown. Once a
+    // predicate is held back, later fallible predicates must also stay above
+    // so they do not run ahead of the held-back guard.
+    let node_schema = node.schema();
+    let mut saw_blocked_parent = false;
+    let parent_filtered = FilteredVec::new(&parent_predicates, |expr| {
+        if !allow_pushdown_for_expr(expr) {
+            saw_blocked_parent = true;
+            false
+        } else {
+            !(saw_blocked_parent && is_fallible(expr, node_schema.as_ref()))
+        }
+    });
 
     let filter_description = node.gather_filters_for_pushdown(
         phase,
@@ -491,8 +502,18 @@ fn push_down_filters(
             child_idx
         );
 
-        // Filter out self_filters that contain volatile expressions and track indices
-        let self_filtered = FilteredVec::new(&self_filters, allow_pushdown_for_expr);
+        // Filter out self_filters that contain volatile expressions and track indices.
+        // Once a self filter is held back, later fallible self filters must also stay.
+        let child_schema = child.schema();
+        let mut saw_blocked_self = false;
+        let self_filtered = FilteredVec::new(&self_filters, |expr| {
+            if !allow_pushdown_for_expr(expr) {
+                saw_blocked_self = true;
+                false
+            } else {
+                !(saw_blocked_self && is_fallible(expr, child_schema.as_ref()))
+            }
+        });
 
         let num_self_filters = self_filtered.len();
         let mut all_predicates = self_filtered.items().to_vec();
@@ -614,9 +635,9 @@ struct FilteredVec<T> {
 
 impl<T: Clone> FilteredVec<T> {
     /// Creates a new FilteredVec by filtering items based on the given predicate
-    fn new<F>(items: &[T], predicate: F) -> Self
+    fn new<F>(items: &[T], mut predicate: F) -> Self
     where
-        F: Fn(&T) -> bool,
+        F: FnMut(&T) -> bool,
     {
         let mut filtered_items = Vec::with_capacity(items.len());
         let mut original_indices = Vec::with_capacity(items.len());

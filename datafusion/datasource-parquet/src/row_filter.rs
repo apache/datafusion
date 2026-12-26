@@ -485,38 +485,40 @@ pub(crate) fn prebuild_row_filter_candidates(
     // Split into conjuncts:
     // `a = 1 AND b = 2 AND c = 3` -> [`a = 1`, `b = 2`, `c = 3`]
     let predicates = split_conjunction(expr);
-    let candidates: Vec<FilterCandidate> = predicates
-        .into_iter()
-        .map(|expr| {
-            FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
-                .build(metadata)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-
-    if candidates.is_empty() {
-        return Ok(None);
+    let mut prebuilt = Vec::new();
+    let mut saw_unpushable = false;
+    for pred in predicates {
+        match FilterCandidateBuilder::new(Arc::clone(pred), Arc::clone(file_schema))
+            .build(metadata)?
+        {
+            Some(candidate) => {
+                let physical_expr = reassign_expr_columns(
+                    Arc::clone(&candidate.expr),
+                    &candidate.read_plan.projected_schema,
+                )?;
+                let is_fallible =
+                    is_fallible(&physical_expr, &candidate.read_plan.projected_schema);
+                // Do not push a fallible conjunct past an earlier guard that
+                // cannot run in RowFilter.
+                if saw_unpushable && is_fallible {
+                    continue;
+                }
+                prebuilt.push(PrebuiltRowFilterCandidate {
+                    physical_expr,
+                    projection_mask: candidate.read_plan.projection_mask.clone(),
+                    required_bytes: candidate.required_bytes,
+                    is_fallible,
+                });
+            }
+            None => {
+                saw_unpushable = true;
+            }
+        }
     }
 
-    let prebuilt: Vec<PrebuiltRowFilterCandidate> = candidates
-        .into_iter()
-        .map(|candidate| {
-            let physical_expr = reassign_expr_columns(
-                Arc::clone(&candidate.expr),
-                &candidate.read_plan.projected_schema,
-            )?;
-            let is_fallible =
-                is_fallible(&physical_expr, &candidate.read_plan.projected_schema);
-            Ok(PrebuiltRowFilterCandidate {
-                physical_expr,
-                projection_mask: candidate.read_plan.projection_mask.clone(),
-                required_bytes: candidate.required_bytes,
-                is_fallible,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    if prebuilt.is_empty() {
+        return Ok(None);
+    }
 
     Ok(Some(prebuilt))
 }

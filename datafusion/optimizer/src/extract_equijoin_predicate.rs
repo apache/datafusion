@@ -74,6 +74,7 @@ impl OptimizerRule for ExtractEquijoinPredicate {
                         left_schema,
                         right_schema,
                         op,
+                        !on.is_empty(),
                     )?;
 
                 // Equi-join operators like HashJoin support a special behavior
@@ -178,7 +179,13 @@ pub(crate) fn split_eq_and_noneq_join_predicate(
     left_schema: &DFSchema,
     right_schema: &DFSchema,
 ) -> Result<(Vec<EquijoinPredicate>, Option<Expr>)> {
-    split_op_and_other_join_predicates(filter, left_schema, right_schema, Operator::Eq)
+    split_op_and_other_join_predicates(
+        filter,
+        left_schema,
+        right_schema,
+        Operator::Eq,
+        false,
+    )
 }
 
 /// See `split_eq_and_noneq_join_predicate`'s comment for the idea. This function
@@ -216,6 +223,7 @@ fn split_is_not_distinct_from_and_other_join_predicate(
         left_schema,
         right_schema,
         Operator::IsNotDistinctFrom,
+        false,
     )
 }
 
@@ -225,6 +233,7 @@ fn split_op_and_other_join_predicates(
     left_schema: &DFSchema,
     right_schema: &DFSchema,
     operator: Operator,
+    has_existing_on: bool,
 ) -> Result<(Vec<EquijoinPredicate>, Option<Expr>)> {
     assert_or_internal_err!(
         matches!(operator, Operator::Eq | Operator::IsNotDistinctFrom),
@@ -251,8 +260,16 @@ fn split_op_and_other_join_predicates(
                 if let Some((left_expr, right_expr)) = join_key_pair {
                     let left_expr_type = left_expr.get_type(left_schema)?;
                     let right_expr_type = right_expr.get_type(right_schema)?;
+                    let guarded_fallible = (has_existing_on
+                        || !accum_join_keys.is_empty()
+                        || !accum_filters.is_empty())
+                        && (left_expr.is_fallible(left_schema)
+                            || right_expr.is_fallible(right_schema));
 
-                    if can_hash(&left_expr_type) && can_hash(&right_expr_type) {
+                    if !guarded_fallible
+                        && can_hash(&left_expr_type)
+                        && can_hash(&right_expr_type)
+                    {
                         accum_join_keys.push((left_expr, right_expr));
                     } else {
                         accum_filters.push(expr);
@@ -389,7 +406,7 @@ mod tests {
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Left Join: t1.a + UInt32(11) = t2.a * UInt32(2), t1.a + Int64(10) = t2.a * UInt32(2) Filter: t1.b < Int32(100) [a:UInt32, b:UInt32, c:UInt32, a:UInt32;N, b:UInt32;N, c:UInt32;N]
+        Left Join: t1.a + UInt32(11) = t2.a * UInt32(2) Filter: t1.a + Int64(10) = t2.a * UInt32(2) AND t1.b < Int32(100) [a:UInt32, b:UInt32, c:UInt32, a:UInt32;N, b:UInt32;N, c:UInt32;N]
           TableScan: t1 [a:UInt32, b:UInt32, c:UInt32]
           TableScan: t2 [a:UInt32, b:UInt32, c:UInt32]
         "

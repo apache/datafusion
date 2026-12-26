@@ -273,7 +273,9 @@ impl ScalarUDFImpl for GetFieldFunc {
             return true;
         };
         if matches!(first.data_type(), DataType::Map(_, _)) {
-            return false;
+            let all_scalar_keys = args.scalar_arguments.len() >= 2
+                && args.scalar_arguments[1..].iter().all(|arg| arg.is_some());
+            return !(all_scalar_keys && self.return_field_from_args(args).is_ok());
         }
         let all_literal_names = args.scalar_arguments.len() >= 2
             && args.scalar_arguments[1..].iter().all(|arg| {
