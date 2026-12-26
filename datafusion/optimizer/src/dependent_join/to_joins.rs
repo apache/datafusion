@@ -78,21 +78,6 @@ pub(super) fn remove_dependent_join(
         )));
     }
 
-    // `push_down_filter` can move a filter with a subquery below the
-    // `SubqueryAlias` that names the columns its outer references read.
-    if let Some(binding) = join
-        .bindings
-        .iter()
-        .find(|binding| !join.left.schema().has_column(binding))
-    {
-        return Ok(Removal::Declined(format!(
-            "the binding {} of the {} subquery is not a column of the left input `{}`",
-            binding.flat_name(),
-            join.kind,
-            join.left.display()
-        )));
-    }
-
     // If the right input reads bindings only in filters that can move up to
     // the join, join on those filters and build no D.
     if let Some(pulled_up) = pull_up(

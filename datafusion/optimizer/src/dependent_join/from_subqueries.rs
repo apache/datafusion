@@ -7,14 +7,14 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result, internal_err};
+use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::expr::{Case, Exists, InSubquery};
 use datafusion_expr::logical_plan::{Projection, Subquery};
 use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, Filter, LogicalPlan, LogicalPlanBuilder, not};
 
-use super::Names;
 use super::node::{DependentJoin, DependentJoinKind};
+use super::{Names, free_outer_references};
 
 /// Replaces the supported subqueries of a `Filter` or a `Projection` with
 /// dependent joins below it.
@@ -96,7 +96,7 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
         None => Arc::unwrap_or_clone(input),
     };
     for (subquery, kind, condition) in semi_joins {
-        let bindings = bindings_of(&subquery)?;
+        let bindings = bindings_of(&subquery, &input_schema)?;
         input = DependentJoin::try_new(
             Arc::new(input),
             subquery.subquery,
@@ -163,7 +163,8 @@ fn create_for_projection(
 }
 
 /// Returns true if `expr` contains a subquery that the rule tries to replace:
-/// an `EXISTS` or `IN` subquery, or a correlated scalar subquery.
+/// an `EXISTS` or `IN` subquery, or a scalar subquery that the physical
+/// planner treats as correlated.
 ///
 /// A `CASE` evaluates its operand and its first condition for every row, and
 /// its other parts only for some rows. A dependent join below the operator
@@ -183,7 +184,9 @@ fn has_supported_subquery(expr: &Expr) -> bool {
                     .is_some_and(|(when, _)| has_supported_subquery(when))
         }
         Expr::Exists(_) | Expr::InSubquery(_) => true,
-        Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
+        Expr::ScalarSubquery(subquery) => {
+            is_planned_as_correlated(subquery).unwrap_or(false)
+        }
         _ => {
             let mut found = false;
             let _ = expr.apply_children(|child| {
@@ -261,7 +264,7 @@ fn extract_subqueries_into(
         })?
         .data;
     let (replacement, negated) = match expr {
-        Expr::ScalarSubquery(subquery) if !subquery.outer_ref_columns.is_empty() => {
+        Expr::ScalarSubquery(subquery) if is_planned_as_correlated(&subquery)? => {
             let name = names.next("scalar");
             found.push(Extracted::Scalar(subquery, name.clone()));
             (name, false)
@@ -316,7 +319,7 @@ fn in_condition(
         .exists(|expr| {
             Ok(match expr {
                 Expr::Exists(_) | Expr::InSubquery(_) => true,
-                Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
+                Expr::ScalarSubquery(subquery) => is_planned_as_correlated(subquery)?,
                 _ => false,
             })
         })
@@ -377,7 +380,7 @@ fn add_dependent_joins(
                 )
             }
         };
-        let bindings = bindings_of(&subquery)?;
+        let bindings = bindings_of(&subquery, input.schema())?;
         input = DependentJoin::try_new(
             Arc::new(input),
             right,
@@ -391,15 +394,36 @@ fn add_dependent_joins(
     Ok(input)
 }
 
-/// Returns the columns of the enclosing query that `subquery` reads in its own
-/// operators.
-fn bindings_of(subquery: &Subquery) -> Result<Vec<Column>> {
-    subquery
-        .outer_ref_columns
-        .iter()
-        .map(|expr| match expr {
-            Expr::OuterReferenceColumn(_, column) => Ok(column.clone()),
-            other => internal_err!("outer reference is not a column: {other}"),
-        })
-        .collect()
+/// Returns the bindings of the dependent join that replaces `subquery`: the
+/// outer references in `subquery` that resolve to a column of `left_schema`,
+/// the schema of the query that encloses it.
+///
+/// An outer reference doesn't record which enclosing query it belongs to. As
+/// in SQL, it resolves to the nearest enclosing query whose input has the
+/// column, so references that a dependent join nested in `subquery` binds
+/// don't count, and references to a query further out are bindings of the
+/// dependent join for that query.
+fn bindings_of(subquery: &Subquery, left_schema: &DFSchema) -> Result<Vec<Column>> {
+    Ok(free_outer_references(&subquery.subquery)?
+        .into_iter()
+        .filter(|column| left_schema.has_column(column))
+        .collect())
+}
+
+/// Returns true if `subquery` reads a column of an enclosing query, at any
+/// depth.
+fn is_correlated(subquery: &Subquery) -> Result<bool> {
+    Ok(!free_outer_references(&subquery.subquery)?.is_empty())
+}
+
+/// Returns true if `subquery` reads a column of an enclosing query, or if the
+/// physical planner treats it as correlated and refuses to plan it.
+///
+/// The physical planner and `ScalarSubqueryToJoin` go by `outer_ref_columns`,
+/// not by what the subquery reads: a rule that removes the part of a subquery
+/// that reads an outer column leaves the column in `outer_ref_columns`.
+/// `outer_ref_columns` holds only the columns the subquery reads itself, not
+/// those its nested subqueries read.
+fn is_planned_as_correlated(subquery: &Subquery) -> Result<bool> {
+    Ok(!subquery.outer_ref_columns.is_empty() || is_correlated(subquery)?)
 }

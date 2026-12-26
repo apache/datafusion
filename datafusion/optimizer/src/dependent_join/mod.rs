@@ -11,11 +11,13 @@ mod pull_up;
 mod push_down;
 mod to_joins;
 
+use std::sync::Arc;
+
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::DependentJoinDecorrelation;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Result, internal_err};
-use datafusion_expr::{LogicalPlan, MaterializedCtePlan};
+use datafusion_common::{Column, Result, internal_err};
+use datafusion_expr::{Expr, LogicalPlan, MaterializedCtePlan};
 use log::debug;
 
 use crate::optimizer::ApplyOrder;
@@ -62,19 +64,34 @@ impl OptimizerRule for DecorrelateDependentJoins {
             return Ok(Transformed::no(plan));
         }
 
-        // Replace each supported subquery with a dependent join.
+        // Replace each supported subquery with a dependent join, the innermost
+        // subqueries first, so that the right input of a dependent join already
+        // holds the dependent joins of the subqueries nested in it.
         let names = Names::for_plan(&plan)?;
         let with_joins = plan
             .clone()
-            .transform_up(|plan| create_dependent_joins(plan, &names))?;
+            .transform_up_with_subqueries(|plan| create_dependent_joins(plan, &names))?;
         if !with_joins.transformed {
             return Ok(Transformed::no(plan));
         }
 
+        // An outer reference resolves to the nearest enclosing query whose
+        // input has its column. `push_down_filter` can move a filter that
+        // holds a subquery below the `SubqueryAlias` that names that column,
+        // and then no enclosing query has it.
+        if let Some(column) = free_outer_references(&with_joins.data)?.first() {
+            debug!(
+                "decorrelate_dependent_joins left the plan unchanged: the outer reference {} is not a column of any enclosing query",
+                column.flat_name()
+            );
+            return Ok(Transformed::no(plan));
+        }
+
         // Remove the dependent joins from the top down, and stop at the first
-        // one that cannot be removed.
+        // one that cannot be removed. Removing a dependent join through D also
+        // removes the dependent joins nested in its right input.
         let mut declined = None;
-        let removed = with_joins.data.transform_down(|plan| {
+        let removed = with_joins.data.transform_down_with_subqueries(|plan| {
             let Some(join) = DependentJoin::from_plan(&plan) else {
                 return Ok(Transformed::no(plan));
             };
@@ -106,6 +123,77 @@ impl OptimizerRule for DecorrelateDependentJoins {
         }
         Ok(Transformed::yes(removed.data))
     }
+}
+
+/// Returns the outer references in `plan` that nothing inside `plan` binds:
+/// those that are not columns of the left input of a dependent join whose
+/// right input or condition contains them, or of the input of an operator
+/// whose subquery expression contains them. Each column appears once.
+fn free_outer_references(plan: &LogicalPlan) -> Result<Vec<Column>> {
+    let mut found = vec![];
+    collect_free_outer_references(plan, &mut found)?;
+    let mut unique = Vec::with_capacity(found.len());
+    for column in found {
+        if !unique.contains(&column) {
+            unique.push(column);
+        }
+    }
+    Ok(unique)
+}
+
+fn collect_free_outer_references(
+    plan: &LogicalPlan,
+    found: &mut Vec<Column>,
+) -> Result<()> {
+    if let Some(join) = DependentJoin::from_plan(plan) {
+        collect_free_outer_references(&join.left, found)?;
+        let mut inner = vec![];
+        collect_free_outer_references(&join.right, &mut inner)?;
+        if let Some(condition) = &join.condition {
+            collect_outer_references(condition, &mut inner)?;
+        }
+        let left_schema = join.left.schema();
+        found.extend(
+            inner
+                .into_iter()
+                .filter(|column| !left_schema.has_column(column)),
+        );
+        return Ok(());
+    }
+
+    let input_schemas = plan
+        .inputs()
+        .into_iter()
+        .map(|input| Arc::clone(input.schema()))
+        .collect::<Vec<_>>();
+    plan.apply_expressions(|expr| {
+        collect_outer_references(expr, found)?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    plan.apply_subqueries(|subquery| {
+        let mut inner = vec![];
+        collect_free_outer_references(subquery, &mut inner)?;
+        found.extend(inner.into_iter().filter(|column| {
+            !input_schemas.iter().any(|schema| schema.has_column(column))
+        }));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    for input in plan.inputs() {
+        collect_free_outer_references(input, found)?;
+    }
+    Ok(())
+}
+
+/// Adds the columns of the outer references in `expr`, outside its subquery
+/// expressions, to `found`.
+fn collect_outer_references(expr: &Expr, found: &mut Vec<Column>) -> Result<()> {
+    expr.apply(|expr| {
+        if let Expr::OuterReferenceColumn(_, column) = expr {
+            found.push(column.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }
 
 /// The result of trying to remove one dependent join.

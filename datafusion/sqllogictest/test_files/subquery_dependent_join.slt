@@ -74,6 +74,14 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a LIMIT 1);
 query error Physical plan does not support logical expression Exists
 SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY GROUPING SETS ((u.b), ()));
 
+# The rule declines this subquery in the first optimizer pass, and
+# `push_down_filter` then moves the filter that holds it below the alias `o`.
+# In the second pass, the outer reference `o.a` names a column that the
+# filter's input doesn't have, so the rule declines again instead of leaving
+# the reference in the plan (#28407).
+query error Physical plan does not support logical expression Exists
+SELECT o.a FROM t AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.b = o.a GROUP BY GROUPING SETS ((u.b), ()));
+
 # DecorrelateDependentJoins removes a dependent join whose right input reads no
 # binding. Expected rows from DuckDB.
 
@@ -561,27 +569,49 @@ SELECT o.a, o.b FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t1 x ON t2.a = x.a
 1 11
 4 NULL
 
-# The outer subquery reads t1.a only inside the inner subquery, so its
-# dependent join has no binding. The rule declines it, because references that
-# reach past the directly enclosing query are not supported yet.
-query error Physical plan does not support logical expression Exists
+# The outer subquery reads t1.a only inside the inner subquery. The reference
+# resolves to t1, so it is a binding of the outer dependent join, which
+# removes the inner one while it is pushed down. Expected rows from DuckDB.
+query II
 SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+----
+3 30
 
 query TT
 EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
 ----
 logical_plan
-01)Filter: EXISTS (<subquery>)
-02)--Subquery:
-03)----Projection: Int64(1)
-04)------Filter: EXISTS (<subquery>)
-05)--------Subquery:
-06)----------Projection: Int64(1)
-07)------------Filter: t3.a = outer_ref(t1.a) AND t3.b > outer_ref(t2.b)
-08)--------------TableScan: t3
-09)--------TableScan: t2 projection=[b]
-10)--TableScan: t1 projection=[a, b]
-physical_plan_error This feature is not implemented: Physical plan does not support logical expression Exists(Exists { subquery: <subquery>, negated: false })
+01)MaterializedCte: name=__dj_domain_2
+02)--Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+03)----Projection: t1.a AS __dj_binding_1
+04)------TableScan: t1 projection=[a]
+05)--LeftSemi Join: t1.a = __dj_right_4.__dj_binding_1
+06)----TableScan: t1 projection=[a, b]
+07)----SubqueryAlias: __dj_right_4
+08)------Projection: __dj_binding_1
+09)--------LeftSemi Join: t1.a = __dj_right_3.a Filter: __dj_right_3.b > t2.b
+10)----------Projection: t2.b, __dj_binding_1, __dj_binding_1 AS a
+11)------------Cross Join:
+12)--------------TableScan: t2 projection=[b]
+13)--------------MaterializedCteScan: name=__dj_domain_2
+14)----------SubqueryAlias: __dj_right_3
+15)------------TableScan: t3 projection=[a, b]
+physical_plan
+01)MaterializedCteExec: name=__dj_domain_2
+02)--AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+03)----RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+04)------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------ProjectionExec: expr=[a@0 as __dj_binding_1]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)--HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__dj_binding_1@0, a@0)], NullsEqual: true
+08)----HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(a@2, a@0)], filter=b@1 > b@0, projection=[__dj_binding_1@1]
+09)------ProjectionExec: expr=[b@1 as b, __dj_binding_1@0 as __dj_binding_1, __dj_binding_1@0 as a]
+10)--------CrossJoinExec
+11)----------CoalescePartitionsExec
+12)------------MaterializedCteScanExec: name=__dj_domain_2
+13)----------DataSourceExec: partitions=1, partition_sizes=[1]
+14)------DataSourceExec: partitions=1, partition_sizes=[1]
+15)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # The push-down replaces the outer reference in the inner projection, whose
 # column has no alias. The outer projection reads it by its original name.
@@ -778,6 +808,40 @@ DROP TABLE t2;
 
 statement ok
 DROP TABLE t3;
+
+# `max` doesn't read the left join's right input, so an earlier rule removes
+# the join, and with it the subquery's only outer reference. The subquery still
+# lists `so.b` in its outer reference columns, so the physical planner can't
+# plan it as uncorrelated. Expected rows from DuckDB.
+statement ok
+CREATE TABLE so(a INT, b INT) AS VALUES (1, 1), (2, NULL);
+
+statement ok
+CREATE TABLE si(a INT, b INT) AS VALUES (1, 5), (2, 7);
+
+statement ok
+CREATE TABLE sj(a INT, c INT) AS VALUES (1, 1);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query II
+SELECT so.a, (SELECT max(si.b) FROM si LEFT JOIN (SELECT * FROM sj WHERE sj.c = so.b) j ON j.a = si.a) AS v FROM so ORDER BY so.a;
+----
+1 7
+2 7
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE so;
+
+statement ok
+DROP TABLE si;
+
+statement ok
+DROP TABLE sj;
 
 # Mark joins and IN. Expected rows from DuckDB.
 
@@ -1708,3 +1772,127 @@ DROP TABLE li;
 
 statement ok
 DROP TABLE lj;
+
+# Nested subqueries. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE nt(a INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE nv(c INT, d INT) AS VALUES (1, 1), (2, 3), (3, 7), (NULL, 5);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+# A reference two levels up: the middle subquery doesn't read `o.a` itself,
+# so its dependent join passes the reference on to the outer one.
+query I
+SELECT a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the outer `nt`, because the middle
+# query names its table `m`.
+query I
+SELECT a FROM nt WHERE EXISTS (SELECT 1 FROM nt AS m WHERE m.a > 1 AND EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the middle `nt`, the nearest
+# enclosing query whose input has the column, so every outer row qualifies.
+query I
+SELECT nt.a FROM nt WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+NULL
+
+# Each subquery reads only the query directly around it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+
+# The innermost subquery reads both enclosing queries: removing the outer
+# dependent join through D removes the nested one with it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c >= o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d - o.a)) ORDER BY o.a;
+----
+1
+2
+
+# A scalar subquery inside a scalar subquery, reading the outer query.
+query II
+SELECT o.a, (SELECT count(*) FROM nv WHERE nv.d > (SELECT max(i.a) FROM nt AS i WHERE i.a <= o.a)) AS n FROM nt AS o ORDER BY o.a;
+----
+1 3
+2 3
+3 2
+NULL 0
+
+# `NOT EXISTS` inside `NOT EXISTS`.
+query I
+SELECT o.a FROM nt AS o WHERE NOT EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND NOT EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+NULL
+
+query TT
+EXPLAIN SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c >= o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d - o.a)) ORDER BY o.a;
+----
+logical_plan
+01)Sort: o.a ASC NULLS LAST
+02)--MaterializedCte: name=__dj_domain_2
+03)----Aggregate: groupBy=[[__dj_binding_1]], aggr=[[]]
+04)------Projection: o.a AS __dj_binding_1
+05)--------SubqueryAlias: o
+06)----------TableScan: nt projection=[a]
+07)----LeftSemi Join: o.a = __dj_right_4.__dj_binding_1
+08)------SubqueryAlias: o
+09)--------TableScan: nt projection=[a]
+10)------SubqueryAlias: __dj_right_4
+11)--------Projection: __dj_binding_1
+12)----------LeftSemi Join: nv.d - o.a = __dj_right_3.a
+13)------------Projection: nv.d, __dj_binding_1, __dj_binding_1 AS a
+14)--------------Inner Join:  Filter: nv.c >= __dj_binding_1
+15)----------------TableScan: nv projection=[c, d]
+16)----------------MaterializedCteScan: name=__dj_domain_2
+17)------------SubqueryAlias: __dj_right_3
+18)--------------SubqueryAlias: i
+19)----------------TableScan: nt projection=[a]
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----MaterializedCteExec: name=__dj_domain_2
+04)------AggregateExec: mode=FinalPartitioned, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+05)--------RepartitionExec: partitioning=Hash([__dj_binding_1@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[__dj_binding_1@0 as __dj_binding_1], aggr=[]
+07)------------ProjectionExec: expr=[a@0 as __dj_binding_1]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(a@0, __dj_binding_1@0)], NullsEqual: true
+10)--------DataSourceExec: partitions=1, partition_sizes=[1]
+11)--------HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(a@0, nv.d - o.a@3)], projection=[__dj_binding_1@1]
+12)----------DataSourceExec: partitions=1, partition_sizes=[1]
+13)----------ProjectionExec: expr=[d@0 as d, __dj_binding_1@1 as __dj_binding_1, a@2 as a, d@0 - a@2 as nv.d - o.a]
+14)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+15)--------------ProjectionExec: expr=[d@0 as d, __dj_binding_1@1 as __dj_binding_1, __dj_binding_1@1 as a]
+16)----------------NestedLoopJoinExec: join_type=Inner, filter=c@0 >= __dj_binding_1@1, projection=[d@2, __dj_binding_1@0]
+17)------------------CoalescePartitionsExec
+18)--------------------MaterializedCteScanExec: name=__dj_domain_2
+19)------------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+DROP TABLE nt;
+
+statement ok
+DROP TABLE nv;
