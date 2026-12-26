@@ -71,6 +71,14 @@ SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
 query error Physical plan does not support logical expression Exists
 SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY u.b HAVING u.b > min(t.a));
 
+# The rule declines this subquery in the first optimizer pass, and
+# `push_down_filter` then moves the filter that holds it below the alias `o`.
+# In the second pass, the outer reference `o.a` names a column that the
+# filter's input doesn't have, so the rule declines again instead of leaving
+# the reference in the plan (#28407).
+query error Physical plan does not support logical expression Exists
+SELECT o.a FROM t AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.b = o.a GROUP BY u.b HAVING u.b > min(o.a));
+
 # The existing rules decline this subquery in the first optimizer pass, and
 # with `after_existing`, DecorrelateDependentJoins takes it there.
 

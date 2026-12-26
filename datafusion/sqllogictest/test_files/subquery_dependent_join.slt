@@ -208,11 +208,13 @@ SELECT o.a, o.b FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t1 x ON t2.a = x.a
 1 11
 4 NULL
 
-# The outer subquery reads t1.a only inside the inner subquery, so its
-# dependent join has no binding. The rule declines it, because references that
-# reach past the directly enclosing query are not supported yet.
-query error Physical plan does not support logical expression Exists
+# The outer subquery reads t1.a only inside the inner subquery. The reference
+# resolves to t1, so it is a binding of the outer dependent join, which
+# removes the inner one while it is pushed down. Expected rows from DuckDB.
+query II
 SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+----
+3 30
 
 # The push-down replaces the outer reference in the inner projection, whose
 # column has no alias. The outer projection reads it by its original name.
@@ -353,6 +355,34 @@ DROP TABLE t2;
 
 statement ok
 DROP TABLE t3;
+
+# `max` doesn't read the left join's right input, so an earlier rule removes
+# the join, and with it the subquery's only outer reference. The subquery still
+# lists `so.b` in its outer reference columns, so the physical planner can't
+# plan it as uncorrelated. Expected rows from DuckDB.
+statement ok
+CREATE TABLE so(a INT, b INT) AS VALUES (1, 1), (2, NULL);
+
+statement ok
+CREATE TABLE si(a INT, b INT) AS VALUES (1, 5), (2, 7);
+
+statement ok
+CREATE TABLE sj(a INT, c INT) AS VALUES (1, 1);
+
+query II
+SELECT so.a, (SELECT max(si.b) FROM si LEFT JOIN (SELECT * FROM sj WHERE sj.c = so.b) j ON j.a = si.a) AS v FROM so ORDER BY so.a;
+----
+1 7
+2 7
+
+statement ok
+DROP TABLE so;
+
+statement ok
+DROP TABLE si;
+
+statement ok
+DROP TABLE sj;
 
 # Mark joins and IN. Expected rows from DuckDB.
 
@@ -1105,6 +1135,120 @@ DROP TABLE li;
 
 statement ok
 DROP TABLE lj;
+
+# Nested subqueries. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE nt(a INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE nv(c INT, d INT) AS VALUES (1, 1), (2, 3), (3, 7), (NULL, 5);
+
+# A reference two levels up: the middle subquery doesn't read `o.a` itself,
+# so its dependent join passes the reference on to the outer one.
+query I
+SELECT a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the outer `nt`, because the middle
+# query names its table `m`.
+query I
+SELECT a FROM nt WHERE EXISTS (SELECT 1 FROM nt AS m WHERE m.a > 1 AND EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the middle `nt`, the nearest
+# enclosing query whose input has the column, so every outer row qualifies.
+query I
+SELECT nt.a FROM nt WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+NULL
+
+# The middle query returns a column `a` without a qualifier. A copy of the
+# binding `nt.a` for the innermost subquery can't be in a schema next to it, so
+# the rule declines. DuckDB: (1, 2), (2, 2), (3, 1), (NULL, 0).
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT nt.a, (SELECT count(*) FROM (SELECT nv.c AS a FROM nv) WHERE a > nt.a OR EXISTS (SELECT 1 FROM nv WHERE nv.d = a + nt.a)) AS n FROM nt ORDER BY nt.a;
+
+# Each subquery reads only the query directly around it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+
+# The innermost subquery reads both enclosing queries: removing the outer
+# dependent join through D removes the nested one with it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c >= o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d - o.a)) ORDER BY o.a;
+----
+1
+2
+
+# A scalar subquery inside a scalar subquery, reading the outer query.
+query II
+SELECT o.a, (SELECT count(*) FROM nv WHERE nv.d > (SELECT max(i.a) FROM nt AS i WHERE i.a <= o.a)) AS n FROM nt AS o ORDER BY o.a;
+----
+1 3
+2 3
+3 2
+NULL 0
+
+# `NOT EXISTS` inside `NOT EXISTS`.
+query I
+SELECT o.a FROM nt AS o WHERE NOT EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND NOT EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+NULL
+
+statement ok
+DROP TABLE nt;
+
+statement ok
+DROP TABLE nv;
+
+# Nested subqueries over three tables. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE nc(ck INT, bal INT) AS VALUES (1, 50), (2, 10), (3, 0), (NULL, 5);
+
+statement ok
+CREATE TABLE no(ok INT, ck INT, price INT) AS VALUES (10, 1, 30), (11, 1, 40), (12, 2, 5), (13, NULL, 1), (14, 3, 100);
+
+statement ok
+CREATE TABLE nl(ok INT, ext INT) AS VALUES (10, 20), (10, 15), (11, 100), (12, 1), (14, 50);
+
+# The value of the inner `IN` or `NOT IN` reads `nc.bal` of the outer query, so
+# the comparison of the inner dependent join reads a binding of the outer one.
+query I
+SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND nc.bal * 2 IN (SELECT ext FROM nl WHERE nl.ok = no.ok)) ORDER BY ck;
+----
+1
+
+query I
+SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND nc.bal - 30 NOT IN (SELECT ext FROM nl WHERE nl.ok = no.ok)) ORDER BY ck;
+----
+1
+2
+3
+
+statement ok
+DROP TABLE nc;
+
+statement ok
+DROP TABLE no;
+
+statement ok
+DROP TABLE nl;
 
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;

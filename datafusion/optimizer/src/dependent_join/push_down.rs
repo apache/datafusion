@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result, internal_err};
+use datafusion_common::{
+    Column, DFSchema, JoinType, NullEquality, Result, TableReference, internal_err,
+};
 use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
 use datafusion_expr::logical_plan::{FetchType, Join, Limit, SkipType, Sort, Window};
 use datafusion_expr::registry::FunctionRegistry;
@@ -19,7 +21,11 @@ use datafusion_expr::{
     WindowFunctionDefinition, binary_expr, lit, when,
 };
 
-use super::{Names, Removal};
+use datafusion_expr::UserDefinedLogicalNodeCore;
+
+use super::node::DependentJoin;
+use super::to_joins::remove_dependent_join;
+use super::{Names, Removal, collect_outer_references, free_outer_references};
 
 /// The binding domain $D$ of a dependent join: the distinct values of the
 /// columns of the left input that the right input reads.
@@ -50,6 +56,9 @@ impl Domain<'_> {
             return Ok(Removal::Removed(plan));
         }
 
+        if let Some(nested) = DependentJoin::from_plan(&plan) {
+            return self.push_through_dependent_join(nested.clone());
+        }
         match plan {
             LogicalPlan::Filter(filter) => self.push_through_filter(filter),
             LogicalPlan::Projection(projection) => {
@@ -110,6 +119,133 @@ impl Domain<'_> {
             .chain(self.columns().map(Ok))
             .collect::<Result<Vec<_>>>()?;
         let projection = Projection::try_new(expr, Arc::new(input))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
+    }
+
+    /// Pushes the dependent join into the left input of a nested dependent
+    /// join, and removes the nested one right away, so that two binding
+    /// relations are never pushed across each other (Neumann 2025, §3.2).
+    ///
+    /// The right input, the condition and the guard of the nested dependent
+    /// join can read the bindings of this one as outer references. Its left
+    /// input returns each such binding under the binding's own name, as a copy
+    /// of the column of $D$. The nested dependent join binds the references of
+    /// its right input to the copies, and its condition and guard read the
+    /// copies as columns of its left input.
+    fn push_through_dependent_join(&self, nested: DependentJoin) -> Result<Removal> {
+        let original_schema = Arc::clone(UserDefinedLogicalNodeCore::schema(&nested));
+        let DependentJoin {
+            left,
+            right,
+            right_alias,
+            kind,
+            bindings,
+            condition,
+            guard,
+            ..
+        } = nested;
+        let left_schema = Arc::clone(left.schema());
+        let left_width = left_schema.fields().len();
+        let pushed_left = match self.push_down(Arc::unwrap_or_clone(left))? {
+            Removal::Removed(left) => left,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+
+        // Copy each binding of this dependent join that the nested join reads
+        // and that the nested left input doesn't have.
+        let mut read = free_outer_references(&right)?;
+        for expr in condition.iter().chain(&guard) {
+            collect_outer_references(expr, &mut read)?;
+        }
+        let copied = self
+            .bindings
+            .iter()
+            .filter(|(column, _)| {
+                read.contains(column) && !left_schema.has_column(column)
+            })
+            .collect::<Vec<_>>();
+        // A schema can't hold a qualified and an unqualified column with the
+        // same name, so the copies can't sit next to such a column of the
+        // left input or next to each other.
+        let ambiguous =
+            |relation: Option<&TableReference>, name: &str, column: &Column| {
+                name == column.name && (relation.is_none() || column.relation.is_none())
+            };
+        for (index, (column, _)) in copied.iter().enumerate() {
+            let clashes = left_schema
+                .iter()
+                .any(|(qualifier, field)| ambiguous(qualifier, field.name(), column))
+                || copied[..index].iter().any(|(other, _)| {
+                    ambiguous(other.relation.as_ref(), &other.name, column)
+                });
+            if clashes {
+                return Ok(Removal::Declined(format!(
+                    "the copy of the binding {} for a nested subquery would have the name of another column",
+                    column.flat_name()
+                )));
+            }
+        }
+        let read_copy = |expr: Expr| {
+            expr.transform_up(|expr| match expr {
+                Expr::OuterReferenceColumn(_, column)
+                    if copied.iter().any(|(copy, _)| *copy == column) =>
+                {
+                    Ok(Transformed::yes(Expr::Column(column)))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .map(|transformed| transformed.data)
+        };
+        let condition = condition.map(read_copy).transpose()?;
+        let guard = guard.map(read_copy).transpose()?;
+        let left_expr = left_schema
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .chain(self.columns())
+            .chain(copied.iter().map(|(column, name)| {
+                Expr::Column(Column::new_unqualified(name))
+                    .alias_qualified(column.relation.clone(), &column.name)
+            }));
+        let left = LogicalPlanBuilder::from(pushed_left)
+            .project(left_expr)?
+            .build()?;
+        let bindings = bindings
+            .into_iter()
+            .chain(copied.iter().map(|(column, _)| column.clone()))
+            .collect();
+        let nested = DependentJoin::try_new(
+            Arc::new(left),
+            right,
+            right_alias,
+            kind,
+            bindings,
+            condition,
+            guard,
+        )?;
+        let removed = match remove_dependent_join(&nested, self.names, self.registry)? {
+            Removal::Removed(removed) => removed,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+
+        // The removed join returns the columns of its left input: those of the
+        // original left input, those of D and the copies, followed by the
+        // columns it adds. Return the columns of the original dependent join,
+        // under their original names, followed by those of D.
+        let removed_schema = Arc::clone(removed.schema());
+        let added_start = left_width + self.bindings.len() + copied.len();
+        let column_at = |position: usize| {
+            Expr::Column(Column::from(removed_schema.qualified_field(position)))
+        };
+        let expr = (0..left_width)
+            .chain(added_start..removed_schema.fields().len())
+            .zip(original_schema.iter())
+            .map(|(position, (qualifier, field))| {
+                column_at(position).alias_qualified(qualifier.cloned(), field.name())
+            })
+            .chain(self.columns())
+            .collect::<Vec<_>>();
+        let projection = Projection::try_new(expr, Arc::new(removed))?;
         Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
 
