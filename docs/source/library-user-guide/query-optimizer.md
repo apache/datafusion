@@ -308,9 +308,8 @@ fn find_joins(overall_plan: &LogicalPlan) -> Result<Vec<&Join>> {
 When writing an optimizer rule, it is important to remember that subqueries may
 appear in both expressions and as inputs. 
 
-For example, when a subquery appears in `EXISTS` expression, the [`Subquery`]
-is stored in the `Expr` as shown below
-
+For example, when a subquery appears in an `EXISTS` expression, the [`Subquery`]
+is stored in the `Expr` as shown below.
 
 ```rust
 # use datafusion::prelude::SessionContext;
@@ -326,8 +325,8 @@ let plan = state.create_logical_plan("
     WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
 ").await?;
 
-// Note the `EXISTS` expression itself holds the subquery in a `LogicalPlan::Subquery` node.
-// outer_ref(o.id) is a reference to a column in the outer query
+// The `EXISTS` expression contains a `LogicalPlan::Subquery` node.
+// outer_ref(o.id) is a reference to a column in the outer query.
 insta::assert_snapshot!(plan.display_indent(), @"
 Projection: o.id
   Filter: EXISTS (<subquery>)
@@ -378,7 +377,7 @@ Projection: o.id
 
 A subquery is _correlated_ when it references a column from an outer query.
 The [`LATERAL`](../user-guide/sql/select.md#lateral-join) syntax lets a subquery reference
-columns from earlier relations in the `FROM` clause. 
+columns from earlier relations in the `FROM` clause.
 
 ```rust
 # use datafusion::prelude::SessionContext;
@@ -394,7 +393,7 @@ let plan = state.create_logical_plan("
     CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s
 ").await?;
 
-// Note outer_ref(o.id) is a reference to the outer relation
+// Note that outer_ref(o.id) is a reference to a column in the outer relation.
 insta::assert_snapshot!(plan.display_indent(), @"
 Projection: o.id, s.price
   Cross Join:
@@ -412,8 +411,7 @@ Projection: o.id, s.price
 ```
 
 When working with subqueries, the optimizer must take care to preserve the correlation during
-rewrites. See [`logicalplan::apply_with_subqueries`] to visit all subqueries in a plan.
-
+rewrites. See [`LogicalPlan::apply_with_subqueries`] to visit all subqueries in a plan.
 
 [`subquery`]: https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/struct.Subquery.html
 [`logicalplan::inputs`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.inputs

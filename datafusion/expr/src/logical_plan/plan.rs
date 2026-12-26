@@ -514,8 +514,8 @@ impl LogicalPlan {
 
     /// Returns all inputs / children of this `LogicalPlan` node.
     ///
-    /// Note returns only direct inputs. To access subquery blocks in
-    /// expressions see [`Self::apply_subqueries`].
+    /// Returns only direct inputs. To access subquery blocks in
+    /// expressions, see [`Self::apply_subqueries`].
     pub fn inputs(&self) -> Vec<&LogicalPlan> {
         match self {
             LogicalPlan::Projection(Projection { input, .. }) => vec![input],
@@ -2821,7 +2821,8 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
 ///
 /// Note that despite its name, `SubqueryAlias` can wrap **any** relation.
 ///
-/// For example, in the clause
+/// For example, consider the following clause.
+///
 /// ```sql
 /// FROM orders AS o
 /// ```
@@ -5091,16 +5092,16 @@ impl PartialOrd for Join {
 /// ```
 ///
 /// In this case, the expression `i.order_id` is a local column (represented as
-/// [`Expr::Column`]) and  `o.id` is an outer column (represented as
+/// [`Expr::Column`]), and `o.id` is an outer column (represented as
 /// [`Expr::OuterReferenceColumn`]). The outer filter's [`Expr::Exists`] stores
 /// the inner query in [`Exists::subquery`](crate::expr::Exists::subquery).
 /// [`Self::outer_ref_columns`] records the reference to `o.id`.
 ///
 /// # Traversing `LogicalPlan`s with subqueries
 ///
-/// Because subqueries can appear in expressions, they are not allreachable by
-/// following [`LogicalPlan::inputs`], which only includes subqueries in the
-/// `FROM` clause. To visit all both types of subqueries recursively, see
+/// Because subqueries can appear in expressions, they are not all reachable by
+/// [`LogicalPlan::inputs`], which returns only direct plan inputs. To visit
+/// both types of subqueries recursively, see
 /// [`LogicalPlan::apply_with_subqueries`].
 ///
 /// For more on decorrelation, see the

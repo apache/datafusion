@@ -1271,7 +1271,7 @@ impl WindowFunction {
     }
 }
 
-/// Tests whether a [`Subquery`] returns any rows (`EXISTS`), or
+/// Tests whether a [`Subquery`] returns any rows (`EXISTS`) or
 /// no rows (`NOT EXISTS`).
 ///
 /// See also [`Expr::Exists`]
@@ -1279,13 +1279,13 @@ impl WindowFunction {
 pub struct Exists {
     /// The subquery to check for existence.
     ///
-    /// Note: projected columns do not affect the result.
+    /// Only the presence of rows in the subquery result matters.
     pub subquery: Subquery,
     /// Negate the existence test?
     ///
-    /// * `false` (`EXISTS`): expression is true if the subquery returns
+    /// * `false` (`EXISTS`): the expression is true if the subquery returns
     ///   at least one row.
-    /// * `true` (`NOT EXISTS`): expression is true if the subquery returns
+    /// * `true` (`NOT EXISTS`): the expression is true if the subquery returns
     ///   no rows.
     pub negated: bool,
 }

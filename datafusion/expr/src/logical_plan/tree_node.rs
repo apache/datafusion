@@ -858,7 +858,7 @@ impl LogicalPlan {
             .visit_parent(|| visitor.f_up(self))
     }
 
-    /// Similarly to [`Self::rewrite`], rewrites this node and its inputs using `f`,
+    /// Similarly to [`Self::rewrite`], rewrites this node and its inputs using `rewriter`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
     ///
@@ -999,9 +999,10 @@ impl LogicalPlan {
         transform_down_up_with_subqueries_impl(self, &mut f_down, &mut f_up)
     }
 
-    /// Similarly to [`Self::apply`], calls `f` on this node and its inputs,
-    /// including subqueries that may appear in expressions such as `IN (SELECT
-    /// ...)`.
+    /// Calls `f` on each subquery in this node's expressions, such as
+    /// `IN (SELECT ...)`, wrapping it in [`LogicalPlan::Subquery`].
+    /// 
+    /// To visit the plan recursively, see [`Self::apply_with_subqueries`].
     ///
     /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn apply_subqueries<F: FnMut(&Self) -> Result<TreeNodeRecursion>>(
