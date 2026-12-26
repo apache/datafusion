@@ -85,11 +85,14 @@ use std::cell::RefCell;
 
 mod build_hasher;
 
-// Combines two hashes into one hash
+/// Folds `value_hash` into `row_hash`, the hash of the values before it.
+///
+/// The order matters: only `row_hash` is multiplied, so with the arguments
+/// swapped, values only add up and `(x, a, b)` and `(x, b, a)` hash the same.
 #[inline]
-pub fn combine_hashes(l: u64, r: u64) -> u64 {
-    let hash = (17 * 37u64).wrapping_add(l);
-    hash.wrapping_mul(37).wrapping_add(r)
+pub fn combine_hashes(row_hash: u64, value_hash: u64) -> u64 {
+    let hash = (17 * 37u64).wrapping_add(row_hash);
+    hash.wrapping_mul(37).wrapping_add(value_hash)
 }
 
 /// Maximum size for the thread-local hash buffer before truncation (4MB = 524,288 u64 elements).
@@ -3126,6 +3129,19 @@ mod tests {
             create_hashes_with_hasher(&arrays, &random_state, &mut hashes)?;
             let distinct: HashSet<_> = hashes.iter().collect();
             assert_eq!(distinct.len(), ROWS, "{name} with a custom hasher");
+
+            // A null in another row picks a different loop, which must hash the
+            // same key to the same value
+            let with_null = arrays
+                .iter()
+                .map(|array| {
+                    let null = new_null_array(array.data_type(), 1);
+                    arrow::compute::concat(&[array.as_ref(), null.as_ref()])
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut hashes_with_null = vec![0; ROWS + 1];
+            create_hashes_with_hasher(&with_null, &random_state, &mut hashes_with_null)?;
+            assert_eq!(hashes_with_null[..ROWS], hashes, "{name} with a null row");
         }
 
         Ok(())

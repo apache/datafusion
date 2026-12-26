@@ -2245,6 +2245,20 @@ SELECT approx_distinct(s) FROM approx_distinct_struct_test;
 statement ok
 DROP TABLE approx_distinct_struct_test;
 
+# Structs that hold the same strings in different fields are different values.
+# Structs that hash the same count once, so this fails if the hash of a struct
+# ignores which field holds which string. The bounds are 5% around the exact count.
+query B
+SELECT approx_distinct(named_struct('a', a, 'b', b, 'c', c)) BETWEEN 950 AND 1050
+FROM (
+  SELECT arrow_cast('v' || (value % 10), 'Utf8') AS a,
+         arrow_cast('v' || (value / 10 % 10), 'Utf8') AS b,
+         arrow_cast('v' || (value / 100 % 10), 'Utf8') AS c
+  FROM generate_series(0, 999)
+);
+----
+true
+
 # Union
 # `approx_distinct_union_test` (g INT, u UNION<i: Int32, s: Utf8>) is registered
 # in test_context.rs because a union value cannot be constructed from SQL.
