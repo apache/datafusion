@@ -436,14 +436,7 @@ async fn fetch_stats_and_ordering(
         .with_file_metadata_cache(file_metadata_cache)
         .fetch_metadata()
         .await?;
-    let statistics =
-        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
-    let ordering =
-        crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
-    Ok(
-        datafusion_datasource::file_format::FileMeta::new(statistics)
-            .with_ordering(ordering),
-    )
+    DFParquetMetadata::statistics_and_ordering(&metadata, table_schema)
 }
 
 #[async_trait]

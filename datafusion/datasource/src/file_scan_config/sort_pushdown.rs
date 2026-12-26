@@ -682,6 +682,9 @@ pub(crate) fn get_projected_output_ordering(
     base_config: &FileScanConfig,
     projected_schema: &SchemaRef,
 ) -> Vec<LexOrdering> {
+    if !base_config.uses_default_expr_adapter() {
+        return vec![];
+    }
     let projected_orderings =
         project_orderings(&base_config.output_ordering, projected_schema);
 
