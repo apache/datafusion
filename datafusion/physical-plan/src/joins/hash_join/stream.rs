@@ -23,7 +23,7 @@
 //! [`BatchedJoinProcessor`]: super::batched_join_processor::BatchedJoinProcessor
 
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::Map;
@@ -62,7 +62,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 
 /// Represents build-side of hash join.
 pub(super) enum BuildSide {

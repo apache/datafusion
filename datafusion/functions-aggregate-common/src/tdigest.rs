@@ -666,13 +666,13 @@ impl TDigest {
             );
         }
 
-        for pair in centroids.windows(2) {
-            if pair[0].cmp_mean(&pair[1]).is_gt() {
+        for [prev, next] in centroids.array_windows() {
+            if prev.cmp_mean(next).is_gt() {
                 return exec_err!(
                     "invalid TDigest state: centroids must be sorted by mean, \
                      but {} precedes {}",
-                    pair[0].mean(),
-                    pair[1].mean()
+                    prev.mean(),
+                    next.mean()
                 );
             }
         }
@@ -700,7 +700,7 @@ impl TDigest {
 
 #[cfg(debug_assertions)]
 fn is_sorted(values: &[f64]) -> bool {
-    values.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le())
+    values.array_windows().all(|[a, b]| a.total_cmp(b).is_le())
 }
 
 #[cfg(test)]

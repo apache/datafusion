@@ -4867,10 +4867,9 @@ pub(crate) mod tests {
         ))
     }
 
-    async fn check_child_poll_time_excluded<F, Fut>(mut run: F) -> Result<()>
+    async fn check_child_poll_time_excluded<F>(mut run: F) -> Result<()>
     where
-        F: FnMut(Duration) -> Fut,
-        Fut: Future<Output = Result<(Duration, Duration)>>,
+        F: AsyncFnMut(Duration) -> Result<(Duration, Duration)>,
     {
         // Escalating the delay filters out fixed-size scheduler preemption without
         // masking the bug: an incorrectly scoped timer grows with every delay.

@@ -7467,6 +7467,49 @@ fn offset_keeps_the_partitions_of_a_partitioned_join() -> Result<()> {
     Ok(())
 }
 
+/// When both sides of a partitioned join need a hash repartition, the rule adds
+/// a merge between the join and an offset above it. The offset reads its rows by
+/// position, so the sort above it does not replace that merge.
+#[test]
+fn offset_keeps_a_merge_added_above_a_partitioned_join() -> Result<()> {
+    let build = Arc::new(CoalescePartitionsExec::new(parquet_exec_multiple()));
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let on = vec![(col("a", &schema())?, col("a", &schema())?)];
+    let join = hash_join_exec(build, merge, &on, &JoinType::RightSemi);
+    let offset = Arc::new(GlobalLimitExec::new(join, 4, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    let once = ensure_requirements_once(plan)?;
+    insta::assert_snapshot!(displayable(once.as_ref()).indent(true), @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=4, fetch=None
+        SortPreservingMergeExec: [c@2 DESC]
+          HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(a@0, a@0)]
+            RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=2
+              DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], file_type=parquet
+            RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=1, maintains_sort_order=true
+              SortPreservingMergeExec: [c@2 DESC]
+                DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    // The offset now depends on the added merge, not on the one below the join.
+    // The second run replaces the lower merge with a sort in each partition.
+    insta::assert_snapshot!(ensure_requirements_twice(once)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=4, fetch=None
+        SortPreservingMergeExec: [c@2 DESC]
+          HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(a@0, a@0)]
+            RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=2
+              DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], file_type=parquet
+            SortExec: expr=[c@2 DESC], preserve_partitioning=[true]
+              RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=2
+                DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
 /// A partitioned join whose sides are already partitioned by key keeps the
 /// same partitions on both sides below a limit.
 #[test]

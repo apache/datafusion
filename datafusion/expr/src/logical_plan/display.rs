@@ -97,22 +97,17 @@ impl<'n> TreeNodeVisitor<'n> for IndentVisitor<'_, '_> {
 /// );
 /// ```
 pub fn display_schema(schema: &Schema) -> impl fmt::Display + '_ {
-    struct Wrapper<'a>(&'a Schema);
-
-    impl fmt::Display for Wrapper<'_> {
-        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            write!(f, "[")?;
-            for (idx, field) in self.0.fields().iter().enumerate() {
-                if idx > 0 {
-                    write!(f, ", ")?;
-                }
-                let nullable_str = if field.is_nullable() { ";N" } else { "" };
-                write!(f, "{}:{}{}", field.name(), field.data_type(), nullable_str)?;
+    fmt::from_fn(move |f| {
+        write!(f, "[")?;
+        for (idx, field) in schema.fields().iter().enumerate() {
+            if idx > 0 {
+                write!(f, ", ")?;
             }
-            write!(f, "]")
+            let nullable_str = if field.is_nullable() { ";N" } else { "" };
+            write!(f, "{}:{}{}", field.name(), field.data_type(), nullable_str)?;
         }
-    }
-    Wrapper(schema)
+        write!(f, "]")
+    })
 }
 
 /// Formats plans for graphical display using the `DOT` language. This
