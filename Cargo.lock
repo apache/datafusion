@@ -6094,9 +6094,8 @@ dependencies = [
 
 [[package]]
 name = "sqlparser"
-version = "0.63.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3679862809bd1f92e563cf6fd820e28f39135303668001c10331d5027183e8b4"
+version = "0.64.0"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?rev=0238f5fe6215e80e00afca51994b565d2d805f0c#0238f5fe6215e80e00afca51994b565d2d805f0c"
 dependencies = [
  "log",
  "recursive",
@@ -6105,9 +6104,8 @@ dependencies = [
 
 [[package]]
 name = "sqlparser_derive"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2905ae8e8148d8f7f5748ea95d1e949fa4fc1d7f5161547b758ad118b2e4b0aa"
+version = "0.7.0"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?rev=0238f5fe6215e80e00afca51994b565d2d805f0c#0238f5fe6215e80e00afca51994b565d2d805f0c"
 dependencies = [
  "proc-macro2",
  "quote",

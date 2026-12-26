@@ -392,9 +392,17 @@ fn to_order_by_exprs(
     order_by: Option<OrderBy>,
     order_by_all_column_count: usize,
 ) -> Result<Vec<OrderByExpr>> {
-    let Some(OrderBy { kind, interpolate }) = order_by else {
+    let Some(OrderBy {
+        kind,
+        interpolate,
+        siblings,
+    }) = order_by
+    else {
         return Ok(vec![]);
     };
+    if siblings {
+        return not_impl_err!("ORDER SIBLINGS BY is not supported");
+    }
     if let Some(_interpolate) = interpolate {
         return not_impl_err!("ORDER BY INTERPOLATE is not supported");
     }

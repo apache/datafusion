@@ -736,7 +736,7 @@ AS VALUES
 (arrow_cast('124', 'Utf8'), arrow_cast('124', 'Dictionary(Int16, Utf8)')),
 (arrow_cast('345', 'Utf8'), arrow_cast('345', 'Dictionary(Int16, Utf8)'));
 ----
-DataFusion error: SQL error: ParserError("Expected: a data type name, found: , at Line: 1, Column: 30")
+DataFusion error: This feature is not implemented: Column declarations require an explicit data type
 
 
 query error
