@@ -6,8 +6,8 @@ mod literal_lookup_table;
 
 use super::{Column, Literal};
 use crate::expressions::{
-    BinaryExpr, CastExpr, LambdaExpr, LambdaVariable, NegativeExpr, NotExpr, lit,
-    try_cast,
+    BinaryExpr, CastExpr, IsNotNullExpr, IsNullExpr, LambdaExpr, LambdaVariable,
+    NegativeExpr, NotExpr, lit, try_cast,
 };
 use crate::utils::collect_columns;
 use crate::{PhysicalExpr, ScalarFunctionExpr};
@@ -25,6 +25,7 @@ use datafusion_common::{
     internal_datafusion_err, internal_err,
 };
 use datafusion_expr::ColumnarValue;
+use datafusion_expr_common::casts::cast_preserves_nulls;
 use datafusion_expr_common::interval_arithmetic::NullableInterval;
 use datafusion_expr_common::operator::Operator;
 use datafusion_expr_common::placement::ExpressionPlacement;
@@ -1013,22 +1014,28 @@ impl CaseExpr {
             // if the 'then' expression is ever reachable in the situation where
             // it would evaluate to null.
 
-            // Replace the `then` expression with `NULL` in the `when` expression
-            let with_null = match replace_with_null(
-                w,
-                unwrap_certainly_null_expr(t.as_ref()),
-                input_schema,
-            ) {
-                Err(e) => return Some(Err(e)),
-                Ok(e) => e,
+            // Replace the `then` expression with `NULL` in the `when` expression,
+            // unless it is volatile and can have a different value in each place
+            let with_null = if is_volatile(t) {
+                Arc::clone(w)
+            } else {
+                match replace_with_null(
+                    w,
+                    unwrap_certainly_null_expr(t.as_ref(), input_schema),
+                    input_schema,
+                ) {
+                    Err(e) => return Some(Err(e)),
+                    Ok(e) => e,
+                }
             };
 
-            let can_be_true = match evaluate_predicate(&with_null).and_then(|bounds| {
-                bounds.contains_value(ScalarValue::Boolean(Some(true)))
-            }) {
-                Err(e) => return Some(Err(e)),
-                Ok(b) => b,
-            };
+            let can_be_true =
+                match evaluate_predicate(&with_null, input_schema).and_then(|bounds| {
+                    bounds.contains_value(ScalarValue::Boolean(Some(true)))
+                }) {
+                    Err(e) => return Some(Err(e)),
+                    Ok(b) => b,
+                };
 
             if can_be_true { Some(Ok(())) } else { None }
         });
@@ -1787,38 +1794,58 @@ impl CaseExpr {
     }
 }
 
-/// Uses three-valued bounds when input columns prevent constant evaluation.
-fn evaluate_predicate(predicate: &Arc<dyn PhysicalExpr>) -> Result<NullableInterval> {
-    // Create a dummy record with no columns and one row
-    let batch = RecordBatch::try_new_with_options(
-        Arc::new(Schema::empty()),
-        vec![],
-        &RecordBatchOptions::new().with_row_count(Some(1)),
-    )?;
+/// Computes the possible truth values of `predicate` without any input rows.
+///
+/// AND, OR, NOT and null tests combine the bounds of their operands. Any other
+/// expression is evaluated on a dummy batch if it is not volatile, since one draw
+/// of a volatile expression says nothing about later draws.
+fn evaluate_predicate(
+    predicate: &Arc<dyn PhysicalExpr>,
+    input_schema: &Schema,
+) -> Result<NullableInterval> {
+    if let Some(expr) = predicate.downcast_ref::<BinaryExpr>()
+        && matches!(expr.op(), Operator::And | Operator::Or)
+    {
+        return evaluate_predicate(expr.left(), input_schema)?
+            .apply_operator(expr.op(), &evaluate_predicate(expr.right(), input_schema)?);
+    }
+    if let Some(expr) = predicate.downcast_ref::<NotExpr>() {
+        return evaluate_predicate(expr.arg(), input_schema)?.not();
+    }
 
-    // Evaluate the predicate and interpret the result as a boolean
-    let result = match predicate.evaluate(&batch) {
-        Err(_) => {
-            if let Some(expr) = predicate.downcast_ref::<BinaryExpr>()
-                && matches!(expr.op(), Operator::And | Operator::Or)
-            {
-                return evaluate_predicate(expr.left())?
-                    .apply_operator(expr.op(), &evaluate_predicate(expr.right())?);
-            }
-            if let Some(expr) = predicate.downcast_ref::<NotExpr>() {
-                return evaluate_predicate(expr.arg())?.not();
-            }
-            if is_certainly_null(predicate.as_ref()) {
-                return Ok(NullableInterval::UNKNOWN);
-            }
-            return Ok(NullableInterval::ANY_TRUTH_VALUE);
+    if !is_volatile(predicate) {
+        // Create a dummy record with no columns and one row
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )?;
+        // Evaluation fails if the predicate reads an input column
+        if let Ok(value) = predicate.evaluate(&batch) {
+            let scalar = match value {
+                ColumnarValue::Array(array) => {
+                    ScalarValue::try_from_array(array.as_ref(), 0)?
+                }
+                ColumnarValue::Scalar(scalar) => scalar,
+            };
+            return Ok(scalar.cast_to(&DataType::Boolean)?.into());
         }
-        Ok(ColumnarValue::Array(array)) => {
-            ScalarValue::try_from_array(array.as_ref(), 0)?
-        }
-        Ok(ColumnarValue::Scalar(scalar)) => scalar,
-    };
-    Ok(result.cast_to(&DataType::Boolean)?.into())
+    }
+
+    // The argument could not be evaluated either, so it is safe to pass one that is
+    // not boolean: its bounds are UNKNOWN if it is certainly null and otherwise open.
+    if let Some(expr) = predicate.downcast_ref::<IsNullExpr>() {
+        return evaluate_predicate(expr.arg(), input_schema)?.is_unknown();
+    }
+    if let Some(expr) = predicate.downcast_ref::<IsNotNullExpr>() {
+        return evaluate_predicate(expr.arg(), input_schema)?
+            .is_unknown()?
+            .not();
+    }
+    if is_certainly_null(predicate.as_ref(), input_schema) {
+        return Ok(NullableInterval::UNKNOWN);
+    }
+    Ok(NullableInterval::ANY_TRUTH_VALUE)
 }
 
 fn replace_with_null(
@@ -1845,22 +1872,29 @@ fn replace_with_null(
 /// Keep this in sync with the logical-plan equivalent, `is_null` in
 /// `datafusion/expr/src/predicate_bounds.rs`, for the same reason as
 /// [`unwrap_certainly_null_expr`].
-fn is_certainly_null(expr: &dyn PhysicalExpr) -> bool {
+fn is_certainly_null(expr: &dyn PhysicalExpr, input_schema: &Schema) -> bool {
     if let Some(lit) = expr.downcast_ref::<Literal>() {
         lit.value().is_null()
     } else if let Some(expr) = expr.downcast_ref::<BinaryExpr>() {
         expr.op().returns_null_on_null()
-            && (is_certainly_null(expr.left().as_ref())
-                || is_certainly_null(expr.right().as_ref()))
+            && (is_certainly_null(expr.left().as_ref(), input_schema)
+                || is_certainly_null(expr.right().as_ref(), input_schema))
     } else if let Some(expr) = expr.downcast_ref::<NotExpr>() {
-        is_certainly_null(expr.arg().as_ref())
+        is_certainly_null(expr.arg().as_ref(), input_schema)
     } else if let Some(expr) = expr.downcast_ref::<NegativeExpr>() {
-        is_certainly_null(expr.arg().as_ref())
+        is_certainly_null(expr.arg().as_ref(), input_schema)
     } else if let Some(expr) = expr.downcast_ref::<CastExpr>() {
-        is_certainly_null(expr.expr.as_ref())
+        is_null_preserving_cast(expr, input_schema)
+            && is_certainly_null(expr.expr().as_ref(), input_schema)
     } else {
         false
     }
+}
+
+fn is_null_preserving_cast(expr: &CastExpr, input_schema: &Schema) -> bool {
+    expr.expr()
+        .data_type(input_schema)
+        .is_ok_and(|from| cast_preserves_nulls(&from, expr.cast_type()))
 }
 
 /// Returns the innermost [`PhysicalExpr`] that is provably null if `expr` is null.
@@ -1870,13 +1904,18 @@ fn is_certainly_null(expr: &dyn PhysicalExpr) -> bool {
 /// are null-preserving, `CASE` nullability computed by the logical and physical
 /// planners can diverge and cause a schema mismatch during planning.
 /// See <https://github.com/apache/datafusion/pull/23844> for rationale.
-fn unwrap_certainly_null_expr(expr: &dyn PhysicalExpr) -> &dyn PhysicalExpr {
+fn unwrap_certainly_null_expr<'a>(
+    expr: &'a dyn PhysicalExpr,
+    input_schema: &Schema,
+) -> &'a dyn PhysicalExpr {
     if let Some(expr) = expr.downcast_ref::<NotExpr>() {
-        unwrap_certainly_null_expr(expr.arg().as_ref())
+        unwrap_certainly_null_expr(expr.arg().as_ref(), input_schema)
     } else if let Some(expr) = expr.downcast_ref::<NegativeExpr>() {
-        unwrap_certainly_null_expr(expr.arg().as_ref())
-    } else if let Some(expr) = expr.downcast_ref::<CastExpr>() {
-        unwrap_certainly_null_expr(expr.expr.as_ref())
+        unwrap_certainly_null_expr(expr.arg().as_ref(), input_schema)
+    } else if let Some(expr) = expr.downcast_ref::<CastExpr>()
+        && is_null_preserving_cast(expr, input_schema)
+    {
+        unwrap_certainly_null_expr(expr.expr().as_ref(), input_schema)
     } else {
         expr
     }
@@ -1905,10 +1944,12 @@ mod tests {
     use datafusion_common::plan_err;
     use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
     use datafusion_expr::type_coercion::binary::type_union_coercion;
+    use datafusion_expr::{Volatility, create_udf};
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use half::f16;
 
     use std::assert_matches;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     #[derive(Debug, Hash, PartialEq, Eq)]
     struct CustomColumn {
@@ -3820,6 +3861,70 @@ mod tests {
         )?;
         assert_nullable(when_then_else(&a_lt_b_or_b_is_null, &a, &lit(1))?, &schema);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_case_expression_nullability_with_volatile_predicate() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let a: Arc<dyn PhysicalExpr> = col("a", &schema)?;
+        let b: Arc<dyn PhysicalExpr> = col("b", &schema)?;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let volatile =
+            |name: &str, first: ScalarValue| -> Result<Arc<dyn PhysicalExpr>> {
+                let calls = Arc::clone(&calls);
+                let return_type = first.data_type();
+                let udf = create_udf(
+                    name,
+                    vec![],
+                    return_type,
+                    Volatility::Volatile,
+                    Arc::new(move |_| {
+                        calls.fetch_add(1, AtomicOrdering::Relaxed);
+                        Ok(ColumnarValue::Scalar(first.clone()))
+                    }),
+                );
+                Ok(Arc::new(ScalarFunctionExpr::try_new(
+                    Arc::new(udf),
+                    vec![],
+                    &schema,
+                    Arc::new(ConfigOptions::default()),
+                )?))
+            };
+        let v_bool = volatile("v_bool", ScalarValue::from(false))?;
+        let v_int = volatile("v_int", ScalarValue::Int32(None))?;
+
+        // a < b OR v_bool()
+        let a_lt_b = binary(Arc::clone(&a), Operator::Lt, Arc::clone(&b), &schema)?;
+        let or_volatile = binary(a_lt_b, Operator::Or, Arc::clone(&v_bool), &schema)?;
+        assert_nullable(when_then_else(&or_volatile, &a, &lit(1))?, &schema);
+
+        // v_bool() without any column
+        assert_nullable(when_then_else(&v_bool, &a, &lit(1))?, &schema);
+
+        // The two calls of v_int() are independent
+        let v_lt_b = binary(Arc::clone(&v_int), Operator::Lt, Arc::clone(&b), &schema)?;
+        assert_nullable(when_then_else(&v_lt_b, &v_int, &lit(1))?, &schema);
+
+        // a < v_int() is NULL whenever a is, whatever v_int() returns
+        let a_lt_v = binary(Arc::clone(&a), Operator::Lt, Arc::clone(&v_int), &schema)?;
+        assert_not_nullable(when_then_else(&a_lt_v, &a, &lit(1))?, &schema);
+
+        // (a IS NOT NULL AND v_bool()) IS NULL
+        let and_volatile = binary(
+            is_not_null(Arc::clone(&a))?,
+            Operator::And,
+            Arc::clone(&v_bool),
+            &schema,
+        )?;
+        let is_null = expressions::is_null(and_volatile)?;
+        assert_not_nullable(when_then_else(&is_null, &a, &lit(1))?, &schema);
+
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
         Ok(())
     }
 

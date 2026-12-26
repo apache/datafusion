@@ -1040,8 +1040,50 @@ SELECT CASE WHEN a < b THEN a ELSE 1 END AS x FROM case_nullability UNION SELECT
 1
 2
 
+# The result of a comparison with a volatile operand is still NULL if `a` is
+query B
+SELECT sum(x) >= 0 FROM (SELECT CASE WHEN a < random() THEN a ELSE 1 END AS x FROM case_nullability);
+----
+true
+
+# A volatile condition can be true for a row where `a` is NULL
+query I
+SELECT count(*) FROM (
+  SELECT CASE WHEN a < b OR random() < 0.5 THEN a ELSE 1 END AS x FROM case_nullability
+);
+----
+3
+
 statement ok
 DROP TABLE case_nullability;
+
+# Casts between list and non-list types do not preserve top-level NULLs
+statement ok
+CREATE TABLE case_list_nullability AS SELECT
+  column1 AS a,
+  column2 AS b,
+  arrow_cast(make_array(column1), 'FixedSizeList(1, Int32)') AS fa,
+  arrow_cast(column2, 'FixedSizeList(1, Int32)') AS fb
+FROM (VALUES (NULL::INT, [1]::INT[]), (2, [2]::INT[]), (3, [4]::INT[]));
+
+# CAST(NULL AS INT[]) is [NULL]
+query I
+SELECT CASE WHEN CAST(a AS INT[]) <> b THEN a ELSE 0 END AS x FROM case_list_nullability;
+----
+NULL
+0
+3
+
+# The only element of the list [NULL] is NULL
+query I
+SELECT CASE WHEN fa <> fb THEN CAST(fa AS INT) ELSE 0 END AS x FROM case_list_nullability;
+----
+NULL
+0
+3
+
+statement ok
+DROP TABLE case_list_nullability;
 
 # Struct field accesses in CASE branches are evaluated ahead of the branches,
 # while fallible branch expressions over them are still guarded.

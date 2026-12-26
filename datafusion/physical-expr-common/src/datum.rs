@@ -188,20 +188,25 @@ pub fn compare_op_for_nested(
         // If one of the side is NULL, we return NULL
         // i.e. NULL eq NULL -> NULL
         // For nested comparisons, we need to ensure the null buffer matches the result length
+        // Logical nulls include dictionary keys that point to a null value
+        let l_nulls = l.logical_nulls();
+        let r_nulls = r.logical_nulls();
         let nulls = match (is_l_scalar, is_r_scalar) {
-            (false, false) | (true, true) => NullBuffer::union(l.nulls(), r.nulls()),
+            (false, false) | (true, true) => {
+                NullBuffer::union(l_nulls.as_ref(), r_nulls.as_ref())
+            }
             (true, false) => {
                 // When left is null-scalar and right is array, expand left nulls to match result length
-                match l.nulls().filter(|nulls| nulls.is_null(0)) {
+                match l_nulls.as_ref().filter(|nulls| nulls.is_null(0)) {
                     Some(_) => Some(NullBuffer::new_null(len)), // Left scalar is null
-                    None => r.nulls().cloned(),                 // Left scalar is non-null
+                    None => r_nulls,                            // Left scalar is non-null
                 }
             }
             (false, true) => {
                 // When right is null-scalar and left is array, expand right nulls to match result length
-                match r.nulls().filter(|nulls| nulls.is_null(0)) {
+                match r_nulls.as_ref().filter(|nulls| nulls.is_null(0)) {
                     Some(_) => Some(NullBuffer::new_null(len)), // Right scalar is null
-                    None => l.nulls().cloned(), // Right scalar is non-null
+                    None => l_nulls, // Right scalar is non-null
                 }
             }
         };

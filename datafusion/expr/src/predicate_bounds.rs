@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::expr_schema::is_null_preserving_cast;
 use crate::{Between, BinaryExpr, Expr, ExprSchemable};
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -180,6 +181,9 @@ impl PredicateBoundsEvaluator<'_> {
                         .any(|arg| self.is_null(arg).is_certainly_true()) =>
             {
                 NullableInterval::TRUE
+            }
+            Expr::Cast(cast) if !is_null_preserving_cast(cast, self.input_schema) => {
+                NullableInterval::TRUE_OR_FALSE
             }
             Expr::Alias(_)
             | Expr::Cast(_)
