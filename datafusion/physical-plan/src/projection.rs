@@ -1434,12 +1434,13 @@ fn try_collapse_projection_chain(
         // If an expression is not trivial (KeepInPlace) and it is referred more than 1, unifies projections will be
         // beneficial as caching mechanism for non-trivial computations.
         // See discussion in: https://github.com/apache/datafusion/issues/8296
+        // Copies of a volatile expression can return different values, so it must not
+        // be duplicated even if it is cheap.
         let blocked = column_ref_map.iter().any(|(column, count)| {
+            let inner_expr = &inner_exprs[column.index()].expr;
             *count > 1
-                && !inner_exprs[column.index()]
-                    .expr
-                    .placement()
-                    .should_push_to_leaves()
+                && (is_volatile(inner_expr)
+                    || !inner_expr.placement().should_push_to_leaves())
         });
         if blocked {
             break;
