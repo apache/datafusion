@@ -2,7 +2,114 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Replaces dependent joins with ordinary joins.
+//! Replaces dependent joins with ordinary joins: the second phase of
+//! [`DecorrelateDependentJoins`](super::DecorrelateDependentJoins).
+//!
+//! The rule walks the plan from the top down and calls
+//! [`remove_dependent_join`] for each [`DependentJoin`] that the first phase,
+//! in [`super::from_subqueries`], created. Each function that can fail to
+//! remove a dependent join returns a [`Removal`]: the replacement plan, or the
+//! reason why the rule refuses. A refusal goes up unchanged, and the rule then
+//! returns its input plan.
+//!
+//! # The three steps of [`remove_dependent_join`]
+//!
+//! 1. Choose the join type from the kind, and refuse what the rule can't
+//!    remove yet: a scalar subquery that [`returns_one_row_per_binding`]
+//!    can't show to return at most one row per binding, a subquery expression
+//!    inside the right input that reads the left input
+//!    ([`find_left_column_read_by_subquery`]), or a volatile guard.
+//! 2. The fast path: if every expression of the right input that reads a
+//!    binding is a conjunct that [`pull_up`] can move up to the join, join on
+//!    those conjuncts ([`join_on_pulled_up_predicates`]). [`PulledUp`] holds the
+//!    right input without the conjuncts, and the conjuncts.
+//! 3. The general path, through the binding domain $D$ (Neumann and Kemper
+//!    2015). Refuse if the right input still contains a correlated subquery
+//!    expression ([`find_correlated_subquery`]). Otherwise build $D$, the
+//!    distinct bindings of the left input for which the guard is true, push
+//!    the dependent join down the right input with [`Domain::push_down`],
+//!    and join the left input with the result on the bindings, NULL equal to
+//!    NULL.
+//!
+//! The rest of this module serves those steps:
+//!
+//! | Item                     | Purpose                                                                                       |
+//! | ------------------------ | --------------------------------------------------------------------------------------------- |
+//! | [`SharedLeft`]           | Reads the left input twice, once for $D$ and once for the join: evaluated twice if that is cheap and deterministic ([`can_evaluate_twice`]), materialized otherwise |
+//! | [`AliasedRight`]         | Puts the new right input under a fresh alias, so its columns can't clash with those of the left input, and finds a column by its position before the alias |
+//! | [`join_inputs`]          | Builds the join for both paths: keys, condition, pulled-up predicates, guard, and the null-aware mark join for `IN` |
+//! | [`evaluate_under_guard`] | Evaluates the parts of the condition and of the pulled-up predicates that read only the left input under the guard |
+//! | [`restore_schema`]       | Gives the join the schema of the dependent join it replaces                                   |
+//!
+//! # The push-down
+//!
+//! [`Domain::push_down`] returns $D \bowtie^{dep} R$ without dependent join:
+//! for each row of $D$, the rows of $R$ for that binding, with the columns of
+//! $D$ added. It has one function for each operator it can push through. A
+//! subtree that reads no binding becomes a cross join with $D$, and at any
+//! other operator that reads a binding, the push-down refuses.
+//!
+//! When the push-down meets the dependent join of a nested subquery, it pushes
+//! $D$ into that join's left input and calls [`remove_dependent_join`] on it
+//! right away (`Domain::push_through_dependent_join`). The two functions call
+//! each other recursively, and that is how the general path removes the
+//! dependent joins nested in a right input. After the fast path, the walk of
+//! the rule reaches them in the new plan and removes them itself.
+//!
+//! # Examples
+//!
+//! These plans are the output of the rule (`logical_plan after
+//! decorrelate_dependent_joins` in `EXPLAIN VERBOSE`), for tables `t1(a, k, v)`
+//! and `t2(k, v)`.
+//!
+//! The fast path: for
+//! `SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = t1.k)`,
+//! [`pull_up`] moves `t2.k = outer_ref(t1.k)` up to the join, and adds `t2.k`
+//! to the subquery's projection:
+//!
+//! ```text
+//! Projection: t1.a
+//!   LeftSemi Join:  Filter: __dj_right_1.k = t1.k
+//!     TableScan: t1
+//!     SubqueryAlias: __dj_right_1
+//!       Projection: Int64(1), t2.k
+//!         TableScan: t2
+//! ```
+//!
+//! The general path, continuing the example of [`super::from_subqueries`]:
+//! [`pull_up`] can't pass the aggregate, so the rule builds $D$
+//! (`__dj_domain_3`) from the rows that take the `THEN`. The left input is a
+//! plain scan, so [`SharedLeft`] reads it twice. The push-down cross joins the
+//! scan of `t2` with $D$, replaces the outer reference with `__dj_binding_2`,
+//! groups by it, and adds a row for each binding without input rows, in which
+//! `max` is NULL (the left join of `__dj_domain_scan_4` with `__dj_grouped_5`).
+//! [`restore_schema`] adds the projection above the final left join.
+//!
+//! ```text
+//! Projection: t1.a, CASE WHEN t1.a > Int32(1) THEN __dj_scalar_1 END AS CASE WHEN t1.a > Int64(1) THEN max(t2.v) END
+//!   MaterializedCte: name=__dj_domain_3
+//!     Distinct:
+//!       Projection: t1.k AS __dj_binding_2
+//!         Filter: t1.a > Int32(1) IS TRUE
+//!           TableScan: t1
+//!     Projection: t1.a, t1.k, t1.v, __dj_right_7.__dj_scalar_1 AS __dj_scalar_1
+//!       Left Join: t1.k = __dj_right_7.__dj_binding_2
+//!         TableScan: t1
+//!         SubqueryAlias: __dj_right_7
+//!           Projection: max(t2.v) AS __dj_scalar_1, __dj_binding_2
+//!             Projection: max(t2.v), __dj_binding_2
+//!               Projection: CASE WHEN __dj_grouped_5.__dj_present_6 IS NULL THEN Int32(NULL) ELSE __dj_grouped_5.max(t2.v) END AS max(t2.v), __dj_domain_scan_4.__dj_binding_2 AS __dj_binding_2
+//!                 Left Join: __dj_domain_scan_4.__dj_binding_2 = __dj_grouped_5.__dj_binding_2
+//!                   SubqueryAlias: __dj_domain_scan_4
+//!                     MaterializedCteScan: name=__dj_domain_3
+//!                   SubqueryAlias: __dj_grouped_5
+//!                     Projection: __dj_binding_2, max(t2.v) AS max(t2.v), Boolean(true) AS __dj_present_6
+//!                       Aggregate: groupBy=[[__dj_binding_2]], aggr=[[max(t2.v)]]
+//!                         Filter: t2.k = __dj_binding_2
+//!                           Cross Join:
+//!                             TableScan: t2
+//!                             MaterializedCteScan: name=__dj_domain_3
+//! ```
 
 use std::collections::HashSet;
 use std::sync::Arc;

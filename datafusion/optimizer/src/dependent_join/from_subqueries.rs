@@ -2,7 +2,113 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Replaces subqueries with dependent joins.
+//! Replaces subqueries with dependent joins: the first phase of
+//! [`DecorrelateDependentJoins`](super::DecorrelateDependentJoins).
+//!
+//! [`create_dependent_joins`] runs for every node of the plan, innermost
+//! subqueries first, so when it replaces a subquery, the dependent joins of
+//! the subqueries nested in it already exist in the subquery's plan. The
+//! second phase, in [`super::to_joins`], removes the dependent joins again.
+//!
+//! # What this phase builds
+//!
+//! Each [`DependentJoin`] gets the query that contains the subquery as left
+//! input and the subquery's plan as right input. Its fields:
+//!
+//! | Field       | Contents                                                                                     |
+//! | ----------- | -------------------------------------------------------------------------------------------- |
+//! | `kind`      | `Semi` or `Anti` for a whole `EXISTS`, `NOT EXISTS` or `IN` conjunct of a filter, `Single` for a scalar subquery, `Mark` for `EXISTS` or `IN` inside a larger expression, `Inner` or `Left` for `LATERAL` |
+//! | `bindings`  | The columns of the left input that the right input reads as outer references ([`bindings_of`]) |
+//! | `condition` | `probe = value` for `IN`, the join condition for `LATERAL`                                    |
+//! | `guard`     | For a subquery in a part of a `CASE` that isn't always evaluated, or in the arguments or `ORDER BY` of an aggregate function with `FILTER`, the condition under which the expression evaluates it |
+//!
+//! [`create_dependent_joins`] handles four operators:
+//!
+//! | Operator     | Function                    | Subqueries it replaces                                        |
+//! | ------------ | --------------------------- | ------------------------------------------------------------- |
+//! | `Filter`     | [`create_for_filter`]       | In the predicate                                              |
+//! | `Projection` | [`create_for_projection`]   | In the projected expressions                                  |
+//! | `Aggregate`  | [`create_for_aggregate`]    | In the arguments, `FILTER` and `ORDER BY` of aggregate functions |
+//! | `Join`       | [`create_for_lateral_join`] | The correlated subquery that is the right input of an inner or left join |
+//!
+//! [`has_supported_subquery`] decides whether an expression holds a subquery
+//! that the rule tries to replace. The analyzer rule in `sort.rs` uses it as
+//! well.
+//!
+//! # Whole conjuncts and extracted subqueries
+//!
+//! In a filter, a conjunct that is exactly `EXISTS` or `NOT EXISTS`, or an
+//! `IN` whose comparison [`in_condition`] can build, becomes a dependent join
+//! of kind semi or anti. For `IN`, the comparison is the condition: a filter
+//! drops a row for which `IN` is NULL, as a semi join does.
+//!
+//! Every other subquery is extracted: [`Extractor`] replaces it in its
+//! expression with a column with a fresh name, and records an [`Extracted`],
+//! whose [`Replacement`] says which column:
+//!
+//! | Subquery               | Column                                | Kind                               |
+//! | ---------------------- | ------------------------------------- | ---------------------------------- |
+//! | Correlated scalar      | `__dj_scalar_N`, the subquery's value | `Single`                           |
+//! | `EXISTS`               | `__dj_mark_N`                         | `Mark`, without condition          |
+//! | `IN`                   | `__dj_mark_N`                         | `Mark`, with the comparison        |
+//! | `NOT EXISTS`, `NOT IN` | `NOT __dj_mark_N`                     | As above                           |
+//!
+//! An `IN` whose comparison [`in_condition`] can't build, and an uncorrelated
+//! scalar subquery, stay in the expression.
+//!
+//! `NOT IN` is extracted rather than turned into an anti join: an anti join
+//! would keep a row for which `IN` is NULL, which the filter drops. The mark
+//! column keeps the three-valued result.
+//!
+//! [`add_dependent_joins`] then stacks one dependent join for each
+//! [`Extracted`] on the operator's input, in the order of extraction.
+//!
+//! [`Extractor::extract`] extracts the subqueries in the order in which the
+//! expression evaluates them: the children of an expression before the
+//! expression itself, and in a `CASE` each `WHEN` before its `THEN`. A guard
+//! can read the column of a subquery in an earlier `WHEN`, whose dependent
+//! join then sits lower.
+//!
+//! # Guards
+//!
+//! An expression that evaluates a part of itself only for some rows must
+//! evaluate a subquery in that part only for those rows: a subquery that
+//! raises an error, such as a division by zero, must not raise it for a row
+//! that never needed it. The guard is the condition under which the
+//! expression evaluates the subquery.
+//!
+//! [`Extractor::extract_case`] gives guards to the subqueries of a `CASE`,
+//! built by [`branch_guard`]. [`create_for_aggregate`] gives the subqueries in
+//! the arguments and `ORDER BY` of an aggregate function the guard
+//! `FILTER IS TRUE`. The second phase builds the binding domain only from the
+//! rows for which the guard is true, or, when it builds no binding domain,
+//! puts the guard first in the join condition. On both paths, it evaluates the
+//! parts of the join condition that read only the left input under the guard.
+//!
+//! # Example
+//!
+//! Nothing prints the plan with dependent joins, because the second phase
+//! runs right after this one, so this plan follows the code. For
+//!
+//! ```sql
+//! SELECT t1.a, CASE WHEN t1.a > 1 THEN (SELECT max(t2.v) FROM t2 WHERE t2.k = t1.k) END FROM t1
+//! ```
+//!
+//! [`create_for_projection`] extracts the scalar subquery. It sits in the
+//! `THEN` of the first `WHEN`, so its guard is `t1.a > 1 IS TRUE`:
+//!
+//! ```text
+//! Projection: t1.a, CASE WHEN t1.a > Int32(1) THEN __dj_scalar_1 END AS <original name>
+//!   DependentJoin: kind=single, bindings=[t1.k], guard=t1.a > Int32(1) IS TRUE
+//!     TableScan: t1
+//!     Projection: max(t2.v) AS __dj_scalar_1
+//!       Projection: max(t2.v)
+//!         Aggregate: groupBy=[[]], aggr=[[max(t2.v)]]
+//!           Filter: t2.k = outer_ref(t1.k)
+//!             TableScan: t2
+//! ```
+//!
+//! The module docs of [`super::to_joins`] continue with this query.
 
 use std::sync::Arc;
 
