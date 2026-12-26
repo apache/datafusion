@@ -13,7 +13,6 @@ use datafusion_common::Result;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo};
 
-use crate::PhysicalExpr;
 use crate::aggregates::aggregate_argument::AggregateArgument;
 use crate::aggregates::group_values::{
     AccumulatorPhase, AggregateAccumulatorMetrics, AggregateArgumentMetrics,
@@ -24,6 +23,7 @@ use crate::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy, aggregate_expressions,
     evaluate_group_by,
 };
+use crate::{ExecutionPlanProperties, PhysicalExpr};
 
 use super::AggregateTableMetrics;
 use super::common::{
@@ -183,6 +183,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
             aggregate_mode,
             agg.group_by().num_group_exprs(),
         )?;
+        let local_return_field = agg.input().output_partitioning().partition_count() > 1;
         let accumulators = agg
             .aggr_expr()
             .iter()
@@ -190,8 +191,11 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
             .zip(filters)
             .zip(metrics.submetrics.iter())
             .map(|(((agg_expr, arguments), filter), submetrics)| {
-                let accumulator =
-                    create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
+                let accumulator = create_group_accumulator(
+                    agg_expr,
+                    Arc::clone(submetrics),
+                    local_return_field,
+                )?;
                 let arguments = arguments
                     .into_iter()
                     .map(|expr| AggregateArgument::try_new(expr, input_schema))
@@ -202,6 +206,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
+                    local_return_field,
                 ))
             })
             .collect::<Result<_>>()?;
