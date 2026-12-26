@@ -238,6 +238,10 @@ name = "filter_query_sql"
 
 [[bench]]
 harness = false
+name = "filter_or_past_projection"
+
+[[bench]]
+harness = false
 name = "in_list_rewrite"
 
 [[bench]]
