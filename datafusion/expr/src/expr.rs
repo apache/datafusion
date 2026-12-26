@@ -1273,13 +1273,20 @@ impl WindowFunction {
 
 /// Tests whether a [`Subquery`] returns any rows (`EXISTS`), or
 /// no rows (`NOT EXISTS`).
+///
+/// See also [`Expr::Exists`]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct Exists {
-    /// The subquery to check for existence. Projected columns do not affect the result.
+    /// The subquery to check for existence.
+    ///
+    /// Note: projected columns do not affect the result.
     pub subquery: Subquery,
-    /// negate the existence test?
-    /// * `false`: expression is true if the subquery returns at least one row.
-    /// * `true`: expression is true if the subquery returns no rows.
+    /// Negate the existence test?
+    ///
+    /// * `false` (`EXISTS`): expression is true if the subquery returns
+    ///   at least one row.
+    /// * `true` (`NOT EXISTS`): expression is true if the subquery returns
+    ///   no rows.
     pub negated: bool,
 }
 
@@ -1309,6 +1316,8 @@ impl Display for SetQuantifier {
 }
 
 /// Compares a value with the rows of a [`Subquery`] using `ANY` or `ALL`.
+///
+/// See also [`Expr::SetComparison`]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct SetComparison {
     /// The expression to compare
@@ -1361,6 +1370,8 @@ impl InList {
 }
 
 /// Tests membership in the result of a [`Subquery`] (`IN` or `NOT IN`).
+///
+/// See also [`Expr::InSubquery`]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct InSubquery {
     /// The expression to compare
