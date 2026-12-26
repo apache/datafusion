@@ -86,7 +86,7 @@ To profile Q22 from the ClickBench benchmark using `samply`, use:
 cargo build --profile=release-nonlto --bin benchmark_runner
 # Run the benchmark runner with a specific query and profile it with Samply
 samply record \
-  target/release-nonlto/benchmark_runner clickbench --query 22
+  target/release-nonlto/benchmark_runner clickbench --partitioning partitioned --query 22
 ```
 
 **NOTE**: If you see symbols such as `fun_2810aa4` rather than Rust names, you
