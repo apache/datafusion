@@ -1106,6 +1106,20 @@ explain select label from in_list_nulls where n not in (1, 11, NULL);
 ----
 logical_plan EmptyRelation: rows=0
 
+# A LIKE / ILIKE conjunct must not keep the filter alive once NOT IN with a
+# NULL member has rejected every row (https://github.com/apache/datafusion/issues/27628).
+query TT
+explain select label from in_list_nulls
+where label not in ('one', NULL) and label like 'one%';
+----
+logical_plan EmptyRelation: rows=0
+
+query TT
+explain select label from in_list_nulls
+where label not in ('one', NULL) and label ilike 'one%';
+----
+logical_plan EmptyRelation: rows=0
+
 # Lists without a NULL member are left alone.
 query TT
 explain select label from in_list_nulls where n in (1, 11, 42, 7);
@@ -1133,6 +1147,53 @@ select label from in_list_nulls where n in (NULL);
 query T
 select label from in_list_nulls where n not in (1, 11, 42, 7, NULL);
 ----
+
+query T
+select label from in_list_nulls
+where label not in ('one', NULL) and label like 'one%';
+----
+
+query T
+select label from in_list_nulls
+where label not in ('one', NULL) and label ilike 'one%';
+----
+
+# LIKE with a pattern too large for Arrow's regex compiler must still error,
+# not be folded away by the NULL conjunct
+statement ok
+CREATE TABLE in_list_like_long (s VARCHAR) AS VALUES ('a'), ('b');
+
+statement error Compiled regex exceeds size limit
+select * from in_list_like_long
+where s not in ('x', NULL) and s like repeat('_', 50000);
+
+statement ok
+DROP TABLE in_list_like_long;
+
+# LIKE with a pattern from a column is not discarded either.
+statement ok
+CREATE TABLE in_list_like_pattern_col (s VARCHAR, p VARCHAR) AS
+  SELECT 'a', repeat('_', 50000);
+
+statement error Compiled regex exceeds size limit
+select * from in_list_like_pattern_col
+where s not in ('x', NULL) and s like p;
+
+statement ok
+DROP TABLE in_list_like_pattern_col;
+
+# A 64-byte non-ASCII ILIKE pattern is discarded without hitting Arrow's regex
+# size limit.
+statement ok
+CREATE TABLE in_list_ilike_unicode (s VARCHAR) AS VALUES ('É'), ('a');
+
+query T
+select s from in_list_ilike_unicode
+where s not in ('x', NULL) and s ilike repeat('é', 32);
+----
+
+statement ok
+DROP TABLE in_list_ilike_unicode;
 
 # Outside a filter the NULL must still make the result NULL, not FALSE.
 query B
