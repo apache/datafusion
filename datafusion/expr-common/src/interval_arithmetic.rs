@@ -6066,7 +6066,12 @@ mod tests {
             let dt = DataType::Timestamp(unit, tz.clone());
             let max: Interval = ScalarValue::max(&dt).unwrap().into();
             let min: Interval = ScalarValue::min(&dt).unwrap().into();
-            for result in [max.add(days(1))?, min.add(days(-1))?] {
+            for result in [
+                max.add(days(1))?,
+                min.add(days(-1))?,
+                max.sub(days(-1))?,
+                min.sub(days(1))?,
+            ] {
                 // ScalarValue equality ignores the time zone.
                 for bound in [result.lower(), result.upper()] {
                     assert!(bound.is_null(), "{bound:?}");
