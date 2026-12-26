@@ -36,7 +36,9 @@ use crate::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use crate::physical_plan::materialized_cte::{
     MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
 };
-use crate::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use crate::physical_plan::projection::{
+    ProjectionExec, ProjectionExpr, remove_unnecessary_projections,
+};
 use crate::physical_plan::repartition::RepartitionExec;
 use crate::physical_plan::sorts::sort::SortExec;
 use crate::physical_plan::union::UnionExec;
@@ -59,7 +61,9 @@ use datafusion_common::HashMap as DFHashMap;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::format::ExplainAnalyzeCategories;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     DFSchema, DFSchemaRef, ScalarValue, Statistics, exec_err, internal_datafusion_err,
     internal_err, not_impl_err, plan_err,
@@ -95,11 +99,14 @@ use datafusion_physical_expr::{
     LexOrdering, PhysicalSortExpr, create_physical_sort_exprs,
 };
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion_physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion_physical_optimizer::sanity_checker::{
     check_plan_tree_sanity, input_requirements_hold,
 };
 use datafusion_physical_plan::empty::EmptyExec;
-use datafusion_physical_plan::execution_plan::InvariantLevel;
+use datafusion_physical_plan::execution_plan::{
+    InvariantLevel, replace_children_if_necessary,
+};
 use datafusion_physical_plan::joins::PiecewiseMergeJoinExec;
 use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
@@ -3480,6 +3487,11 @@ impl DefaultPhysicalPlanner {
             ));
         }
 
+        // `OutputRequirementExec` holds the query's output requirements, so it
+        // stays until the check above, which is the only one to see them after
+        // the last rule.
+        let new_plan = remove_output_requirements(new_plan)?;
+
         debug!(
             "Optimized physical plan:\n{}\n",
             displayable(new_plan.as_ref()).indent(false)
@@ -3686,6 +3698,45 @@ fn tuple_err<T, R>(value: (Result<T>, Result<R>)) -> Result<(T, R)> {
         (Ok(_), Err(e1)) => Err(e1),
         (Err(e), Err(_)) => Err(e),
     }
+}
+
+/// Removes every [`OutputRequirementExec`]. A projection right above one could
+/// not move below it if it drops a column the marker's requirement names, so
+/// it is pushed down now, as `ProjectionPushdown` would have pushed it without
+/// the marker. The rest of the plan is left as the rules produced it.
+///
+/// This runs after the final check, which needs the marker, so its result is not
+/// checked again. It is not a rule, so `EXPLAIN VERBOSE` shows its effect only in
+/// the final plan.
+fn remove_output_requirements(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_down(|plan| {
+        if let Some(marker) = plan.downcast_ref::<OutputRequirementExec>() {
+            return Ok(Transformed::yes(marker.input()));
+        }
+        let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(marker) = projection.input().downcast_ref::<OutputRequirementExec>()
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let marker_input = marker.input();
+        let unblocked =
+            replace_children_if_necessary(Arc::clone(&plan), vec![marker_input])?;
+        let pushed = unblocked
+            .transform_down(|plan| {
+                let mut pushed = remove_unnecessary_projections(plan)?;
+                if !pushed.transformed {
+                    pushed.tnr = TreeNodeRecursion::Jump;
+                }
+                Ok(pushed)
+            })
+            .data()?;
+        Ok(Transformed::yes(pushed))
+    })
+    .data()
 }
 
 /// Adds context to an error from the final [`check_plan_tree_sanity`].

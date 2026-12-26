@@ -93,6 +93,20 @@ SELECT evaluations();
 ----
 10
 
+# An OR in a join condition: the filters derived from it for the join inputs
+# must not copy the volatile call below the join.
+
+query I
+SELECT count(*) FROM t x JOIN t y ON x.a = y.a
+  AND (counted_volatile(1) > 0 OR (x.a < 0 AND y.a < 0));
+----
+10
+
+query I
+SELECT evaluations();
+----
+10
+
 # HAVING on a volatile group key.
 
 query I

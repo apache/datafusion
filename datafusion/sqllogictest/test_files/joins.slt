@@ -6635,3 +6635,668 @@ DROP TABLE server;
 
 statement ok
 DROP TABLE client;
+
+# SymmetricHashJoinExec with month-based interval filter must not prune matching
+# rows due to month-end clamping (Jan 30 23:00 + 1 month > Jan 31 01:00 + 1 month).
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-01-30 23:00:00'),
+        (1, TIMESTAMP '2023-01-31 01:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts
+)
+TO 'test_files/scratch/joins/shj_month_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-02-28 01:00:00'),
+        (1, TIMESTAMP '2023-03-05 00:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts
+)
+TO 'test_files/scratch/joins/shj_month_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_month_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_rhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_month_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_month_lhs l
+JOIN shj_month_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 month' <= r.ts;
+----
+2023-01-30T23:00:00 2023-03-05T00:00:00
+2023-01-31T01:00:00 2023-02-28T01:00:00
+2023-01-31T01:00:00 2023-03-05T00:00:00
+
+statement ok
+DROP TABLE shj_month_lhs;
+
+statement ok
+DROP TABLE shj_month_rhs;
+
+# Opposite sort directions give the solver an upper bound on l.d and a
+# lower bound on r.d. It cannot recover a calendar interval by subtracting dates.
+statement ok
+COPY (SELECT 1 AS k, DATE '2023-01-31' AS d)
+TO 'test_files/scratch/joins/shj_date_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (SELECT 1 AS k, DATE '2023-03-01' AS d)
+TO 'test_files/scratch/joins/shj_date_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_lhs (k INT, d DATE)
+STORED AS CSV WITH ORDER (d DESC)
+LOCATION 'test_files/scratch/joins/shj_date_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_rhs (k INT, d DATE)
+STORED AS CSV WITH ORDER (d ASC)
+LOCATION 'test_files/scratch/joins/shj_date_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k
+ AND arrow_cast(l.d, 'Date64') + INTERVAL '1 month' <= arrow_cast(r.d, 'Date64');
+----
+2023-01-31 2023-03-01
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k
+ AND arrow_cast(l.d, 'Date64') + INTERVAL '1 month' >= arrow_cast(r.d, 'Date64');
+----
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k
+ AND arrow_cast(r.d, 'Date64') - INTERVAL '2 months' <= arrow_cast(l.d, 'Date64');
+----
+2023-01-31 2023-03-01
+
+query DD
+SELECT l.d, r.d FROM shj_date_lhs l JOIN shj_date_rhs r
+  ON l.k = r.k AND INTERVAL '2 months' + l.d >= r.d;
+----
+2023-01-31 2023-03-01
+
+statement ok
+DROP TABLE shj_date_lhs;
+
+statement ok
+DROP TABLE shj_date_rhs;
+
+# `Date - Date` evaluates to an `Int64` day count at runtime, whereas Arrow's
+# `sub_checked` returns a `Duration`. Test both same-direction (which previously
+# pruned `(2023-02-28, 2023-03-01)`) and opposite-direction (which panicked with
+# mismatched bound types `Int64 != Duration(s)`).
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, DATE '2023-03-01'), (1, DATE '2023-02-28')) AS t(k, d)
+    ORDER BY d DESC
+)
+TO 'test_files/scratch/joins/shj_date_sub_desc.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, DATE '2023-02-28'), (1, DATE '2023-03-01')) AS t(k, d)
+    ORDER BY d ASC
+)
+TO 'test_files/scratch/joins/shj_date_sub_asc.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_sub_desc (k INT, d DATE)
+STORED AS CSV WITH ORDER (d DESC)
+LOCATION 'test_files/scratch/joins/shj_date_sub_desc.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_date_sub_asc (k INT, d DATE)
+STORED AS CSV WITH ORDER (d ASC)
+LOCATION 'test_files/scratch/joins/shj_date_sub_asc.csv'
+OPTIONS ('format.has_header' 'true');
+
+query DD rowsort
+SELECT l.d, r.d
+FROM shj_date_sub_desc l
+JOIN shj_date_sub_desc r
+  ON l.k = r.k
+ AND l.d + INTERVAL '1 month' - r.d >= 0;
+----
+2023-02-28 2023-02-28
+2023-02-28 2023-03-01
+2023-03-01 2023-02-28
+2023-03-01 2023-03-01
+
+query DD rowsort
+SELECT l.d, r.d
+FROM shj_date_sub_desc l
+JOIN shj_date_sub_asc r
+  ON l.k = r.k
+ AND l.d + INTERVAL '1 month' - r.d >= 0;
+----
+2023-02-28 2023-02-28
+2023-02-28 2023-03-01
+2023-03-01 2023-02-28
+2023-03-01 2023-03-01
+
+statement ok
+DROP TABLE shj_date_sub_desc;
+
+statement ok
+DROP TABLE shj_date_sub_asc;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# Days are added to a timezone-aware timestamp in local time, so across the
+# 2023-11-05 DST fall-back in New York, 01:30 EDT + 1 day > 01:10 EST + 1 day.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-11-05T05:30:00Z'),
+        (1, '2023-11-05T06:10:00Z')
+    ) AS t(k, ts)
+)
+TO 'test_files/scratch/joins/shj_dst_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-11-06T06:10:00Z'),
+        (1, '2023-11-08T05:00:00Z')
+    ) AS t(k, ts)
+)
+TO 'test_files/scratch/joins/shj_dst_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_dst_lhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_dst_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_dst_rhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_dst_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_dst_lhs l
+JOIN shj_dst_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 day' <= r.ts;
+----
+2023-11-05T01:10:00-05:00 2023-11-06T01:10:00-05:00
+2023-11-05T01:10:00-05:00 2023-11-08T00:00:00-05:00
+2023-11-05T01:30:00-04:00 2023-11-08T00:00:00-05:00
+
+statement ok
+DROP TABLE shj_dst_lhs;
+
+statement ok
+DROP TABLE shj_dst_rhs;
+
+# The implicit cast to New York time moves 02:30 to 03:30 EDT, past 03:10.
+# The first left batch must not prune the right row at 03:10 (#28642).
+statement ok
+COPY (VALUES (1, '2023-03-12T02:30:00'), (1, '2023-03-12T03:10:00'))
+TO 'test_files/scratch/joins/shj_cast_dst_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+COPY (VALUES (1, '2023-03-12T07:10:00Z'), (1, '2023-03-12T08:00:00Z'))
+TO 'test_files/scratch/joins/shj_cast_dst_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_cast_dst_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_cast_dst_lhs.csv'
+OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_cast_dst_rhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_cast_dst_rhs.csv'
+OPTIONS ('format.has_header' 'false');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_cast_dst_lhs l JOIN shj_cast_dst_rhs r
+  ON l.k = r.k AND l.ts <= r.ts;
+----
+2023-03-12T02:30:00 2023-03-12T04:00:00-04:00
+2023-03-12T03:10:00 2023-03-12T03:10:00-04:00
+2023-03-12T03:10:00 2023-03-12T04:00:00-04:00
+
+statement ok
+DROP TABLE shj_cast_dst_lhs;
+
+statement ok
+DROP TABLE shj_cast_dst_rhs;
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# `time + interval` wraps at midnight (23:30 + 1 hour = 00:30), so a streaming
+# join must not derive bounds from it.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, TIME '22:30:00'), (1, TIME '23:30:00')) AS t(k, t)
+    ORDER BY t
+)
+TO 'test_files/scratch/joins/shj_time_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, TIME '23:00:00'), (1, TIME '23:59:00')) AS t(k, t)
+    ORDER BY t
+)
+TO 'test_files/scratch/joins/shj_time_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_time_lhs (k INT, t TIME)
+STORED AS CSV
+WITH ORDER (t ASC)
+LOCATION 'test_files/scratch/joins/shj_time_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_time_rhs (k INT, t TIME)
+STORED AS CSV
+WITH ORDER (t ASC)
+LOCATION 'test_files/scratch/joins/shj_time_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query DD rowsort
+SELECT l.t, r.t
+FROM shj_time_lhs l
+JOIN shj_time_rhs r
+  ON l.k = r.k
+ AND l.t + INTERVAL '1 hour' <= r.t;
+----
+22:30:00 23:59:00
+23:30:00 23:00:00
+23:30:00 23:59:00
+
+statement ok
+DROP TABLE shj_time_lhs;
+
+# Casting to TIME drops the date, so 01:00 the next day still matches 23:00 (#28642).
+statement ok
+COPY (VALUES (1, '2023-01-30T23:30:00'), (1, '2023-01-31T01:00:00'))
+TO 'test_files/scratch/joins/shj_cast_time_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_cast_time_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/joins/shj_cast_time_lhs.csv'
+OPTIONS ('format.has_header' 'false');
+
+query PD rowsort
+SELECT l.ts, r.t
+FROM shj_cast_time_lhs l JOIN shj_time_rhs r
+  ON l.k = r.k AND CAST(l.ts AS TIME) <= r.t;
+----
+2023-01-30T23:30:00 23:59:00
+2023-01-31T01:00:00 23:00:00
+2023-01-31T01:00:00 23:59:00
+
+statement ok
+DROP TABLE shj_cast_time_lhs;
+
+statement ok
+DROP TABLE shj_time_rhs;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# The solver also narrows `ts` from the sum. `Feb 28 23:00 - 1 month` is only
+# Jan 28 23:00, but Jan 30 23:00 + 1 month is Feb 28 23:00 too.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-01-31 01:00:00'),
+        (1, TIMESTAMP '2023-01-30 23:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_month_eq_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, TIMESTAMP '2023-01-30 00:00:00'),
+        (1, TIMESTAMP '2023-01-29 00:00:00'),
+        (1, TIMESTAMP '2023-01-28 00:00:00'),
+        (1, TIMESTAMP '2023-01-27 00:00:00')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_month_eq_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_eq_lhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_month_eq_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_month_eq_rhs (k INT, ts TIMESTAMP)
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_month_eq_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_month_eq_lhs l
+LEFT JOIN shj_month_eq_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 month' = TIMESTAMP '2023-02-28 23:00:00'
+ AND l.ts >= r.ts;
+----
+2023-01-30T23:00:00 2023-01-27T00:00:00
+2023-01-30T23:00:00 2023-01-28T00:00:00
+2023-01-30T23:00:00 2023-01-29T00:00:00
+2023-01-30T23:00:00 2023-01-30T00:00:00
+2023-01-31T01:00:00 NULL
+
+statement ok
+DROP TABLE shj_month_eq_lhs;
+
+statement ok
+DROP TABLE shj_month_eq_rhs;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# Subtracting a day and a fractional second from a second-resolution
+# timestamp can put the upper bound one second below a matching row.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-01-02T00:00:10'),
+        (1, '2023-01-02T00:00:05')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_precision_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-01-03T00:00:10'),
+        (1, '2023-01-03T00:00:10'),
+        (1, '2023-01-03T00:00:10'),
+        (1, '2023-01-03T00:00:05'),
+        (1, '2023-01-03T00:00:05'),
+        (1, '2023-01-03T00:00:05')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_precision_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_precision_lhs (k INT, ts TIMESTAMP(0))
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_precision_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_precision_rhs (k INT, ts TIMESTAMP(0))
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_precision_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_precision_lhs l
+JOIN shj_precision_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 day 500 milliseconds' <= r.ts;
+----
+2023-01-02T00:00:05 2023-01-03T00:00:05
+2023-01-02T00:00:05 2023-01-03T00:00:05
+2023-01-02T00:00:05 2023-01-03T00:00:05
+2023-01-02T00:00:05 2023-01-03T00:00:10
+2023-01-02T00:00:05 2023-01-03T00:00:10
+2023-01-02T00:00:05 2023-01-03T00:00:10
+2023-01-02T00:00:10 2023-01-03T00:00:10
+2023-01-02T00:00:10 2023-01-03T00:00:10
+2023-01-02T00:00:10 2023-01-03T00:00:10
+
+statement ok
+DROP TABLE shj_precision_lhs;
+
+statement ok
+DROP TABLE shj_precision_rhs;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# A key column has one distinct value per input row, but a join can drop input
+# rows. COUNT(DISTINCT) must count the join output, not return the input's count.
+statement ok
+COPY (SELECT value AS id, value AS v FROM generate_series(1, 100))
+TO 'test_files/scratch/joins/key_distinct_fact.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT value AS id FROM generate_series(1, 10))
+TO 'test_files/scratch/joins/key_distinct_dim.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_fact (id BIGINT NOT NULL, v BIGINT, PRIMARY KEY (id), UNIQUE (v))
+STORED AS PARQUET LOCATION 'test_files/scratch/joins/key_distinct_fact.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_dim (id BIGINT NOT NULL, PRIMARY KEY (id))
+STORED AS PARQUET LOCATION 'test_files/scratch/joins/key_distinct_dim.parquet';
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_fact f JOIN key_distinct_dim d ON f.v = d.id;
+----
+10 10
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_fact f RIGHT JOIN key_distinct_dim d ON f.v = d.id;
+----
+10 10
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_dim d LEFT JOIN key_distinct_fact f ON f.v = d.id;
+----
+10 10
+
+# The other side of the cross join has no rows
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT f.v)
+FROM key_distinct_fact f CROSS JOIN (SELECT id FROM key_distinct_dim WHERE id % 2 = 7) d;
+----
+0 0
+
+# A known empty side leaves no rows to count, so count(col) needs no execution
+statement ok
+COPY (SELECT value AS id FROM generate_series(1, 10) WHERE value > 10)
+TO 'test_files/scratch/joins/key_distinct_empty.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_empty STORED AS PARQUET
+LOCATION 'test_files/scratch/joins/key_distinct_empty.parquet';
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT count(f.v) FROM key_distinct_fact f CROSS JOIN key_distinct_empty e;
+----
+physical_plan
+01)ProjectionExec: expr=[0 as count(f.v)]
+02)--PlaceholderRowExec
+
+query TT
+EXPLAIN SELECT count(f.v) FROM key_distinct_empty e CROSS JOIN key_distinct_fact f;
+----
+physical_plan
+01)ProjectionExec: expr=[0 as count(f.v)]
+02)--PlaceholderRowExec
+
+statement ok
+reset datafusion.explain.physical_plan_only;
+
+query II
+SELECT count(f.v), sum(f.c)
+FROM (SELECT v, 1 AS c FROM key_distinct_fact) f CROSS JOIN key_distinct_empty e;
+----
+0 NULL
+
+# A constant column has an exact sum, which a join changes by dropping rows (10 of
+# 100 remain) or repeating them (each of the 10 rows matches 2)
+query I
+SELECT sum(f.c) FROM (SELECT v, 1 AS c FROM key_distinct_fact) f JOIN key_distinct_dim d ON f.v = d.id;
+----
+10
+
+query I
+SELECT sum(a.c) FROM (SELECT id % 5 AS g, 1 AS c FROM key_distinct_dim) a
+JOIN (SELECT id % 5 AS g FROM key_distinct_dim) b ON a.g = b.g;
+----
+20
+
+query I
+SELECT sum(a.c) FROM (SELECT id % 5 AS g, 1 AS c FROM key_distinct_dim) a
+LEFT JOIN (SELECT id % 5 AS g FROM key_distinct_dim) b ON a.g = b.g;
+----
+20
+
+# An outer join keeps every key of its preserved side, but a LIMIT above it can
+# drop some. The join is estimated at 100 rows, which fits the LIMIT, but returns
+# 9802: each of the first 99 ids matches 99 rows, so 500 rows hold 6 ids.
+statement ok
+COPY (SELECT value AS id, value AS u, CASE WHEN value < 100 THEN 1 ELSE 100 END AS k FROM generate_series(1, 100))
+TO 'test_files/scratch/joins/key_distinct_skew.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE key_distinct_skew (id BIGINT NOT NULL, u BIGINT, k BIGINT, PRIMARY KEY (id), UNIQUE (u))
+STORED AS PARQUET LOCATION 'test_files/scratch/joins/key_distinct_skew.parquet';
+
+query II
+SELECT count(DISTINCT id), count(DISTINCT u) FROM (
+  SELECT p.id, p.u FROM key_distinct_skew p LEFT JOIN key_distinct_skew r ON p.k = r.k ORDER BY p.id LIMIT 500
+);
+----
+6 6
+
+query II
+SELECT count(DISTINCT id), count(DISTINCT u) FROM (
+  SELECT p.id, p.u FROM key_distinct_skew r RIGHT JOIN key_distinct_skew p ON p.k = r.k ORDER BY p.id LIMIT 500
+);
+----
+6 6
+
+query II
+SELECT count(DISTINCT id), count(DISTINCT u) FROM (
+  SELECT p.id, p.u FROM key_distinct_skew p FULL JOIN key_distinct_skew r ON p.k = r.k ORDER BY p.id LIMIT 500
+);
+----
+6 6
+
+statement ok
+set datafusion.optimizer.prefer_hash_join = false;
+
+query II
+SELECT count(DISTINCT f.id), count(DISTINCT d.id)
+FROM key_distinct_fact f RIGHT JOIN key_distinct_dim d ON f.v = d.id;
+----
+10 10
+
+query II
+SELECT count(DISTINCT id), count(DISTINCT u) FROM (
+  SELECT p.id, p.u FROM key_distinct_skew p LEFT JOIN key_distinct_skew r ON p.k = r.k ORDER BY p.id LIMIT 500
+);
+----
+6 6
+
+query I
+SELECT sum(a.c) FROM (SELECT id % 5 AS g, 1 AS c FROM key_distinct_dim) a
+JOIN (SELECT id % 5 AS g FROM key_distinct_dim) b ON a.g = b.g;
+----
+20
+
+statement ok
+reset datafusion.optimizer.prefer_hash_join;
+
+statement ok
+DROP TABLE key_distinct_fact;
+
+statement ok
+DROP TABLE key_distinct_dim;
+
+statement ok
+DROP TABLE key_distinct_skew;
+
+statement ok
+DROP TABLE key_distinct_empty;

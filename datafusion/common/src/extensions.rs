@@ -5,13 +5,12 @@
 //! A type-keyed map of opaque, `Arc`'d objects.
 //!
 //! Used as the backing store for the various `extensions` fields throughout
-//! DataFusion (e.g. [`SessionConfig`], [`ExtendedStatistics`],
-//! [`PartitionedFile`]) so that independent components can each attach
-//! their own data without conflict, each keyed by its concrete Rust type.
+//! DataFusion (e.g. [`SessionConfig`], [`ExtendedStatistics`]) so that
+//! independent components can each attach their own data without conflict,
+//! each keyed by its concrete Rust type.
 //!
 //! [`SessionConfig`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/config/struct.SessionConfig.html
 //! [`ExtendedStatistics`]: https://docs.rs/datafusion-physical-plan/latest/datafusion_physical_plan/operator_statistics/struct.ExtendedStatistics.html
-//! [`PartitionedFile`]: https://docs.rs/datafusion-datasource/latest/datafusion_datasource/struct.PartitionedFile.html
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -129,8 +128,12 @@ impl Extensions {
 /// Hasher specialized for [`TypeId`] keys. Since `TypeId` is already a
 /// hash produced by the compiler, we don't need to hash it again — we
 /// just store the `u64` it writes and return it unchanged.
+///
+/// Not intended as public API: it is `pub` only so that `datafusion-datasource`
+/// can use it for its own type-keyed map.
+#[doc(hidden)]
 #[derive(Default)]
-struct IdHasher(u64);
+pub struct IdHasher(u64);
 
 impl Hasher for IdHasher {
     fn write(&mut self, _: &[u8]) {

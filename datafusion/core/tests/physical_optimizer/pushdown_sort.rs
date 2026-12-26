@@ -20,7 +20,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, assert_batches_eq};
 use datafusion_physical_expr::expressions;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::pushdown_sort::PushdownSort;
@@ -937,9 +937,120 @@ fn test_sort_pushdown_projection_with_limit() {
     );
 }
 
+#[rstest::rstest]
+#[case::same_type(DataType::Int32, true)]
+#[case::widening(DataType::Int64, true)]
+#[case::lossy(DataType::Float32, false)]
+fn test_sort_pushdown_through_cast_projection(
+    #[case] target: DataType,
+    #[case] can_push_down: bool,
+) -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    // UNION can insert a same-type cast to widen nullability.
+    let cast = Arc::new(expressions::CastExpr::new_with_target_field(
+        expressions::col("b", &schema)?,
+        Arc::new(Field::new("b", target, true)),
+        None,
+    ));
+    let projection = projection_exec(
+        vec![
+            (cast, "x".to_owned()),
+            (expressions::col("a", &schema)?, "a".to_owned()),
+        ],
+        Arc::new(TestScan::new(Arc::clone(&schema), vec![]).with_exact_pushdown(true)),
+    )?;
+
+    // A lossy cast can create ties between distinct b values, so a must break them.
+    let order = [sort_expr_named("x", 0).reverse(), sort_expr_named("a", 1)];
+    let result = projection.try_pushdown_sort(&order)?;
+    if can_push_down {
+        let SortOrderPushdownResult::Exact { inner } = result else {
+            panic!("expected exact sort pushdown through a lossless cast");
+        };
+        let expected = LexOrdering::from([
+            sort_expr("b", &schema).reverse(),
+            sort_expr("a", &schema),
+        ]);
+        assert_eq!(inner.children()[0].output_ordering(), Some(&expected));
+    } else {
+        assert!(matches!(result, SortOrderPushdownResult::Unsupported));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_sort_pushdown_rejects_order_changing_cast() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+    let cast =
+        expressions::cast(expressions::col("b", &schema)?, &schema, DataType::Utf8)?;
+    let projection = projection_exec(
+        vec![(cast, "x".to_owned())],
+        Arc::new(TestScan::new(schema, vec![])),
+    )?;
+
+    // '10' sorts before '9', so `b` is not even an approximate order for `x`.
+    assert!(matches!(
+        projection.try_pushdown_sort(&[sort_expr_named("x", 0)])?,
+        SortOrderPushdownResult::Unsupported
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_sort_pushdown_rejects_cast_inside_sort_expression() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+    let cast =
+        expressions::cast(expressions::col("b", &schema)?, &schema, DataType::Int64)?;
+    let projection = projection_exec(
+        vec![(cast, "x".to_owned())],
+        Arc::new(TestScan::new(schema, vec![])),
+    )?;
+
+    // Dropping the widening cast inside x + 1 can change the arithmetic.
+    let x_plus_one = expressions::binary(
+        expressions::col("x", &projection.schema())?,
+        datafusion_expr::Operator::Plus,
+        expressions::lit(1i64),
+        &projection.schema(),
+    )?;
+    let order = [PhysicalSortExpr::new_default(x_plus_one)];
+    assert!(matches!(
+        projection.try_pushdown_sort(&order)?,
+        SortOrderPushdownResult::Unsupported
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_sort_pushdown_rejects_cast_over_computed_expression() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+    let b_plus_one = expressions::binary(
+        expressions::col("b", &schema)?,
+        datafusion_expr::Operator::Plus,
+        expressions::lit(1i32),
+        &schema,
+    )?;
+    let cast = expressions::cast(b_plus_one, &schema, DataType::Int64)?;
+    let projection = projection_exec(
+        vec![(cast, "x".to_owned())],
+        Arc::new(TestScan::new(schema, vec![])),
+    )?;
+
+    // Evaluating a volatile expression in both the scan and the projection
+    // could sort by different values than the projection returns.
+    assert!(matches!(
+        projection.try_pushdown_sort(&[sort_expr_named("x", 0)])?,
+        SortOrderPushdownResult::Unsupported
+    ));
+    Ok(())
+}
+
 #[test]
 fn test_sort_pushdown_through_projection() {
-    // Sort pushes through both projection and coalesce batches
+    // Sort pushes through projection
     let schema = schema();
 
     // Source has [a ASC] ordering

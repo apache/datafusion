@@ -2042,6 +2042,24 @@ SELECT approx_distinct(arrow_cast(i, 'RunEndEncoded("run_ends": non-null Int32, 
 statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type RunEndEncoded
 SELECT g, approx_distinct(arrow_cast(i, 'RunEndEncoded("run_ends": non-null Int32, "values": Float64)')) FROM approx_distinct_group_test GROUP BY g;
 
+# Floats inside a container are rejected, as bare floats
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(Float64\) is not implemented
+SELECT approx_distinct(l) FROM (VALUES ([1.5]), ([2.5])) t(l);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Struct\("a": Float64\) is not implemented
+SELECT approx_distinct(s) FROM (VALUES (named_struct('a', 1.5)), (named_struct('a', 2.5))) t(s);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type Map\("entries": non-null Struct\("key": non-null Utf8, "value": Float64\), unsorted\) is not implemented
+SELECT approx_distinct(m) FROM (VALUES (map(['k'], [1.5])), (map(['k'], [2.5]))) t(m);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(List\(Float64\)\) is not implemented
+SELECT approx_distinct(l) FROM (VALUES ([[1.5]]), ([[2.5]])) t(l);
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(Float64\) is not implemented
+SELECT g, approx_distinct(l) FROM (VALUES (1, [1.5]), (1, [2.5]), (2, [1.5])) t(g, l) GROUP BY g;
+
+statement error DataFusion error: This feature is not implemented: Support for 'approx_distinct' for data type List\(Float64\) is not implemented
+SELECT g, approx_distinct(l) FROM (VALUES (1, [1.5])) t(g, l) WHERE false GROUP BY g;
 
 # List
 statement ok
@@ -2244,6 +2262,20 @@ SELECT approx_distinct(s) FROM approx_distinct_struct_test;
 
 statement ok
 DROP TABLE approx_distinct_struct_test;
+
+# Structs that hold the same strings in different fields are different values.
+# Structs that hash the same count once, so this fails if the hash of a struct
+# ignores which field holds which string. The bounds are 5% around the exact count.
+query B
+SELECT approx_distinct(named_struct('a', a, 'b', b, 'c', c)) BETWEEN 950 AND 1050
+FROM (
+  SELECT arrow_cast('v' || (value % 10), 'Utf8') AS a,
+         arrow_cast('v' || (value / 10 % 10), 'Utf8') AS b,
+         arrow_cast('v' || (value / 100 % 10), 'Utf8') AS c
+  FROM generate_series(0, 999)
+);
+----
+true
 
 # Union
 # `approx_distinct_union_test` (g INT, u UNION<i: Int32, s: Utf8>) is registered
@@ -11266,3 +11298,131 @@ b 3.000000 1 1
 
 statement ok
 DROP TABLE s_decimal_distinct;
+
+# Start nth_value with a swapped join below the aggregate test.
+# See https://github.com/apache/datafusion/issues/27458
+query I
+COPY (SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(ts, x))
+TO 'test_files/scratch/aggregate/nth_r.parquet'
+STORED AS PARQUET;
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (4), (3), (2), (1), (0)) AS t(k))
+TO 'test_files/scratch/aggregate/nth_l.parquet'
+STORED AS PARQUET;
+----
+5
+
+statement ok
+CREATE EXTERNAL TABLE r (ts INT, x VARCHAR)
+STORED AS PARQUET
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/aggregate/nth_r.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE l (k INT)
+STORED AS PARQUET
+WITH ORDER (k DESC)
+LOCATION 'test_files/scratch/aggregate/nth_l.parquet';
+
+# Query 1: planned with r as the probe side (ts ASC). JoinSelection then swaps
+# r to the build side, so the join output follows l's k DESC, i.e. ts DESC.
+query T
+SELECT nth_value(r.x, 2 ORDER BY r.ts) FROM l JOIN r ON l.k = r.ts;
+----
+b
+
+# Query 2: same physical plan, but r is already the build side when planned.
+query T
+SELECT nth_value(r.x, 2 ORDER BY r.ts) FROM r JOIN l ON l.k = r.ts;
+----
+b
+
+# first_value and last_value merge by comparing orderings, so the Final keeps
+# its names when the Partial reverses them into each other.
+query TT
+EXPLAIN SELECT first_value(r.x ORDER BY r.ts), last_value(r.x ORDER BY r.ts) FROM l JOIN r ON l.k = r.ts;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[first_value(r.x) ORDER BY [r.ts ASC NULLS LAST], last_value(r.x) ORDER BY [r.ts ASC NULLS LAST]]]
+02)--Projection: r.ts, r.x
+03)----Inner Join: l.k = r.ts
+04)------TableScan: l projection=[k]
+05)------TableScan: r projection=[ts, x]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[first_value(r.x) ORDER BY [r.ts ASC NULLS LAST], last_value(r.x) ORDER BY [r.ts ASC NULLS LAST]]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[last_value(r.x) ORDER BY [r.ts DESC NULLS FIRST], first_value(r.x) ORDER BY [r.ts DESC NULLS FIRST]]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ts@0, k@0)], projection=[ts@0, x@1]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate/nth_r.parquet]]}, projection=[ts, x], output_ordering=[ts@0 ASC NULLS LAST], file_type=parquet
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate/nth_l.parquet]]}, projection=[k], output_ordering=[k@0 DESC], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+statement ok
+DROP TABLE r;
+
+statement ok
+DROP TABLE l;
+
+# End nth_value with a swapped join below the aggregate test.
+
+# The Final must not take the Partial's pre-ordered last_value.
+statement ok
+set datafusion.execution.batch_size = 8;
+
+statement ok
+set datafusion.execution.target_partitions = 16;
+
+query I
+COPY (SELECT value::int AS ts, CAST(value AS VARCHAR) AS x FROM generate_series(1, 2000) ORDER BY value)
+TO 'test_files/scratch/aggregate/lv_r.parquet'
+STORED AS PARQUET;
+----
+2000
+
+query I
+COPY (SELECT value::int AS k FROM generate_series(0, 500) ORDER BY value DESC)
+TO 'test_files/scratch/aggregate/lv_l.parquet'
+STORED AS PARQUET;
+----
+501
+
+statement ok
+CREATE EXTERNAL TABLE lv_r (ts INT, x VARCHAR)
+STORED AS PARQUET
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/aggregate/lv_r.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE lv_l (k INT)
+STORED AS PARQUET
+WITH ORDER (k DESC)
+LOCATION 'test_files/scratch/aggregate/lv_l.parquet';
+
+query TT
+SELECT first_value(lv_r.x ORDER BY lv_r.ts), last_value(lv_r.x ORDER BY lv_r.ts)
+FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
+----
+1 500
+
+# The 10th row is in another partition than the first, so a reversed nth_value
+# must keep each value paired with its ORDER BY key in the partial state.
+query TT
+SELECT nth_value(lv_r.x, 10 ORDER BY lv_r.ts), nth_value(lv_r.x, 10 ORDER BY lv_r.ts DESC)
+FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
+----
+10 491
+
+statement ok
+DROP TABLE lv_r;
+
+statement ok
+DROP TABLE lv_l;
+
+statement ok
+reset datafusion.execution.batch_size;
+
+statement ok
+set datafusion.execution.target_partitions = 4;

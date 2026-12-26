@@ -91,6 +91,67 @@ ORDER BY l.id;
 6 2024-01-01T09:00:03 NULL NULL
 7 NULL NULL NULL
 
+query I?
+SELECT l.id, r.ts
+FROM (VALUES (1, [1]), (2, [3])) l(id, ts)
+ASOF JOIN (VALUES ([2]), ([NULL, 1])) r(ts)
+MATCH_CONDITION (l.ts < r.ts)
+ORDER BY l.id;
+----
+1 [2]
+2 NULL
+
+query I?
+SELECT l.id, r.ts
+FROM (VALUES (1, [1]), (2, [2])) l(id, ts)
+ASOF JOIN (VALUES ([2]), ([NULL, 1])) r(ts)
+MATCH_CONDITION (l.ts <= r.ts)
+ORDER BY l.id;
+----
+1 [2]
+2 [2]
+
+# Keep each left input in two batches of two rows.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+# The second left batch spans groups A and B, but only A has a match.
+query TII
+SELECT l.k, l.ts, r.ts
+FROM (VALUES ('A', 1), ('A', 2), ('A', 3), ('B', 3)) l(k, ts)
+ASOF JOIN (VALUES ('A', 0), ('C', 1)) r(k, ts)
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.k = r.k
+ORDER BY l.k, l.ts;
+----
+A 1 0
+A 2 0
+A 3 0
+B 3 NULL
+
+# The second left batch starts with a NULL match key.
+query TII
+SELECT l.k, l.ts, r.ts
+FROM (VALUES ('A', 1), ('A', 2), ('B', NULL), ('B', 5)) l(k, ts)
+ASOF JOIN (VALUES ('B', 6), ('B', 7)) r(k, ts)
+MATCH_CONDITION (l.ts <= r.ts)
+ON l.k = r.k
+ORDER BY l.k, l.ts NULLS FIRST;
+----
+A 1 NULL
+A 2 NULL
+B NULL NULL
+B 5 6
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
 # USING exposes one unqualified equality key.
 query TIPT
 SELECT grp, l.id, r.ts, r.val

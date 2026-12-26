@@ -182,7 +182,7 @@ impl CliSession {
             Some(file) => file,
             None => {
                 let mut files = Vec::new();
-                let home = dirs::home_dir();
+                let home = std::env::home_dir();
                 if let Some(p) = home {
                     let home_rc = p.join(".datafusionrc");
                     if home_rc.exists() {

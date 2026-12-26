@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
 use crate::Partitioning;
+use crate::byte_view::merge_view_buffers;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::ReservedMap;
@@ -23,7 +24,8 @@ use crate::joins::hash_join::partitioned_hash_eval::{
 use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
 use crate::repartition::RangeExpr;
-use arrow::array::{ArrayRef, AsArray};
+use crate::spill::gc_array;
+use arrow::array::{Array, ArrayRef, AsArray, StructArray};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::{ConfigOptions, OptimizerOptions};
@@ -125,6 +127,14 @@ fn create_membership_predicate(
     match pushdown {
         // Use InList expression for small build sides
         PushdownStrategy::InList(in_list_array) => {
+            // Every entry below is a one-row slice that keeps the list's data
+            // buffers, and file pruning concatenates the entries again for each
+            // file. Compact only here, after the partitions' lists are merged:
+            // until then they can share one dictionary, and separate copies of
+            // it can overflow its key type when concatenated.
+            let (in_list_array, _) = gc_array(&in_list_array, true)?;
+            let in_list_array = coalesce_multi_buffer_views(&in_list_array)?;
+
             // Build the expression to compare against
             let expr = if on_right.len() == 1 {
                 // Single column: col IN (val1, val2, ...)
@@ -172,6 +182,52 @@ fn create_membership_predicate(
         }
         // Empty partition - should not create a filter for this
         PushdownStrategy::Empty => Ok(None),
+    }
+}
+
+/// Ensures every view column inside an `IN` list array holds at most one data
+/// buffer, coalescing multi-buffer shared-byte views that `gc_array` intentionally
+/// leaves unmerged for spilling.
+fn coalesce_multi_buffer_views(array: &ArrayRef) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Utf8View => Ok(match merge_view_buffers(array.as_string_view()) {
+            Some(merged) => Arc::new(merged) as ArrayRef,
+            None => Arc::clone(array),
+        }),
+        DataType::BinaryView => Ok(match merge_view_buffers(array.as_binary_view()) {
+            Some(merged) => Arc::new(merged) as ArrayRef,
+            None => Arc::clone(array),
+        }),
+        DataType::Dictionary(_, _) => {
+            let dictionary = array.as_any_dictionary();
+            let values = coalesce_multi_buffer_views(dictionary.values())?;
+            if Arc::ptr_eq(&values, dictionary.values()) {
+                return Ok(Arc::clone(array));
+            }
+            // `gc_array(&in_list_array, true)` already pruned unused dictionary
+            // values above, so `values.len() <= dictionary.len()`.
+            #[expect(clippy::disallowed_methods)]
+            Ok(dictionary.with_values(values))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            let mut mutated = false;
+            let mut columns = Vec::with_capacity(struct_array.num_columns());
+            for col in struct_array.columns() {
+                let coalesced = coalesce_multi_buffer_views(col)?;
+                mutated |= !Arc::ptr_eq(&coalesced, col);
+                columns.push(coalesced);
+            }
+            if !mutated {
+                return Ok(Arc::clone(array));
+            }
+            Ok(Arc::new(StructArray::try_new(
+                struct_array.fields().clone(),
+                columns,
+                struct_array.nulls().cloned(),
+            )?))
+        }
+        _ => Ok(Arc::clone(array)),
     }
 }
 
@@ -1929,6 +1985,341 @@ mod tests {
                 (0..value_keys).collect::<Vec<_>>(),
                 "escape must target every NOT IN value key and nothing else"
             );
+        }
+    }
+
+    #[test]
+    fn partitioned_multi_column_utf8view_inlist_compacts_merged_buffers() {
+        use arrow::array::StructArray;
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]));
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let acc = SharedBuildAccumulator {
+            inner: Mutex::new(AccumulatorState {
+                data: AccumulatedBuildData::Partitioned {
+                    partitions: vec![PartitionStatus::Pending; 2],
+                    completed_partitions: 0,
+                },
+                completion: CompletionState::Pending,
+            }),
+            completion_notify: Notify::new(),
+            dynamic_filter: test_dynamic_filter(&on_right),
+            on_right,
+            repartition_random_state: SeededRandomState::with_seed(1),
+            probe_schema,
+            probe_range_partitioning: None,
+            null_equality: NullEquality::NullEqualsNull,
+            not_in: None,
+            in_list_max_size: 128 * 1024,
+            in_list_max_values: 150,
+        };
+
+        let make_part = |s: &str, h: i32| -> PushdownStrategy {
+            let str_arr = Arc::new(arrow::array::StringArray::from(vec![s])) as ArrayRef;
+            let view_arr = arrow::compute::cast(&str_arr, &DataType::Utf8View).unwrap();
+            let int_arr = Arc::new(Int32Array::from(vec![h])) as ArrayRef;
+            let pairs: Vec<(FieldRef, ArrayRef)> =
+                fields.iter().cloned().zip([view_arr, int_arr]).collect();
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs)))
+        };
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(make_part("partition-zero-long-key", 1), no_bounds()),
+            reported(make_part("partition-one-long-key!", 2), no_bounds()),
+        ]))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected combined InListExpr");
+        for entry in in_list_expr.list() {
+            let lit = entry
+                .downcast_ref::<Literal>()
+                .expect("expected Literal entry in InListExpr");
+            let ScalarValue::Struct(struct_arr) = lit.value() else {
+                panic!("expected ScalarValue::Struct entry, got {:?}", lit.value());
+            };
+            let view_col = struct_arr.column(0).as_string_view();
+            assert_eq!(
+                view_col.data_buffers().len(),
+                1,
+                "each Struct entry must not retain uncompacted per-partition buffers"
+            );
+        }
+    }
+
+    fn concat_cast_utf8_views(batches: &[Vec<&str>]) -> ArrayRef {
+        let arrays: Vec<ArrayRef> = batches
+            .iter()
+            .map(|batch| {
+                let s =
+                    Arc::new(arrow::array::StringArray::from(batch.clone())) as ArrayRef;
+                arrow::compute::cast(&s, &DataType::Utf8View).unwrap()
+            })
+            .collect();
+        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        concat(&refs).unwrap()
+    }
+
+    #[test]
+    fn single_struct_utf8view_key_compacts_to_one_buffer_per_entry() {
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let struct_type = DataType::Struct(fields.clone());
+        let schema = Schema::new(vec![Field::new("s", struct_type, true)]);
+        let on_right: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("s", 0))];
+
+        let owned: Vec<Vec<String>> = (0..5)
+            .map(|i| vec![format!("single-struct-key-{i:04}")])
+            .collect();
+        let slices: Vec<Vec<&str>> = owned
+            .iter()
+            .map(|v| v.iter().map(String::as_str).collect())
+            .collect();
+        let view_arr = concat_cast_utf8_views(&slices);
+        assert_eq!(view_arr.as_string_view().data_buffers().len(), 5);
+        let int_arr = Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef;
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([view_arr, int_arr]).collect();
+        let struct_arr = Arc::new(StructArray::from(pairs)) as ArrayRef;
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(struct_arr),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected InListExpr for single Struct key");
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().expect("expected Literal");
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            assert!(
+                s.column(0).as_string_view().data_buffers().len() <= 1,
+                "expected at most 1 data buffer per single-Struct entry"
+            );
+        }
+    }
+
+    #[test]
+    fn repeating_long_utf8view_across_batches_coalesces_to_one_buffer() {
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+
+        // Each batch repeats one >12-byte string many times so `total_buffer_bytes_used`
+        // exceeds `kept_size`; concatenating two batches yields 2 shared-byte buffers.
+        let b1_single = concat_cast_utf8_views(&[vec!["repeated-long-key-batch-zero"]]);
+        let b1 = arrow::compute::take(&b1_single, &Int32Array::from(vec![0; 10]), None)
+            .unwrap();
+        let b2_single = concat_cast_utf8_views(&[vec!["repeated-long-key-batch-one!"]]);
+        let b2 = arrow::compute::take(&b2_single, &Int32Array::from(vec![0; 10]), None)
+            .unwrap();
+        let combined_view = concat(&[b1.as_ref(), b2.as_ref()]).unwrap();
+        assert_eq!(combined_view.as_string_view().data_buffers().len(), 2);
+
+        let int_arr = Arc::new(Int32Array::from_iter_values(0..20)) as ArrayRef;
+        let pairs: Vec<(FieldRef, ArrayRef)> = fields
+            .iter()
+            .cloned()
+            .zip([combined_view, int_arr])
+            .collect();
+        let struct_arr = Arc::new(StructArray::from(pairs)) as ArrayRef;
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(struct_arr),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected InListExpr");
+        assert_eq!(in_list_expr.list().len(), 20);
+        for (i, entry) in in_list_expr.list().iter().enumerate() {
+            let lit = entry.downcast_ref::<Literal>().expect("expected Literal");
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            let view_col = s.column(0).as_string_view();
+            assert_eq!(view_col.data_buffers().len(), 1);
+            let expected = if i < 10 {
+                "repeated-long-key-batch-zero"
+            } else {
+                "repeated-long-key-batch-one!"
+            };
+            assert_eq!(view_col.value(0), expected);
+        }
+    }
+
+    #[test]
+    fn shared_byte_binary_view_and_dictionary_values_coalesce_to_one_buffer() {
+        use arrow::array::{DictionaryArray, Int32Array as Keys};
+        use arrow::datatypes::{FieldRef, Int32Type};
+
+        // Two batches that each repeat one long key share bytes, so `gc_array`
+        // keeps both buffers and only the merge leaves one.
+        let repeated = |s: &str| {
+            let one = concat_cast_utf8_views(&[vec![s]]);
+            arrow::compute::take(&one, &Int32Array::from(vec![0; 10]), None).unwrap()
+        };
+        let a = repeated("repeated-long-key-batch-zero");
+        let b = repeated("repeated-long-key-batch-one!");
+        let views = concat(&[a.as_ref(), b.as_ref()]).unwrap();
+        let binary = arrow::compute::cast(&views, &DataType::BinaryView).unwrap();
+        let dictionary = Arc::new(DictionaryArray::<Int32Type>::new(
+            Keys::from_iter_values(0..20),
+            Arc::clone(&views),
+        )) as ArrayRef;
+
+        let types = [binary.data_type().clone(), dictionary.data_type().clone()];
+        let fields = build_struct_fields(&types).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("b", types[0].clone(), true),
+            Field::new("d", types[1].clone(), true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("b", 0)), Arc::new(Column::new("d", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([binary, dictionary]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            assert_eq!(s.column(0).as_binary_view().data_buffers().len(), 1);
+            let values = s.column(1).as_any_dictionary().values();
+            assert_eq!(values.as_string_view().data_buffers().len(), 1);
+        }
+    }
+
+    #[test]
+    fn sliced_utf8view_inlist_entries_drop_unreferenced_bytes() {
+        use arrow::datatypes::FieldRef;
+
+        // Two rows of a 1000-row array, as a filtered build side holds: no
+        // entry may keep the 36 KB data buffer they were sliced from.
+        let owned: Vec<String> = (0..1000)
+            .map(|i| format!("long-unreferenced-build-key-{i:08}"))
+            .collect();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let views = concat_cast_utf8_views(&[keys]).slice(10, 2);
+        let ints = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([views, ints]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            let bytes: usize = s
+                .column(0)
+                .as_string_view()
+                .data_buffers()
+                .iter()
+                .map(|b| b.len())
+                .sum();
+            assert!(bytes < 1024, "entry keeps {bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn null_build_key_with_shared_bytes_keeps_valid_views() {
+        use arrow::datatypes::FieldRef;
+
+        // `take` with a null index copies a real view into the null slot, and
+        // `concat` points the second batch's null slot at buffer 1. After the
+        // merge only buffer 0 exists, so that view must not survive.
+        let repeated = |s: &str| {
+            let one = concat_cast_utf8_views(&[vec![s]]);
+            let mut indices = vec![Some(0); 10];
+            indices.push(None);
+            arrow::compute::take(&one, &Int32Array::from(indices), None).unwrap()
+        };
+        let a = repeated("repeated-long-key-batch-zero");
+        let b = repeated("repeated-long-key-batch-one!");
+        let views = concat(&[a.as_ref(), b.as_ref()]).unwrap();
+        assert_eq!(views.as_string_view().data_buffers().len(), 2);
+        assert_eq!(views.null_count(), 2);
+        let ints = Arc::new(Int32Array::from_iter_values(0..22)) as ArrayRef;
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([views, ints]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            s.to_data().validate_full().unwrap();
         }
     }
 
