@@ -426,6 +426,20 @@ impl AggregateUDFImpl for Sum {
             .column_statistics
             .get(col_expr.index())?;
 
+        // SUM is NULL when there is no non-null value to add, but `sum_value` can
+        // be 0 in that case: a constant column has a sum of `value * num_rows`.
+        let has_values = match (statistics_args.statistics.num_rows, col_stats.null_count)
+        {
+            (Precision::Exact(0), _) => Some(false),
+            (Precision::Exact(num_rows), Precision::Exact(null_count)) => {
+                Some(num_rows != null_count)
+            }
+            _ => None,
+        };
+        if has_values == Some(false) {
+            return ScalarValue::try_from(statistics_args.return_type).ok();
+        }
+
         // Replacing SUM with a literal is only valid for exact statistics.
         // `cast_to_sum_type` also widens small integer stats to the SQL SUM
         // return type, e.g. Int32 statistics become an Int64 SUM value.
@@ -433,6 +447,12 @@ impl AggregateUDFImpl for Sum {
             return None;
         };
         if val.is_null() {
+            return None;
+        }
+        // A non-zero sum implies a non-null value, but a sum of 0 does not.
+        if has_values.is_none()
+            && ScalarValue::new_zero(&val.data_type()).is_ok_and(|zero| zero == val)
+        {
             return None;
         }
 
@@ -861,5 +881,52 @@ mod tests {
             Sum::new().value_from_stats(&statistics_args),
             Some(ScalarValue::Decimal128(Some(12345), 15, 2))
         );
+    }
+
+    /// A sum of 0 is only the SUM result if the column has a non-null value. Table
+    /// providers can report a sum of 0 for a column that only has nulls.
+    #[test]
+    fn sum_value_from_stats_zero_sum_needs_non_null_values() {
+        let null = Some(ScalarValue::Int64(None));
+        let zero = Some(ScalarValue::Int64(Some(0)));
+        let return_type = DataType::Int64;
+        let exprs: Vec<Arc<dyn datafusion_physical_expr::PhysicalExpr>> =
+            vec![Arc::new(Column::new("a", 0))];
+
+        for (num_rows, null_count, expected) in [
+            // No rows
+            (Precision::Exact(0), Precision::Absent, null.clone()),
+            // Only nulls
+            (Precision::Exact(3), Precision::Exact(3), null),
+            // Some non-null values
+            (Precision::Exact(3), Precision::Exact(2), zero),
+            // Unknown whether there are non-null values
+            (Precision::Exact(3), Precision::Absent, None),
+            (Precision::Exact(3), Precision::Inexact(0), None),
+            (Precision::Inexact(3), Precision::Exact(0), None),
+            (Precision::Absent, Precision::Absent, None),
+        ] {
+            let statistics = datafusion_common::Statistics {
+                num_rows,
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![datafusion_common::ColumnStatistics {
+                    null_count,
+                    sum_value: Precision::Exact(ScalarValue::Int64(Some(0))),
+                    ..Default::default()
+                }],
+            };
+            let statistics_args = StatisticsArgs {
+                statistics: &statistics,
+                return_type: &return_type,
+                is_distinct: false,
+                exprs: &exprs,
+            };
+
+            assert_eq!(
+                Sum::new().value_from_stats(&statistics_args),
+                expected,
+                "num_rows={num_rows:?}, null_count={null_count:?}"
+            );
+        }
     }
 }
