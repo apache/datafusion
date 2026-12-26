@@ -4284,6 +4284,49 @@ mod tests {
     }
 
     #[test]
+    fn sort_pushdown_reverse_keeps_listing_order_for_ties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let source = Arc::new(InexactSortPushdownSource::new(TableSchema::from(schema)));
+        let sort_expr =
+            PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))).nulls_last();
+        // Files 00 through 46 tie on NULL for DESC NULLS FIRST. Use enough
+        // files to expose the reordering of ties by an unstable sort.
+        let files = (0..48)
+            .map(|i| {
+                let mut file =
+                    make_file_with_stats(&format!("{i:02}"), i * 10, i * 10 + 9);
+                if i < 47 {
+                    let stats = Arc::make_mut(file.statistics.as_mut().unwrap());
+                    stats.column_statistics[0].null_count = Precision::Exact(1);
+                }
+                file
+            })
+            .collect();
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file_group(FileGroup::new(files))
+                .with_output_ordering(vec![LexOrdering::from([sort_expr.clone()])])
+                .build();
+
+        let result = config.try_pushdown_sort(&[sort_expr.reverse()])?;
+        let SortOrderPushdownResult::Inexact { inner } = result else {
+            panic!("Expected Inexact for reverse scan, got {result:?}");
+        };
+        let scan = inner.downcast_ref::<FileScanConfig>().unwrap();
+        let names = scan.file_groups[0]
+            .iter()
+            .map(|file| file.object_meta.location.as_ref())
+            .collect::<Vec<_>>();
+        let expected = (0..47)
+            .rev()
+            .chain([47])
+            .map(|i| format!("{i:02}"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
+        Ok(())
+    }
+
+    #[test]
     fn sort_pushdown_reverse_with_multiple_keys() -> Result<()> {
         let tenant = PhysicalSortExpr::new_default(Arc::new(Column::new("tenant", 0)))
             .nulls_last();
