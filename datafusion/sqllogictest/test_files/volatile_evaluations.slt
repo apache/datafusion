@@ -119,6 +119,19 @@ SELECT evaluations();
 ----
 10
 
+# The same for an ON filter. An inner join moves its ON filter above the join,
+# so only an outer join keeps it in the ON clause.
+
+query I
+SELECT count(y.a) FROM t x LEFT JOIN t y ON x.a = y.a AND counted_volatile(x.a) > 5;
+----
+5
+
+query I
+SELECT evaluations();
+----
+10
+
 # HAVING on a volatile group key.
 
 query I

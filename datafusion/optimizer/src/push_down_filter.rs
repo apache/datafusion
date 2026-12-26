@@ -790,11 +790,6 @@ fn infer_join_predicates_impl<
 ) -> Result<()> {
     let mut join_cols_to_replace = HashMap::new();
     for predicate in input_predicates {
-        // The inferred predicate is added next to the original one, so a
-        // volatile predicate would run twice per joined row.
-        if predicate.is_volatile() {
-            continue;
-        }
         join_cols_to_replace.clear();
 
         for &col in &predicate.column_refs() {
@@ -809,7 +804,9 @@ fn infer_join_predicates_impl<
                 }
             }
         }
-        if join_cols_to_replace.is_empty() {
+        // Inference adds a copy of the predicate for the other input and keeps the
+        // original, so a volatile predicate would run on both inputs
+        if join_cols_to_replace.is_empty() || predicate.is_volatile() {
             continue;
         }
 
