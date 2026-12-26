@@ -19,6 +19,7 @@ use super::{
     DisplayAs, ExecutionPlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use crate::coalesce::LimitedBatchCoalescer;
+use crate::coop::make_cooperative;
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
@@ -1962,7 +1963,7 @@ impl ExecutionPlan for RepartitionExec {
         })
         .try_flatten();
         let stream = RecordBatchStreamAdapter::new(schema, stream);
-        Ok(Box::pin(stream))
+        Ok(make_cooperative(Box::pin(stream)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
