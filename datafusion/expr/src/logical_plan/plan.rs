@@ -514,8 +514,8 @@ impl LogicalPlan {
 
     /// Returns all inputs / children of this `LogicalPlan` node.
     ///
-    /// Returns only direct inputs. For [`Subquery`] plans embedded in
-    /// expressions, see [`Self::apply_subqueries`].
+    /// Note returns only direct inputs. To access subquery blocks in
+    /// expressions see [`Self::apply_subqueries`].
     pub fn inputs(&self) -> Vec<&LogicalPlan> {
         match self {
             LogicalPlan::Projection(Projection { input, .. }) => vec![input],
@@ -2817,13 +2817,17 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
     Ok(Arc::new(schema))
 }
 
-/// Gives a relation a name and uses it to qualify the output columns.
+/// Gives a relation a name used to qualify output columns.
 ///
-/// Despite its name, `SubqueryAlias` can wrap any relation.
+/// Note that despite its name, `SubqueryAlias` can wrap **any** relation.
 ///
-/// For example, in the clause `FROM orders AS o`, `SubqueryAlias` wraps the
-/// scan of `orders` so the query can refer to `o.id`. No nested query is
-/// involved. See [`Subquery`] for nested queries.
+/// For example, in the clause
+/// ```sql
+/// FROM orders AS o
+/// ```
+///
+/// The `SubqueryAlias` wraps the scan of `orders` so the query can refer to
+/// `o.id`. No nested query is involved. See [`Subquery`] for nested queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
@@ -5034,18 +5038,17 @@ impl PartialOrd for Join {
     }
 }
 
-/// A query nested inside another query, together with its outer references.
+/// A nested query block, together with its outer references.
 ///
-/// [`Self::subquery`] holds an inner [`LogicalPlan`]. The enclosing query
-/// can use it in an expression or as a relation.
+/// [`Self::subquery`] holds an inner [`LogicalPlan`] that the enclosing query
+/// can use as an expression or relation.
 ///
 /// See the [Subqueries in logical plans] section of the library user guide for
 /// an introduction including example SQL and plans.
 ///
 /// # Subqueries in expressions
 ///
-/// Subqueries appear in different [`Expr`] variants depending on where they
-/// appear in the query:
+/// Subqueries can appear in several different [`Expr`] variants:
 ///
 /// | SQL example                             | Expression               |
 /// | --------------------------------------- | ------------------------ |
@@ -5057,7 +5060,8 @@ impl PartialOrd for Join {
 /// # Subqueries as relations
 ///
 /// Subqueries can also be used as relations in the `FROM` clause. For example,
-/// `SELECT id FROM orders` is used as a relation in both of these queries:
+/// `SELECT id FROM orders` is used as a relation (similarly to a table) in both
+/// of the following queries:
 ///
 /// ```sql
 /// SELECT * FROM (SELECT id FROM orders) o
@@ -5072,32 +5076,32 @@ impl PartialOrd for Join {
 ///
 /// # Correlated subqueries
 ///
-/// It is also possible for a subquery to reference columns from relations in
-/// the **outer query** block. Such a subquery is called *correlated*.
-/// Semantically correlated subqueries must be evaluated once for each row of
-/// the outer query, though DataFusion and many other engines rewrite them into
-/// joins or other forms that can be evaluated more efficiently.
+/// It is possible for a subquery to reference columns from relations in the
+/// **outer query** block. Such a subquery is called a *correlated subquery*.
+/// Semantically, correlated subqueries are evaluated once for each row of the
+/// outer query, though DataFusion and many other engines rewrite them into
+/// joins or other structures that can be evaluated more efficiently.
 ///
-/// For example, the following subquery references `o.id` from the outer query.
+/// For example, the reference `o.id` in the subquery references the
+/// relation `orders o` in the outer query.
 ///
 /// ```sql
 /// SELECT * FROM orders o
 /// WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
 /// ```
 ///
-/// The subquery's filter compares a local column, `i.order_id` (represented as
-/// [`Expr::Column`]), with a column from the outer query, `o.id` (represented
-/// as [`Expr::OuterReferenceColumn`]). The outer filter's [`Expr::Exists`]
-/// stores the inner query in [`Exists::subquery`](crate::expr::Exists::subquery).
+/// In this case, the expression `i.order_id` is a local column (represented as
+/// [`Expr::Column`]) and  `o.id` is an outer column (represented as
+/// [`Expr::OuterReferenceColumn`]). The outer filter's [`Expr::Exists`] stores
+/// the inner query in [`Exists::subquery`](crate::expr::Exists::subquery).
 /// [`Self::outer_ref_columns`] records the reference to `o.id`.
 ///
 /// # Traversing `LogicalPlan`s with subqueries
 ///
-/// Because subqueries can appear in expressions, they are not always reachable
-/// by following [`LogicalPlan::inputs`].  [`LogicalPlan::inputs`] includes
-/// subqueries in the `FROM` clause. However, for subqueries that appear in
-/// expressions such as the previous examples, the inner query is not visited.
-/// Use [`LogicalPlan::apply_with_subqueries`] to visit both kinds recursively.
+/// Because subqueries can appear in expressions, they are not allreachable by
+/// following [`LogicalPlan::inputs`], which only includes subqueries in the
+/// `FROM` clause. To visit all both types of subqueries recursively, see
+/// [`LogicalPlan::apply_with_subqueries`].
 ///
 /// For more on decorrelation, see the
 /// [`decorrelate` module](https://docs.rs/datafusion-optimizer/latest/datafusion_optimizer/decorrelate/index.html).
@@ -5106,7 +5110,8 @@ pub struct Subquery {
     /// The subquery
     pub subquery: Arc<LogicalPlan>,
     /// The outer references used in the subquery.
-    /// An uncorrelated subquery has no outer references.
+    ///
+    /// Note: An uncorrelated subquery has no outer references.
     pub outer_ref_columns: Vec<Expr>,
     /// Span information for subquery projection columns
     pub spans: Spans,
