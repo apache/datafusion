@@ -2819,15 +2819,11 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
 
 /// Gives a relation a name and uses it to qualify the output columns.
 ///
-/// Despite its name, `SubqueryAlias` can wrap any relation. For example, in
-/// `FROM orders AS o`, it wraps the table scan so the query can refer to
-/// `o.id`. No nested query is involved.
+/// Despite its name, `SubqueryAlias` can wrap any relation.
 ///
-/// A [`Subquery`] holds a nested query plan and its outer references.
-/// In the correlated `LATERAL` example on [`Subquery`], the
-/// [`LogicalPlan::Subquery`] node records the reference to `o.id`.
-/// The `SubqueryAlias` above it gives the result the name `s`, so the
-/// outer query can refer to `s.price`.
+/// For example, in the clause `FROM orders AS o`, `SubqueryAlias` wraps the
+/// scan of `orders` so the query can refer to `o.id`. No nested query is
+/// involved. See [`Subquery`] for nested queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
@@ -5077,22 +5073,23 @@ impl PartialOrd for Join {
 /// # Correlated subqueries
 ///
 /// It is also possible for a subquery to reference columns from relations in
-/// the **outer query** block. Such a subquery is called *correlated* .
+/// the **outer query** block. Such a subquery is called *correlated*.
 /// Semantically correlated subqueries must be evaluated once for each row of
 /// the outer query, though DataFusion and many other engines rewrite them into
 /// joins or other forms that can be evaluated more efficiently.
 ///
-/// For example given this query
+/// For example, the following subquery references `o.id` from the outer query.
+///
 /// ```sql
 /// SELECT * FROM orders o
-/// WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)`
+/// WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
 /// ```
 ///
 /// The subquery's filter compares a local column, `i.order_id` (represented as
 /// [`Expr::Column`]), with a column from the outer query, `o.id` (represented
-/// as [`Expr::OuterReferenceColumn`]). The outer filter's `EXISTS` predicate
-/// (represented as [`Expr::Exists`]) stores
-/// the inner query using [`Exists::subquery`](crate::expr::Exists::subquery).
+/// as [`Expr::OuterReferenceColumn`]). The outer filter's [`Expr::Exists`]
+/// stores the inner query in [`Exists::subquery`](crate::expr::Exists::subquery).
+/// [`Self::outer_ref_columns`] records the reference to `o.id`.
 ///
 /// # Traversing `LogicalPlan`s with subqueries
 ///

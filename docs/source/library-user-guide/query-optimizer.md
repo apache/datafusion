@@ -306,23 +306,19 @@ fn find_joins(overall_plan: &LogicalPlan) -> Result<Vec<&Join>> {
 ### Subqueries in logical plans
 
 When writing an optimizer rule, look for subqueries in both expressions and
-plan inputs. In both cases, the [`Subquery`] struct holds the inner logical
-plan and its outer references.
+plan inputs. For example, an `EXISTS` predicate stores the inner plan and its
+outer references in a [`Subquery`]. A subquery in the `FROM` clause is a
+relation. For `FROM (SELECT id FROM orders) o`, the SQL planner places the
+inner plan directly under `SubqueryAlias: o`.
 
+`LATERAL` allows a subquery to reference columns from earlier relations in
+the `FROM` clause. When it does, the planner wraps the inner plan in
+`LogicalPlan::Subquery` to record those outer references.
 
-/// You can also use `LATERAL` joins to allow the subquery to reference
-/// columns from previous relations in the `FROM` clause. For example,
-///
-/// ```sql
-/// SELECT o.max_sales, s.price
-/// FROM orders o JOIN LATERAL (SELECT max(sales) as max_sales from sales s WHERE s.id = o.id ); 
-/// ```
-
-
-The following examples show the logical plans before optimization
-for two queries on `orders(id)` and `items(order_id, price)`. Both subqueries
-are correlated because they refer to `o.id` from the outer query, shown as
-`outer_ref(o.id)` in the plans.
+The following examples show the logical plans before optimization for two
+queries on `orders(id)` and `items(order_id, price)`. Both subqueries are
+_correlated_ because they refer to `o.id` from the outer query. Look for
+`outer_ref(o.id)` in each plan.
 
 ```rust
 # use datafusion::prelude::SessionContext;
