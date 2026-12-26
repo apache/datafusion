@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::utils::{
     BuildProbeJoinMetrics, OnceAsync, OnceFut, adjust_right_output_partitioning,
-    build_join_schema, reorder_output_after_swap,
+    build_join_schema, reorder_output_after_swap, stats_cartesian_product,
 };
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -21,15 +21,14 @@ use crate::projection::{
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::{EmptyRecordBatchStream, ObservedStream, RecordBatchStreamAdapter};
 use crate::{
-    ChildrenPropertiesMode, ColumnStatistics, DisplayAs, DisplayFormatType, Distribution,
-    ExecutionPlan, ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
+    ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream, Statistics, validate_child_count,
 };
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{Schema, SchemaRef};
-use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     DataFusionError, JoinType, Result, ScalarValue, assert_eq_or_internal_err,
@@ -512,79 +511,6 @@ impl CrossJoinExec {
     }
 }
 
-/// [left/right]_col_count are required in case the column statistics are None
-fn stats_cartesian_product(
-    left_stats: Statistics,
-    right_stats: Statistics,
-) -> Statistics {
-    let left_row_count = left_stats.num_rows;
-    let right_row_count = right_stats.num_rows;
-
-    // Calculate global stats
-    let num_rows = left_row_count.multiply(&right_row_count);
-
-    // Each output row includes every left and right column, so the left side is
-    // repeated once per right row and the right side once per left row.
-    let left_byte_size = left_stats.total_byte_size.multiply(&right_row_count);
-    let right_byte_size = right_stats.total_byte_size.multiply(&left_row_count);
-    let total_byte_size = left_byte_size.add(&right_byte_size);
-
-    let left_col_stats = left_stats.column_statistics;
-    let right_col_stats = right_stats.column_statistics;
-
-    // the null counts must be multiplied by the row counts of the other side (if defined)
-    // Min, max and distinct_count on the other hand are invariants.
-    let cross_join_stats = left_col_stats
-        .into_iter()
-        .map(|s| {
-            let widened_sum = s.sum_value.cast_to_sum_type();
-            ColumnStatistics {
-                null_count: s.null_count.multiply(&right_row_count),
-                distinct_count: s.distinct_count,
-                min_value: s.min_value,
-                max_value: s.max_value,
-                sum_value: widened_sum
-                    .get_value()
-                    // Cast the row count into the same type as any existing sum value
-                    .and_then(|v| {
-                        Precision::<ScalarValue>::from(right_row_count)
-                            .cast_to(&v.data_type())
-                            .ok()
-                    })
-                    .map(|row_count| widened_sum.multiply(&row_count))
-                    .unwrap_or(Precision::Absent),
-                byte_size: Precision::Absent,
-            }
-        })
-        .chain(right_col_stats.into_iter().map(|s| {
-            let widened_sum = s.sum_value.cast_to_sum_type();
-            ColumnStatistics {
-                null_count: s.null_count.multiply(&left_row_count),
-                distinct_count: s.distinct_count,
-                min_value: s.min_value,
-                max_value: s.max_value,
-                sum_value: widened_sum
-                    .get_value()
-                    // Cast the row count into the same type as any existing sum value
-                    .and_then(|v| {
-                        Precision::<ScalarValue>::from(left_row_count)
-                            .cast_to(&v.data_type())
-                            .ok()
-                    })
-                    .map(|row_count| widened_sum.multiply(&row_count))
-                    .unwrap_or(Precision::Absent),
-                byte_size: Precision::Absent,
-            }
-        }))
-        .collect();
-
-    Statistics {
-        num_rows,
-        total_byte_size,
-        column_statistics: cross_join_stats,
-    }
-}
-
 /// A stream that issues [RecordBatch]es as they arrive from the right of the join.
 struct CrossJoinStream {
     /// Input schema
@@ -692,10 +618,12 @@ impl CrossJoinStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColumnStatistics;
     use crate::common;
     use crate::test::{
         TestMemoryExec, assert_join_metrics, build_table_i32, build_table_scan_i32,
     };
+    use datafusion_common::stats::Precision;
 
     use arrow::datatypes::{DataType, Field};
     use datafusion_common::{assert_contains, test_util::batches_to_sort_string};

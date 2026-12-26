@@ -405,7 +405,7 @@ async fn test_hash_cross_join() -> Result<()> {
             Arc::new(test3),
             Arc::new(test4),
         ],
-        error_operator: "operator: CrossJoinExec".to_string(),
+        error_operator: "operator: NestedLoopJoinExec".to_string(),
     };
 
     case.run().await?;

@@ -562,7 +562,7 @@ logical_plan
 05)----SubqueryAlias: T2
 06)------TableScan: foo projection=[column2]
 physical_plan
-01)CrossJoinExec
+01)NestedLoopJoinExec: join_type=Inner
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
 

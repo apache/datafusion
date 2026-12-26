@@ -989,7 +989,7 @@ physical_plan
 02)--ProjectionExec: expr=[1 as val]
 03)----PlaceholderRowExec
 04)--ProjectionExec: expr=[2 as val]
-05)----CrossJoinExec
+05)----NestedLoopJoinExec: join_type=Inner
 06)------CoalescePartitionsExec
 07)--------FilterExec: val@0 < 2, projection=[]
 08)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
@@ -2098,11 +2098,11 @@ SELECT * FROM w ORDER BY n;
 ----
 Plan with Metrics
 01)SortExec: expr=[n@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[output_rows=4, output_batches=1, spill_count=0, spilled_rows=0]
-02)--RecursiveQueryExec: name=w, is_distinct=false, metrics=[output_rows=4, output_batches=4]
+02)--RecursiveQueryExec: name=w, is_distinct=false, metrics=[output_rows=4, output_batches=5]
 03)----ProjectionExec: expr=[CAST(1 AS Int64;N) as n], metrics=[output_rows=1, output_batches=1]
 04)------PlaceholderRowExec, metrics=[]
 05)----ProjectionExec: expr=[n@0 + k@1 as n], metrics=[]
-06)------CrossJoinExec, metrics=[]
+06)------NestedLoopJoinExec: join_type=Inner, metrics=[]
 07)--------FilterExec: n@0 < 4, metrics=[]
 08)----------WorkTableExec: name=w, metrics=[]
 09)--------SortExec: TopK(fetch=1), expr=[k@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[]
