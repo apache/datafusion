@@ -1651,11 +1651,37 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         if !table_factor.joins.is_empty() {
             return not_impl_err!("DELETE FROM only supports single table, got: joins");
         }
-        let TableFactor::Table { name, alias, .. } = table_factor.relation else {
+        let TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_hints,
+        } = table_factor.relation
+        else {
             return not_impl_err!(
                 "DELETE FROM only supports single table, got: {table_factor:?}"
             );
         };
+
+        if sample.is_some() {
+            return not_impl_err!("TABLESAMPLE is not supported on a DELETE target");
+        }
+        if args.is_some()
+            || !with_hints.is_empty()
+            || version.is_some()
+            || with_ordinality
+            || !partitions.is_empty()
+            || json_path.is_some()
+            || !index_hints.is_empty()
+        {
+            return not_impl_err!("DELETE target table modifiers are not supported");
+        }
 
         if alias
             .as_ref()
