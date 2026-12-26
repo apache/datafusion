@@ -678,14 +678,14 @@ fn estimate_join_cardinality(
                     )
                 })
                 .unzip();
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut left_column_statistics,
                 &left_side,
                 &left_keys,
                 null_equality,
                 null_matches,
             );
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut right_column_statistics,
                 &right_side,
                 &right_keys,
@@ -698,10 +698,10 @@ fn estimate_join_cardinality(
                     .saturating_add(unmatched_left)
                     .saturating_add(unmatched_right),
                 total_byte_size: Precision::Absent,
-                // Apart from the null counts estimated above, we just combine
-                // the existing statistics, which might yield subpar results
-                // (although it is true, esp regarding min/max). For a better
-                // estimation, we need filter selectivity analysis first.
+                // Apart from the null counts estimated above, these are the
+                // input values marked inexact, which might yield subpar results.
+                // For a better estimation, we need filter selectivity analysis
+                // first.
                 column_statistics: left_column_statistics
                     .into_iter()
                     .chain(right_column_statistics)
@@ -965,14 +965,19 @@ struct JoinSideRows {
     preserved: bool,
 }
 
-/// Estimates the null counts of one side's columns in the output of a join
-/// that keeps both sides' columns. A join repeats and drops rows, so a null
-/// count scales with the rows that carry the column, and padding adds NULLs.
+/// Estimates the statistics of one side's columns in the output of a join that
+/// keeps both sides' columns.
+///
+/// The distinct count, min, max, sum and byte size keep their input values but
+/// become inexact, because the join can drop or repeat rows.
+///
+/// The null count scales with the rows that carry the column, and padding adds
+/// NULLs. It stays exact only when it is known to be zero.
 /// NULL keys never match under `NullEqualsNothing`, so only the unmatched rows
 /// of a preserved side keep them, each once. The same holds for null-safe keys
 /// whose opposite key has exactly zero NULLs. Each `keys` entry contains the
 /// column index and the opposite key's input null count.
-fn estimate_join_null_counts(
+fn estimate_join_side_column_statistics(
     column_statistics: &mut [ColumnStatistics],
     side: &JoinSideRows,
     keys: &[(usize, Precision<usize>)],
@@ -1010,9 +1015,19 @@ fn estimate_join_null_counts(
         };
         // Padding is an estimate. An unknown contribution from matched rows
         // stays unknown rather than being treated as zero.
-        column_stats.null_count = match side.padded {
+        let null_count = match side.padded {
             Some(padded) => own_nulls.add(&Precision::Inexact(padded)),
             None => own_nulls,
+        };
+        // The join can drop or repeat input rows, and `AggregateStatistics`
+        // answers `COUNT(DISTINCT)` and `SUM` from exact values without looking
+        // at the row count. A preserved side keeps its distinct count, but it
+        // must not be exact either: `Statistics::with_fetch` returns its input
+        // unchanged when the estimated rows fit the limit, so an exact count
+        // would survive a `LIMIT` that drops rows.
+        *column_stats = ColumnStatistics {
+            null_count,
+            ..std::mem::take(column_stats).to_inexact()
         };
     }
 }

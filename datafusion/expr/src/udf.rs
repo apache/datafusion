@@ -709,6 +709,9 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// use this property when reasoning about expression nullability and
     /// null-rejecting filters.
     ///
+    /// The converse does not hold. A strict function can also return NULL when
+    /// no argument is NULL.
+    ///
     /// Defaults to `false` because user-defined functions may choose to accept
     /// NULL inputs and produce non-NULL results.
     fn is_strict(&self) -> bool {
