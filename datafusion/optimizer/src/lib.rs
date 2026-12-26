@@ -58,6 +58,7 @@ pub mod replace_distinct_aggregate;
 pub mod replace_filter_top1;
 pub mod rewrite_set_comparison;
 pub mod scalar_subquery_to_join;
+pub mod scan_expression_pushdown;
 pub mod simplify_expressions;
 pub mod single_distinct_to_groupby;
 pub mod unions_to_filter;
