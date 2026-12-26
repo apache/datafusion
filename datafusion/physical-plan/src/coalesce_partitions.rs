@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use super::common::SharedMemoryReservation;
 use super::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, SpillMetrics,
 };
@@ -16,7 +15,7 @@ use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
     Statistics,
 };
-use crate::aggregates::incoming_state_batch_reservation_bytes;
+use crate::aggregates::in_flight_batch_reservation_bytes;
 use crate::execution_plan::LimitBehavior;
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::filter_pushdown::{FilterDescription, FilterPushdownPhase};
@@ -34,9 +33,12 @@ use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, RecordBatchMemoryTracker,
+};
 use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr::PhysicalExpr;
 use futures::StreamExt;
 
@@ -270,10 +272,14 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 // Not marked as spillable: a fair pool splits its memory between the
                 // spillable consumers, so that would shrink the share of every other
                 // operator even when nothing is queued.
-                let reservation: SharedMemoryReservation = Arc::new(
-                    MemoryConsumer::new(format!("{}[{partition}]", self.name()))
-                        .register(context.memory_pool()),
-                );
+                let memory = Arc::new(QueueMemory {
+                    reservation: MemoryConsumer::new(format!(
+                        "{}[{partition}]",
+                        self.name()
+                    ))
+                    .register(context.memory_pool()),
+                    buffers: parking_lot::Mutex::default(),
+                });
 
                 // use a stream that allows each sender to put in at
                 // least one result in an attempt to maximize
@@ -291,7 +297,7 @@ impl ExecutionPlan for CoalescePartitionsExec {
                     let tx = builder.tx();
                     let input = Arc::clone(&self.input);
                     let context = Arc::clone(&context);
-                    let reservation = Arc::clone(&reservation);
+                    let memory = Arc::clone(&memory);
                     let spill_sink = spill_writer.new_sink();
 
                     builder.spawn(async move {
@@ -313,52 +319,18 @@ impl ExecutionPlan for CoalescePartitionsExec {
                                 }
                             };
 
-                            // Slices share their buffers, and batches of ordinary rows
-                            // are not charged while they pass between operators.
-                            let size = incoming_state_batch_reservation_bytes(&batch);
-                            if size == 0 {
-                                let msg = CoalesceBatch::Memory {
-                                    batch,
-                                    reserved_bytes: 0,
-                                };
-                                if tx.send(Ok(msg)).await.is_err() {
-                                    return Ok(());
+                            let payload = match memory.try_reserve(batch) {
+                                Ok(payload) => payload,
+                                Err(batch) if spill_sink.push_batch(&batch).is_ok() => {
+                                    // Drop the batch before waiting for channel capacity.
+                                    drop(batch);
+                                    CoalesceBatch::Spilled
                                 }
-                                continue;
-                            }
-
-                            let (payload, reserved_bytes) =
-                                match reservation.try_grow(size) {
-                                    Ok(_) => (
-                                        CoalesceBatch::Memory {
-                                            batch,
-                                            reserved_bytes: size,
-                                        },
-                                        size,
-                                    ),
-                                    Err(_) => match spill_sink.push_batch(&batch) {
-                                        Ok(()) => {
-                                            // `send` can wait for room in the channel
-                                            drop(batch);
-                                            (CoalesceBatch::Spilled, 0)
-                                        }
-                                        // With no disk manager or no disk quota left, keep
-                                        // the batch in memory unreserved, as before this
-                                        // operator reserved its queue
-                                        Err(_) => (
-                                            CoalesceBatch::Memory {
-                                                batch,
-                                                reserved_bytes: 0,
-                                            },
-                                            0,
-                                        ),
-                                    },
-                                };
+                                // With no disk manager or quota left, keep the batch unreserved.
+                                Err(batch) => CoalesceBatch::Memory(batch, None),
+                            };
 
                             if tx.send(Ok(payload)).await.is_err() {
-                                if reserved_bytes > 0 {
-                                    reservation.shrink(reserved_bytes);
-                                }
                                 return Ok(());
                             }
                         }
@@ -371,17 +343,14 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 let stream = Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::unfold(
-                        (receiver, spill_stream, reservation),
-                        |(mut receiver, mut spill_stream, reservation)| async move {
+                        (receiver, spill_stream),
+                        |(mut receiver, mut spill_stream)| async move {
                             let item = match receiver.next().await? {
-                                Ok(CoalesceBatch::Memory {
-                                    batch,
-                                    reserved_bytes,
-                                }) => {
-                                    if reserved_bytes > 0 {
-                                        reservation.shrink(reserved_bytes);
-                                    }
+                                Ok(CoalesceBatch::Memory(batch, _reservation)) => {
                                     Ok(batch)
+                                }
+                                Ok(CoalesceBatch::Tracked(mut batch)) => {
+                                    Ok(batch.take().expect("queued batch is present"))
                                 }
                                 Ok(CoalesceBatch::Spilled) => {
                                     match spill_stream.next().await {
@@ -393,7 +362,7 @@ impl ExecutionPlan for CoalescePartitionsExec {
                                 }
                                 Err(e) => Err(e),
                             };
-                            Some((item, (receiver, spill_stream, reservation)))
+                            Some((item, (receiver, spill_stream)))
                         },
                     ),
                 ));
@@ -599,13 +568,73 @@ impl CoalescePartitionsExec {
 /// A batch in the coalesce queue - either in memory or spilled to disk.
 #[derive(Debug)]
 enum CoalesceBatch {
-    /// Batch held in memory along with the bytes reserved for it.
-    Memory {
-        batch: RecordBatch,
-        reserved_bytes: usize,
-    },
+    Memory(RecordBatch, Option<MemoryReservation>),
+    Tracked(TrackedBatch),
     /// Marker indicating a batch was spilled to the partition's SpillPool.
     Spilled,
+}
+
+#[derive(Debug)]
+struct QueueMemory {
+    reservation: MemoryReservation,
+    buffers: parking_lot::Mutex<RecordBatchMemoryTracker>,
+}
+
+impl QueueMemory {
+    /// Returns the original batch for spilling if the pool refuses the reservation.
+    fn try_reserve(
+        self: &Arc<Self>,
+        batch: RecordBatch,
+    ) -> Result<CoalesceBatch, RecordBatch> {
+        let mut counter = RecordBatchMemoryCounter::new();
+        let buffer_bytes = counter.count_batch(&batch);
+        let bytes = in_flight_batch_reservation_bytes(&batch, buffer_bytes);
+        if bytes == 0 {
+            return Ok(CoalesceBatch::Memory(batch, None));
+        }
+        if bytes < buffer_bytes {
+            let reservation = self.reservation.new_empty();
+            if reservation.try_grow(bytes).is_err() {
+                return Err(batch);
+            }
+            return Ok(CoalesceBatch::Memory(batch, Some(reservation)));
+        }
+
+        let mut buffers = self.buffers.lock();
+        let additional = buffers.additional_buffer_bytes(&counter);
+        if additional > 0 && self.reservation.try_grow(additional).is_err() {
+            return Err(batch);
+        }
+        buffers.count_batch(&batch);
+        Ok(CoalesceBatch::Tracked(TrackedBatch {
+            batch: Some(batch),
+            memory: Arc::clone(self),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct TrackedBatch {
+    batch: Option<RecordBatch>,
+    memory: Arc<QueueMemory>,
+}
+
+impl TrackedBatch {
+    fn take(&mut self) -> Option<RecordBatch> {
+        let batch = self.batch.take()?;
+        let mut buffers = self.memory.buffers.lock();
+        let bytes = buffers.uncount_batch(&batch);
+        if bytes > 0 {
+            self.memory.reservation.shrink(bytes);
+        }
+        Some(batch)
+    }
+}
+
+impl Drop for TrackedBatch {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
 }
 
 #[cfg(test)]
@@ -969,14 +998,50 @@ mod tests {
 
     #[tokio::test]
     async fn test_coalesce_partitions_channel_memory_reservation() -> Result<()> {
+        check_channel_reservation(
+            [large_state_batch(), large_state_batch()],
+            2 * LARGE_STATE_BYTES,
+            LARGE_STATE_BYTES,
+            false,
+        )
+        .await
+    }
+
+    #[rstest::rstest]
+    #[case::drain(false)]
+    #[case::cancel(true)]
+    #[tokio::test]
+    async fn test_coalesce_partitions_reserves_shared_buffers_once(
+        #[case] cancel: bool,
+    ) -> Result<()> {
+        use arrow::array::{StringViewArray, UInt32Array};
+        use arrow::compute::take;
+
+        let value = "x".repeat(128 * 1024);
+        let values = StringViewArray::from(vec![value.as_str()]);
+        let indices = UInt32Array::from(vec![0; 64]);
+        let make_batch =
+            || RecordBatch::try_from_iter([("state", take(&values, &indices, None)?)]);
+        let batches = [make_batch()?, make_batch()?];
+        let mut counter = RecordBatchMemoryCounter::new();
+        let one_batch = counter.count_batch(&batches[0]);
+        let extra = counter.count_batch(&batches[1]);
+        assert!(extra > 0 && extra < one_batch);
+        check_channel_reservation(batches, one_batch + extra, one_batch, cancel).await
+    }
+
+    async fn check_channel_reservation(
+        [batch1, batch2]: [RecordBatch; 2],
+        expected_reserved: usize,
+        after_first: usize,
+        cancel: bool,
+    ) -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
-        let batch1 = large_state_batch();
-        let batch2 = large_state_batch();
         let schema = batch1.schema();
-        let expected_reserved = 2 * LARGE_STATE_BYTES;
-
-        let runtime = RuntimeEnvBuilder::default().build_arc()?;
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(expected_reserved, 1.0)
+            .build_arc()?;
         let pool = Arc::clone(&runtime.memory_pool);
         let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
@@ -1000,31 +1065,18 @@ mod tests {
         .await
         .expect("input streams should reach finish barrier");
 
-        // Both batches are sitting in the channel, so memory must be reserved
-        assert_eq!(
-            pool.reserved(),
-            expected_reserved,
-            "memory should be reserved for batches waiting in the channel"
-        );
-
-        // Release the finish barrier so input streams can terminate cleanly
-        input.wait_finish().await;
-
-        // Reading a batch frees its reservation while the other stays queued
-        let mut row_count = stream.next().await.unwrap()?.num_rows();
-        assert_eq!(pool.reserved(), LARGE_STATE_BYTES);
-        while let Some(b) = stream.next().await {
-            row_count += b?.num_rows();
+        assert_eq!(pool.reserved(), expected_reserved);
+        assert_eq!(coalesce.metrics().unwrap().spilled_rows(), Some(0));
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), 64);
+        assert_eq!(pool.reserved(), after_first);
+        if !cancel {
+            input.wait_finish().await;
+            assert_eq!(stream.next().await.unwrap()?.num_rows(), 64);
+            assert_eq!(pool.reserved(), 0);
+            assert!(stream.next().await.is_none());
         }
-        assert_eq!(row_count, 128);
-
-        // Once all batches are read, memory reservation should be completely freed
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "memory reservation should be zero after stream completion"
-        );
-
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 
