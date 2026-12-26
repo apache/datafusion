@@ -176,17 +176,31 @@ pub(crate) fn has_untrusted_min_max_order(
                 != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
 }
 
-/// Whether any row group provides byte-array bounds in the deprecated signed
-/// order, or the column's logical order is undefined.
-pub(crate) fn has_untrusted_byte_array_stats<'a>(
+/// Whether any row group provides bounds in the deprecated signed order
+/// for a column whose logical order is unsigned, or a byte-array column's
+/// logical order is undefined.
+///
+/// The deprecated Parquet `min`/`max` fields were chosen by signed
+/// comparison. That is wrong for byte arrays and for unsigned integers
+/// (UINT_32/UINT_64 values crossing the sign bit sort before small
+/// positives), so those bounds must not be trusted. UINT_8/UINT_16 are
+/// included conservatively: their values never cross the sign bit, but
+/// they report the same unsigned sort order.
+pub(crate) fn has_untrusted_deprecated_stats<'a>(
     parquet_schema: &SchemaDescriptor,
     parquet_column_index: Option<usize>,
     row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
 ) -> bool {
     parquet_column_index.is_some_and(|index| {
         let column = parquet_schema.column(index);
-        requires_unsigned_byte_array_order(&column)
-            && (column.sort_order() != SortOrder::UNSIGNED
+        let byte_array = requires_unsigned_byte_array_order(&column);
+        let unsigned_integer = column.sort_order() == SortOrder::UNSIGNED
+            && matches!(
+                column.physical_type(),
+                PhysicalType::INT32 | PhysicalType::INT64
+            );
+        (byte_array || unsigned_integer)
+            && ((byte_array && column.sort_order() != SortOrder::UNSIGNED)
                 || row_groups.into_iter().any(|group| {
                     group.column(index).statistics().is_some_and(|stats| {
                         stats.is_min_max_deprecated()
@@ -703,7 +717,7 @@ impl<'a> DFParquetMetadata<'a> {
                                     file_metadata.column_orders().map(Vec::as_slice),
                                     index,
                                 )
-                            }) || has_untrusted_byte_array_stats(
+                            }) || has_untrusted_deprecated_stats(
                                 file_metadata.schema_descr(),
                                 parquet_index,
                                 row_groups_metadata,
@@ -1458,9 +1472,9 @@ fn row_group_min_max(
         return None;
     }
     // Bounds written in another order than Arrow's, such as the deprecated
-    // signed byte order, do not bound the rows
+    // signed order, do not bound the rows
     if has_untrusted_min_max_order(parquet_schema, column_orders, column_index)
-        || has_untrusted_byte_array_stats(parquet_schema, Some(column_index), row_groups)
+        || has_untrusted_deprecated_stats(parquet_schema, Some(column_index), row_groups)
     {
         return None;
     }
@@ -1964,6 +1978,49 @@ mod tests {
                 let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
 
                 assert_eq!(ordering.is_some(), expected, "{name}");
+            }
+            Ok(())
+        }
+
+        /// Deprecated signed bounds do not prove the order of unsigned
+        /// integer rows across row groups either.
+        #[test]
+        fn test_ordering_across_row_groups_needs_trusted_unsigned_bounds() -> Result<()> {
+            use parquet::schema::parser::parse_message_type;
+
+            let descriptor = Arc::new(SchemaDescriptor::new(Arc::new(
+                parse_message_type("message schema { optional int32 c (UINT_32); }")?,
+            )));
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("c", DataType::UInt32, true)]));
+            let row_group = |min: i32, max: i32, deprecated| {
+                let stats = ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    deprecated,
+                );
+                create_row_group_with_stats(&descriptor, vec![Some(stats)], 2)
+                    .into_builder()
+                    .set_sorting_columns(Some(vec![SortingColumn {
+                        column_idx: 0,
+                        descending: false,
+                        nulls_first: false,
+                    }]))
+                    .build()
+                    .unwrap()
+            };
+
+            for (deprecated, expected) in [(false, true), (true, false)] {
+                let metadata = create_parquet_metadata(
+                    Arc::clone(&descriptor),
+                    vec![row_group(0, 1, deprecated), row_group(2, 3, deprecated)],
+                );
+
+                let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+
+                assert_eq!(ordering.is_some(), expected, "deprecated: {deprecated}");
             }
             Ok(())
         }
