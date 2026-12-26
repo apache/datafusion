@@ -741,8 +741,32 @@ impl AggregateFunctionExpr {
     /// the accumulator expects the same number of arguments as `expressions` and must
     /// return states with the same description as `state_fields`
     pub fn create_accumulator(&self) -> Result<Box<dyn Accumulator>> {
+        self.create_accumulator_with_return_field(&self.return_field)
+    }
+
+    /// Creates a factory with its own return field to avoid cross-partition
+    /// `Arc` reference-count contention when creating accumulators.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn create_accumulator_factory_with_local_return_field(
+        self: &Arc<Self>,
+    ) -> impl Fn() -> Result<Box<dyn Accumulator>> + Send + 'static {
+        let return_field = Arc::new(self.return_field.as_ref().clone());
+        let agg_expr = Arc::clone(self);
+        move || agg_expr.create_accumulator_with_return_field(&return_field)
+    }
+
+    fn create_accumulator_with_return_field(
+        &self,
+        return_field: &FieldRef,
+    ) -> Result<Box<dyn Accumulator>> {
         let acc_args = AccumulatorArgs {
-            return_field: Arc::clone(&self.return_field),
+            return_field: Arc::clone(return_field),
             schema: &self.schema,
             expr_fields: &self.arg_fields,
             ignore_nulls: self.ignore_nulls,
