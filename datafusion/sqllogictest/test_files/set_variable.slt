@@ -609,8 +609,11 @@ SHOW datafusion.runtime.memory_pool
 ----
 datafusion.runtime.memory_pool unbounded
 
-statement error DataFusion error: Error during planning: Cannot set 'datafusion\.runtime\.memory_pool' without a memory limit\. Set 'datafusion\.runtime\.memory_limit' first
+statement error
 SET datafusion.runtime.memory_pool = 'fair'
+----
+DataFusion error: Error during planning: Cannot set 'datafusion.runtime.memory_pool' without a memory limit. Set 'datafusion.runtime.memory_limit' first
+
 
 # Test SET and SHOW runtime.memory_limit
 statement ok
@@ -650,8 +653,11 @@ SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusio
 datafusion.runtime.memory_limit 200M
 datafusion.runtime.memory_pool fair
 
-statement error DataFusion error: Error during planning: Invalid value 'unbounded' for 'datafusion\.runtime\.memory_pool'\. Expected 'greedy' or 'fair'
+statement error
 SET datafusion.runtime.memory_pool = 'unbounded'
+----
+DataFusion error: Error during planning: Invalid value 'unbounded' for 'datafusion.runtime.memory_pool'. Expected 'greedy' or 'fair'
+
 
 statement ok
 RESET datafusion.runtime.memory_pool
@@ -1185,8 +1191,11 @@ SET datafusion.runtime.memory_limit = '+1K'
 statement error DataFusion error: Error during planning: Invalid value 'NaNK' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
 SET datafusion.runtime.memory_limit = 'NaNK'
 
-statement error DataFusion error: Error during planning: Invalid value '1\.5' for 'datafusion.runtime.memory_limit': invalid byte size: a fraction needs a unit, expected K, M or G
+statement error
 SET datafusion.runtime.memory_limit = '1.5'
+----
+DataFusion error: Error during planning: Invalid value '1.5' for 'datafusion.runtime.memory_limit': invalid byte size: a fraction needs a unit, expected K, M or G
+
 
 # Config reset
 statement ok
