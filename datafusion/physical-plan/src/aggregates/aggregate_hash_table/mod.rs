@@ -152,7 +152,7 @@ impl AggregateTableMetrics {
 
 pub(super) use common::{
     AggregateHashTable, FinalMarker, PartialMarker, PartialReduceMarker,
-    PartialSkipMarker, SingleMarker,
+    PartialSkipMarker, SingleMarker, compact_dictionaries,
 };
 pub(super) use common_clustered::{
     ClusteredAggregateTable, ClusteredAggregateTableMetrics,
