@@ -55,10 +55,8 @@ pub(crate) fn is_pure_extraction_projection(exprs: &[Expr]) -> bool {
 ///    and collects maximal `MoveTowardsLeafNodes` sub-expressions whose column
 ///    references all originate from the same `TableScan` (deduplicating identical
 ///    expressions per scan).
-///    A computed projection column is also a source, but only for expressions that
-///    simplify to something that does not need the column, such as
-///    `get_field(named_struct('a', x, 'b', y), 'b')`.
-/// 2. Bottom-up rewrite wraps each `TableScan` with extracted expressions in one
+///    Every other node that produces a column is also a source: see [`Placement`].
+/// 2. Bottom-up rewrite wraps each source with extracted expressions in one
 ///    `Projection`, threads needed extracted columns upward, rewrites consuming
 ///    expressions, and restores schemas at barriers and the plan root.
 #[derive(Default, Debug)]
@@ -101,10 +99,12 @@ impl OptimizerRule for ScanExpressionPushdown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct SourceId(usize);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 struct ColOrigin {
     source_id: SourceId,
     col_idx: usize,
+    /// True if a node that copies or buffers rows is between the source and here.
+    crossed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -128,24 +128,93 @@ enum SourceKind {
         input_lineage: NodeLineage,
         input_is_table_scan: bool,
     },
+    /// Any other node that produces columns, such as an aggregate, a window, or
+    /// an unnest.
+    Opaque,
+}
+
+/// Where a source computes an extracted expression.
+#[derive(Debug, Clone)]
+enum Placement {
+    /// In a projection directly above the source. The projection reads the
+    /// columns that the source produces, so it does not evaluate them again.
+    Above,
+    /// In the source projection itself, with this simplified expression, which
+    /// does not need the computed column.
+    Inline(Expr),
+    /// In every branch of a union.
+    Branches(Vec<ExtractionKey>),
+}
+
+#[derive(Debug, Clone)]
+struct Extraction {
+    /// The expression over the output schema of the source.
+    expr: Expr,
+    placement: Placement,
+    /// `None` until a consumer makes the extraction worthwhile. An extraction
+    /// directly below its only consumer does not make any row narrower.
+    alias: Option<String>,
+}
+
+#[derive(Debug)]
+struct Source {
+    schema: DFSchemaRef,
+    kind: SourceKind,
+    extractions: Vec<Extraction>,
+    /// Maps `Extraction::expr` to its index.
+    dedup: HashMap<Expr, usize>,
 }
 
 #[derive(Debug, Clone)]
 struct NodeLineage {
     cols: Vec<Option<ColOrigin>>,
-    /// The unique underlying [`SourceId`] when this subtree reads from a single
-    /// `TableScan` without crossing a join, union, or barrier. Used to route
+    /// The `TableScan` that produces every row of this subtree, or the `Union`
+    /// if each branch has such a source. `None` above a join or a barrier. Used to route
     /// zero-argument `MoveTowardsLeafNodes` UDFs (e.g. `file_row_index()`,
     /// `input_file_name()`).
     unique_scan: Option<SourceId>,
 }
 
 impl NodeLineage {
-    fn barrier(len: usize) -> Self {
+    /// The lineage of a node that produces all of its columns.
+    fn produced(source_id: SourceId, len: usize) -> Self {
         Self {
-            cols: vec![None; len],
+            cols: (0..len)
+                .map(|col_idx| {
+                    Some(ColOrigin {
+                        source_id,
+                        col_idx,
+                        crossed: false,
+                    })
+                })
+                .collect(),
             unique_scan: None,
         }
+    }
+
+    fn union(source_id: SourceId, len: usize, branches: &[NodeLineage]) -> Self {
+        let every_branch_has_scan =
+            !branches.is_empty() && branches.iter().all(|b| b.unique_scan.is_some());
+        Self {
+            unique_scan: every_branch_has_scan.then_some(source_id),
+            ..Self::produced(source_id, len)
+        }
+    }
+
+    fn crossed(mut self) -> Self {
+        for origin in self.cols.iter_mut().flatten() {
+            origin.crossed = true;
+        }
+        self
+    }
+
+    /// The lineage of a window, which appends columns to the columns of its input.
+    fn append_produced(mut self, source_id: SourceId, len: usize) -> Self {
+        self = self.crossed();
+        let produced = Self::produced(source_id, len);
+        self.cols
+            .extend(produced.cols.into_iter().skip(self.cols.len()));
+        self
     }
 }
 
@@ -220,18 +289,7 @@ struct AnalysisState<'a> {
     config: &'a dyn OptimizerConfig,
     alias_generator: &'a Arc<AliasGenerator>,
     generator_seeded: &'a mut bool,
-    source_schemas: Vec<DFSchemaRef>,
-    source_kinds: Vec<SourceKind>,
-    /// Per-source ordered list of `(canonical_expr, alias_name)`.
-    extractions_by_source: Vec<Vec<(Expr, String)>>,
-    /// For `SourceKind::Union`, maps each `expr_idx` to the corresponding
-    /// `ExtractionKey` in each branch.
-    union_branch_keys: HashMap<SourceId, Vec<Vec<ExtractionKey>>>,
-    /// For `SourceKind::Projection`, maps each `expr_idx` to the expression that
-    /// computes it from the input of the projection.
-    projection_exprs: HashMap<SourceId, Vec<Expr>>,
-    /// Per-source deduplication map from `canonical_expr` to `expr_idx`.
-    extraction_dedup: Vec<HashMap<Expr, usize>>,
+    sources: Vec<Source>,
     /// Total remaining consumer occurrences for each `ExtractionKey`.
     remaining_uses: HashMap<ExtractionKey, usize>,
     /// All generated extraction alias names (used for schema restoration).
@@ -246,12 +304,7 @@ impl<'a> AnalysisState<'a> {
             config,
             alias_generator: config.alias_generator(),
             generator_seeded,
-            source_schemas: Vec::new(),
-            source_kinds: Vec::new(),
-            extractions_by_source: Vec::new(),
-            union_branch_keys: HashMap::new(),
-            projection_exprs: HashMap::new(),
-            extraction_dedup: Vec::new(),
+            sources: Vec::new(),
             remaining_uses: HashMap::new(),
             all_extracted_names: HashSet::new(),
             rewrite_source_cursor: 0,
@@ -259,12 +312,13 @@ impl<'a> AnalysisState<'a> {
     }
 
     fn register_source(&mut self, schema: DFSchemaRef, kind: SourceKind) -> SourceId {
-        let id = SourceId(self.source_schemas.len());
-        self.source_schemas.push(schema);
-        self.source_kinds.push(kind);
-        self.extractions_by_source.push(Vec::new());
-        self.extraction_dedup.push(HashMap::new());
-        id
+        self.sources.push(Source {
+            schema,
+            kind,
+            extractions: Vec::new(),
+            dedup: HashMap::new(),
+        });
+        SourceId(self.sources.len() - 1)
     }
 
     fn next_rewrite_source_id(&mut self) -> SourceId {
@@ -273,41 +327,24 @@ impl<'a> AnalysisState<'a> {
         id
     }
 
-    /// Translates a `canonical_expr` targeting a `Union` source into per-branch
-    /// `(branch_source_id, branch_canonical_expr)` pairs, returning `None` if
-    /// any branch cannot accept the expression on a single source.
+    /// Translates a `canonical_expr` over a union to one `(source, expression)`
+    /// pair per branch. Returns `None` if a branch has no single source for it.
     fn translate_union_expr(
         &self,
-        union_id: SourceId,
+        union_schema: &DFSchema,
+        branch_lineages: &[NodeLineage],
         canonical_expr: &Expr,
     ) -> Result<Option<Vec<(SourceId, Expr)>>> {
-        let SourceKind::Union { branch_lineages } = &self.source_kinds[union_id.0] else {
-            return Ok(None);
-        };
-        let union_schema = &self.source_schemas[union_id.0];
-        let mut translated = Vec::with_capacity(branch_lineages.len());
-        for branch_lineage in branch_lineages {
-            let lookup = SingleInputLookup::new(union_schema, branch_lineage);
-            let Some((child_source_id, child_expr)) =
-                canonicalize_to_source(canonical_expr, &lookup, &self.source_schemas)?
-            else {
-                return Ok(None);
-            };
-            let accepted = match &self.source_kinds[child_source_id.0] {
-                SourceKind::TableScan => true,
-                SourceKind::Union { .. } => self
-                    .translate_union_expr(child_source_id, &child_expr)?
-                    .is_some(),
-                SourceKind::Projection { .. } => self
-                    .resolve_projection_expr(child_source_id, &child_expr)?
-                    .is_some(),
-            };
-            if !accepted {
-                return Ok(None);
-            }
-            translated.push((child_source_id, child_expr));
-        }
-        Ok(Some(translated))
+        branch_lineages
+            .iter()
+            .map(|lineage| {
+                let lookup = SingleInputLookup::new(union_schema, lineage);
+                Ok(
+                    canonicalize_to_source(canonical_expr, &lookup, &self.sources)?
+                        .map(|(source_id, expr, _)| (source_id, expr)),
+                )
+            })
+            .collect()
     }
 
     /// Rewrites a `canonical_expr` over the computed columns of a `Projection`
@@ -318,19 +355,11 @@ impl<'a> AnalysisState<'a> {
     /// extraction would compute the column a second time and save nothing.
     fn resolve_projection_expr(
         &self,
-        projection_id: SourceId,
+        output_schema: &DFSchema,
+        exprs: &[Expr],
+        input_schema: &DFSchemaRef,
         canonical_expr: &Expr,
     ) -> Result<Option<Expr>> {
-        let SourceKind::Projection {
-            exprs,
-            input_schema,
-            ..
-        } = &self.source_kinds[projection_id.0]
-        else {
-            return Ok(None);
-        };
-        let output_schema = &self.source_schemas[projection_id.0];
-
         let mut computed = Vec::new();
         for column in canonical_expr.column_refs() {
             let expr = unalias(&exprs[output_schema.index_of_column(column)?]);
@@ -366,96 +395,109 @@ impl<'a> AnalysisState<'a> {
         Ok((!still_computed).then_some(resolved))
     }
 
+    /// Records one consumer of `canonical_expr`. Returns the key, and whether the
+    /// rewrite materializes the extraction as far as the analysis knows.
+    ///
+    /// `crossed` states that this consumer benefits from narrower rows.
     fn record_extraction(
         &mut self,
         root_plan: &LogicalPlan,
         source_id: SourceId,
         canonical_expr: Expr,
-    ) -> Result<Option<ExtractionKey>> {
-        self.record_extraction_with_alias(root_plan, source_id, canonical_expr, None)
+        crossed: bool,
+        preferred_alias: Option<&str>,
+    ) -> Result<(ExtractionKey, bool)> {
+        let existing = self.sources[source_id.0].dedup.get(&canonical_expr);
+        let expr_idx = match existing {
+            Some(&expr_idx) => expr_idx,
+            None => self.new_extraction(
+                root_plan,
+                source_id,
+                canonical_expr,
+                preferred_alias,
+            )?,
+        };
+        if crossed {
+            self.assign_alias(root_plan, source_id, expr_idx, preferred_alias)?;
+        }
+        let key = ExtractionKey {
+            source_id,
+            expr_idx,
+        };
+        *self.remaining_uses.entry(key).or_insert(0) += 1;
+        let materialized = self.sources[source_id.0].extractions[expr_idx]
+            .alias
+            .is_some();
+        Ok((key, materialized))
     }
 
-    fn record_extraction_with_alias(
+    fn new_extraction(
         &mut self,
         root_plan: &LogicalPlan,
         source_id: SourceId,
         canonical_expr: Expr,
         preferred_alias: Option<&str>,
-    ) -> Result<Option<ExtractionKey>> {
-        if let Some(&existing) = self.extraction_dedup[source_id.0].get(&canonical_expr) {
-            let key = ExtractionKey {
-                source_id,
-                expr_idx: existing,
-            };
-            *self.remaining_uses.entry(key).or_insert(0) += 1;
-            return Ok(Some(key));
+    ) -> Result<usize> {
+        let source = &self.sources[source_id.0];
+        let schema = Arc::clone(&source.schema);
+        let mut always_worthwhile = true;
+        let mut translated = None;
+        let mut resolved = None;
+        match &source.kind {
+            SourceKind::TableScan => {}
+            SourceKind::Union { branch_lineages } => {
+                translated =
+                    self.translate_union_expr(&schema, branch_lineages, &canonical_expr)?;
+                always_worthwhile = translated.is_some();
+            }
+            SourceKind::Projection {
+                exprs,
+                input_schema,
+                ..
+            } => {
+                resolved = self.resolve_projection_expr(
+                    &schema,
+                    exprs,
+                    input_schema,
+                    &canonical_expr,
+                )?;
+                always_worthwhile = resolved.is_some();
+            }
+            SourceKind::Opaque => always_worthwhile = false,
         }
 
-        // For Union sources, validate all branches before allocating an alias.
-        let union_translated =
-            if matches!(self.source_kinds[source_id.0], SourceKind::Union { .. }) {
-                let Some(translated) =
-                    self.translate_union_expr(source_id, &canonical_expr)?
-                else {
-                    return Ok(None);
-                };
-                Some(translated)
-            } else {
-                None
-            };
-
-        let resolved = if matches!(
-            self.source_kinds[source_id.0],
-            SourceKind::Projection { .. }
-        ) {
-            let Some(resolved) =
-                self.resolve_projection_expr(source_id, &canonical_expr)?
-            else {
-                return Ok(None);
-            };
-            Some(resolved)
-        } else {
-            None
-        };
-
-        if !*self.generator_seeded {
-            advance_generator_past_existing(root_plan, self.alias_generator)?;
-            *self.generator_seeded = true;
+        let expr_idx = source.extractions.len();
+        let source = &mut self.sources[source_id.0];
+        source.dedup.insert(canonical_expr.clone(), expr_idx);
+        source.extractions.push(Extraction {
+            expr: canonical_expr,
+            placement: Placement::Above,
+            alias: None,
+        });
+        if always_worthwhile {
+            self.assign_alias(root_plan, source_id, expr_idx, preferred_alias)?;
         }
-        let alias = match preferred_alias {
-            Some(name)
-                if !self.extractions_by_source[source_id.0]
-                    .iter()
-                    .any(|(_, existing)| existing == name) =>
-            {
-                name.to_string()
-            }
-            _ => self.alias_generator.next(EXTRACTED_PREFIX),
-        };
-        self.all_extracted_names.insert(alias.clone());
 
-        let branch_keys = if let Some(translated) = union_translated {
-            let mut keys = Vec::with_capacity(translated.len());
-            for (child_source_id, child_expr) in translated {
-                let Some(child_key) = self.record_extraction_with_alias(
-                    root_plan,
-                    child_source_id,
-                    child_expr,
-                    Some(&alias),
-                )?
-                else {
-                    return Ok(None);
-                };
-                keys.push(child_key);
-            }
-            Some(keys)
-        } else {
-            None
-        };
-
-        let idx = self.extractions_by_source[source_id.0].len();
-        self.extraction_dedup[source_id.0].insert(canonical_expr.clone(), idx);
-        self.extractions_by_source[source_id.0].push((canonical_expr, alias));
+        if let Some(translated) = translated {
+            let alias = self.sources[source_id.0].extractions[expr_idx]
+                .alias
+                .clone();
+            let keys = translated
+                .into_iter()
+                .map(|(source_id, expr)| {
+                    self.record_extraction(
+                        root_plan,
+                        source_id,
+                        expr,
+                        true,
+                        alias.as_deref(),
+                    )
+                    .map(|(key, _)| key)
+                })
+                .collect::<Result<_>>()?;
+            self.sources[source_id.0].extractions[expr_idx].placement =
+                Placement::Branches(keys);
+        }
         if let Some(resolved) = resolved {
             // The resolved expression can contain leaf expressions that move
             // further, for example `named_struct('b', t.s['x'])`.
@@ -464,29 +506,45 @@ impl<'a> AnalysisState<'a> {
                 input_lineage,
                 input_is_table_scan: false,
                 ..
-            } = self.source_kinds[source_id.0].clone()
+            } = self.sources[source_id.0].kind.clone()
             {
                 let lookup = SingleInputLookup::new(&input_schema, &input_lineage);
                 self.analyze_expr(root_plan, &resolved, &lookup)?;
             }
-            self.projection_exprs
-                .entry(source_id)
-                .or_default()
-                .push(resolved);
+            self.sources[source_id.0].extractions[expr_idx].placement =
+                Placement::Inline(resolved);
         }
-        if let Some(keys) = branch_keys {
-            self.union_branch_keys
-                .entry(source_id)
-                .or_default()
-                .push(keys);
-        }
+        Ok(expr_idx)
+    }
 
-        let key = ExtractionKey {
-            source_id,
-            expr_idx: idx,
+    fn assign_alias(
+        &mut self,
+        root_plan: &LogicalPlan,
+        source_id: SourceId,
+        expr_idx: usize,
+        preferred_alias: Option<&str>,
+    ) -> Result<()> {
+        let extractions = &self.sources[source_id.0].extractions;
+        if extractions[expr_idx].alias.is_some() {
+            return Ok(());
+        }
+        if !*self.generator_seeded {
+            advance_generator_past_existing(root_plan, self.alias_generator)?;
+            *self.generator_seeded = true;
+        }
+        let alias = match preferred_alias {
+            Some(name)
+                if !extractions
+                    .iter()
+                    .any(|other| other.alias.as_deref() == Some(name)) =>
+            {
+                name.to_string()
+            }
+            _ => self.alias_generator.next(EXTRACTED_PREFIX),
         };
-        *self.remaining_uses.entry(key).or_insert(0) += 1;
-        Ok(Some(key))
+        self.all_extracted_names.insert(alias.clone());
+        self.sources[source_id.0].extractions[expr_idx].alias = Some(alias);
+        Ok(())
     }
 
     fn lookup_extraction(
@@ -494,11 +552,68 @@ impl<'a> AnalysisState<'a> {
         source_id: SourceId,
         canonical_expr: &Expr,
     ) -> Option<ExtractionKey> {
-        let &expr_idx = self.extraction_dedup[source_id.0].get(canonical_expr)?;
+        let &expr_idx = self.sources[source_id.0].dedup.get(canonical_expr)?;
         Some(ExtractionKey {
             source_id,
             expr_idx,
         })
+    }
+
+    /// Restores `target_schema` over `plan`, the rewritten node of `source_id`,
+    /// and computes the extractions of the source that go above it. The columns
+    /// of `available` stay in the output if an ancestor still needs them.
+    fn extract_above(
+        &self,
+        plan: LogicalPlan,
+        source_id: Option<SourceId>,
+        target_schema: &DFSchema,
+        available: HashMap<ExtractionKey, Column>,
+    ) -> Result<(LogicalPlan, HashMap<ExtractionKey, Column>)> {
+        let above: Vec<_> = source_id
+            .iter()
+            .flat_map(|id| self.sources[id.0].extractions.iter().enumerate())
+            .filter(|(_, e)| matches!(e.placement, Placement::Above))
+            .filter_map(|(expr_idx, e)| Some((expr_idx, &e.expr, e.alias.as_ref()?)))
+            .collect();
+        let mut available = self.still_needed(available);
+
+        let mut keep: Vec<_> = available.iter().map(|(k, c)| (*k, c.clone())).collect();
+        keep.sort_by_key(|(k, _)| *k);
+        let plan = restore_schema(
+            plan,
+            target_schema,
+            &self.all_extracted_names,
+            keep.into_iter().map(|(_, c)| c),
+        )?;
+        if above.is_empty() {
+            return Ok((plan, available));
+        }
+
+        let mut exprs: Vec<_> = plan
+            .schema()
+            .iter()
+            .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+            .collect();
+        for (expr_idx, expr, alias) in above {
+            exprs.push(expr.clone().alias(alias));
+            available.insert(
+                ExtractionKey {
+                    source_id: source_id.expect("extractions have a source"),
+                    expr_idx,
+                },
+                Column::new_unqualified(alias),
+            );
+        }
+        let plan = Projection::try_new(exprs, Arc::new(plan))?;
+        Ok((LogicalPlan::Projection(plan), available))
+    }
+
+    fn still_needed(
+        &self,
+        mut available: HashMap<ExtractionKey, Column>,
+    ) -> HashMap<ExtractionKey, Column> {
+        available.retain(|k, _| self.remaining_uses.get(k).is_some_and(|n| *n > 0));
+        available
     }
 
     fn analyze_expr(
@@ -509,11 +624,11 @@ impl<'a> AnalysisState<'a> {
     ) -> Result<()> {
         expr.apply(|sub| {
             if is_candidate_leaf_expr(sub)
-                && let Some((source_id, canonical)) =
-                    canonicalize_to_source(sub, lookup, &self.source_schemas)?
+                && let Some((source_id, canonical, crossed)) =
+                    canonicalize_to_source(sub, lookup, &self.sources)?
                 && self
-                    .record_extraction(root_plan, source_id, canonical)?
-                    .is_some()
+                    .record_extraction(root_plan, source_id, canonical, crossed, None)?
+                    .1
             {
                 return Ok(TreeNodeRecursion::Jump);
             }
@@ -530,8 +645,8 @@ impl<'a> AnalysisState<'a> {
     ) -> Result<Transformed<Expr>> {
         expr.transform_down(|sub| {
             if is_candidate_leaf_expr(&sub)
-                && let Some((source_id, canonical)) =
-                    canonicalize_to_source(&sub, lookup, &self.source_schemas)?
+                && let Some((source_id, canonical, _)) =
+                    canonicalize_to_source(&sub, lookup, &self.sources)?
                 && let Some(key) = self.lookup_extraction(source_id, &canonical)
                 && let Some(col) = available.get(&key)
             {
@@ -565,6 +680,11 @@ fn is_candidate_leaf_expr(expr: &Expr) -> bool {
     }
 }
 
+fn is_nullary_leaf(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(func) if func.args.is_empty())
+        && expr.placement() == ExpressionPlacement::MoveTowardsLeafNodes
+}
+
 fn is_subquery(expr: &Expr) -> bool {
     matches!(
         expr,
@@ -592,14 +712,16 @@ fn unalias(expr: &Expr) -> &Expr {
 
 /// Rewrites all `Expr::Column` leaves inside `expr` to their canonical source
 /// columns if every column reference resolves to the same `SourceId` and `expr`
-/// contains no subqueries or lambdas.
+/// contains no subqueries or lambdas. The `bool` is true if a column crossed a
+/// node that copies or buffers rows.
 fn canonicalize_to_source(
     expr: &Expr,
     lookup: &dyn OriginLookup,
-    source_schemas: &[DFSchemaRef],
-) -> Result<Option<(SourceId, Expr)>> {
+    sources: &[Source],
+) -> Result<Option<(SourceId, Expr, bool)>> {
     let mut target_source: Option<SourceId> = None;
     let mut abort = false;
+    let mut crossed = false;
 
     let rewritten = expr.clone().transform_up(|node| {
         if abort {
@@ -629,7 +751,8 @@ fn canonicalize_to_source(
                     }
                     Some(_) => {}
                 }
-                let source_schema = &source_schemas[origin.source_id.0];
+                crossed |= origin.crossed;
+                let source_schema = &sources[origin.source_id.0].schema;
                 let (q, f) = source_schema.qualified_field(origin.col_idx);
                 Ok(Transformed::yes(Expr::Column(Column::new(
                     q.cloned(),
@@ -644,6 +767,14 @@ fn canonicalize_to_source(
         return Ok(None);
     }
     let source_id = match target_source {
+        // A nullary scan-metadata UDF has a value only at its scan.
+        Some(id)
+            if expr.exists(|e| Ok(is_nullary_leaf(e)))?
+                && (lookup.unique_scan() != Some(id)
+                    || !matches!(sources[id.0].kind, SourceKind::TableScan)) =>
+        {
+            return Ok(None);
+        }
         Some(id) => id,
         None => {
             let Some(id) = lookup.unique_scan() else {
@@ -652,7 +783,7 @@ fn canonicalize_to_source(
             id
         }
     };
-    Ok(Some((source_id, rewritten.data)))
+    Ok(Some((source_id, rewritten.data, crossed)))
 }
 
 /// Scans the plan (including nested subqueries) for any pre-existing
@@ -731,7 +862,7 @@ fn rewrite_plan_root(
     let _ = analyze_node(&plan, &plan, &mut state)?;
 
     let mut transformed = false;
-    let plan = if !state.remaining_uses.is_empty() {
+    let plan = if !state.all_extracted_names.is_empty() {
         let orig_schema = Arc::clone(plan.schema());
         let (rewritten, _, _) = rewrite_node(plan, &mut state)?;
         let restored = strip_extra_columns(
@@ -834,10 +965,8 @@ fn analyze_node(
                 SourceKind::TableScan,
             );
             Ok(NodeLineage {
-                cols: (0..scan.projected_schema.fields().len())
-                    .map(|col_idx| Some(ColOrigin { source_id, col_idx }))
-                    .collect(),
                 unique_scan: Some(source_id),
+                ..NodeLineage::produced(source_id, scan.projected_schema.fields().len())
             })
         }
         LogicalPlan::Projection(proj) => {
@@ -873,10 +1002,11 @@ fn analyze_node(
             let input_lineage = analyze_node(root_plan, &filter.input, state)?;
             let lookup = SingleInputLookup::new(filter.input.schema(), &input_lineage);
             state.analyze_expr(root_plan, &filter.predicate, &lookup)?;
-            Ok(input_lineage)
+            Ok(input_lineage.crossed())
         }
         LogicalPlan::Sort(sort) => {
-            let input_lineage = analyze_node(root_plan, &sort.input, state)?;
+            // A sort buffers its input, so its own keys benefit too.
+            let input_lineage = analyze_node(root_plan, &sort.input, state)?.crossed();
             let lookup = SingleInputLookup::new(sort.input.schema(), &input_lineage);
             for sort_expr in &sort.expr {
                 state.analyze_expr(root_plan, &sort_expr.expr, &lookup)?;
@@ -884,11 +1014,13 @@ fn analyze_node(
             Ok(input_lineage)
         }
         LogicalPlan::Limit(limit) => analyze_node(root_plan, &limit.input, state),
-        LogicalPlan::Repartition(repart) => analyze_node(root_plan, &repart.input, state),
+        LogicalPlan::Repartition(repart) => {
+            Ok(analyze_node(root_plan, &repart.input, state)?.crossed())
+        }
         LogicalPlan::SubqueryAlias(alias) => analyze_node(root_plan, &alias.input, state),
         LogicalPlan::Join(join) => {
-            let left_lineage = analyze_node(root_plan, &join.left, state)?;
-            let right_lineage = analyze_node(root_plan, &join.right, state)?;
+            let left_lineage = analyze_node(root_plan, &join.left, state)?.crossed();
+            let right_lineage = analyze_node(root_plan, &join.right, state)?.crossed();
             let left_lookup = SingleInputLookup::new(join.left.schema(), &left_lineage);
             let right_lookup =
                 SingleInputLookup::new(join.right.schema(), &right_lineage);
@@ -920,56 +1052,44 @@ fn analyze_node(
             for expr in &agg.aggr_expr {
                 state.analyze_expr(root_plan, expr, &lookup)?;
             }
-            Ok(NodeLineage::barrier(agg.schema.fields().len()))
+            Ok(analyze_opaque(plan, state))
         }
         LogicalPlan::Window(window) => {
-            let input_lineage = analyze_node(root_plan, &window.input, state)?;
+            let input_lineage = analyze_node(root_plan, &window.input, state)?.crossed();
             let lookup = SingleInputLookup::new(window.input.schema(), &input_lineage);
             for expr in &window.window_expr {
                 state.analyze_expr(root_plan, expr, &lookup)?;
             }
-            Ok(NodeLineage::barrier(window.schema.fields().len()))
+            let source_id =
+                state.register_source(Arc::clone(&window.schema), SourceKind::Opaque);
+            Ok(input_lineage.append_produced(source_id, window.schema.fields().len()))
         }
         LogicalPlan::Union(union) => {
             let mut branch_lineages = Vec::with_capacity(union.inputs.len());
             for input in &union.inputs {
                 branch_lineages.push(analyze_node(root_plan, input, state)?);
             }
-            let width = union.schema.fields().len();
-            let traceable: Vec<bool> = (0..width)
-                .map(|col_idx| {
-                    !branch_lineages.is_empty()
-                        && branch_lineages
-                            .iter()
-                            .all(|l| l.cols.get(col_idx).copied().flatten().is_some())
-                })
-                .collect();
-            let union_id = state.register_source(
+            let len = union.schema.fields().len();
+            let union_id = SourceId(state.sources.len());
+            let lineage = NodeLineage::union(union_id, len, &branch_lineages);
+            state.register_source(
                 Arc::clone(&union.schema),
                 SourceKind::Union { branch_lineages },
             );
-            let cols = traceable
-                .into_iter()
-                .enumerate()
-                .map(|(col_idx, ok)| {
-                    ok.then_some(ColOrigin {
-                        source_id: union_id,
-                        col_idx,
-                    })
-                })
-                .collect();
-            Ok(NodeLineage {
-                cols,
-                unique_scan: None,
-            })
+            Ok(lineage)
         }
         other => {
             for input in other.inputs() {
                 let _ = analyze_node(root_plan, input, state)?;
             }
-            Ok(NodeLineage::barrier(other.schema().fields().len()))
+            Ok(analyze_opaque(other, state))
         }
     }
+}
+
+fn analyze_opaque(plan: &LogicalPlan, state: &mut AnalysisState<'_>) -> NodeLineage {
+    let source_id = state.register_source(Arc::clone(plan.schema()), SourceKind::Opaque);
+    NodeLineage::produced(source_id, plan.schema().fields().len())
 }
 
 fn projection_output_lineage(
@@ -986,7 +1106,11 @@ fn projection_output_lineage(
                 let idx = input_schema.index_of_column(c).ok()?;
                 input_lineage.cols.get(idx).copied().flatten()
             } else {
-                computed_source.map(|source_id| ColOrigin { source_id, col_idx })
+                computed_source.map(|source_id| ColOrigin {
+                    source_id,
+                    col_idx,
+                    crossed: false,
+                })
             }
         })
         .collect();
@@ -1035,38 +1159,18 @@ fn rewrite_node(
     match plan {
         LogicalPlan::TableScan(scan) => {
             let source_id = state.next_rewrite_source_id();
-            let scan_lineage = NodeLineage {
-                cols: (0..scan.projected_schema.fields().len())
-                    .map(|col_idx| Some(ColOrigin { source_id, col_idx }))
-                    .collect(),
+            let lineage = NodeLineage {
                 unique_scan: Some(source_id),
+                ..NodeLineage::produced(source_id, scan.projected_schema.fields().len())
             };
-            let extractions = &state.extractions_by_source[source_id.0];
-            if extractions.is_empty() {
-                return Ok((LogicalPlan::TableScan(scan), HashMap::new(), scan_lineage));
-            }
-
-            let mut proj_exprs: Vec<Expr> = scan
-                .projected_schema
-                .iter()
-                .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
-                .collect();
-            let mut available = HashMap::with_capacity(extractions.len());
-            for (expr_idx, (canonical_expr, alias_name)) in extractions.iter().enumerate()
-            {
-                proj_exprs.push(canonical_expr.clone().alias(alias_name));
-                available.insert(
-                    ExtractionKey {
-                        source_id,
-                        expr_idx,
-                    },
-                    Column::new_unqualified(alias_name),
-                );
-            }
-
-            let proj =
-                Projection::try_new(proj_exprs, Arc::new(LogicalPlan::TableScan(scan)))?;
-            Ok((LogicalPlan::Projection(proj), available, scan_lineage))
+            let schema = Arc::clone(&scan.projected_schema);
+            let (plan, available) = state.extract_above(
+                LogicalPlan::TableScan(scan),
+                Some(source_id),
+                &schema,
+                HashMap::new(),
+            )?;
+            Ok((plan, available, lineage))
         }
         LogicalPlan::Projection(proj) => {
             let computes_column = computes_column(&proj);
@@ -1104,32 +1208,33 @@ fn rewrite_node(
             }
 
             let mut next_available = HashMap::new();
-            if let Some(source_id) = source_id {
-                let resolved_exprs = state
-                    .projection_exprs
-                    .remove(&source_id)
-                    .unwrap_or_default();
-                for (expr_idx, mut expr) in resolved_exprs.into_iter().enumerate() {
-                    if !input_is_table_scan {
-                        expr = state.rewrite_expr(expr, &lookup, &available)?.data;
-                    }
-                    let alias = &state.extractions_by_source[source_id.0][expr_idx].1;
-                    new_exprs.push(expr.alias(alias));
-                    next_available.insert(
-                        ExtractionKey {
-                            source_id,
-                            expr_idx,
-                        },
-                        Column::new_unqualified(alias),
-                    );
+            for (expr_idx, extraction) in source_id
+                .map(|id| state.sources[id.0].extractions.clone())
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let (Placement::Inline(mut expr), Some(alias)) =
+                    (extraction.placement, extraction.alias)
+                else {
+                    continue;
+                };
+                if !input_is_table_scan {
+                    expr = state.rewrite_expr(expr, &lookup, &available)?.data;
                 }
+                next_available.insert(
+                    ExtractionKey {
+                        source_id: source_id.expect("extractions have a source"),
+                        expr_idx,
+                    },
+                    Column::new_unqualified(&alias),
+                );
+                new_exprs.push(expr.alias(alias));
             }
 
             // Thread only extracted columns still needed by ancestors above this Projection.
-            let mut threaded: Vec<(ExtractionKey, Column)> = available
-                .into_iter()
-                .filter(|(k, _)| state.remaining_uses.get(k).copied().unwrap_or(0) > 0)
-                .collect();
+            let mut threaded: Vec<(ExtractionKey, Column)> =
+                state.still_needed(available).into_iter().collect();
             threaded.sort_by_key(|(k, _)| *k);
 
             for (k, col) in threaded {
@@ -1138,11 +1243,13 @@ fn rewrite_node(
             }
 
             let new_proj = Projection::try_new(new_exprs, Arc::new(new_input))?;
-            Ok((
+            let (plan, available) = state.extract_above(
                 LogicalPlan::Projection(new_proj),
+                source_id,
+                &orig_schema,
                 next_available,
-                output_lineage,
-            ))
+            )?;
+            Ok((plan, available, output_lineage))
         }
         LogicalPlan::Filter(filter) => {
             let orig_input_schema = Arc::clone(filter.input.schema());
@@ -1307,13 +1414,7 @@ fn rewrite_node(
                 new_group_expr,
                 new_aggr_expr,
             )?);
-            let restored = strip_extra_columns(
-                new_agg,
-                orig_schema.as_ref(),
-                &state.all_extracted_names,
-            )?;
-            let out_lineage = NodeLineage::barrier(orig_schema.fields().len());
-            Ok((restored, HashMap::new(), out_lineage))
+            rewrite_opaque(new_agg, &orig_schema, state)
         }
         LogicalPlan::Window(window) => {
             let orig_schema = Arc::clone(&window.schema);
@@ -1332,46 +1433,45 @@ fn rewrite_node(
                 new_window_expr,
                 Arc::new(new_input),
             )?);
-            let restored = strip_extra_columns(
+            let source_id = state.next_rewrite_source_id();
+            let (plan, available) = state.extract_above(
                 new_window,
-                orig_schema.as_ref(),
-                &state.all_extracted_names,
+                Some(source_id),
+                &orig_schema,
+                available,
             )?;
-            let out_lineage = NodeLineage::barrier(orig_schema.fields().len());
-            Ok((restored, HashMap::new(), out_lineage))
+            let lineage =
+                input_lineage.append_produced(source_id, orig_schema.fields().len());
+            Ok((plan, available, lineage))
         }
         LogicalPlan::Union(Union { inputs, schema }) => {
             let mut rewritten_branches = Vec::with_capacity(inputs.len());
+            let mut branch_lineages = Vec::with_capacity(inputs.len());
             for input in inputs {
                 let orig_schema = Arc::clone(input.schema());
                 let (rewritten, avail, lineage) =
                     rewrite_node(Arc::unwrap_or_clone(input), state)?;
-                rewritten_branches.push((orig_schema, rewritten, avail, lineage));
+                branch_lineages.push(lineage);
+                rewritten_branches.push((orig_schema, rewritten, avail));
             }
             let union_id = state.next_rewrite_source_id();
-            let width = schema.fields().len();
-            let union_cols: Vec<Option<ColOrigin>> = (0..width)
-                .map(|col_idx| {
-                    (!rewritten_branches.is_empty()
-                        && rewritten_branches.iter().all(|(_, _, _, l)| {
-                            l.cols.get(col_idx).copied().flatten().is_some()
-                        }))
-                    .then_some(ColOrigin {
-                        source_id: union_id,
-                        col_idx,
-                    })
+            let union_lineage =
+                NodeLineage::union(union_id, schema.fields().len(), &branch_lineages);
+            let extractions: Vec<_> = state.sources[union_id.0]
+                .extractions
+                .iter()
+                .enumerate()
+                .filter_map(|(expr_idx, e)| match (&e.placement, &e.alias) {
+                    (Placement::Branches(keys), Some(alias)) => {
+                        Some((expr_idx, keys.clone(), alias.clone()))
+                    }
+                    _ => None,
                 })
                 .collect();
-            let union_lineage = NodeLineage {
-                cols: union_cols,
-                unique_scan: None,
-            };
-
-            let extractions = state.extractions_by_source[union_id.0].clone();
             if extractions.is_empty() {
                 let new_inputs = rewritten_branches
                     .into_iter()
-                    .map(|(orig_schema, rewritten, _, _)| {
+                    .map(|(orig_schema, rewritten, _)| {
                         Ok(Arc::new(strip_extra_columns(
                             rewritten,
                             orig_schema.as_ref(),
@@ -1379,23 +1479,20 @@ fn rewrite_node(
                         )?))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                return Ok((
-                    LogicalPlan::Union(Union {
-                        inputs: new_inputs,
-                        schema,
-                    }),
+                // A rewritten branch can have a column that is nullable now, so the
+                // union needs a new schema.
+                let union = LogicalPlan::Union(Union::try_new(new_inputs)?);
+                let (plan, available) = state.extract_above(
+                    union,
+                    Some(union_id),
+                    &schema,
                     HashMap::new(),
-                    union_lineage,
-                ));
+                )?;
+                return Ok((plan, available, union_lineage));
             }
 
-            let branch_key_rows = state
-                .union_branch_keys
-                .get(&union_id)
-                .cloned()
-                .unwrap_or_default();
             let mut new_inputs = Vec::with_capacity(rewritten_branches.len());
-            for (branch_idx, (orig_schema, rewritten, avail, _)) in
+            for (branch_idx, (orig_schema, rewritten, avail)) in
                 rewritten_branches.into_iter().enumerate()
             {
                 let mut exprs: Vec<Expr> = rewritten
@@ -1414,8 +1511,8 @@ fn rewrite_node(
                     })
                     .collect();
 
-                for (expr_idx, (_, union_alias)) in extractions.iter().enumerate() {
-                    let branch_key = branch_key_rows[expr_idx][branch_idx];
+                for (_, branch_keys, union_alias) in &extractions {
+                    let branch_key = branch_keys[branch_idx];
                     if let Some(cnt) = state.remaining_uses.get_mut(&branch_key) {
                         *cnt = cnt.saturating_sub(1);
                     }
@@ -1433,7 +1530,7 @@ fn rewrite_node(
             }
 
             let mut union_avail = HashMap::with_capacity(extractions.len());
-            for (expr_idx, (_, union_alias)) in extractions.into_iter().enumerate() {
+            for (expr_idx, _, union_alias) in extractions {
                 union_avail.insert(
                     ExtractionKey {
                         source_id: union_id,
@@ -1444,7 +1541,9 @@ fn rewrite_node(
             }
 
             let new_union = LogicalPlan::Union(Union::try_new(new_inputs)?);
-            Ok((new_union, union_avail, union_lineage))
+            let (plan, available) =
+                state.extract_above(new_union, Some(union_id), &schema, union_avail)?;
+            Ok((plan, available, union_lineage))
         }
         other => rewrite_barrier_node(other, state),
     }
@@ -1456,7 +1555,7 @@ fn rewrite_barrier_node(
     plan: LogicalPlan,
     state: &mut AnalysisState<'_>,
 ) -> Result<RewriteResult> {
-    let out_len = plan.schema().fields().len();
+    let orig_schema = Arc::clone(plan.schema());
     let new_plan = plan
         .map_children(|child| {
             let orig_schema = Arc::clone(child.schema());
@@ -1470,7 +1569,20 @@ fn rewrite_barrier_node(
         })?
         .data;
 
-    Ok((new_plan, HashMap::new(), NodeLineage::barrier(out_len)))
+    rewrite_opaque(new_plan, &orig_schema, state)
+}
+
+/// Finishes the rewrite of a node that produces all of its columns.
+fn rewrite_opaque(
+    plan: LogicalPlan,
+    orig_schema: &DFSchema,
+    state: &mut AnalysisState<'_>,
+) -> Result<RewriteResult> {
+    let source_id = state.next_rewrite_source_id();
+    let (plan, available) =
+        state.extract_above(plan, Some(source_id), orig_schema, HashMap::new())?;
+    let lineage = NodeLineage::produced(source_id, orig_schema.fields().len());
+    Ok((plan, available, lineage))
 }
 
 /// Restores `target_schema` over `plan` by stripping any generated
@@ -1481,7 +1593,18 @@ fn strip_extra_columns(
     target_schema: &DFSchema,
     extracted_names: &HashSet<String>,
 ) -> Result<LogicalPlan> {
-    if plan.schema().as_ref() == target_schema {
+    restore_schema(plan, target_schema, extracted_names, std::iter::empty())
+}
+
+/// Like [`strip_extra_columns`], but the output also has the columns of `keep`.
+fn restore_schema(
+    plan: LogicalPlan,
+    target_schema: &DFSchema,
+    extracted_names: &HashSet<String>,
+    keep: impl Iterator<Item = Column>,
+) -> Result<LogicalPlan> {
+    let keep: Vec<_> = keep.collect();
+    if keep.is_empty() && plan.schema().as_ref() == target_schema {
         return Ok(plan);
     }
 
@@ -1500,7 +1623,7 @@ fn strip_extra_columns(
     }
 
     let mut needs_projection =
-        plan.schema().fields().len() != target_schema.fields().len();
+        plan.schema().fields().len() != target_schema.fields().len() + keep.len();
     let mut exprs = Vec::with_capacity(target_schema.fields().len());
     for ((cur_q, cur_f), (tgt_q, tgt_f)) in
         kept_fields.into_iter().zip(target_schema.iter())
@@ -1517,6 +1640,7 @@ fn strip_extra_columns(
     if !needs_projection {
         return Ok(plan);
     }
+    exprs.extend(keep.into_iter().map(Expr::Column));
 
     Ok(LogicalPlan::Projection(Projection::try_new(
         exprs,
@@ -2021,11 +2145,202 @@ mod tests {
         Ok(())
     }
 
+    /// Optimizes `plan` with the default rules, two times. The second run must
+    /// give the same plan, except for the numbers of the generated aliases.
+    fn optimize_twice(plan: LogicalPlan) -> Result<LogicalPlan> {
+        fn renumber(plan: &LogicalPlan) -> String {
+            let text = plan.display_indent().to_string();
+            let mut ids: Vec<String> = vec![];
+            text.split(EXTRACTED_PREFIX)
+                .enumerate()
+                .map(|(i, part)| {
+                    if i == 0 {
+                        return part.to_string();
+                    }
+                    let end = part[1..]
+                        .find(|c: char| !c.is_ascii_digit())
+                        .map_or(part.len(), |n| n + 1);
+                    let (id, rest) = part.split_at(end);
+                    let n = ids.iter().position(|x| x == id).unwrap_or_else(|| {
+                        ids.push(id.to_string());
+                        ids.len() - 1
+                    });
+                    format!("e{n}{rest}")
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        }
+        let config = OptimizerContext::new();
+        let once = Optimizer::new().optimize(plan, &config, |_, _| {})?;
+        let twice = Optimizer::new().optimize(once.clone(), &config, |_, _| {})?;
+        assert_eq!(renumber(&once), renumber(&twice));
+        Ok(once)
+    }
+
+    fn computed_column() -> Result<LogicalPlanBuilder> {
+        LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![(col("a") + lit(1u32)).alias("x"), col("b")])
+    }
+
     #[test]
-    fn mixed_branch_union_all_falls_back_cleanly() -> Result<()> {
+    fn extracts_above_computed_column() -> Result<()> {
+        // Only the leaf value goes through the sort
+        let plan = computed_column()?
+            .sort(vec![col("b").sort(true, false)])?
+            .project(vec![leaf_udf_expr(col("x"))])?
+            .build()?;
+        insta::assert_snapshot!(format!("{}", optimize_twice(plan)?), @"
+        Projection: __datafusion_extracted_1 AS leaf_udf(x)
+          Sort: test.b ASC NULLS LAST
+            Projection: test.b, leaf_udf(test.a + UInt32(1)) AS __datafusion_extracted_1
+              TableScan: test projection=[a, b]
+        ");
+
+        // Every other reader of `x` shares the column, so it is computed once
+        let plan = computed_column()?
+            .sort(vec![col("b").sort(true, false)])?
+            .project(vec![leaf_udf_expr(col("x")), col("x")])?
+            .build()?;
+        insta::assert_snapshot!(format!("{}", optimize_twice(plan)?), @"
+        Projection: __datafusion_extracted_1 AS leaf_udf(x), x
+          Sort: test.b ASC NULLS LAST
+            Projection: x, test.b, leaf_udf(x) AS __datafusion_extracted_1
+              Projection: test.a + UInt32(1) AS x, test.b
+                TableScan: test projection=[a, b]
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_extract_directly_above_producer() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(vec![col("a")], Vec::<Expr>::new())?
+            .filter(leaf_udf_expr(col("a")).eq(lit(1u32)))?
+            .limit(0, Some(5))?
+            .build()?;
+        let res =
+            ScanExpressionPushdown::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(!res.transformed);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_volatile_leaf_column_once() -> Result<()> {
+        use crate::test::udfs::PlacementTestUDF;
+        use datafusion_expr::{ScalarUDF, Volatility};
+
+        let volatile = ScalarUDF::new_from_impl(
+            PlacementTestUDF::new()
+                .with_placement(ExpressionPlacement::MoveTowardsLeafNodes)
+                .with_volatility(Volatility::Volatile),
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![volatile.call(vec![col("a")]).alias("v"), col("b")])?
+            .sort(vec![col("b").sort(true, false)])?
+            .project(vec![leaf_udf_expr(col("v")), col("v")])?
+            .build()?;
+        insta::assert_snapshot!(format!("{}", optimize_twice(plan)?), @"
+        Projection: __datafusion_extracted_1 AS leaf_udf(v), v
+          Sort: test.b ASC NULLS LAST
+            Projection: v, test.b, leaf_udf(v) AS __datafusion_extracted_1
+              Projection: leaf_udf(test.a) AS v, test.b
+                TableScan: test projection=[a, b]
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn nullary_leaf_goes_only_to_scans() -> Result<()> {
+        use crate::test::udfs::PlacementTestUDF;
+        use datafusion_expr::{ScalarUDF, Signature, Volatility};
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Nullary(Signature);
+        impl datafusion_expr::ScalarUDFImpl for Nullary {
+            fn name(&self) -> &str {
+                "nullary"
+            }
+            fn signature(&self) -> &Signature {
+                &self.0
+            }
+            fn return_type(
+                &self,
+                _: &[arrow::datatypes::DataType],
+            ) -> Result<arrow::datatypes::DataType> {
+                Ok(arrow::datatypes::DataType::UInt32)
+            }
+            fn invoke_with_args(
+                &self,
+                _: datafusion_expr::ScalarFunctionArgs,
+            ) -> Result<datafusion_expr::ColumnarValue> {
+                unreachable!()
+            }
+            fn placement(&self, _: &[ExpressionPlacement]) -> ExpressionPlacement {
+                ExpressionPlacement::MoveTowardsLeafNodes
+            }
+        }
+        let nullary = || {
+            ScalarUDF::new_from_impl(Nullary(Signature::nullary(Volatility::Volatile)))
+                .call(vec![])
+        };
+
+        // Computed column and window: one scan
+        let window = datafusion_functions_window::row_number::row_number();
+        let plan = computed_column()?
+            .window(vec![window])?
+            .sort(vec![col("x").sort(true, false)])?
+            .project(vec![nullary(), col("x"), col("row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")])?
+            .build()?;
+        insta::assert_snapshot!(format!("{}", optimize_twice(plan)?), @"
+        Projection: __datafusion_extracted_1 AS nullary(), x, row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+          Sort: x ASC NULLS LAST
+            WindowAggr: windowExpr=[[row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+              Projection: test.a + UInt32(1) AS x, nullary() AS __datafusion_extracted_1
+                TableScan: test projection=[a]
+        ");
+
+        // A union has one scan per branch
+        let plan = computed_column()?
+            .union(computed_column()?.build()?)?
+            .project(vec![nullary()])?
+            .build()?;
+        insta::assert_snapshot!(format!("{}", optimize_twice(plan)?), @"
+        Projection: __datafusion_extracted_1 AS nullary()
+          Union
+            Projection: nullary() AS __datafusion_extracted_1
+              TableScan: test projection=[]
+            Projection: nullary() AS __datafusion_extracted_1
+              TableScan: test projection=[]
+        ");
+
+        // A branch without a scan, and a join: no extraction
+        let agg = computed_column()?
+            .aggregate(vec![col("x"), col("b")], Vec::<Expr>::new())?
+            .build()?;
+        let leaf = ScalarUDF::new_from_impl(
+            PlacementTestUDF::new()
+                .with_placement(ExpressionPlacement::MoveTowardsLeafNodes),
+        );
+        for input in [
+            computed_column()?.union(agg.clone())?,
+            LogicalPlanBuilder::from(agg).sort(vec![col("x").sort(true, false)])?,
+            computed_column()?.cross_join(
+                LogicalPlanBuilder::from(test_table_scan()?)
+                    .alias("r")?
+                    .build()?,
+            )?,
+        ] {
+            let plan = input.project(vec![leaf.call(vec![nullary()])])?.build()?;
+            let res =
+                ScanExpressionPushdown::new().rewrite(plan, &OptimizerContext::new())?;
+            assert!(!res.transformed, "{}", res.data);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_in_every_branch_of_mixed_union_all() -> Result<()> {
         // Branch 1 passes through a scan column `a`; branch 2 computes `a + 1 AS a`.
-        // Because branch 2 has no direct scan origin for `a`, leaf_udf(u.a) above
-        // the Union must stay in place without error.
         let b1 = LogicalPlanBuilder::from(test_table_scan()?)
             .project(vec![col("a")])?
             .build()?;
@@ -2041,12 +2356,13 @@ mod tests {
         let optimized = optimize(plan)?;
         insta::assert_snapshot!(
             format!("{optimized}"),
-            @r"
-        Projection: leaf_udf(u.a)
+            @"
+        Projection: u.__datafusion_extracted_1 AS leaf_udf(u.a)
           SubqueryAlias: u
             Union
-              TableScan: test projection=[a]
-              Projection: test.a + UInt32(1) AS a
+              Projection: leaf_udf(test.a) AS __datafusion_extracted_1
+                TableScan: test projection=[a]
+              Projection: leaf_udf(test.a + UInt32(1)) AS __datafusion_extracted_1
                 TableScan: test projection=[a]
         "
         );

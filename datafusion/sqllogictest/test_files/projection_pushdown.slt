@@ -3092,14 +3092,14 @@ query TT
 EXPLAIN SELECT s['a'] FROM (SELECT s, v FROM t_25447 WHERE v > 0) WHERE s['a'] > 0;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_2 AS t_25447.s[a]
+01)Projection: __datafusion_extracted_1 AS t_25447.s[a]
 02)--Filter: t_25447.v > Int32(0) AND __datafusion_extracted_1 > Int32(0)
-03)----Projection: get_field(t_25447.s, Utf8("a")) AS __datafusion_extracted_1, t_25447.v, get_field(t_25447.s, Utf8("a")) AS __datafusion_extracted_2
+03)----Projection: t_25447.v, get_field(t_25447.s, Utf8("a")) AS __datafusion_extracted_1
 04)------TableScan: t_25447 projection=[v, s]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_extracted_2@0 as t_25447.s[a]]
-02)--FilterExec: v@1 > 0 AND __datafusion_extracted_1@0 > 0, projection=[__datafusion_extracted_2@2]
-03)----ProjectionExec: expr=[get_field(s@1, a) as __datafusion_extracted_1, v@0 as v, get_field(s@1, a) as __datafusion_extracted_2]
+01)ProjectionExec: expr=[__datafusion_extracted_1@0 as t_25447.s[a]]
+02)--FilterExec: v@0 > 0 AND __datafusion_extracted_1@1 > 0, projection=[__datafusion_extracted_1@1]
+03)----ProjectionExec: expr=[v@0 as v, get_field(s@1, a) as __datafusion_extracted_1]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
@@ -3133,25 +3133,25 @@ ORDER BY s['a'];
 ----
 logical_plan
 01)Sort: u.s[a] ASC NULLS LAST
-02)--Projection: __datafusion_extracted_1 AS u.s[a]
+02)--Projection: u.__datafusion_extracted_1 AS u.s[a]
 03)----SubqueryAlias: u
 04)------Union
-05)--------Projection: __datafusion_extracted_1
+05)--------Projection: get_field(CAST(t_union_mixed.s AS Struct("a": Int64, "b": Utf8View)), Utf8("a")) AS __datafusion_extracted_1
 06)----------Filter: get_field(CAST(t_union_mixed.s AS Struct("a": Int64, "b": Utf8View)), Utf8("a")) >= Int64(15)
-07)------------Projection: get_field(CAST(t_union_mixed.s AS Struct("a": Int64, "b": Utf8View)), Utf8("a")) AS __datafusion_extracted_1, t_union_mixed.s
-08)--------------TableScan: t_union_mixed projection=[s]
-09)--------Projection: Int64(20) AS __datafusion_extracted_1
-10)----------EmptyRelation: rows=1
+07)------------TableScan: t_union_mixed projection=[s]
+08)--------Projection: Int64(20) AS __datafusion_extracted_1
+09)----------EmptyRelation: rows=1
 physical_plan
 01)SortPreservingMergeExec: [u.s[a]@0 ASC NULLS LAST]
 02)--ProjectionExec: expr=[__datafusion_extracted_1@0 as u.s[a]]
 03)----UnionExec
-04)------SortExec: expr=[__datafusion_extracted_1@0 ASC NULLS LAST], preserve_partitioning=[false]
-05)--------FilterExec: get_field(CAST(s@1 AS Struct("a": Int64, "b": Utf8View)), a) >= 15, projection=[__datafusion_extracted_1@0]
-06)----------ProjectionExec: expr=[get_field(CAST(s@0 AS Struct("a": Int64, "b": Utf8View)), a) as __datafusion_extracted_1, s@0 as s]
-07)------------DataSourceExec: partitions=1, partition_sizes=[1]
-08)------ProjectionExec: expr=[CAST(20 AS Int64;N) as __datafusion_extracted_1]
-09)--------PlaceholderRowExec
+04)------SortExec: expr=[__datafusion_extracted_1@0 ASC NULLS LAST], preserve_partitioning=[true]
+05)--------ProjectionExec: expr=[get_field(CAST(s@0 AS Struct("a": Int64, "b": Utf8View)), a) as __datafusion_extracted_1]
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------FilterExec: get_field(CAST(s@0 AS Struct("a": Int64, "b": Utf8View)), a) >= 15
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)------ProjectionExec: expr=[CAST(20 AS Int64;N) as __datafusion_extracted_1]
+10)--------PlaceholderRowExec
 
 statement ok
 DROP TABLE t_union_mixed;

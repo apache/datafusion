@@ -1932,14 +1932,14 @@ query TT
 explain select sum(s['b']) from struct_ctor_view;
 ----
 logical_plan
-01)Projection: sum(__datafusion_extracted_1) AS sum(struct_ctor_view.s[b])
-02)--Aggregate: groupBy=[[]], aggr=[[sum(CAST(__datafusion_extracted_1 AS Int64))]]
+01)Projection: sum(struct_ctor_view.__datafusion_extracted_1) AS sum(struct_ctor_view.s[b])
+02)--Aggregate: groupBy=[[]], aggr=[[sum(CAST(struct_ctor_view.__datafusion_extracted_1 AS Int64))]]
 03)----SubqueryAlias: struct_ctor_view
 04)------Projection: struct_ctor_null.b AS __datafusion_extracted_1
 05)--------TableScan: struct_ctor_null projection=[b]
 physical_plan
-01)ProjectionExec: expr=[sum(__datafusion_extracted_1)@0 as sum(struct_ctor_view.s[b])]
-02)--AggregateExec: mode=Single, gby=[], aggr=[sum(__datafusion_extracted_1)]
+01)ProjectionExec: expr=[sum(struct_ctor_view.__datafusion_extracted_1)@0 as sum(struct_ctor_view.s[b])]
+02)--AggregateExec: mode=Single, gby=[], aggr=[sum(struct_ctor_view.__datafusion_extracted_1)]
 03)----ProjectionExec: expr=[b@0 as __datafusion_extracted_1]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
@@ -1948,18 +1948,18 @@ query TT
 explain select max(s['outer']) from (select named_struct('outer', s['x'], 'other', b) as s from (select * from struct_ctor_nested order by a limit 5));
 ----
 logical_plan
-01)Projection: max(__datafusion_extracted_1) AS max(s[outer])
-02)--Aggregate: groupBy=[[]], aggr=[[max(__datafusion_extracted_1)]]
-03)----Projection: __datafusion_extracted_1
+01)Projection: max(__datafusion_extracted_2) AS max(s[outer])
+02)--Aggregate: groupBy=[[]], aggr=[[max(__datafusion_extracted_2)]]
+03)----Projection: __datafusion_extracted_1 AS __datafusion_extracted_2
 04)------Sort: struct_ctor_nested.a ASC NULLS LAST, fetch=5
-05)--------Projection: get_field(struct_ctor_nested.s, Utf8("x")) AS __datafusion_extracted_1, struct_ctor_nested.a
+05)--------Projection: struct_ctor_nested.a, get_field(struct_ctor_nested.s, Utf8("x")) AS __datafusion_extracted_1
 06)----------TableScan: struct_ctor_nested projection=[a, s]
 physical_plan
-01)ProjectionExec: expr=[max(__datafusion_extracted_1)@0 as max(s[outer])]
-02)--AggregateExec: mode=Single, gby=[], aggr=[max(__datafusion_extracted_1)]
-03)----ProjectionExec: expr=[__datafusion_extracted_1@0 as __datafusion_extracted_1]
-04)------SortExec: TopK(fetch=5), expr=[a@1 ASC NULLS LAST], preserve_partitioning=[false]
-05)--------ProjectionExec: expr=[get_field(s@1, x) as __datafusion_extracted_1, a@0 as a]
+01)ProjectionExec: expr=[max(__datafusion_extracted_2)@0 as max(s[outer])]
+02)--AggregateExec: mode=Single, gby=[], aggr=[max(__datafusion_extracted_2)]
+03)----ProjectionExec: expr=[__datafusion_extracted_1@1 as __datafusion_extracted_2]
+04)------SortExec: TopK(fetch=5), expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------ProjectionExec: expr=[a@0 as a, get_field(s@1, x) as __datafusion_extracted_1]
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Every branch builds the struct, so each scan reads one column
@@ -1990,16 +1990,13 @@ query TT
 explain select sum(s['b']) from (select case when a > 1 then named_struct('b', b) end as s from struct_ctor_null);
 ----
 logical_plan
-01)Projection: sum(__datafusion_extracted_1) AS sum(s[b])
-02)--Aggregate: groupBy=[[]], aggr=[[sum(CAST(__datafusion_extracted_1 AS Int64))]]
-03)----Projection: get_field(__common_expr_2, Utf8("b")) AS __datafusion_extracted_1
-04)------Projection: CASE WHEN struct_ctor_null.a > Int32(1) THEN named_struct(Utf8("b"), struct_ctor_null.b) END AS __common_expr_2
-05)--------TableScan: struct_ctor_null projection=[a, b]
+01)Aggregate: groupBy=[[]], aggr=[[sum(CAST(get_field(s, Utf8("b")) AS Int64))]]
+02)--Projection: CASE WHEN struct_ctor_null.a > Int32(1) THEN named_struct(Utf8("b"), struct_ctor_null.b) END AS s
+03)----TableScan: struct_ctor_null projection=[a, b]
 physical_plan
-01)ProjectionExec: expr=[sum(__datafusion_extracted_1)@0 as sum(s[b])]
-02)--AggregateExec: mode=Single, gby=[], aggr=[sum(__datafusion_extracted_1)]
-03)----ProjectionExec: expr=[get_field(CASE WHEN a@0 > 1 THEN named_struct(b, b@1) END, b) as __datafusion_extracted_1]
-04)------DataSourceExec: partitions=1, partition_sizes=[1]
+01)AggregateExec: mode=Single, gby=[], aggr=[sum(s[b])]
+02)--ProjectionExec: expr=[CASE WHEN a@0 > 1 THEN named_struct(b, b@1) END as s]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # The struct has a volatile field, so the plan must not evaluate it again
 query TT
@@ -2019,14 +2016,13 @@ query TT
 explain select v.s['x'] from (select b, case when a > 1 then s end as s from struct_ctor_nested) v join struct_ctor_null n on v.b = n.b;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_1 AS v.s[x]
+01)Projection: v.__datafusion_extracted_1 AS v.s[x]
 02)--Inner Join: v.b = n.b
 03)----SubqueryAlias: v
-04)------Projection: struct_ctor_nested.b, get_field(__common_expr_2, Utf8("x")) AS __datafusion_extracted_1
-05)--------Projection: CASE WHEN struct_ctor_nested.a > Int32(1) THEN struct_ctor_nested.s END AS __common_expr_2, struct_ctor_nested.b
-06)----------TableScan: struct_ctor_nested projection=[a, b, s]
-07)----SubqueryAlias: n
-08)------TableScan: struct_ctor_null projection=[b]
+04)------Projection: struct_ctor_nested.b, get_field(CASE WHEN struct_ctor_nested.a > Int32(1) THEN struct_ctor_nested.s END, Utf8("x")) AS __datafusion_extracted_1
+05)--------TableScan: struct_ctor_nested projection=[a, b, s]
+06)----SubqueryAlias: n
+07)------TableScan: struct_ctor_null projection=[b]
 physical_plan
 01)ProjectionExec: expr=[__datafusion_extracted_1@0 as v.s[x]]
 02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b@0, b@0)], projection=[__datafusion_extracted_1@1]
@@ -2039,18 +2035,18 @@ query TT
 explain select v.s['r'], v.s from (select b, named_struct('r', random()) as s from struct_ctor_nested) v join struct_ctor_null n on v.b = n.b;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_1 AS v.s[r], v.s
+01)Projection: v.__datafusion_extracted_1 AS v.s[r], v.s
 02)--Inner Join: v.b = n.b
-03)----Projection: get_field(v.s, Utf8("r")) AS __datafusion_extracted_1, v.b, v.s
-04)------SubqueryAlias: v
+03)----SubqueryAlias: v
+04)------Projection: struct_ctor_nested.b, s, get_field(s, Utf8("r")) AS __datafusion_extracted_1
 05)--------Projection: struct_ctor_nested.b, named_struct(Utf8("r"), random()) AS s
 06)----------TableScan: struct_ctor_nested projection=[b]
 07)----SubqueryAlias: n
 08)------TableScan: struct_ctor_null projection=[b]
 physical_plan
 01)ProjectionExec: expr=[__datafusion_extracted_1@0 as v.s[r], s@1 as s]
-02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b@1, b@0)], projection=[__datafusion_extracted_1@0, s@2]
-03)----ProjectionExec: expr=[get_field(s@1, r) as __datafusion_extracted_1, b@0 as b, s@1 as s]
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b@0, b@0)], projection=[__datafusion_extracted_1@2, s@1]
+03)----ProjectionExec: expr=[b@0 as b, s@1 as s, get_field(s@1, r) as __datafusion_extracted_1]
 04)------ProjectionExec: expr=[b@0 as b, named_struct(r, random()) as s]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 06)----DataSourceExec: partitions=1, partition_sizes=[1]
@@ -2060,25 +2056,24 @@ query TT
 explain select u.s['x'] from (select b, s from struct_ctor_nested union all select b, case when a > 1 then s end from struct_ctor_nested) u join struct_ctor_null n on u.b = n.b;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_1 AS u.s[x]
+01)Projection: u.__datafusion_extracted_1 AS u.s[x]
 02)--Inner Join: u.b = n.b
 03)----SubqueryAlias: u
 04)------Union
-05)--------Projection: get_field(struct_ctor_nested.s, Utf8("x")) AS __datafusion_extracted_1, struct_ctor_nested.b
+05)--------Projection: struct_ctor_nested.b, get_field(struct_ctor_nested.s, Utf8("x")) AS __datafusion_extracted_1
 06)----------TableScan: struct_ctor_nested projection=[b, s]
-07)--------Projection: get_field(__common_expr_2, Utf8("x")) AS __datafusion_extracted_1, struct_ctor_nested.b
-08)----------Projection: CASE WHEN struct_ctor_nested.a > Int32(1) THEN struct_ctor_nested.s END AS __common_expr_2, struct_ctor_nested.b
-09)------------TableScan: struct_ctor_nested projection=[a, b, s]
-10)----SubqueryAlias: n
-11)------TableScan: struct_ctor_null projection=[b]
+07)--------Projection: struct_ctor_nested.b, get_field(CASE WHEN struct_ctor_nested.a > Int32(1) THEN struct_ctor_nested.s END, Utf8("x")) AS __datafusion_extracted_1
+08)----------TableScan: struct_ctor_nested projection=[a, b, s]
+09)----SubqueryAlias: n
+10)------TableScan: struct_ctor_null projection=[b]
 physical_plan
 01)ProjectionExec: expr=[__datafusion_extracted_1@0 as u.s[x]]
-02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b@1, b@0)], projection=[__datafusion_extracted_1@0]
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b@0, b@0)], projection=[__datafusion_extracted_1@1]
 03)----CoalescePartitionsExec
 04)------UnionExec
-05)--------ProjectionExec: expr=[get_field(s@1, x) as __datafusion_extracted_1, b@0 as b]
+05)--------ProjectionExec: expr=[b@0 as b, get_field(s@1, x) as __datafusion_extracted_1]
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
-07)--------ProjectionExec: expr=[get_field(CASE WHEN a@0 > 1 THEN s@2 END, x) as __datafusion_extracted_1, b@1 as b]
+07)--------ProjectionExec: expr=[b@1 as b, get_field(CASE WHEN a@0 > 1 THEN s@2 END, x) as __datafusion_extracted_1]
 08)----------DataSourceExec: partitions=1, partition_sizes=[1]
 09)----DataSourceExec: partitions=1, partition_sizes=[1]
 
@@ -2089,23 +2084,25 @@ explain select s['x'], rn from (select s, row_number() over (order by a) rn from
 logical_plan
 01)Projection: __datafusion_extracted_1 AS struct_ctor_nested.s[x], row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
 02)--Filter: row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW < UInt64(3)
-03)----Projection: row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, get_field(struct_ctor_nested.s, Utf8("x")) AS __datafusion_extracted_1
+03)----Projection: row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, __datafusion_extracted_1
 04)------WindowAggr: windowExpr=[[row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-05)--------TableScan: struct_ctor_nested projection=[a, s]
+05)--------Projection: struct_ctor_nested.a, get_field(struct_ctor_nested.s, Utf8("x")) AS __datafusion_extracted_1
+06)----------TableScan: struct_ctor_nested projection=[a, s]
 physical_plan
 01)ProjectionExec: expr=[__datafusion_extracted_1@1 as struct_ctor_nested.s[x], row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@0 as rn]
 02)--FilterExec: row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@0 < 3
-03)----ProjectionExec: expr=[row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, get_field(s@1, x) as __datafusion_extracted_1]
+03)----ProjectionExec: expr=[row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, __datafusion_extracted_1@1 as __datafusion_extracted_1]
 04)------BoundedWindowAggExec: wdw=[row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [struct_ctor_nested.a ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
 05)--------SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+06)----------ProjectionExec: expr=[a@0 as a, get_field(s@1, x) as __datafusion_extracted_1]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # The aggregate produces the struct
 query TT
 explain select v.s['x'] from (select b, first_value(s) s from struct_ctor_nested group by b) v join struct_ctor_null n on v.b = n.b;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_1 AS v.s[x]
+01)Projection: v.__datafusion_extracted_1 AS v.s[x]
 02)--Inner Join: v.b = n.b
 03)----SubqueryAlias: v
 04)------Projection: struct_ctor_nested.b, get_field(first_value(struct_ctor_nested.s), Utf8("x")) AS __datafusion_extracted_1
@@ -2126,10 +2123,10 @@ query TT
 explain select v.s['x'] from (select b, unnest([s]) s from struct_ctor_nested) v join struct_ctor_null n on v.b = n.b;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_1 AS v.s[x]
+01)Projection: v.__datafusion_extracted_1 AS v.s[x]
 02)--Inner Join: v.b = n.b
 03)----SubqueryAlias: v
-04)------Projection: struct_ctor_nested.b, get_field(__unnest_placeholder(make_array(struct_ctor_nested.s),depth=1) AS UNNEST(make_array(struct_ctor_nested.s)), Utf8("x")) AS __datafusion_extracted_1
+04)------Projection: struct_ctor_nested.b, get_field(__unnest_placeholder(make_array(struct_ctor_nested.s),depth=1), Utf8("x")) AS __datafusion_extracted_1
 05)--------Unnest: lists[__unnest_placeholder(make_array(struct_ctor_nested.s))|depth=1] structs[]
 06)----------Projection: struct_ctor_nested.b, make_array(struct_ctor_nested.s) AS __unnest_placeholder(make_array(struct_ctor_nested.s))
 07)------------TableScan: struct_ctor_nested projection=[b, s]

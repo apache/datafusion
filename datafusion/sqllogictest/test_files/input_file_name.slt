@@ -139,6 +139,15 @@ SELECT count(input_file_name()) FROM (
 ----
 12
 
+query I
+SELECT count(f) FROM (
+  SELECT input_file_name() f, r FROM (
+    SELECT column1, row_number() OVER (ORDER BY column1) r FROM pq_table
+  ) WHERE r < 5
+)
+----
+4
+
 query error input_file_name\(\) is source dependent
 SELECT input_file_name() FROM (SELECT column1 FROM pq_table GROUP BY column1)
 
