@@ -1499,3 +1499,64 @@ pub(crate) fn file_scan_parts(
         other => internal_err!("Expected a file scan DataSource node, got {other:?}"),
     }
 }
+
+#[test]
+fn roundtrip_file_scan_preserves_partitioned_file_ordering() -> Result<()> {
+    let file_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, true),
+    ]));
+    let partition_col = Arc::new(Field::new("part", DataType::Utf8, false));
+    let table_schema = TableSchema::builder(file_schema)
+        .with_table_partition_cols(vec![partition_col])
+        .build();
+    let file_source = Arc::new(ParquetSource::new(table_schema));
+
+    let ordering = LexOrdering::new(vec![
+        PhysicalSortExpr::new(
+            Arc::new(Column::new("ts", 0)),
+            SortOptions {
+                descending: true,
+                nulls_first: true,
+            },
+        ),
+        PhysicalSortExpr::new(
+            Arc::new(Column::new("id", 1)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        ),
+    ])
+    .unwrap();
+
+    let ordered_file = PartitionedFile::new("/path/to/ordered.parquet", 1024)
+        .with_partition_values(vec![ScalarValue::from("p1")])
+        .with_ordering(Some(ordering.clone()));
+    let unordered_file = PartitionedFile::new("/path/to/unordered.parquet", 2048)
+        .with_partition_values(vec![ScalarValue::from("p2")]);
+
+    let scan_config =
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+            .with_file_groups(vec![FileGroup::new(vec![ordered_file, unordered_file])])
+            .build();
+
+    let ctx = SessionContext::new();
+    let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan_config);
+    let roundtripped = roundtrip_test_and_return(
+        plan,
+        &ctx,
+        &DefaultPhysicalExtensionCodec {},
+        &DefaultPhysicalProtoConverter {},
+    )?;
+
+    let decoded_scan = roundtripped
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+        .ok_or_else(|| internal_datafusion_err!("Expected FileScanConfig"))?;
+    let files = decoded_scan.file_groups[0].files();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].ordering.as_ref(), Some(&ordering));
+    assert_eq!(files[1].ordering, None);
+    Ok(())
+}

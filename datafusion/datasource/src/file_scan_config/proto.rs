@@ -220,7 +220,7 @@ impl FileScanConfig {
 
         let decoded_file_groups = file_groups
             .iter()
-            .map(|group| decode_file_group(group, ctx))
+            .map(|group| decode_file_group(group, &expression_schema, ctx))
             .collect::<Result<Vec<_>>>()?;
 
         let decoded_object_store_url = match object_store_url.is_empty() {

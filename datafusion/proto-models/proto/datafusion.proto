@@ -1699,6 +1699,7 @@ message PartitionedFile {
   datafusion_common.Schema arrow_schema = 7;
   optional uint64 metadata_size_hint = 8;
   repeated FileExtensionNode extensions = 9;
+  repeated PhysicalSortExprNode ordering = 10;
 }
 
 // An entry of `PartitionedFile::extensions`.
