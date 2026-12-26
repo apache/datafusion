@@ -11,7 +11,7 @@ use std::future::Future;
 use std::iter::once;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::metrics::{
     self, BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
@@ -74,8 +74,8 @@ use datafusion_physical_expr::{
 };
 
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
+use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt, ready};
 use parking_lot::Mutex;
 
 /// Checks whether the schemas "left" and "right" and columns "on" represent a valid join.
@@ -194,12 +194,12 @@ pub fn calculate_join_output_ordering(
     }
 }
 
-/// Information about the index and placement (left or right) of the columns
+/// Identifies the source of a join column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnIndex {
-    /// Index of the column
+    /// Index within the input, unused for [`JoinSide::None`].
     pub index: usize,
-    /// Whether the column is at the left or right side
+    /// The input side, or [`JoinSide::None`] for a column produced by the join.
     pub side: JoinSide,
 }
 
@@ -226,8 +226,10 @@ fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> 
     }
 }
 
-/// Creates a schema for a join operation.
-/// The fields from the left side are first
+/// Builds the [join output schema](JoinType#output-schema)
+/// and returns a [`ColumnIndex`] for each output field.
+///
+/// The generated `mark` field has [`JoinSide::None`].
 pub fn build_join_schema(
     left: &Schema,
     right: &Schema,
@@ -676,14 +678,14 @@ fn estimate_join_cardinality(
                     )
                 })
                 .unzip();
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut left_column_statistics,
                 &left_side,
                 &left_keys,
                 null_equality,
                 null_matches,
             );
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut right_column_statistics,
                 &right_side,
                 &right_keys,
@@ -696,10 +698,10 @@ fn estimate_join_cardinality(
                     .saturating_add(unmatched_left)
                     .saturating_add(unmatched_right),
                 total_byte_size: Precision::Absent,
-                // Apart from the null counts estimated above, we just combine
-                // the existing statistics, which might yield subpar results
-                // (although it is true, esp regarding min/max). For a better
-                // estimation, we need filter selectivity analysis first.
+                // Apart from the null counts estimated above, these are the
+                // input values marked inexact, which might yield subpar results.
+                // For a better estimation, we need filter selectivity analysis
+                // first.
                 column_statistics: left_column_statistics
                     .into_iter()
                     .chain(right_column_statistics)
@@ -963,14 +965,19 @@ struct JoinSideRows {
     preserved: bool,
 }
 
-/// Estimates the null counts of one side's columns in the output of a join
-/// that keeps both sides' columns. A join repeats and drops rows, so a null
-/// count scales with the rows that carry the column, and padding adds NULLs.
+/// Estimates the statistics of one side's columns in the output of a join that
+/// keeps both sides' columns.
+///
+/// The distinct count, min, max, sum and byte size keep their input values but
+/// become inexact, because the join can drop or repeat rows.
+///
+/// The null count scales with the rows that carry the column, and padding adds
+/// NULLs. It stays exact only when it is known to be zero.
 /// NULL keys never match under `NullEqualsNothing`, so only the unmatched rows
 /// of a preserved side keep them, each once. The same holds for null-safe keys
 /// whose opposite key has exactly zero NULLs. Each `keys` entry contains the
 /// column index and the opposite key's input null count.
-fn estimate_join_null_counts(
+fn estimate_join_side_column_statistics(
     column_statistics: &mut [ColumnStatistics],
     side: &JoinSideRows,
     keys: &[(usize, Precision<usize>)],
@@ -1008,9 +1015,19 @@ fn estimate_join_null_counts(
         };
         // Padding is an estimate. An unknown contribution from matched rows
         // stays unknown rather than being treated as zero.
-        column_stats.null_count = match side.padded {
+        let null_count = match side.padded {
             Some(padded) => own_nulls.add(&Precision::Inexact(padded)),
             None => own_nulls,
+        };
+        // The join can drop or repeat input rows, and `AggregateStatistics`
+        // answers `COUNT(DISTINCT)` and `SUM` from exact values without looking
+        // at the row count. A preserved side keeps its distinct count, but it
+        // must not be exact either: `Statistics::with_fetch` returns its input
+        // unchanged when the estimated rows fit the limit, so an exact count
+        // would survive a `LIMIT` that drops rows.
+        *column_stats = ColumnStatistics {
+            null_count,
+            ..std::mem::take(column_stats).to_inexact()
         };
     }
 }
@@ -1893,8 +1910,8 @@ where
     debug_assert!(
         input_indices
             .values()
-            .windows(2)
-            .all(|w| w[0].as_usize() <= w[1].as_usize()),
+            .array_windows()
+            .all(|[a, b]| a.as_usize() <= b.as_usize()),
         "get_anti_indices requires ascending input_indices"
     );
 
@@ -1945,8 +1962,8 @@ where
     debug_assert!(
         input_indices
             .values()
-            .windows(2)
-            .all(|w| w[0].as_usize() <= w[1].as_usize()),
+            .array_windows()
+            .all(|[a, b]| a.as_usize() <= b.as_usize()),
         "get_semi_indices requires ascending input_indices"
     );
 
@@ -2396,12 +2413,8 @@ impl BatchTransformer for BatchSplitter {
     }
 }
 
-/// When the order of the join inputs are changed, the output order of columns
-/// must remain the same.
-///
-/// Joins output columns from their left input followed by their right input.
-/// Thus if the inputs are reordered, the output columns must be reordered to
-/// match the original order.
+/// After swapping inputs, restores the column order defined by the original
+/// [join output schema](JoinType#output-schema).
 pub fn reorder_output_after_swap(
     plan: Arc<dyn ExecutionPlan>,
     left_schema: &Schema,
@@ -2455,8 +2468,7 @@ pub fn swap_join_projection(
     join_type: &JoinType,
 ) -> Option<Vec<usize>> {
     match join_type {
-        // For Anti/Semi join types, projection should remain unmodified,
-        // since these joins output schema remains the same after swap
+        // Swapping inputs preserves the output column order for these joins.
         JoinType::LeftAnti
         | JoinType::LeftSemi
         | JoinType::RightAnti

@@ -5,20 +5,18 @@
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
 use arrow::compute::SortOptions;
 use arrow::datatypes::{Schema, SchemaRef};
 #[cfg(feature = "proto")]
 use datafusion_common::internal_err;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     ColumnStatistics, JoinSide, JoinType, Result, Statistics, assert_eq_or_internal_err,
     plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column as PhysicalColumn;
@@ -28,22 +26,21 @@ use datafusion_physical_expr_common::physical_expr::{
     PhysicalExprRef, fmt_sql, is_volatile,
 };
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
-use futures::{TryStreamExt, future::poll_fn, stream};
 
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{ColumnIndex, JoinOn, OnceAsync, build_join_schema};
-use crate::memory::MemoryStream;
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
 use crate::statistics::{ChildStats, StatisticsArgs};
-use crate::stream::RecordBatchStreamAdapter;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, InputDistributionRequirements, PlanProperties,
     ReplaceChildrenOptions, SendableRecordBatchStream, validate_child_count,
 };
 
-use super::stream::{AsOfJoinMetrics, AsOfJoinStream, InputCursor};
+use super::asof_processor::AsOfProcessor;
+use super::input::{BroadcastRightInput, EvaluatedBatchStream, evaluate_stream};
+use super::stream::{AsOfJoinMetrics, AsOfJoinStream};
 
 /// Physical ordered comparison for an ASOF join.
 #[derive(Debug, Clone)]
@@ -64,6 +61,9 @@ impl AsOfMatchExpr {
 }
 
 /// A broadcast sort-merge ASOF join that emits one row for every left row.
+///
+/// Before projection, the [output schema](JoinType#output-schema)
+/// follows the rules for a left outer join.
 #[derive(Debug)]
 pub struct AsOfJoinExec {
     pub(super) left: Arc<dyn ExecutionPlan>,
@@ -113,36 +113,31 @@ impl AsOfJoinExec {
             build_join_schema(&left_schema, &right_schema, &JoinType::Left);
         let join_schema = Arc::new(join_schema);
         let projection: Option<ProjectionRef> = projection.map(Into::into);
-        let descending = matches!(match_condition.op, Operator::Lt | Operator::LtEq);
-        let equality_options = SortOptions {
+        let sort_options = SortOptions {
             descending: false,
-            nulls_first: true,
-        };
-        let match_options = SortOptions {
-            descending,
             nulls_first: true,
         };
         let mut left_sort_exprs = on
             .iter()
             .map(|(left, _)| PhysicalSortExpr {
                 expr: Arc::clone(left),
-                options: equality_options,
+                options: sort_options,
             })
             .collect::<Vec<_>>();
         left_sort_exprs.push(PhysicalSortExpr {
             expr: Arc::clone(&match_condition.left),
-            options: match_options,
+            options: sort_options,
         });
         let mut right_sort_exprs = on
             .iter()
             .map(|(_, right)| PhysicalSortExpr {
                 expr: Arc::clone(right),
-                options: equality_options,
+                options: sort_options,
             })
             .collect::<Vec<_>>();
         right_sort_exprs.push(PhysicalSortExpr {
             expr: Arc::clone(&match_condition.right),
-            options: match_options,
+            options: sort_options,
         });
         let left_ordering = LexOrdering::new(left_sort_exprs).ok_or_else(|| {
             datafusion_common::internal_datafusion_err!(
@@ -228,6 +223,40 @@ impl AsOfJoinExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ))
+    }
+
+    /// Each left partition gets its own replay of the shared right input.
+    fn execute_right(
+        &self,
+        context: &Arc<TaskContext>,
+        metrics: &AsOfJoinMetrics,
+    ) -> Result<EvaluatedBatchStream> {
+        let evaluate = |input| {
+            evaluate_stream(
+                input,
+                JoinSide::Right,
+                self.on.iter().map(|(_, right)| right),
+                &self.match_condition.right,
+                metrics.baseline.elapsed_compute(),
+            )
+        };
+        let right_partitions = self.right.output_partitioning().partition_count();
+        assert_eq_or_internal_err!(
+            right_partitions,
+            1,
+            "AsOfJoinExec requires one right partition, found {right_partitions}"
+        );
+        let right_fut = self.right_fut.try_once(|| {
+            let right = self.right.execute(0, Arc::clone(context))?;
+            let reservation =
+                MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
+            Ok(BroadcastRightInput::collect(
+                evaluate(right),
+                reservation,
+                metrics.build_mem_used.clone(),
+            ))
+        })?;
+        Ok(BroadcastRightInput::replay(right_fut))
     }
 }
 
@@ -409,31 +438,16 @@ impl ExecutionPlan for AsOfJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let right_partitions = self.right.output_partitioning().partition_count();
-        assert_eq_or_internal_err!(
-            right_partitions,
-            1,
-            "AsOfJoinExec requires one right partition, found {right_partitions}"
-        );
-        let left_stream = self.left.execute(partition, Arc::clone(&context))?;
         let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
-        let build_metrics = metrics.clone();
-        let right_fut = self.right_fut.try_once(|| {
-            let right_stream = self.right.execute(0, Arc::clone(&context))?;
-            let reservation =
-                MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
-            Ok(collect_right_input(
-                right_stream,
-                reservation,
-                build_metrics,
-            ))
-        })?;
-        let (left_keys, right_keys) = self.on.iter().cloned().unzip();
-        let output_schema = self.schema();
-        let stream_schema = Arc::clone(&output_schema);
-        let left_match = Arc::clone(&self.match_condition.left);
-        let right_match = Arc::clone(&self.match_condition.right);
-        let match_op = self.match_condition.op;
+        let left = evaluate_stream(
+            self.left.execute(partition, Arc::clone(&context))?,
+            JoinSide::Left,
+            self.on.iter().map(|(left, _)| left),
+            &self.match_condition.left,
+            metrics.baseline.elapsed_compute(),
+        );
+        let right = self.execute_right(&context, &metrics)?;
+        let schema = self.schema();
         let column_indices = match self.projection.as_ref() {
             Some(projection) => projection
                 .iter()
@@ -441,30 +455,21 @@ impl ExecutionPlan for AsOfJoinExec {
                 .collect(),
             None => self.column_indices.clone(),
         };
-        let batch_size = context.session_config().batch_size();
-        let stream = stream::once(async move {
-            let mut right_fut = right_fut;
-            let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
-            let right_stream = right_input.stream()?;
-            let stream = AsOfJoinStream::new(
-                Arc::clone(&stream_schema),
-                InputCursor::new(left_stream, left_keys, left_match),
-                InputCursor::new(right_stream, right_keys, right_match),
-                match_op,
-                column_indices,
-                batch_size,
-                metrics,
-                right_input,
-            );
-            Ok::<SendableRecordBatchStream, datafusion_common::DataFusionError>(Box::pin(
-                stream,
-            ))
-        })
-        .try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            output_schema,
-            stream,
-        )))
+        let processor = AsOfProcessor::new(
+            self.on.len(),
+            self.match_condition.op,
+            Arc::clone(&schema),
+            column_indices,
+            context.session_config().batch_size(),
+        );
+        let stream = AsOfJoinStream {
+            schema,
+            left,
+            right,
+            processor,
+            metrics,
+        };
+        Ok(stream.into_stream())
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -681,50 +686,6 @@ impl AsOfJoinExec {
             projection,
         )?))
     }
-}
-
-/// Materialized right input shared by every left output partition.
-pub(super) struct BroadcastRightInput {
-    /// Schema retained even when the input has no batches.
-    schema: SchemaRef,
-    /// Ordered right batches; their buffers are shared without copying.
-    batches: Vec<RecordBatch>,
-    /// Holds the memory-pool reservation for as long as the batches are shared.
-    _reservation: MemoryReservation,
-}
-
-impl BroadcastRightInput {
-    fn stream(&self) -> Result<SendableRecordBatchStream> {
-        Ok(Box::pin(MemoryStream::try_new(
-            self.batches.clone(),
-            Arc::clone(&self.schema),
-            None,
-        )?))
-    }
-}
-
-async fn collect_right_input(
-    input: SendableRecordBatchStream,
-    reservation: MemoryReservation,
-    metrics: AsOfJoinMetrics,
-) -> Result<BroadcastRightInput> {
-    let schema = input.schema();
-    let mut memory_counter = RecordBatchMemoryCounter::new();
-    let batches = input
-        .try_fold(Vec::new(), |mut batches, batch| {
-            let batch_size = memory_counter.count_batch(&batch);
-            futures::future::ready(reservation.try_grow(batch_size).map(|_| {
-                metrics.build_mem_used.add(batch_size);
-                batches.push(batch);
-                batches
-            }))
-        })
-        .await?;
-    Ok(BroadcastRightInput {
-        schema,
-        batches,
-        _reservation: reservation,
-    })
 }
 
 /// Validates all invariants required by the forward-only ASOF state machine.

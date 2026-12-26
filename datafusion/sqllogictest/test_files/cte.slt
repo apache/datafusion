@@ -306,6 +306,50 @@ SELECT * FROM ranges
 2 4
 1 4
 
+# deduplicating recursive CTE keeps rows whose hashes collide within a batch.
+# A NULL does not change the hash of a row, so ('x', 'a', NULL) and ('x', NULL, 'a')
+# collide (checked by `cte_slt_rows_have_colliding_hashes` in
+# `datafusion/physical-plan/src/recursive_query.rs`).
+query TTT rowsort
+WITH RECURSIVE t AS (
+    SELECT arrow_cast(g, 'Utf8') AS g, arrow_cast(s, 'Utf8') AS s, arrow_cast(o, 'Utf8') AS o
+    FROM (VALUES ('x', 'a', NULL), ('x', NULL, 'a'), ('x', 'c', 'd')) edges(g, s, o)
+    UNION
+    SELECT * FROM t WHERE false
+)
+SELECT * FROM t
+----
+x NULL a
+x a NULL
+x c d
+
+# transitive closure
+query TTT rowsort
+WITH RECURSIVE
+    edges AS (
+        SELECT arrow_cast(g, 'Utf8') AS g, arrow_cast(s, 'Utf8') AS s, arrow_cast(o, 'Utf8') AS o
+        FROM (VALUES ('x', 'a', 'b'), ('x', 'b', 'c'), ('x', 'c', 'a'), ('x', 'd', 'a')) edges(g, s, o)
+    ),
+    closure AS (
+        SELECT g, s, o FROM edges
+        UNION
+        SELECT closure.g, closure.s, edges.o FROM closure JOIN edges ON closure.o = edges.s
+    )
+SELECT * FROM closure
+----
+x a a
+x a b
+x a c
+x b a
+x b b
+x b c
+x c a
+x c b
+x c c
+x d a
+x d b
+x d c
+
 # setup
 statement ok
 CREATE EXTERNAL TABLE balance STORED as CSV LOCATION '../core/tests/data/recursive_cte/balance.csv' OPTIONS ('format.has_header' 'true');
@@ -2150,3 +2194,31 @@ SET datafusion.execution.target_partitions = 4;
 
 statement ok
 DROP TABLE recursive_spans;
+
+# ExistenceJoinToAggregate must not rewrite a semi join against the work table:
+# the work table changes on every iteration, while the scalar subquery the rule
+# creates runs once, before the first. Kept here rather than in
+# existence_join_to_aggregate.slt because the unparser does not support
+# recursive CTEs (https://github.com/apache/datafusion/issues/27485).
+statement ok
+set datafusion.optimizer.enable_existence_join_to_aggregate = true;
+
+query I
+WITH RECURSIVE t(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT CAST(l.a AS BIGINT) FROM (VALUES (1), (3), (3), (5), (NULL), (1), (7)) l(a) LEFT SEMI JOIN t ON l.a > t.n
+)
+SELECT n FROM t ORDER BY n;
+----
+1
+3
+3
+5
+5
+7
+7
+7
+
+statement ok
+reset datafusion.optimizer.enable_existence_join_to_aggregate;

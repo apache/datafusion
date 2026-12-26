@@ -170,9 +170,16 @@ impl PredicateBoundsEvaluator<'_> {
             Expr::BinaryExpr(BinaryExpr { op, .. }) if op.returns_null_on_null() => {
                 self.is_null_if_any_child_null(expr)
             }
-            // Strict scalar functions return NULL when any argument is NULL.
-            Expr::ScalarFunction(func) if func.func.is_strict() => {
-                self.is_null_if_any_child_null(expr)
+            // A strict function returns NULL when any argument is NULL. It can also
+            // return NULL when no argument is NULL, so other arguments prove nothing.
+            Expr::ScalarFunction(func)
+                if func.func.is_strict()
+                    && func
+                        .args
+                        .iter()
+                        .any(|arg| self.is_null(arg).is_certainly_true()) =>
+            {
+                NullableInterval::TRUE
             }
             Expr::Alias(_)
             | Expr::Cast(_)
@@ -677,6 +684,22 @@ mod tests {
         );
         assert_eq!(
             evaluate_bounds(&is_not_null(non_strict_func), Some(&col), &schema).unwrap(),
+            NullableInterval::TRUE_OR_FALSE,
+        );
+    }
+
+    #[test]
+    fn evaluate_bounds_strict_udf_may_be_null_when_child_not_null() {
+        let strict_func = make_test_udf_expr("strict_test", true, vec![col("col")]);
+        let schema = DFSchema::try_from(Schema::new(vec![Field::new(
+            "col",
+            DataType::UInt8,
+            false,
+        )]))
+        .unwrap();
+
+        assert_eq!(
+            evaluate_bounds(&is_null(strict_func), None, &schema).unwrap(),
             NullableInterval::TRUE_OR_FALSE,
         );
     }

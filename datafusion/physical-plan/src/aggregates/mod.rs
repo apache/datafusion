@@ -221,7 +221,13 @@ const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
 /// Below this size a batch is never charged, whatever its row count.
 const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
 
-fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+/// Bytes to reserve for a batch that waits between operators: the bytes its rows
+/// reference, or 0 unless they exceed both [`MAX_IN_FLIGHT_STATE_BYTES_PER_ROW`]
+/// per row and [`MIN_CHARGED_STATE_BATCH_BYTES`]. [`CoalescePartitionsExec`] applies
+/// it to every queued batch, not only aggregate states.
+///
+/// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+pub(crate) fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
     let in_flight_bytes = batch
         .num_rows()
         .saturating_mul(MAX_IN_FLIGHT_STATE_BYTES_PER_ROW)
@@ -241,7 +247,7 @@ fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
 }
 
 /// Hard-coded seed for aggregations to ensure hash values differ from `RepartitionExec`, avoiding collisions.
-const AGGREGATION_HASH_SEED: datafusion_common::hash_utils::RandomState =
+pub(crate) const AGGREGATION_HASH_SEED: datafusion_common::hash_utils::RandomState =
     // This seed is chosen to be a large 64-bit number
     datafusion_common::hash_utils::RandomState::with_seed(15395726432021054657);
 
@@ -2681,9 +2687,19 @@ fn encode_aggregate_expr(
             aggr_expr.order_bys(),
             &ctx.expr_ctx(),
         )?;
-    let name = aggr_expr.fun().name().to_string();
-    // The context already applies `(!buf.is_empty()).then_some(buf)`.
-    let fun_definition = ctx.encode_udaf(aggr_expr.fun())?;
+    let (aggregate_function, fun_definition) =
+        match ctx.encode_udaf_definition(aggr_expr.fun())? {
+            crate::proto::EncodedFunction::ByName(fun_definition) => (
+                protobuf::physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(
+                    aggr_expr.fun().name().to_string(),
+                ),
+                fun_definition,
+            ),
+            crate::proto::EncodedFunction::Extension(ext) => (
+                protobuf::physical_aggregate_expr_node::AggregateFunction::Extension(ext),
+                None,
+            ),
+        };
     let human_display = match (aggr_expr.human_display(), aggr_expr.human_display_alias())
     {
         (Some(display), Some(alias)) => encode_human_display_alias(display, alias),
@@ -2695,9 +2711,7 @@ fn encode_aggregate_expr(
         expr_id: None,
         expr_type: Some(protobuf::physical_expr_node::ExprType::AggregateExpr(
             protobuf::PhysicalAggregateExprNode {
-                aggregate_function: Some(
-                    protobuf::physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(name),
-                ),
+                aggregate_function: Some(aggregate_function),
                 expr,
                 ordering_req,
                 distinct: aggr_expr.is_distinct(),
@@ -2843,17 +2857,31 @@ impl AggregateExec {
                         &aggregate.ordering_req,
                         &ctx.expr_ctx(input_schema.as_ref()),
                     )?;
-                let Some(AggregateFunction::UserDefinedAggrFunction(udaf_name)) =
-                    aggregate.aggregate_function.as_ref()
-                else {
-                    return internal_err!(
-                        "Invalid AggregateExpr, missing aggregate_function"
-                    );
+                let udaf = match (
+                    aggregate.aggregate_function.as_ref(),
+                    aggregate.fun_definition.as_deref(),
+                ) {
+                    (Some(AggregateFunction::Extension(ext)), None) => {
+                        datafusion_execution::proto::FunctionDecodeCtx::new(
+                            ctx.task_ctx(),
+                        )
+                        .decode_aggregate_udf(&ext.name, &ext.payload)?
+                    }
+                    (Some(AggregateFunction::Extension(ext)), Some(_)) => {
+                        return internal_err!(
+                            "PhysicalAggregateExprNode carries both extension '{}' and legacy fun_definition",
+                            ext.name
+                        );
+                    }
+                    (Some(AggregateFunction::UserDefinedAggrFunction(udaf_name)), payload) => {
+                        ctx.decode_udaf(udaf_name, payload)?
+                    }
+                    (None, _) => {
+                        return internal_err!(
+                            "Invalid AggregateExpr, missing aggregate_function"
+                        );
+                    }
                 };
-                // The context owns the payload-to-codec and
-                // registry-to-codec fallback order.
-                let udaf =
-                    ctx.decode_udaf(udaf_name, aggregate.fun_definition.as_deref())?;
                 let (human_display, human_display_alias) =
                     split_human_display_alias(&aggregate.human_display, name);
                 let builder = AggregateExprBuilder::new(udaf, args)
@@ -4221,6 +4249,7 @@ mod tests {
         let metrics = merged_aggregate.metrics().unwrap();
         let output_rows = metrics.output_rows().unwrap();
         assert_eq!(12, output_rows);
+        assert_spill_count_metric(spill, merged_aggregate);
 
         Ok(())
     }
@@ -10401,7 +10430,321 @@ mod tests {
 
         let current_expr = dyn_filter.filter.current()?;
         assert_eq!(format!("{current_expr}"), format!("{}", lit(true)));
+        Ok(())
+    }
 
+    /// A `fn(&StreamType) -> bool` recognising one [`StreamType`] variant, so
+    /// each `output_bytes` case can name the stream it expects.
+    macro_rules! is_stream {
+        ($variant:ident) => {
+            (|stream| matches!(stream, StreamType::$variant(_)))
+                as fn(&StreamType) -> bool
+        };
+    }
+
+    /// Asserts the aggregate's output metrics match what its consumer received,
+    /// for a consumer that retains batches and one that drops them.
+    ///
+    /// Retaining every batch keeps all buffer addresses alive, so a
+    /// [`RecordBatchMemoryCounter`] over them is the exact deduplicated size
+    /// emitted. Dropping each batch on arrival, as a real downstream operator
+    /// does, must report that same size.
+    ///
+    /// Returns the number of output batches.
+    ///
+    /// [`RecordBatchMemoryCounter`]: datafusion_common::utils::memory::RecordBatchMemoryCounter
+    async fn assert_exact_output_metrics(
+        new_aggregate: impl Fn() -> Result<Arc<AggregateExec>>,
+        is_expected_stream: impl Fn(&StreamType) -> bool,
+        batch_size: usize,
+        expect_sliced: bool,
+        expected_rows: usize,
+        label: &str,
+    ) -> Result<usize> {
+        use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+
+        let assert_metrics =
+            |aggregate: &AggregateExec, bytes: usize, batches: usize, label: &str| {
+                let sum_metric = |pick: fn(&MetricValue) -> bool| {
+                    aggregate
+                        .metrics()
+                        .unwrap()
+                        .sum(|m| pick(m.value()))
+                        .unwrap()
+                        .as_usize()
+                };
+                assert_eq!(
+                    sum_metric(|v| matches!(v, MetricValue::OutputBytes(_))),
+                    bytes,
+                    "{label}: output_bytes"
+                );
+                assert_eq!(
+                    sum_metric(|v| matches!(v, MetricValue::OutputBatches(_))),
+                    batches,
+                    "{label}: output_batches"
+                );
+                assert_eq!(
+                    sum_metric(|v| matches!(v, MetricValue::OutputRows(_))),
+                    expected_rows,
+                    "{label}: output_rows"
+                );
+            };
+
+        let start_stream = |task_ctx: &Arc<TaskContext>, label: &str| {
+            let aggregate = new_aggregate()?;
+            let stream = aggregate.execute_typed(0, task_ctx)?;
+            assert!(is_expected_stream(&stream), "{label}: unexpected stream");
+            Ok::<_, DataFusionError>((aggregate, SendableRecordBatchStream::from(stream)))
+        };
+
+        let task_ctx = new_hash_ctx(batch_size);
+
+        let (aggregate, stream) = start_stream(&task_ctx, label)?;
+        let retained = collect(stream).await?;
+        assert_eq!(
+            retained.iter().any(|b| b.num_rows() == batch_size),
+            expect_sliced,
+            "{label}: sliced output"
+        );
+        assert_eq!(
+            retained.iter().map(|b| b.num_rows()).sum::<usize>(),
+            expected_rows,
+            "{label}: rows received"
+        );
+        let mut ground_truth = RecordBatchMemoryCounter::new();
+        for batch in &retained {
+            ground_truth.count_batch(batch);
+        }
+        let expected_bytes = ground_truth.memory_usage();
+        let output_batches = retained.len();
+        assert_metrics(
+            &aggregate,
+            expected_bytes,
+            output_batches,
+            &format!("{label}, retained consumer"),
+        );
+        drop(retained);
+
+        let (aggregate, mut stream) = start_stream(&task_ctx, label)?;
+        let mut dropped_batches = 0usize;
+        while let Some(batch) = stream.next().await {
+            batch?;
+            dropped_batches += 1;
+        }
+        assert_eq!(dropped_batches, output_batches, "{label}: batches received");
+        assert_metrics(
+            &aggregate,
+            expected_bytes,
+            output_batches,
+            &format!("{label}, dropping consumer"),
+        );
+
+        Ok(output_batches)
+    }
+
+    /// Regression test for the aggregate's `output_bytes` metric, over every
+    /// stream an aggregate can take.
+    #[rstest::rstest]
+    #[case::clustered_partial(AggregateMode::Partial, true, is_stream!(ClusteredPartialAggregate))]
+    #[case::clustered_final(AggregateMode::Final, true, is_stream!(ClusteredFinalAggregate))]
+    #[case::clustered_single(AggregateMode::Single, true, is_stream!(ClusteredSingleAggregate))]
+    #[case::partial_hash(AggregateMode::Partial, false, is_stream!(PartialHash))]
+    #[case::partial_reduce_hash(AggregateMode::PartialReduce, false, is_stream!(PartialReduceHash))]
+    #[case::final_hash(AggregateMode::Final, false, is_stream!(FinalHash))]
+    #[case::single_hash(AggregateMode::Single, false, is_stream!(SingleHash))]
+    #[tokio::test]
+    async fn output_bytes_metric_is_exact(
+        #[case] mode: AggregateMode,
+        #[case] sorted: bool,
+        #[case] is_expected_stream: fn(&StreamType) -> bool,
+        #[values(8192, 100)] batch_size: usize,
+    ) -> Result<()> {
+        // A key range larger than the default `batch_size`, so every mode
+        // slices its emits at production settings rather than only at the
+        // lowered `batch_size`, over enough ranges to give the sorted modes
+        // several independently allocated emits.
+        const BATCHES: i64 = 3;
+        const KEYS_PER_BATCH: i64 = 10240;
+        const GROUPS: i64 = BATCHES * KEYS_PER_BATCH;
+
+        // Sorted input emits one key range at a time; unordered input holds
+        // every group open and emits all of them at once.
+        let (clustering, emit_rows) = if sorted {
+            (GroupClusteringMode::Full, KEYS_PER_BATCH)
+        } else {
+            (GroupClusteringMode::None, GROUPS)
+        };
+
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            col("key", &output_schema)?,
+            "key".to_string(),
+        )]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value", &output_schema)?])
+                .schema(Arc::clone(&output_schema))
+                .alias("COUNT(value)")
+                .build()?,
+        )];
+        // Stages that consume partial state read `count`'s state schema, which
+        // for `count` is a non-null `Int64` like the raw input column.
+        let input_schema = if mode.input_mode() == AggregateInputMode::Partial {
+            Arc::new(create_schema(
+                &output_schema,
+                &group_by,
+                &aggr_expr,
+                AggregateMode::Partial,
+            )?)
+        } else {
+            Arc::clone(&output_schema)
+        };
+
+        let input_batches = (0..BATCHES)
+            .map(|batch| {
+                let start = batch * KEYS_PER_BATCH;
+                RecordBatch::try_new(
+                    Arc::clone(&input_schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            start..start + KEYS_PER_BATCH,
+                        )),
+                        Arc::new(Int64Array::from(vec![1i64; KEYS_PER_BATCH as usize])),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input: Arc<dyn ExecutionPlan> = if sorted {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+                Column::new("key", 0),
+            ))])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[input_batches],
+                Arc::clone(&input_schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input)))
+        } else {
+            TestMemoryExec::try_new_exec(
+                &[input_batches],
+                Arc::clone(&input_schema),
+                None,
+            )?
+        };
+
+        let new_aggregate = || -> Result<Arc<AggregateExec>> {
+            Ok(Arc::new(AggregateExec::try_new(
+                mode,
+                group_by.clone(),
+                aggr_expr.clone(),
+                vec![None],
+                Arc::clone(&input),
+                Arc::clone(&output_schema),
+            )?))
+        };
+        assert_eq!(new_aggregate()?.group_clustering_mode(), &clustering);
+
+        let output_batches = assert_exact_output_metrics(
+            &new_aggregate,
+            is_expected_stream,
+            batch_size,
+            batch_size < emit_rows as usize,
+            GROUPS as usize,
+            &format!("{mode:?}, sorted={sorted}, batch_size={batch_size}"),
+        )
+        .await?;
+        if sorted {
+            assert!(output_batches > 1, "test needs many separate emits");
+        }
+        Ok(())
+    }
+
+    /// A `Final` above a `PartialReduce` reads the state of a reversed
+    /// `nth_value` correctly (#27458).
+    #[tokio::test]
+    async fn final_over_partial_reduce_follows_reversed_partial() -> Result<()> {
+        use crate::execution_plan::replace_children_if_necessary;
+        use datafusion_functions_aggregate::nth_value::nth_value_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 20, 10])),
+                Arc::new(Int64Array::from(vec![3, 2, 1])),
+            ],
+        )?;
+        let input_sorted_by_b = |descending: bool| -> Result<Arc<dyn ExecutionPlan>> {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(descending, false),
+            )])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Ok(Arc::new(TestMemoryExec::update_cache(&Arc::new(input))))
+        };
+        // nth_value(a, 2 ORDER BY b ASC)
+        let aggr = vec![Arc::new(
+            AggregateExprBuilder::new(
+                nth_value_udaf(),
+                vec![col("a", &schema)?, lit(2i64)],
+            )
+            .order_by(vec![PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(false, false),
+            )])
+            .schema(Arc::clone(&schema))
+            .alias("nth")
+            .build()?,
+        )];
+        let group_by = PhysicalGroupBy::new_single(vec![]);
+        let new_agg =
+            |mode, input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                let group_by = if mode == AggregateMode::Partial {
+                    group_by.clone()
+                } else {
+                    group_by.as_final()
+                };
+                Ok(Arc::new(AggregateExec::try_new(
+                    mode,
+                    group_by,
+                    aggr.clone(),
+                    vec![None],
+                    input,
+                    Arc::clone(&schema),
+                )?))
+            };
+        let partial = new_agg(AggregateMode::Partial, input_sorted_by_b(false)?)?;
+        let reduce = new_agg(AggregateMode::PartialReduce, Arc::clone(&partial))?;
+        let final_agg = new_agg(AggregateMode::Final, Arc::clone(&reduce))?;
+
+        // Rebuild bottom-up over input sorted by `b DESC`, as an optimizer
+        // rule that swaps a join below the aggregate does.
+        let partial =
+            replace_children_if_necessary(partial, vec![input_sorted_by_b(true)?])?;
+        let reduce = replace_children_if_necessary(reduce, vec![partial])?;
+        let final_agg = replace_children_if_necessary(final_agg, vec![reduce])?;
+
+        let batches = crate::collect(final_agg, Arc::new(TaskContext::default())).await?;
+        assert_snapshot!(batches_to_string(&batches), @r"
+        +-----+
+        | nth |
+        +-----+
+        | 20  |
+        +-----+
+        ");
         Ok(())
     }
 }

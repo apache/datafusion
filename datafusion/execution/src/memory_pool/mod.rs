@@ -5,7 +5,7 @@
 //! [`MemoryPool`] for memory management during query execution, [`proxy`] for
 //! help with allocation accounting.
 
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, assert_or_internal_err, internal_datafusion_err};
 use std::any::Any;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
@@ -27,7 +27,7 @@ pub use datafusion_common::{
     human_readable_count, human_readable_duration, human_readable_size, units,
 };
 pub use drift::*;
-pub use merge_memory_pool::{MergeMemoryPool, WorkspaceLoan};
+pub use merge_memory_pool::{MergeMemoryPool, ReleaseHold, WorkspaceLoan};
 pub use peak_recording::*;
 pub use pool::*;
 
@@ -199,7 +199,11 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Infallibly grow the provided `reservation` by `additional` bytes
     ///
-    /// This must always succeed
+    /// Note: This always succeeds, and may cause a pool to go above its limit.
+    ///
+    /// Callers should use [`Self::try_grow`] to respect the pool's limit when
+    /// possible. Only use `grow` where the memory is already allocated,
+    /// or the operator has no fallback path.
     fn grow(&self, reservation: &MemoryReservation, additional: usize);
 
     /// Infallibly shrink the provided `reservation` by `shrink` bytes
@@ -207,8 +211,32 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Attempt to grow the provided `reservation` by `additional` bytes
     ///
-    /// On error the `allocation` will not be increased in size
+    /// Unlike [`Self::grow`], returns an error if granting `additional` bytes
+    /// would exceed what the pool allows this `reservation` to use.
+    ///
+    /// On error the pool must not record the `additional` bytes, and the
+    /// size of `reservation` is not increased
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
+
+    /// Infallibly move `bytes` from `from` to `to`, two reservations in this
+    /// pool, so that no other consumer can take them in between.
+    ///
+    /// Called when bytes move between reservations of different consumers, as
+    /// when a [`MergeMemoryPool`] takes over what a producer hands off, once
+    /// `from` no longer counts the bytes and before `to` does.
+    ///
+    /// The default grows `to` before shrinking `from`. That never shows the
+    /// bytes as free, but counts them twice in between: a concurrent
+    /// [`Self::try_grow`] can fail, and a pool that checks [`Self::grow`]
+    /// against its limit sees the limit exceeded. Pools with a limit should
+    /// override it to move the bytes in one step, as [`GreedyMemoryPool`] and
+    /// [`FairSpillPool`] do. An override must also move the bytes between any
+    /// per-consumer counts, as [`TrackConsumersPool`] does, and a pool that
+    /// wraps another should forward it.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.grow(to, bytes);
+        self.shrink(from, bytes);
+    }
 
     /// Return the total amount of memory reserved
     fn reserved(&self) -> usize;
@@ -437,6 +465,10 @@ impl MemoryReservation {
     }
 
     /// Sets the size of this reservation to `capacity`
+    ///
+    /// If this increases the size it uses [`Self::grow`], which always
+    /// succeeds even if it exceeds the pool's limit. Use [`Self::try_resize`]
+    /// to respect the limit.
     pub fn resize(&self, capacity: usize) {
         let size = self.size.load(atomic::Ordering::Relaxed);
         match capacity.cmp(&size) {
@@ -446,7 +478,9 @@ impl MemoryReservation {
         }
     }
 
-    /// Try to set the size of this reservation to `capacity`
+    /// Try to set the size of this reservation to `capacity`, returning an
+    /// error if this increases the size by more than the pool allows this
+    /// reservation to use. See [`MemoryPool::try_grow`].
     pub fn try_resize(&self, capacity: usize) -> Result<()> {
         let size = self.size.load(atomic::Ordering::Relaxed);
         match capacity.cmp(&size) {
@@ -460,6 +494,34 @@ impl MemoryReservation {
     }
 
     /// Increase the size of this reservation by `capacity` bytes
+    ///
+    /// This always succeeds, even if the pool has a limit and this call
+    /// exceeds it: the limit is only enforced by [`Self::try_grow`] and
+    /// [`Self::try_resize`]. See [`MemoryPool::grow`] for details.
+    ///
+    /// Use this method to account for memory that has already been allocated
+    /// or that can not be avoided. Use [`Self::try_grow`] to respect the
+    /// pool's limit.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+    /// let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+    /// let reservation = MemoryConsumer::new("example").register(&pool);
+    ///
+    /// // `try_grow` errors rather than exceed the 100 byte limit
+    /// reservation.try_grow(150).unwrap_err();
+    /// assert_eq!(pool.reserved(), 0);
+    ///
+    /// // `grow` succeeds, leaving the pool over its limit
+    /// reservation.grow(150);
+    /// assert_eq!(pool.reserved(), 150);
+    ///
+    /// // Subsequent calls to `try_grow` fail until memory is freed
+    /// reservation.try_grow(1).unwrap_err();
+    /// reservation.shrink(100);
+    /// reservation.try_grow(1).unwrap();
+    /// ```
     pub fn grow(&self, capacity: usize) {
         self.registration.pool.grow(self, capacity);
         self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
@@ -496,6 +558,42 @@ impl MemoryReservation {
             size: atomic::AtomicUsize::new(capacity),
             registration: Arc::clone(&self.registration),
         }
+    }
+
+    /// Moves `capacity` bytes from this reservation to `other`, a reservation of
+    /// another consumer in the same pool, with [`MemoryPool::transfer`].
+    ///
+    /// Returns an error if the pools differ or `capacity` exceeds
+    /// [`Self::size`], and then moves nothing.
+    pub(crate) fn transfer_to(
+        &self,
+        other: &MemoryReservation,
+        capacity: usize,
+    ) -> Result<()> {
+        assert_or_internal_err!(
+            Arc::ptr_eq(&self.registration.pool, &other.registration.pool),
+            "Cannot transfer memory from {} to {}, which is in another pool",
+            self.consumer().name(),
+            other.consumer().name()
+        );
+        debug_assert!(!Arc::ptr_eq(&self.registration, &other.registration));
+        if capacity == 0 {
+            return Ok(());
+        }
+        self.size
+            .try_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |prev| prev.checked_sub(capacity),
+            )
+            .map_err(|prev| {
+                internal_datafusion_err!(
+                    "Cannot transfer the capacity {capacity} out of allocated size {prev}"
+                )
+            })?;
+        self.registration.pool.transfer(self, other, capacity);
+        other.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Returns a new empty [`MemoryReservation`] with the same [`MemoryConsumer`]
@@ -580,6 +678,28 @@ mod tests {
         drop(r1);
         assert_eq!(r2.size(), 5);
         assert_eq!(pool.reserved(), 5);
+    }
+
+    #[test]
+    fn test_transfer_to() {
+        let pool = Arc::new(GreedyMemoryPool::new(50)) as _;
+        let r1 = MemoryConsumer::new("r1").register(&pool);
+        r1.try_grow(30).unwrap();
+        // Another consumer holds the rest, so nothing is free in the pool
+        let r2 = MemoryConsumer::new("r2").register(&pool);
+        r2.try_grow(20).unwrap();
+
+        r1.transfer_to(&r2, 12).unwrap();
+        assert_eq!((r1.size(), r2.size(), pool.reserved()), (18, 32, 50));
+        // The pool still has nothing free: the bytes never left it
+        assert!(r1.try_grow(1).is_err());
+
+        // More than r1 holds, or into another pool, moves nothing
+        assert!(r1.transfer_to(&r2, 19).is_err());
+        let other_pool = Arc::new(GreedyMemoryPool::new(50)) as _;
+        let elsewhere = MemoryConsumer::new("elsewhere").register(&other_pool);
+        assert!(r1.transfer_to(&elsewhere, 1).is_err());
+        assert_eq!((r1.size(), r2.size(), elsewhere.size()), (18, 32, 0));
     }
 
     #[test]
