@@ -60,6 +60,10 @@ impl ScalarUDFImpl for CoalesceFunc {
         "coalesce"
     }
 
+    fn is_fallible(&self, _args: ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

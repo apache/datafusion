@@ -268,6 +268,27 @@ impl ScalarUDFImpl for GetFieldFunc {
         "get_field"
     }
 
+    fn is_fallible(&self, args: ReturnFieldArgs) -> bool {
+        let Some(first) = args.arg_fields.first() else {
+            return true;
+        };
+        if matches!(first.data_type(), DataType::Map(_, _)) {
+            return false;
+        }
+        let all_literal_names = args.scalar_arguments.len() >= 2
+            && args.scalar_arguments[1..].iter().all(|arg| {
+                matches!(
+                    arg,
+                    Some(
+                        ScalarValue::Utf8(Some(_))
+                            | ScalarValue::LargeUtf8(Some(_))
+                            | ScalarValue::Utf8View(Some(_))
+                    )
+                )
+            });
+        !(all_literal_names && self.return_field_from_args(args).is_ok())
+    }
+
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
         if args.len() < 2 {
             return exec_err!(

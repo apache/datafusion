@@ -267,6 +267,10 @@ macro_rules! make_math_unary_udf {
                     $STRICT
                 }
 
+                fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+                    ($INPUT_ERROR).is_some()
+                }
+
                 fn output_ordering(
                     &self,
                     input: &[ExprProperties],
@@ -407,6 +411,10 @@ macro_rules! make_math_binary_udf {
 
                 fn is_strict(&self) -> bool {
                     $STRICT
+                }
+
+                fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+                    false
                 }
 
                 fn output_ordering(

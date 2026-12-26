@@ -69,6 +69,13 @@ impl ScalarUDFImpl for CeilFunc {
         "ceil"
     }
 
+    fn is_fallible(&self, args: datafusion_expr::ReturnFieldArgs) -> bool {
+        !args.arg_fields.first().is_some_and(|f| {
+            let dt = f.data_type();
+            dt.is_floating() || dt.is_integer()
+        })
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

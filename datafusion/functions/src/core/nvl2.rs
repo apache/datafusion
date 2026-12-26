@@ -70,6 +70,10 @@ impl ScalarUDFImpl for NVL2Func {
         "nvl2"
     }
 
+    fn is_fallible(&self, _args: ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

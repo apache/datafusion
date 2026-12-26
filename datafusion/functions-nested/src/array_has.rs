@@ -104,6 +104,10 @@ impl ScalarUDFImpl for ArrayHas {
         "array_has"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -1058,6 +1062,10 @@ impl ScalarUDFImpl for ArrayHasAll {
         "array_has_all"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -1124,6 +1132,10 @@ impl ArrayHasAny {
 impl ScalarUDFImpl for ArrayHasAny {
     fn name(&self) -> &str {
         "array_has_any"
+    }
+
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
     }
 
     fn signature(&self) -> &Signature {

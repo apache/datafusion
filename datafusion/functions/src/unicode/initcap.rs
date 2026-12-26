@@ -67,6 +67,10 @@ impl ScalarUDFImpl for InitcapFunc {
         "initcap"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

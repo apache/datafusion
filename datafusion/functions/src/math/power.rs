@@ -74,6 +74,12 @@ impl ScalarUDFImpl for PowerFunc {
         "power"
     }
 
+    fn is_fallible(&self, args: datafusion_expr::ReturnFieldArgs) -> bool {
+        !(args.arg_fields.len() == 2
+            && args.arg_fields[0].data_type().is_floating()
+            && args.arg_fields[1].data_type().is_floating())
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
