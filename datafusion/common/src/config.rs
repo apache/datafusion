@@ -922,6 +922,15 @@ config_namespace! {
         /// See <https://github.com/apache/datafusion/issues/26361> for details.
         pub enable_migration_hash_join: bool, default = true
 
+        /// (experimental) Whether a hash join spills to disk when its build side
+        /// does not fit in memory, instead of failing.
+        ///
+        /// Applies to partitioned inner, left, right and full joins that use
+        /// `enable_migration_hash_join`. A join that must keep the order of its
+        /// probe side still fails, and so does one where the build rows of a
+        /// single key do not fit in memory.
+        pub enable_hash_join_spilling: bool, default = false
+
         /// Sets the compression codec used when spilling data to disk.
         ///
         /// Since datafusion writes spill files using the Arrow IPC Stream format,

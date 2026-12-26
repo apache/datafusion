@@ -439,6 +439,10 @@ enum PartitionStatus {
     ///
     /// `BuildReportHandle` explains when a parent operator drops a stream.
     CanceledUnknown,
+    /// This partition spilled its build side, so there is no index over its keys.
+    /// Unlike a canceled partition it still joins its probe rows, so the filter
+    /// must keep them.
+    Spilled,
 }
 
 #[derive(Clone)]
@@ -578,9 +582,21 @@ impl SharedBuildAccumulator {
     ///
     /// The call does nothing if the partition has already reported.
     pub(crate) fn report_canceled_partition(&self, partition_id: usize) {
+        self.report_without_keys(partition_id, PartitionStatus::CanceledUnknown);
+    }
+
+    /// Tells the filter that `partition_id` spilled its build side. The filter then
+    /// keeps every probe row. See [`PartitionStatus::Spilled`].
+    ///
+    /// The call does nothing if the partition has already reported.
+    pub(crate) fn report_spilled_partition(&self, partition_id: usize) {
+        self.report_without_keys(partition_id, PartitionStatus::Spilled);
+    }
+
+    fn report_without_keys(&self, partition_id: usize, status: PartitionStatus) {
         let finalize_input = {
             let mut guard = self.inner.lock();
-            self.store_canceled_partition(&mut guard, partition_id);
+            self.store_status_without_keys(&mut guard, partition_id, status);
             self.take_finalize_input_if_ready(&mut guard)
         };
 
@@ -646,10 +662,11 @@ impl SharedBuildAccumulator {
         Ok(())
     }
 
-    fn store_canceled_partition(
+    fn store_status_without_keys(
         &self,
         guard: &mut AccumulatorState,
         partition_id: usize,
+        status: PartitionStatus,
     ) {
         if let AccumulatedBuildData::Partitioned {
             partitions,
@@ -657,7 +674,7 @@ impl SharedBuildAccumulator {
         } = &mut guard.data
             && matches!(partitions[partition_id], PartitionStatus::Pending)
         {
-            partitions[partition_id] = PartitionStatus::CanceledUnknown;
+            partitions[partition_id] = status;
             *completed_partitions += 1;
         }
     }
@@ -758,9 +775,11 @@ impl SharedBuildAccumulator {
             PartitionStatus::Pending => datafusion_common::internal_err!(
                 "attempted to finalize collect-left dynamic filter without reported build data"
             ),
-            PartitionStatus::CanceledUnknown => datafusion_common::internal_err!(
-                "collect-left dynamic filter cannot finalize with canceled build data"
-            ),
+            PartitionStatus::CanceledUnknown | PartitionStatus::Spilled => {
+                datafusion_common::internal_err!(
+                    "collect-left dynamic filter cannot finalize with canceled or spilled build data"
+                )
+            }
         }
     }
 
@@ -793,6 +812,8 @@ impl SharedBuildAccumulator {
                     });
                     members.push((partition_id, pushdown, bounds));
                 }
+                // The filter starts as `true`: leave it so
+                PartitionStatus::Spilled => return Ok(()),
                 PartitionStatus::Pending => {
                     return internal_err!(
                         "attempted to finalize dynamic filter with pending partition"

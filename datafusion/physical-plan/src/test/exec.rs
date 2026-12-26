@@ -303,6 +303,7 @@ fn clone_error(e: &DataFusionError) -> DataFusionError {
     use DataFusionError::*;
     match e {
         Execution(msg) => Execution(msg.to_string()),
+        ResourcesExhausted(msg) => ResourcesExhausted(msg.to_string()),
         _ => unimplemented!(),
     }
 }

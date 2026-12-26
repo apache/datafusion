@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Hash joins whose build side does not fit in memory, with
+# `enable_hash_join_spilling`.
+
+statement ok
+SET datafusion.execution.target_partitions = 2
+
+# Plan partitioned joins although the inputs are small
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold = 0
+
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0
+
+# Keep the larger input on the build side
+statement ok
+SET datafusion.optimizer.join_reordering = false
+
+statement ok
+CREATE TABLE build AS
+SELECT value AS k, value % 10 AS v FROM generate_series(1, 100000)
+
+statement ok
+CREATE TABLE probe AS
+SELECT value AS k FROM generate_series(90001, 110000)
+
+statement ok
+SET datafusion.runtime.memory_limit = '1M'
+
+# Without the option the join fails
+statement error Resources exhausted
+SELECT count(*), sum(b.v) FROM build b JOIN probe p ON b.k = p.k
+
+statement ok
+SET datafusion.execution.enable_hash_join_spilling = true
+
+query II
+SELECT count(*), sum(b.v) FROM build b JOIN probe p ON b.k = p.k
+----
+10000 45000
+
+query III
+SELECT count(*), count(p.k), sum(b.v) FROM build b LEFT JOIN probe p ON b.k = p.k
+----
+100000 10000 450000
+
+query III
+SELECT count(*), count(b.k), count(p.k) FROM build b RIGHT JOIN probe p ON b.k = p.k
+----
+20000 10000 20000
+
+query III
+SELECT count(*), count(b.k), count(p.k) FROM build b FULL JOIN probe p ON b.k = p.k
+----
+110000 100000 20000
+
+# The residual condition is checked after rows are read back
+query II
+SELECT count(*), count(b.k) FROM build b RIGHT JOIN probe p ON b.k = p.k AND b.v < 3
+----
+20000 3000
+
+# Both sides of both partitions are split
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM build b JOIN probe p ON b.k = p.k
+----
+<slt:ignore>HashJoinExec: mode=Partitioned, join_type=Inner, <slt:ignore>spill_count=<slt:ignore>
+
+# Semi, anti and mark joins do not spill yet
+statement error Resources exhausted
+SELECT count(*) FROM build b WHERE EXISTS (SELECT 1 FROM probe p WHERE p.k = b.k)
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema
+
+statement ok
+RESET datafusion.execution.enable_hash_join_spilling
+
+statement ok
+RESET datafusion.optimizer.join_reordering
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold
+
+statement ok
+SET datafusion.execution.target_partitions = 4
+
+statement ok
+DROP TABLE build
+
+statement ok
+DROP TABLE probe
