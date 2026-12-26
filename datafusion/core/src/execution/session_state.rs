@@ -1098,7 +1098,16 @@ impl SessionState {
         &self,
         ext: &str,
     ) -> Option<Arc<dyn FileFormatFactory>> {
-        self.inner.file_formats.get(&ext.to_lowercase()).cloned()
+        let ext = ext.to_lowercase();
+        // NDJSON is an alias for the JSON format, which is registered
+        // under the `json` extension. A format registered for `ndjson`
+        // itself takes precedence.
+        let ext = if ext == "ndjson" && !self.inner.file_formats.contains_key(&ext) {
+            "json"
+        } else {
+            &ext
+        };
+        self.inner.file_formats.get(ext).cloned()
     }
 
     /// Get a new TaskContext to run in this session
@@ -2419,14 +2428,12 @@ impl ContextProvider for SessionContextProvider<'_> {
         Arc<dyn datafusion_common::file_options::file_type::FileType>,
     > {
         self.state
-            .inner
-            .file_formats
-            .get(&ext.to_lowercase())
+            .get_file_format_factory(ext)
             .ok_or(plan_datafusion_err!(
                 "There is no registered file format with ext {ext}"
             ))
             .map(|file_type| {
-                crate::datasource::file_format::format_as_file_type(Arc::clone(file_type))
+                crate::datasource::file_format::format_as_file_type(file_type)
             })
     }
 }
