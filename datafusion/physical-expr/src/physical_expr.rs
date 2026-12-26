@@ -339,7 +339,7 @@ pub fn add_offset_to_physical_sort_exprs(
 mod tests {
     use super::*;
 
-    use crate::expressions::{BinaryExpr, Literal, UnKnownColumn};
+    use crate::expressions::{BinaryExpr, Column, Literal, UnKnownColumn};
     use crate::physical_expr::{
         physical_exprs_bag_equal, physical_exprs_contains, physical_exprs_equal,
     };
@@ -586,5 +586,60 @@ mod tests {
 
         assert!(!stable_composite.is_volatile_node());
         assert!(!is_volatile(&stable_composite)); // No volatile children
+    }
+
+    /// `a + 1 + ... + 1` with `depth` additions.
+    fn deep_sum(depth: usize) -> Arc<dyn PhysicalExpr> {
+        let one = || {
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))) as Arc<dyn PhysicalExpr>
+        };
+        let mut expr = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        for _ in 0..depth {
+            expr = Arc::new(BinaryExpr::new(expr, Operator::Plus, one()));
+        }
+        expr
+    }
+
+    /// Counts the writes it gets, whatever their width.
+    #[derive(Default)]
+    struct CountingHasher {
+        writes: usize,
+    }
+
+    impl std::hash::Hasher for CountingHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, _bytes: &[u8]) {
+            self.writes += 1;
+        }
+    }
+
+    #[test]
+    fn test_hash_writes_one_value_per_expression() {
+        use std::hash::Hash;
+
+        // A node hashes its children into a hasher of its own, so the caller's
+        // hasher gets one value however deep the expression is. Handing the
+        // caller's hasher down instead wraps it once per level, which made
+        // hashing quadratic in the depth.
+        for depth in [0, 1, 5, 200] {
+            let mut hasher = CountingHasher::default();
+            deep_sum(depth).hash(&mut hasher);
+            assert_eq!(hasher.writes, 1, "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn test_hash_agrees_with_eq() {
+        use std::hash::{BuildHasher, RandomState};
+
+        let state = RandomState::new();
+        for depth in [0, 1, 5, 200] {
+            let expr = deep_sum(depth);
+            assert_eq!(state.hash_one(&expr), state.hash_one(deep_sum(depth)));
+            assert_ne!(state.hash_one(&expr), state.hash_one(deep_sum(depth + 1)));
+        }
     }
 }
