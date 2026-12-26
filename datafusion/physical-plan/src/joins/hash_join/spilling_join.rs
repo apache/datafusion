@@ -255,9 +255,10 @@ impl BuildCollector {
         dynamic_filter: &PendingReport,
         metrics: &BuildProbeJoinMetrics,
     ) -> Result<RegularJoinLeftData, BuildError> {
+        // Not marked as able to spill: `FairSpillPool` would then limit the build to an
+        // equal share, and it would spill while most of the pool is free.
         let reservation =
             MemoryConsumer::new(format!("HashJoinInput[{}]", self.partition))
-                .with_can_spill(true)
                 .register(&self.memory_pool);
 
         // Builds run one after the other, so the memory used is that of the largest
@@ -855,6 +856,54 @@ mod tests {
             assert_eq!(filter, "true");
             assert_eq!(actual, expected);
         }
+        Ok(())
+    }
+
+    /// Idle consumers shrink the fair share of a build, but it may use the memory they
+    /// leave free.
+    #[tokio::test]
+    async fn build_larger_than_its_fair_share_does_not_spill() -> Result<()> {
+        let run = async |pool: Arc<dyn MemoryPool>| {
+            let _idle: Vec<_> = (0..9)
+                .map(|i| {
+                    MemoryConsumer::new(format!("idle {i}"))
+                        .with_can_spill(true)
+                        .register(&pool)
+                })
+                .collect();
+            let join = join(
+                scan(&[side(3000, 700, 0)]),
+                scan(&[side(2000, 900, 300)]),
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            );
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()?;
+            let context = context(None, true);
+            let context = Arc::new(
+                TaskContext::default()
+                    .with_session_config(context.session_config().clone())
+                    .with_runtime(runtime),
+            );
+            let rows = collect(join.execute(0, Arc::clone(&context))?).await?;
+            assert_nothing_left_behind(&context);
+            let build_mem_used = metric(&join, "build_mem_used");
+            Result::<_>::Ok((sorted_rows(&rows), spill_count(&join), build_mem_used))
+        };
+        let (expected, spills, mem_used) =
+            run(Arc::new(FairSpillPool::new(usize::MAX))).await?;
+        assert_eq!(spills, 0);
+
+        // The build fits, but is five times its share of a tenth
+        let (actual, spills, _) = run(Arc::new(FairSpillPool::new(2 * mem_used))).await?;
+        assert_eq!(spills, 0);
+        assert_eq!(actual, expected);
+
+        let (actual, spills, _) = run(Arc::new(FairSpillPool::new(mem_used / 2))).await?;
+        assert!(spills > 0);
+        assert_eq!(actual, expected);
         Ok(())
     }
 
