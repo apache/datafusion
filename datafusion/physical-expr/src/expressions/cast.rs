@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::physical_expr::PhysicalExpr;
 
+use arrow::array::timezone::Tz;
 use arrow::compute::{CastOptions, can_cast_types};
 use arrow::datatypes::{DataType, DataType::*, Field, FieldRef, Metadata, Schema};
 use arrow::record_batch::RecordBatch;
@@ -387,9 +388,23 @@ impl CastExpr {
     }
 }
 
-/// UTC and fixed offsets have no timezone transitions.
+/// A zone's current offset alone cannot rule out historical transitions.
 fn is_fixed_offset(tz: &str) -> bool {
-    tz == "UTC" || tz.starts_with(['+', '-'])
+    if tz.starts_with(['+', '-']) || tz.starts_with("Etc/GMT") {
+        return tz.parse::<Tz>().is_ok();
+    }
+    matches!(
+        tz.strip_prefix("Etc/").unwrap_or(tz),
+        "UTC"
+            | "UCT"
+            | "Universal"
+            | "Zulu"
+            | "GMT"
+            | "GMT0"
+            | "GMT+0"
+            | "GMT-0"
+            | "Greenwich"
+    )
 }
 
 fn is_binary(data_type: &DataType) -> bool {
@@ -958,6 +973,54 @@ mod tests {
             truncate.evaluate_bounds(&[&input])?,
             Interval::make(Some(2_i32), Some(10_i32))?
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_evaluate_bounds_timezones() -> Result<()> {
+        let source = Timestamp(TimeUnit::Second, None);
+        let schema = Schema::new(vec![Field::new("x", source, true)]);
+        let bound = |v, tz| ScalarValue::TimestampSecond(Some(v), tz);
+        let input = Interval::try_new(bound(0, None), bound(3600, None))?;
+        for (tz, offset_seconds) in [
+            ("UTC", Some(0)),
+            ("Etc/UTC", Some(0)),
+            ("GMT", Some(0)),
+            ("Etc/GMT", Some(0)),
+            ("GMT0", Some(0)),
+            ("GMT+0", Some(0)),
+            ("GMT-0", Some(0)),
+            ("Greenwich", Some(0)),
+            ("UCT", Some(0)),
+            ("Universal", Some(0)),
+            ("Zulu", Some(0)),
+            ("Etc/Zulu", Some(0)),
+            ("+00:00", Some(0)),
+            ("+05:30", Some(19_800)),
+            ("-05:00", Some(-18_000)),
+            // Etc/GMT uses the opposite sign from numeric UTC offsets.
+            ("Etc/GMT+5", Some(-18_000)),
+            ("Etc/GMT-3", Some(10_800)),
+            ("America/New_York", None),
+            // Kathmandu changed its offset without observing DST.
+            ("Asia/Kathmandu", None),
+        ] {
+            let tz: Arc<str> = tz.into();
+            let target = Timestamp(TimeUnit::Second, Some(Arc::clone(&tz)));
+            let expected = if let Some(offset) = offset_seconds {
+                Interval::try_new(
+                    bound(-offset, Some(Arc::clone(&tz))),
+                    bound(3600 - offset, Some(Arc::clone(&tz))),
+                )?
+            } else {
+                Interval::make_unbounded(&target)?
+            };
+            let cast = CastExpr::new(col("x", &schema)?, target, None);
+            let result = cast.evaluate_bounds(&[&input])?;
+            assert_eq!(result, expected, "{tz}");
+            assert_eq!(result.data_type(), expected.data_type(), "{tz}");
+        }
         Ok(())
     }
 
@@ -2339,10 +2402,18 @@ mod tests {
             (Date64, Timestamp(Second, None), true),
             (Date32, Timestamp(Second, timezone.clone()), true),
             (Date64, Timestamp(Second, Some("+08:00".into())), true),
+            (Date64, Timestamp(Second, Some("Etc/GMT-14".into())), true),
             (Date64, Timestamp(Second, timezone.clone()), false),
             (Timestamp(Second, None), Date32, true),
             (Timestamp(Second, None), Date64, true),
             (Timestamp(Second, Some("UTC".into())), Date32, true),
+            (
+                Timestamp(Second, Some("Etc/Universal".into())),
+                Date32,
+                true,
+            ),
+            (Timestamp(Second, Some("Etc/GMT+12".into())), Date64, true),
+            (Timestamp(Second, Some("Etc/GMT+13".into())), Date64, false),
             (Timestamp(Second, Some("+08:00".into())), Date32, true),
             (Timestamp(Second, Some("+08:00".into())), Date64, true),
             (Timestamp(Second, timezone.clone()), Date32, false),
