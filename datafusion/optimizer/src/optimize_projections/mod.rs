@@ -633,11 +633,15 @@ fn merge_consecutive_projections_one_level(
     // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge
     // them as consecutive projections will benefit from a compute-once approach.
     // For details, see: https://github.com/apache/datafusion/issues/8296
+    // A merge also must not evaluate a volatile expression more than once. The
+    // nullary leaf functions (`input_file_name()`) are volatile only so that they
+    // are not folded.
     if column_referral_map.into_iter().any(|(col, usage)| {
+        let prev =
+            &prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()];
         usage > 1
-            && !prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()]
-                .placement()
-                .should_push_to_leaves()
+            && (!prev.placement().should_push_to_leaves()
+                || (prev.is_volatile() && !prev.column_refs().is_empty()))
     }) {
         // no change
         return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
@@ -1058,6 +1062,7 @@ mod tests {
 
     use crate::optimize_projections::OptimizeProjections;
     use crate::optimizer::{ApplyOrder, Optimizer};
+    use crate::test::udfs::PlacementTestUDF;
     use crate::test::{
         assert_fields_eq, scan_empty, test_table_scan, test_table_scan_fields,
         test_table_scan_with_name,
@@ -1072,8 +1077,8 @@ mod tests {
     use datafusion_expr::logical_plan::InvariantLevel;
     use datafusion_expr::{
         BinaryExpr, Expr, Extension, Like, LogicalPlan, MaterializedCteBuilder, Operator,
-        Projection, UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
-        build_join_schema,
+        Projection, ScalarUDF, UserDefinedLogicalNodeCore, Volatility,
+        WindowFunctionDefinition, binary_expr, build_join_schema,
         builder::table_scan_with_filters,
         col,
         expr::{self, Alias, Cast},
@@ -1529,6 +1534,24 @@ mod tests {
         Sort: y ASC NULLS LAST
           Projection: test.a + test.b AS y
             TableScan: test projection=[a, b]
+        ")
+    }
+
+    /// `y` and `z` read one evaluation of a volatile leaf expression. A merge would
+    /// evaluate it two times and could make them differ.
+    #[test]
+    fn do_not_merge_volatile_leaf_used_twice() -> Result<()> {
+        let volatile_leaf = ScalarUDF::new_from_impl(
+            PlacementTestUDF::new().with_volatility(Volatility::Volatile),
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![volatile_leaf.call(vec![col("a")]).alias("x")])?
+            .project(vec![col("x").alias("y"), col("x").alias("z")])?
+            .build()?;
+        assert_optimized_plan_equal!(plan, @r"
+        Projection: x AS y, x AS z
+          Projection: leaf_udf(test.a) AS x
+            TableScan: test projection=[a]
         ")
     }
 
