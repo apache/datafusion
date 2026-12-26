@@ -7,15 +7,16 @@ use std::sync::{
     atomic::{AtomicI64, Ordering},
 };
 
-use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion::common::test_util::batches_to_string;
 use datafusion::common::{Result, ScalarValue, assert_batches_eq};
 use datafusion::logical_expr::expr::{HigherOrderFunction, WindowFunction};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
-    HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
-    PartitionEvaluator, ValueOrLambda, Volatility, col, create_udaf, create_udf,
+    ColumnarValue, Expr, ExpressionPlacement, HigherOrderFunctionArgs,
+    HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl,
+    LambdaParametersProgress, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, ValueOrLambda, Volatility, col, create_udaf, create_udf,
     create_udwf,
 };
 use datafusion::prelude::SessionContext;
@@ -163,5 +164,87 @@ async fn volatile_higher_order_function_is_not_eliminated() -> Result<()> {
         &results[1]
     );
     assert_eq!(calls, vec![2, 2]);
+    Ok(())
+}
+
+/// Returns a new value for each row of each call, and asks the optimizer to
+/// move it towards the leaves of the plan.
+#[derive(Debug)]
+struct VolatileLeaf {
+    signature: Signature,
+    next: AtomicI64,
+}
+
+impl PartialEq for VolatileLeaf {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+    }
+}
+
+impl Eq for VolatileLeaf {}
+
+impl std::hash::Hash for VolatileLeaf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+    }
+}
+
+impl ScalarUDFImpl for VolatileLeaf {
+    fn name(&self) -> &str {
+        "volatile_leaf"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows as i64;
+        let start = self.next.fetch_add(rows, Ordering::Relaxed);
+        Ok(ColumnarValue::Array(Arc::new(
+            Int64Array::from_iter_values(start..start + rows),
+        )))
+    }
+
+    fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        ExpressionPlacement::MoveTowardsLeafNodes
+    }
+}
+
+#[tokio::test]
+async fn volatile_leaf_function_is_evaluated_once_per_row() -> Result<()> {
+    // The literal argument covers a volatile call that reads no column.
+    for arg in ["a", "'seed'"] {
+        let ctx = SessionContext::new();
+        ctx.register_udf(ScalarUDF::new_from_impl(VolatileLeaf {
+            signature: Signature::any(1, Volatility::Volatile),
+            next: AtomicI64::new(0),
+        }));
+        ctx.sql("CREATE TABLE t(a INT) AS VALUES (1), (2), (3)")
+            .await?
+            .collect()
+            .await?;
+
+        let sql = format!(
+            "SELECT x AS y, x AS z FROM (SELECT volatile_leaf({arg}) AS x FROM t)"
+        );
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        assert_batches_eq!(
+            [
+                "+---+---+",
+                "| y | z |",
+                "+---+---+",
+                "| 0 | 0 |",
+                "| 1 | 1 |",
+                "| 2 | 2 |",
+                "+---+---+",
+            ],
+            &batches
+        );
+    }
     Ok(())
 }

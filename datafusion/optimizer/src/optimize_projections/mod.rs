@@ -627,11 +627,17 @@ fn merge_consecutive_projections_one_level(
     // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge
     // them as consecutive projections will benefit from a compute-once approach.
     // For details, see: https://github.com/apache/datafusion/issues/8296
+    //
+    // A volatile expression must not be merged either, even if it is cheap: each copy
+    // can return a different value. Calls without arguments are exempt because
+    // `input_file_name()` and `file_row_index()` are volatile only to prevent constant
+    // folding, and their copies agree within a row.
     if column_referral_map.into_iter().any(|(col, usage)| {
+        let prev =
+            &prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()];
         usage > 1
-            && !prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()]
-                .placement()
-                .should_push_to_leaves()
+            && (!prev.placement().should_push_to_leaves()
+                || (prev.is_volatile() && !is_call_without_args(prev)))
     }) {
         // no change
         return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
@@ -696,6 +702,14 @@ fn merge_consecutive_projections_one_level(
         let input = Arc::new(LogicalPlan::Projection(prev_projection));
         Projection::try_new_with_schema(new_exprs.data, input, schema)
             .map(Transformed::no)
+    }
+}
+
+fn is_call_without_args(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_call_without_args(&alias.expr),
+        Expr::ScalarFunction(func) => func.args.is_empty(),
+        _ => false,
     }
 }
 
@@ -1054,7 +1068,7 @@ mod tests {
     use crate::optimizer::{ApplyOrder, Optimizer};
     use crate::test::{
         assert_fields_eq, scan_empty, test_table_scan, test_table_scan_fields,
-        test_table_scan_with_name,
+        test_table_scan_with_name, udfs::PlacementTestUDF,
     };
     use crate::{OptimizerConfig, OptimizerContext, OptimizerRule};
     use arrow::datatypes::{DataType, Field, Schema};
@@ -1066,8 +1080,8 @@ mod tests {
     use datafusion_expr::logical_plan::InvariantLevel;
     use datafusion_expr::{
         BinaryExpr, Expr, Extension, Like, LogicalPlan, MaterializedCteBuilder, Operator,
-        Projection, UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
-        build_join_schema,
+        Projection, ScalarUDF, UserDefinedLogicalNodeCore, Volatility,
+        WindowFunctionDefinition, binary_expr, build_join_schema,
         builder::table_scan_with_filters,
         col,
         expr::{self, Alias, Cast},
@@ -1445,6 +1459,26 @@ mod tests {
             @r"
         Projection: Int32(1) + test.a
           TableScan: test projection=[a]
+        "
+        )
+    }
+
+    #[test]
+    fn do_not_merge_volatile_leaf_used_twice() -> Result<()> {
+        let volatile_leaf = ScalarUDF::new_from_impl(
+            PlacementTestUDF::new().with_volatility(Volatility::Volatile),
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![volatile_leaf.call(vec![col("a")]).alias("x")])?
+            .project(vec![col("x").alias("y"), col("x").alias("z")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: x AS y, x AS z
+          Projection: leaf_udf(test.a) AS x
+            TableScan: test projection=[a]
         "
         )
     }
