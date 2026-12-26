@@ -25,7 +25,7 @@ use crate::{
     ChildrenPropertiesMode, DisplayFormatType, ExecutionPlan, PhysicalExpr,
     ReplaceChildrenOptions, validate_child_count,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -39,6 +39,7 @@ use datafusion_common::tree_node::{
 use datafusion_common::{JoinSide, Result, internal_err, plan_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::ExpressionPlacement;
+use datafusion_expr_common::projection_inlining::exceeds_projection_inlining_bloat;
 use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::projection::Projector;
@@ -336,6 +337,17 @@ impl DisplayAs for ProjectionExec {
     }
 }
 
+/// Returns the number of nodes in `expr`.
+fn expr_node_count(expr: &Arc<dyn PhysicalExpr>) -> usize {
+    let mut count = 0;
+    expr.apply(|_| {
+        count += 1;
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("closure never fails");
+    count
+}
+
 impl ExecutionPlan for ProjectionExec {
     fn name(&self) -> &'static str {
         "ProjectionExec"
@@ -523,20 +535,54 @@ impl ExecutionPlan for ProjectionExec {
         let remapper = FilterRemapper::new(output_schema);
         let mut child_parent_filters = Vec::with_capacity(parent_filters.len());
 
-        for filter in parent_filters {
-            // Check that every column is a valid output column of this
-            // projection, then replace each one with the expression at that
-            // output position. A filter that becomes volatile after the
-            // rewrite must stay above the projection: inlining a volatile
-            // expression evaluates it independently, so the filter would test
-            // a different value than the one the projection outputs.
-            if let Some(reassigned) = remapper.try_remap(&filter)? {
-                let rewritten = self.projection_expr().unproject_expr(&reassigned)?;
-                if is_volatile(&rewritten) {
-                    child_parent_filters.push(PushedDownPredicate::unsupported(filter));
-                } else {
-                    child_parent_filters.push(PushedDownPredicate::supported(rewritten));
+        // Check that every column of a filter is a valid output column of this
+        // projection, then replace each one with the expression at that output
+        // position. Two kinds of filter must stay above the projection:
+        //
+        // - A filter that is volatile after the rewrite. Inlining a volatile
+        //   expression evaluates it independently, so the filter would test a
+        //   different value than the one the projection outputs.
+        // - A filter that would copy the projected expressions too many times.
+        let mut remapped = Vec::with_capacity(parent_filters.len());
+        let mut references = Vec::with_capacity(parent_filters.len());
+        let mut kept_columns = HashSet::new();
+        for filter in &parent_filters {
+            let Some(reassigned) = remapper.try_remap(filter)? else {
+                remapped.push(None);
+                references.push(HashMap::new());
+                continue;
+            };
+            let mut uses = HashMap::<usize, usize>::new();
+            reassigned.apply(|node| {
+                if let Some(column) = node.downcast_ref::<Column>() {
+                    *uses.entry(column.index()).or_default() += 1;
                 }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            if is_volatile(&reassigned)
+                || uses.keys().any(|&i| is_volatile(&self.expr()[i].expr))
+            {
+                kept_columns.extend(uses.into_keys());
+                remapped.push(None);
+                references.push(HashMap::new());
+            } else {
+                remapped.push(Some(reassigned));
+                references.push(uses);
+            }
+        }
+        let exceeds_bloat =
+            exceeds_projection_inlining_bloat(&references, &kept_columns, |i| {
+                expr_node_count(&self.expr()[i].expr)
+            });
+
+        for ((filter, reassigned), exceeds_bloat) in
+            parent_filters.into_iter().zip(remapped).zip(exceeds_bloat)
+        {
+            if let Some(reassigned) = reassigned
+                && !exceeds_bloat
+            {
+                let rewritten = self.projection_expr().unproject_expr(&reassigned)?;
+                child_parent_filters.push(PushedDownPredicate::supported(rewritten));
             } else {
                 child_parent_filters.push(PushedDownPredicate::unsupported(filter));
             }
@@ -1486,7 +1532,7 @@ fn collect_column_indices(exprs: &[ProjectionExpr]) -> Vec<usize> {
     // expression tree to collect column references in traversal order.
     // This allows the embedded projection to match the desired output
     // column order, avoiding a residual ProjectionExec.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut indices = Vec::new();
     for proj_expr in exprs {
         if let Some(col) = proj_expr.expr.downcast_ref::<Column>() {
@@ -2271,6 +2317,70 @@ mod tests {
         // Verify the predicate was actually pushed down
         assert!(matches!(pushed_filters[0].discriminant, PushedDown::Yes));
 
+        Ok(())
+    }
+
+    /// The projection decides on all filters together, like the logical
+    /// `PushDownFilter` rule. If it looked at each filter alone, it would push
+    /// down filters that the logical optimizer kept above the projection.
+    #[test]
+    fn test_filter_pushdown_projection_bloat() -> Result<()> {
+        let input_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let input = Arc::new(StatisticsExec::new(
+            Statistics::new_unknown(&input_schema),
+            input_schema.clone(),
+        ));
+        let sum_of = |additions: usize| {
+            (0..additions).fold(
+                Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>,
+                |sum, _| Arc::new(BinaryExpr::new(sum, Operator::Plus, lit(1i32))),
+            )
+        };
+        // `small` has 3 nodes and `large` has 121 nodes.
+        let projection = ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(sum_of(1), "small"),
+                ProjectionExpr::new(sum_of(60), "large"),
+            ],
+            input,
+        )?;
+        let small = |value: i32| {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("small", 0)),
+                Operator::NotEq,
+                lit(value),
+            )) as Arc<dyn PhysicalExpr>
+        };
+        let large = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("large", 1)),
+            Operator::Gt,
+            lit(5i32),
+        )) as Arc<dyn PhysicalExpr>;
+        let pushed = |filters: Vec<Arc<dyn PhysicalExpr>>| -> Result<Vec<bool>> {
+            let description = projection.gather_filters_for_pushdown(
+                FilterPushdownPhase::Pre,
+                filters,
+                &ConfigOptions::default(),
+            )?;
+            Ok(description.parent_filters()[0]
+                .iter()
+                .map(|filter| matches!(filter.discriminant, PushedDown::Yes))
+                .collect())
+        };
+
+        // 52 filters copy `small` 51 extra times: 51 * 2 = 102 nodes. The one
+        // use of `large` is not a copy.
+        let filters = |count| (0..count).map(small).chain([Arc::clone(&large)]).collect();
+        let mut expected = vec![false; 52];
+        expected.push(true);
+        assert_eq!(pushed(filters(52))?, expected);
+        assert_eq!(pushed(filters(51))?, vec![true; 52]);
+
+        // Two uses of `large` in two filters are over the limit.
+        assert_eq!(
+            pushed(vec![Arc::clone(&large), Arc::clone(&large)])?,
+            vec![false, false]
+        );
         Ok(())
     }
 
