@@ -41,7 +41,7 @@ use datafusion_execution::{
     runtime_env::RuntimeEnv,
 };
 use datafusion_physical_expr::{
-    PhysicalExpr,
+    PhysicalExpr, PhysicalExprRef,
     expressions::{BinaryExpr, DynamicFilterPhysicalExpr, is_not_null, is_null, lit},
 };
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -640,69 +640,59 @@ impl TopK {
                 break;
             }
 
-            // Create the appropriate operator based on sort order
-            let op = if sort_expr.options.descending {
-                // For descending sort, we want col > threshold (exclude smaller values)
-                Operator::Gt
+            let expr = &sort_expr.expr;
+            let nulls_first = sort_expr.options.nulls_first;
+            let (precedes, ties): (PhysicalExprRef, PhysicalExprRef) = if value.is_null()
+            {
+                let precedes = if nulls_first {
+                    lit(false)
+                } else {
+                    is_not_null(Arc::clone(expr))?
+                };
+                // Only NULL ties a NULL threshold. Adding `expr = NULL` would
+                // leave pruning inconclusive even for groups with no NULLs.
+                (precedes, is_null(Arc::clone(expr))?)
             } else {
-                // For ascending sort, we want col < threshold (exclude larger values)
-                Operator::Lt
-            };
-
-            let value_null = value.is_null();
-
-            let comparison = Arc::new(BinaryExpr::new(
-                Arc::clone(&sort_expr.expr),
-                op,
-                lit(value.clone()),
-            ));
-
-            let comparison_with_null = match (sort_expr.options.nulls_first, value_null) {
-                // For nulls first, transform to (threshold.value is not null) and (threshold.expr is null or comparison)
-                (true, true) => lit(false),
-                (true, false) => Arc::new(BinaryExpr::new(
-                    is_null(Arc::clone(&sort_expr.expr))?,
-                    Operator::Or,
-                    comparison,
-                )),
-                // For nulls last, transform to (threshold.value is null and threshold.expr is not null)
-                // or (threshold.value is not null and comparison)
-                (false, true) => is_not_null(Arc::clone(&sort_expr.expr))?,
-                (false, false) => comparison,
-            };
-
-            let mut eq_expr = Arc::new(BinaryExpr::new(
-                Arc::clone(&sort_expr.expr),
-                Operator::Eq,
-                lit(value.clone()),
-            ));
-
-            if value_null {
-                eq_expr = Arc::new(BinaryExpr::new(
-                    is_null(Arc::clone(&sort_expr.expr))?,
-                    Operator::Or,
-                    eq_expr,
+                let op = if sort_expr.options.descending {
+                    Operator::Gt
+                } else {
+                    Operator::Lt
+                };
+                let threshold = lit(value.clone());
+                let comparison = Arc::new(BinaryExpr::new(
+                    Arc::clone(expr),
+                    op,
+                    Arc::clone(&threshold),
                 ));
-            }
+                let precedes: PhysicalExprRef = if nulls_first {
+                    Arc::new(BinaryExpr::new(
+                        is_null(Arc::clone(expr))?,
+                        Operator::Or,
+                        comparison,
+                    ))
+                } else {
+                    comparison
+                };
+                let ties =
+                    Arc::new(BinaryExpr::new(Arc::clone(expr), Operator::Eq, threshold));
+                (precedes, ties)
+            };
 
-            // For a query like order by a, b, the filter for column `b` is only applied if
-            // the condition a = threshold.value (considering null equality) is met.
-            // Therefore, we add equality predicates for all preceding fields to the filter logic of the current field,
-            // and include the current field's equality predicate in `prev_sort_expr` for use with subsequent fields.
+            // This key decides the order only when all preceding keys tie.
             match prev_sort_expr.take() {
                 None => {
-                    prev_sort_expr = Some(eq_expr);
-                    filters.push(comparison_with_null);
+                    prev_sort_expr = Some(ties);
+                    filters.push(precedes);
                 }
                 Some(p) => {
                     filters.push(Arc::new(BinaryExpr::new(
                         Arc::clone(&p),
                         Operator::And,
-                        comparison_with_null,
+                        precedes,
                     )));
 
                     prev_sort_expr =
-                        Some(Arc::new(BinaryExpr::new(p, Operator::And, eq_expr)));
+                        Some(Arc::new(BinaryExpr::new(p, Operator::And, ties)));
                 }
             }
         }
