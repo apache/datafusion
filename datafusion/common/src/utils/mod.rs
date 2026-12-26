@@ -23,12 +23,11 @@ use arrow::array::{
     cast::AsArray,
 };
 use arrow::array::{
-    ArrowPrimitiveType, BooleanArray, Datum, DictionaryArray, GenericListArray,
-    Int32Array, Int64Array, MutableArrayData, PrimitiveArray, layout, make_array,
+    ArrowPrimitiveType, BooleanArray, DictionaryArray, GenericListArray, Int32Array,
+    MutableArrayData, PrimitiveArray, layout, make_array,
 };
 use arrow::array::{LargeListViewArray, ListViewArray};
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::compute::kernels::cmp::eq;
 use arrow::compute::kernels::length::length;
 use arrow::compute::{SortColumn, SortOptions, nullif, partition, take};
 use arrow::datatypes::{
@@ -1417,69 +1416,19 @@ pub fn adjust_offsets_for_slice<O: OffsetSizeTrait>(
     offsets.clone().subtract(offsets[0])
 }
 
-/// For lists and large lists, truncates the sublist of null values
-/// Otherwise returns an error
+/// For list, list-view, and map arrays, empties the child ranges of null rows
+/// via [`arrow::compute::minify`]. Otherwise returns an error.
 pub fn remove_list_null_values(array: &ArrayRef) -> Result<ArrayRef> {
-    // todo: handle list view and map
     match array.data_type() {
-        DataType::List(_) => Ok(Arc::new(truncate_list_nulls(array.as_list::<i32>())?)),
-        DataType::LargeList(_) => {
-            Ok(Arc::new(truncate_list_nulls(array.as_list::<i64>())?))
-        }
-        dt => _exec_err!("expected List or LargeList, got {dt}"),
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(_, _) => Ok(arrow::compute::minify(array.as_ref())?),
+        dt => _exec_err!(
+            "expected List, LargeList, ListView, LargeListView, or Map, got {dt}"
+        ),
     }
-}
-
-/// Create a new list array where all the nulls point to empty lists
-fn truncate_list_nulls<O: OffsetSizeTrait>(
-    list: &GenericListArray<O>,
-) -> Result<GenericListArray<O>> {
-    if let Some(nulls) = list.nulls()
-        && nulls.null_count() > 0
-    {
-        let lengths = length(list)?;
-        let zero: &dyn Datum = if lengths.data_type() == &DataType::Int32 {
-            &Int32Array::new_scalar(0)
-        } else {
-            &Int64Array::new_scalar(0)
-        };
-
-        let (mut valid_or_empty, _nulls) = eq(&lengths, zero)?.into_parts();
-        valid_or_empty |= nulls.inner();
-        let valid_or_empty = BooleanArray::from(valid_or_empty);
-
-        if valid_or_empty.has_false() {
-            let array_data = list.values().to_data();
-            let offsets = list.offsets();
-            let capacity = offset_span_len(offsets);
-            let mut mutable_array_data =
-                MutableArrayData::new(vec![&array_data], false, capacity);
-
-            let (valid_or_empty, _nulls) = valid_or_empty.into_parts();
-
-            for (start, end) in valid_or_empty.set_slices() {
-                mutable_array_data.try_extend(
-                    0,
-                    offsets[start].as_usize(),
-                    offsets[end].as_usize(),
-                )?;
-            }
-
-            let lengths = std::iter::zip(offsets.lengths(), nulls)
-                .map(|(length, is_valid)| if is_valid { length } else { 0 });
-
-            let offsets = OffsetBuffer::from_lengths(lengths);
-            let values = make_array(mutable_array_data.freeze());
-
-            return Ok(GenericListArray::try_new(
-                Arc::clone(list.value_field()),
-                offsets,
-                values,
-                list.nulls().cloned(),
-            )?);
-        }
-    }
-    Ok(list.clone())
 }
 
 /// If `array` is a list or a map, returns a new array of the same length as it's inner values
