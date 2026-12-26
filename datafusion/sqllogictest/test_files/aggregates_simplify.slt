@@ -650,3 +650,132 @@ DROP TABLE distinct_simplify_float_t;
 
 statement ok
 DROP TABLE distinct_simplify_t;
+
+#######
+# SUM over a constant column answered from statistics.
+#
+# The statistics of a constant column over zero rows have an exact sum of 0, but
+# SUM returns NULL when there is no non-null value.
+#######
+
+statement ok
+CREATE TABLE sum_stats_empty(x INT);
+
+statement ok
+CREATE TABLE sum_stats_t(x INT) AS VALUES (1), (2), (3);
+
+query I
+SELECT sum(c) FROM (SELECT 1 AS c FROM sum_stats_empty);
+----
+NULL
+
+query I
+SELECT coalesce(sum(c), -1) FROM (SELECT 1 AS c FROM sum_stats_empty);
+----
+-1
+
+# The NULL has the SUM return type, with and without a widening cast
+query ITITRTRT
+SELECT
+  sum(i), arrow_typeof(sum(i)),
+  sum(u), arrow_typeof(sum(u)),
+  sum(f), arrow_typeof(sum(f)),
+  sum(d), arrow_typeof(sum(d))
+FROM (
+  SELECT
+    arrow_cast(1, 'Int32') AS i,
+    arrow_cast(1, 'UInt8') AS u,
+    arrow_cast(1.5, 'Float64') AS f,
+    arrow_cast(1.5, 'Decimal128(5, 2)') AS d
+  FROM sum_stats_empty
+);
+----
+NULL Int64 NULL UInt64 NULL Float64 NULL Decimal128(15, 2)
+
+# The other aggregates over the same input
+query IIIII
+SELECT sum(c), sum(DISTINCT c), min(c), max(c), count(c)
+FROM (SELECT 1 AS c FROM sum_stats_empty);
+----
+NULL NULL NULL NULL 0
+
+# No rows from one side of a union, only NULLs from the other
+query I
+SELECT sum(c) FROM (
+  SELECT 1 AS c FROM sum_stats_empty
+  UNION ALL
+  SELECT CAST(NULL AS BIGINT) AS c FROM sum_stats_t
+);
+----
+NULL
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+# Zero rows are still answered from statistics
+query TT
+EXPLAIN SELECT sum(c) FROM (SELECT 1 AS c FROM sum_stats_empty);
+----
+physical_plan
+01)ProjectionExec: expr=[NULL as sum(c)]
+02)--PlaceholderRowExec
+
+# So is a constant over some rows, including one that sums to 0
+query II
+SELECT sum(c), sum(z) FROM (SELECT 2 AS c, 0 AS z FROM sum_stats_t);
+----
+6 0
+
+query TT
+EXPLAIN SELECT sum(c), sum(z) FROM (SELECT 2 AS c, 0 AS z FROM sum_stats_t);
+----
+physical_plan
+01)ProjectionExec: expr=[6 as sum(c), 0 as sum(z)]
+02)--PlaceholderRowExec
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+# An empty input to a union adds nothing to the sum of the other
+query I
+SELECT sum(c) FROM (
+  SELECT 1 AS c FROM sum_stats_empty
+  UNION ALL
+  SELECT 2 AS c FROM sum_stats_t
+);
+----
+6
+
+# A filter that the file statistics prove empty
+query I
+COPY (SELECT x FROM sum_stats_t)
+TO 'test_files/scratch/aggregates_simplify/sum_stats.parquet'
+STORED AS PARQUET;
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE sum_stats_parquet
+STORED AS PARQUET
+LOCATION 'test_files/scratch/aggregates_simplify/sum_stats.parquet';
+
+query IR
+SELECT sum(c), sum(f)
+FROM (SELECT 1 AS c, arrow_cast(1.5, 'Float64') AS f FROM sum_stats_parquet WHERE x > 5000);
+----
+NULL NULL
+
+query IR
+SELECT sum(c), sum(f)
+FROM (SELECT 1 AS c, arrow_cast(1.5, 'Float64') AS f FROM sum_stats_parquet);
+----
+3 4.5
+
+statement ok
+DROP TABLE sum_stats_parquet;
+
+statement ok
+DROP TABLE sum_stats_empty;
+
+statement ok
+DROP TABLE sum_stats_t;
