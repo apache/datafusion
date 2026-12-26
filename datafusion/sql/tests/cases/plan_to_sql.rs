@@ -17,8 +17,8 @@ use datafusion_expr::{
     ColumnarValue, EmptyRelation, Expr, Extension, LogicalPlan, LogicalPlanBuilder,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableScanBuilder, Union,
     UserDefinedLogicalNode, UserDefinedLogicalNodeCore, Volatility, WindowFrame,
-    WindowFunctionDefinition, cast, col, exists, in_subquery, lit, scalar_subquery,
-    table_scan, wildcard,
+    WindowFunctionDefinition, cast, col, exists, in_subquery, lit, out_ref_col,
+    scalar_subquery, table_scan, wildcard,
 };
 use datafusion_functions::unicode;
 use datafusion_functions_aggregate::grouping::grouping_udaf;
@@ -34,7 +34,7 @@ use datafusion_sql::unparser::dialect::{
 };
 use datafusion_sql::unparser::{Unparser, expr_to_sql, plan_to_sql};
 use insta::assert_snapshot;
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Ident, ObjectName, Statement};
 use std::hash::Hash;
 use std::ops::Add;
 use std::sync::Arc;
@@ -51,6 +51,7 @@ use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::planner::{FieldAccessPlanner, NestedFunctionPlanner};
 use datafusion_sql::unparser::ast::{
     DerivedRelationBuilder, QueryBuilder, RelationBuilder, SelectBuilder,
+    TableRelationBuilder,
 };
 use datafusion_sql::unparser::extension_unparser::{
     UnparseToStatementResult, UnparseWithinStatementResult,
@@ -4222,6 +4223,917 @@ fn test_unparse_aggregate_with_repeated_limits_combines_offset() -> Result<()> {
 
     let sql = Unparser::default().plan_to_sql(&plan)?.to_string();
     insta::assert_snapshot!(sql, @r#"SELECT max(bla.j1_rename) AS "max1(j1_id)" FROM (SELECT j1.j1_id AS j1_rename FROM j1) AS bla LIMIT 10 OFFSET 5"#);
+    Ok(())
+}
+
+fn stacked_limit_plans() -> Result<Vec<LogicalPlan>> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let scan = || table_scan(Some("t"), &schema, None);
+    Ok(vec![
+        scan()?.limit(0, Some(1))?.limit(0, Some(0))?.build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .limit(0, Some(0))?
+            .project(vec![lit(7)])?
+            .build()?,
+        scan()?
+            .aggregate(vec![] as Vec<Expr>, vec![count_udaf().call(vec![lit(1)])])?
+            .limit(0, Some(1))?
+            .limit(0, Some(0))?
+            .build()?,
+        scan()?.limit(1, Some(2))?.limit(0, Some(1))?.build()?,
+        scan()?.limit(0, Some(2))?.limit(1, Some(1))?.build()?,
+        scan()?.limit(0, Some(1))?.limit(2, None)?.build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(0))?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .limit(1, None)?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .sort_with_limit(vec![col("a").sort(true, true)], Some(0))?
+            .build()?,
+        scan()?
+            .limit(0, Some(2))?
+            .limit(0, Some(1))?
+            .sort(vec![col("a").sort(true, true)])?
+            .build()?,
+        scan()?
+            .limit(0, Some(2))?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .build()?,
+        // The Postgres output still references `t` outside its scope, see
+        // https://github.com/apache/datafusion/issues/27426
+        scan()?
+            .limit(0, Some(3))?
+            .limit(0, Some(2))?
+            .aggregate(vec![col("a")], vec![count_udaf().call(vec![col("a")])])?
+            .limit(0, Some(1))?
+            .build()?,
+    ])
+}
+
+/// A Limit below another Limit (directly or through Sort/Filter) must not
+/// write into the same query: it would overwrite the outer LIMIT/OFFSET.
+#[test]
+fn test_unparse_stacked_limits() -> Result<()> {
+    let sqls = stacked_limit_plans()?
+        .iter()
+        .map(|plan| Ok(plan_to_sql(plan)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT * FROM (SELECT * FROM t LIMIT 1) LIMIT 0
+        SELECT 7 FROM (SELECT * FROM (SELECT * FROM t LIMIT 1) LIMIT 0)
+        SELECT * FROM (SELECT count(1) AS "count(Int32(1))" FROM t LIMIT 1) LIMIT 0
+        SELECT * FROM (SELECT * FROM t LIMIT 2 OFFSET 1) LIMIT 1
+        SELECT * FROM (SELECT * FROM t LIMIT 2) LIMIT 1 OFFSET 1
+        SELECT * FROM (SELECT * FROM t LIMIT 1) OFFSET 2
+        SELECT * FROM (SELECT * FROM t LIMIT 1) ORDER BY a ASC NULLS FIRST LIMIT 0
+        SELECT * FROM (SELECT * FROM t LIMIT 1) WHERE (a > 0) OFFSET 1
+        SELECT * FROM (SELECT * FROM t LIMIT 1) ORDER BY a ASC NULLS FIRST LIMIT 0
+        SELECT * FROM (SELECT * FROM t LIMIT 2) ORDER BY a ASC NULLS FIRST LIMIT 1
+        SELECT * FROM (SELECT * FROM t LIMIT 2) WHERE (a > 0) LIMIT 1
+        SELECT count(t.a), t.a FROM (SELECT * FROM (SELECT * FROM t LIMIT 3) LIMIT 2) GROUP BY t.a LIMIT 1
+    "#);
+    Ok(())
+}
+
+#[test]
+fn test_unparse_stacked_limits_with_derived_table_alias() -> Result<()> {
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = stacked_limit_plans()?
+        .iter()
+        .map(|plan| Ok(unparser.plan_to_sql(plan)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" LIMIT 0
+    SELECT 7 FROM (SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" LIMIT 0) AS "derived_limit"
+    SELECT * FROM (SELECT count(1) AS "count(Int32(1))" FROM "t" LIMIT 1) AS "derived_limit" LIMIT 0
+    SELECT * FROM (SELECT * FROM "t" LIMIT 2 OFFSET 1) AS "derived_limit" LIMIT 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 2) AS "derived_limit" LIMIT 1 OFFSET 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" OFFSET 2
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 0
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" WHERE ("derived_limit"."a" > 0) OFFSET 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 0
+    SELECT * FROM (SELECT * FROM "t" LIMIT 2) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 1
+    SELECT * FROM (SELECT * FROM "t" LIMIT 2) AS "derived_limit" WHERE ("derived_limit"."a" > 0) LIMIT 1
+    SELECT count("t"."a"), "t"."a" FROM (SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" LIMIT 2) AS "derived_limit" GROUP BY "t"."a" LIMIT 1
+    "#);
+    Ok(())
+}
+
+/// Clauses written into the outer query must reference the first derived
+/// relation below them, not the base table. The inner query of the second
+/// plan still applies the Filter before LIMIT; that is a separate bug, see
+/// <https://github.com/apache/datafusion/issues/28401>.
+#[test]
+fn test_unparse_stacked_limits_derived_scope() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let scan = || table_scan(Some("t"), &schema, None);
+    let row_number = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        params: WindowFunctionParams {
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![col("a").sort(true, true)],
+            window_frame: WindowFrame::new(None),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }))
+    .alias("rn");
+    let plans = [
+        scan()?
+            .limit(0, Some(1))?
+            .sort(vec![col("a").sort(true, true)])?
+            .filter(col("a").gt(lit(0)))?
+            .project(vec![lit(7)])?
+            .limit(0, Some(2))?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .window(vec![row_number.clone()])?
+            .limit(0, Some(2))?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .window(vec![row_number.clone()])?
+            .sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(2))?
+            .build()?,
+        scan()?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .window(vec![row_number])?
+            .window(vec![row_number_over(vec![col("a")]).alias("rn2")])?
+            .limit(0, Some(2))?
+            .build()?,
+    ];
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = plans
+        .iter()
+        .map(|plan| Ok(unparser.plan_to_sql(plan)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT 7 FROM (SELECT * FROM "t" ORDER BY "t"."a" ASC NULLS FIRST LIMIT 1) AS "derived_sort" WHERE ("derived_sort"."a" > 0) LIMIT 2
+        SELECT *, row_number() OVER (ORDER BY "derived_window_input"."a" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn" FROM (SELECT * FROM "t" WHERE ("t"."a" > 0) LIMIT 1) AS "derived_window_input" LIMIT 2
+        SELECT *, row_number() OVER (ORDER BY "derived_window_input"."a" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn" FROM (SELECT * FROM "t" WHERE ("t"."a" > 0) LIMIT 1) AS "derived_window_input" ORDER BY "derived_window_input"."a" ASC NULLS FIRST LIMIT 2
+        SELECT *, row_number() OVER (ORDER BY "derived_window_input"."a" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn", row_number() OVER (PARTITION BY "derived_window_input"."a" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn2" FROM (SELECT * FROM "t" WHERE ("t"."a" > 0) LIMIT 1) AS "derived_window_input" LIMIT 2
+    "#);
+    Ok(())
+}
+
+/// Every node between two limits must keep the outer clauses in the scope of
+/// the derived inner limit. The fifth plan's SQL still filters before the
+/// limit (<https://github.com/apache/datafusion/issues/28401>); it checks that
+/// a scan's fetch isn't derived when there is no outer limit.
+#[test]
+fn test_unparse_stacked_limits_scope_through_nodes() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let limited = || table_scan(Some("t"), &schema, None)?.limit(0, Some(3));
+    let by_a = || vec![col("a").sort(true, true)];
+    let positive = || col("a").gt(lit(0));
+    let scan = |skip, fetch| {
+        let scan = TableScanBuilder::new("t", table_source(&schema))
+            .with_skip(skip)
+            .with_fetch(fetch)
+            .build()?;
+        Ok::<_, DataFusionError>(LogicalPlanBuilder::from(LogicalPlan::TableScan(scan)))
+    };
+    let plans = [
+        limited()?.distinct()?.sort(by_a())?.limit(0, Some(2))?,
+        scan(None, Some(3))?.filter(positive())?.limit(0, Some(2))?,
+        scan(Some(1), None)?.filter(positive())?.limit(0, Some(2))?,
+        scan(None, None)?.filter(positive())?.limit(0, Some(2))?,
+        scan(None, Some(3))?.filter(positive())?,
+        limited()?
+            .sort(by_a())?
+            .filter(positive())?
+            .limit(0, Some(2))?,
+        limited()?
+            .sort_with_limit(by_a(), Some(2))?
+            .filter(positive())?,
+    ];
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = plans
+        .into_iter()
+        .map(|plan| Ok(unparser.plan_to_sql(&plan.build()?)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT DISTINCT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 2
+    SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE ("derived_limit"."a" > 0) LIMIT 2
+    SELECT * FROM (SELECT * FROM "t" OFFSET 1) AS "derived_limit" WHERE ("derived_limit"."a" > 0) LIMIT 2
+    SELECT * FROM "t" WHERE ("t"."a" > 0) LIMIT 2
+    SELECT * FROM "t" WHERE ("t"."a" > 0) LIMIT 3
+    SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE ("derived_limit"."a" > 0) ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 2
+    SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE ("derived_limit"."a" > 0) ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 2
+    "#);
+    Ok(())
+}
+
+/// A `Distinct` above stacked limits stays in the derived limit's scope, so an
+/// outer sort key resolves against `derived_limit`.
+#[test]
+fn test_unparse_stacked_limits_distinct_scope() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let plan = table_scan(Some("x"), &schema, None)?
+        .limit(0, Some(1))?
+        .limit(0, Some(1))?
+        .distinct()?
+        .sort(vec![col("x.a").sort(true, false)])?
+        .build()?;
+    let sqls = [
+        Unparser::new(&UnparserDefaultDialect {}).plan_to_sql(&plan)?,
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+    ]
+    .map(|sql| sql.to_string());
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT DISTINCT * FROM (SELECT * FROM x LIMIT 1) ORDER BY a ASC NULLS LAST LIMIT 1
+    SELECT DISTINCT * FROM (SELECT * FROM "x" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS LAST LIMIT 1
+    "#);
+    Ok(())
+}
+
+fn unparse_or_error(unparser: &Unparser, plan: &LogicalPlan) -> String {
+    unparser
+        .plan_to_sql(plan)
+        .map_or_else(|e| e.strip_backtrace(), |sql| sql.to_string())
+}
+
+fn row_number_over(partition_by: Vec<Expr>) -> Expr {
+    Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        params: WindowFunctionParams {
+            args: vec![],
+            partition_by,
+            order_by: vec![],
+            window_frame: WindowFrame::new(None),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }))
+}
+
+#[test]
+fn test_unparse_stacked_limits_over_aggregate() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let grouped = || {
+        table_scan(Some("t"), &schema, None)?
+            .aggregate(vec![col("a")], vec![sum(col("b"))])
+    };
+    let limited = || grouped()?.limit(0, Some(3));
+    let sum_b = || Expr::Column(Column::from_name("sum(t.b)"));
+    let plans = [
+        limited()?
+            .sort(vec![sum_b().sort(true, true)])?
+            .limit(0, Some(2))?,
+        limited()?.filter(sum_b().gt(lit(0)))?.limit(0, Some(2))?,
+        grouped()?
+            .filter(sum_b().gt(lit(5)))?
+            .sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(3))?
+            .filter(sum_b().gt(lit(0)))?
+            .limit(0, Some(2))?,
+        grouped()?
+            .distinct()?
+            .limit(0, Some(3))?
+            .sort(vec![sum_b().sort(true, true)])?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(col("a").gt(lit(0)))?
+            .window(vec![row_number_over(vec![sum_b()]).alias("rn")])?
+            .limit(0, Some(2))?,
+    ];
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = plans
+        .into_iter()
+        .map(|plan| Ok(unparser.plan_to_sql(&plan.build()?)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" LIMIT 3) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 2
+    SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" LIMIT 3) AS "derived_limit" WHERE ("sum(t.b)" > 0) LIMIT 2
+    SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" HAVING (sum("t"."b") > 5) ORDER BY "t"."a" ASC NULLS FIRST LIMIT 3) AS "derived_limit" WHERE ("sum(t.b)" > 0) LIMIT 2
+    SELECT * FROM (SELECT DISTINCT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" LIMIT 3) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 2
+    SELECT *, row_number() OVER (PARTITION BY "derived_window_input"."sum(t.b)" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn" FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" HAVING ("t"."a" > 0) LIMIT 3) AS "derived_window_input" LIMIT 2
+    "#);
+    Ok(())
+}
+
+/// Below a join on a same-named key, the duplicated name cannot be told apart
+/// through the derived relation, so referencing it is an error; the other
+/// columns are referenced through the derived relation.
+#[test]
+fn test_unparse_stacked_limits_duplicate_names() -> Result<()> {
+    let l = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let ra = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
+    ]);
+    let limited = || {
+        table_scan(Some("l"), &l, None)?
+            .join(
+                table_scan(Some("ra"), &ra, None)?.build()?,
+                datafusion_expr::JoinType::Left,
+                (vec!["l.a"], vec!["ra.a"]),
+                None,
+            )?
+            .project(vec![col("l.a"), col("l.b"), col("ra.a"), col("ra.c")])?
+            .limit(0, Some(3))
+    };
+    let windowed = |partition_by| {
+        limited()?
+            .filter(col("l.b").gt(lit(0)))?
+            .window(vec![row_number_over(vec![partition_by]).alias("rn")])?
+            .limit(0, Some(5))
+    };
+    let plans = [
+        limited()?
+            .sort(vec![col("l.b").sort(true, true)])?
+            .limit(0, Some(5))?,
+        limited()?
+            .filter(col("ra.c").gt(lit(0)))?
+            .limit(0, Some(5))?,
+        limited()?
+            .filter(col("ra.a").gt(col("ra.c")))?
+            .limit(0, Some(5))?,
+        windowed(col("l.b"))?,
+        windowed(col("ra.a"))?,
+    ];
+    let unparsers = [
+        Unparser::default(),
+        Unparser::new(&UnparserPostgreSqlDialect {}),
+    ];
+    let sqls = plans
+        .into_iter()
+        .map(|plan| {
+            let plan = plan.build()?;
+            Ok(unparsers
+                .iter()
+                .map(|unparser| unparse_or_error(unparser, &plan))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT * FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a LIMIT 3) ORDER BY b ASC NULLS FIRST LIMIT 5
+        SELECT * FROM (SELECT "l"."a", "l"."b", "ra"."a", "ra"."c" FROM "l" LEFT OUTER JOIN "ra" ON "l"."a" = "ra"."a" LIMIT 3) AS "derived_limit" ORDER BY "derived_limit"."b" ASC NULLS FIRST LIMIT 5
+        SELECT * FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a LIMIT 3) WHERE (c > 0) LIMIT 5
+        SELECT * FROM (SELECT "l"."a", "l"."b", "ra"."a", "ra"."c" FROM "l" LEFT OUTER JOIN "ra" ON "l"."a" = "ra"."a" LIMIT 3) AS "derived_limit" WHERE ("derived_limit"."c" > 0) LIMIT 5
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
+        SELECT *, row_number() OVER (PARTITION BY derived_window_input.b ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a WHERE (l.b > 0) LIMIT 3) AS derived_window_input LIMIT 5
+        SELECT *, row_number() OVER (PARTITION BY "derived_window_input"."b" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rn" FROM (SELECT "l"."a", "l"."b", "ra"."a", "ra"."c" FROM "l" LEFT OUTER JOIN "ra" ON "l"."a" = "ra"."a" WHERE ("l"."b" > 0) LIMIT 3) AS "derived_window_input" LIMIT 5
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_window_input
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_window_input
+    "#);
+    Ok(())
+}
+
+/// A reference with a partial qualifier, `ra.a` for `public.ra.a`, to a
+/// duplicated name is an error as well.
+#[test]
+fn test_unparse_stacked_limits_duplicate_names_partial_qualifier() -> Result<()> {
+    let l = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let ra = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("l"), &l, None)?
+        .join(
+            table_scan(Some("public.ra"), &ra, None)?.build()?,
+            datafusion_expr::JoinType::Left,
+            (vec!["l.a"], vec!["public.ra.a"]),
+            None,
+        )?
+        .limit(0, Some(3))?
+        .filter(col("ra.a").gt(col("ra.c")))?
+        .limit(0, Some(5))?
+        .build()?;
+    let unparsers = [
+        Unparser::default(),
+        Unparser::new(&UnparserPostgreSqlDialect {}),
+    ];
+    let sqls = unparsers
+        .iter()
+        .map(|unparser| unparse_or_error(unparser, &plan))
+        .collect::<Vec<_>>();
+    assert_snapshot!(sqls.join("\n"), @r#"
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
+    "#);
+    Ok(())
+}
+
+#[test]
+fn test_unparse_stacked_limits_qualify() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let windowed = || {
+        table_scan(Some("t"), &schema, None)?
+            .limit(0, Some(1))?
+            .filter(col("a").gt(lit(0)))?
+            .window(vec![row_number_over(vec![]).alias("rn")])
+    };
+    let correlated = table_scan(Some("r"), &schema, None)?
+        .filter(col("r.a").eq(out_ref_col(DataType::Int32, "t.a")))?
+        .build()?;
+    let sum_b = Expr::Column(Column::from_name("sum(t.b)"));
+    let plans = [
+        windowed()?.filter(col("a").gt(lit(0)))?.limit(0, Some(2))?,
+        windowed()?
+            .filter(col("rn").gt(lit(0)))?
+            .sort(vec![col("a").sort(true, true)])?
+            .limit(0, Some(2))?,
+        windowed()?
+            .sort(vec![col("a").sort(true, true)])?
+            .filter(col("a").gt(lit(1)))?
+            .limit(0, Some(2))?,
+        windowed()?
+            .filter(exists(Arc::new(correlated)))?
+            .limit(0, Some(2))?,
+        windowed()?
+            .window(vec![row_number_over(vec![col("a")]).alias("rn2")])?
+            .filter(col("a").gt(lit(1)))?
+            .limit(0, Some(2))?,
+        table_scan(Some("t"), &schema, None)?
+            .aggregate(vec![col("a")], vec![sum(col("b"))])?
+            .limit(0, Some(1))?
+            .window(vec![row_number_over(vec![]).alias("rn")])?
+            .filter(sum_b.gt(lit(15)))?
+            .limit(0, Some(2))?,
+    ];
+    let sqls = plans
+        .into_iter()
+        .map(|plan| Ok(plan_to_sql(&plan.build()?)?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (derived_window_input.a > 0) LIMIT 2
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) > 0) ORDER BY derived_window_input.a ASC NULLS FIRST LIMIT 2
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (derived_window_input.a > 1) ORDER BY derived_window_input.a ASC NULLS FIRST LIMIT 2
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY EXISTS (SELECT * FROM r WHERE (r.a = derived_window_input.a)) LIMIT 2
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn, row_number() OVER (PARTITION BY derived_window_input.a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn2 FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (derived_window_input.a > 1) LIMIT 2
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT sum(t.b) AS "sum(t.b)", t.a FROM t GROUP BY t.a LIMIT 1) AS derived_window_input QUALIFY ("sum(t.b)" > 15) LIMIT 2
+    "#);
+    Ok(())
+}
+
+#[test]
+fn test_unparse_stacked_limits_union_inputs() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let scan = |name| table_scan(Some(name), &schema, None);
+    let plans = [
+        scan("e")?
+            .limit(0, Some(1))?
+            .union(scan("t")?.limit(0, Some(2))?.build()?)?,
+        scan("e")?
+            .limit(0, Some(1))?
+            .union_distinct(scan("t")?.limit(0, Some(2))?.build()?)?,
+        scan("e")?
+            .sort(vec![col("e.a").sort(true, true)])?
+            .limit(0, Some(1))?
+            .union(scan("t")?.build()?)?
+            .limit(0, Some(5))?,
+        scan("e")?.union_distinct(scan("t")?.union(scan("r")?.build()?)?.build()?)?,
+        scan("e")?.union(scan("t")?.union_distinct(scan("r")?.build()?)?.build()?)?,
+    ];
+    let sqls = plans
+        .into_iter()
+        .map(|plan| {
+            let plan = plan.build()?;
+            Ok(format!(
+                "{}\n{}\n{}",
+                plan_to_sql(&plan)?,
+                Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+                Unparser::new(&SqliteDialect {}).plan_to_sql(&plan)?
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+    (SELECT * FROM e LIMIT 1) UNION ALL (SELECT * FROM t LIMIT 2)
+    (SELECT * FROM "e" LIMIT 1) UNION ALL (SELECT * FROM "t" LIMIT 2)
+    SELECT * FROM (SELECT * FROM `e` LIMIT 1) UNION ALL SELECT * FROM (SELECT * FROM `t` LIMIT 2)
+    (SELECT * FROM e LIMIT 1) UNION (SELECT * FROM t LIMIT 2)
+    (SELECT * FROM "e" LIMIT 1) UNION (SELECT * FROM "t" LIMIT 2)
+    SELECT * FROM (SELECT * FROM `e` LIMIT 1) UNION SELECT * FROM (SELECT * FROM `t` LIMIT 2)
+    (SELECT * FROM e ORDER BY e.a ASC NULLS FIRST LIMIT 1) UNION ALL SELECT * FROM t LIMIT 5
+    (SELECT * FROM "e" ORDER BY "e"."a" ASC NULLS FIRST LIMIT 1) UNION ALL SELECT * FROM "t" LIMIT 5
+    SELECT * FROM (SELECT * FROM `e` ORDER BY `e`.`a` ASC NULLS FIRST LIMIT 1) UNION ALL SELECT * FROM `t` LIMIT 5
+    SELECT * FROM e UNION (SELECT * FROM t UNION ALL SELECT * FROM r)
+    SELECT * FROM "e" UNION (SELECT * FROM "t" UNION ALL SELECT * FROM "r")
+    SELECT * FROM `e` UNION SELECT * FROM (SELECT * FROM `t` UNION ALL SELECT * FROM `r`)
+    SELECT * FROM e UNION ALL (SELECT * FROM t UNION SELECT * FROM r)
+    SELECT * FROM "e" UNION ALL (SELECT * FROM "t" UNION SELECT * FROM "r")
+    SELECT * FROM `e` UNION ALL SELECT * FROM (SELECT * FROM `t` UNION SELECT * FROM `r`)
+    "#);
+    Ok(())
+}
+
+struct MockWithUnparser {}
+
+impl UserDefinedLogicalNodeUnparser for MockWithUnparser {
+    fn unparse(
+        &self,
+        node: &dyn UserDefinedLogicalNode,
+        _unparser: &Unparser,
+        query: &mut Option<&mut QueryBuilder>,
+        _select: &mut Option<&mut SelectBuilder>,
+        relation: &mut Option<&mut RelationBuilder>,
+    ) -> Result<UnparseWithinStatementResult> {
+        if node
+            .as_any()
+            .downcast_ref::<MockUserDefinedLogicalPlan>()
+            .is_none()
+        {
+            return Ok(UnparseWithinStatementResult::Unmodified);
+        }
+        let Statement::Query(cte) = Parser::new(&GenericDialect {})
+            .try_with_sql("WITH w AS (SELECT 1 AS a) SELECT 1")?
+            .parse_statement()?
+        else {
+            return Ok(UnparseWithinStatementResult::Unmodified);
+        };
+        if let (Some(query), Some(relation)) = (query, relation) {
+            query.with(cte.with.clone());
+            let mut table = TableRelationBuilder::default();
+            table.name(ObjectName::from(vec![Ident::new("w")]));
+            relation.table(table);
+        }
+        Ok(UnparseWithinStatementResult::Modified)
+    }
+}
+
+/// A UNION input keeps the WITH clause an extension unparser sets.
+#[test]
+fn test_unparse_union_input_with_clause() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let extension = LogicalPlan::Extension(Extension {
+        node: Arc::new(MockUserDefinedLogicalPlan {
+            input: table_scan(Some("t"), &schema, None)?.build()?,
+        }),
+    });
+    let plan = LogicalPlanBuilder::from(extension)
+        .union(table_scan(Some("e"), &schema, None)?.build()?)?
+        .build()?;
+    let unparser =
+        Unparser::default().with_extension_unparsers(vec![Arc::new(MockWithUnparser {})]);
+    assert_snapshot!(unparser.plan_to_sql(&plan)?, @r#"
+        (WITH w AS (SELECT 1 AS a) SELECT * FROM w) UNION ALL SELECT * FROM e
+    "#);
+    Ok(())
+}
+
+#[test]
+fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let correlated = || {
+        table_scan(Some("r"), &schema, None)?
+            .filter(col("r.a").eq(out_ref_col(DataType::Int32, "t.a")))
+    };
+    let limited = || table_scan(Some("t"), &schema, None)?.limit(0, Some(3));
+    let shadowing = table_scan(Some("r"), &schema, None)?
+        .alias("derived_limit")?
+        .filter(col("derived_limit.a").eq(out_ref_col(DataType::Int32, "t.a")))?
+        .build()?;
+    let rebinding = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .build()?;
+    let hidden = table_scan(Some("t"), &schema, None)?
+        .alias("s")?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .build()?;
+    let aliased_rebinding = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .alias("s")?
+        .build()?;
+    let qualified = table_scan(Some("public.derived_limit"), &schema, None)?
+        .filter(col("public.derived_limit.a").eq(out_ref_col(DataType::Int32, "t.a")))?
+        .build()?;
+    let nested_stacked = table_scan(Some("r"), &schema, None)?
+        .limit(0, Some(3))?
+        .filter(col("r.a").eq(out_ref_col(DataType::Int32, "t.a")))?
+        .limit(0, Some(2))?
+        .build()?;
+    let outer_derived_limit = || out_ref_col(DataType::Int32, "derived_limit.a");
+    let nested_outer_derived_limit = table_scan(Some("e"), &schema, None)?
+        .filter(col("e.a").eq(outer_derived_limit()))?
+        .build()?;
+    let bound_derived_limit = table_scan(Some("t"), &schema, None)?
+        .alias("derived_limit")?
+        .filter(exists(Arc::new(
+            table_scan(Some("e"), &schema, None)?
+                .filter(col("e.a").eq(outer_derived_limit()))?
+                .build()?,
+        )))?
+        .build()?;
+    let sibling_rebinding = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .union(
+            table_scan(Some("e"), &schema, None)?
+                .filter(exists(Arc::new(correlated()?.build()?)))?
+                .build()?,
+        )?
+        .build()?;
+    let plans = [
+        table_scan(Some("t"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(correlated()?.build()?)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(shadowing)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(rebinding)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(hidden)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(aliased_rebinding)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(sibling_rebinding)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(qualified)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(nested_stacked)))?
+            .limit(0, Some(2))?,
+        table_scan(Some("t"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(in_subquery(
+                col("t.b"),
+                Arc::new(correlated()?.project(vec![col("r.b")])?.build()?),
+            ))?
+            .limit(0, Some(2))?,
+        // The body of a subquery correlated with an outer `t AS derived_limit`.
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()).and(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            ))))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(nested_outer_derived_limit)))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(bound_derived_limit)))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .project(vec![lit(1)])?
+            .limit(0, Some(2))?,
+        // A subquery in one clause aliases the derived relation for the
+        // clause with the outer reference too.
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            )))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .filter(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            )))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .sort(vec![
+                scalar_subquery(Arc::new(
+                    table_scan(Some("e"), &schema, None)?
+                        .project(vec![col("e.a")])?
+                        .build()?,
+                ))
+                .sort(true, true),
+            ])?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            )))?
+            .sort(vec![outer_derived_limit().sort(true, true)])?
+            .limit(0, Some(2))?,
+    ];
+    let unparsers = [
+        Unparser::default(),
+        Unparser::new(&UnparserPostgreSqlDialect {}),
+    ];
+    let sqls = plans
+        .into_iter()
+        .map(|plan| {
+            let plan = plan.build()?;
+            Ok(unparsers
+                .iter()
+                .map(|unparser| unparse_or_error(unparser, &plan))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM r WHERE (r.a = derived_limit.a)) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "derived_limit"."a")) LIMIT 2
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t WHERE EXISTS (SELECT * FROM r WHERE (r.a = t.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a"))) LIMIT 2
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t AS s WHERE EXISTS (SELECT * FROM r WHERE (r.a = derived_limit.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" AS "s" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "derived_limit"."a"))) LIMIT 2
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM (SELECT * FROM t WHERE EXISTS (SELECT * FROM r WHERE (r.a = t.a))) AS s) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a"))) AS "s") LIMIT 2
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t WHERE EXISTS (SELECT * FROM r WHERE (r.a = t.a)) UNION ALL SELECT * FROM e WHERE EXISTS (SELECT * FROM r WHERE (r.a = derived_limit.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a")) UNION ALL SELECT * FROM "e" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "derived_limit"."a"))) LIMIT 2
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE derived_limit.b IN (SELECT r.b FROM r WHERE (r.a = derived_limit.a)) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE "derived_limit"."b" IN (SELECT "r"."b" FROM "r" WHERE ("r"."a" = "derived_limit"."a")) LIMIT 2
+        SELECT * FROM (SELECT * FROM r LIMIT 3) WHERE (a = derived_limit.a) LIMIT 2
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        SELECT * FROM (SELECT * FROM r LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t AS derived_limit WHERE EXISTS (SELECT * FROM e WHERE (e.a = derived_limit.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "r" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" AS "derived_limit" WHERE EXISTS (SELECT * FROM "e" WHERE ("e"."a" = "derived_limit"."a"))) LIMIT 2
+        SELECT 1 FROM (SELECT * FROM r LIMIT 3) WHERE (a = derived_limit.a) LIMIT 2
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+    "#);
+    Ok(())
+}
+
+/// Outer clauses refer to the columns of a Projection below a stacked Limit
+/// by name.
+#[test]
+fn test_unparse_stacked_limits_projected_aggregate() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![col("sum(t.b)"), col("t.a")])?
+        .limit(0, Some(4))?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?;
+    assert_snapshot!(sql, @r#"SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5"#);
+    Ok(())
+}
+
+/// Outer clauses refer to the columns of a Projection below a stacked Limit
+/// by name, even when the Projection also has aliased expressions.
+#[test]
+fn test_unparse_stacked_limits_projected_aggregate_with_alias() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![col("sum(t.b)"), col("t.a"), lit(7).alias("k")])?
+        .limit(0, Some(4))?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?;
+    assert_snapshot!(sql, @r#"SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a", 7 AS "k" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5"#);
+    Ok(())
+}
+
+/// Unaliased expressions below a stacked Limit are named too, unless the
+/// name is that of an input column, which an inner `ORDER BY` could refer to.
+#[test]
+fn test_unparse_stacked_limits_projected_unaliased_expr() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let aggregated = table_scan(Some("t"), &schema, None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![
+            col("sum(t.b)"),
+            cast(col("t.a"), DataType::Int64),
+            lit(7),
+        ])?
+        .limit(0, Some(4))?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let renamed = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a").alias("a"), col("t.b")])?
+        .project(vec![cast(col("a"), DataType::Int64), col("t.b")])?
+        .limit(0, Some(4))?
+        .sort(vec![col("t.b").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = [aggregated, renamed]
+        .iter()
+        .map(|plan| unparse_or_error(&unparser, plan))
+        .collect::<Vec<_>>();
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", CAST("t"."a" AS BIGINT) AS "t.a", 7 AS "Int32(7)" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5
+        SELECT * FROM (SELECT CAST("a" AS BIGINT), "derived_projection"."b" FROM (SELECT "t"."a" AS "a", "t"."b" FROM "t") AS "derived_projection" LIMIT 4) AS "derived_limit" ORDER BY "derived_limit"."b" ASC NULLS FIRST LIMIT 5
+    "#);
+    Ok(())
+}
+
+/// A scan fetch copied from the Limit above it by `PushDownLimit` adds no
+/// derived table, but a smaller scan fetch still does.
+#[test]
+fn test_unparse_limit_over_scan_fetch() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let mut sqls = vec![];
+    for scan_fetch in [3, 2] {
+        let LogicalPlan::TableScan(mut scan) =
+            table_scan(Some("t"), &schema, None)?.build()?
+        else {
+            unreachable!()
+        };
+        scan.fetch = Some(scan_fetch);
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+            .limit(1, Some(2))?
+            .build()?;
+        sqls.push(plan_to_sql(&plan)?.to_string());
+    }
+    assert_snapshot!(sqls.join("\n"), @r"
+    SELECT * FROM t LIMIT 2 OFFSET 1
+    SELECT * FROM (SELECT * FROM t LIMIT 2) LIMIT 2 OFFSET 1
+    ");
+    Ok(())
+}
+
+/// For sources that support skip pushdown, `PushDownLimit` moves the skip of a
+/// Limit into the scan; the scan skip folds back into the Limit rather than
+/// becoming an inner `OFFSET` without `LIMIT`.
+#[test]
+fn test_unparse_limit_over_scan_skip() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let mut sqls = vec![];
+    for (limit_skip, scan_fetch) in [(0, 10), (1, 10), (0, 3)] {
+        let scan = TableScanBuilder::new("t", table_source(&schema))
+            .with_skip(Some(5))
+            .with_fetch(Some(scan_fetch))
+            .build()?;
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+            .limit(limit_skip, Some(9))?
+            .build()?;
+        sqls.push(plan_to_sql(&plan)?.to_string());
+    }
+    assert_snapshot!(sqls.join("\n"), @r"
+    SELECT * FROM t LIMIT 9 OFFSET 5
+    SELECT * FROM t LIMIT 9 OFFSET 6
+    SELECT * FROM (SELECT * FROM t LIMIT 3 OFFSET 5) LIMIT 9
+    ");
     Ok(())
 }
 

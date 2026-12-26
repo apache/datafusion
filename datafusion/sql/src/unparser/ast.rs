@@ -5,6 +5,7 @@
 use core::fmt;
 use std::ops::ControlFlow;
 
+use datafusion_common::Column;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     self, LimitClause, OrderByKind, SelectFlavor, visit_expressions_mut,
@@ -52,6 +53,19 @@ impl QueryBuilder {
     pub fn offset(&mut self, value: Option<ast::Offset>) -> &mut Self {
         self.offset = value;
         self
+    }
+    pub(super) fn has_limit_or_offset(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some()
+    }
+    /// Whether the query has clauses besides its body.
+    pub(super) fn has_query_clauses(&self) -> bool {
+        self.with.is_some()
+            || self.has_limit_or_offset()
+            || self.order_by_kind.is_some()
+            || self.fetch.is_some()
+            || !self.limit_by.is_empty()
+            || !self.locks.is_empty()
+            || self.for_clause.is_some()
     }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
@@ -156,6 +170,14 @@ pub struct SelectBuilder {
     flatten_table_aliases: Vec<String>,
     /// Depth of explicitly named subqueries currently being rendered.
     subquery_alias_depth: usize,
+    /// Set once a `Join` is rendered into this SELECT.
+    pub(super) inside_join_input: bool,
+    /// Set when a clause of this SELECT references a stacked `derived_limit`
+    /// relation through its alias.
+    pub(super) alias_derived_limit: bool,
+    /// An outer reference in a clause of this SELECT that the stacked
+    /// `derived_limit` relation would capture if it gets its alias.
+    pub(super) derived_limit_capture: Option<Column>,
 }
 
 /// Prefix used for auto-generated LATERAL FLATTEN table aliases.
@@ -422,6 +444,9 @@ impl SelectBuilder {
             flatten_alias_counter: 0,
             flatten_table_aliases: Vec::new(),
             subquery_alias_depth: 0,
+            inside_join_input: false,
+            alias_derived_limit: false,
+            derived_limit_capture: None,
         }
     }
 }
