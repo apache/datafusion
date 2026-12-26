@@ -5,13 +5,16 @@
 mod tests {
     use arrow::array::{Array, AsArray, record_batch};
     use arrow::datatypes::DataType;
+    use arrow_schema::SortOptions;
+    use datafusion::common::ScalarValue;
+    use datafusion::common::assert_contains;
     use datafusion::common::config::ConfigOptions;
     use datafusion::error::Result;
     use datafusion::logical_expr::{ExpressionPlacement, ScalarUDF, ScalarUDFImpl};
     use datafusion::prelude::{SessionContext, col};
     use datafusion_execution::config::SessionConfig;
     use datafusion_expr::lit;
-    use datafusion_expr::sort_properties::ExprProperties;
+    use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
     use datafusion_ffi::tests::create_record_batch;
     use datafusion_ffi::tests::utils::get_module;
     use std::sync::Arc;
@@ -78,7 +81,7 @@ mod tests {
 
     /// Checks planning-property overrides across the FFI boundary.
     #[tokio::test]
-    async fn test_scalar_udf_placement() -> Result<()> {
+    async fn test_scalar_udf_planning_hooks() -> Result<()> {
         let module = get_module()?;
 
         let ffi_placement_func = (module.create_placement_udf)();
@@ -102,6 +105,49 @@ mod tests {
 
         assert!(foreign_func.preserves_lex_ordering(std::slice::from_ref(&preserves))?);
         assert!(!foreign_func.preserves_lex_ordering(&[preserves, does_not_preserve])?);
+
+        let ascending = ExprProperties::new_unknown()
+            .with_order(SortProperties::Ordered(SortOptions {
+                descending: false,
+                nulls_first: true,
+            }))
+            .with_preserves_lex_ordering(true);
+        assert_eq!(
+            foreign_func.output_ordering(&[ascending])?,
+            SortProperties::Ordered(SortOptions {
+                descending: true,
+                nulls_first: true,
+            })
+        );
+        let err = foreign_func.output_ordering(&[]).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "output_ordering requires exactly one input"
+        );
+
+        let strict = ExprProperties::new_unknown().with_strictly_order_preserving(true);
+        assert!(foreign_func.strictly_order_preserving(&[strict])?);
+        assert!(
+            !foreign_func.strictly_order_preserving(&[ExprProperties::new_unknown()])?
+        );
+        let err = foreign_func.strictly_order_preserving(&[]).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "strictly_order_preserving requires exactly one input"
+        );
+
+        assert!(foreign_func.should_evaluate_const(&[&ScalarValue::Int64(Some(1))]));
+        assert!(!foreign_func.should_evaluate_const(&[&ScalarValue::Int64(Some(100))]));
+        assert!(!foreign_func.should_evaluate_const(&[&ScalarValue::Int64(None)]));
+        assert!(!foreign_func.should_evaluate_const(&[]));
+        assert!(foreign_func.should_evaluate_const(&[
+            &ScalarValue::Int64(Some(1)),
+            &ScalarValue::Int64(Some(100))
+        ]));
+        assert!(!foreign_func.should_evaluate_const(&[
+            &ScalarValue::Int64(Some(100)),
+            &ScalarValue::Int64(Some(1))
+        ]));
 
         Ok(())
     }

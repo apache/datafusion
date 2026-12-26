@@ -1,0 +1,23 @@
+name Q26
+group hj
+
+init sql_benchmarks/hj/init/set_config_no_stats.sql
+
+load sql_benchmarks/hj/init/load.sql
+
+assert I
+SELECT count(*) > 0 FROM lineitem
+----
+true
+
+expect_plan HashJoinExec
+
+run
+-- Q26: partitioned join on dense integer keys.
+-- Build side: orders of the first 40K customers (~270K rows, ~27K distinct
+-- dense keys, ~10 rows per key). Probe side: orders (15M rows), ~2.7% hit
+-- rate. The probe keys are not sorted, so statistics prune nothing.
+-- Thresholds zeroed to force Partitioned mode (simulates absent row-count stats).
+SELECT count(*)
+FROM (SELECT o_custkey as k FROM orders WHERE o_custkey <= 40000) b
+JOIN (SELECT o_custkey as k FROM orders) p ON b.k = p.k;

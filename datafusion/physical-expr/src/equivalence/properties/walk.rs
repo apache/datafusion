@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::EquivalenceProperties;
+use super::{EquivalenceProperties, column_range};
 use crate::equivalence::ordering::is_partial_const;
 use crate::expressions::{Column, Literal};
 use crate::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
@@ -41,7 +41,8 @@ use itertools::Itertools;
 /// currently pinned expressions: it is a literal, a constant, pinned, a leaf
 /// that reports itself as a singleton (e.g. an uncorrelated scalar subquery),
 /// or not volatile and computed only from fixed expressions (e.g. `a + 1`
-/// once `a` is pinned).
+/// once `a` is pinned). A column is also fixed once the columns that
+/// functionally determine it are.
 ///
 /// ## Heads
 ///
@@ -144,6 +145,10 @@ pub(super) struct SortKeyWalk<'a> {
     /// The value is either an index into that ordering's sort expressions, or
     /// its length when the ordering is used up.
     head_idxs: Vec<usize>,
+    /// Whether the functional dependency at the same index in
+    /// `props.functional_dependencies` has pinned its dependents. Empty until
+    /// a dependency is checked.
+    applied_dependencies: Vec<bool>,
 }
 
 impl<'a> SortKeyWalk<'a> {
@@ -153,6 +158,7 @@ impl<'a> SortKeyWalk<'a> {
             pinned: HashSet::new(),
             implied: vec![],
             head_idxs: vec![],
+            applied_dependencies: vec![],
         };
         // A normal ordering keeps a constant whose value differs between
         // partitions (see `EquivalenceGroup::normalize_sort_exprs`), and such
@@ -168,6 +174,8 @@ impl<'a> SortKeyWalk<'a> {
                 .map(|ordering| walk.skip_fixed(ordering, 0))
                 .collect();
         }
+        // Columns that a constant key determines are fixed from the start.
+        walk.pin_determined();
         walk
     }
 
@@ -259,12 +267,8 @@ impl<'a> SortKeyWalk<'a> {
     ///
     /// [normal form]: EquivalenceProperties#normal-form
     pub(super) fn pin(&mut self, expr: Arc<dyn PhysicalExpr>) -> Result<()> {
-        match self.props.eq_group.get_equivalence_class(&expr) {
-            Some(class) => self.pinned.extend(class.iter().cloned()),
-            None => {
-                self.pinned.insert(expr);
-            }
-        }
+        self.insert_pinned(expr);
+        self.pin_determined();
         let ordering_count = self.props.oeq_cache.normal_cls.len() + self.implied.len();
         self.head_idxs.resize(ordering_count, 0);
         // Pins do not change below, so after the first round only the
@@ -297,6 +301,63 @@ impl<'a> SortKeyWalk<'a> {
                 return Ok(());
             }
             first = count;
+        }
+    }
+
+    /// Marks `expr`, an expression in [normal form], and the members of its
+    /// equivalence class as pinned.
+    ///
+    /// [normal form]: EquivalenceProperties#normal-form
+    fn insert_pinned(&mut self, expr: Arc<dyn PhysicalExpr>) {
+        match self.props.eq_group.get_equivalence_class(&expr) {
+            Some(class) => self.pinned.extend(class.iter().cloned()),
+            None => {
+                self.pinned.insert(expr);
+            }
+        }
+    }
+
+    /// Pins the columns that the pinned expressions functionally determine,
+    /// until there are no more: if the rows that tie on `x` all have the same
+    /// `y` because `x -> y`, then `y` is fixed once `x` is.
+    fn pin_determined(&mut self) {
+        let props = self.props;
+        if props.functional_dependencies.is_empty() {
+            return;
+        }
+        let column = |idx: usize| {
+            let field = props.schema().fields().get(idx)?;
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
+            Some(props.eq_group.normalize_expr(column))
+        };
+        self.applied_dependencies
+            .resize(props.functional_dependencies.len(), false);
+        loop {
+            let mut found = false;
+            for (idx, dependency) in props.functional_dependencies.iter().enumerate() {
+                // Pins only accumulate, so a dependency that pinned its
+                // dependents once has nothing left to do.
+                if self.applied_dependencies[idx] {
+                    continue;
+                }
+                let determined = dependency
+                    .determinant
+                    .iter()
+                    .all(|&idx| column(idx).is_some_and(|expr| self.is_fixed(&expr)));
+                if !determined {
+                    continue;
+                }
+                self.applied_dependencies[idx] = true;
+                for expr in dependency.dependents.iter().filter_map(|&idx| column(idx)) {
+                    if !self.is_fixed(&expr) {
+                        self.insert_pinned(expr);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return;
+            }
         }
     }
 
@@ -334,8 +395,8 @@ impl<'a> SortKeyWalk<'a> {
     ///
     /// - An intermediate node takes its order and range from its children,
     ///   through [`PhysicalExpr::get_properties`]. A `Literal` leaf is a
-    ///   singleton with a point range. A `Column` leaf is unordered, with an
-    ///   unbounded range of its data type.
+    ///   singleton with a point range. A `Column` leaf is unordered, with its
+    ///   trusted range or an unbounded range of its data type.
     /// - Then, whatever its children said: a node that is fixed or partially
     ///   constant is a singleton, and a node that heads an ordering is ordered
     ///   like the first ordering it heads.
@@ -362,8 +423,11 @@ impl<'a> SortKeyWalk<'a> {
             node.data = node.expr.get_properties(&[])?;
         } else if node.expr.is::<Column>() {
             // We have a Column, which is the other possible leaf node type:
-            node.data.range =
-                Interval::make_unbounded(&node.expr.data_type(self.props.schema())?)?;
+            node.data.range = column_range(
+                &node.expr,
+                self.props.schema(),
+                self.props.column_ranges.as_deref(),
+            )?;
             // A column is the identity mapping of itself, which is trivially
             // strict:
             node.data.strictly_order_preserving = true;
@@ -462,7 +526,8 @@ mod tests {
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion_common::config::ConfigOptions;
-    use datafusion_common::{Result, ScalarValue};
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{ColumnStatistics, Result, ScalarValue};
     use datafusion_expr::physical_planning_context::{
         ScalarSubqueryResults, SubqueryIndex,
     };
@@ -780,6 +845,42 @@ mod tests {
         assert!(properties.ordering_satisfy(required)?);
         // Without `k` first, nothing is known about `c`:
         assert!(!properties.ordering_satisfy([PhysicalSortExpr::new_default(c)])?);
+        Ok(())
+    }
+
+    /// Exact bounds allow arithmetic keys to preserve ordering after an
+    /// earlier key is pinned. Potential overflow still prevents inference.
+    #[test]
+    fn bounded_arithmetic_after_pinning() -> Result<()> {
+        let schema = Arc::new(Schema::new(
+            ["k", "a"]
+                .map(|name| Field::new(name, DataType::Int32, true))
+                .to_vec(),
+        ));
+        let [k, a] = ["k", "a"].map(|name| col(name, &schema).unwrap());
+        let a_plus_one =
+            Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Plus, lit(1i32)))
+                as Arc<dyn PhysicalExpr>;
+        let sort = |expr: &Arc<dyn PhysicalExpr>| {
+            PhysicalSortExpr::new_default(Arc::clone(expr))
+        };
+
+        for max in [3, i32::MAX] {
+            let statistics = [
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics {
+                    min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
+                    max_value: Precision::Exact(ScalarValue::Int32(Some(max))),
+                    ..ColumnStatistics::new_unknown()
+                },
+            ];
+            let mut properties = EquivalenceProperties::new(Arc::clone(&schema));
+            properties.add_ordering([sort(&k), sort(&a)]);
+            let required = [sort(&k), sort(&a_plus_one)];
+            assert!(!properties.ordering_satisfy(required.clone())?);
+            let properties = properties.with_column_statistics(&statistics);
+            assert_eq!(properties.ordering_satisfy(required)?, max == 3);
+        }
         Ok(())
     }
 

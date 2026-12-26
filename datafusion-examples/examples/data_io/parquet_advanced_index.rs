@@ -34,8 +34,9 @@ use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::utils::{Guarantee, LiteralGuarantee};
-use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion::physical_optimizer::pruning::{
+    Guarantee, LiteralGuarantee, PruningPredicateBuilder,
+};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::prelude::*;
@@ -355,7 +356,7 @@ impl IndexTableProvider {
         let guarantee = guarantees.first()?;
 
         // Only handle IN guarantees for the "in" column
-        if guarantee.guarantee != Guarantee::In || guarantee.column.name() != "id" {
+        if guarantee.guarantee != Guarantee::In || guarantee.key.name() != "id" {
             return None;
         }
         Some(&guarantee.literals)

@@ -1,7 +1,7 @@
 name Q02
 group hj
 
-init sql_benchmarks/hj/init/set_config.sql
+init sql_benchmarks/hj/init/set_config_no_stats.sql
 
 load sql_benchmarks/hj/init/load.sql
 

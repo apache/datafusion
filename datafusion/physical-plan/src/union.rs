@@ -15,7 +15,8 @@ use std::task::{Context, Poll};
 
 use super::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties, RecordBatchStream, SendableRecordBatchStream, Statistics,
+    PlanProperties, RecordBatchStream, SendableRecordBatchStream,
+    SortOrderPushdownResult, Statistics,
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 use crate::execution_plan::LimitBehavior;
@@ -46,7 +47,7 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use datafusion_physical_expr::{
-    EquivalenceProperties, PhysicalExpr, calculate_union, conjunction,
+    EquivalenceProperties, PhysicalExpr, PhysicalSortExpr, calculate_union, conjunction,
 };
 
 use futures::Stream;
@@ -116,7 +117,9 @@ fn coerce_schema(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        exprs, input, schema,
+    )?))
 }
 
 /// `UnionExec`: `UNION ALL` execution plan.
@@ -453,6 +456,70 @@ impl ExecutionPlan for UnionExec {
 
     fn limit_behavior(&self) -> LimitBehavior {
         LimitBehavior::CopyToChildren
+    }
+
+    /// Pushes `order` into every input. Each output partition is one input
+    /// partition, so the union is `Exact` only when every input is.
+    ///
+    /// A union with several partitions sits below a per-partition sort under a
+    /// [`SortPreservingMergeExec`], so the merge across partitions is already
+    /// in place, or below a [`CoalescePartitionsExec`], which gives way to a
+    /// merge.
+    ///
+    /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
+    /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let results = self
+            .inputs
+            .iter()
+            .map(|input| input.try_pushdown_sort(order))
+            .collect::<Result<Vec<_>>>()?;
+
+        let exact_inputs = results
+            .iter()
+            .map(|result| match result {
+                SortOrderPushdownResult::Exact { inner } => Some(Arc::clone(inner)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(exact_inputs) = exact_inputs {
+            let inner = UnionExec::try_new(exact_inputs)?;
+            // The merge above checks the union's ordering, so claim `Exact`
+            // only when the union reports it.
+            if inner
+                .equivalence_properties()
+                .ordering_satisfy(order.iter().cloned())?
+            {
+                return Ok(SortOrderPushdownResult::Exact { inner });
+            }
+        }
+
+        // The sort stays, so keep only `Inexact` rewrites. An exact rewrite,
+        // such as a parquet scan that buffers a row group to read it back to
+        // front, only pays off when it replaces the sort (see
+        // `FileScanConfig::try_pushdown_sort`).
+        let mut any_inexact = false;
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(results)
+            .map(|(input, result)| match result {
+                SortOrderPushdownResult::Inexact { inner } => {
+                    any_inexact = true;
+                    inner
+                }
+                _ => Arc::clone(input),
+            })
+            .collect();
+        if !any_inexact {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: UnionExec::try_new(inputs)?,
+        })
     }
 
     /// Tries to push `projection` down through `union`. If possible, performs the
@@ -1790,12 +1857,14 @@ mod tests {
 
         // Field and schema metadata are merged in input order, so the last
         // input wins regardless of which field supplies the nullability.
-        for nullability in [
-            [false, false, false],
-            [true, false, false],
-            [false, true, false],
-            [false, false, true],
-            [true, true, true],
+        for (nullability, vary_fields) in [
+            ([false, false, false], true),
+            ([true, false, false], true),
+            ([false, true, false], true),
+            ([false, false, true], true),
+            ([true, true, true], true),
+            // Identical fields use plain Column expressions during schema coercion.
+            ([false, false, false], false),
         ] {
             let inputs = nullability
                 .iter()
@@ -1805,9 +1874,12 @@ mod tests {
                         ("shared".to_owned(), format!("input{i}")),
                         (format!("only{i}"), "kept".to_owned()),
                     ]);
-                    let field =
+                    let field = if vary_fields {
                         Field::new(format!("value{i}"), DataType::Int32, nullable)
-                            .with_metadata(metadata.clone());
+                            .with_metadata(metadata.clone())
+                    } else {
+                        Field::new("value0", DataType::Int32, nullable)
+                    };
                     let schema =
                         Arc::new(Schema::new_with_metadata(vec![field], metadata));
                     let batch = RecordBatch::try_new(
@@ -1829,13 +1901,21 @@ mod tests {
             let expected_schema = Arc::new(Schema::new_with_metadata(
                 vec![
                     Field::new("value0", DataType::Int32, nullability.contains(&true))
-                        .with_metadata(expected_metadata.clone()),
+                        .with_metadata(if vary_fields {
+                            expected_metadata.clone()
+                        } else {
+                            Metadata::default()
+                        }),
                 ],
                 expected_metadata,
             ));
 
             let union = UnionExec::try_new(inputs)?;
-            assert_eq!(union.schema(), expected_schema, "{nullability:?}");
+            assert_eq!(
+                union.schema(),
+                expected_schema,
+                "{nullability:?}, vary_fields={vary_fields}"
+            );
             let batches = collect(union, Arc::new(TaskContext::default())).await?;
             datafusion_common::assert_batches_sorted_eq!(
                 [
@@ -1851,9 +1931,9 @@ mod tests {
             );
             for batch in batches {
                 assert_eq!(
-                    batch.schema().fields(),
-                    expected_schema.fields(),
-                    "{nullability:?}"
+                    batch.schema(),
+                    expected_schema,
+                    "output batch schema for {nullability:?}, vary_fields={vary_fields}"
                 );
             }
         }

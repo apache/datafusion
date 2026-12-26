@@ -328,6 +328,21 @@ fn cli_quick_test<'a>(
     assert_cmd_snapshot!(cmd);
 }
 
+#[test]
+fn cli_reports_missing_sql_file_after_directory_change() {
+    let output = cli()
+        .args(["-q", "-p", "tests/sql", "-f", "tests/sql/select.sql"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Failed to open SQL file 'tests/sql/select.sql'"),
+        "{stdout}"
+    );
+}
+
 /// Read data piped into the CLI via the `/dev/stdin` pseudo-path.
 ///
 /// Unix-only: `/dev/stdin` does not exist on Windows. This drives the real

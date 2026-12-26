@@ -104,6 +104,7 @@ Modulo (remainder)
 - [~\* (regex case-insensitive match)](#op_re_match_i)
 - [!~ (not regex match)](#op_re_not_match)
 - [!~\* (not regex case-insensitive match)](#op_re_not_match_i)
+- [RLIKE (regex match, alias REGEXP)](#op_rlike)
 
 (op_eq)=
 
@@ -323,6 +324,21 @@ Not Regex Case-Insensitive Match
 +---------------------------------------------------+
 ```
 
+(op_rlike)=
+
+### `RLIKE`
+
+Regex Match, the same as `~`. `REGEXP` is an alias, and `NOT RLIKE` and `NOT REGEXP` negate it.
+
+```sql
+> SELECT 'datafusion' RLIKE '^datafusion(-cli)*';
++------------------------------------------------------------+
+| regexp_like(Utf8("datafusion"),Utf8("^datafusion(-cli)*")) |
++------------------------------------------------------------+
+| true                                                       |
++------------------------------------------------------------+
+```
+
 ### `~~`
 
 Like Match
@@ -494,6 +510,7 @@ Bitwise Shift Left
 - [|| (string concatenation)](#op_str_cat)
 - [@> (array contains)](#op_arr_contains)
 - [<@ (array is contained by)](#op_arr_contained_by)
+- [&& (array overlap)](#op_arr_overlap)
 - [AT TIME ZONE](#op_at_time_zone)
 - [LIKE ANY (like any of a list of patterns)](#op_like_any)
 - [ILIKE ANY (case-insensitive like any of a list of patterns)](#op_ilike_any)
@@ -541,6 +558,22 @@ Array Is Contained By
 +-------------------------------------------------------------------------+
 | true                                                                    |
 +-------------------------------------------------------------------------+
+```
+
+(op_arr_overlap)=
+
+### `&&`
+
+Array Overlap: true if the arrays have at least one element in common. Equivalent to
+[`array_has_any`](scalar_functions.md#array_has_any).
+
+```sql
+> SELECT [1,2] && [2,3];
++----------------------------------------------------------------------------+
+| array_has_any(make_array(Int64(1),Int64(2)),make_array(Int64(2),Int64(3))) |
++----------------------------------------------------------------------------+
+| true                                                                       |
++----------------------------------------------------------------------------+
 ```
 
 (op_at_time_zone)=

@@ -17,8 +17,6 @@ use crate::parquet_config::{
 use crate::parsers::{CompressionTypeVariant, CsvQuoteStyle};
 use crate::utils::get_available_parallelism;
 use crate::{DataFusionError, Result};
-#[cfg(feature = "parquet_encryption")]
-use hex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -830,53 +828,6 @@ impl Display for ConfigFilterSelectivity {
     }
 }
 
-/// Policy for handling duplicate keys in Spark-compatible map-construction
-/// functions (`map_from_arrays`, `map_from_entries`, `str_to_map`). Mirrors
-/// Spark's [`spark.sql.mapKeyDedupPolicy`](https://github.com/apache/spark/blob/cf3a34e19dfcf70e2d679217ff1ba21302212472/sql/catalyst/src/main/scala/org/apache/spark/sql/internal/SQLConf.scala#L4961).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum MapKeyDedupPolicy {
-    /// Raise `[DUPLICATED_MAP_KEY]` at runtime on any duplicate key.
-    #[default]
-    Exception,
-    /// Keep the last occurrence of each duplicate key.
-    LastWin,
-}
-
-impl FromStr for MapKeyDedupPolicy {
-    type Err = DataFusionError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_uppercase().as_str() {
-            "EXCEPTION" => Ok(Self::Exception),
-            "LAST_WIN" => Ok(Self::LastWin),
-            other => Err(DataFusionError::Configuration(format!(
-                "Invalid MapKeyDedupPolicy: {other}. Expected one of: EXCEPTION, LAST_WIN"
-            ))),
-        }
-    }
-}
-
-impl ConfigField for MapKeyDedupPolicy {
-    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
-        v.some(key, self, description)
-    }
-
-    fn set(&mut self, _: &str, value: &str) -> Result<()> {
-        *self = MapKeyDedupPolicy::from_str(value)?;
-        Ok(())
-    }
-}
-
-impl Display for MapKeyDedupPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let str = match self {
-            Self::Exception => "EXCEPTION",
-            Self::LastWin => "LAST_WIN",
-        };
-        write!(f, "{str}")
-    }
-}
-
 impl From<SpillCompression> for Option<CompressionType> {
     fn from(c: SpillCompression) -> Self {
         match c {
@@ -898,9 +849,9 @@ config_namespace! {
     ///
     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
     pub struct ExecutionOptions {
-        /// Default batch size while creating new batches, it's especially useful for
-        /// buffer-in-memory batches since creating tiny batches would result in too much
-        /// metadata memory consumption
+        /// Target number of rows in output batches and internal processing steps.
+        /// This is especially useful for in-memory batches, as tiny batches increase
+        /// metadata memory overhead.
         pub batch_size: ConfigNonZeroUsize, default = non_zero_usize_default(8192)
 
         /// A perfect hash join (see `HashJoinExec` for more details) will be considered
@@ -921,12 +872,6 @@ config_namespace! {
         /// Currently only supports cases where build_side.num_rows() < u32::MAX.
         /// Support for build_side.num_rows() >= u32::MAX will be added in the future.
         pub perfect_hash_join_min_key_density: f64, default = 0.15
-
-        /// When set to true, record batches will be examined between each operator and
-        /// small batches will be coalesced into larger batches. This is helpful when there
-        /// are highly selective filters or joins that could produce tiny output batches. The
-        /// target batch size is determined by the configuration setting
-        pub coalesce_batches: bool, default = true
 
         /// Should DataFusion collect statistics when first creating a table.
         /// Has no effect after the table is created. Defaults to true.
@@ -965,17 +910,6 @@ config_namespace! {
         /// This is used to workaround bugs in the planner that are now caught by
         /// the new schema verification step.
         pub skip_physical_aggregate_schema_check: bool, default = false
-
-        /// Whether aggregation uses the implementation from the major refactor
-        /// completed in the 56.0.0 release. When set to `false`, aggregation
-        /// falls back to the implementation used before 55.0.0.
-        ///
-        /// The fallback exists only as a workaround for bugs in the new
-        /// implementation and will be removed, together with this option, after
-        /// the 56.0.0 release.
-        ///
-        /// See <https://github.com/apache/datafusion/issues/22710> for details.
-        pub enable_migration_aggregate: bool, default = true
 
         /// Whether inner, left outer, right outer, and full outer hash joins use
         /// the refactored probe implementation. When set to `false`, these joins
@@ -1110,6 +1044,20 @@ config_namespace! {
         /// partitions from Hive compliant directories. Defaults to true (partition columns are
         /// inferred and will be represented in the table schema).
         pub listing_table_factory_infer_partitions: bool, default = true
+
+        /// Should a `ListingTable` return an error, rather than skip the file, when a
+        /// listed file's directories do not match the table's partition columns.
+        /// When true, every file must be under one `key=value` directory per partition
+        /// column, in the declared order, with no further `key=value` directories below
+        /// them (this also applies to tables without partition columns). Defaults to
+        /// false (non-matching files are skipped). Only files listed for a query are
+        /// checked, so partition filters that narrow the listing prefix narrow the check,
+        /// and a `LIMIT` can stop the listing before it reaches a non-matching file.
+        /// When `listing_table_ignore_subdirectory` is true, a file inside a directory
+        /// whose name has no `=` is not listed, so it is not checked either.
+        /// `INSERT INTO` lists every file in the table, so it also fails when any file
+        /// does not match.
+        pub listing_table_strict_partitions: bool, default = false
 
         /// The directory name Hive compliant writers use in place of a null partition
         /// value, e.g. `/table/date=__HIVE_DEFAULT_PARTITION__/data.parquet`. Partition
@@ -1621,7 +1569,7 @@ config_namespace! {
         /// Boosting these values is likely worthwhile when
         /// writing out already in-memory data, such as from a cached
         /// data frame.
-        pub maximum_buffered_record_batches_per_stream: usize, default = 2
+        pub maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize, default = non_zero_usize_default(2)
 
         /// (writing) EXPERIMENTAL: Content-defined chunking (CDC) options when writing
         /// parquet files. Disabled by default; toggle with
@@ -1711,6 +1659,18 @@ config_namespace! {
         /// path is available; enabling it without that support can route wide
         /// payloads onto the slow per-group accumulator path.
         pub enable_row_number_to_aggregate: bool, default = false
+
+        /// When set to true, the optimizer will rewrite a semi, anti or mark join whose
+        /// filter compares the two inputs with a single range predicate, such as the
+        /// join an `EXISTS (SELECT 1 FROM r WHERE l.a < r.b)` subquery decorrelates to,
+        /// into a filter over the outer input against the `max` (or `min`) of the inner
+        /// input: `l.a < (SELECT max(b) FROM r)`. The inner input is aggregated instead
+        /// of joined, and for a semi join the outer input can prune on the filter.
+        /// Disabled by default because the rewrite can be slower when the outer input
+        /// is small, every row of it matches, and the inner input is large: the join
+        /// stops reading the inner input once every outer row has matched, while the
+        /// aggregate reads all of it.
+        pub enable_existence_join_to_aggregate: bool, default = false
 
         /// When set to true, the optimizer will push TopK (Sort with fetch)
         /// below hash repartition when the partition key is a prefix of the
@@ -1907,11 +1867,15 @@ config_namespace! {
         pub enable_piecewise_merge_join: bool, default = false
 
         /// The maximum estimated size in bytes for one input side of a HashJoin
-        /// will be collected into a single partition
+        /// will be collected into a single partition. Partitioned joins also use
+        /// it: an input below it is not used as the co-partitioning reference for
+        /// an input above it.
         pub hash_join_single_partition_threshold: usize, default = 4 * 1024 * 1024
 
         /// The maximum estimated size in rows for one input side of a HashJoin
-        /// will be collected into a single partition
+        /// will be collected into a single partition. Partitioned joins also use
+        /// it: an input below it is not used as the co-partitioning reference for
+        /// an input above it.
         pub hash_join_single_partition_threshold_rows: usize, default = 1024 * 128
 
         /// Maximum size in bytes for the build side of a hash join to be pushed down as an InList expression for dynamic filtering.
@@ -2288,24 +2252,6 @@ impl<'a> TryFrom<&'a FormatOptions> for arrow::util::display::FormatOptions<'a> 
     }
 }
 
-config_namespace! {
-    /// Options controlling DataFusion's Spark-compatibility layer (the
-    /// `datafusion-spark` crate). Keys here mirror their `spark.sql.*`
-    /// equivalents in Apache Spark.
-    pub struct SparkOptions {
-        /// Policy for handling duplicate keys in Spark-compatible map-construction
-        /// functions (`map_from_arrays`, `map_from_entries`, `str_to_map`).
-        ///
-        /// Mirrors Spark's
-        /// [`spark.sql.mapKeyDedupPolicy`](https://github.com/apache/spark/blob/cf3a34e19dfcf70e2d679217ff1ba21302212472/sql/catalyst/src/main/scala/org/apache/spark/sql/internal/SQLConf.scala#L4961):
-        /// - `EXCEPTION` (default): raise `[DUPLICATED_MAP_KEY]` at runtime on any duplicate key.
-        /// - `LAST_WIN`: keep the last occurrence of each duplicate key.
-        ///
-        /// Values are case-insensitive.
-        pub map_key_dedup_policy: MapKeyDedupPolicy, default = MapKeyDedupPolicy::Exception
-    }
-}
-
 /// A key value pair, with a corresponding description
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ConfigEntry {
@@ -2337,8 +2283,6 @@ pub struct ConfigOptions {
     pub extensions: Extensions,
     /// Formatting options when printing batches
     pub format: FormatOptions,
-    /// Spark-compatibility options (the `datafusion-spark` crate)
-    pub spark: SparkOptions,
 }
 
 impl ConfigField for ConfigOptions {
@@ -2349,7 +2293,6 @@ impl ConfigField for ConfigOptions {
         self.explain.visit(v, "datafusion.explain", "");
         self.sql_parser.visit(v, "datafusion.sql_parser", "");
         self.format.visit(v, "datafusion.format", "");
-        self.spark.visit(v, "datafusion.spark", "");
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
@@ -2362,7 +2305,6 @@ impl ConfigField for ConfigOptions {
             "explain" => self.explain.set(rem, value),
             "sql_parser" => self.sql_parser.set(rem, value),
             "format" => self.format.set(rem, value),
-            "spark" => self.spark.set(rem, value),
             _ => _config_err!("Config value \"{key}\" not found on ConfigOptions"),
         }
     }
@@ -2402,7 +2344,6 @@ impl ConfigField for ConfigOptions {
             "explain" => self.explain.reset(rem),
             "sql_parser" => self.sql_parser.reset(rem),
             "format" => self.format.reset(rem),
-            "spark" => self.spark.reset(rem),
             other => _config_err!("Config value \"{other}\" not found on ConfigOptions"),
         }
     }
@@ -4405,8 +4346,19 @@ impl Display for OutputFormat {
     }
 }
 
+#[cfg(feature = "parquet_encryption")]
+mod hex {
+    pub(crate) use crate::utils::hex::decode;
+
+    pub(crate) fn encode(bytes: impl AsRef<[u8]>) -> String {
+        crate::utils::hex::encode_bytes(bytes.as_ref(), crate::utils::hex::HexCase::Lower)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "parquet_encryption")]
+    use super::hex;
     use crate::assert_contains;
     #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
