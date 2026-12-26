@@ -23,13 +23,11 @@ use arrow::array::{
     cast::AsArray,
 };
 use arrow::array::{
-    ArrowPrimitiveType, BooleanArray, Datum, DictionaryArray, GenericListArray,
-    Int32Array, Int64Array, MutableArrayData, PrimitiveArray, layout, make_array,
+    ArrowPrimitiveType, BooleanArray, DictionaryArray, GenericListArray, Int32Array,
+    MutableArrayData, PrimitiveArray, layout, make_array,
 };
-use arrow::array::{LargeListViewArray, ListViewArray, MapArray, StructArray};
+use arrow::array::{LargeListViewArray, ListViewArray};
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::compute::kernels::cmp::eq;
-use arrow::compute::kernels::length::length;
 use arrow::compute::{SortColumn, SortOptions, nullif, partition, take};
 use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int32Type, Int64Type,
@@ -494,107 +492,15 @@ pub fn compact_dictionary<K: ArrowDictionaryKeyType>(
     Ok(DictionaryArray::try_new(keys, values)?)
 }
 
-/// Recursively compacts the backing buffers of any [`StringViewArray`] or
-/// [`BinaryViewArray`] nested within `array`.
+/// Recursively compacts the backing buffers of any [`arrow::array::StringViewArray`] or
+/// [`arrow::array::BinaryViewArray`] nested within `array`.
 ///
-/// View-typed arrays keep an `Arc` reference to their original backing
-/// buffers, so a single scalar extracted from a large batch still retains
-/// the entire buffer.  Calling [`.gc()`][StringViewArray::gc] copies only
-/// the bytes that are actually referenced by the surviving views, releasing
-/// the rest.
+/// Drops unreferenced buffer data and merges small view buffers recursively
+/// via [`arrow::compute::minify`].
 ///
-/// Container types (`List`, `LargeList`, `FixedSizeList`, `ListView`,
-/// `LargeListView`, `Struct`, `Map`) are handled by recursing into their
-/// child / values arrays and reconstructing the parent with the compacted
-/// children.  All other types are returned unchanged.
-///
-/// `gc` copies the bytes of each view separately. Views that share bytes,
-/// such as the output of `take` with repeated indices, each get their own
-/// copy, so the result can be larger than the input.
-///
-/// [`has_view_types`] tells whether a data type has anything to compact.
-///
-/// [`StringViewArray`]: arrow::array::StringViewArray
-/// [`BinaryViewArray`]: arrow::array::BinaryViewArray
-/// [StringViewArray::gc]: arrow::array::StringViewArray::gc
+/// [`has_view_types`] tells whether a data type has view buffers to compact.
 pub fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
-    // Macro for the i32/i64-offset list pair (List / LargeList).
-    macro_rules! gc_list {
-        ($field:expr, $offset_type:ty, $array_type:ty) => {{
-            let list = array.as_list::<$offset_type>();
-            Arc::new(<$array_type>::new(
-                Arc::clone($field),
-                list.offsets().clone(),
-                compact_view_buffers(Arc::clone(list.values())),
-                list.nulls().cloned(),
-            )) as ArrayRef
-        }};
-    }
-    // Macro for the i32/i64-offset list-view pair (ListView / LargeListView).
-    macro_rules! gc_list_view {
-        ($field:expr, $offset_type:ty, $array_type:ty) => {{
-            let list = array.as_list_view::<$offset_type>();
-            Arc::new(<$array_type>::new(
-                Arc::clone($field),
-                list.offsets().clone(),
-                list.sizes().clone(),
-                compact_view_buffers(Arc::clone(list.values())),
-                list.nulls().cloned(),
-            )) as ArrayRef
-        }};
-    }
-
-    match array.data_type() {
-        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
-        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
-        DataType::Struct(_) => {
-            let s = array.as_struct();
-            if s.fields().is_empty() {
-                // Zero-field structs carry no child buffers to compact, so
-                // return the input array unchanged.
-                array
-            } else {
-                let columns = s
-                    .columns()
-                    .iter()
-                    .map(|c| compact_view_buffers(Arc::clone(c)))
-                    .collect();
-                Arc::new(StructArray::new(
-                    s.fields().clone(),
-                    columns,
-                    s.nulls().cloned(),
-                ))
-            }
-        }
-        DataType::List(field) => gc_list!(field, i32, ListArray),
-        DataType::LargeList(field) => gc_list!(field, i64, LargeListArray),
-        DataType::FixedSizeList(field, size) => {
-            let list = array.as_fixed_size_list();
-            Arc::new(FixedSizeListArray::new(
-                Arc::clone(field),
-                *size,
-                compact_view_buffers(Arc::clone(list.values())),
-                list.nulls().cloned(),
-            ))
-        }
-        DataType::ListView(field) => gc_list_view!(field, i32, ListViewArray),
-        DataType::LargeListView(field) => {
-            gc_list_view!(field, i64, LargeListViewArray)
-        }
-        DataType::Map(field, ordered) => {
-            let map = array.as_map();
-            let entries =
-                compact_view_buffers(Arc::new(map.entries().clone()) as ArrayRef);
-            Arc::new(MapArray::new(
-                Arc::clone(field),
-                map.offsets().clone(),
-                entries.as_struct().clone(),
-                map.nulls().cloned(),
-                *ordered,
-            ))
-        }
-        _ => array,
-    }
+    arrow::compute::minify(array.as_ref()).unwrap_or(array)
 }
 
 /// Returns true if `data_type` is or contains a type whose data buffers
@@ -1499,69 +1405,19 @@ pub fn adjust_offsets_for_slice<O: OffsetSizeTrait>(
     offsets.clone().subtract(offsets[0])
 }
 
-/// For lists and large lists, truncates the sublist of null values
-/// Otherwise returns an error
+/// For list, list-view, and map arrays, empties the child ranges of null rows
+/// via [`arrow::compute::minify`]. Otherwise returns an error.
 pub fn remove_list_null_values(array: &ArrayRef) -> Result<ArrayRef> {
-    // todo: handle list view and map
     match array.data_type() {
-        DataType::List(_) => Ok(Arc::new(truncate_list_nulls(array.as_list::<i32>())?)),
-        DataType::LargeList(_) => {
-            Ok(Arc::new(truncate_list_nulls(array.as_list::<i64>())?))
-        }
-        dt => _exec_err!("expected List or LargeList, got {dt}"),
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(_, _) => Ok(arrow::compute::minify(array.as_ref())?),
+        dt => _exec_err!(
+            "expected List, LargeList, ListView, LargeListView, or Map, got {dt}"
+        ),
     }
-}
-
-/// Create a new list array where all the nulls point to empty lists
-fn truncate_list_nulls<O: OffsetSizeTrait>(
-    list: &GenericListArray<O>,
-) -> Result<GenericListArray<O>> {
-    if let Some(nulls) = list.nulls()
-        && nulls.null_count() > 0
-    {
-        let lengths = length(list)?;
-        let zero: &dyn Datum = if lengths.data_type() == &DataType::Int32 {
-            &Int32Array::new_scalar(0)
-        } else {
-            &Int64Array::new_scalar(0)
-        };
-
-        let (mut valid_or_empty, _nulls) = eq(&lengths, zero)?.into_parts();
-        valid_or_empty |= nulls.inner();
-        let valid_or_empty = BooleanArray::from(valid_or_empty);
-
-        if valid_or_empty.has_false() {
-            let array_data = list.values().to_data();
-            let offsets = list.offsets();
-            let capacity = offset_span_len(offsets);
-            let mut mutable_array_data =
-                MutableArrayData::new(vec![&array_data], false, capacity);
-
-            let (valid_or_empty, _nulls) = valid_or_empty.into_parts();
-
-            for (start, end) in valid_or_empty.set_slices() {
-                mutable_array_data.try_extend(
-                    0,
-                    offsets[start].as_usize(),
-                    offsets[end].as_usize(),
-                )?;
-            }
-
-            let lengths = std::iter::zip(offsets.lengths(), nulls)
-                .map(|(length, is_valid)| if is_valid { length } else { 0 });
-
-            let offsets = OffsetBuffer::from_lengths(lengths);
-            let values = make_array(mutable_array_data.freeze());
-
-            return Ok(GenericListArray::try_new(
-                Arc::clone(list.value_field()),
-                offsets,
-                values,
-                list.nulls().cloned(),
-            )?);
-        }
-    }
-    Ok(list.clone())
 }
 
 /// If `array` is a list or a map, returns a new array of the same length as it's inner values
@@ -1703,6 +1559,7 @@ mod tests {
     use crate::ScalarValue::Null;
     use arrow::{
         array::{Float64Array, Int32Array, NullArray, StringArray},
+        compute::kernels::length::length,
         datatypes::{Int8Type, Int32Type, UInt8Type},
     };
     #[cfg(feature = "sql")]

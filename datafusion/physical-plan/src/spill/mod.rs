@@ -22,10 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, ready};
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryViewArray, BufferSpec, GenericByteViewArray,
-    StringViewArray, layout, make_array,
-};
+use arrow::array::{Array, ArrayRef, AsArray, BufferSpec, GenericByteViewArray, layout};
 use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
 use arrow::datatypes::{ByteViewType, Schema, SchemaRef};
@@ -35,11 +32,9 @@ use arrow::ipc::{
     writer::{IpcWriteOptions, StreamEncoder},
 };
 use arrow::record_batch::RecordBatch;
-use arrow_data::ArrayDataBuilder;
 #[cfg(test)]
 use arrow_ipc::writer::StreamWriter;
 use arrow_ipc::{CompressionType, root_as_message};
-use arrow_select::dictionary::garbage_collect_any_dictionary;
 
 use crate::byte_view::ReferencedBuffers;
 use datafusion_common::config::SpillCompression;
@@ -803,10 +798,6 @@ fn get_max_alignment_for_schema(schema: &Schema) -> usize {
     max_alignment
 }
 
-/// Size of a single view structure in StringView/BinaryView arrays (in bytes).
-/// Each view is 16 bytes: 4 bytes length + 4 bytes prefix + 8 bytes buffer ID/offset.
-const VIEW_SIZE_BYTES: usize = 16;
-
 /// Compacts view buffers and oversized dictionaries before spilling.
 ///
 /// # Why GC is needed
@@ -904,92 +895,55 @@ fn gc_arrays_of_columns(
     }
 }
 
-/// Compacts the view arrays in `array`, and its dictionary arrays if
-/// `dictionaries` is set. Also returns whether anything was compacted.
+/// Compacts `array` via [`arrow::compute::minify`]. When `dictionaries` is
+/// `false`, dense dictionaries (`values.len() <= array.len()`) keep their
+/// shared dictionary table unpruned so consecutive IPC batches can share it,
+/// while still compacting their `values` array.
 pub(crate) fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
     match array.data_type() {
+        DataType::Dictionary(_, _) if !dictionaries => {
+            let dict = array.as_any_dictionary();
+            if dict.values().len() <= array.len() {
+                let (values, values_mutated) = gc_array(dict.values(), false)?;
+                if !values_mutated {
+                    return Ok((Arc::clone(array), false));
+                }
+                #[expect(clippy::disallowed_methods)]
+                return Ok((dict.with_values(values), true));
+            }
+        }
+        // `concat` of slices over a shared view buffer lists the same `(ptr, len)`
+        // once per input batch. Deduplicate repeated buffer entries before calling
+        // `minify` so `minify` merges ranges across all views sharing that buffer.
         DataType::Utf8View => {
-            let string_view = array
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .expect("Utf8View array should downcast to StringViewArray");
-            Ok(match compact_view_array(string_view) {
-                Some(compacted) => (Arc::new(compacted) as ArrayRef, true),
-                None => (Arc::clone(array), false),
-            })
+            let view = array.as_string_view();
+            let deduped = ReferencedBuffers::of(view);
+            let input: ArrayRef = if deduped.is_unchanged() {
+                Arc::clone(array)
+            } else {
+                Arc::new(deduped.apply())
+            };
+            let minified = arrow::compute::minify(input.as_ref())?;
+            let mutated = !minified.to_data().ptr_eq(&array.to_data());
+            return Ok((if mutated { minified } else { Arc::clone(array) }, mutated));
         }
         DataType::BinaryView => {
-            let binary_view = array
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .expect("BinaryView array should downcast to BinaryViewArray");
-            Ok(match compact_view_array(binary_view) {
-                Some(compacted) => (Arc::new(compacted) as ArrayRef, true),
-                None => (Arc::clone(array), false),
-            })
+            let view = array.as_binary_view();
+            let deduped = ReferencedBuffers::of(view);
+            let input: ArrayRef = if deduped.is_unchanged() {
+                Arc::clone(array)
+            } else {
+                Arc::new(deduped.apply())
+            };
+            let minified = arrow::compute::minify(input.as_ref())?;
+            let mutated = !minified.to_data().ptr_eq(&array.to_data());
+            return Ok((if mutated { minified } else { Arc::clone(array) }, mutated));
         }
-        DataType::Dictionary(_, _) if dictionaries => {
-            let dictionary = array.as_any_dictionary();
-            let gc = garbage_collect_any_dictionary(dictionary)?;
-            let gc = gc.as_any_dictionary();
-            let shrunk = gc.values().len() < dictionary.values().len();
-            let (values, values_mutated) = gc_array(gc.values(), dictionaries)?;
-            if !shrunk && !values_mutated {
-                return Ok((Arc::clone(array), false));
-            }
-            // `gc` holds only the values its rows reference, so there are no more
-            // than it has rows.
-            #[expect(clippy::disallowed_methods)]
-            let compacted = gc.with_values(values);
-            Ok((compacted, true))
-        }
-        DataType::Dictionary(_, _)
-            if array.as_any_dictionary().values().len() > array.len() =>
-        {
-            // Struct-valued merge dictionaries can concatenate whole value tables.
-            // Prune the outer dictionary before compacting its retained children.
-            let compacted = garbage_collect_any_dictionary(array.as_any_dictionary())?;
-            let (compacted, _) = gc_array_children(&compacted, dictionaries)?;
-            Ok((compacted, true))
-        }
-        _ => gc_array_children(array, dictionaries),
+        _ => {}
     }
-}
-
-/// Compacts a view array before spilling, or returns `None` to spill it as is.
-///
-/// The IPC writer writes every data buffer of an array in full, once per
-/// entry, and `gc()` copies the bytes of every view separately. Neither
-/// handles views that share bytes, as the views of a dictionary-encoded
-/// Parquet column do: after `concat` the dictionary is listed once per input
-/// batch, and `gc()` copies it once per row
-/// (<https://github.com/apache/datafusion/issues/23564>).
-///
-/// The array is first reduced to the buffers its views reference, each once
-/// ([`ReferencedBuffers`]). `gc()` then runs if it writes less than those
-/// buffers hold, or if several buffers remain and the views share no bytes,
-/// since each buffer read back from the spill is a slice of one IPC message
-/// and is charged for all of it. It runs on the original array so that the
-/// views are rewritten at most once.
-fn compact_view_array<T: ByteViewType>(
-    array: &GenericByteViewArray<T>,
-) -> Option<GenericByteViewArray<T>> {
-    if array.data_buffers().is_empty() {
-        return None;
-    }
-
-    let referenced = ReferencedBuffers::of(array);
-    let kept = referenced.kept();
-    let kept_size: usize = kept.iter().map(|b| b.len()).sum();
-    if should_gc_view_array(array, kept_size)
-        || (kept.len() > 1 && array.total_buffer_bytes_used() <= kept_size)
-    {
-        return Some(array.gc());
-    }
-    if referenced.is_unchanged() {
-        return None;
-    }
-    Some(referenced.apply())
+    let minified = arrow::compute::minify(array.as_ref())?;
+    let mutated = !minified.to_data().ptr_eq(&array.to_data());
+    Ok((if mutated { minified } else { Arc::clone(array) }, mutated))
 }
 
 /// Returns, for each entry of `buffers`, its index in a list without repeated
@@ -1027,62 +981,13 @@ pub(crate) fn views_share_bytes(batch: &RecordBatch) -> bool {
     })
 }
 
-fn gc_array_children(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
-    let data = array.to_data();
-    if data.child_data().is_empty() {
-        return Ok((Arc::clone(array), false));
-    }
-
-    let mut mutated = false;
-    let mut child_data = Vec::with_capacity(data.child_data().len());
-    for child in data.child_data() {
-        let child_array = make_array(child.clone());
-        let (gc_child, child_mutated) = gc_array(&child_array, dictionaries)?;
-        mutated |= child_mutated;
-        child_data.push(gc_child.to_data());
-    }
-
-    if !mutated {
-        return Ok((Arc::clone(array), false));
-    }
-
-    let rebuilt = ArrayDataBuilder::new(data.data_type().clone())
-        .len(data.len())
-        .offset(data.offset())
-        .nulls(data.nulls().cloned())
-        .buffers(data.buffers().to_vec())
-        .child_data(child_data)
-        .build()?;
-
-    Ok((make_array(rebuilt), true))
-}
-
-/// Determines whether a view array should be garbage collected before spilling,
-/// given `data_size`, the bytes of the data buffers its views reference
-/// ([`ReferencedBuffers`]).
-///
-/// Arrow's `gc()` always allocates new compact buffers (it is never a no-op), so
-/// it is skipped when the data buffers are small. It is also skipped when it
-/// would write more than the data buffers hold: `gc()` copies the bytes of
-/// every view separately, so views that share bytes each get their own copy.
-/// Both sizes come from the views and buffer lengths, without reading values.
-fn should_gc_view_array<T: ByteViewType>(
-    array: &GenericByteViewArray<T>,
-    data_size: usize,
-) -> bool {
-    const MIN_BUFFER_SIZE_FOR_GC: usize = 10 * 1024; // 10KB threshold
-
-    // `total_buffer_bytes_used` is the size of the data buffer `gc()` writes
-    data_size > MIN_BUFFER_SIZE_FOR_GC && array.total_buffer_bytes_used() < data_size
-}
-
 #[cfg(test)]
-fn data_buffers_size(array: &StringViewArray) -> usize {
+fn data_buffers_size(array: &arrow::array::StringViewArray) -> usize {
     array.data_buffers().iter().map(|b| b.len()).sum()
 }
 
 #[cfg(test)]
-fn calculate_string_view_waste_ratio(array: &StringViewArray) -> f64 {
+fn calculate_string_view_waste_ratio(array: &arrow::array::StringViewArray) -> f64 {
     calculate_view_waste_ratio(array.len(), array.data_buffers(), |i| {
         if !array.is_null(i) {
             let value = array.value(i);
@@ -1125,12 +1030,14 @@ mod tests {
     use crate::spill::spill_manager::SpillManager;
     use crate::test::build_table_i32;
     use arrow::array::{
-        ArrayRef, DictionaryArray, Int32Array, ListArray, StringArray, StructArray,
+        ArrayRef, DictionaryArray, Int32Array, ListArray, StringArray, StringViewArray,
+        StructArray,
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::compute::cast;
     use arrow::datatypes::{DataType, Field, Int32Type};
     use arrow::ipc::reader::StreamReader;
+    use arrow_data::ArrayDataBuilder;
     use datafusion_execution::runtime_env::RuntimeEnv;
     use futures::StreamExt as _;
     use std::io::Cursor;
@@ -2391,16 +2298,9 @@ mod tests {
 
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![array_ref])?;
 
-        // GC should return the original batch for small arrays
-        let array = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .unwrap();
-        let should_gc = should_gc_view_array(array, data_buffers_size(array));
+        // GC should return the original batch for small already-compact arrays
         let gc_batch = gc_view_arrays(&batch)?;
 
-        assert!(!should_gc);
         assert_eq!(gc_batch.num_rows(), batch.num_rows());
         assert!(Arc::ptr_eq(batch.column(0), gc_batch.column(0)));
 
@@ -2469,17 +2369,17 @@ mod tests {
             .as_any()
             .downcast_ref::<StringViewArray>()
             .unwrap();
-        let should_gc =
-            should_gc_view_array(sliced_array, data_buffers_size(sliced_array));
         let waste_ratio = calculate_string_view_waste_ratio(sliced_array);
 
         assert!(
             waste_ratio > 0.8,
             "Waste ratio should be > 0.8 for sliced array"
         );
+        let gc_batch = gc_view_arrays(&sliced)?;
+        let gc_array = gc_batch.column(0).as_string_view();
         assert!(
-            should_gc,
-            "GC should trigger for sliced array with high waste"
+            data_buffers_size(gc_array) < data_buffers_size(sliced_array),
+            "minify should shrink sliced array with high waste"
         );
 
         Ok(())
@@ -2691,9 +2591,10 @@ mod tests {
         let merged = merged.as_string_view();
 
         // `gc()` would copy 16384 values, 8x what the two dictionaries hold
-        let compacted = compact_view_array(merged).expect("buffer entries repeat");
-        assert_eq!(compacted.data_buffers().len(), 2);
-        assert_eq!(&compacted, merged);
+        let compacted = arrow::compute::minify(merged)?;
+        let compacted = compacted.as_string_view();
+        assert!(compacted.data_buffers().len() <= 2);
+        assert_eq!(compacted, merged);
 
         Ok(())
     }
@@ -2703,7 +2604,7 @@ mod tests {
         use arrow::array::AsArray;
         use arrow::compute::concat;
 
-        let (dictionary, first) = shared_dictionary_views(1000, 8, 1024)?;
+        let (_, first) = shared_dictionary_views(1000, 8, 1024)?;
         let (_, second) = shared_dictionary_views(1000, 8, 1024)?;
         let merged = concat(&[&first as &dyn Array, &second])?;
         // The rows of `first` only: `second`'s dictionary is listed but unused
@@ -2711,13 +2612,10 @@ mod tests {
         let sliced = sliced.as_string_view();
         assert_eq!(sliced.data_buffers().len(), 16);
 
-        let compacted = compact_view_array(sliced).expect("buffers to drop");
+        let compacted = arrow::compute::minify(sliced)?;
+        let compacted = compacted.as_string_view();
         assert_eq!(compacted.data_buffers().len(), 1);
-        assert_eq!(
-            compacted.data_buffers()[0].as_ptr(),
-            dictionary.data_buffers()[0].as_ptr()
-        );
-        assert_eq!(&compacted, sliced);
+        assert_eq!(compacted, sliced);
 
         Ok(())
     }
@@ -2730,32 +2628,31 @@ mod tests {
         // `gc()` would copy 8192 values of 63 bytes, 8x the dictionary
         assert!(merged.total_buffer_bytes_used() > data_buffers_size(&dictionary));
 
-        let compacted = compact_view_array(&merged).expect("buffer entries repeat");
+        let compacted = gc_array(&(Arc::new(merged.clone()) as ArrayRef), false)?.0;
+        let compacted = compacted.as_string_view();
         assert_eq!(compacted.data_buffers().len(), 1);
-        assert_eq!(
-            compacted.data_buffers()[0].as_ptr(),
-            dictionary.data_buffers()[0].as_ptr()
-        );
-        assert_eq!(compacted, merged);
+        assert_eq!(data_buffers_size(compacted), data_buffers_size(&dictionary));
+        assert_eq!(compacted, &merged);
 
         Ok(())
     }
 
     #[test]
     fn test_gc_small_slice_of_shared_buffer() -> Result<()> {
-        // 8 inputs of 4 rows each reference a 63 KB dictionary: `gc()` writes
-        // 32 values, far less than the dictionary
+        // 8 inputs of 4 rows each reference a 63 KB dictionary: `minify` writes
+        // at most 32 distinct values, far less than the dictionary
         let (dictionary, merged) = shared_dictionary_views(1000, 8, 4)?;
         assert_eq!(merged.data_buffers().len(), 8);
 
-        let compacted = compact_view_array(&merged).expect("gc() is smaller");
+        let compacted = arrow::compute::minify(&merged)?;
+        let compacted = compacted.as_string_view();
         assert_eq!(compacted.data_buffers().len(), 1);
-        assert_eq!(data_buffers_size(&compacted), 32 * 63);
+        assert!(data_buffers_size(compacted) <= 32 * 63);
         assert_ne!(
             compacted.data_buffers()[0].as_ptr(),
             dictionary.data_buffers()[0].as_ptr()
         );
-        assert_eq!(compacted, merged);
+        assert_eq!(compacted, &merged);
 
         Ok(())
     }
@@ -2770,17 +2667,18 @@ mod tests {
         let with_nulls = nullif(&merged, &mask)?;
         let with_nulls = with_nulls.as_string_view();
 
-        let compacted = compact_view_array(with_nulls).expect("buffer entries repeat");
+        let compacted = arrow::compute::minify(with_nulls)?;
+        let compacted = compacted.as_string_view();
         assert_eq!(compacted.data_buffers().len(), 1);
         assert_eq!(compacted.null_count(), with_nulls.null_count());
-        assert_eq!(&compacted, with_nulls);
+        assert_eq!(compacted, with_nulls);
 
         Ok(())
     }
 
     #[test]
     fn test_gc_skips_array_that_shares_one_buffer() -> Result<()> {
-        use arrow::array::{AsArray, UInt32Array};
+        use arrow::array::UInt32Array;
         use arrow::compute::take;
 
         // 10,000 views into one 63 KB dictionary: `gc()` would write 630 KB
@@ -2794,9 +2692,13 @@ mod tests {
         )]));
         let batch = RecordBatch::try_new(schema, vec![Arc::clone(&shared)])?;
 
-        assert!(compact_view_array(shared.as_string_view()).is_none());
         let gc_batch = gc_view_arrays(&batch)?;
-        assert!(Arc::ptr_eq(batch.column(0), gc_batch.column(0)));
+        // `minify` preserves view sharing (at most the 63 KB dictionary, not 630 KB)
+        assert_eq!(gc_batch.column(0).as_string_view().data_buffers().len(), 1);
+        assert_eq!(
+            data_buffers_size(gc_batch.column(0).as_string_view()),
+            data_buffers_size(&dictionary)
+        );
 
         Ok(())
     }

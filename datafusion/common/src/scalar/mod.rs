@@ -46,7 +46,7 @@ use crate::hash_utils::create_hashes;
 use crate::scalar::consts::{
     DECIMAL32_ONES, DECIMAL64_ONES, DECIMAL128_ONES, DECIMAL256_ONES,
 };
-use crate::utils::{SingleRowListArrayBuilder, compact_view_buffers};
+use crate::utils::SingleRowListArrayBuilder;
 use crate::{_internal_datafusion_err, arrow_datafusion_err};
 use arrow::array::timezone::Tz;
 use arrow::array::{
@@ -5202,12 +5202,12 @@ impl ScalarValue {
     /// This can be relevant when `self` is a list or contains a list as a nested value, as
     /// a single list holds an Arc to its entire original array buffer.
     pub fn compact(&mut self) {
-        // copy_array_data + compact_view_buffers + downcast back, all in one step.
         macro_rules! compact_array {
-            ($arr:expr, $from_type:ty, $($as_method:tt)+) => {
-                *Arc::make_mut($arr) = compact_view_buffers(
-                    Arc::new(<$from_type>::from(copy_array_data(&$arr.to_data()))) as ArrayRef,
-                ).$($as_method)+.clone()
+            ($arr:expr, $($as_method:tt)+) => {
+                *Arc::make_mut($arr) = arrow::compute::minify($arr.as_ref())
+                    .expect("minify scalar array")
+                    .$($as_method)+
+                    .clone()
             };
         }
         match self {
@@ -5253,20 +5253,20 @@ impl ScalarValue {
             | ScalarValue::LargeBinary(_)
             | ScalarValue::BinaryView(_) => (),
             ScalarValue::FixedSizeList(arr) => {
-                compact_array!(arr, FixedSizeListArray, as_fixed_size_list())
+                compact_array!(arr, as_fixed_size_list())
             }
-            ScalarValue::List(arr) => compact_array!(arr, ListArray, as_list::<i32>()),
+            ScalarValue::List(arr) => compact_array!(arr, as_list::<i32>()),
             ScalarValue::LargeList(arr) => {
-                compact_array!(arr, LargeListArray, as_list::<i64>())
+                compact_array!(arr, as_list::<i64>())
             }
             ScalarValue::ListView(arr) => {
-                compact_array!(arr, ListViewArray, as_list_view::<i32>())
+                compact_array!(arr, as_list_view::<i32>())
             }
             ScalarValue::LargeListView(arr) => {
-                compact_array!(arr, LargeListViewArray, as_list_view::<i64>())
+                compact_array!(arr, as_list_view::<i64>())
             }
-            ScalarValue::Struct(arr) => compact_array!(arr, StructArray, as_struct()),
-            ScalarValue::Map(arr) => compact_array!(arr, MapArray, as_map()),
+            ScalarValue::Struct(arr) => compact_array!(arr, as_struct()),
+            ScalarValue::Map(arr) => compact_array!(arr, as_map()),
             ScalarValue::Union(val, _, _) => {
                 if let Some((_, value)) = val.as_mut() {
                     value.compact();
