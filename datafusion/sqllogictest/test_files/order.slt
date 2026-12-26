@@ -2949,3 +2949,29 @@ logical_plan
 
 statement ok
 set datafusion.explain.logical_plan_only = false;
+
+# The filter makes `a` and `b + c` equal. The sort uses the key that the query
+# asks for, not another expression that is equal to it.
+statement ok
+create table t_equal_key(a int, b int, c int) as values (3, 1, 2), (2, 1, 1), (9, 1, 1);
+
+query TT
+EXPLAIN SELECT a, b, c FROM t_equal_key WHERE b + c = a ORDER BY a, c;
+----
+logical_plan
+01)Sort: t_equal_key.a ASC NULLS LAST, t_equal_key.c ASC NULLS LAST
+02)--Filter: t_equal_key.b + t_equal_key.c = t_equal_key.a
+03)----TableScan: t_equal_key projection=[a, b, c]
+physical_plan
+01)SortExec: expr=[b@1 + c@2 ASC NULLS LAST, c@2 ASC NULLS LAST], preserve_partitioning=[false]
+02)--FilterExec: b@1 + c@2 = a@0
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query III
+SELECT a, b, c FROM t_equal_key WHERE b + c = a ORDER BY a, c;
+----
+2 1 1
+3 1 2
+
+statement ok
+drop table t_equal_key;
