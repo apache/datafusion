@@ -26,7 +26,8 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 use datafusion_common::{
-    DataFusionError, Result, internal_datafusion_err, not_impl_err, plan_err,
+    DataFusionError, Result, TableReference, internal_datafusion_err, not_impl_err,
+    plan_err,
 };
 use datafusion_physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion_proto_models::protobuf;
@@ -85,8 +86,8 @@ fn encode_without_extensions(
                 location,
                 last_modified,
                 size,
-                e_tag: _,
-                version: _,
+                e_tag,
+                version,
             },
         partition_values,
         range,
@@ -96,7 +97,7 @@ fn encode_without_extensions(
         // Not carried in `protobuf::PartitionedFile`.
         ordering: _,
         metadata_size_hint,
-        table_reference: _,
+        table_reference,
         arrow_schema,
     } = file;
 
@@ -129,6 +130,9 @@ fn encode_without_extensions(
             })
             .transpose()?,
         extensions: vec![],
+        e_tag: e_tag.clone(),
+        version: version.clone(),
+        table_reference: table_reference.clone().map(Into::into),
     })
 }
 
@@ -161,6 +165,9 @@ fn decode_without_extensions(
         metadata_size_hint,
         // The caller decodes these.
         extensions: _,
+        e_tag,
+        version,
+        table_reference,
     } = file;
 
     Ok(PartitionedFile {
@@ -170,8 +177,8 @@ fn decode_without_extensions(
             })?,
             last_modified: Utc.timestamp_nanos(*last_modified_ns as i64),
             size: *size,
-            e_tag: None,
-            version: None,
+            e_tag: e_tag.clone(),
+            version: version.clone(),
         },
         partition_values: partition_values
             .iter()
@@ -196,7 +203,10 @@ fn decode_without_extensions(
                 })
             })
             .transpose()?,
-        table_reference: None,
+        table_reference: table_reference
+            .clone()
+            .map(TableReference::try_from)
+            .transpose()?,
         arrow_schema: arrow_schema
             .as_ref()
             .map(|proto_schema| {
@@ -320,18 +330,20 @@ mod tests {
     #[test]
     fn partitioned_file_roundtrip_preserves_all_fields() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let table_ref = TableReference::full("my_catalog", "my_schema", "my_table");
         let pf = PartitionedFile::new_from_meta(ObjectMeta {
             location: Path::parse("foo/bar.parquet")?,
             last_modified: Utc.timestamp_nanos(1_000_000_000),
             size: 1234,
-            e_tag: None,
-            version: None,
+            e_tag: Some("\"abc123\"".to_string()),
+            version: Some("v1".to_string()),
         })
         .with_partition_values(vec![ScalarValue::from("2024-01-01")])
         .with_range(10, 20)
         .with_arrow_schema(Arc::clone(&schema))
         .with_statistics(Arc::new(Statistics::new_unknown(&schema)))
-        .with_metadata_size_hint(12_345);
+        .with_metadata_size_hint(12_345)
+        .with_table_reference(Some(table_ref.clone()));
 
         let encoded = protobuf::PartitionedFile::try_from(&pf)?;
         let decoded = PartitionedFile::try_from(&encoded)?;
@@ -342,6 +354,8 @@ mod tests {
             decoded.object_meta.last_modified,
             pf.object_meta.last_modified
         );
+        assert_eq!(decoded.object_meta.e_tag.as_deref(), Some("\"abc123\""));
+        assert_eq!(decoded.object_meta.version.as_deref(), Some("v1"));
         assert_eq!(decoded.partition_values, pf.partition_values);
         assert_eq!(decoded.range, pf.range);
         assert_eq!(decoded.arrow_schema.as_deref(), Some(schema.as_ref()));
@@ -353,6 +367,58 @@ mod tests {
         );
         assert_eq!(decoded.statistics, pf.statistics);
         assert_eq!(decoded.metadata_size_hint, Some(12_345));
+        assert_eq!(decoded.table_reference, Some(table_ref));
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_file_e_tag_and_version_roundtrip() -> Result<()> {
+        let cases = [
+            (Some("\"etag-1\"".to_string()), Some("ver-1".to_string())),
+            (Some("\"etag-only\"".to_string()), None),
+            (None, Some("ver-only".to_string())),
+            (None, None),
+        ];
+
+        for (e_tag, version) in cases {
+            let pf = PartitionedFile::new_from_meta(ObjectMeta {
+                location: Path::parse("foo/bar.parquet")?,
+                last_modified: Utc.timestamp_nanos(1_000),
+                size: 42,
+                e_tag: e_tag.clone(),
+                version: version.clone(),
+            });
+
+            let encoded = protobuf::PartitionedFile::try_from(&pf)?;
+            assert_eq!(encoded.e_tag, e_tag);
+            assert_eq!(encoded.version, version);
+
+            let decoded = PartitionedFile::try_from(&encoded)?;
+            assert_eq!(decoded.object_meta.e_tag, e_tag);
+            assert_eq!(decoded.object_meta.version, version);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_file_table_reference_roundtrip() -> Result<()> {
+        let cases = [
+            None,
+            Some(TableReference::bare("my_table")),
+            Some(TableReference::partial("my_schema", "my_table")),
+            Some(TableReference::full("my_catalog", "my_schema", "my_table")),
+        ];
+
+        for table_reference in cases {
+            let pf = PartitionedFile::new("foo/bar.parquet", 42)
+                .with_table_reference(table_reference.clone());
+
+            let encoded = protobuf::PartitionedFile::try_from(&pf)?;
+            assert_eq!(encoded.table_reference.is_some(), table_reference.is_some());
+
+            let decoded = PartitionedFile::try_from(&encoded)?;
+            assert_eq!(decoded.table_reference, table_reference);
+        }
         Ok(())
     }
 
