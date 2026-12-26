@@ -126,7 +126,8 @@ impl DataSinkExec {
     /// If the input has multiple partitions, the physical optimizer will
     /// automatically insert a Merge-related operator to merge them.
     /// If you construct PhysicalPlan without going through the physical optimizer,
-    /// you must ensure that the input has a single partition.
+    /// you must ensure that the input has a single partition, otherwise
+    /// execution fails.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         sink: Arc<dyn DataSink>,
@@ -342,6 +343,11 @@ impl ExecutionPlan for DataSinkExec {
             partition,
             0,
             "DataSinkExec can only be called on partition 0!"
+        );
+        assert_eq_or_internal_err!(
+            self.input.output_partitioning().partition_count(),
+            1,
+            "DataSinkExec requires a single input partition"
         );
         let data = execute_input_stream(
             Arc::clone(&self.input),

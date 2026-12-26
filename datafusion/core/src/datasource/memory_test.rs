@@ -619,6 +619,28 @@ mod tests {
         Ok(())
     }
 
+    // An insert plan built without the physical optimizer has nothing to merge
+    // the input partitions, so it must fail instead of dropping rows
+    #[tokio::test]
+    async fn test_insert_into_unmerged_input_partitions() -> Result<()> {
+        let session_ctx = SessionContext::new();
+        let state = session_ctx.state();
+        let schema = one_column_schema();
+        let batch = one_column_batch(&schema)?;
+        let source = MemTable::try_new(schema, vec![vec![batch.clone()], vec![batch]])?;
+        let target = one_column_table()?;
+
+        let input = source.scan(&state, None, &[], None).await?;
+        let plan = target.insert_into(&state, input, InsertOp::Append).await?;
+        let err = collect(plan, session_ctx.task_ctx()).await.unwrap_err();
+
+        assert_contains!(
+            err.to_string(),
+            "DataSinkExec requires a single input partition"
+        );
+        Ok(())
+    }
+
     /// A schema of one non-nullable Int32 column called "a".
     fn one_column_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
