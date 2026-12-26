@@ -29,11 +29,12 @@ use crate::byte_view::referenced_buffers;
 /// See [`should_compact`].
 const ROWS_PER_NEW_ENTRY: usize = 4096;
 
-/// Pruned-to-kept row ratio required before copying a sparse variable-width column.
-const PRUNED_PER_KEPT_ROW: usize = 4;
+/// See [`copy_if_sparse`].
+const EMITTED_PER_COPIED_ROW: usize = 4;
 
-/// Dictionary copies share their values array, so they are treated as fixed-width.
-pub(super) fn has_variable_width(data_type: &DataType) -> bool {
+/// Whether the size of a row can vary, assumed for all nested types. A copied
+/// dictionary shares its values, so only its keys count.
+fn has_variable_width(data_type: &DataType) -> bool {
     !data_type.is_primitive()
         && !matches!(
             data_type,
@@ -142,81 +143,63 @@ pub(super) fn prune_array_prefix(
     pruned
 }
 
-/// Copies sparse columns of `batch` in place and lowers `watermarks` for any
-/// compacted view columns.
+/// Applies [`copy_if_sparse`] to the columns of `batch`, which pay for its rows
+/// once, and lowers the `watermarks` of the copied view columns.
 pub(super) fn copy_batch_if_sparse(
     batch: &mut RecordBatch,
     view_columns: &[usize],
     watermarks: &mut [usize],
-    pruned_since_copy: Option<&mut usize>,
+    copy_budget: &mut usize,
 ) -> Result<()> {
     debug_assert_eq!(view_columns.len(), watermarks.len());
-    let num_rows = batch.num_rows();
-    if num_rows == 0 {
-        return Ok(());
-    }
-    let copy_variable_width = pruned_since_copy
-        .as_deref()
-        .is_some_and(|&p| p >= num_rows.saturating_mul(PRUNED_PER_KEPT_ROW));
     let mut columns: Option<Vec<ArrayRef>> = None;
-    let mut copied_variable_width = false;
+    let mut budget_left = *copy_budget;
     for (i, column) in batch.columns().iter().enumerate() {
-        let is_var = has_variable_width(column.data_type());
-        if is_var && !copy_variable_width {
-            continue;
-        }
-        if let Some(copy) = copy_if_sparse(column)? {
-            copied_variable_width |= is_var;
+        let mut column_budget = *copy_budget;
+        if let Some(copy) = copy_if_sparse(column, &mut column_budget)? {
+            budget_left = budget_left.min(column_budget);
             columns.get_or_insert_with(|| batch.columns().to_vec())[i] = copy;
         }
     }
-    if copied_variable_width && let Some(pruned) = pruned_since_copy {
-        *pruned = 0;
-    }
+    *copy_budget = budget_left;
     if let Some(columns) = columns {
-        for (&col_idx, watermark) in view_columns.iter().zip(watermarks.iter_mut()) {
-            *watermark = (*watermark).min(view_buffer_count(&columns[col_idx]));
+        for (&column, watermark) in view_columns.iter().zip(watermarks) {
+            *watermark = (*watermark).min(view_buffer_count(&columns[column]));
         }
-        *batch = RecordBatch::try_new_with_options(
-            batch.schema(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(num_rows)),
-        )?;
+        *batch = RecordBatch::try_new(batch.schema(), columns)?;
     }
     Ok(())
 }
 
-pub(super) fn copy_array_if_sparse(
+/// Returns a copy of `array` if its rows use less than half of its backing
+/// buffers and `copy_budget` covers the copy.
+///
+/// A variable-width column can be sparse again after every input batch, because
+/// new rows bring all of their buffers, such as a Parquet page or the strings of
+/// a whole sorted input. So that each value is copied a bounded number of times,
+/// however wide the frame is, a copy of such a column spends
+/// [`EMITTED_PER_COPIED_ROW`] per row, and the stream adds the rows it emits.
+/// One budget for all partitions lets a few kept rows be copied right away.
+pub(super) fn copy_if_sparse(
     array: &ArrayRef,
-    pruned_since_copy: Option<&mut usize>,
+    copy_budget: &mut usize,
 ) -> Result<Option<ArrayRef>> {
-    let is_var = has_variable_width(array.data_type());
-    if is_var
-        && pruned_since_copy
-            .as_deref()
-            .is_none_or(|&p| p < array.len().saturating_mul(PRUNED_PER_KEPT_ROW))
-    {
-        return Ok(None);
-    }
-    let copy = copy_if_sparse(array)?;
-    if is_var
-        && copy.is_some()
-        && let Some(pruned) = pruned_since_copy
-    {
-        *pruned = 0;
-    }
-    Ok(copy)
-}
-
-/// Returns a copy of `array` if its rows use less than half of its backing buffers.
-pub(super) fn copy_if_sparse(array: &ArrayRef) -> Result<Option<ArrayRef>> {
-    let held = array.get_buffer_memory_size();
     let Ok(len) = u32::try_from(array.len()) else {
         return Ok(None);
     };
+    let cost = if has_variable_width(array.data_type()) {
+        array.len().saturating_mul(EMITTED_PER_COPIED_ROW)
+    } else {
+        0
+    };
+    if cost > *copy_budget {
+        return Ok(None);
+    }
+    let held = array.get_buffer_memory_size();
     if held <= 4096 || held <= used_memory(array)?.saturating_mul(2) {
         return Ok(None);
     }
+    *copy_budget -= cost;
     let indices = UInt32Array::from_iter_values(0..len);
     Ok(Some(compact_view_buffers(take(array, &indices, None)?)))
 }
@@ -553,64 +536,63 @@ mod tests {
             Arc::new(map),
             Arc::new(StructArray::from(vec![(field, Arc::clone(&view))])),
         ];
+        let mut budget = usize::MAX;
         for column in columns {
             let data_type = column.data_type();
             let size = column.get_buffer_memory_size();
 
             let slice = column.slice(ROWS - 100, 100);
-            let copy = copy_if_sparse(&slice)?.unwrap();
+            let copy = copy_if_sparse(&slice, &mut budget)?.unwrap();
             assert_eq!(&copy, &slice);
             let copy_size = copy.get_buffer_memory_size();
             assert!(copy_size < size / 10, "{data_type}: {copy_size} of {size}");
 
             let slice = column.slice(0, ROWS * 3 / 4);
-            assert!(copy_if_sparse(&slice)?.is_none(), "{data_type}");
+            assert!(
+                copy_if_sparse(&slice, &mut budget)?.is_none(),
+                "{data_type}"
+            );
         }
 
         let nulls = NullBuffer::from_iter((0..40_000).map(|i| i % 2 == 0));
         let empty_struct: ArrayRef =
             Arc::new(StructArray::new_empty_fields(40_000, Some(nulls)));
         assert!(empty_struct.get_buffer_memory_size() > 4096);
-        assert!(copy_if_sparse(&empty_struct)?.is_none());
+        assert!(copy_if_sparse(&empty_struct, &mut budget)?.is_none());
 
         let small: [ArrayRef; 2] = [
             Arc::new(BooleanArray::from(vec![true])),
             Arc::new(Int64Array::from(vec![Some(1), None])),
         ];
         for array in small {
-            assert!(copy_if_sparse(&array)?.is_none());
+            assert!(copy_if_sparse(&array, &mut budget)?.is_none());
         }
+        Ok(())
+    }
 
+    #[test]
+    fn variable_width_columns_of_a_batch_pay_for_its_rows_once() -> Result<()> {
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter_values(0..10_000));
+        let views = one_buffer_per_row(0..200);
         let mut batch = batch_of(vec![
-            ints.slice(ROWS - 100, 100),
-            view.slice(ROWS - 100, 100),
+            ints.slice(0, 10),
+            views.slice(0, 10),
+            views.slice(190, 10),
         ]);
-        let mut watermarks = [1];
-        let mut pruned = 399;
-        copy_batch_if_sparse(&mut batch, &[1], &mut watermarks, Some(&mut pruned))?;
-        assert!(
-            batch.column(0).get_buffer_memory_size() < ints.get_buffer_memory_size() / 10
-        );
-        assert_eq!(
-            batch.column(1).get_buffer_memory_size(),
-            view.get_buffer_memory_size()
-        );
-        assert_eq!(pruned, 399);
+        let expected = batch.clone();
+        let mut watermarks = [200, 1];
 
-        pruned = 400;
-        copy_batch_if_sparse(&mut batch, &[1], &mut watermarks, Some(&mut pruned))?;
-        assert!(
-            batch.column(1).get_buffer_memory_size() < view.get_buffer_memory_size() / 10
-        );
-        assert_eq!(pruned, 0);
+        let mut budget = 10 * EMITTED_PER_COPIED_ROW - 1;
+        copy_batch_if_sparse(&mut batch, &[1, 2], &mut watermarks, &mut budget)?;
+        assert!(batch.column(0).get_buffer_memory_size() < 100);
+        assert_eq!((n_buffers(&batch, 1), n_buffers(&batch, 2)), (200, 200));
+        assert_eq!((budget, watermarks), (39, [200, 1]));
 
-        let mut batch = batch_of(vec![one_buffer_per_row(0..200).slice(199, 1)]);
-        let mut watermarks = [200];
-        let mut pruned = PRUNED_PER_KEPT_ROW;
-        copy_batch_if_sparse(&mut batch, &[0], &mut watermarks, Some(&mut pruned))?;
-        assert_eq!(n_buffers(&batch, 0), 1);
-        assert_eq!(watermarks, [1]);
-        assert_eq!(pruned, 0);
+        budget += 2;
+        copy_batch_if_sparse(&mut batch, &[1, 2], &mut watermarks, &mut budget)?;
+        assert_eq!((n_buffers(&batch, 1), n_buffers(&batch, 2)), (1, 1));
+        assert_eq!((budget, watermarks), (1, [1, 1]));
+        assert_eq!(batch, expected);
         Ok(())
     }
 

@@ -696,6 +696,41 @@ async fn bounded_window_agg_exec_does_not_reserve_output_of_topk() -> Result<()>
 }
 
 #[tokio::test]
+async fn bounded_window_agg_exec_releases_shared_string_buffers() -> Result<()> {
+    const ROWS: i64 = 100_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8View, false),
+    ]));
+    let strings = (0..ROWS).map(|k| format!("a string longer than a view {k}"));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values((0..ROWS).map(|k| k / 140))),
+            Arc::new(Int64Array::from_iter_values(0..ROWS)),
+            Arc::new(StringViewArray::from_iter_values(strings)),
+        ],
+    )?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let order = ["p", "k"].map(|c| datafusion_expr::col(c).sort(true, false));
+
+    for window in [
+        "sum(k) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 10 PRECEDING AND CURRENT ROW)",
+        "sum(k) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN CURRENT ROW AND 10 FOLLOWING)",
+        "lag(s, 10) OVER (PARTITION BY p ORDER BY k)",
+    ] {
+        let slices = (0..100).map(|i| batch.slice(i * 1_000, 1_000)).collect();
+        let table = MemTable::try_new(Arc::clone(&schema), vec![slices])?
+            .with_sort_order(vec![order.to_vec()]);
+        let sql = format!("SELECT s, {window} FROM t");
+        let rows = run_window_with_memory_limit(table, &sql, input_bytes / 10).await?;
+        assert_eq!(rows, ROWS as usize, "{window}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_by_key_multiple_partitions() {
     let config = SessionConfig::new().with_target_partitions(2);
     TestCase::new()
