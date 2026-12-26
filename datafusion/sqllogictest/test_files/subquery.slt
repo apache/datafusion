@@ -5040,6 +5040,69 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
 statement ok
 DROP TABLE c26234;
 
+# Multi-column IN/NOT IN with a colliding non-correlated RHS output column
+# resolves the renamed post-alias column (e.g. `k:1`) instead of reading `one.k`.
+query I
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+);
+----
+
+query I
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k)
+);
+----
+
+query I
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k) NOT IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+) ORDER BY t_outer.k;
+----
+1
+2
+
+query IB
+SELECT t_outer.k, (t_outer.k, t_outer.k) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+) FROM t26234 t_outer ORDER BY t_outer.k;
+----
+1 false
+2 false
+
+query I
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k + 1) IN (
+    SELECT one.k, two.k FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+) ORDER BY t_outer.k;
+----
+1
+
+# Positive control: distinct output column names work for correlated multi-column IN
+query I
+SELECT t_outer.k FROM t26234 t_outer WHERE (t_outer.k, t_outer.k + 1) IN (
+    SELECT one.k, two.k AS k2 FROM (VALUES (1)) one(k), (VALUES (2)) two(k) WHERE one.k = t_outer.k
+) ORDER BY t_outer.k;
+----
+1
+
+# EXISTS with count(*) + HAVING and a user column named "__always_true" fails before SubqueryAlias
+statement error Projections require unique expression names
+SELECT o.k FROM t26234 o WHERE EXISTS (
+    SELECT 1 AS "__always_true"
+    FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k
+    HAVING count(*) = 0
+);
+
+# Scalar subquery with count(*) and a user column named "__always_true" fails before SubqueryAlias
+statement error Projections require unique expression names
+SELECT o.k, (
+    SELECT 1 AS "__always_true"
+    FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k
+    HAVING count(*) = 0
+) FROM t26234 o ORDER BY o.k;
+
 statement ok
 DROP TABLE t26234;
 

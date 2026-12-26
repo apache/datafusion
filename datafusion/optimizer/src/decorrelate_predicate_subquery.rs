@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    check_alias_keeps_column_name,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -950,10 +951,11 @@ fn build_join(
         }
     }
 
+    let inner_schema = Arc::clone(new_plan.schema());
     let join_filter_opt = build_join_filter(
         pull_up.join_filters,
         pull_up.correlated_subquery_cols_map.values().flatten(),
-        new_plan.schema(),
+        &inner_schema,
         alias,
     )?;
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
@@ -963,6 +965,15 @@ fn build_join(
     if let Some(expr_map) = count_bug_compensation
         && !expr_map.is_empty()
     {
+        check_alias_keeps_column_name(
+            &inner_schema,
+            &Column::new_unqualified(UN_MATCHED_ROW_INDICATOR),
+        )?;
+        if let Some(ref having_expr) = pull_up.pull_up_having_expr {
+            for col in having_expr.column_refs() {
+                check_alias_keeps_column_name(&inner_schema, col)?;
+            }
+        }
         return build_join_with_count_bug(
             left,
             sub_query_alias,
@@ -1005,8 +1016,35 @@ fn build_join(
                     } else {
                         subquery_output_expr(subquery, i)?
                     };
-                    let right_col =
-                        create_col_from_scalar_expr(&output_expr, alias.to_string())?;
+                    let right_col = if let Expr::Column(col) = &output_expr
+                        && col.relation.is_some()
+                        && let Some(index) = {
+                            let mut matches = inner_schema.iter().enumerate().filter(
+                                |(_, (qualifier, field))| {
+                                    qualifier == &col.relation.as_ref()
+                                        && field.name() == &col.name
+                                },
+                            );
+                            match (matches.next(), matches.next()) {
+                                (Some((index, _)), None) => Some(index),
+                                _ => None,
+                            }
+                        } {
+                        // SubqueryAlias renames duplicate output columns (e.g. `id` -> `id:1`).
+                        Column::from(sub_query_alias.schema().qualified_field(index))
+                    } else {
+                        let right_col =
+                            create_col_from_scalar_expr(&output_expr, alias.to_string())?;
+                        if let Expr::Column(col) = &output_expr {
+                            check_alias_keeps_column_name(&inner_schema, col)?;
+                        } else {
+                            check_alias_keeps_column_name(
+                                &inner_schema,
+                                &Column::new_unqualified(&right_col.name),
+                            )?;
+                        }
+                        right_col
+                    };
                     Ok(InValue {
                         value: value.clone(),
                         subquery_column: Expr::Column(right_col),
