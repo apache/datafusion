@@ -1879,7 +1879,20 @@ impl SessionStateBuilder {
             type_planner,
             #[cfg(feature = "sql")]
             sql_dialect,
-            optimizer: optimizer.unwrap_or_default(),
+            optimizer: optimizer.unwrap_or_else(|| {
+                let mut optimizer = Optimizer::default();
+                if let Some(i) = optimizer
+                    .rules
+                    .iter()
+                    .position(|r| r.name() == "decorrelate_predicate_subquery")
+                {
+                    optimizer.rules.insert(
+                        i,
+                        Arc::new(super::correlated_partition_avg::CorrelatedPartitionAvg),
+                    );
+                }
+                optimizer
+            }),
             physical_optimizers: physical_optimizers.unwrap_or_default(),
             query_planner: query_planner
                 .unwrap_or_else(|| Arc::new(DefaultQueryPlanner {})),
@@ -2740,7 +2753,6 @@ mod tests {
     use datafusion_expr::Expr;
     use datafusion_expr::HigherOrderUDF;
     use datafusion_expr::registry::FunctionRegistry;
-    use datafusion_optimizer::Optimizer;
     use datafusion_optimizer::optimizer::OptimizerRule;
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
     use datafusion_session::Session;
@@ -3086,7 +3098,7 @@ mod tests {
 
         assert_eq!(
             state.optimizers().len(),
-            Optimizer::default().rules.len() + 1
+            SessionStateBuilder::new().build().optimizers().len() + 1
         );
     }
 
