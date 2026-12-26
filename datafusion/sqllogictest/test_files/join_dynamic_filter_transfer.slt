@@ -113,11 +113,23 @@ WHERE f.f_key IN (1, 8);
 1 1
 8 NULL
 
+statement ok
+CREATE TABLE low_keys(k INT) AS VALUES (1), (NULL);
+
+statement ok
+CREATE TABLE high_keys(k INT) AS VALUES (100), (NULL);
+
 query I
-SELECT count(*) FROM (VALUES (1), (NULL)) a(k)
-JOIN (VALUES (100), (NULL)) b(k) ON a.k IS NOT DISTINCT FROM b.k;
+SELECT count(*) FROM low_keys a
+JOIN high_keys b ON a.k IS NOT DISTINCT FROM b.k;
 ----
 1
+
+statement ok
+DROP TABLE low_keys;
+
+statement ok
+DROP TABLE high_keys;
 
 statement ok
 DROP TABLE dim;
