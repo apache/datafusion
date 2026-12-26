@@ -6046,4 +6046,40 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn timestamp_with_timezone_overflow_preserves_timezone() -> Result<()> {
+        use arrow::datatypes::{IntervalDayTime, TimeUnit};
+
+        // Day arithmetic in DST zones already yields unbounded endpoints.
+        let tz: Option<std::sync::Arc<str>> = Some("+05:30".into());
+        let days = |days| -> Interval {
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, 0))).into()
+        };
+
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            let dt = DataType::Timestamp(unit, tz.clone());
+            let max: Interval = ScalarValue::max(&dt).unwrap().into();
+            let min: Interval = ScalarValue::min(&dt).unwrap().into();
+            for result in [
+                max.add(days(1))?,
+                min.add(days(-1))?,
+                max.sub(days(-1))?,
+                min.sub(days(1))?,
+            ] {
+                // ScalarValue equality ignores the time zone.
+                for bound in [result.lower(), result.upper()] {
+                    assert!(bound.is_null(), "{bound:?}");
+                    assert_eq!(bound.data_type(), dt);
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
