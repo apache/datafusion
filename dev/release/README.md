@@ -56,6 +56,12 @@ Follow the instructions in the header of the KEYS file to append your key. Here 
 svn commit KEYS -m "Add key for John Doe"
 ```
 
+### Request crates.io ownership
+
+If this is your first release as release manager, request crates.io ownership
+early. An existing owner must send the invitations before you can accept them.
+Follow the ownership request instructions in [step 11](#11-publish-on-cratesio).
+
 ## Release Process: Step by Step
 
 As part of the Apache governance model, official releases consist of signed
@@ -357,8 +363,18 @@ an official project release has been made, using the following instructions.
 
 Follow [these
 instructions](https://doc.rust-lang.org/cargo/reference/publishing.html) to
-create an account and login to crates.io before asking to be added as an owner
-to all DataFusion crates.
+create an account and log in to crates.io. PMC members taking on release manager
+duties should request ownership of all DataFusion crates on
+`dev@datafusion.apache.org`, including their GitHub username. An existing owner
+can send invitations using `cargo owner --add <github-username> <crate-name>`;
+[accept the invitations](https://crates.io/me/pending-invites) before publishing.
+
+Add other PMC members as owners only when they take on release manager duties,
+rather than adding everyone up front, to limit the number of accounts with
+publish access. Keep the owner set consistent across all published DataFusion
+crates. Check the current owners on
+[crates.io](https://crates.io/crates/datafusion) (or via
+`cargo owner --list <crate-name>`).
 
 Download and unpack the official release tarball:
 
@@ -370,7 +386,15 @@ cd apache-datafusion-55.2.0
 ```
 
 Verify that the Cargo.toml in the tarball contains the correct version
-(e.g. `version = "55.2.0"`) and then publish the crates by running the following commands
+(e.g. `version = "55.2.0"`). Before publishing, list the crates that are not on
+crates.io yet:
+
+```shell
+./dev/release/list-new-crates.sh
+```
+
+Publish the crates by running the following commands. After publishing, follow
+[Add Owners to New Crates](#add-owners-to-new-crates) for each crate identified above.
 
 ```shell
 (cd datafusion/common && cargo publish)
@@ -430,26 +454,18 @@ Caused by:
 #### Add Owners to New Crates
 
 `cargo publish` makes the publisher the only owner of a crate that is published
-for the first time. When a release introduces a new crate, the release manager
-must add all [DataFusion PMC members](https://projects.apache.org/committee.html?datafusion)
-as owners, so that every crate has the same owners.
-
-Before publishing, list the crates that are not on crates.io yet:
-
-```shell
-./dev/release/list-new-crates.sh
-```
-
-After publishing, add the owners to each new crate. Owners are identified by
-their GitHub login. `cargo owner --list datafusion-common` shows the logins of
-the current owners.
+for the first time. For each new crate identified before publishing, invite any
+missing owners so the owner set matches the other published DataFusion crates.
+Check the current owners on crates.io (or via `cargo owner --list <crate-name>`).
+Add additional PMC members as owners only when they take on release manager
+duties. Use each owner's GitHub username:
 
 ```shell
-cargo owner --add <github-login> <new-crate>
+cargo owner --add <github-username> <new-crate-name>
 ```
 
-Each new owner gets an email invitation and must accept it on
-[crates.io](https://crates.io/me/pending-invites).
+Each invitee must [accept the invitation](https://crates.io/me/pending-invites).
+Verify that every required owner appears in `cargo owner --list <new-crate-name>`.
 
 ### Publish datafusion-cli on Homebrew
 
