@@ -67,6 +67,7 @@ use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+use datafusion_physical_expr_common::physical_expr::is_fallible;
 
 use datafusion_physical_plan::metrics;
 
@@ -453,6 +454,10 @@ pub(crate) struct PrebuiltRowFilterCandidate {
     /// `reorder_predicates` is enabled. Stable across row groups within a
     /// file, so we cache it once.
     required_bytes: usize,
+    /// Whether evaluating `physical_expr` can fail at runtime on valid-typed
+    /// inputs. Fallible predicates are placed after infallible predicates when
+    /// reordering so they do not move ahead of a guard filter.
+    is_fallible: bool,
 }
 
 impl PrebuiltRowFilterCandidate {
@@ -502,10 +507,13 @@ pub(crate) fn prebuild_row_filter_candidates(
                 Arc::clone(&candidate.expr),
                 &candidate.read_plan.projected_schema,
             )?;
+            let is_fallible =
+                is_fallible(&physical_expr, &candidate.read_plan.projected_schema);
             Ok(PrebuiltRowFilterCandidate {
                 physical_expr,
                 projection_mask: candidate.read_plan.projection_mask.clone(),
                 required_bytes: candidate.required_bytes,
+                is_fallible,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -530,7 +538,11 @@ pub(crate) fn row_filter_from_prebuilt(
     // can sort without disturbing the shared cache.
     let mut ordered: Vec<&PrebuiltRowFilterCandidate> = prebuilt.iter().collect();
     if reorder_predicates {
-        ordered.sort_unstable_by_key(|c| c.required_bytes);
+        let (mut infallible, fallible): (Vec<_>, Vec<_>) =
+            ordered.into_iter().partition(|c| !c.is_fallible);
+        infallible.sort_by_key(|c| c.required_bytes);
+        infallible.extend(fallible);
+        ordered = infallible;
     }
 
     let total = ordered.len();
@@ -2113,5 +2125,80 @@ mod test {
         );
         assert_eq!(file_metrics.pushdown_rows_pruned.value(), 2);
         assert_eq!(file_metrics.pushdown_rows_matched.value(), 2);
+    }
+
+    #[test]
+    fn reorder_filters_keeps_fallible_predicate_after_guard() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("kind", DataType::Utf8, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+
+        // Make `kind` much larger than `s` so size-based reordering would
+        // normally place `CAST(s AS INT) = 50` before `kind = 'num'`.
+        let kinds: Vec<String> = (0..1000)
+            .map(|i| {
+                if i % 100 == 0 {
+                    "num".to_string()
+                } else {
+                    format!("text-{i:032x}-{:032x}", i * 2654435761usize)
+                }
+            })
+            .collect();
+        let ss: Vec<&str> = (0..1000)
+            .map(|i| if i % 100 == 0 { "50" } else { "abc" })
+            .collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(kinds)),
+                Arc::new(StringArray::from(ss)),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let reader_file = file.reopen().expect("reopen file");
+        let parquet_reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(reader_file)
+                .expect("reader builder");
+        let metadata = parquet_reader_builder.metadata().clone();
+        let file_schema = parquet_reader_builder.schema().clone();
+
+        let expr = col("kind").eq(lit("num")).and(
+            Expr::Cast(Cast::new(Box::new(col("s")), DataType::Int32)).eq(lit(50_i32)),
+        );
+        let physical_expr = logical2physical(&expr, &file_schema);
+
+        let prebuilt =
+            prebuild_row_filter_candidates(&physical_expr, &file_schema, &metadata)
+                .expect("prebuild")
+                .expect("candidates");
+        assert_eq!(prebuilt.len(), 2);
+        assert!(!prebuilt[0].is_fallible);
+        assert!(prebuilt[1].is_fallible);
+        assert!(
+            prebuilt[1].required_bytes < prebuilt[0].required_bytes,
+            "s must be smaller than kind to exercise reordering"
+        );
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "fallible.parquet", &metrics);
+        let row_filter = row_filter_from_prebuilt(&prebuilt, true, &file_metrics);
+
+        let reader = parquet_reader_builder
+            .with_row_filter(row_filter)
+            .build()
+            .expect("build reader");
+
+        let total_rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
+        assert_eq!(total_rows, 10);
     }
 }

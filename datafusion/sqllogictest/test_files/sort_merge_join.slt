@@ -1139,23 +1139,20 @@ query TT
 EXPLAIN SELECT * FROM smj_self_eq x JOIN smj_self_eq y ON x.a = y.a AND x.b = y.b WHERE x.a + x.b = x.a;
 ----
 logical_plan
-01)Inner Join: x.a = y.a, x.b = y.b
-02)--SubqueryAlias: x
-03)----Filter: smj_self_eq.a + smj_self_eq.b = smj_self_eq.a
+01)Filter: x.a + x.b = x.a
+02)--Inner Join: x.a = y.a, x.b = y.b
+03)----SubqueryAlias: x
 04)------TableScan: smj_self_eq projection=[a, b]
-05)--SubqueryAlias: y
-06)----Filter: smj_self_eq.a + smj_self_eq.b = smj_self_eq.a
-07)------TableScan: smj_self_eq projection=[a, b]
+05)----SubqueryAlias: y
+06)------TableScan: smj_self_eq projection=[a, b]
 physical_plan
-01)SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0), (b@1, b@1)]
-02)--SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-03)----RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
-04)------FilterExec: a@0 + b@1 = a@0
+01)FilterExec: a@0 + b@1 = a@0
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+03)----SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0), (b@1, b@1)]
+04)------SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[false]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
-06)--SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-07)----RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
-08)------FilterExec: a@0 + b@1 = a@0
-09)--------DataSourceExec: partitions=1, partition_sizes=[1]
+06)------SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[false]
+07)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query IIII
 SELECT * FROM smj_self_eq x JOIN smj_self_eq y ON x.a = y.a AND x.b = y.b WHERE x.a + x.b = x.a;
@@ -1176,21 +1173,23 @@ query TT
 EXPLAIN SELECT * FROM smj_self_eq_cd x JOIN smj_self_eq_cd y ON x.a = y.a AND x.b = y.b WHERE x.a + x.b = x.c AND x.c = x.a;
 ----
 logical_plan
-01)Inner Join: x.a = y.a, x.b = y.b
-02)--SubqueryAlias: x
-03)----Filter: smj_self_eq_cd.a + smj_self_eq_cd.b = smj_self_eq_cd.c AND smj_self_eq_cd.c = smj_self_eq_cd.a
-04)------TableScan: smj_self_eq_cd projection=[a, b, c, d]
-05)--SubqueryAlias: y
-06)----TableScan: smj_self_eq_cd projection=[a, b, c, d]
+01)Filter: x.a + x.b = x.c
+02)--Inner Join: x.a = y.a, x.b = y.b
+03)----SubqueryAlias: x
+04)------Filter: smj_self_eq_cd.c = smj_self_eq_cd.a
+05)--------TableScan: smj_self_eq_cd projection=[a, b, c, d]
+06)----SubqueryAlias: y
+07)------TableScan: smj_self_eq_cd projection=[a, b, c, d]
 physical_plan
-01)SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0), (b@1, b@1)]
-02)--SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-03)----RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
-04)------FilterExec: a@0 + b@1 = c@2 AND c@2 = a@0
-05)--------DataSourceExec: partitions=1, partition_sizes=[1]
-06)--SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-07)----RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
-08)------DataSourceExec: partitions=1, partition_sizes=[1]
+01)FilterExec: a@0 + b@1 = c@2
+02)--SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0), (b@1, b@1)]
+03)----SortExec: expr=[c@2 ASC, b@1 ASC], preserve_partitioning=[true]
+04)------RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
+05)--------FilterExec: c@2 = a@0
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
+08)------RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
+09)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query IIIIIIII
 SELECT * FROM smj_self_eq_cd x JOIN smj_self_eq_cd y ON x.a = y.a AND x.b = y.b WHERE x.a + x.b = x.c AND x.c = x.a;
@@ -1202,21 +1201,23 @@ query TT
 EXPLAIN SELECT * FROM smj_self_eq_cd x JOIN smj_self_eq_cd y ON x.a = y.a AND x.b = y.b WHERE x.a + x.b = x.c AND x.a = x.d AND x.d = x.c;
 ----
 logical_plan
-01)Inner Join: x.a = y.a, x.b = y.b
-02)--SubqueryAlias: x
-03)----Filter: smj_self_eq_cd.a + smj_self_eq_cd.b = smj_self_eq_cd.c AND smj_self_eq_cd.d = smj_self_eq_cd.a AND smj_self_eq_cd.d = smj_self_eq_cd.c
-04)------TableScan: smj_self_eq_cd projection=[a, b, c, d]
-05)--SubqueryAlias: y
-06)----TableScan: smj_self_eq_cd projection=[a, b, c, d]
+01)Filter: x.a + x.b = x.c
+02)--Inner Join: x.a = y.a, x.b = y.b
+03)----SubqueryAlias: x
+04)------Filter: smj_self_eq_cd.d = smj_self_eq_cd.a AND smj_self_eq_cd.d = smj_self_eq_cd.c
+05)--------TableScan: smj_self_eq_cd projection=[a, b, c, d]
+06)----SubqueryAlias: y
+07)------TableScan: smj_self_eq_cd projection=[a, b, c, d]
 physical_plan
-01)SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0), (b@1, b@1)]
-02)--SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-03)----RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
-04)------FilterExec: a@0 + b@1 = c@2 AND d@3 = a@0 AND d@3 = c@2
-05)--------DataSourceExec: partitions=1, partition_sizes=[1]
-06)--SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-07)----RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
-08)------DataSourceExec: partitions=1, partition_sizes=[1]
+01)FilterExec: a@0 + b@1 = c@2
+02)--SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0), (b@1, b@1)]
+03)----SortExec: expr=[d@3 ASC, b@1 ASC], preserve_partitioning=[true]
+04)------RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
+05)--------FilterExec: d@3 = a@0 AND d@3 = c@2
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
+08)------RepartitionExec: partitioning=Hash([a@0, b@1], 4), input_partitions=1
+09)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query IIIIIIII
 SELECT * FROM smj_self_eq_cd x JOIN smj_self_eq_cd y ON x.a = y.a AND x.b = y.b WHERE x.a + x.b = x.c AND x.a = x.d AND x.d = x.c;

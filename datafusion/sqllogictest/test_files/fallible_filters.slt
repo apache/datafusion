@@ -1,0 +1,171 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Regression tests for https://github.com/apache/datafusion/issues/28673:
+# filters that guard a fallible expression must not be reordered or pushed
+# behind the fallible expression.
+
+statement ok
+CREATE TABLE t AS VALUES ('num', '50', 2), ('text', 'abc', 0);
+
+# Case 1: reorder_predicates must not move a fallible cast ahead of a regex guard.
+query I
+SELECT count(*) FROM t WHERE column2 ~ '^[0-9]+$' AND CAST(column2 AS INT) = 50;
+----
+1
+
+# Case 1 with division by zero guarded by a LIKE predicate.
+query I
+SELECT count(*) FROM t WHERE column1 LIKE 'nu%' AND 100 / column3 = 50;
+----
+1
+
+# Case 2: PushDownFilter must keep a fallible WHERE predicate above the join.
+query I
+SELECT count(*)
+FROM t
+JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = 50;
+----
+1
+
+# Case 2 with division by zero guarded by a join.
+query I
+SELECT count(*)
+FROM t
+JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+WHERE 100 / t.column3 = 50;
+----
+1
+
+# Case 2: fallible predicate on the join key must not be inferred onto the other side.
+statement ok
+CREATE TABLE t_valid AS VALUES ('50');
+
+statement ok
+CREATE TABLE t_mixed AS VALUES ('50'), ('abc');
+
+query I
+SELECT count(*)
+FROM t_valid
+JOIN t_mixed ON t_valid.column1 = t_mixed.column1
+WHERE CAST(t_valid.column1 AS INT) = 50;
+----
+1
+
+# Case 2: fallible OR sub-clause must not be extracted and pushed below a join.
+query I
+SELECT count(*)
+FROM t
+JOIN (VALUES ('num', 1)) k(kind, flag) ON t.column1 = k.kind
+WHERE (CAST(t.column2 AS INT) = 50 AND k.flag = 1)
+   OR (CAST(t.column2 AS INT) = 60 AND k.flag = 2);
+----
+1
+
+# Case 2: infallible UDF and lossless widening cast still push down below joins.
+query TT
+EXPLAIN SELECT count(*)
+FROM t
+JOIN (VALUES ('num')) k(kind) ON t.column1 = k.kind
+WHERE lower(t.column1) = 'num' AND CAST(t.column3 AS BIGINT) = 2;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: t.column1 = k.kind
+05)--------Projection: t.column1
+06)----------Filter: t.column3 = Int64(2) AND lower(t.column1) = Utf8("num")
+07)------------TableScan: t projection=[column1, column3]
+08)--------SubqueryAlias: k
+09)----------Projection: column1 AS kind
+10)------------Filter: lower(column1) = Utf8("num")
+11)--------------Values: (Utf8("num"))
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(kind@0, column1@0)], projection=[]
+06)----------ProjectionExec: expr=[column1@0 as kind]
+07)------------FilterExec: lower(column1@0) = num
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)------------FilterExec: column3@1 = 2 AND lower(column1@0) = num, projection=[column1@0]
+11)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Case 3: Parquet row filter reordering must keep fallible conjuncts after guards.
+query I
+COPY (
+  SELECT CASE WHEN i % 100 = 0 THEN 'num' ELSE 'text-' || md5(CAST(i AS VARCHAR)) END AS kind,
+         CASE WHEN i % 100 = 0 THEN '50' ELSE 'abc' END AS s,
+         CASE WHEN i % 100 = 0 THEN 2 ELSE 0 END AS denom,
+         CASE WHEN i % 100 = 0 THEN 10 ELSE 2147483647 END AS big
+  FROM generate_series(1, 10000) g(i)
+) TO 'test_files/scratch/fallible_filters/t.parquet' STORED AS PARQUET;
+----
+10000
+
+statement ok
+CREATE EXTERNAL TABLE t_parquet STORED AS PARQUET
+LOCATION 'test_files/scratch/fallible_filters/t.parquet';
+
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+statement ok
+SET datafusion.execution.parquet.reorder_filters = true;
+
+# Cast guarded by larger column `kind`.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND CAST(s AS INT) = 50;
+----
+100
+
+# Division by zero guarded by larger column `kind`.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND 100 / denom = 50;
+----
+100
+
+# Integer overflow guarded by larger column `kind`.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND big + 1 = 11;
+----
+100
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+RESET datafusion.execution.parquet.reorder_filters;
+
+statement ok
+DROP TABLE t_parquet;
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE t_valid;
+
+statement ok
+DROP TABLE t_mixed;

@@ -19,6 +19,7 @@
 //! possible (e.g., consider both cost and selectivity, build a more complex
 //! cost model, add estimated evaluation cost for individual UDFs).
 
+use datafusion_common::ExprSchema;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 
@@ -26,7 +27,10 @@ use datafusion_expr::{BinaryExpr, Expr, Operator};
 ///
 /// Returns `(predicates, changed)`. When `changed` is `false` the input was
 /// already cheap-first and the caller can skip rebuilding the conjunction.
-pub(crate) fn reorder_predicates(predicates: Vec<Expr>) -> (Vec<Expr>, bool) {
+pub(crate) fn reorder_predicates(
+    predicates: Vec<Expr>,
+    schema: &dyn ExprSchema,
+) -> (Vec<Expr>, bool) {
     if predicates.len() <= 1 {
         return (predicates, false);
     }
@@ -38,7 +42,10 @@ pub(crate) fn reorder_predicates(predicates: Vec<Expr>) -> (Vec<Expr>, bool) {
         return (predicates, false);
     }
 
-    let classes: Vec<bool> = predicates.iter().map(is_cheap_predicate).collect();
+    let classes: Vec<bool> = predicates
+        .iter()
+        .map(|p| is_cheap_predicate(p) && !p.is_fallible(schema))
+        .collect();
 
     // A reorder is needed iff an expensive predicate precedes a cheap one
     let needs_reorder = classes.windows(2).any(|w| !w[0] && w[1]);
@@ -120,30 +127,48 @@ fn is_cheap_node(expr: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::DFSchema;
     use datafusion_expr::{col, lit};
+
+    fn test_schema() -> DFSchema {
+        DFSchema::try_from(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("kind", DataType::Utf8, true),
+            Field::new("denom", DataType::Int32, true),
+        ]))
+        .unwrap()
+    }
 
     #[test]
     fn like_predicate_moves_after_equality() {
+        let schema = test_schema();
         let cheap = col("a").eq(lit(1));
         let expensive = col("b").like(lit("%foo%"));
-        let (out, changed) = reorder_predicates(vec![expensive.clone(), cheap.clone()]);
+        let (out, changed) =
+            reorder_predicates(vec![expensive.clone(), cheap.clone()], &schema);
         assert_eq!(out, vec![cheap, expensive]);
         assert!(changed);
     }
 
     #[test]
     fn order_among_cheap_predicates_is_preserved() {
+        let schema = test_schema();
         let p1 = col("a").eq(lit(1));
         let p2 = col("b").eq(lit(2));
         let p3 = col("c").eq(lit(3));
         let input = vec![p1.clone(), p2.clone(), p3.clone()];
-        let (out, changed) = reorder_predicates(input.clone());
+        let (out, changed) = reorder_predicates(input.clone(), &schema);
         assert_eq!(out, input);
         assert!(!changed);
     }
 
     #[test]
     fn order_among_expensive_predicates_is_preserved() {
+        let schema = test_schema();
         let p1 = col("a").like(lit("%a%"));
         let p2 = Expr::BinaryExpr(BinaryExpr::new(
             Box::new(col("b")),
@@ -152,29 +177,73 @@ mod tests {
         ));
         let p3 = col("c").like(lit("%c%"));
         let input = vec![p1.clone(), p2.clone(), p3.clone()];
-        let (out, changed) = reorder_predicates(input.clone());
+        let (out, changed) = reorder_predicates(input.clone(), &schema);
         assert_eq!(out, input);
         assert!(!changed);
     }
 
     #[test]
     fn already_cheap_first_reports_no_change() {
+        let schema = test_schema();
         let cheap = col("a").eq(lit(1));
         let expensive = col("b").like(lit("%a%"));
         let input = vec![cheap.clone(), expensive.clone()];
-        let (out, changed) = reorder_predicates(input.clone());
+        let (out, changed) = reorder_predicates(input.clone(), &schema);
         assert_eq!(out, input);
         assert!(!changed);
     }
 
     #[test]
     fn nested_expensive_under_not_is_expensive() {
+        let schema = test_schema();
         // The top node is `Not`, which is on the cheap allow-list. The walk
         // must descend into the `Like` to flag this predicate as expensive.
         let cheap = col("a").eq(lit(1));
         let nested = Expr::Not(Box::new(col("b").like(lit("%foo%"))));
-        let (out, changed) = reorder_predicates(vec![nested.clone(), cheap.clone()]);
+        let (out, changed) =
+            reorder_predicates(vec![nested.clone(), cheap.clone()], &schema);
         assert_eq!(out, vec![cheap, nested]);
+        assert!(changed);
+    }
+
+    #[test]
+    fn fallible_predicate_does_not_move_ahead_of_expensive_guard() {
+        let schema = test_schema();
+        let guard = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(col("s")),
+            Operator::RegexMatch,
+            Box::new(lit("^[0-9]+$")),
+        ));
+        let cast_pred = datafusion_expr::cast(col("s"), DataType::Int32).eq(lit(50));
+        let input = vec![guard.clone(), cast_pred.clone()];
+        let (out, changed) = reorder_predicates(input.clone(), &schema);
+        assert_eq!(out, input);
+        assert!(!changed);
+    }
+
+    #[test]
+    fn lossless_widening_cast_still_moves_ahead_of_expensive_guard() {
+        let schema = test_schema();
+        let expensive = col("b").like(lit("%foo%"));
+        let widening_cast =
+            datafusion_expr::cast(col("a"), DataType::Int64).eq(lit(50_i64));
+        let (out, changed) =
+            reorder_predicates(vec![expensive.clone(), widening_cast.clone()], &schema);
+        assert_eq!(out, vec![widening_cast, expensive]);
+        assert!(changed);
+    }
+
+    #[test]
+    fn cheap_infallible_moves_ahead_of_guard_and_fallible() {
+        let schema = test_schema();
+        let guard = col("s").like(lit("%5%"));
+        let cheap = col("kind").eq(lit("num"));
+        let fallible = (lit(100) / col("denom")).eq(lit(50));
+        let (out, changed) = reorder_predicates(
+            vec![guard.clone(), cheap.clone(), fallible.clone()],
+            &schema,
+        );
+        assert_eq!(out, vec![cheap, guard, fallible]);
         assert!(changed);
     }
 }

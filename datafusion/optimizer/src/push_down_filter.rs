@@ -329,6 +329,7 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
 fn extract_or_clauses_for_join<'a>(
     filters: &'a [Expr],
     schema_cols: &'a HashSet<ColumnReference>,
+    schema: &'a DFSchema,
 ) -> impl Iterator<Item = Expr> + 'a {
     // new formed OR clauses and their column references
     filters.iter().filter_map(move |expr| {
@@ -338,8 +339,8 @@ fn extract_or_clauses_for_join<'a>(
             right,
         }) = expr
         {
-            let left_expr = extract_or_clause(left.as_ref(), schema_cols);
-            let right_expr = extract_or_clause(right.as_ref(), schema_cols);
+            let left_expr = extract_or_clause(left.as_ref(), schema_cols, schema);
+            let right_expr = extract_or_clause(right.as_ref(), schema_cols, schema);
 
             // If nothing can be extracted from any sub clauses, do nothing for this OR clause.
             if let (Some(left_expr), Some(right_expr)) = (left_expr, right_expr) {
@@ -364,6 +365,7 @@ fn extract_or_clauses_for_join<'a>(
 fn extract_or_clause(
     expr: &Expr,
     schema_columns: &HashSet<ColumnReference>,
+    schema: &DFSchema,
 ) -> Option<Expr> {
     let mut predicate = None;
 
@@ -373,8 +375,8 @@ fn extract_or_clause(
             op: Operator::Or,
             right: r_expr,
         }) => {
-            let l_expr = extract_or_clause(l_expr, schema_columns);
-            let r_expr = extract_or_clause(r_expr, schema_columns);
+            let l_expr = extract_or_clause(l_expr, schema_columns, schema);
+            let r_expr = extract_or_clause(r_expr, schema_columns, schema);
 
             if let (Some(l_expr), Some(r_expr)) = (l_expr, r_expr) {
                 predicate = Some(or(l_expr, r_expr));
@@ -385,8 +387,8 @@ fn extract_or_clause(
             op: Operator::And,
             right: r_expr,
         }) => {
-            let l_expr = extract_or_clause(l_expr, schema_columns);
-            let r_expr = extract_or_clause(r_expr, schema_columns);
+            let l_expr = extract_or_clause(l_expr, schema_columns, schema);
+            let r_expr = extract_or_clause(r_expr, schema_columns, schema);
 
             match (l_expr, r_expr) {
                 (Some(l_expr), Some(r_expr)) => {
@@ -404,7 +406,7 @@ fn extract_or_clause(
             }
         }
         _ => {
-            if has_all_column_refs(expr, schema_columns) {
+            if !expr.is_fallible(schema) && has_all_column_refs(expr, schema_columns) {
                 predicate = Some(expr.clone());
             }
         }
@@ -459,9 +461,17 @@ fn push_down_all_join(
     let mut checker = ColumnChecker::new(left_schema, right_schema);
     for predicate in predicates {
         if left_preserved && checker.is_left_only(&predicate) {
-            left_push.push(predicate);
+            if predicate.is_fallible(left_schema.as_ref()) {
+                keep_predicates.push(predicate);
+            } else {
+                left_push.push(predicate);
+            }
         } else if right_preserved && checker.is_right_only(&predicate) {
-            right_push.push(predicate);
+            if predicate.is_fallible(right_schema.as_ref()) {
+                keep_predicates.push(predicate);
+            } else {
+                right_push.push(predicate);
+            }
         } else if is_inner_join && can_evaluate_as_join_condition(&predicate)? {
             // Here we do not differ it is eq or non-eq predicate, ExtractEquijoinPredicate will extract the eq predicate
             // and convert to the join on condition
@@ -482,9 +492,15 @@ fn push_down_all_join(
 
     let mut on_filter_join_conditions = vec![];
     for on in on_filter {
-        if on_left_preserved && checker.is_left_only(&on) {
+        if on_left_preserved
+            && checker.is_left_only(&on)
+            && !on.is_fallible(left_schema.as_ref())
+        {
             left_push.push(on)
-        } else if on_right_preserved && checker.is_right_only(&on) {
+        } else if on_right_preserved
+            && checker.is_right_only(&on)
+            && !on.is_fallible(right_schema.as_ref())
+        {
             right_push.push(on)
         } else {
             on_filter_join_conditions.push(on)
@@ -497,20 +513,24 @@ fn push_down_all_join(
         left_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &left_schema_columns,
+            left_schema.as_ref(),
         ));
         left_push.extend(extract_or_clauses_for_join(
             &join_conditions,
             &left_schema_columns,
+            left_schema.as_ref(),
         ));
     }
     if right_preserved {
         right_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &right_schema_columns,
+            right_schema.as_ref(),
         ));
         right_push.extend(extract_or_clauses_for_join(
             &join_conditions,
             &right_schema_columns,
+            right_schema.as_ref(),
         ));
     }
 
@@ -520,19 +540,21 @@ fn push_down_all_join(
         left_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             &left_schema_columns,
+            left_schema.as_ref(),
         ));
     }
     if on_right_preserved {
         right_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             &right_schema_columns,
+            right_schema.as_ref(),
         ));
     }
 
-    // Add any new join conditions as the non join predicates
+    // Add any new join conditions after existing ON filters so ON guards run first.
     let join_conditions_empty = join_conditions.is_empty();
-    join_conditions.extend(on_filter_join_conditions);
-    join.filter = conjunction(join_conditions);
+    on_filter_join_conditions.extend(join_conditions);
+    join.filter = conjunction(on_filter_join_conditions);
 
     if join_conditions_empty && left_push.is_empty() && right_push.is_empty() {
         // wrap the join on the filter whose predicates must be kept, if any
@@ -638,6 +660,8 @@ fn infer_join_predicates(
     infer_join_predicates_from_predicates(
         &join_col_keys,
         predicates,
+        join.left.schema().as_ref(),
+        join.right.schema().as_ref(),
         &mut inferred_predicates,
     )?;
 
@@ -645,6 +669,8 @@ fn infer_join_predicates(
         &join_col_keys,
         join_type,
         on_filters,
+        join.left.schema().as_ref(),
+        join.right.schema().as_ref(),
         &mut inferred_predicates,
     )?;
 
@@ -704,11 +730,15 @@ impl InferredPredicates {
 fn infer_join_predicates_from_predicates(
     join_col_keys: &[(&Column, &Column)],
     predicates: &[Expr],
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     infer_join_predicates_impl::<true, true>(
         join_col_keys,
         predicates,
+        left_schema,
+        right_schema,
         inferred_predicates,
     )
 }
@@ -728,6 +758,8 @@ fn infer_join_predicates_from_on_filters(
     join_col_keys: &[(&Column, &Column)],
     join_type: JoinType,
     on_filters: &[Expr],
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     match join_type {
@@ -735,12 +767,16 @@ fn infer_join_predicates_from_on_filters(
         JoinType::Inner => infer_join_predicates_impl::<true, true>(
             join_col_keys,
             on_filters,
+            left_schema,
+            right_schema,
             inferred_predicates,
         ),
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftMark => {
             infer_join_predicates_impl::<true, false>(
                 join_col_keys,
                 on_filters,
+                left_schema,
+                right_schema,
                 inferred_predicates,
             )
         }
@@ -748,6 +784,8 @@ fn infer_join_predicates_from_on_filters(
             infer_join_predicates_impl::<false, true>(
                 join_col_keys,
                 on_filters,
+                left_schema,
+                right_schema,
                 inferred_predicates,
             )
         }
@@ -775,10 +813,15 @@ fn infer_join_predicates_impl<
 >(
     join_col_keys: &[(&Column, &Column)],
     input_predicates: &[Expr],
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     let mut join_cols_to_replace = HashMap::new();
     for predicate in input_predicates {
+        if predicate.is_fallible(left_schema) && predicate.is_fallible(right_schema) {
+            continue;
+        }
         join_cols_to_replace.clear();
 
         for &col in &predicate.column_refs() {
@@ -881,7 +924,8 @@ impl OptimizerRule for PushDownFilter {
         // Place cheap predicates before expensive ones, so the `AND`
         // evaluator's right-side short-circuit can skip evaluating expensive
         // predicates on rows that have already been filtered out.
-        let (new_predicates, reorder_changed) = reorder_predicates(new_predicates);
+        let (new_predicates, reorder_changed) =
+            reorder_predicates(new_predicates, filter.input.schema().as_ref());
 
         // An OR branch can change without changing the number of conjuncts.
         // Ignore permutations from grouping comparisons by column: the cost
@@ -1293,6 +1337,9 @@ impl OptimizerRule for PushDownFilter {
                     .collect::<HashMap<_, _>>();
                 let mut right_predicates = Vec::new();
                 for predicate in &push_predicates {
+                    if predicate.is_fallible(join.left.schema().as_ref()) {
+                        continue;
+                    }
                     let columns = predicate.column_refs();
                     if !columns.is_empty()
                         && columns
