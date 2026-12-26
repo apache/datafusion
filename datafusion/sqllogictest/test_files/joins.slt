@@ -7150,6 +7150,25 @@ FROM (SELECT v, 1 AS c FROM key_distinct_fact) f CROSS JOIN key_distinct_empty e
 ----
 0 NULL
 
+# A constant column has an exact sum, which a join changes by dropping rows (10 of
+# 100 remain) or repeating them (each of the 10 rows matches 2)
+query I
+SELECT sum(f.c) FROM (SELECT v, 1 AS c FROM key_distinct_fact) f JOIN key_distinct_dim d ON f.v = d.id;
+----
+10
+
+query I
+SELECT sum(a.c) FROM (SELECT id % 5 AS g, 1 AS c FROM key_distinct_dim) a
+JOIN (SELECT id % 5 AS g FROM key_distinct_dim) b ON a.g = b.g;
+----
+20
+
+query I
+SELECT sum(a.c) FROM (SELECT id % 5 AS g, 1 AS c FROM key_distinct_dim) a
+LEFT JOIN (SELECT id % 5 AS g FROM key_distinct_dim) b ON a.g = b.g;
+----
+20
+
 # An outer join keeps every key of its preserved side, but a LIMIT above it can
 # drop some. The join is estimated at 100 rows, which fits the LIMIT, but returns
 # 9802: each of the first 99 ids matches 99 rows, so 500 rows hold 6 ids.
@@ -7197,6 +7216,12 @@ SELECT count(DISTINCT id), count(DISTINCT u) FROM (
 );
 ----
 6 6
+
+query I
+SELECT sum(a.c) FROM (SELECT id % 5 AS g, 1 AS c FROM key_distinct_dim) a
+JOIN (SELECT id % 5 AS g FROM key_distinct_dim) b ON a.g = b.g;
+----
+20
 
 statement ok
 reset datafusion.optimizer.prefer_hash_join;
