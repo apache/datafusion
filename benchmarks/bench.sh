@@ -165,6 +165,7 @@ smj:                    Benchmark for simple sort merge joins, testing various j
 dict:                   Benchmark for dictionary-encoded group-by scenarios
 array_agg_distinct:     1000K-group, two-row-per-group array_agg(DISTINCT) benchmark
 grouped_count_distinct: Grouped count(DISTINCT) by key type, group count and distinct cardinality
+int_group_keys:         GROUP BY two to four integer and date columns, from 10K to 16.8M groups
 compile_profile:        Compile and execute TPC-H across selected Cargo profiles, reporting timing and binary size
 
 
@@ -285,6 +286,9 @@ main() {
                     ;;
                 grouped_count_distinct)
                     echo "grouped_count_distinct: no external data to generate"
+                    ;;
+                int_group_keys)
+                    echo "int_group_keys: no external data to generate"
                     ;;
                 asof_join)
                     data_asof_join
@@ -689,6 +693,9 @@ main() {
                     ;;
                 grouped_count_distinct)
                     run_grouped_count_distinct
+                    ;;
+                int_group_keys)
+                    run_int_group_keys
                     ;;
                 compile_profile)
                     run_compile_profile "${PROFILE_ARGS[@]}"
@@ -1710,6 +1717,13 @@ run_grouped_count_distinct() {
     echo "Running grouped_count_distinct benchmark..."
     run_benchmark_runner grouped_count_distinct grouped_count_distinct \
       --rows "${GROUPED_DISTINCT_ROWS:-4000000}"
+}
+
+# Runs GROUP BY over two to four integer and date columns of inline data.
+run_int_group_keys() {
+    echo "Running int_group_keys benchmark..."
+    run_benchmark_runner int_group_keys int_group_keys \
+      --rows "${INT_GROUP_KEYS_ROWS:-50000000}"
 }
 
 # Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.

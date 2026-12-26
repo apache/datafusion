@@ -1,0 +1,13 @@
+description = "GROUP BY two to four integer and date columns: 10K to 16.8M groups, a nullable key, keys too wide to share one 64-bit word, keys that grow through the input, and keys that outgrow one 64-bit word halfway"
+
+query_pattern = "q{QUERY_ID_PADDED}.benchmark"
+
+[[options]]
+name = "rows"
+env = "INT_GROUP_KEYS_ROWS"
+default = "50000000"
+help = "Input rows, generated in memory outside the timed queries. Any count that 1000003 does not divide: the keys come from multiplying the row number by 1000003 modulo the row count, a permutation only then."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- int_group_keys --iterations 5"
+description = "Run every query at the default 50M rows."

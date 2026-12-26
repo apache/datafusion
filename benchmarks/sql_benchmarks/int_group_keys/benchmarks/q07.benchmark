@@ -1,0 +1,12 @@
+name Q07
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- Two INT keys, one with 10% NULLs: about 901K groups.
+SELECT a1k_nulls, b1k, count(*), sum(v) FROM int_group_keys GROUP BY a1k_nulls, b1k;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql
