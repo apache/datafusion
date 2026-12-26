@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::regex::{compile_and_cache_regex, compile_regex, start_to_byte_offset};
+use crate::regex::{
+    compile_and_cache_regex, compile_regex, matches_at, start_to_byte_offset,
+};
 use arrow::array::{Array, ArrayRef, AsArray, Datum, Int64Array, StringArrayType};
 use arrow::datatypes::{DataType, Int64Type};
 use arrow::datatypes::{
@@ -545,7 +547,14 @@ fn count_matches(
     let Some(byte_offset) = start_to_byte_offset(value, start) else {
         return Ok(Some(0));
     };
-    let count = pattern.find_iter(&value[byte_offset..]).count();
+    // Keep the `find_iter` counting fast path when the search starts at
+    // the beginning of the string: it holds one regex cache guard for the
+    // whole iteration and can count without building each match.
+    let count = if byte_offset == 0 {
+        pattern.find_iter(value).count()
+    } else {
+        matches_at(pattern, value, byte_offset).count()
+    };
     Ok(Some(count as i64))
 }
 

@@ -117,7 +117,7 @@ NULL
 3
 4
 1
-2
+0
 
 
 statement ok
@@ -142,7 +142,7 @@ NULL
 3
 4
 1
-2
+0
 
 query I
 SELECT regexp_instr(
@@ -162,7 +162,7 @@ NULL
 3
 4
 1
-2
+0
 
 query I
 SELECT regexp_instr(NULL, NULL);
@@ -289,3 +289,38 @@ DROP TABLE empty_table;
 
 statement ok
 DROP TABLE t_alternating_pattern;
+
+# Anchors and word boundaries are evaluated against the whole string, not
+# against the substring starting at the start position. Starting the search
+# at position 2 does not make position 2 the start of the string.
+query I
+SELECT regexp_instr('abc', '^b', 2);
+----
+0
+
+query I
+SELECT regexp_instr('abc', '^a', 1);
+----
+1
+
+query I
+SELECT regexp_instr('eschew', '\bchew\b', 3);
+----
+0
+
+query I
+SELECT regexp_instr('abc', '^(B)', 2, 1, 'i', 1);
+----
+0
+
+# A match may still start exactly at the start position, and empty matches
+# at and after the start position are still found.
+query I
+SELECT regexp_instr('aaa', 'aa', 2);
+----
+2
+
+query I
+SELECT regexp_instr('ab', '', 2, 2);
+----
+3
