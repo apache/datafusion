@@ -2198,6 +2198,84 @@ impl Expr {
             .expect("exists closure is infallible")
     }
 
+    /// Returns true if this expression node itself can fail at runtime on
+    /// valid-typed inputs (for example, a narrowing cast, arithmetic overflow,
+    /// division by zero, or a fallible function call).
+    ///
+    /// Unlike [`Self::is_fallible`], this method checks only the node itself
+    /// and not its children.
+    pub fn is_fallible_node(&self, schema: &dyn ExprSchema) -> bool {
+        match self {
+            Expr::Column(_)
+            | Expr::Literal(_, _)
+            | Expr::ScalarVariable(_, _)
+            | Expr::Placeholder(_)
+            | Expr::OuterReferenceColumn(_, _)
+            | Expr::LambdaVariable(_)
+            | Expr::Alias(_)
+            | Expr::Not(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::Between(_)
+            | Expr::InList(_)
+            | Expr::TryCast(_)
+            | Expr::Like(_)
+            | Expr::Case(_) => false,
+            Expr::BinaryExpr(BinaryExpr { op, .. }) => op.is_fallible(),
+            Expr::Cast(cast) => !cast.expr.get_type(schema).is_ok_and(|from| {
+                datafusion_expr_common::casts::is_infallible_cast(
+                    &from,
+                    cast.field.data_type(),
+                )
+            }),
+            Expr::ScalarFunction(ScalarFunction { func, args }) => {
+                let Ok(arg_fields) = args
+                    .iter()
+                    .map(|e| e.to_field(schema).map(|(_, f)| f))
+                    .collect::<Result<Vec<_>>>()
+                else {
+                    return true;
+                };
+                let scalar_arguments = args
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Literal(scalar, _) => Some(scalar),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                func.is_fallible(crate::ReturnFieldArgs {
+                    arg_fields: &arg_fields,
+                    scalar_arguments: &scalar_arguments,
+                })
+            }
+            Expr::Negative(_)
+            | Expr::SimilarTo(_)
+            | Expr::HigherOrderFunction(_)
+            | Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::SetComparison(_)
+            | Expr::GroupingSet(_)
+            | Expr::Unnest(_)
+            | Expr::Lambda(_) => true,
+        }
+    }
+
+    /// Returns true if evaluating this expression or any of its subexpressions
+    /// can fail at runtime on valid-typed inputs.
+    pub fn is_fallible(&self, schema: &dyn ExprSchema) -> bool {
+        self.exists(|expr| Ok(expr.is_fallible_node(schema)))
+            .expect("exists closure is infallible")
+    }
+
     /// Recursively find all [`Expr::Placeholder`] expressions, and
     /// to infer their [`DataType`] from the context of their use.
     ///

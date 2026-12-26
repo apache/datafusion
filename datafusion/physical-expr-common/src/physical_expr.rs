@@ -457,6 +457,21 @@ pub trait PhysicalExpr: Any + Send + Sync + Display + Debug + DynEq + DynHash {
         false
     }
 
+    /// Returns true if this expression node itself can fail at runtime on
+    /// valid-typed inputs (for example, a narrowing cast, arithmetic overflow,
+    /// division by zero, or a fallible function call).
+    ///
+    /// Unlike [`is_fallible`], this method checks only the node itself and not
+    /// its children.
+    ///
+    /// The default is `true`, which prevents optimizers from moving an
+    /// expression ahead of a filter that may guard against invalid rows.
+    /// Expressions that never fail on valid-typed inputs should override this
+    /// method to return `false`.
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        true
+    }
+
     /// Returns true if this expression may skip evaluating some of its children
     /// for some rows, so that an error in a skipped child (such as a failed cast
     /// or a division by zero) is not raised.
@@ -1064,6 +1079,28 @@ pub fn is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
     })
     .expect("infallible closure should not fail");
     is_volatile
+}
+
+/// Returns true if evaluating `expr` or any of its subexpressions can fail at
+/// runtime on valid-typed inputs.
+///
+/// For example, `CAST(s AS INT) = 50` returns `true` because the cast can fail
+/// on non-numeric strings, while `a = 1` returns `false`.
+pub fn is_fallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    if expr.is_fallible_node(schema) {
+        return true;
+    }
+    let mut fallible = false;
+    expr.apply(|e| {
+        if e.is_fallible_node(schema) {
+            fallible = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })
+    .expect("infallible closure should not fail");
+    fallible
 }
 
 #[cfg(test)]

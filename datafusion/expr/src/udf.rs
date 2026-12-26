@@ -292,6 +292,14 @@ impl ScalarUDF {
         self.inner.short_circuits()
     }
 
+    /// Returns true if evaluating this function on valid-typed inputs can fail
+    /// at runtime.
+    ///
+    /// See [`ScalarUDFImpl::is_fallible`] for more information.
+    pub fn is_fallible(&self, args: ReturnFieldArgs) -> bool {
+        self.inner.is_fallible(args)
+    }
+
     /// Computes the output interval for a [`ScalarUDF`], given the input
     /// intervals.
     ///
@@ -862,6 +870,17 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         false
     }
 
+    /// Returns true if evaluating this function on valid-typed inputs can fail
+    /// at runtime (for example, parsing a malformed string or integer overflow).
+    ///
+    /// The default is `true`, which prevents optimizers from moving calls to
+    /// this function ahead of a filter that may guard against invalid rows.
+    /// Functions that never return an error for the given argument types and
+    /// constant arguments can override this method to return `false`.
+    fn is_fallible(&self, _args: ReturnFieldArgs) -> bool {
+        true
+    }
+
     /// Determines which of the arguments passed to this function are evaluated eagerly
     /// and which may be evaluated lazily.
     ///
@@ -1218,6 +1237,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn short_circuits(&self) -> bool {
         self.inner.short_circuits()
+    }
+
+    fn is_fallible(&self, args: ReturnFieldArgs) -> bool {
+        self.inner.is_fallible(args)
     }
 
     fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {

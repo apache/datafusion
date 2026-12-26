@@ -987,6 +987,10 @@ impl PhysicalExpr for BinaryExpr {
         matches!(self.op, Operator::And | Operator::Or)
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        self.op.is_fallible()
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,

@@ -54,6 +54,43 @@ impl CastPredicatePreimage {
     }
 }
 
+/// Returns true if casting any value of `from` to `to` cannot fail at runtime.
+///
+/// This covers identity casts, `Null` to any type, lossless integer and
+/// floating-point widenings, integer-to-float conversions, string/binary
+/// widenings, and unwrapping `Dictionary` values into an infallible target.
+pub fn is_infallible_cast(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (Null, _) => true,
+        (Dictionary(_, value_type), target) => is_infallible_cast(value_type, target),
+        (Int8, Int16 | Int32 | Int64)
+        | (Int16, Int32 | Int64)
+        | (Int32, Int64)
+        | (UInt8, UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64)
+        | (UInt16, UInt32 | UInt64 | Int32 | Int64)
+        | (UInt32, UInt64 | Int64)
+        | (
+            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
+            Float32 | Float64,
+        )
+        | (Float16, Float32 | Float64)
+        | (Float32, Float64)
+        | (Int32, Date32)
+        | (Date32, Int32)
+        | (Int64, Date64)
+        | (Date64, Int64)
+        | (Utf8, LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView)
+        | (LargeUtf8, LargeBinary | BinaryView)
+        | (Utf8View, LargeBinary | BinaryView)
+        | (Binary, LargeBinary | BinaryView) => true,
+        _ => false,
+    }
+}
+
 /// Convert a literal [`ScalarValue`] to `target_type`, preserving the exact value.
 ///
 /// Returns `None` if the value cannot be represented in `target_type`

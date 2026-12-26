@@ -166,6 +166,10 @@ impl PhysicalExpr for HashExpr {
         Ok(false)
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let num_rows = batch.num_rows();
 
@@ -614,6 +618,10 @@ impl PhysicalExpr for HashTableLookupExpr {
 
     fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
         Ok(false)
+    }
+
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {

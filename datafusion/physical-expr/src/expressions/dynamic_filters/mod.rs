@@ -622,6 +622,10 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
         self.inner.read().generation
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn expression_id(&self) -> Option<u64> {
         Some(self.inner.read().expression_id)
     }

@@ -610,6 +610,12 @@ impl PhysicalExpr for CastExpr {
         Ok(self.cast_type().clone())
     }
 
+    fn is_fallible_node(&self, schema: &Schema) -> bool {
+        !self.expr.data_type(schema).is_ok_and(|from| {
+            datafusion_expr_common::casts::is_infallible_cast(&from, self.cast_type())
+        })
+    }
+
     fn nullable(&self, input_schema: &Schema) -> Result<bool> {
         // A cast is nullable if **either** the child is nullable or the
         // target field allows nulls.  This conservative rule prevents
