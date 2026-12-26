@@ -29,6 +29,7 @@ use crate::unparser::{
     utils::filter_depends_on_input_alias,
 };
 use crate::utils::UNNEST_PLACEHOLDER;
+use arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
     assert_or_internal_err, internal_datafusion_err, internal_err, not_impl_err,
@@ -39,7 +40,7 @@ use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX}
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
     LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias, lit,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -457,6 +458,9 @@ impl Unparser<'_> {
             LogicalPlan::Limit(_) => Some("derived_limit"),
             LogicalPlan::Sort(_) => Some("derived_sort"),
             LogicalPlan::Distinct(_) => Some("derived_distinct"),
+            LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row => {
+                Some("derived_empty")
+            }
             LogicalPlan::Filter(filter) => {
                 Self::derived_input_alias(filter.input.as_ref())
             }
@@ -515,6 +519,17 @@ impl Unparser<'_> {
             LogicalPlan::Filter(filter) if filter_depends_on_input_alias(filter) => {
                 Some(DerivedInputScope {
                     alias: "derived_projection",
+                    schema: filter.input.schema().as_ref(),
+                })
+            }
+            LogicalPlan::Filter(filter)
+                if matches!(
+                    filter.input.as_ref(),
+                    LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row
+                ) =>
+            {
+                Some(DerivedInputScope {
+                    alias: "derived_empty",
                     schema: filter.input.schema().as_ref(),
                 })
             }
@@ -1859,10 +1874,69 @@ impl Unparser<'_> {
 
                 Ok(())
             }
-            LogicalPlan::EmptyRelation(_) => {
+            LogicalPlan::EmptyRelation(empty) => {
                 // An EmptyRelation could be behind an UNNEST node. If the dialect supports UNNEST as a table factor,
                 // a TableRelationBuilder will be created for the UNNEST node first.
-                if !relation.has_relation() {
+                if relation.has_relation() {
+                    if !empty.produce_one_row {
+                        return not_impl_err!(
+                            "Unsupported EmptyRelation with produce_one_row=false under an existing relation"
+                        );
+                    }
+                    return Ok(());
+                }
+                if empty.produce_one_row {
+                    relation.empty();
+                } else if select.already_projected() || select.has_selection() {
+                    return self.derive_with_dialect_alias(
+                        "derived_empty",
+                        plan,
+                        relation,
+                        false,
+                        vec![],
+                    );
+                } else if empty.schema.fields().is_empty() {
+                    if self.dialect.supports_empty_select_list() {
+                        select.projection(vec![]);
+                        select.selection(Some(self.expr_to_sql(&lit(false))?));
+                        relation.empty();
+                    } else {
+                        return not_impl_err!(
+                            "Unsupported EmptyRelation with empty schema and produce_one_row=false"
+                        );
+                    }
+                } else {
+                    let mut seen = HashSet::with_capacity(empty.schema.fields().len());
+                    let items = empty
+                        .schema
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            if !seen.insert(field.name().as_str()) {
+                                return not_impl_err!(
+                                    "Unsupported EmptyRelation with duplicate column names and produce_one_row=false"
+                                );
+                            }
+                            let expr = if *field.data_type() == DataType::Null {
+                                ast::Expr::Value(ast::Value::Null.into())
+                            } else {
+                                ast::Expr::Cast {
+                                    kind: ast::CastKind::Cast,
+                                    expr: Box::new(ast::Expr::Value(
+                                        ast::Value::Null.into(),
+                                    )),
+                                    data_type: self.arrow_dtype_to_ast_dtype(field)?,
+                                    format: None,
+                                }
+                            };
+                            Ok(ast::SelectItem::ExprWithAlias {
+                                expr,
+                                alias: self.column_alias_to_sql(field.name())?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    select.projection(items);
+                    select.selection(Some(self.expr_to_sql(&lit(false))?));
                     relation.empty();
                 }
                 Ok(())
