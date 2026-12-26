@@ -360,7 +360,20 @@ fn fold(arms: &[&SubqueryAlias], terms: &[&Expr]) -> Result<Option<LogicalPlan>>
     let mut outputs = Vec::new();
     for (a, (arm, value)) in arms.iter().zip(values).enumerate() {
         for (i, &idx) in mapping.iter().enumerate() {
-            let expr = if i == slice {
+            // Every surviving slice has a row. A filtered MAX of its
+            // constant key preserves the original nullable output field.
+            let keep_field = schema.field(i).is_nullable()
+                && (i == slice || constants.contains_key(&i));
+            let expr = if keep_field {
+                let name = format!("__group_slice_key_{a}_{i}");
+                aggs.push(
+                    max(cols[i].clone())
+                        .filter(cols[slice].clone().eq(value.clone()))
+                        .build()?
+                        .alias(&name),
+                );
+                crate::logical_expr::col(name)
+            } else if i == slice {
                 value.clone()
             } else if let Some(c) = constants.get(&i) {
                 c.clone()
@@ -509,7 +522,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("periods.parquet");
         let ctx = SessionContext::new();
-        ctx.sql(&format!("COPY (SELECT k,p,CAST(v AS DECIMAL(10,0)) AS v FROM (VALUES (1,1,4),(1,1,6),(1,2,NULL),(2,1,9),(NULL,1,3),(NULL,2,4)) t(k,p,v)) TO '{}' STORED AS PARQUET",file.display())).await?.collect().await?;
+        ctx.sql(&format!("COPY (SELECT k,p,CAST(v AS DECIMAL(10,0)) AS v FROM (VALUES (1,1,4),(1,1,6),(1,2,NULL),(2,1,9),(NULL,1,3),(NULL,2,4),(3,NULL,7)) t(k,p,v)) TO '{}' STORED AS PARQUET",file.display())).await?.collect().await?;
         ctx.register_parquet("t", file.to_str().unwrap(), ParquetReadOptions::default())
             .await?;
         let df=ctx.sql("WITH g AS (SELECT k,p,SUM(v) AS v FROM t GROUP BY k,p) SELECT a.k,a.v AS v1,b.v AS v2 FROM g a,g b WHERE a.p=1 AND b.p=2 AND a.k=b.k").await?;
@@ -519,6 +532,26 @@ mod tests {
                 .display_indent()
                 .to_string()
                 .contains("__group_slice_")
+        );
+        let keys = ctx
+            .sql(
+                "WITH g AS (SELECT k,p,SUM(v) AS v FROM t GROUP BY k,p)
+             SELECT a.p AS prior, b.p AS current, a.v, b.v AS next_value
+             FROM g a,g b WHERE a.p=1 AND b.p=2 AND a.k=b.k",
+            )
+            .await?;
+        let expected = keys.schema().as_arrow().fields().clone();
+        assert!(expected[0].is_nullable() && expected[1].is_nullable());
+        assert!(
+            keys.clone()
+                .into_optimized_plan()?
+                .display_indent()
+                .to_string()
+                .contains("__group_slice_key_")
+        );
+        assert_eq!(
+            &expected,
+            keys.create_physical_plan().await?.schema().fields()
         );
         assert_batches_eq!(
             [
