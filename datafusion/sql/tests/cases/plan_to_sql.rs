@@ -1781,7 +1781,90 @@ fn test_pretty_roundtrip() -> Result<()> {
         ),
         ("(true AND false) IS FALSE", "(true AND false) IS FALSE"),
         ("true AND (false IS FALSE)", "true AND false IS FALSE"),
+        // the same associative operator on both sides loses the parenthesis
+        ("id & (age & 8)", "id & age & 8"),
+        ("id || (age || 8)", "id || age || 8"),
     ];
+
+    // The check at the end of the loop below compares `Display`, which cannot tell
+    // `id * (age / 8)` from `id * age / 8`. These rows keep their grouping, so what the
+    // unparser writes must plan back to the same `Expr`.
+    let same_grouping = [
+        // a right operand keeps its parenthesis at equal precedence
+        ("id * (age / 8)", "id * (age / 8)"),
+        ("id * (age % 8)", "id * (age % 8)"),
+        ("id % (age * 8)", "id % (age * 8)"),
+        ("id << (age << 8)", "id << (age << 8)"),
+        ("id = (age < 8)", "id = (age < 8)"),
+        ("id + (age - 8)", "id + (age - 8)"),
+        // the parser does not put all the bitwise operators on one level
+        ("(id | age) & 8", "(id | age) & 8"),
+        ("id & (age | 8)", "id & (age | 8)"),
+        ("id | (age & 8)", "id | age & 8"),
+        ("(id ^ age) | 8", "id ^ age | 8"),
+        ("(id | age) ^ 8", "(id | age) ^ 8"),
+        ("(id ^ age) & 8", "(id ^ age) & 8"),
+        // and binds `||` more tightly than them
+        ("id & (age || 8)", "id & age || 8"),
+        ("(id & age) || 8", "(id & age) || 8"),
+        // `||` keeps its parenthesis next to an arithmetic operator, because the
+        // PostgreSQL dialect does not order them like the generic one
+        ("id || (age + 8)", "id || (age + 8)"),
+        ("(id || age) + 8", "(id || age) + 8"),
+        ("id + (age || 8)", "id + (age || 8)"),
+        ("(id || age) * 8", "(id || age) * 8"),
+        ("(id * age) || 8", "id * age || 8"),
+        // `BETWEEN` binds less tightly than `+`
+        ("(id BETWEEN 1 AND 2) + 3", "(id BETWEEN 1 AND 2) + 3"),
+        // an `IS`, `IN` or `NOT` operand must not end up applied to more than its own operand
+        ("id = (age IS NULL | 8)", "id = (age IS NULL | 8)"),
+        ("id = (age IN (1, 2) | 8)", "id = (age IN (1, 2) | 8)"),
+        (
+            "(id BETWEEN 1 AND NOT (age = 8)) = 3",
+            "(id BETWEEN 1 AND NOT (age = 8)) = 3",
+        ),
+        ("(id + NOT (age = 8)) = 3", "(id + NOT (age = 8)) = 3"),
+        ("id OR (age IS NULL | 8)", "id OR age IS NULL | 8"),
+        ("(id + NOT (age = 8)) AND 3", "id + NOT (age = 8) AND 3"),
+    ];
+    for (sql, pretty) in same_grouping {
+        let sql_expr = Parser::new(&GenericDialect {})
+            .try_with_sql(sql)?
+            .parse_expr()?;
+        let expr =
+            sql_to_rel.sql_to_expr(sql_expr, &df_schema, &mut PlannerContext::new())?;
+        let round_trip_sql = unparser.expr_to_sql(&expr)?.to_string();
+        assert_eq!(pretty, round_trip_sql);
+
+        let round_trip_expr = Parser::new(&GenericDialect {})
+            .try_with_sql(&round_trip_sql)?
+            .parse_expr()?;
+        let round_trip_expr = sql_to_rel.sql_to_expr(
+            round_trip_expr,
+            &df_schema,
+            &mut PlannerContext::new(),
+        )?;
+        assert_eq!(
+            expr, round_trip_expr,
+            "`{sql}` was written as `{round_trip_sql}`"
+        );
+    }
+
+    // an operator the precedence table does not know keeps the parenthesis around it
+    let colon = |left: Expr, right: Expr| {
+        Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+            Box::new(left),
+            datafusion_expr::Operator::Colon,
+            Box::new(right),
+        ))
+    };
+    for (expr, pretty) in [
+        (colon(col("a"), col("b") + col("c")), "(a : (b + c))"),
+        (colon(col("a") + col("b"), col("c")), "((a + b) : c)"),
+        (col("a") + colon(col("b"), col("c")), "a + (b : c)"),
+    ] {
+        assert_eq!(unparser.expr_to_sql(&expr)?.to_string(), pretty);
+    }
 
     for (sql, pretty) in sql_to_pretty_unparse.iter() {
         let sql_expr = Parser::new(&GenericDialect {})
