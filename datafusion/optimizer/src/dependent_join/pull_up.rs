@@ -13,7 +13,8 @@ use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
 use datafusion_expr::logical_plan::Join;
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{
-    Expr, Filter, LogicalPlan, Operator, Projection, SubqueryAlias, Unnest, binary_expr,
+    Expr, Filter, LogicalPlan, MaterializedCte, MaterializedCtePlan, Operator,
+    Projection, SubqueryAlias, Unnest, binary_expr,
 };
 
 /// The right input of a dependent join without the predicates that read
@@ -31,17 +32,19 @@ pub(super) struct PulledUp {
 /// from the conditions of its inner joins.
 ///
 /// Returns `None` if a binding is read anywhere else: by an operator other
-/// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest` or an inner
-/// join, by a projection, or below such an operator. Bindings read in subqueries of `plan` are not considered: the
+/// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest`, an inner
+/// join or the continuation of a materialized CTE, by a projection, or below
+/// such an operator. Bindings read in subqueries of `plan` are not considered: the
 /// caller declines a dependent join whose right input has such a subquery.
 ///
 /// The path from each removed conjunct to the top of `plan` passes only
-/// through filters, projections, aliases, unnests and inner joins. Filters,
-/// projections and aliases evaluate each row on its own, an unnest turns each
-/// row into rows of its own, and an inner join returns the same rows when a
-/// conjunct of its condition or of a filter of its input is evaluated above it
-/// instead. So a join with the removed conjuncts as condition matches the same
-/// rows as the dependent join.
+/// through filters, projections, aliases, unnests, inner joins and
+/// continuations of materialized CTEs. Filters, projections and aliases
+/// evaluate each row on its own, an unnest turns each row into rows of its
+/// own, an inner join returns the same rows when a conjunct of its condition
+/// or of a filter of its input is evaluated above it instead, and a
+/// materialized CTE returns the rows of its continuation. So a join with the
+/// removed conjuncts as condition matches the same rows as the dependent join.
 pub(super) fn pull_up(
     plan: LogicalPlan,
     bindings: &[Column],
@@ -62,6 +65,9 @@ pub(super) fn pull_up(
             pull_up_through_subquery_alias(alias, bindings)
         }
         LogicalPlan::Unnest(unnest) => pull_up_through_unnest(unnest, bindings),
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            pull_up_from_materialized_cte(cte, bindings)
+        }
         LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner && !join.null_aware =>
         {
@@ -237,6 +243,33 @@ fn pull_up_through_unnest(
     let unnest = Unnest::try_new(Arc::new(input), exec_columns, options)?;
     Ok(Some(PulledUp {
         plan: LogicalPlan::Unnest(unnest),
+        predicates,
+    }))
+}
+
+/// Pulls the predicates up out of the continuation of a materialized CTE, whose
+/// output is the output of the CTE. The body is computed once for all its
+/// scans, so it must not read a binding.
+fn pull_up_from_materialized_cte(
+    cte: MaterializedCte,
+    bindings: &[Column],
+) -> Result<Option<PulledUp>> {
+    if reads_binding(cte.body(), bindings)? {
+        return Ok(None);
+    }
+    let continuation = LogicalPlan::clone(cte.continuation());
+    let Some(PulledUp {
+        plan: continuation,
+        predicates,
+    }) = pull_up(continuation, bindings)?
+    else {
+        return Ok(None);
+    };
+    let cte = cte
+        .map_continuation(|_| Ok(Transformed::yes(continuation)))?
+        .data;
+    Ok(Some(PulledUp {
+        plan: cte.into(),
         predicates,
     }))
 }

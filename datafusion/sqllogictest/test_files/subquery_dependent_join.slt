@@ -1414,6 +1414,21 @@ SELECT k FROM mco WHERE NOT EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM 
 3
 NULL
 
+# The rule pulls the filter that reads the binding up out of the
+# continuation, so the plan has no domain.
+query TT
+EXPLAIN SELECT k FROM mco WHERE EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT 1 FROM r WHERE r.rk = mco.k + 1);
+----
+logical_plan
+01)LeftSemi Join: CAST(mco.k AS Int64) + Int64(1) = CAST(__dj_right_1.rk AS Int64)
+02)--TableScan: mco projection=[k]
+03)--SubqueryAlias: __dj_right_1
+04)----MaterializedCte: name=r
+05)------SubqueryAlias: r
+06)--------Projection: mci.k AS rk
+07)----------TableScan: mci projection=[k]
+08)------MaterializedCteScan: name=r
+
 query I
 SELECT k FROM mco WHERE v / 10 IN (WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM mci) SELECT rv FROM r WHERE r.rk = mco.k) ORDER BY k;
 ----
