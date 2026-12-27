@@ -1873,6 +1873,39 @@ DROP TABLE lo;
 statement ok
 DROP TABLE li;
 
+# A `LATERAL` subquery that reads only the outer columns of a nested
+# `LATERAL` is a derived table once the nested one is a dependent join.
+# Expected rows from DuckDB.
+statement ok
+CREATE TABLE nlo(s TEXT, id INT) AS VALUES ('a', 1), ('b', 2), ('c', NULL);
+
+statement ok
+CREATE TABLE nli(s TEXT, id INT) AS VALUES ('x', 1), ('y', 3), ('z', 1);
+
+query TITITI rowsort
+SELECT * FROM nlo, LATERAL (SELECT * FROM nlo, LATERAL (SELECT * FROM nli WHERE nlo.id = nli.id) AS i) AS j;
+----
+a 1 a 1 x 1
+a 1 a 1 z 1
+b 2 a 1 x 1
+b 2 a 1 z 1
+c NULL a 1 x 1
+c NULL a 1 z 1
+
+query TT rowsort
+SELECT o.s, j.s FROM nlo AS o LEFT JOIN LATERAL (SELECT nlo.id, i.s FROM nlo, LATERAL (SELECT * FROM nli WHERE nlo.id = nli.id) AS i) AS j ON o.id = j.id;
+----
+a x
+a z
+b NULL
+c NULL
+
+statement ok
+DROP TABLE nlo;
+
+statement ok
+DROP TABLE nli;
+
 # The cases in section 6 of lateral_join.slt, which fail there because the
 # existing rules don't decorrelate them. Expected rows from DuckDB.
 

@@ -428,6 +428,11 @@ fn create_for_aggregate(
 /// The join's condition becomes the dependent join's condition, which reads
 /// the columns of the right input under a fresh alias, see
 /// [`DependentJoin::condition`].
+///
+/// A subquery that reads no column of an enclosing query is a derived table,
+/// which the SQL planner doesn't wrap in a `Subquery`. One that read only the
+/// outer columns of a nested `LATERAL` has lost them once that `LATERAL` is a
+/// dependent join, and its `Subquery` is removed in the same way.
 fn create_for_lateral_join(
     join: Join,
     names: &Names,
@@ -447,10 +452,6 @@ fn create_for_lateral_join(
         },
         _ => return Ok(Transformed::no(LogicalPlan::Join(join))),
     };
-    if !is_correlated(&subquery)? {
-        return Ok(Transformed::no(LogicalPlan::Join(join)));
-    }
-
     let right = match alias {
         Some(alias) => LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::clone(&subquery.subquery),
@@ -458,6 +459,12 @@ fn create_for_lateral_join(
         )?),
         None => Arc::unwrap_or_clone(Arc::clone(&subquery.subquery)),
     };
+    if !is_correlated(&subquery)? {
+        return Ok(Transformed::yes(LogicalPlan::Join(Join {
+            right: Arc::new(right),
+            ..join
+        })));
+    }
     let Join {
         left,
         on,
