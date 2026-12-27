@@ -33,6 +33,7 @@ use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use indexmap::IndexMap;
+use itertools::{Itertools, process_results};
 
 /// Common trait for [window function] implementations
 ///
@@ -251,7 +252,7 @@ pub trait AggregateWindowExpr: WindowExpr {
         }
         let offset = span.start;
         let batch = batch.slice(offset, span.len());
-        let values = self.evaluate_args(&batch)?;
+        let values = &self.evaluate_args(&batch)?;
         let filter_mask_arr =
             evaluate_expressions_to_arrays(self.filter_expr(), &batch)?.pop();
         let filter_mask = filter_mask_arr
@@ -273,25 +274,33 @@ pub trait AggregateWindowExpr: WindowExpr {
                 partitions,
             )?
         };
-        let mut results = Vec::with_capacity(frames.len());
-        let mut frames = frames.into_iter();
-        for partition in partitions {
-            let start = partition.start - offset;
-            let mut accumulator = self.get_accumulator()?;
-            let mut last_range = start..start;
-            let n_frames = if is_constant { 1 } else { partition.len() };
-            for frame in frames.by_ref().take(n_frames) {
-                results.push(self.get_aggregate_result_inside_range(
-                    &last_range,
-                    &frame,
-                    &values,
-                    &mut accumulator,
-                    filter_mask,
-                )?);
-                last_range = frame;
-            }
-        }
-        let results = ScalarValue::iter_to_array(results)?;
+        let mut remaining = frames.as_slice();
+        let mut results = partitions
+            .iter()
+            .map(|partition| {
+                let start = partition.start - offset;
+                let n_frames = if is_constant { 1 } else { partition.len() };
+                let (partition_frames, rest) = remaining.split_at(n_frames);
+                remaining = rest;
+                let mut accumulator = self.get_accumulator()?;
+                let mut last_range = start..start;
+                Ok(partition_frames.iter().map(move |frame| {
+                    let result = self.get_aggregate_result_inside_range(
+                        &last_range,
+                        frame,
+                        values,
+                        &mut accumulator,
+                        filter_mask,
+                    );
+                    last_range = frame.clone();
+                    result
+                }))
+            })
+            .flatten_ok()
+            .map(Result::flatten);
+        let Some(results) = collect_results(&mut results)? else {
+            return Ok(None);
+        };
         if !is_constant || batch.num_rows() == partitions.len() {
             return Ok(Some(results));
         }
@@ -388,7 +397,7 @@ pub trait AggregateWindowExpr: WindowExpr {
         most_recent_row_order_bys: Option<&[ArrayRef]>,
         last_range: &mut Range<usize>,
         window_frame_ctx: &mut WindowFrameContext,
-        mut idx: usize,
+        idx: usize,
         not_end: bool,
     ) -> Result<ArrayRef> {
         let values = self.evaluate_args(record_batch)?;
@@ -426,20 +435,15 @@ pub trait AggregateWindowExpr: WindowExpr {
         }
         let order_bys = get_orderby_values(self.order_by_columns(record_batch)?);
 
-        // We iterate on each row to perform a running calculation.
         let length = values[0].len();
-        let mut row_wise_results: Vec<ScalarValue> =
-            Vec::with_capacity(length.saturating_sub(idx));
         let is_causal = self.get_window_frame().is_causal();
         // These ordering arrays do not change during this evaluation. Compare
         // their last/most-recent rows lazily once, since comparator setup can
         // scan entire dictionary arrays to compute logical nulls.
         let mut row_ahead = None;
-        while idx < length {
-            // Start search from the last_range. This squeezes searched range.
+        let mut evaluate_row = |idx| {
             let cur_range =
                 window_frame_ctx.calculate_range(&order_bys, last_range, length, idx)?;
-            // Exit if the range is non-causal and extends all the way:
             if cur_range.end == length
                 && !is_causal
                 && not_end
@@ -452,7 +456,7 @@ pub trait AggregateWindowExpr: WindowExpr {
                     &mut row_ahead,
                 )?
             {
-                break;
+                return Ok(None);
             }
             let value = self.get_aggregate_result_inside_range(
                 last_range,
@@ -461,20 +465,34 @@ pub trait AggregateWindowExpr: WindowExpr {
                 accumulator,
                 filter_mask,
             )?;
-            // Update last range
             *last_range = cur_range;
-            row_wise_results.push(value);
-            idx += 1;
-        }
-
-        if row_wise_results.is_empty() {
-            let field = self.field()?;
-            let out_type = field.data_type();
-            Ok(new_empty_array(out_type))
-        } else {
-            ScalarValue::iter_to_array(row_wise_results)
+            Ok(Some(value))
+        };
+        let mut results = (idx..length).map_while(|idx| evaluate_row(idx).transpose());
+        match collect_results(&mut results)? {
+            Some(results) => Ok(results),
+            None => Ok(new_empty_array(self.field()?.data_type())),
         }
     }
+}
+
+/// Streams results into an array, returning `None` if no rows are ready.
+/// Collecting a [`ScalarValue`] per row can consume considerably more
+/// memory than the resulting Arrow array.
+pub(crate) fn collect_results(
+    results: &mut dyn Iterator<Item = Result<ScalarValue>>,
+) -> Result<Option<ArrayRef>> {
+    process_results(results, |mut results| {
+        let Some(first) = results.next() else {
+            return Ok(None);
+        };
+        let Some(second) = results.next() else {
+            return first.to_array().map(Some);
+        };
+        let mut results = [first, second].into_iter().chain(results);
+        // By reference, because an iterator that holds two values is slow to move
+        ScalarValue::iter_to_array(&mut results).map(Some)
+    })?
 }
 
 /// Filters a single array with the provided boolean mask.
@@ -848,15 +866,33 @@ pub type PartitionBatches = IndexMap<PartitionKey, PartitionBatchState, RandomSt
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::ops::Range;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::window::window_expr::{WindowFn, WindowState, is_row_ahead};
+    use crate::PhysicalExpr;
+    use crate::aggregate::AggregateExprBuilder;
+    use crate::expressions::col;
+    use crate::window::window_expr::{
+        PartitionBatches, PartitionWindowAggStates, WindowEvalContext, WindowExpr,
+        WindowFn, WindowState, is_row_ahead,
+    };
+    use crate::window::{
+        PlainAggregateWindowExpr, StandardWindowExpr, StandardWindowFunctionExpr,
+    };
 
-    use arrow::array::{ArrayRef, Float64Array};
+    use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, TimestampSecondArray};
     use arrow::compute::SortOptions;
-    use arrow::datatypes::DataType;
-    use datafusion_common::{Result, ScalarValue};
-    use datafusion_expr::{Accumulator, window_state::WindowAggState};
+    use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+    use arrow::record_batch::RecordBatch;
+    use datafusion_common::{Result, ScalarValue, exec_err};
+    use datafusion_expr::{
+        Accumulator, LimitEffect, PartitionEvaluator, Volatility, WindowFrame,
+        WindowFrameBound, WindowFrameUnits, create_udaf,
+        window_state::{PartitionBatchState, WindowAggState},
+    };
+    use rstest::rstest;
 
     /// Minimal [`Accumulator`] whose `state()` records how many times it was
     /// called by returning the count as its single state element. Any second
@@ -908,6 +944,310 @@ mod tests {
             err.contains("called more than once"),
             "expected second-call error, got: {err}"
         );
+        Ok(())
+    }
+
+    /// A window function that returns 0, 1, 2, ... in the order its rows are
+    /// evaluated. Its results share `tz`, so that the reference count of `tz`
+    /// shows how many of them are alive.
+    #[derive(Debug, Clone)]
+    struct TrackResults {
+        tz: Arc<str>,
+        max_live: Arc<AtomicUsize>,
+        n_evaluated: Arc<AtomicUsize>,
+        fail_at: Option<usize>,
+        uses_window_frame: bool,
+    }
+
+    impl TrackResults {
+        fn new() -> Self {
+            Self {
+                tz: "UTC".into(),
+                max_live: Arc::default(),
+                n_evaluated: Arc::default(),
+                fail_at: None,
+                uses_window_frame: false,
+            }
+        }
+
+        fn data_type(&self) -> DataType {
+            DataType::Timestamp(TimeUnit::Second, Some(Arc::clone(&self.tz)))
+        }
+
+        fn next_result(&self) -> Result<ScalarValue> {
+            let live = Arc::strong_count(&self.tz);
+            self.max_live.fetch_max(live, Ordering::Relaxed);
+            let row = self.n_evaluated.fetch_add(1, Ordering::Relaxed);
+            if self.fail_at == Some(row) {
+                return exec_err!("failed at row {row}");
+            }
+            let tz = Some(Arc::clone(&self.tz));
+            Ok(ScalarValue::TimestampSecond(Some(row as i64), tz))
+        }
+    }
+
+    impl Accumulator for TrackResults {
+        fn update_batch(&mut self, _values: &[ArrayRef]) -> Result<()> {
+            Ok(())
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            self.next_result()
+        }
+        fn size(&self) -> usize {
+            size_of::<Self>()
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            Ok(vec![])
+        }
+        fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PartitionEvaluator for TrackResults {
+        fn get_range(&self, idx: usize, _n_rows: usize) -> Result<Range<usize>> {
+            assert_eq!(idx, self.n_evaluated.load(Ordering::Relaxed));
+            Ok(0..idx + 1)
+        }
+        fn evaluate(
+            &mut self,
+            _values: &[ArrayRef],
+            range: &Range<usize>,
+        ) -> Result<ScalarValue> {
+            if !self.uses_window_frame {
+                let row = self.n_evaluated.load(Ordering::Relaxed);
+                assert_eq!(range, &(0..row + 1));
+            }
+            self.next_result()
+        }
+        fn supports_bounded_execution(&self) -> bool {
+            true
+        }
+        fn uses_window_frame(&self) -> bool {
+            self.uses_window_frame
+        }
+        fn evaluates_frames_independently(&self) -> bool {
+            true
+        }
+    }
+
+    impl StandardWindowFunctionExpr for TrackResults {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn field(&self) -> Result<FieldRef> {
+            Ok(Arc::new(Field::new("track", self.data_type(), true)))
+        }
+        fn expressions(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+        fn create_evaluator(&self) -> Result<Box<dyn PartitionEvaluator>> {
+            Ok(Box::new(self.clone()))
+        }
+        fn limit_effect(&self) -> LimitEffect {
+            LimitEffect::Unknown
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Function {
+        Aggregate,
+        Standard,
+        StandardWithFrame,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Call {
+        Evaluate,
+        Partitions,
+        Stateful { is_end: bool },
+    }
+
+    fn evaluate(
+        track: &TrackResults,
+        function: Function,
+        call: Call,
+        rows: usize,
+        end_bound: WindowFrameBound,
+    ) -> Result<ArrayRef> {
+        let batch_rows = match call {
+            Call::Partitions => rows + 1,
+            _ => rows,
+        };
+        let column: ArrayRef = Arc::new(Int64Array::from(vec![1; batch_rows]));
+        let batch = RecordBatch::try_from_iter([("a", column)])?;
+        let frame = Arc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Rows,
+            WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+            end_bound,
+        ));
+        let expr: Arc<dyn WindowExpr> = if function == Function::Aggregate {
+            let accumulator = track.clone();
+            let udaf = create_udaf(
+                "track",
+                vec![DataType::Int64],
+                Arc::new(track.data_type()),
+                Volatility::Immutable,
+                Arc::new(move |_| Ok(Box::new(accumulator.clone()))),
+                Arc::new(vec![]),
+            );
+            let args = vec![col("a", &batch.schema())?];
+            let aggregate = AggregateExprBuilder::new(Arc::new(udaf), args)
+                .schema(batch.schema())
+                .alias("track")
+                .build()?;
+            Arc::new(PlainAggregateWindowExpr::new(
+                Arc::new(aggregate),
+                &[],
+                &[],
+                frame,
+                None,
+            ))
+        } else {
+            let evaluator = TrackResults {
+                uses_window_frame: function == Function::StandardWithFrame,
+                ..track.clone()
+            };
+            Arc::new(StandardWindowExpr::new(
+                Arc::new(evaluator),
+                &[],
+                &[],
+                frame,
+            ))
+        };
+        match call {
+            Call::Evaluate => expr.evaluate(&batch),
+            Call::Partitions => {
+                let end = rows + 1;
+                let partitions = (1..end)
+                    .step_by(3)
+                    .map(|start| start..end.min(start + 3))
+                    .collect::<Vec<_>>();
+                Ok(expr.evaluate_partitions(&batch, &partitions)?.unwrap())
+            }
+            Call::Stateful { is_end } => {
+                let mut partition = PartitionBatchState::new_with_batch(batch);
+                partition.is_end = is_end;
+                let partitions = PartitionBatches::from_iter([(vec![], partition)]);
+                let mut states = PartitionWindowAggStates::default();
+                let ctx = WindowEvalContext::default();
+                expr.evaluate_stateful(&partitions, &mut states, &ctx)?;
+                Ok(Arc::clone(&states[0].state.out_col))
+            }
+        }
+    }
+
+    #[rstest]
+    #[case(Function::Aggregate, Call::Evaluate)]
+    #[case(Function::Aggregate, Call::Partitions)]
+    #[case(Function::Aggregate, Call::Stateful { is_end: true })]
+    #[case(Function::Standard, Call::Evaluate)]
+    #[case(Function::Standard, Call::Stateful { is_end: true })]
+    #[case(Function::StandardWithFrame, Call::Evaluate)]
+    #[case(Function::StandardWithFrame, Call::Partitions)]
+    #[case(Function::StandardWithFrame, Call::Stateful { is_end: true })]
+    fn results_are_streamed(
+        #[case] function: Function,
+        #[case] call: Call,
+    ) -> Result<()> {
+        for rows in [1, 2, 3, 1_000] {
+            let track = TrackResults::new();
+            let result =
+                evaluate(&track, function, call, rows, WindowFrameBound::CurrentRow)?;
+            let expected = TimestampSecondArray::from_iter_values(0..rows as i64)
+                .with_timezone(Arc::clone(&track.tz));
+            assert_eq!(result.as_ref(), &expected as &dyn Array);
+            // The function, its clones and its data types hold a few references
+            let max_live = track.max_live.load(Ordering::Relaxed);
+            assert!((1..20).contains(&max_live), "{max_live} live results");
+        }
+
+        for fail_at in [0, 1, 2, 999] {
+            let track = TrackResults {
+                fail_at: Some(fail_at),
+                ..TrackResults::new()
+            };
+            let err =
+                evaluate(&track, function, call, 1_000, WindowFrameBound::CurrentRow)
+                    .unwrap_err()
+                    .strip_backtrace();
+            assert_eq!(err, format!("Execution error: failed at row {fail_at}"));
+            assert_eq!(track.n_evaluated.load(Ordering::Relaxed), fail_at + 1);
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::one_following(WindowFrameBound::Following(ScalarValue::UInt64(Some(1))), 0)]
+    #[case::causal(WindowFrameBound::CurrentRow, 1)]
+    fn only_complete_rows_are_evaluated(
+        #[values(Function::Aggregate, Function::StandardWithFrame)] function: Function,
+        #[case] end_bound: WindowFrameBound,
+        #[case] n_complete: usize,
+    ) -> Result<()> {
+        let track = TrackResults::new();
+        let call = Call::Stateful { is_end: false };
+        let result = evaluate(&track, function, call, 1, end_bound)?;
+        assert_eq!(result.len(), n_complete);
+        assert_eq!(result.data_type(), &track.data_type());
+        assert_eq!(track.n_evaluated.load(Ordering::Relaxed), n_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_aggregate_partitions_are_streamed() -> Result<()> {
+        let rows = 1_000;
+        let unbounded_following = WindowFrameBound::Following(ScalarValue::UInt64(None));
+        let track = TrackResults::new();
+        let result = evaluate(
+            &track,
+            Function::Aggregate,
+            Call::Partitions,
+            rows,
+            unbounded_following.clone(),
+        )?;
+        let expected =
+            TimestampSecondArray::from_iter_values((0..rows).map(|i| (i / 3) as i64))
+                .with_timezone(Arc::clone(&track.tz));
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
+        assert_eq!(track.n_evaluated.load(Ordering::Relaxed), rows.div_ceil(3));
+        let max_live = track.max_live.load(Ordering::Relaxed);
+        assert!((1..20).contains(&max_live), "{max_live} live results");
+
+        let track = TrackResults {
+            fail_at: Some(2),
+            ..TrackResults::new()
+        };
+        let err = evaluate(
+            &track,
+            Function::Aggregate,
+            Call::Partitions,
+            rows,
+            unbounded_following,
+        )
+        .unwrap_err()
+        .strip_backtrace();
+        assert_eq!(err, "Execution error: failed at row 2");
+        assert_eq!(track.n_evaluated.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[rstest]
+    fn standard_function_without_frame_waits_for_the_next_row(
+        #[values(1, 3)] rows: usize,
+    ) -> Result<()> {
+        let track = TrackResults::new();
+        let call = Call::Stateful { is_end: false };
+        let result = evaluate(
+            &track,
+            Function::Standard,
+            call,
+            rows,
+            WindowFrameBound::CurrentRow,
+        )?;
+        assert_eq!(result.len(), rows - 1);
+        assert_eq!(result.data_type(), &track.data_type());
+        assert_eq!(track.n_evaluated.load(Ordering::Relaxed), rows - 1);
         Ok(())
     }
 

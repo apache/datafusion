@@ -10,7 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
 use crate::window::window_expr::{
-    WindowEvalContext, WindowFn, calculate_frames, get_orderby_values, partition_span,
+    WindowEvalContext, WindowFn, calculate_frames, collect_results, get_orderby_values,
+    partition_span,
 };
 use crate::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 use crate::{EquivalenceProperties, PhysicalExpr};
@@ -18,8 +19,8 @@ use crate::{EquivalenceProperties, PhysicalExpr};
 use arrow::array::{ArrayRef, new_empty_array};
 use arrow::datatypes::FieldRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::Result;
 use datafusion_common::utils::evaluate_partition_ranges;
-use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::window_state::{WindowAggState, WindowFrameContext};
 use datafusion_expr::{PartitionEvaluator, WindowFrame};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
@@ -208,69 +209,60 @@ impl WindowExpr for StandardWindowExpr {
             values.extend(order_bys);
             let order_bys_ref = &values[n_args..];
 
-            // We iterate on each row to perform a running calculation.
-            let record_batch = &partition_batch_state.record_batch;
-            let num_rows = record_batch.num_rows();
-            let n_new_rows = num_rows.saturating_sub(state.last_calculated_index);
-            // Functions that use the window frame are evaluated on all frames after
-            // the loop. Other functions are evaluated row by row, because their
-            // `get_range` can depend on state that `evaluate` updates.
-            let (mut frame_ranges, mut row_wise_results) = if uses_window_frame {
-                (Vec::with_capacity(n_new_rows), Vec::new())
-            } else {
-                (Vec::new(), Vec::with_capacity(n_new_rows))
-            };
+            let num_rows = batch_ref.num_rows();
+            let new_rows = state.last_calculated_index..num_rows;
             let is_causal = if uses_window_frame {
                 self.window_frame.is_causal()
             } else {
                 evaluator.is_causal()
             };
-            for idx in state.last_calculated_index..num_rows {
-                let frame_range = if uses_window_frame {
-                    state
-                        .window_frame_ctx
-                        .get_or_insert_with(|| {
-                            WindowFrameContext::new(
-                                Arc::clone(&self.window_frame),
-                                sort_options.clone(),
-                            )
-                        })
-                        .calculate_range(
-                            order_bys_ref,
-                            // Start search from the last range
-                            &state.window_frame_range,
-                            num_rows,
-                            idx,
-                        )
+            let wait_for_more = !is_causal && !partition_batch_state.is_end;
+            // Without a window frame, `get_range` can depend on state updated
+            // by the previous call to `evaluate`.
+            let out_col = if uses_window_frame {
+                let window_frame_ctx = state.window_frame_ctx.get_or_insert_with(|| {
+                    WindowFrameContext::new(
+                        Arc::clone(&self.window_frame),
+                        sort_options.clone(),
+                    )
+                });
+                let mut frame_ranges = if wait_for_more {
+                    vec![]
                 } else {
-                    evaluator.get_range(idx, num_rows)
-                }?;
-
-                // Exit if the range is non-causal and extends all the way:
-                if frame_range.end == num_rows
-                    && !is_causal
-                    && !partition_batch_state.is_end
-                {
-                    break;
+                    Vec::with_capacity(new_rows.len())
+                };
+                for idx in new_rows {
+                    let frame_range = window_frame_ctx.calculate_range(
+                        order_bys_ref,
+                        &state.window_frame_range,
+                        num_rows,
+                        idx,
+                    )?;
+                    if wait_for_more && frame_range.end == num_rows {
+                        break;
+                    }
+                    state.window_frame_range = frame_range.clone();
+                    frame_ranges.push(frame_range);
                 }
-                // Update last range
-                state.window_frame_range = frame_range;
-                if uses_window_frame {
-                    frame_ranges.push(state.window_frame_range.clone());
+                if frame_ranges.is_empty() {
+                    new_empty_array(out_type)
                 } else {
-                    row_wise_results
-                        .push(evaluator.evaluate(&values, &state.window_frame_range)?);
+                    evaluator.evaluate_ranges(&values, &frame_ranges)?
                 }
-            }
-            let out_col = if !frame_ranges.is_empty() {
-                evaluator.evaluate_ranges(&values, &frame_ranges)?
-            } else if row_wise_results.is_empty() {
-                new_empty_array(out_type)
-            } else if row_wise_results.len() == 1 {
-                // fast path when the result only has a single row
-                row_wise_results[0].to_array()?
             } else {
-                ScalarValue::iter_to_array(row_wise_results)?
+                let mut evaluate_row = |idx| {
+                    let range = evaluator.get_range(idx, num_rows)?;
+                    if wait_for_more && range.end == num_rows {
+                        return Ok(None);
+                    }
+                    state.window_frame_range = range;
+                    evaluator
+                        .evaluate(&values, &state.window_frame_range)
+                        .map(Some)
+                };
+                let mut results = new_rows.map_while(|idx| evaluate_row(idx).transpose());
+                collect_results(&mut results)?
+                    .unwrap_or_else(|| new_empty_array(out_type))
             };
 
             state.update(&out_col, partition_batch_state)?;
