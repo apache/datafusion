@@ -558,12 +558,13 @@ struct MarkJoin {
     three_valued_exact: bool,
 }
 
-/// Are the `IN` equalities, in order, the first equalities of `join_filter`
-/// that the hash join can use as keys? A null-aware hash join reads its first
-/// `V` keys as the `IN` values (one per tuple element of a multi-column
-/// `IN` that can be NULL in scope) and the other keys as the correlation.
-fn values_are_first_keys(
-    in_values: &[InValue],
+/// Are the `IN` equalities `value = subquery_column`, in order, the first
+/// equalities of `join_filter` that the hash join can use as keys? A
+/// null-aware hash join reads its first `V` keys as the `IN` values (one per
+/// tuple element of a multi-column `IN` that can be NULL in scope) and the
+/// other keys as the correlation.
+pub(crate) fn values_are_first_keys<'a>(
+    values: impl IntoIterator<Item = (&'a Expr, &'a Expr)>,
     join_filter: &Expr,
     left_schema: &DFSchema,
     right_schema: &DFSchema,
@@ -573,13 +574,78 @@ fn values_are_first_keys(
         left_schema,
         right_schema,
     )?;
-    Ok(equijoin_keys.len() >= in_values.len()
-        && equijoin_keys
-            .iter()
-            .zip(in_values)
-            .all(|((value, column), in_value)| {
-                value == &in_value.value && column == &in_value.subquery_column
-            }))
+    let mut keys = equijoin_keys.iter();
+    Ok(values.into_iter().all(|(value, subquery_column)| {
+        keys.next().is_some_and(|(key_value, key_column)| {
+            key_value == value && key_column == subquery_column
+        })
+    }))
+}
+
+/// Orders the tuple elements of a null-aware multi-column `IN` as the
+/// null-aware hash join reads its keys, and returns them with the number `V`
+/// of value keys among them. Each element comes with whether it must stay a
+/// value key: true if it can be NULL in the scope of an outer row (see
+/// [`key_may_be_null_in_scope`]) or can hide a NULL from its schema (see
+/// [`in_element_may_hide_null`]).
+///
+/// The first `V` keys of a null-aware join are its `NOT IN` value keys.
+///
+/// A tuple element that cannot be NULL in scope on either side never makes
+/// the tuple comparison UNKNOWN: compared with a definite value it is either
+/// equal, which leaves the other elements to decide, or a definite mismatch,
+/// which makes the comparison FALSE whatever the other elements are. It
+/// therefore only selects which subquery rows a NULL in another element is
+/// compared with, which is what a correlation scope key does. Moving such
+/// elements after the ones that can be NULL turns them into scope keys, so
+/// the hash join finds the rows a NULL-valued row is compared with through a
+/// hash lookup instead of pairing it with every row of the other side
+/// (<https://github.com/apache/datafusion/issues/26088>).
+///
+/// A null-aware tuple has at least one element that can be NULL, so `V` is
+/// at least one. With exactly one, the join is a scalar `NOT IN` on that
+/// element, correlated by the other elements.
+///
+/// An element whose type can hide a NULL from its schema stays a value key
+/// too. As a scope key, such a NULL would put its row outside every scope,
+/// which makes the comparison FALSE instead of UNKNOWN; a value key still
+/// sees it.
+pub(crate) fn order_null_aware_values<T>(
+    mut elements: Vec<(T, bool)>,
+) -> (Vec<T>, usize) {
+    // A stable sort keeps the order within each group.
+    elements.sort_by_key(|(_, keeps_value_key)| !keeps_value_key);
+    let value_keys = elements
+        .iter()
+        .take_while(|(_, keeps_value_key)| *keeps_value_key)
+        .count();
+    (
+        elements.into_iter().map(|(element, _)| element).collect(),
+        value_keys,
+    )
+}
+
+/// Can either side of the `i`-th tuple element of an `IN` hold a NULL that
+/// its schema does not show? See [`type_may_hide_null`]. `value` is the
+/// element's value, an expression over the outer plan `left`, and
+/// `subquery` is the subquery's plan, whose `i`-th output the value is
+/// compared with.
+///
+/// Each side checks the type of its key and of every column the key reads.
+/// A cast or a function over a column that hides a NULL can turn it into a
+/// real NULL under a type that hides none, and the schema still declares the
+/// result non-nullable.
+pub(crate) fn in_element_may_hide_null(
+    value: &Expr,
+    left: &LogicalPlan,
+    subquery: &LogicalPlan,
+    i: usize,
+) -> Result<bool> {
+    let output_expr = subquery_output_expr(subquery, i)?;
+    Ok(type_may_hide_null(&value.get_type(left.schema())?)
+        || type_may_hide_null(subquery.schema().field(i).data_type())
+        || reads_column_that_may_hide_null(value, left)?
+        || reads_column_that_may_hide_null(&output_expr, subquery)?)
 }
 
 /// The two sides of an `IN` predicate, `value IN (SELECT output_expr ..)`, or
@@ -622,27 +688,6 @@ impl InValue {
             false,
             scope_filters,
         ))
-    }
-
-    /// Can either side hold a NULL that its schema does not show? See
-    /// [`type_may_hide_null`]. `left` is the outer plan, `subquery` the plan
-    /// that `output_expr` reads, and `right_schema` the schema of the aliased
-    /// subquery.
-    ///
-    /// Each side checks the type of its key and of every column the key
-    /// reads. A cast or a function over a column that hides a NULL can turn
-    /// it into a real NULL under a type that hides none, and the schema still
-    /// declares the result non-nullable.
-    fn may_hide_null(
-        &self,
-        left: &LogicalPlan,
-        subquery: &LogicalPlan,
-        right_schema: &DFSchema,
-    ) -> Result<bool> {
-        Ok(type_may_hide_null(&self.value.get_type(left.schema())?)
-            || type_may_hide_null(&self.subquery_column.get_type(right_schema)?)
-            || reads_column_that_may_hide_null(&self.value, left)?
-            || reads_column_that_may_hide_null(&self.output_expr, subquery)?)
     }
 }
 
@@ -720,7 +765,7 @@ fn type_may_hide_null(data_type: &DataType) -> bool {
 /// outer key only if it names outer columns alone. A subquery column can have
 /// the same qualified name as an outer column (`FROM t AS a` inside a query
 /// over `a`), and it must not be read as the outer key.
-fn key_may_be_null_in_scope(
+pub(crate) fn key_may_be_null_in_scope(
     nullable: bool,
     key: &Expr,
     key_is_outer: bool,
@@ -1111,48 +1156,21 @@ fn build_join(
     }
     let left = projected_left.as_ref().unwrap_or(left);
 
-    // The first `V` keys of a null-aware join are its `NOT IN` value keys.
-    //
-    // A tuple element that cannot be NULL in scope on either side never makes
-    // the tuple comparison UNKNOWN: compared with a definite value it is either
-    // equal, which leaves the other elements to decide, or a definite mismatch,
-    // which makes the comparison FALSE whatever the other elements are. It
-    // therefore only selects which subquery rows a NULL in another element is
-    // compared with, which is what a correlation scope key does. Moving such
-    // elements after the ones that can be NULL turns them into scope keys, so
-    // the hash join finds the rows a NULL-valued row is compared with through a
-    // hash lookup instead of pairing it with every row of the other side
-    // (<https://github.com/apache/datafusion/issues/26088>).
-    //
-    // A null-aware tuple has at least one element that can be NULL, so `V` is
-    // at least one. With exactly one, the join is a scalar `NOT IN` on that
-    // element, correlated by the other elements.
-    //
-    // An element whose type can hide a NULL from its schema (see
-    // `type_may_hide_null`) stays a value key too. As a scope key, such a NULL
-    // would put its row outside every scope, which makes the comparison FALSE
-    // instead of UNKNOWN; a value key still sees it.
+    // The first `V` keys of a null-aware join are its `NOT IN` value keys, see
+    // `order_null_aware_values`.
     let null_aware_value_keys = if null_aware && in_values.len() > 1 {
-        let mut keyed = in_values
+        let keyed = in_values
             .into_iter()
             .zip(elements_may_be_null)
-            .map(|(in_value, may_be_null)| {
+            .enumerate()
+            .map(|(i, (in_value, may_be_null))| {
                 let keeps_value_key = may_be_null
-                    || in_value.may_hide_null(
-                        left,
-                        subquery,
-                        sub_query_alias.schema(),
-                    )?;
-                Ok((keeps_value_key, in_value))
+                    || in_element_may_hide_null(&in_value.value, left, subquery, i)?;
+                Ok((in_value, keeps_value_key))
             })
             .collect::<Result<Vec<_>>>()?;
-        // A stable sort keeps the order within each group.
-        keyed.sort_by_key(|(keeps_value_key, _)| !keeps_value_key);
-        let null_aware_value_keys = keyed
-            .iter()
-            .take_while(|(keeps_value_key, _)| *keeps_value_key)
-            .count();
-        in_values = keyed.into_iter().map(|(_, in_value)| in_value).collect();
+        let (ordered, null_aware_value_keys) = order_null_aware_values(keyed);
+        in_values = ordered;
         null_aware_value_keys
     } else {
         in_values.len().max(1)
@@ -1167,7 +1185,9 @@ fn build_join(
     // Only a null-aware join reads the key order.
     let value_is_first_key = null_aware
         && values_are_first_keys(
-            &in_values[..null_aware_value_keys],
+            in_values[..null_aware_value_keys]
+                .iter()
+                .map(|in_value| (&in_value.value, &in_value.subquery_column)),
             &join_filter,
             left.schema(),
             sub_query_alias.schema(),
