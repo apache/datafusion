@@ -79,6 +79,7 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::float_semantics;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::utils::MAX_DICTIONARY_VALUES_PER_ROW;
 use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, estimate_memory_size, get_record_batch_memory_size,
 };
@@ -3228,6 +3229,11 @@ fn estimate_concat_allocation(array: &dyn Array) -> Result<usize> {
         DataType::FixedSizeList(_, _) => {
             Ok(nulls + estimate_concat_allocation(array.as_fixed_size_list().values())?)
         }
+        DataType::Dictionary(_, _) => {
+            let dictionary = array.as_any_dictionary();
+            Ok(estimate_concat_allocation(dictionary.keys())?
+                + estimate_concat_allocation(dictionary.values().as_ref())?)
+        }
         DataType::Struct(_) => array
             .as_struct()
             .columns()
@@ -3268,12 +3274,36 @@ fn concat_build_batches(
     reservation: &mut MemoryReservation,
     metrics: &BuildProbeJoinMetrics,
 ) -> Result<RecordBatch> {
+    let mut shared_dictionaries = Vec::new();
     // Concatenating a single batch is zero-copy
     let copy_size = if batches.len() > 1 {
         let mut copy_size = 0;
-        for batch in batches.iter() {
-            for array in batch.columns() {
-                copy_size += estimate_concat_allocation(array.as_ref())?;
+        for (index, first) in batches[0].columns().iter().enumerate() {
+            let share_values = first.as_any_dictionary_opt().is_some_and(|dictionary| {
+                let values = dictionary.values();
+                matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                    && values.len()
+                        <= MAX_DICTIONARY_VALUES_PER_ROW.saturating_mul(first.len())
+                    && batches[1..].iter().all(|batch| {
+                        let column = batch.column(index);
+                        if column.data_type() != first.data_type() {
+                            return false;
+                        }
+                        let other = column.as_any_dictionary().values();
+                        Arc::ptr_eq(values, other) || values == other
+                    })
+            });
+            if share_values {
+                shared_dictionaries.push(index);
+            }
+            for batch in batches.iter() {
+                let array = batch.column(index).as_ref();
+                let copy = if share_values {
+                    array.as_any_dictionary().keys()
+                } else {
+                    array
+                };
+                copy_size += estimate_concat_allocation(copy)?;
             }
         }
         copy_size
@@ -3284,7 +3314,7 @@ fn concat_build_batches(
     metrics.build_mem_used.add(copy_size);
 
     let batch = if batches.len() > 1 {
-        concat_sharing_view_buffers(schema, batches)?
+        concat_sharing_view_buffers(schema, batches, &shared_dictionaries)?
     } else {
         concat_batches(schema, batches.iter())?
     };
@@ -3315,9 +3345,13 @@ fn concat_build_batches(
 /// same buffers, so the list grows by the number of batches. Every batch this
 /// join emits lists the buffers of the build side again, so in a chain of joins
 /// the list would grow by that factor at each join.
+///
+/// For columns in `shared_dictionaries`, equal values in the same order let
+/// Arrow concatenate the keys directly when all batches share one values array.
 fn concat_sharing_view_buffers(
     schema: &SchemaRef,
     batches: &[RecordBatch],
+    shared_dictionaries: &[usize],
 ) -> Result<RecordBatch> {
     /// `None` unless all `arrays` are view arrays of type `T`
     fn concat_views<'a, T: ByteViewType>(
@@ -3332,6 +3366,25 @@ fn concat_sharing_view_buffers(
     let column = |index: usize| batches.iter().map(move |batch| batch.column(index));
     let columns = (0..schema.fields().len())
         .map(|index| {
+            if shared_dictionaries.contains(&index) {
+                let values = batches[0].column(index).as_any_dictionary().values();
+                let dictionaries: Vec<_> = column(index)
+                    .map(|array| {
+                        let dictionary = array.as_any_dictionary();
+                        if Arc::ptr_eq(values, dictionary.values()) {
+                            Arc::clone(array)
+                        } else {
+                            // The values match in order, so the existing keys stay valid.
+                            // Compaction by map_dictionary_values could remap them.
+                            #[expect(clippy::disallowed_methods)]
+                            dictionary.with_values(Arc::clone(values))
+                        }
+                    })
+                    .collect();
+                let arrays: Vec<_> =
+                    dictionaries.iter().map(|array| array.as_ref()).collect();
+                return concat(&arrays);
+            }
             let views = concat_views::<StringViewType>(column(index))
                 .or_else(|| concat_views::<BinaryViewType>(column(index)));
             match views {
@@ -9456,14 +9509,14 @@ mod tests {
         ])))?;
 
         for batches in [[strings.clone(), binary.clone()], [binary.clone(), strings]] {
-            let error = concat_sharing_view_buffers(&schema, &batches).unwrap_err();
+            let error = concat_sharing_view_buffers(&schema, &batches, &[]).unwrap_err();
             let expected = concat_batches(&schema, batches.iter()).unwrap_err();
             assert_eq!(error.strip_backtrace(), format!("Arrow error: {expected}"));
             assert_contains!(error.to_string(), "different data types");
         }
 
-        let batches = [binary.clone(), binary];
-        let error = concat_sharing_view_buffers(&schema, &batches).unwrap_err();
+        let batches: [RecordBatch; 2] = [binary.clone(), binary];
+        let error = concat_sharing_view_buffers(&schema, &batches, &[]).unwrap_err();
         let expected = concat_batches(&schema, batches.iter()).unwrap_err();
         assert_eq!(error.strip_backtrace(), format!("Arrow error: {expected}"));
         assert_contains!(error.to_string(), "column types must match schema types");

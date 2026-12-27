@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 8192;
+
+statement ok
+SET datafusion.optimizer.join_reordering = false;
+
+statement ok
+SET datafusion.runtime.memory_limit = '28M';
+
+# Each build batch encodes the same strings in a separate dictionary.
+query I
+SELECT count(l.s)
+FROM (
+  SELECT value AS k,
+         arrow_cast(repeat('x', 100) || (value % 8192), 'Dictionary(Int32, Utf8)') AS s
+  FROM range(0, 131072)
+) l
+JOIN range(0, 131072) r(k) ON l.k = r.k;
+----
+131072
+
+statement ok
+RESET datafusion.runtime.memory_limit;
+
+# Equal dictionary lengths do not imply equal values.
+query I
+SELECT count(*) FILTER (WHERE arrow_cast(l.s, 'Utf8') = arrow_cast(l.k, 'Utf8'))
+FROM (
+  SELECT value AS k, arrow_cast(value, 'Dictionary(Int32, Utf8)') AS s
+  FROM range(0, 16384)
+) l
+JOIN range(0, 16384) r(k) ON l.k = r.k;
+----
+16384
+
+statement ok
+RESET datafusion.optimizer.join_reordering;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema;
