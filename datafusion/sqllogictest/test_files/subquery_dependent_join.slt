@@ -900,6 +900,88 @@ DROP TABLE mo;
 statement ok
 DROP TABLE mi;
 
+# A RunEndEncoded column can't be a hash join key, so the `IN` comparison
+# can't be the first key of a null-aware join. The rule builds the result from
+# three plain mark joins instead. Expected rows from DuckDB, for the same
+# queries over INT columns.
+statement ok
+CREATE TABLE rio AS SELECT k, arrow_cast(a, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS a FROM (VALUES (1, 1), (2, 1), (3, NULL), (4, 7), (5, 4), (6, NULL), (7, NULL)) AS v(k, a);
+
+statement ok
+CREATE TABLE rii AS SELECT k, arrow_cast(x, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS x FROM (VALUES (1, 1), (3, NULL), (3, 9), (4, 8), (5, 4), (5, NULL), (6, 2)) AS v(k, x);
+
+# `NOT IN` in a `WHERE` conjunct keeps the rows for which it is TRUE. Row 3's
+# scope holds a NULL; row 6's value is NULL and its scope isn't empty; row 7's
+# value is NULL and its scope is empty.
+query I
+SELECT o.k FROM rio o WHERE o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k) ORDER BY o.k;
+----
+2
+4
+7
+
+query IB
+SELECT o.k, o.a IN (SELECT i.x FROM rii i WHERE i.k = o.k) AS r FROM rio o ORDER BY o.k;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 true
+6 NULL
+7 false
+
+query IB
+SELECT o.k, o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k) AS r FROM rio o ORDER BY o.k;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 false
+6 NULL
+7 true
+
+# Uncorrelated, with and without a NULL in the subquery.
+query I
+SELECT o.k FROM rio o WHERE o.a NOT IN (SELECT i.x FROM rii i) ORDER BY o.k;
+----
+
+query I
+SELECT o.k FROM rio o WHERE o.a NOT IN (SELECT i.x FROM rii i WHERE i.x IS NOT NULL) ORDER BY o.k;
+----
+4
+
+# Through D.
+query IB
+SELECT o.k, o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k LIMIT 5) AS r FROM rio o ORDER BY o.k;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 false
+6 NULL
+7 true
+
+# In a `CASE` branch, with a guard.
+query IB
+SELECT o.k, CASE WHEN o.k > 2 THEN o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k) END AS r FROM rio o ORDER BY o.k;
+----
+1 NULL
+2 NULL
+3 NULL
+4 true
+5 false
+6 NULL
+7 true
+
+statement ok
+DROP TABLE rio;
+
+statement ok
+DROP TABLE rii;
+
 # Limits. Expected rows from DuckDB.
 
 statement ok

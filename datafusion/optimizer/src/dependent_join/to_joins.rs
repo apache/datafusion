@@ -38,6 +38,7 @@
 //! | [`SharedLeft`]           | Reads the left input twice, once for $D$ and once for the join: evaluated twice if that is cheap and deterministic ([`can_evaluate_twice`]), materialized otherwise |
 //! | [`AliasedRight`]         | Puts the new right input under a fresh alias, so its columns can't clash with those of the left input, and finds a column by its position before the alias |
 //! | [`join_inputs`]          | Builds the join for both paths: keys, condition, pulled-up predicates, guard, and the null-aware mark or anti join for `IN` and `NOT IN` |
+//! | [`in_from_mark_joins`]   | Builds the result of an `IN` comparison that can't be the first key of a null-aware join, such as one over a type that can't be hashed, from three plain mark joins |
 //! | [`evaluate_under_guard`] | Evaluates the parts of the condition and of the pulled-up predicates that read only the left input under the guard |
 //! | [`restore_schema`]       | Gives the join the schema of the dependent join it replaces                                   |
 //!
@@ -118,7 +119,7 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, NullEquality, Result, internal_err,
+    Column, DFSchema, DFSchemaRef, NullEquality, Result, ScalarValue, internal_err,
 };
 use datafusion_expr::expr::{BinaryExpr, Case};
 use datafusion_expr::logical_plan::{FetchType, Projection, SubqueryAlias};
@@ -126,7 +127,7 @@ use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
     Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Operator, binary_expr, lit,
+    MaterializedCteBuilder, Operator, binary_expr, lit, when,
 };
 
 use crate::decorrelate::is_partitionable_equality;
@@ -328,9 +329,11 @@ fn join_on_pulled_up_predicates(
 /// In `keys`, NULL equals NULL: a row of D stands for one combination of
 /// binding values, including combinations that contain NULL.
 ///
-/// Declines if `join` needs a null-aware join and its `IN` comparisons
-/// wouldn't become the first join keys, which that join reads as the `IN`
-/// values.
+/// If `join` needs a null-aware join and its `IN` comparison wouldn't become
+/// the first join key, which that join reads as the `IN` value, builds the
+/// result from plain mark joins instead ([`in_from_mark_joins`]). Declines if
+/// a multi-column `IN` has such comparisons, as `DecorrelatePredicateSubquery`
+/// does.
 #[expect(
     clippy::too_many_arguments,
     reason = "the two callers build the keys, predicates and guard differently"
@@ -345,15 +348,7 @@ fn join_inputs(
     guard: Option<&Expr>,
     names: &Names,
 ) -> Result<Removal> {
-    let read = |expr: Expr| -> Result<Expr> {
-        let expr = right.read_in(expr)?;
-        match &join.guard {
-            Some(join_guard) => {
-                evaluate_under_guard(expr, join_guard, join.left.schema())
-            }
-            None => Ok(expr),
-        }
-    };
+    let read = |expr: Expr| read_under_guard(right, join, expr);
 
     // The comparison of `IN` or `NOT IN` needs a null-aware join only if, for
     // some tuple element, its value or the subquery's column can be NULL for a
@@ -527,15 +522,16 @@ fn join_inputs(
         )
         .chain(
             predicates
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(read)
                 .collect::<Result<Vec<_>>>()?,
         )
-        .chain(keys.into_iter().map(|(left_key, right_key)| {
+        .chain(keys.iter().map(|(left_key, right_key)| {
             binary_expr(
-                Expr::Column(left_key),
+                Expr::Column(left_key.clone()),
                 Operator::IsNotDistinctFrom,
-                Expr::Column(right_key),
+                Expr::Column(right_key.clone()),
             )
         }))
         .collect::<Vec<_>>();
@@ -553,6 +549,19 @@ fn join_inputs(
         left.schema(),
         right.plan.schema(),
     )? {
+        if let [(value, Expr::Column(column))] = comparisons.as_slice() {
+            return in_from_mark_joins(
+                left,
+                right,
+                join,
+                value,
+                column,
+                &keys,
+                &predicates,
+                guard,
+                names,
+            );
+        }
         let comparisons = comparisons
             .iter()
             .map(|(value, column)| value.clone().eq(column.clone()).to_string())
@@ -578,6 +587,112 @@ fn join_inputs(
     };
     let joined = LogicalPlan::Join(joined.with_null_aware_value_keys(value_keys));
     Ok(Removal::Removed(restore_schema(joined, join, right)?))
+}
+
+/// Builds the three-valued result of the single `IN` comparison
+/// `value = column` from three plain mark joins, as
+/// `DecorrelatePredicateSubquery` does when the comparison can't be the first
+/// key of a null-aware join, for example because its type can't be hashed.
+///
+/// The scope of an outer row is the condition of the join without the
+/// comparison: the guard, the pulled-up predicates and the keys of D. The
+/// three mark joins tell, for each outer row, whether the comparison is TRUE
+/// for a row in scope (`matched`), whether a row in scope has a NULL `column`
+/// (`has_null`), and whether any row is in scope (`non_empty`). The comparison
+/// is then TRUE if `matched`, NULL if `has_null` or if `value` is NULL and
+/// `non_empty`, and FALSE otherwise. For a mark kind, that result is the mark
+/// column; an anti kind keeps the rows for which it is FALSE.
+///
+/// `column` is a column of `right`, and `value` reads the columns of `left`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of the join that join_inputs has already built"
+)]
+fn in_from_mark_joins(
+    left: LogicalPlan,
+    right: &AliasedRight,
+    join: &DependentJoin,
+    value: &Expr,
+    column: &Column,
+    keys: &[(Column, Column)],
+    predicates: &[Expr],
+    guard: Option<&Expr>,
+    names: &Names,
+) -> Result<Removal> {
+    // Each mark join reads a copy of the right input under an alias of its
+    // own, so that the mark columns of the three joins have different names.
+    let unaliased = right.unaliased_plan()?;
+    let null_rows = LogicalPlanBuilder::from(unaliased.clone())
+        .filter(Expr::Column(right.unaliased_column(column)?).is_null())?
+        .build()?;
+    let null_right = AliasedRight::new(null_rows, &names.next("right"))?;
+    let any_right = AliasedRight::new(unaliased.clone(), &names.next("right"))?;
+
+    let scope = |copy: &AliasedRight| -> Result<Vec<Expr>> {
+        let mut scope = guard.cloned().into_iter().collect::<Vec<_>>();
+        for predicate in predicates {
+            scope.push(read_under_guard(copy, join, predicate.clone())?);
+        }
+        for (left_key, right_key) in keys {
+            scope.push(binary_expr(
+                Expr::Column(left_key.clone()),
+                Operator::IsNotDistinctFrom,
+                Expr::Column(right.same_column_in(copy, right_key)?),
+            ));
+        }
+        Ok(scope)
+    };
+    let mark_join = |left: LogicalPlan, copy: &AliasedRight, filter: Vec<Expr>| {
+        LogicalPlanBuilder::from(left)
+            .join_detailed(
+                copy.plan.clone(),
+                JoinType::LeftMark,
+                (Vec::<Column>::new(), Vec::<Column>::new()),
+                Some(conjunction(filter).unwrap_or_else(|| lit(true))),
+                NullEquality::NullEqualsNothing,
+            )?
+            .build()
+    };
+    let mut matched_filter = scope(right)?;
+    matched_filter.push(value.clone().eq(Expr::Column(column.clone())));
+    let joined = mark_join(left, right, matched_filter)?;
+    let joined = mark_join(joined, &null_right, scope(&null_right)?)?;
+    let joined = mark_join(joined, &any_right, scope(&any_right)?)?;
+
+    let mark = |copy: &AliasedRight| {
+        Expr::Column(Column::new(Some(copy.alias.as_str()), "mark"))
+    };
+    let unknown = mark(&null_right).or(value.clone().is_null().and(mark(&any_right)));
+    let result = when(mark(right), lit(true))
+        .when(unknown, lit(ScalarValue::Boolean(None)))
+        .otherwise(lit(false))?;
+    let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
+    let plan = match &join.kind {
+        DependentJoinKind::Mark { column } => LogicalPlanBuilder::from(joined)
+            .project(left_columns.chain([result.alias(column)]))?
+            .build()?,
+        DependentJoinKind::Anti => LogicalPlanBuilder::from(joined)
+            .filter(result.is_false())?
+            .project(left_columns)?
+            .build()?,
+        kind => return internal_err!("an IN comparison in a {kind} join"),
+    };
+    Ok(Removal::Removed(plan))
+}
+
+/// Rewrites `expr` to read the columns of the join of the left input of `join`
+/// with `right`, see [`AliasedRight::read_in`], and evaluates its parts that
+/// read only the left input under the guard of `join`.
+fn read_under_guard(
+    right: &AliasedRight,
+    join: &DependentJoin,
+    expr: Expr,
+) -> Result<Expr> {
+    let expr = right.read_in(expr)?;
+    match &join.guard {
+        Some(join_guard) => evaluate_under_guard(expr, join_guard, join.left.schema()),
+        None => Ok(expr),
+    }
 }
 
 /// Replaces each largest part of `expr` that reads columns of `left_schema`
@@ -634,6 +749,28 @@ impl AliasedRight {
     fn column(&self, column: &Column) -> Result<Column> {
         let index = self.unaliased.index_of_column(column)?;
         Ok(Column::from(self.plan.schema().qualified_field(index)))
+    }
+
+    /// Returns the column of the plan before the alias that is `column` of the
+    /// aliased plan.
+    fn unaliased_column(&self, column: &Column) -> Result<Column> {
+        let index = self.plan.schema().index_of_column(column)?;
+        Ok(Column::from(self.unaliased.qualified_field(index)))
+    }
+
+    /// Returns the column of `other`, a copy of this plan under another
+    /// alias, that is `column` of this plan.
+    fn same_column_in(&self, other: &AliasedRight, column: &Column) -> Result<Column> {
+        let index = self.plan.schema().index_of_column(column)?;
+        Ok(Column::from(other.plan.schema().qualified_field(index)))
+    }
+
+    /// Returns the plan before the alias.
+    fn unaliased_plan(&self) -> Result<&LogicalPlan> {
+        match &self.plan {
+            LogicalPlan::SubqueryAlias(alias) => Ok(&alias.input),
+            other => internal_err!("the right input is not aliased: {}", other.display()),
+        }
     }
 
     /// Rewrites `expr`, which reads the columns of the left input as outer
