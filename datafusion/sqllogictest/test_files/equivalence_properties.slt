@@ -739,3 +739,55 @@ DROP TABLE t;
 
 statement ok
 RESET datafusion.explain.physical_plan_only;
+
+# Regression test for https://github.com/apache/datafusion/issues/28804
+# ProjectionPushdown merged the two projections in s4, changing the plan's known
+# ordering from [k] to [k, ratio DESC]. The outer ROW_NUMBER() OVER (ORDER BY k, n)
+# needs [k, n], which [k] satisfies (k is the group key, so it is unique) but
+# [k, ratio DESC] does not, so SanityCheckPlan rejected an otherwise correct plan:
+#   SanityCheckPlan: order and distribution requirements stopped holding after
+#   physical optimizer rule 'ProjectionPushdown'
+# Fixed by #27319. Values are chosen to avoid a division by zero; the error was
+# structural and did not depend on them.
+statement ok
+CREATE TABLE t_issue_28804(id INT, v INT, f BOOLEAN) AS VALUES
+  (0, 1, true), (1, 0, true), (2, 1, false);
+
+# Skipped in the Substrait and unparser round-trip engines: the deeply nested
+# windowed CTEs overflow the Substrait producer's stack during round-trip. The
+# regression this guards (ProjectionPushdown ordering) is in the main engine.
+skipif DatafusionSubstraitRoundTrip
+skipif DatafusionUnparserRoundTrip
+query TIIRRB
+WITH base AS (
+  SELECT CAST(CASE WHEN f IS TRUE THEN 'a' ELSE 'b' END AS VARCHAR) AS k,
+         COUNT(id) AS n, SUM(v) AS s
+  FROM t_issue_28804 GROUP BY 1
+),
+s1 AS (
+  SELECT k, n, s,
+         CASE WHEN k = 'z' THEN TRUE ELSE FALSE END AS flag,
+         CAST(n AS DOUBLE) / s AS ratio
+  FROM base
+),
+s2 AS (
+  SELECT k, n, s, ratio, flag,
+         SUM(ratio) OVER (
+           PARTITION BY k ORDER BY k, ratio DESC
+           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running
+  FROM s1
+),
+s4 AS (
+  SELECT k, n, s, flag, running, CAST(n AS DOUBLE) / s AS ratio
+  FROM s2
+),
+numbered AS (
+  SELECT q.*, ROW_NUMBER() OVER (ORDER BY k, n) AS rn FROM s4 q
+)
+SELECT k, n, s, running, ratio, flag FROM numbered ORDER BY rn;
+----
+a 2 1 2 2 false
+b 1 1 1 1 false
+
+statement ok
+DROP TABLE t_issue_28804;
