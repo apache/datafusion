@@ -1431,6 +1431,11 @@ SELECT map(CAST(NULL AS VARCHAR[]), [1, 2]);
 NULL
 
 query ?
+SELECT map([1, 2], CAST(NULL AS VARCHAR[]));
+----
+NULL
+
+query ?
 SELECT map(CAST(NULL AS VARCHAR[]), CAST(NULL AS VARCHAR[]));
 ----
 NULL
