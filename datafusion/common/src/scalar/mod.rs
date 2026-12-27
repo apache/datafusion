@@ -67,6 +67,7 @@ use arrow::array::{
     downcast_array, downcast_run_array, make_comparator, new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::compute::SortOptions;
 use arrow::compute::kernels::cast::{CastOptions, cast_with_options};
 use arrow::compute::kernels::numeric::{
     add, add_wrapping, div, mul, mul_wrapping, rem, sub, sub_wrapping,
@@ -880,33 +881,17 @@ fn partial_cmp_list(arr1: &dyn Array, arr2: &dyn Array) -> Option<Ordering> {
     let arr1 = first_array_for_list(arr1);
     let arr2 = first_array_for_list(arr2);
 
-    let min_length = arr1.len().min(arr2.len());
-    let arr1_trimmed = arr1.slice(0, min_length);
-    let arr2_trimmed = arr2.slice(0, min_length);
+    // In Postgres, NULL values in lists are always considered to be greater than non-NULL values:
+    //
+    // $ SELECT ARRAY[NULL]::integer[] > ARRAY[1]
+    // true
+    let options = SortOptions::default().nulls_last();
+    let comparator = make_comparator(&arr1, &arr2, options).ok()?;
 
-    let lt_res = arrow::compute::kernels::cmp::lt(&arr1_trimmed, &arr2_trimmed).ok()?;
-    let eq_res = arrow::compute::kernels::cmp::eq(&arr1_trimmed, &arr2_trimmed).ok()?;
-
-    for j in 0..lt_res.len() {
-        // In Postgres, NULL values in lists are always considered to be greater than non-NULL values:
-        //
-        // $ SELECT ARRAY[NULL]::integer[] > ARRAY[1]
-        // true
-        //
-        // These next two if statements are introduced for replicating Postgres behavior, as
-        // arrow::compute does not account for this.
-        if arr1_trimmed.is_null(j) && !arr2_trimmed.is_null(j) {
-            return Some(Ordering::Greater);
-        }
-        if !arr1_trimmed.is_null(j) && arr2_trimmed.is_null(j) {
-            return Some(Ordering::Less);
-        }
-
-        if lt_res.is_valid(j) && lt_res.value(j) {
-            return Some(Ordering::Less);
-        }
-        if eq_res.is_valid(j) && !eq_res.value(j) {
-            return Some(Ordering::Greater);
+    for i in 0..arr1.len().min(arr2.len()) {
+        let ordering = comparator(i, i);
+        if ordering.is_ne() {
+            return Some(ordering);
         }
     }
 
