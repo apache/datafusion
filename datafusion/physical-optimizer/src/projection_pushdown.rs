@@ -819,7 +819,7 @@ fn holds_leaf(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
 ///
 /// `RepartitionExec::preserve_order` is not enough to decide this, because a
 /// repartition of a single input partition keeps the order without it.
-pub(crate) fn keeps_orderings(
+fn keeps_orderings(
     old_plan: &Arc<dyn ExecutionPlan>,
     new_plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<bool> {

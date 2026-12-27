@@ -49,25 +49,18 @@ use crate::limit_pushdown::push_down_limits;
 use crate::optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
 };
-use crate::projection_pushdown::keeps_orderings;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_plan::SortOrderPushdownResult;
 use datafusion_physical_plan::buffer::BufferExec;
-use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::statistics::StatisticsContext;
-use datafusion_physical_plan::union::UnionExec;
-use datafusion_physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
-};
-use std::any::Any;
+use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use std::sync::Arc;
 
 /// A PhysicalOptimizerRule that attempts to push down sort requirements to data sources.
@@ -337,66 +330,17 @@ fn select_inexact_input(
         .equivalence_properties()
         .extract_common_sort_prefix(sort.expr().clone())?;
     if satisfied {
-        // A pass-through sort can expose a longer ordering to its parent.
-        let preserved = inner
-            .equivalence_properties()
-            .ordering_satisfy(sort.expr().clone())?
-            && keeps_orderings(input, &inner)?;
-        return Ok(preserved.then_some(inner));
+        // The sort already passes its input through, so a rewrite gains nothing.
+        return Ok(None);
     }
     if sort.fetch().is_none() || prefix.is_empty() {
         return Ok(Some(inner));
     }
 
-    let preserves_prefix = |plan: &Arc<dyn ExecutionPlan>| -> Result<bool> {
-        let (new_prefix, satisfied) = plan
-            .equivalence_properties()
-            .extract_common_sort_prefix(sort.expr().clone())?;
-        Ok(satisfied || new_prefix.starts_with(&prefix))
-    };
-    if preserves_prefix(&inner)? {
-        return Ok(Some(inner));
-    }
-
-    let mixed = preserve_union_prefix(input, &inner, &prefix)?;
-    Ok((!Arc::ptr_eq(input, &mixed) && preserves_prefix(&mixed)?).then_some(mixed))
-}
-
-/// UnionExec rewrites its inputs independently, in order. Keep rewrites
-/// that preserve the common prefix even if another branch loses it.
-fn preserve_union_prefix(
-    input: &Arc<dyn ExecutionPlan>,
-    candidate: &Arc<dyn ExecutionPlan>,
-    prefix: &[PhysicalSortExpr],
-) -> Result<Arc<dyn ExecutionPlan>> {
-    // Only pair concrete nodes. A delegating wrapper may have different children.
-    let before = input.as_ref() as &dyn Any;
-    let after = candidate.as_ref() as &dyn Any;
-    if before.type_id() == after.type_id()
-        && (before.is::<BufferExec>() || before.is::<CooperativeExec>())
-    {
-        let child =
-            preserve_union_prefix(input.children()[0], candidate.children()[0], prefix)?;
-        return replace_children_if_necessary(Arc::clone(input), vec![child]);
-    }
-    let (Some(old), Some(new)) = (
-        before.downcast_ref::<UnionExec>(),
-        after.downcast_ref::<UnionExec>(),
-    ) else {
-        return Ok(Arc::clone(input));
-    };
-    let mut inputs = old.inputs().clone();
-    for (child, rewritten) in inputs.iter_mut().zip(new.inputs()) {
-        if child.output_partitioning().partition_count()
-            == rewritten.output_partitioning().partition_count()
-            && rewritten
-                .equivalence_properties()
-                .ordering_satisfy(prefix.iter().cloned())?
-        {
-            *child = Arc::clone(rewritten);
-        }
-    }
-    replace_children_if_necessary(Arc::clone(input), inputs)
+    let (new_prefix, satisfied) = inner
+        .equivalence_properties()
+        .extract_common_sort_prefix(sort.expr().clone())?;
+    Ok((satisfied || new_prefix.starts_with(&prefix)).then_some(inner))
 }
 
 /// Whether a merge with `merge_fetch` returns the same rows when the
@@ -443,6 +387,7 @@ mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_expr::Operator;
+    use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::expressions::{binary, col, lit};
     use datafusion_physical_plan::filter::FilterExec;
     use datafusion_physical_plan::test::TestMemoryExec;
@@ -469,7 +414,6 @@ mod tests {
         // A constant key satisfies the entire ordering with an empty prefix.
         let sort = SortExec::new([a.clone()].into(), Arc::clone(&input));
         assert!(select_inexact_input(&sort, by_b)?.is_none());
-        assert!(select_inexact_input(&sort, Arc::clone(&input))?.is_some());
 
         // TopK can stop within ties on a using [b]. An equally long prefix
         // of [a] loses that benefit. A sort without a fetch uses neither.

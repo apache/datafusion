@@ -1906,7 +1906,7 @@ fn test_inexact_pushdown_preserves_union_ordering() -> Result<()> {
 
     let mut config = ConfigOptions::new();
     config.optimizer.enable_sort_pushdown = true;
-    for (fetch, expected) in [(Some(3), &prefix), (None, &short)] {
+    for fetch in [Some(3), None] {
         let sort = sort_exec_with_fetch_and_preserve_partitioning(
             ordering.clone(),
             fetch,
@@ -1917,8 +1917,7 @@ fn test_inexact_pushdown_preserves_union_ordering() -> Result<()> {
         let merge = optimized.downcast_ref::<SortPreservingMergeExec>().unwrap();
         let sort = merge.input().downcast_ref::<SortExec>().unwrap();
         let buffer = sort.input().downcast_ref::<BufferExec>().unwrap();
-        // Only TopK needs the full prefix. Both sorts can push into the left scan.
-        assert_eq!(sort.input().output_ordering(), Some(expected));
+        assert_eq!(sort.input().output_ordering(), Some(&prefix));
         let left = displayable(buffer.input().children()[0].as_ref())
             .one_line()
             .to_string();
