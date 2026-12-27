@@ -13,6 +13,7 @@ use arrow::util::bench_util::{
     create_boolean_array, create_primitive_array, create_string_array_with_len,
 };
 use datafusion_common::instant::Instant;
+use datafusion_common::memory_tracking::{MemoryAccount, TrackingAllocator};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 fn prepare_typed_groups_accumulator(
     is_first: bool,
     value_type: DataType,
+    allocator: TrackingAllocator,
 ) -> Box<dyn GroupsAccumulator> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("value", value_type.clone(), true),
@@ -77,7 +79,7 @@ fn prepare_typed_groups_accumulator(
         LastValue::new().groups_accumulator_supported(make_args())
     };
     if !supported {
-        return build_fallback_adapter(is_first, value_type);
+        return build_fallback_adapter(is_first, value_type, allocator);
     }
     if is_first {
         FirstValue::new()
@@ -100,40 +102,44 @@ fn prepare_typed_groups_accumulator(
 fn build_fallback_adapter(
     is_first: bool,
     value_type: DataType,
+    allocator: TrackingAllocator,
 ) -> Box<dyn GroupsAccumulator> {
-    Box::new(GroupsAccumulatorAdapter::new(move || {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("value", value_type.clone(), true),
-            Field::new("ord", DataType::Int64, true),
-        ]));
-        let sort_expr = PhysicalSortExpr {
-            expr: col("ord", &schema)?,
-            options: SortOptions::default(),
-        };
-        let value_field: Arc<Field> =
-            Field::new("value", value_type.clone(), true).into();
-        let value_expr = col("value", &schema)?;
-        let accumulator_args = AccumulatorArgs {
-            return_field: Arc::clone(&value_field),
-            schema: &schema,
-            expr_fields: std::slice::from_ref(&value_field),
-            ignore_nulls: false,
-            order_bys: std::slice::from_ref(&sort_expr),
-            is_reversed: false,
-            name: if is_first {
-                "FIRST_VALUE(value ORDER BY ord)"
+    Box::new(GroupsAccumulatorAdapter::new(
+        move || {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("value", value_type.clone(), true),
+                Field::new("ord", DataType::Int64, true),
+            ]));
+            let sort_expr = PhysicalSortExpr {
+                expr: col("ord", &schema)?,
+                options: SortOptions::default(),
+            };
+            let value_field: Arc<Field> =
+                Field::new("value", value_type.clone(), true).into();
+            let value_expr = col("value", &schema)?;
+            let accumulator_args = AccumulatorArgs {
+                return_field: Arc::clone(&value_field),
+                schema: &schema,
+                expr_fields: std::slice::from_ref(&value_field),
+                ignore_nulls: false,
+                order_bys: std::slice::from_ref(&sort_expr),
+                is_reversed: false,
+                name: if is_first {
+                    "FIRST_VALUE(value ORDER BY ord)"
+                } else {
+                    "LAST_VALUE(value ORDER BY ord)"
+                },
+                is_distinct: false,
+                exprs: std::slice::from_ref(&value_expr),
+            };
+            if is_first {
+                FirstValue::new().accumulator(accumulator_args)
             } else {
-                "LAST_VALUE(value ORDER BY ord)"
-            },
-            is_distinct: false,
-            exprs: std::slice::from_ref(&value_expr),
-        };
-        if is_first {
-            FirstValue::new().accumulator(accumulator_args)
-        } else {
-            LastValue::new().accumulator(accumulator_args)
-        }
-    }))
+                LastValue::new().accumulator(accumulator_args)
+            }
+        },
+        allocator,
+    ))
 }
 
 fn create_trivial_accumulator(
@@ -169,10 +175,14 @@ fn evaluate_bench(
     let value_type = values.data_type().clone();
 
     c.bench_function(name, |b| {
+        let tracker = MemoryAccount::default();
         b.iter_batched(
             || {
-                let mut accumulator =
-                    prepare_typed_groups_accumulator(is_first, value_type.clone());
+                let mut accumulator = prepare_typed_groups_accumulator(
+                    is_first,
+                    value_type.clone(),
+                    tracker.allocator(),
+                );
                 accumulator
                     .update_batch(
                         &[Arc::clone(&values), Arc::clone(&ord)],
@@ -216,10 +226,14 @@ fn update_bench(
     ]));
 
     c.bench_function(name, |b| {
+        let tracker = MemoryAccount::default();
         b.iter_batched(
             || {
-                let mut accumulator =
-                    prepare_typed_groups_accumulator(is_first, value_type.clone());
+                let mut accumulator = prepare_typed_groups_accumulator(
+                    is_first,
+                    value_type.clone(),
+                    tracker.allocator(),
+                );
                 accumulator
                     .update_batch(
                         &[Arc::clone(&values), Arc::clone(&worst_ord)],
@@ -276,11 +290,15 @@ fn merge_bench(
     ]));
 
     c.bench_function(name, |b| {
+        let tracker = MemoryAccount::default();
         b.iter_batched(
             || {
                 // Prebuild accumulator
-                let mut accumulator =
-                    prepare_typed_groups_accumulator(is_first, value_type.clone());
+                let mut accumulator = prepare_typed_groups_accumulator(
+                    is_first,
+                    value_type.clone(),
+                    tracker.allocator(),
+                );
                 accumulator
                     .update_batch(
                         &[Arc::clone(&values), Arc::clone(&worst_ord)],
@@ -456,6 +474,7 @@ fn run_coalesce_variant(
     group_indices: &[usize],
     num_groups: usize,
 ) {
+    let tracker = MemoryAccount::default();
     // Pre-rewrite: one accumulator per column.
     c.bench_function(
         &format!("{name} separate x{} {variant}", column_values.len()),
@@ -468,6 +487,7 @@ fn run_coalesce_variant(
                             let mut acc = prepare_typed_groups_accumulator(
                                 true,
                                 values.data_type().clone(),
+                                tracker.allocator(),
                             );
                             acc.update_batch(
                                 &[Arc::clone(values), Arc::clone(worst_ord)],
@@ -508,6 +528,7 @@ fn run_coalesce_variant(
                 let mut acc = prepare_typed_groups_accumulator(
                     true,
                     struct_values.data_type().clone(),
+                    tracker.allocator(),
                 );
                 acc.update_batch(
                     &[Arc::clone(struct_values), Arc::clone(worst_ord)],

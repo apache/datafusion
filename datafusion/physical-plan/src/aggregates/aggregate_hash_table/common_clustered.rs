@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
+use datafusion_common::memory_tracking::TrackingAllocator;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo};
 
@@ -174,6 +175,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         aggregate_mode: &AggregateMode,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
         metrics: ClusteredAggregateTableMetrics,
+        allocator: Option<TrackingAllocator>,
     ) -> Result<Self> {
         let group_clustering = GroupClustering::try_new(group_clustering_mode)?;
         let group_schema = agg.group_by().group_schema(input_schema)?;
@@ -190,8 +192,11 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
             .zip(filters)
             .zip(metrics.submetrics.iter())
             .map(|(((agg_expr, arguments), filter), submetrics)| {
-                let accumulator =
-                    create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
+                let accumulator = create_group_accumulator(
+                    agg_expr,
+                    Arc::clone(submetrics),
+                    allocator,
+                )?;
                 let arguments = arguments
                     .into_iter()
                     .map(|expr| AggregateArgument::try_new(expr, input_schema))
@@ -202,6 +207,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
+                    allocator,
                 ))
             })
             .collect::<Result<_>>()?;

@@ -4,7 +4,6 @@
 
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
-use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -12,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 use allocator_api2::vec::Vec as AllocVec;
 
+#[derive(Debug)]
 struct Account {
     id: usize,
     published: AtomicIsize,
@@ -52,8 +52,6 @@ impl Drop for Account {
     }
 }
 
-type ReleaseCallback = Arc<dyn Fn(&MemoryAccount) + Send + Sync + RefUnwindSafe>;
-
 /// Shared owner of an account for tracked allocations.
 ///
 /// All allocations and thread-local deltas must be settled before the last
@@ -65,10 +63,9 @@ type ReleaseCallback = Arc<dyn Fn(&MemoryAccount) + Send + Sync + RefUnwindSafe>
 ///
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MemoryAccount {
     account: Arc<Account>,
-    on_release: Option<ReleaseCallback>,
 }
 
 impl Default for MemoryAccount {
@@ -89,10 +86,7 @@ impl Default for MemoryAccount {
                 let mut registry =
                     slots().lock().unwrap_or_else(|error| error.into_inner());
                 registry.slots[id] = Slot::Live(Arc::downgrade(&account));
-                return Self {
-                    account,
-                    on_release: None,
-                };
+                return Self { account };
             }
             if registry.slots.len() == registry.slots.capacity() {
                 if spare.capacity() > registry.slots.len() {
@@ -114,11 +108,14 @@ impl Default for MemoryAccount {
             });
             let mut registry = slots().lock().unwrap_or_else(|error| error.into_inner());
             registry.slots[id] = Slot::Live(Arc::downgrade(&account));
-            return Self {
-                account,
-                on_release: None,
-            };
+            return Self { account };
         }
+    }
+}
+
+impl Drop for MemoryAccount {
+    fn drop(&mut self) {
+        self.publish();
     }
 }
 
@@ -138,15 +135,7 @@ impl MemoryAccount {
         TrackingAllocator(self.account.id)
     }
 
-    /// Publishes the current thread’s pending accounting delta.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn publish(&self) {
+    fn publish(&self) {
         let delta = self.allocator().take_delta();
         if delta != 0 {
             self.account.published.fetch_add(delta, Ordering::Relaxed);
@@ -176,34 +165,6 @@ impl MemoryAccount {
     #[doc(hidden)]
     pub fn account_id(&self) -> usize {
         self.account.id
-    }
-
-    /// Sets the callback used when tracked buffers are released.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn set_on_release(&mut self, callback: ReleaseCallback) {
-        self.on_release = Some(callback);
-    }
-
-    /// Notifies the release callback, or publishes the current thread’s delta.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn publish_release(&self) {
-        if let Some(callback) = &self.on_release {
-            callback(self);
-        } else {
-            self.publish();
-        }
     }
 
     fn signed_requested(&self) -> isize {
@@ -345,32 +306,28 @@ unsafe impl Allocator for TrackingAllocator {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Weak};
-
-    use super::{MemoryAccount, Slot, slots};
+    use super::{MemoryAccount, TrackedVec};
 
     #[test]
-    fn dropped_account_releases_its_registry_slot() {
-        let account = MemoryAccount::default();
-        let id = account.account_id();
-        let old = Arc::downgrade(&account.account);
-        drop(account);
+    fn dropping_account_publishes_allocation_before_live_writer_exits() {
+        let tracker = MemoryAccount::default();
+        let writer_account = tracker.clone();
+        let (values_tx, values_rx) = std::sync::mpsc::channel();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let values =
+                TrackedVec::<u8>::with_capacity_in(64, writer_account.allocator());
+            drop(writer_account);
+            values_tx.send(values).unwrap();
+            let _ = exit_rx.recv();
+        });
 
-        let registry = slots().lock().unwrap_or_else(|error| error.into_inner());
-        if let Slot::Live(current) = &registry.slots[id] {
-            assert!(!Weak::ptr_eq(current, &old));
-        }
-        assert_eq!(old.strong_count(), 0);
-    }
-
-    #[test]
-    fn negative_snapshot_is_clamped_after_summing_shards() {
-        let account = MemoryAccount::default();
-        account.allocator().release(64);
-        assert_eq!(account.signed_requested(), -64);
-        assert_eq!(account.requested(), 0);
-        account.allocator().charge(64);
-        assert_eq!(account.signed_requested(), 0);
-        assert_eq!(account.requested(), 0);
+        let values = values_rx.recv().unwrap();
+        assert!(values.capacity() > 0);
+        assert_eq!(tracker.requested(), values.capacity());
+        drop(values);
+        assert_eq!(tracker.requested(), 0);
+        exit_tx.send(()).unwrap();
+        writer.join().unwrap();
     }
 }

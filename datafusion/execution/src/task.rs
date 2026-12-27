@@ -6,16 +6,12 @@ use crate::{
     config::SessionConfig, memory_pool::MemoryPool, registry::FunctionRegistry,
     runtime_env::RuntimeEnv,
 };
+use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{Result, internal_datafusion_err, plan_datafusion_err};
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
-use std::any::{Any, TypeId};
-use std::collections::HashSet;
-use std::sync::Mutex;
-use std::{collections::HashMap, sync::Arc};
-
-type TaskExtensions =
-    HashMap<(TypeId, usize), (Option<Arc<()>>, Arc<dyn Any + Send + Sync>)>;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 /// Task Execution Context
 ///
@@ -58,7 +54,7 @@ pub struct TaskContext {
     window_functions: HashMap<String, Arc<WindowUDF>>,
     /// Runtime environment associated with this task context
     runtime: Arc<RuntimeEnv>,
-    task_extensions: Mutex<TaskExtensions>,
+    memory_account: OnceLock<MemoryAccount>,
 }
 
 impl Default for TaskContext {
@@ -75,7 +71,7 @@ impl Default for TaskContext {
             aggregate_functions: HashMap::new(),
             window_functions: HashMap::new(),
             runtime,
-            task_extensions: Mutex::new(HashMap::new()),
+            memory_account: OnceLock::new(),
         }
     }
 }
@@ -106,37 +102,8 @@ impl TaskContext {
             aggregate_functions,
             window_functions,
             runtime,
-            task_extensions: Mutex::new(HashMap::new()),
+            memory_account: OnceLock::new(),
         }
-    }
-
-    /// Get or initialize a value scoped to this task and optional plan node.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn task_extension<T: Any + Send + Sync>(
-        &self,
-        node: Option<&Arc<()>>,
-        create: impl FnOnce() -> T,
-    ) -> Arc<T> {
-        let key = (
-            TypeId::of::<T>(),
-            node.map_or(0, |id| Arc::as_ptr(id) as usize),
-        );
-        let mut extensions = self
-            .task_extensions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = extensions
-            .entry(key)
-            .or_insert_with(|| (node.cloned(), Arc::new(create())));
-        Arc::clone(&entry.1)
-            .downcast::<T>()
-            .expect("extension type matches key")
     }
 
     /// Return the SessionConfig associated with this [TaskContext]
@@ -157,6 +124,18 @@ impl TaskContext {
     /// Return the [`MemoryPool`] associated with this [TaskContext]
     pub fn memory_pool(&self) -> &Arc<dyn MemoryPool> {
         &self.runtime.memory_pool
+    }
+
+    /// Return the memory account associated with this task context.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn memory_account(&self) -> &MemoryAccount {
+        self.memory_account.get_or_init(MemoryAccount::default)
     }
 
     /// Return the [RuntimeEnv] associated with this [TaskContext]
@@ -188,12 +167,6 @@ impl TaskContext {
 
     /// Update the [`RuntimeEnv`]
     pub fn with_runtime(mut self, runtime: Arc<RuntimeEnv>) -> Self {
-        if !Arc::ptr_eq(&self.runtime, &runtime) {
-            self.task_extensions
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
         self.runtime = runtime;
         self
     }

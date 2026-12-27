@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -95,6 +96,7 @@ pub(crate) struct ClusteredSingleAggregateStream {
     baseline_metrics: BaselineMetrics,
     batch_size: usize,
     state: Option<ClusteredSingleAggregateState>,
+    account: MemoryAccount,
 }
 
 /// See comments at `poll_next()` for details.
@@ -163,11 +165,13 @@ impl ClusteredSingleAggregateStream {
             AggregateMode::Partial,
         )?);
 
+        let account = context.memory_account().clone();
         let table = ClusteredAggregateTable::<SingleMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             Arc::clone(&state_schema),
+            Some(account.allocator()),
         )?;
 
         let can_spill =
@@ -206,6 +210,7 @@ impl ClusteredSingleAggregateStream {
                 table,
                 spill_context,
             }),
+            account,
         })
     }
 
@@ -304,6 +309,7 @@ impl ClusteredSingleAggregateStream {
                 let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
                 let timer = elapsed_compute.timer();
                 let result = table.aggregate_batch(&batch);
+                self.account.requested();
                 timer.done();
 
                 if let Err(e) = result {
@@ -372,6 +378,7 @@ impl ClusteredSingleAggregateStream {
                             // so that reserving the remaining groups can succeed.
                             table.shrink_to_fit();
                         }
+                        self.account.requested();
                         let table_memory = Self::reservation_size_for_table(
                             &table,
                             spill_context.as_deref(),
@@ -415,6 +422,7 @@ impl ClusteredSingleAggregateStream {
                         let timer = elapsed_compute.timer();
                         let result = table.take_completed_result_batch();
                         drop(table);
+                        self.account.requested();
                         timer.done();
                         match result {
                             Ok(Some(batch)) => self.start_outputting(
@@ -476,6 +484,7 @@ impl ClusteredSingleAggregateStream {
         match result {
             // Finished spilling the aggregate table, continue aggregating from input
             Ok(()) => {
+                self.account.requested();
                 ControlFlow::Continue(ClusteredSingleAggregateState::ReadingInput {
                     table,
                     spill_context: Some(spill_context),
@@ -517,6 +526,7 @@ impl ClusteredSingleAggregateStream {
             Ok(()) => {
                 let metrics = table.metrics();
                 drop(table);
+                self.account.requested();
                 match self.reservation.try_resize(0) {
                     Ok(()) => (*spill_context).into_replay_stream(
                         &self.baseline_metrics,
@@ -741,6 +751,7 @@ impl Stream for ClusteredSingleAggregateStream {
                     self.close_input();
                     self.reservation.free();
                     self.state = Some(ClusteredSingleAggregateState::Error);
+                    self.account.requested();
                     return Poll::Ready(Some(Err(e)));
                 }
                 ControlFlow::Break((poll, next_state)) => {

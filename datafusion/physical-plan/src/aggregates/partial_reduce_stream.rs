@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
@@ -81,6 +82,7 @@ pub(crate) struct PartialReduceHashAggregateStream {
     ///
     /// This will be None after the stream is created
     hash_table: Option<AggregateHashTable<PartialReduceMarker>>,
+    account: MemoryAccount,
 }
 
 #[derive(PartialEq)]
@@ -109,11 +111,13 @@ impl PartialReduceHashAggregateStream {
         let early_emit_count =
             MetricBuilder::new(&agg.metrics).counter("early_emit_count", partition);
 
+        let account = context.memory_account().clone();
         let hash_table = AggregateHashTable::<PartialReduceMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             batch_size,
+            Some(account.allocator()),
         )?;
 
         let reservation =
@@ -135,6 +139,7 @@ impl PartialReduceHashAggregateStream {
             reservation,
             early_emit_count,
             hash_table: Some(hash_table),
+            account,
         })
     }
 
@@ -173,6 +178,7 @@ impl PartialReduceHashAggregateStream {
                                 "Partial reduce hash aggregate ran out of memory with no aggregated groups"
                             )
                         })?;
+                        self.account.requested();
 
                         self.early_emit_count.add(1);
                         timer.done();
@@ -206,7 +212,9 @@ impl PartialReduceHashAggregateStream {
         hash_table: &mut AggregateHashTable<PartialReduceMarker>,
     ) -> Result<HandleInputResult> {
         debug_assert!(hash_table.is_building());
-        hash_table.aggregate_batch(batch)?;
+        let result = hash_table.aggregate_batch(batch);
+        self.account.requested();
+        result?;
 
         let resize_result = self.reservation.try_resize(hash_table.memory_size());
         match resize_result {
@@ -313,6 +321,7 @@ impl PartialReduceHashAggregateStream {
                 self.reservation.try_resize(0)?;
                 return Ok(());
             };
+            self.account.requested();
 
             debug_assert!(batch.num_rows() > 0);
 

@@ -13,7 +13,7 @@ use arrow::compute::prep_null_mask_filter;
 use arrow::datatypes::SchemaRef;
 use arrow::downcast_dictionary_array;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
+use datafusion_common::memory_tracking::TrackingAllocator;
 use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -56,14 +56,7 @@ pub(in crate::aggregates) struct FinalMarker;
 pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
-) -> Result<Box<dyn GroupsAccumulator>> {
-    create_group_accumulator_with_tracker(agg_expr, metrics, None)
-}
-
-fn create_group_accumulator_with_tracker(
-    agg_expr: &Arc<AggregateFunctionExpr>,
-    metrics: Arc<dyn AggregateMetrics>,
-    tracker: Option<&MemoryAccount>,
+    allocator: Option<TrackingAllocator>,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator_with_metrics(metrics)
@@ -73,15 +66,17 @@ fn create_group_accumulator_with_tracker(
             "Creating GroupsAccumulatorAdapter for {}: {agg_expr:?}",
             agg_expr.name()
         );
-        let agg_expr = Arc::clone(agg_expr);
-        let mut adapter = if let Some(tracker) = tracker {
-            GroupsAccumulatorAdapter::new_with_shared_tracker(
-                move || agg_expr.create_accumulator(),
-                tracker.clone(),
-            )
-        } else {
-            GroupsAccumulatorAdapter::new(move || agg_expr.create_accumulator())
+        let Some(allocator) = allocator else {
+            return internal_err!(
+                "Aggregate {} requires a tracking allocator for its groups accumulator adapter",
+                agg_expr.name()
+            );
         };
+        let agg_expr = Arc::clone(agg_expr);
+        let mut adapter = GroupsAccumulatorAdapter::new(
+            move || agg_expr.create_accumulator(),
+            allocator,
+        );
         adapter.set_metrics(metrics);
         Ok(Box::new(adapter))
     }
@@ -155,7 +150,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         state_schema: SchemaRef,
         batch_size: usize,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
-        tracker: Option<&MemoryAccount>,
+        allocator: Option<TrackingAllocator>,
     ) -> Result<Self> {
         if batch_size == 0 {
             return internal_err!("AggregateHashTable requires config batch_size >= 1");
@@ -175,10 +170,10 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .zip(filters)
             .zip(metrics.submetrics.iter())
             .map(|(((agg_expr, arguments), filter), submetrics)| {
-                let accumulator = create_group_accumulator_with_tracker(
+                let accumulator = create_group_accumulator(
                     agg_expr,
                     Arc::clone(submetrics),
-                    tracker,
+                    allocator,
                 )?;
                 let arguments = arguments
                     .into_iter()
@@ -190,6 +185,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
+                    allocator,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -563,6 +559,8 @@ pub(super) struct HashAggregateAccumulator {
 
     /// Optional internal metrics owned by this aggregate expression.
     submetrics: Arc<dyn AggregateMetrics>,
+
+    allocator: Option<TrackingAllocator>,
 }
 
 pub(super) type AggregateAccumulator = HashAggregateAccumulator;
@@ -776,6 +774,7 @@ impl HashAggregateAccumulator {
         filter: Option<Arc<dyn PhysicalExpr>>,
         accumulator: Box<dyn GroupsAccumulator>,
         submetrics: Arc<dyn AggregateMetrics>,
+        allocator: Option<TrackingAllocator>,
     ) -> Self {
         let filter = filter.map(|predicate| AggregateFilter::new(predicate, &arguments));
         Self {
@@ -784,14 +783,18 @@ impl HashAggregateAccumulator {
             filter,
             accumulator,
             submetrics,
+            allocator,
         }
     }
 
     /// Construct a new accumulator with the same definition, but with empty internal
     /// state buffers (empty [`GroupsAccumulator`]).
     pub(super) fn empty_like(&self) -> Result<Self> {
-        let accumulator =
-            create_group_accumulator(&self.aggregate_expr, Arc::clone(&self.submetrics))?;
+        let accumulator = create_group_accumulator(
+            &self.aggregate_expr,
+            Arc::clone(&self.submetrics),
+            self.allocator,
+        )?;
         Ok(Self::new(
             Arc::clone(&self.aggregate_expr),
             self.arguments
@@ -803,6 +806,7 @@ impl HashAggregateAccumulator {
                 .map(|filter| Arc::clone(filter.predicate())),
             accumulator,
             Arc::clone(&self.submetrics),
+            self.allocator,
         ))
     }
 
@@ -1012,6 +1016,7 @@ mod tests {
         ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Schema,
         UInt8Type,
     };
+    use datafusion_common::memory_tracking::MemoryAccount;
     use datafusion_expr::AggregateMetric;
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, sum::sum_udaf};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -1048,9 +1053,12 @@ mod tests {
     fn distinct_adapter(
         aggregate_expr: Arc<AggregateFunctionExpr>,
         metrics: Arc<dyn AggregateMetrics>,
+        allocator: TrackingAllocator,
     ) -> GroupsAccumulatorAdapter {
-        let mut adapter =
-            GroupsAccumulatorAdapter::new(move || aggregate_expr.create_accumulator());
+        let mut adapter = GroupsAccumulatorAdapter::new(
+            move || aggregate_expr.create_accumulator(),
+            allocator,
+        );
         adapter.set_metrics(metrics);
         adapter
     }
@@ -1072,12 +1080,14 @@ mod tests {
         );
         let metric_resolutions = Arc::new(AtomicUsize::new(0));
         let metric_durations = Arc::new(AtomicUsize::new(0));
+        let account = MemoryAccount::default();
         let mut accumulator = distinct_adapter(
             aggregate_expr,
             Arc::new(CountingMetrics {
                 resolutions: Arc::clone(&metric_resolutions),
                 durations: Arc::clone(&metric_durations),
             }),
+            account.allocator(),
         );
         let values: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3]));
 
@@ -1107,12 +1117,14 @@ mod tests {
         );
         let metric_resolutions = Arc::new(AtomicUsize::new(0));
         let metric_durations = Arc::new(AtomicUsize::new(0));
+        let account = MemoryAccount::default();
         let mut accumulator = distinct_adapter(
             aggregate_expr,
             Arc::new(CountingMetrics {
                 resolutions: Arc::clone(&metric_resolutions),
                 durations: Arc::clone(&metric_durations),
             }),
+            account.allocator(),
         );
 
         let mut state = ListBuilder::new(UInt32Builder::new());
@@ -1312,13 +1324,14 @@ mod tests {
                 .build()?,
         );
         let accumulator =
-            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics))?;
+            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics), None)?;
         Ok(HashAggregateAccumulator::new(
             aggregate_expr,
             vec![AggregateArgument::try_new(argument, schema)?],
             Some(Arc::new(Column::new(filter_name, filter_index))),
             accumulator,
             submetrics,
+            None,
         ))
     }
 

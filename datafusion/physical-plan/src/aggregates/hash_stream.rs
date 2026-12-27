@@ -8,9 +8,7 @@
 //! for details.
 
 use std::mem::size_of;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -32,191 +30,7 @@ use crate::metrics::{
     BaselineMetrics, MetricBuilder, MetricCategory, RecordOutput, SpillMetrics,
 };
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
-use crate::{RecordBatchStream, SendableRecordBatchStream, metrics};
-
-struct SharedBufferReservation {
-    reservation: Mutex<MemoryReservation>,
-    trace: bool,
-}
-
-impl SharedBufferReservation {
-    fn sync(&self, tracker: &MemoryAccount, allow_growth: bool) -> Result<()> {
-        let reservation = self.reservation.lock().unwrap_or_else(|e| e.into_inner());
-        let before = reservation.size();
-        let requested = tracker.requested();
-        let target = if allow_growth {
-            requested
-        } else {
-            requested.min(before)
-        };
-        let result = reservation.try_resize(target);
-        if self.trace && (before != reservation.size() || result.is_err()) {
-            eprintln!(
-                "group_memory_account id={} requested={} reserved={} status={}",
-                tracker.account_id(),
-                requested,
-                reservation.size(),
-                if result.is_ok() { "ok" } else { "error" }
-            );
-        }
-        result
-    }
-}
-
-struct HashBufferAccount {
-    tracker: MemoryAccount,
-    reservation: Mutex<Weak<SharedBufferReservation>>,
-}
-
-#[derive(Clone)]
-struct HashBufferLease {
-    tracker: MemoryAccount,
-    reservation: Arc<SharedBufferReservation>,
-}
-
-impl HashBufferAccount {
-    fn for_stream(
-        agg: &AggregateExec,
-        context: &TaskContext,
-        partition: usize,
-    ) -> Option<HashBufferLease> {
-        let mode = std::env::var("DATAFUSION_GROUP_MEMORY_ACCOUNT").ok()?;
-        Self::for_mode(agg, context, partition, &mode)
-    }
-
-    fn for_mode(
-        agg: &AggregateExec,
-        context: &TaskContext,
-        partition: usize,
-        mode: &str,
-    ) -> Option<HashBufferLease> {
-        if agg
-            .aggr_expr()
-            .iter()
-            .all(|expr| expr.groups_accumulator_supported())
-        {
-            return None;
-        }
-        let node = match mode {
-            "operator" => Some(&agg.tracking_identity),
-            "query" => None,
-            _ => return None,
-        };
-        let account = context.task_extension(node, || Self {
-            tracker: MemoryAccount::default(),
-            reservation: Mutex::new(Weak::new()),
-        });
-        let mut weak = account
-            .reservation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let reservation = weak.upgrade().unwrap_or_else(|| {
-            let reservation = Arc::new(SharedBufferReservation {
-                reservation: Mutex::new(
-                    MemoryConsumer::new("HashAggregateAdapterBuffers")
-                        .with_can_spill(true)
-                        .register(context.memory_pool()),
-                ),
-                trace: std::env::var_os("DATAFUSION_GROUP_MEMORY_TRACE").is_some(),
-            });
-            *weak = Arc::downgrade(&reservation);
-            reservation
-        });
-        drop(weak);
-        let mut tracker = account.tracker.clone();
-        let callback_reservation = Arc::clone(&reservation);
-        tracker.set_on_release(Arc::new(move |tracker| {
-            let _ = callback_reservation.sync(tracker, false);
-        }));
-        if reservation.trace {
-            let adapters = agg
-                .aggr_expr()
-                .iter()
-                .filter(|expr| !expr.groups_accumulator_supported())
-                .count();
-            eprintln!(
-                "group_memory_attach mode={mode} account={} node={:p} partition={partition} adapters={adapters} aggregate_mode={:?}",
-                tracker.account_id(),
-                Arc::as_ptr(&agg.tracking_identity),
-                agg.mode
-            );
-        }
-        Some(HashBufferLease {
-            tracker,
-            reservation,
-        })
-    }
-}
-
-impl HashBufferLease {
-    fn sync(&self) -> Result<()> {
-        self.reservation.sync(&self.tracker, true)
-    }
-
-    fn release(&self) {
-        let _ = self.reservation.sync(&self.tracker, false);
-    }
-}
-
-struct TrackedHashStream {
-    inner: Option<SendableRecordBatchStream>,
-    schema: SchemaRef,
-    account: Option<HashBufferLease>,
-}
-
-impl Stream for TrackedHashStream {
-    type Item = Result<RecordBatch>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let Some(inner) = self.inner.as_mut() else {
-            return Poll::Ready(None);
-        };
-        let result = inner.as_mut().poll_next(cx);
-        let terminal = matches!(&result, Poll::Ready(None | Some(Err(_))));
-        if terminal {
-            self.inner.take();
-            if let Some(account) = self.account.take() {
-                account.release();
-            }
-        } else if let Some(account) = &self.account {
-            account.release();
-        }
-        result
-    }
-}
-
-impl RecordBatchStream for TrackedHashStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-}
-
-impl Drop for TrackedHashStream {
-    fn drop(&mut self) {
-        self.inner.take();
-        if let Some(account) = self.account.take() {
-            account.release();
-        }
-    }
-}
-
-fn wrap_tracked_stream(
-    stream: SendableRecordBatchStream,
-    account: Option<HashBufferLease>,
-) -> SendableRecordBatchStream {
-    if let Some(account) = account {
-        Box::pin(TrackedHashStream {
-            schema: stream.schema(),
-            inner: Some(stream),
-            account: Some(account),
-        })
-    } else {
-        stream
-    }
-}
+use crate::{SendableRecordBatchStream, metrics};
 
 /// Hash aggregation is implemented in two stages: partial and final. This
 /// stream implements the partial stage.
@@ -342,7 +156,7 @@ pub(crate) struct PartialHashAggregateStream {
 
     /// The hash table owns the lower-level state for emitting output batches.
     hash_table: Option<AggregateHashTable<PartialMarker>>,
-    account: Option<HashBufferLease>,
+    account: MemoryAccount,
 }
 
 /// Hash aggregation is implemented in two stages: partial and final. This
@@ -372,7 +186,7 @@ pub(crate) struct FinalHashAggregateStream {
     hash_table: Option<AggregateHashTable<FinalMarker>>,
     /// `None` if spilling is not supported by the configured `DiskManager`.
     spill_context: Option<Box<AggregateSpill>>,
-    account: Option<HashBufferLease>,
+    account: MemoryAccount,
 }
 
 #[derive(PartialEq)]
@@ -394,17 +208,7 @@ impl PartialHashAggregateStream {
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
         let input = agg.input.execute(partition, Arc::clone(context))?;
-        let account = HashBufferAccount::for_stream(agg, context, partition);
-        Self::new_with_input_and_account(agg, context, partition, input, account)
-    }
-
-    fn new_with_input_and_account(
-        agg: &AggregateExec,
-        context: &Arc<TaskContext>,
-        partition: usize,
-        input: SendableRecordBatchStream,
-        account: Option<HashBufferLease>,
-    ) -> Result<Self> {
+        let account = context.memory_account().clone();
         let schema = Arc::clone(&agg.schema);
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
@@ -419,7 +223,7 @@ impl PartialHashAggregateStream {
             partition,
             Arc::clone(&schema),
             batch_size,
-            account.as_ref().map(|account| &account.tracker),
+            Some(account.allocator()),
         )?;
         let skip_aggregation_probe = if agg.group_by().is_single() {
             let options = &context.session_config().options().execution;
@@ -472,10 +276,7 @@ impl PartialHashAggregateStream {
     pub(crate) fn into_stream(self) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
 
-        let account = self.account.clone();
-        let stream =
-            Box::pin(RecordBatchStreamAdapter::new(schema, self.create_stream()));
-        wrap_tracked_stream(stream, account)
+        Box::pin(RecordBatchStreamAdapter::new(schema, self.create_stream()))
     }
 
     /// Entry point for the partial hash aggregate state machine.
@@ -508,10 +309,8 @@ impl PartialHashAggregateStream {
                                 "Partial hash aggregate ran out of memory with no aggregated groups"
                             )
                         })?;
+                        self.account.requested();
 
-                        if let Some(account) = &self.account {
-                            account.release();
-                        }
                         self.early_emit_count.add(1);
                         timer.done();
                         self.emit_on_memory_pressure(
@@ -589,16 +388,9 @@ impl PartialHashAggregateStream {
         let input_rows = batch.num_rows();
         self.reduction_factor.add_total(input_rows);
         let groups_before = hash_table.building_group_count();
-        hash_table.aggregate_batch(batch)?;
-        if let Some(account) = &self.account {
-            match account.sync() {
-                Ok(()) => {}
-                Err(DataFusionError::ResourcesExhausted(_)) => {
-                    return Ok(HandleInputResult::OOM);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let result = hash_table.aggregate_batch(batch);
+        self.account.requested();
+        result?;
 
         // --------------------------------
         // Step 2: Soft limit optimization
@@ -697,6 +489,7 @@ impl PartialHashAggregateStream {
                 self.reservation.try_resize(0)?;
                 return Ok(());
             };
+            self.account.requested();
 
             debug_assert!(batch.num_rows() > 0);
 
@@ -764,17 +557,7 @@ impl FinalHashAggregateStream {
         partition: usize,
         input: SendableRecordBatchStream,
     ) -> Result<Self> {
-        let account = HashBufferAccount::for_stream(agg, context, partition);
-        Self::new_with_input_and_account(agg, context, partition, input, account)
-    }
-
-    fn new_with_input_and_account(
-        agg: &AggregateExec,
-        context: &Arc<TaskContext>,
-        partition: usize,
-        input: SendableRecordBatchStream,
-        account: Option<HashBufferLease>,
-    ) -> Result<Self> {
+        let account = context.memory_account().clone();
         let schema = Arc::clone(&agg.schema);
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
@@ -785,7 +568,7 @@ impl FinalHashAggregateStream {
             partition,
             Arc::clone(&schema),
             batch_size,
-            account.as_ref().map(|account| &account.tracker),
+            Some(account.allocator()),
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
@@ -827,10 +610,7 @@ impl FinalHashAggregateStream {
     pub(crate) fn into_stream(self) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
 
-        let account = self.account.clone();
-        let stream =
-            Box::pin(RecordBatchStreamAdapter::new(schema, self.create_stream()));
-        wrap_tracked_stream(stream, account)
+        Box::pin(RecordBatchStreamAdapter::new(schema, self.create_stream()))
     }
 
     /// Entry point for the final hash aggregate flow
@@ -946,9 +726,7 @@ impl FinalHashAggregateStream {
                         ));
                     };
                     Self::spill_table(hash_table, spill_ctx.as_mut(), &self.reservation)?;
-                    if let Some(account) = &self.account {
-                        account.release();
-                    }
+                    self.account.requested();
                     if self.reservation.try_grow(batch_memory).is_err() {
                         // The batch itself cannot fit into the pool even with an empty table.
                         // Spill the incoming state batch directly so execution can proceed via
@@ -959,7 +737,9 @@ impl FinalHashAggregateStream {
                 }
                 Err(e) => return Err(e),
             }
-            hash_table.aggregate_batch(&batch)?;
+            let result = hash_table.aggregate_batch(&batch);
+            self.account.requested();
+            result?;
 
             // Soft group limits are usually small and rarely coincide with
             // spilling. Once spilling has occurred, skip this optimization to
@@ -973,17 +753,12 @@ impl FinalHashAggregateStream {
 
             // Replace the input-batch reservation with the table footprint,
             // spilling if the table cannot be reserved.
-            let shared_result = self
-                .account
-                .as_ref()
-                .map_or(Ok(()), |account| account.sync());
-            let resize_result = shared_result.and_then(|()| {
+            let resize_result =
                 self.reservation
                     .try_resize(Self::reservation_size_for_table(
                         hash_table,
                         spill_context.as_deref(),
-                    ))
-            });
+                    ));
 
             match resize_result {
                 Ok(()) => {}
@@ -997,9 +772,7 @@ impl FinalHashAggregateStream {
                         ));
                     };
                     Self::spill_table(hash_table, spill_ctx.as_mut(), &self.reservation)?;
-                    if let Some(account) = &self.account {
-                        account.release();
-                    }
+                    self.account.requested();
                 }
                 Err(e) => return Err(e),
             }
@@ -1054,6 +827,7 @@ impl FinalHashAggregateStream {
     ) -> Result<SendableRecordBatchStream> {
         let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
         drop(hash_table);
+        self.account.requested();
         self.reservation.try_resize(0)?;
         spill_context.into_replay_stream(
             &self.baseline_metrics,
@@ -1086,6 +860,7 @@ impl FinalHashAggregateStream {
                 self.reservation.try_resize(0)?;
                 return Ok(());
             };
+            self.account.requested();
 
             // The table hands over its groups as they are materialized and
             // reports a size of 0 once it reaches `Done`, so this releases the
@@ -1108,6 +883,7 @@ impl FinalHashAggregateStream {
                         std::iter::once(Ok(batch)).chain(remaining),
                     )?;
                     drop(hash_table);
+                    self.account.requested();
                     self.reservation.try_resize(0)?;
                     timer.done();
 
@@ -1149,306 +925,17 @@ mod tests {
     use datafusion_common::Result;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{
-        FairSpillPool, GreedyMemoryPool, MemoryPool, TrackConsumersPool,
-        UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
     use datafusion_functions_aggregate::count::count_udaf;
-    use datafusion_functions_aggregate::covariance::covar_samp_udaf;
     use datafusion_functions_aggregate::{min_max::min_udaf, sum::sum_udaf};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
     use futures::channel::mpsc;
     use futures::{FutureExt, StreamExt};
     use std::collections::BTreeMap;
-
-    fn adapter_aggregates() -> Result<(AggregateExec, AggregateExec, RecordBatch)> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Float64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from_iter_values(0..64)),
-                Arc::new(arrow::array::Float64Array::from_iter_values(
-                    (0..64).map(|v| v as f64),
-                )),
-            ],
-        )?;
-        let input =
-            TestMemoryExec::try_new_exec(&[vec![], vec![]], Arc::clone(&schema), None)?;
-        let groups = PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".into())]);
-        let expressions = vec![Arc::new(
-            AggregateExprBuilder::new(
-                covar_samp_udaf(),
-                vec![col("v", &schema)?, col("v", &schema)?],
-            )
-            .schema(Arc::clone(&schema))
-            .alias("covar")
-            .build()?,
-        )];
-        assert!(!expressions[0].groups_accumulator_supported());
-        let partial = AggregateExec::try_new(
-            AggregateMode::Partial,
-            groups.clone(),
-            expressions.clone(),
-            vec![None],
-            input,
-            Arc::clone(&schema),
-        )?;
-        let partial_schema = partial.schema();
-        let input =
-            TestMemoryExec::try_new_exec(&[vec![], vec![]], partial_schema, None)?;
-        let final_aggregate = AggregateExec::try_new(
-            AggregateMode::FinalPartitioned,
-            groups.as_final(),
-            expressions,
-            vec![None],
-            input,
-            schema,
-        )?;
-        Ok((partial, final_aggregate, batch))
-    }
-
-    fn account_size(account: &HashBufferLease) -> usize {
-        account.reservation.reservation.lock().unwrap().size()
-    }
-
-    type AccountStream = (
-        mpsc::UnboundedSender<Result<RecordBatch>>,
-        SendableRecordBatchStream,
-        HashBufferLease,
-    );
-
-    fn account_partial_stream(
-        aggregate: &AggregateExec,
-        context: &Arc<TaskContext>,
-        partition: usize,
-        mode: &str,
-    ) -> Result<AccountStream> {
-        let (sender, receiver) = mpsc::unbounded();
-        let input = Box::pin(RecordBatchStreamAdapter::new(
-            aggregate.input().schema(),
-            receiver,
-        ));
-        let account =
-            HashBufferAccount::for_mode(aggregate, context, partition, mode).unwrap();
-        let stream = PartialHashAggregateStream::new_with_input_and_account(
-            aggregate,
-            context,
-            partition,
-            input,
-            Some(account.clone()),
-        )?
-        .into_stream();
-        Ok((sender, stream, account))
-    }
-
-    fn account_final_stream(
-        aggregate: &AggregateExec,
-        context: &Arc<TaskContext>,
-        partition: usize,
-        mode: &str,
-    ) -> Result<AccountStream> {
-        let (sender, receiver) = mpsc::unbounded();
-        let input = Box::pin(RecordBatchStreamAdapter::new(
-            aggregate.input().schema(),
-            receiver,
-        ));
-        let account =
-            HashBufferAccount::for_mode(aggregate, context, partition, mode).unwrap();
-        let stream = FinalHashAggregateStream::new_with_input_and_account(
-            aggregate,
-            context,
-            partition,
-            input,
-            Some(account.clone()),
-        )?
-        .into_stream();
-        Ok((sender, stream, account))
-    }
-
-    #[tokio::test]
-    async fn shared_adapter_accounts_scope_and_release() -> Result<()> {
-        for mode in ["operator", "query"] {
-            let (partial, final_aggregate, batch) = adapter_aggregates()?;
-            let runtime = RuntimeEnvBuilder::new().build_arc()?;
-            let context =
-                Arc::new(TaskContext::default().with_runtime(Arc::clone(&runtime)));
-            let other_context =
-                Arc::new(TaskContext::default().with_runtime(Arc::clone(&runtime)));
-            let (tx0, mut p0, p0_account) =
-                account_partial_stream(&partial, &context, 0, mode)?;
-            let (tx1, mut p1, p1_account) =
-                account_partial_stream(&partial, &context, 1, mode)?;
-            let (final_tx, mut final_stream, final_account) =
-                account_final_stream(&final_aggregate, &context, 0, mode)?;
-            let (other_tx, mut other, other_account) =
-                account_partial_stream(&partial, &other_context, 0, mode)?;
-            assert!(Arc::ptr_eq(
-                &p0_account.reservation,
-                &p1_account.reservation
-            ));
-            assert_eq!(
-                Arc::ptr_eq(&p0_account.reservation, &final_account.reservation),
-                mode == "query"
-            );
-            assert!(!Arc::ptr_eq(
-                &p0_account.reservation,
-                &other_account.reservation
-            ));
-            let cloned = partial.clone();
-            let cloned_account =
-                HashBufferAccount::for_mode(&cloned, &context, 0, mode).unwrap();
-            assert_eq!(
-                Arc::ptr_eq(&p0_account.reservation, &cloned_account.reservation),
-                mode == "query"
-            );
-            drop(cloned_account);
-
-            tx0.unbounded_send(Ok(batch.clone())).unwrap();
-            assert!(p0.next().now_or_never().is_none());
-            let one = account_size(&p0_account);
-            assert!(one > 0);
-            tx1.unbounded_send(Ok(batch.clone())).unwrap();
-            assert!(p1.next().now_or_never().is_none());
-            assert_eq!(account_size(&p0_account), 2 * one);
-            assert_eq!(account_size(&p0_account), p0_account.tracker.requested());
-            other_tx.unbounded_send(Ok(batch)).unwrap();
-            assert!(other.next().now_or_never().is_none());
-            assert_eq!(account_size(&other_account), one);
-
-            tx0.close_channel();
-            let states = p0.next().await.unwrap()?;
-            assert_eq!(states.num_rows(), 64);
-            assert!(p0.next().await.is_none());
-            final_tx.unbounded_send(Ok(states)).unwrap();
-            assert!(final_stream.next().now_or_never().is_none());
-            assert_eq!(
-                account_size(&final_account),
-                final_account.tracker.requested()
-            );
-            assert!(account_size(&final_account) > 0);
-
-            drop(p1);
-            assert_eq!(account_size(&other_account), one);
-            if mode == "operator" {
-                assert_eq!(account_size(&p0_account), 0);
-            }
-            final_tx
-                .unbounded_send(datafusion_common::exec_err!("injected input failure"))
-                .unwrap();
-            assert!(
-                final_stream
-                    .next()
-                    .await
-                    .unwrap()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("injected input failure")
-            );
-            assert_eq!(account_size(&final_account), 0);
-            assert_eq!(account_size(&other_account), one);
-            drop(other);
-            assert_eq!(account_size(&other_account), 0);
-            assert_eq!(runtime.memory_pool.reserved(), 0);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn adapter_account_unregisters_at_terminal_even_when_stream_is_retained()
-    -> Result<()> {
-        let (partial, _, batch) = adapter_aggregates()?;
-        let pool = Arc::new(TrackConsumersPool::new(
-            FairSpillPool::new(8 * 1024 * 1024),
-            std::num::NonZeroUsize::new(10).unwrap(),
-        ));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
-            .build_arc()?;
-        let context = Arc::new(TaskContext::default().with_runtime(Arc::clone(&runtime)));
-        for fail in [false, true] {
-            let (sender, mut stream, account) =
-                account_partial_stream(&partial, &context, 0, "query")?;
-            let weak = Arc::downgrade(&account.reservation);
-            drop(account);
-            sender.unbounded_send(Ok(batch.clone())).unwrap();
-            assert!(stream.next().now_or_never().is_none());
-            assert!(weak.upgrade().is_some());
-            if fail {
-                sender
-                    .unbounded_send(datafusion_common::exec_err!("failure"))
-                    .unwrap();
-                assert!(stream.next().await.unwrap().is_err());
-            } else {
-                sender.close_channel();
-                while let Some(result) = stream.next().await {
-                    result?;
-                }
-            }
-            assert!(weak.upgrade().is_none());
-            assert!(pool.metrics().is_empty());
-            assert_eq!(pool.reserved(), 0);
-            assert!(stream.next().await.is_none());
-        }
-        assert!(Arc::ptr_eq(&context.runtime_env(), &runtime));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn adapter_account_release_does_not_retry_other_partition_growth() -> Result<()>
-    {
-        let (partial, _, batch) = adapter_aggregates()?;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()?;
-        let context = Arc::new(TaskContext::default().with_runtime(runtime));
-        let (tx0, mut p0, account) =
-            account_partial_stream(&partial, &context, 0, "query")?;
-        let (tx1, mut p1, _) = account_partial_stream(&partial, &context, 1, "query")?;
-        tx0.unbounded_send(Ok(batch.clone())).unwrap();
-        assert!(p0.next().now_or_never().is_none());
-        tx1.unbounded_send(Ok(batch)).unwrap();
-        assert!(p1.next().now_or_never().is_none());
-        let before = account_size(&account);
-        account.reservation.reservation.lock().unwrap().shrink(1);
-        let blocker = MemoryConsumer::new("test_blocker").register(&pool);
-        blocker.try_grow(4 * 1024 * 1024 - pool.reserved())?;
-        assert!(account.sync().is_err());
-        assert!(p1.next().now_or_never().is_none());
-        assert_eq!(account_size(&account), before - 1);
-        drop(blocker);
-        drop(p0);
-        drop(p1);
-        assert_eq!(pool.reserved(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn adapter_account_rebinds_after_runtime_change() -> Result<()> {
-        let (partial, _, _) = adapter_aggregates()?;
-        let old_runtime = RuntimeEnvBuilder::new().build_arc()?;
-        let new_runtime = RuntimeEnvBuilder::new().build_arc()?;
-        let context = TaskContext::default().with_runtime(Arc::clone(&old_runtime));
-        let old = HashBufferAccount::for_mode(&partial, &context, 0, "query").unwrap();
-        let context = context.with_runtime(Arc::clone(&new_runtime));
-        let new = HashBufferAccount::for_mode(&partial, &context, 0, "query").unwrap();
-        assert!(!Arc::ptr_eq(&old.reservation, &new.reservation));
-        assert_ne!(old.tracker.account_id(), new.tracker.account_id());
-        old.reservation.reservation.lock().unwrap().try_grow(23)?;
-        assert_eq!(old_runtime.memory_pool.reserved(), 23);
-        assert_eq!(new_runtime.memory_pool.reserved(), 0);
-        new.reservation.reservation.lock().unwrap().try_grow(17)?;
-        assert_eq!(new_runtime.memory_pool.reserved(), 17);
-        drop((old, new));
-        assert_eq!(old_runtime.memory_pool.reserved(), 0);
-        assert_eq!(new_runtime.memory_pool.reserved(), 0);
-        Ok(())
-    }
 
     #[tokio::test]
     async fn test_partial_hash_stream_double_emission_race_condition_bug() -> Result<()> {

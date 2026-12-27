@@ -14,6 +14,7 @@ use arrow::datatypes::{
     DataType, Field, IntervalDayTime, IntervalMonthDayNano, IntervalUnit, Schema, i256,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
+use datafusion_common::memory_tracking::{MemoryAccount, TrackingAllocator};
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator,
@@ -411,7 +412,10 @@ fn approx_distinct_benchmark(c: &mut Criterion) {
 /// Build a `GroupsAccumulator` the same way the aggregate operator does: use the
 /// specialized one if the function supports it, otherwise fall back to wrapping
 /// the per-group `Accumulator` in a `GroupsAccumulatorAdapter`.
-fn prepare_groups_accumulator(data_type: DataType) -> Box<dyn GroupsAccumulator> {
+fn prepare_groups_accumulator(
+    data_type: DataType,
+    allocator: TrackingAllocator,
+) -> Box<dyn GroupsAccumulator> {
     let schema = Arc::new(Schema::new(vec![Field::new("f", data_type, true)]));
     let expr = col("f", &schema).unwrap();
     let udf = Arc::new(AggregateUDF::from(ApproxDistinct::new()));
@@ -428,7 +432,7 @@ fn prepare_groups_accumulator(data_type: DataType) -> Box<dyn GroupsAccumulator>
     } else {
         let agg = Arc::clone(&agg);
         let factory = move || agg.create_accumulator();
-        Box::new(GroupsAccumulatorAdapter::new(factory))
+        Box::new(GroupsAccumulatorAdapter::new(factory, allocator))
     }
 }
 
@@ -551,8 +555,10 @@ fn approx_distinct_grouped_benchmark(c: &mut Criterion) {
         let batches = build_grouped_batches(&data_type);
         let label = format!("{data_type:?} {N_GROUPS} groups");
         group.bench_function(&label, |b| {
+            let tracker = MemoryAccount::default();
             b.iter(|| {
-                let mut acc = prepare_groups_accumulator(data_type.clone());
+                let mut acc =
+                    prepare_groups_accumulator(data_type.clone(), tracker.allocator());
                 for (values, group_indices) in &batches {
                     acc.update_batch(
                         std::slice::from_ref(values),

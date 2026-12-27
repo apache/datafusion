@@ -874,7 +874,7 @@ enum AggregateKind {
 }
 
 /// Hash aggregate execution plan
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AggregateExec {
     /// Aggregation mode (full, partial)
     mode: AggregateMode,
@@ -908,25 +908,6 @@ pub struct AggregateExec {
     /// it remains `Some(..)` to enable dynamic filtering during aggregate execution;
     /// otherwise, it is cleared to `None`.
     dynamic_filter: Option<Arc<AggrDynFilter>>,
-    tracking_identity: Arc<()>,
-}
-
-impl Clone for AggregateExec {
-    fn clone(&self) -> Self {
-        Self {
-            mode: self.mode,
-            kind: self.kind.clone(),
-            input: Arc::clone(&self.input),
-            schema: Arc::clone(&self.schema),
-            input_schema: Arc::clone(&self.input_schema),
-            metrics: self.metrics.clone(),
-            required_input_ordering: self.required_input_ordering.clone(),
-            group_clustering_mode: self.group_clustering_mode.clone(),
-            cache: Arc::clone(&self.cache),
-            dynamic_filter: self.dynamic_filter.clone(),
-            tracking_identity: Arc::new(()),
-        }
-    }
 }
 
 impl AggregateExec {
@@ -1111,7 +1092,6 @@ impl AggregateExec {
             group_clustering_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
-            tracking_identity: Arc::new(()),
         };
 
         exec.init_dynamic_filter();
@@ -2567,7 +2547,6 @@ impl ExecutionPlan for AggregateExec {
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
-            tracking_identity: _,
         } = self;
 
         let group_by = self.group_by();

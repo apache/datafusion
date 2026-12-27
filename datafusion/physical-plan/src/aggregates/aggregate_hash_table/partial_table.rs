@@ -10,7 +10,7 @@ use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{AggregateExec, evaluate_group_by};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
+use datafusion_common::memory_tracking::TrackingAllocator;
 use datafusion_common::{Result, assert_eq_or_internal_err};
 
 use super::common::{
@@ -32,7 +32,7 @@ impl AggregateHashTable<PartialMarker> {
         partition: usize,
         output_schema: SchemaRef,
         batch_size: usize,
-        tracker: Option<&MemoryAccount>,
+        allocator: Option<TrackingAllocator>,
     ) -> Result<Self> {
         Self::new_with_filters(
             agg,
@@ -41,7 +41,7 @@ impl AggregateHashTable<PartialMarker> {
             output_schema,
             batch_size,
             agg.filter_expr().to_vec(),
-            tracker,
+            allocator,
         )
     }
 
