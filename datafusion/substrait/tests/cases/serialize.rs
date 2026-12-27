@@ -173,6 +173,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_column_read_maintains_struct() -> Result<()> {
+        let ctx = create_context().await?;
+        let datafusion_plan =
+            ctx.sql("SELECT a FROM data").await?.into_optimized_plan()?;
+
+        assert_snapshot!(
+            datafusion_plan.to_string(),
+            @"TableScan: data projection=[a]"
+        );
+
+        let plan = to_substrait_plan(&datafusion_plan, &ctx.state())?;
+
+        let relation = plan.relations.first().unwrap().rel_type.as_ref();
+        let root_rel = match relation {
+            Some(RelType::Root(root)) => root.input.as_ref().unwrap(),
+            _ => panic!("expected Root"),
+        };
+        let Some(rel::RelType::Read(read)) = root_rel.rel_type.as_ref() else {
+            panic!("expected Read")
+        };
+        let mask_expression = read.projection.as_ref().unwrap();
+        let select = mask_expression.select.as_ref().unwrap();
+        assert_eq!(1, select.struct_items.len(), "Read outputs one column: a");
+        // Without this flag, Substrait unwraps a mask that selects one field into the
+        // bare field, but a relation must output a struct.
+        assert!(mask_expression.maintain_singular_struct);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn include_remaps_for_windows() -> Result<()> {
         let ctx = create_context().await?;
         // let df = ctx.sql("SELECT a, b, lead(b) OVER (PARTITION BY a) FROM data").await?;
