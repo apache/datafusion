@@ -75,9 +75,8 @@ fn make_map_batch_with_entries(
 
     // If both the keys and the values are scalars and either is null,
     // we return NULL but make sure to preserve the full type metadata.
-    if can_evaluate_to_const
-        && let (ColumnarValue::Scalar(key_scalar), ColumnarValue::Scalar(value_scalar)) =
-            (&keys_arg, &values_arg)
+    if let (ColumnarValue::Scalar(key_scalar), ColumnarValue::Scalar(value_scalar)) =
+        (&keys_arg, &values_arg)
         && (key_scalar.is_null() || value_scalar.is_null())
     {
         return Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
@@ -89,7 +88,12 @@ fn make_map_batch_with_entries(
         into_array_and_type(keys_arg, number_rows, expand_scalar)?;
     let (values, _) = into_array_and_type(values_arg, number_rows, expand_scalar)?;
 
-    validate_map_keys_for_data_type(&keys, &keys_data_type, can_evaluate_to_const)?;
+    if can_evaluate_to_const {
+        validate_map_keys(keys.as_ref())?;
+    } else {
+        let nulls = NullBuffer::union(keys.nulls(), values.nulls());
+        validate_map_key_lists(&keys, nulls.as_ref())?;
+    }
 
     make_map_batch_internal(
         &keys,
@@ -221,36 +225,27 @@ fn validate_map_keys(array: &dyn Array) -> Result<()> {
     }
 }
 
-fn validate_map_keys_for_data_type(
-    keys: &ArrayRef,
-    keys_data_type: &DataType,
-    can_evaluate_to_const: bool,
-) -> Result<()> {
-    if can_evaluate_to_const {
-        return validate_map_keys(keys.as_ref());
-    }
-
-    match keys_data_type {
-        DataType::List(_) => keys
-            .as_list::<i32>()
-            .iter()
-            .flatten()
-            .try_for_each(|row| validate_map_keys(row.as_ref())),
-        DataType::LargeList(_) => keys
-            .as_list::<i64>()
-            .iter()
-            .flatten()
-            .try_for_each(|row| validate_map_keys(row.as_ref())),
-        DataType::FixedSizeList(_, _) => keys
-            .as_fixed_size_list()
-            .iter()
-            .flatten()
-            .try_for_each(|row| validate_map_keys(row.as_ref())),
-        data_type => exec_err!(
-            "Expected list, large_list or fixed_size_list, got {:?}",
-            data_type
-        ),
-    }
+/// Validates each key list, except in `null_rows`: those rows produce a NULL map,
+/// so their keys are never used.
+fn validate_map_key_lists(keys: &ArrayRef, null_rows: Option<&NullBuffer>) -> Result<()> {
+    let key_lists = match keys.data_type() {
+        DataType::List(_) => list_to_arrays_skipping_null_rows::<i32>(keys, null_rows),
+        DataType::LargeList(_) => {
+            list_to_arrays_skipping_null_rows::<i64>(keys, null_rows)
+        }
+        DataType::FixedSizeList(_, _) => {
+            fixed_size_list_to_arrays_skipping_null_rows(keys, null_rows)
+        }
+        data_type => {
+            return exec_err!(
+                "Expected list, large_list or fixed_size_list, got {:?}",
+                data_type
+            );
+        }
+    };
+    key_lists
+        .iter()
+        .try_for_each(|row| validate_map_keys(row.as_ref()))
 }
 
 fn get_first_array_ref(columnar_value: &ColumnarValue) -> Result<ArrayRef> {

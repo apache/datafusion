@@ -1441,6 +1441,32 @@ SELECT map(CAST(NULL AS VARCHAR[]), CAST(NULL AS VARCHAR[]));
 NULL
 
 query ?
+SELECT map(['a', 'b'], CAST(NULL AS BIGINT[]));
+----
+NULL
+
+query ?
+SELECT map(arrow_cast(NULL, 'FixedSizeList(2, Utf8)'), [1, 2]);
+----
+NULL
+
+# Keys are not validated when the value list is NULL
+query ?
+SELECT map(['a', 'a'], CAST(NULL AS BIGINT[]));
+----
+NULL
+
+query ? rowsort
+SELECT map(k, v) FROM (VALUES
+  (['a', 'a'], CAST(NULL AS BIGINT[])),
+  (['a', NULL], CAST(NULL AS BIGINT[])),
+  (['b'], [1])) AS t(k, v);
+----
+NULL
+NULL
+{b: 1}
+
+query ?
 SELECT map(CAST([] AS INT[]), CAST([] AS INT[]));
 ----
 {}
