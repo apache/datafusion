@@ -62,7 +62,7 @@ use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::stats::Precision;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
-    DataFusionError, JoinSide, JoinType, NullEquality, Result, SharedResult,
+    DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, SharedResult,
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::Operator;
@@ -393,6 +393,75 @@ struct PartialJoinStatistics {
     pub column_statistics: ColumnStatisticsMap,
 }
 
+/// Statistics of the cartesian product of the two inputs: every left row with every right
+/// row, left columns first.
+pub(crate) fn stats_cartesian_product(
+    left_stats: Statistics,
+    right_stats: Statistics,
+) -> Statistics {
+    let left_row_count = left_stats.num_rows;
+    let right_row_count = right_stats.num_rows;
+
+    // Calculate global stats
+    let num_rows = left_row_count.multiply(&right_row_count);
+
+    // Each output row includes every left and right column, so the left side is
+    // repeated once per right row and the right side once per left row.
+    let left_byte_size = left_stats.total_byte_size.multiply(&right_row_count);
+    let right_byte_size = right_stats.total_byte_size.multiply(&left_row_count);
+    let total_byte_size = left_byte_size.add(&right_byte_size);
+
+    let left_col_stats = left_stats.column_statistics;
+    let right_col_stats = right_stats.column_statistics;
+
+    // An empty other side drops every row, so exact values stay exact only if the
+    // other side is known to have rows. Null counts don't need this: multiplying
+    // by the other side's row count already gives an exact 0 for an empty side.
+    let relax_exactness = |s: ColumnStatistics, other_row_count: Precision<usize>| {
+        if matches!(other_row_count, Precision::Exact(rows) if rows > 0) {
+            s
+        } else {
+            s.to_inexact()
+        }
+    };
+
+    // The null counts and sums must be multiplied by the row counts of the other side
+    // (if defined). Min, max and distinct_count keep their values.
+    // Every field of an unknown column stays `Absent`.
+    let scale = |other_row_count: Precision<usize>| {
+        move |s: ColumnStatistics| {
+            let null_count = s.null_count.multiply(&other_row_count);
+            let s = relax_exactness(s, other_row_count);
+            let widened_sum = s.sum_value.cast_to_sum_type();
+            ColumnStatistics {
+                null_count,
+                distinct_count: s.distinct_count,
+                min_value: s.min_value,
+                max_value: s.max_value,
+                sum_value: widened_sum
+                    .get_value()
+                    // Cast the row count into the same type as any existing sum value
+                    .and_then(|v| {
+                        Precision::<ScalarValue>::from(other_row_count)
+                            .cast_to(&v.data_type())
+                            .ok()
+                    })
+                    .map(|row_count| widened_sum.multiply(&row_count))
+                    .unwrap_or(Precision::Absent),
+                byte_size: Precision::Absent,
+            }
+        }
+    };
+    let mut cross_join_stats = left_col_stats.map_known(scale(right_row_count));
+    cross_join_stats.append(right_col_stats.map_known(scale(left_row_count)));
+
+    Statistics {
+        num_rows,
+        total_byte_size,
+        column_statistics: cross_join_stats,
+    }
+}
+
 /// Estimates the output statistics for a join operation based on input statistics.
 ///
 /// # Statistics Propagation
@@ -436,6 +505,10 @@ pub(crate) fn estimate_join_statistics(
     schema: &Schema,
     filter: Option<&JoinFilter>,
 ) -> Result<Statistics> {
+    // Without keys or a filter, an inner join pairs every left row with every right row.
+    if on.is_empty() && filter.is_none() && *join_type == JoinType::Inner {
+        return Ok(stats_cartesian_product(left_stats, right_stats));
+    }
     let filter_selectivity = if *join_type == JoinType::Inner {
         filter
             .map(|filter| {
@@ -3657,6 +3730,24 @@ mod tests {
             Some(&filter),
         )?;
         assert_eq!(with_filter.num_rows, Inexact(49));
+        Ok(())
+    }
+
+    #[test]
+    fn test_inner_join_without_keys_or_filter_is_a_cartesian_product() -> Result<()> {
+        let (left_stats, right_stats, _, join_schema, _, _) = residual_join_test_inputs();
+        let expected = left_stats.num_rows.multiply(&right_stats.num_rows);
+        let stats = estimate_join_statistics(
+            left_stats,
+            right_stats,
+            &vec![],
+            NullEquality::NullEqualsNothing,
+            &JoinType::Inner,
+            &join_schema,
+            None,
+        )?;
+        assert!(expected.is_exact().unwrap_or(false));
+        assert_eq!(stats.num_rows, expected);
         Ok(())
     }
 

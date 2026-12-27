@@ -97,6 +97,95 @@ DROP TABLE asc_left;
 statement ok
 DROP TABLE asc_right;
 
+# Overflow during join pruning can leave timestamp bounds with mismatched time zones.
+# https://github.com/apache/datafusion/issues/28640
+
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (2, '2023-01-01T00:00:00Z'),
+        (1, '2262-04-11T23:47:16.854775807Z')
+    ) AS t(k, ts)
+)
+TO 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (2, '2023-01-02T00:00:00Z'),
+        (3, '2262-04-11T23:47:16.854775807Z')
+    ) AS t(k, ts)
+)
+TO 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_overflow_lhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_overflow_rhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP
+SELECT l.ts, r.ts
+FROM shj_tz_overflow_lhs l
+JOIN shj_tz_overflow_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 second' <= r.ts;
+----
+2022-12-31T19:00:00-05:00 2023-01-01T19:00:00-05:00
+
+# Mismatched timestamp and duration units can trigger the same
+# time zone mismatch even on ordinary dates.
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_seconds_lhs (k INT, ts TIMESTAMP(0) WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_seconds_rhs (k INT, ts TIMESTAMP(0) WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP
+SELECT l.ts, r.ts
+FROM shj_tz_seconds_lhs l
+JOIN shj_tz_seconds_rhs r
+  ON l.k = r.k
+ AND l.ts - INTERVAL '1 second' <= r.ts;
+----
+2022-12-31T19:00:00-05:00 2023-01-01T19:00:00-05:00
+
+statement ok
+DROP TABLE shj_tz_seconds_lhs;
+
+statement ok
+DROP TABLE shj_tz_seconds_rhs;
+
+statement ok
+DROP TABLE shj_tz_overflow_lhs;
+
+statement ok
+DROP TABLE shj_tz_overflow_rhs;
+
+statement ok
+RESET datafusion.execution.time_zone;
+
 statement ok
 set datafusion.execution.target_partitions = 4;
 
