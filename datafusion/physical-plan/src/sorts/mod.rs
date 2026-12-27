@@ -12,6 +12,7 @@ mod merge_trace;
 mod multi_level_merge;
 pub mod partial_sort;
 pub mod partitioned_topk;
+mod reverse_topk;
 pub mod sort;
 pub mod sort_preserving_merge;
 mod stream;
