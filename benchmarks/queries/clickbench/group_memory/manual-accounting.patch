@@ -1,0 +1,133 @@
+--- a/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator.rs
++++ b/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator.rs
+@@ -13 +13 @@
+-use std::mem::{size_of, size_of_val};
++use std::mem::size_of;
+@@ -182 +182 @@
+-    /// Returns the amount of memory taken by this structure and its accumulator
++    /// Excludes the inline slot already counted in the capacity of `states`.
+@@ -184 +184 @@
+-        self.accumulator.size() + size_of_val(self) + self.indices.allocated_size()
++        self.accumulator.size() + self.indices.allocated_size()
+@@ -321,0 +322,8 @@
++        batch_indices.clear();
++        batch_indices
++            .try_reserve(group_indices.len())
++            .map_err(|e| {
++                arrow_datafusion_err!(arrow::error::ArrowError::MemoryError(
++                    e.to_string()
++                ))
++            })?;
+@@ -345,10 +352,0 @@
+-        // batch_indices holds indices into values, each group is contiguous
+-        batch_indices.clear();
+-        batch_indices
+-            .try_reserve(group_indices.len())
+-            .map_err(|e| {
+-                arrow_datafusion_err!(arrow::error::ArrowError::MemoryError(
+-                    e.to_string()
+-                ))
+-            })?;
+-
+@@ -360 +357,0 @@
+-        let mut offset_so_far = 0;
+@@ -362,4 +359,2 @@
+-            let indices = &self.states[group_index].indices;
+-            batch_indices.extend_from_slice(indices);
+-            offset_so_far += indices.len();
+-            offsets.push(offset_so_far);
++            batch_indices.append(&mut self.states[group_index].indices);
++            offsets.push(batch_indices.len());
+@@ -411,5 +406 @@
+-                    let state = &mut self.states[group_idx];
+-                    if update_result.is_ok() {
+-                        state.indices.clear();
+-                    }
+-                    sizes_post += state.size();
++                    sizes_post += self.states[group_idx].size();
+@@ -447 +438 @@
+-                let (successful_groups, chunk_result) = {
++                let chunk_result = {
+@@ -449,11 +440,5 @@
+-                    let mut successful_groups = 0;
+-                    let mut chunk_result = Ok(());
+-                    for (group_idx, values) in &values_to_accumulate {
+-                        chunk_result =
+-                            f(self.states[*group_idx].accumulator.as_mut(), values);
+-                        if chunk_result.is_err() {
+-                            break;
+-                        }
+-                        successful_groups += 1;
+-                    }
+-                    (successful_groups, chunk_result)
++                    values_to_accumulate
++                        .iter()
++                        .try_for_each(|(group_idx, values)| {
++                            f(self.states[*group_idx].accumulator.as_mut(), values)
++                        })
+@@ -461,8 +446,2 @@
+-                for (index, (group_idx, _)) in values_to_accumulate.iter().enumerate() {
+-                    let state = &mut self.states[*group_idx];
+-                    if index < successful_groups {
+-                        // Clear every successfully applied group before
+-                        // propagating an error from a later group.
+-                        state.indices.clear();
+-                    }
+-                    sizes_post += state.size();
++                for (group_idx, _) in &values_to_accumulate {
++                    sizes_post += self.states[*group_idx].size();
+@@ -810,0 +790 @@
++    use std::mem::size_of_val;
+@@ -942,2 +921,0 @@
+-        adapter.make_accumulators_if_needed(1)?;
+-        let allocation_before_update = adapter.size();
+@@ -954,4 +932,6 @@
+-        assert_eq!(
+-            adapter.size(),
+-            allocation_before_update + retained_indices + retained_scratch
+-        );
++
++        let expected_size = adapter.states.allocated_size()
++            + size_of::<TimedAccumulator>()
++            + retained_indices
++            + retained_scratch;
++        assert_eq!(adapter.size(), expected_size);
+@@ -1189 +1169 @@
+-    fn adapter_clears_successful_group_indices_after_later_error() -> Result<()> {
++    fn adapter_clears_all_group_indices_after_later_error() -> Result<()> {
+@@ -1199,2 +1179 @@
+-                    successful_group_rows: (group == 0)
+-                        .then(|| Arc::clone(&successful_group_rows)),
++                    successful_group_rows: Some(Arc::clone(&successful_group_rows)),
+@@ -1207,2 +1186,2 @@
+-        accumulator.make_accumulators_if_needed(2)?;
+-        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
++        accumulator.make_accumulators_if_needed(3)?;
++        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+@@ -1211 +1190 @@
+-                .update_batch(&[Arc::clone(&values)], &[0, 1], None, 2)
++                .update_batch(&[Arc::clone(&values)], &[0, 1, 2], None, 3)
+@@ -1224 +1203,7 @@
+-        accumulator.update_batch(&[values], &[0, 1], None, 2)?;
++        assert!(
++            accumulator
++                .states
++                .iter()
++                .all(|state| state.indices.is_empty() && state.indices.capacity() > 0)
++        );
++        accumulator.update_batch(&[values], &[0, 1, 2], None, 3)?;
+@@ -1226 +1211 @@
+-        assert_eq!(successful_group_rows.load(Ordering::Relaxed), 2);
++        assert_eq!(successful_group_rows.load(Ordering::Relaxed), 4);
+@@ -1256 +1241 @@
+-                .update_batch(&[values], &[0, 1], None, 2)
++                .update_batch(&[Arc::clone(&values)], &[0, 1], None, 2)
+@@ -1268,0 +1254,8 @@
++        assert!(
++            accumulator
++                .states
++                .iter()
++                .all(|state| state.indices.is_empty() && state.indices.capacity() > 0)
++        );
++        accumulator.update_batch(&[values], &[0, 1], None, 2)?;
++        assert_eq!(successful_group_rows.load(Ordering::Relaxed), 2);
