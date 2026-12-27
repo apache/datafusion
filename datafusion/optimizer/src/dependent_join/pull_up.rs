@@ -19,6 +19,8 @@ use datafusion_expr::{
 
 use crate::push_down_filter::lr_is_preserved;
 
+use super::node::DependentJoin;
+
 /// The right input of a dependent join without the predicates that read
 /// bindings.
 pub(super) struct PulledUp {
@@ -33,25 +35,27 @@ pub(super) struct PulledUp {
 /// Removes the conjuncts that read a binding from the filters of `plan` and
 /// from the conditions of its inner joins.
 ///
-/// Returns `None` if a binding is read anywhere else: by an operator other
-/// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest`, a join
-/// whose condition reads no binding unless it is an inner join, the left input
-/// of an ASOF join or the continuation of a materialized CTE, by a projection,
-/// by an input of a join that the join doesn't preserve, or below such an
-/// operator. Bindings read in subqueries of `plan` are not considered: the
-/// caller declines a dependent join whose right input has such a subquery.
+/// Each removed conjunct reaches the top of `plan` only through operators
+/// above which it gives the same rows:
+/// - filters, projections and aliases, which evaluate each row on its own;
+/// - unnests, which turn each row into rows of its own, for a conjunct that
+///   reads no column the unnest replaces with its elements;
+/// - the inputs of a join that the join preserves, which it returns with their
+///   columns unchanged or not at all, and the condition of an inner join;
+/// - the left input of an ASOF join, which keeps each row of its left input
+///   once and matches it on its own;
+/// - the left input of a nested dependent join whose right input, condition
+///   and guard read no binding, which matches each row of its left input on
+///   its own and returns it with its columns unchanged or not at all;
+/// - the continuation of a materialized CTE, whose rows the CTE returns.
 ///
-/// The path from each removed conjunct to the top of `plan` passes only
-/// through filters, projections, aliases, unnests, preserved inputs of joins,
-/// conditions of inner joins, left inputs of ASOF joins and continuations of
-/// materialized CTEs. Filters, projections and aliases evaluate each row on
-/// its own, an unnest turns each row into rows of its own, a join returns each
-/// row of a preserved input with its columns unchanged or not at all, an inner
-/// join returns the same rows when a conjunct of its condition is evaluated
-/// above it instead, an ASOF join keeps each row of its left input once and
-/// matches it on its own, and a materialized CTE returns the rows of its
-/// continuation. So a join with the removed conjuncts as condition matches the
-/// same rows as the dependent join.
+/// So a join with the removed conjuncts as condition matches the same rows as
+/// the dependent join.
+///
+/// Returns `None` if a binding is read anywhere else: by any other expression
+/// of these operators, or by or below any other operator. Bindings read in
+/// subqueries of `plan` are not considered: the caller declines a dependent
+/// join whose right input has such a subquery.
 pub(super) fn pull_up(
     plan: LogicalPlan,
     bindings: &[Column],
@@ -79,6 +83,10 @@ pub(super) fn pull_up(
         LogicalPlan::Join(join) if !join.null_aware => {
             pull_up_through_join(join, bindings)
         }
+        LogicalPlan::Extension(_) => match DependentJoin::from_plan(&plan) {
+            Some(join) => pull_up_through_dependent_join(join, bindings),
+            None => Ok(None),
+        },
         _ => Ok(None),
     }
 }
@@ -372,6 +380,46 @@ fn pull_up_through_join(join: Join, bindings: &[Column]) -> Result<Option<Pulled
         false,
     )?);
     Ok(Some(PulledUp { plan, predicates }))
+}
+
+/// Pulls the predicates up out of the left input of a nested dependent join,
+/// which the rule removes later, in its walk from the top down. The nested
+/// join evaluates its right input for each row of its left input on its own,
+/// and returns that row with its columns unchanged or not at all, so a
+/// predicate on the left input gives the same rows above it. A binding read
+/// by its right input, its condition or its guard stops the pull-up.
+fn pull_up_through_dependent_join(
+    join: &DependentJoin,
+    bindings: &[Column],
+) -> Result<Option<PulledUp>> {
+    if reads_binding(&join.right, bindings)? {
+        return Ok(None);
+    }
+    for expr in join.condition.iter().chain(&join.guard) {
+        if contains_binding(expr, bindings)? {
+            return Ok(None);
+        }
+    }
+    let Some(PulledUp {
+        plan: left,
+        predicates,
+    }) = pull_up(LogicalPlan::clone(&join.left), bindings)?
+    else {
+        return Ok(None);
+    };
+    let join = DependentJoin::try_new(
+        Arc::new(left),
+        Arc::clone(&join.right),
+        join.right_alias.clone(),
+        join.kind.clone(),
+        join.bindings.clone(),
+        join.condition.clone(),
+        join.guard.clone(),
+    )?;
+    Ok(Some(PulledUp {
+        plan: join.into_plan(),
+        predicates,
+    }))
 }
 
 /// Pulls the predicates up out of the left input of an ASOF join, which keeps

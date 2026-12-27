@@ -1905,6 +1905,37 @@ CREATE TABLE no(ok INT, ck INT, price INT) AS VALUES (10, 1, 30), (11, 1, 40), (
 statement ok
 CREATE TABLE nl(ok INT, ext INT) AS VALUES (10, 20), (10, 15), (11, 100), (12, 1), (14, 50);
 
+# When the rule removes the outer dependent join, the inner one is still in its
+# right input. The inner subquery reads only columns of `no`, so the predicate
+# `no.ck = nc.ck` moves up out of the inner dependent join's left input, and the
+# outer subquery needs no D. The rule removes the inner dependent join next.
+query I
+SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND NOT EXISTS (SELECT 1 FROM nl WHERE nl.ok = no.ok AND nl.ext > no.price)) ORDER BY ck;
+----
+1
+2
+3
+
+query TT
+EXPLAIN SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND NOT EXISTS (SELECT 1 FROM nl WHERE nl.ok = no.ok AND nl.ext > no.price));
+----
+logical_plan
+01)LeftSemi Join: nc.ck = __dj_right_2.ck
+02)--TableScan: nc projection=[ck]
+03)--SubqueryAlias: __dj_right_2
+04)----Projection: no.ck
+05)------LeftAnti Join: no.ok = __dj_right_1.ok Filter: __dj_right_1.ext > no.price
+06)--------TableScan: no projection=[ok, ck, price]
+07)--------SubqueryAlias: __dj_right_1
+08)----------TableScan: nl projection=[ok, ext]
+
+# The inner subquery reads `nc.bal` of the outer query, so the outer subquery
+# gets D.
+query I
+SELECT ck FROM nc WHERE bal < (SELECT sum(price) FROM no WHERE no.ck = nc.ck AND price < (SELECT sum(ext) FROM nl WHERE nl.ok = no.ok AND nl.ext > nc.bal - 50)) ORDER BY ck;
+----
+1
+
 # The value of the inner `IN` or `NOT IN` reads `nc.bal` of the outer query, so
 # the comparison of the inner dependent join reads a binding of the outer one.
 query I
