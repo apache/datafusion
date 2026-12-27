@@ -34,9 +34,9 @@ use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::memory::{
-    RecordBatchMemoryCounter, RecordBatchMemoryTracker,
+    RecordBatchMemoryTracker, get_record_batch_memory_size,
 };
-use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
+use datafusion_common::{HashMap, Result, assert_eq_or_internal_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr::PhysicalExpr;
@@ -272,14 +272,10 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 // Not marked as spillable: a fair pool splits its memory between the
                 // spillable consumers, so that would shrink the share of every other
                 // operator even when nothing is queued.
-                let memory = Arc::new(QueueMemory {
-                    reservation: MemoryConsumer::new(format!(
-                        "{}[{partition}]",
-                        self.name()
-                    ))
-                    .register(context.memory_pool()),
-                    buffers: parking_lot::Mutex::default(),
-                });
+                let reservation =
+                    MemoryConsumer::new(format!("{}[{partition}]", self.name()))
+                        .register(context.memory_pool());
+                let memory = Arc::new(QueueMemory::new(reservation));
 
                 // use a stream that allows each sender to put in at
                 // least one result in an attempt to maximize
@@ -322,12 +318,10 @@ impl ExecutionPlan for CoalescePartitionsExec {
                             let payload = match memory.try_reserve(batch) {
                                 Ok(payload) => payload,
                                 Err(batch) if spill_sink.push_batch(&batch).is_ok() => {
-                                    // Drop the batch before waiting for channel capacity.
-                                    drop(batch);
                                     CoalesceBatch::Spilled
                                 }
                                 // With no disk manager or quota left, keep the batch unreserved.
-                                Err(batch) => CoalesceBatch::Memory(batch, None),
+                                Err(batch) => CoalesceBatch::Memory(batch),
                             };
 
                             if tx.send(Ok(payload)).await.is_err() {
@@ -346,9 +340,7 @@ impl ExecutionPlan for CoalescePartitionsExec {
                         (receiver, spill_stream),
                         |(mut receiver, mut spill_stream)| async move {
                             let item = match receiver.next().await? {
-                                Ok(CoalesceBatch::Memory(batch, _reservation)) => {
-                                    Ok(batch)
-                                }
+                                Ok(CoalesceBatch::Memory(batch)) => Ok(batch),
                                 Ok(CoalesceBatch::Tracked(mut batch)) => {
                                     Ok(batch.take().expect("queued batch is present"))
                                 }
@@ -568,65 +560,137 @@ impl CoalescePartitionsExec {
 /// A batch in the coalesce queue - either in memory or spilled to disk.
 #[derive(Debug)]
 enum CoalesceBatch {
-    Memory(RecordBatch, Option<MemoryReservation>),
+    /// Batch held in memory without a reservation.
+    Memory(RecordBatch),
+    /// Batch held in memory and included in the queue's reservation.
     Tracked(TrackedBatch),
     /// Marker indicating a batch was spilled to the partition's SpillPool.
     Spilled,
 }
 
+/// Memory reserved for the [`CoalesceBatch::Tracked`] batches in the queue.
 #[derive(Debug)]
 struct QueueMemory {
     reservation: MemoryReservation,
-    buffers: parking_lot::Mutex<RecordBatchMemoryTracker>,
+    queued: parking_lot::Mutex<QueuedBatches>,
+}
+
+#[derive(Debug, Default)]
+struct QueuedBatches {
+    next_id: u64,
+    // Keep the batches here so we can rebuild the trackers after a failed
+    // reservation. The channel and pending sends hold only their IDs.
+    batches: HashMap<u64, (RecordBatch, Charge)>,
+    bytes: QueuedBytes,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Charge {
+    Full,
+    Partial(usize),
+}
+
+#[derive(Debug, Default)]
+struct QueuedBytes {
+    all: RecordBatchMemoryTracker,
+    full: RecordBatchMemoryTracker,
+    partial_bytes: usize,
+}
+
+impl QueuedBytes {
+    fn buffer_sizes(&self) -> (usize, usize) {
+        (self.all.memory_usage(), self.full.memory_usage())
+    }
+
+    fn add(&mut self, batch: &RecordBatch, charge: Charge) {
+        self.all.count_batch(batch);
+        match charge {
+            Charge::Full => {
+                self.full.count_batch(batch);
+            }
+            Charge::Partial(bytes) => self.partial_bytes += bytes,
+        }
+    }
+
+    fn remove(&mut self, batch: &RecordBatch, charge: Charge) {
+        self.all.uncount_batch(batch);
+        match charge {
+            Charge::Full => {
+                self.full.uncount_batch(batch);
+            }
+            Charge::Partial(bytes) => self.partial_bytes -= bytes,
+        }
+    }
+
+    fn to_reserve(&self) -> usize {
+        // A small slice can keep a large allocation alive. Its spare capacity
+        // must not cause shared buffers in fully charged batches to count twice.
+        let referenced = self.full.memory_usage().saturating_add(self.partial_bytes);
+        self.all.memory_usage().min(referenced)
+    }
 }
 
 impl QueueMemory {
+    fn new(reservation: MemoryReservation) -> Self {
+        Self {
+            reservation,
+            queued: parking_lot::Mutex::default(),
+        }
+    }
+
     /// Returns the original batch for spilling if the pool refuses the reservation.
     fn try_reserve(
         self: &Arc<Self>,
         batch: RecordBatch,
     ) -> Result<CoalesceBatch, RecordBatch> {
-        let mut counter = RecordBatchMemoryCounter::new();
-        let buffer_bytes = counter.count_batch(&batch);
-        let bytes = in_flight_batch_reservation_bytes(&batch, buffer_bytes);
-        if bytes == 0 {
-            return Ok(CoalesceBatch::Memory(batch, None));
-        }
-        if bytes < buffer_bytes {
-            let reservation = self.reservation.new_empty();
-            if reservation.try_grow(bytes).is_err() {
-                return Err(batch);
-            }
-            return Ok(CoalesceBatch::Memory(batch, Some(reservation)));
-        }
+        let buffer_bytes = get_record_batch_memory_size(&batch);
+        let charge = match in_flight_batch_reservation_bytes(&batch, buffer_bytes) {
+            0 => return Ok(CoalesceBatch::Memory(batch)),
+            bytes if bytes == buffer_bytes => Charge::Full,
+            bytes => Charge::Partial(bytes),
+        };
 
-        let mut buffers = self.buffers.lock();
-        let additional = buffers.additional_buffer_bytes(&counter);
-        if additional > 0 && self.reservation.try_grow(additional).is_err() {
+        let mut queued = self.queued.lock();
+        let QueuedBatches { batches, bytes, .. } = &mut *queued;
+        let before = bytes.buffer_sizes();
+        bytes.add(&batch, charge);
+        if self.reservation.try_resize(bytes.to_reserve()).is_err() {
+            bytes.remove(&batch, charge);
+            // Imported buffers can report different capacities at one address.
+            // Uncounting keeps the largest capacity until the last reference goes.
+            if bytes.buffer_sizes() != before {
+                *bytes = QueuedBytes::default();
+                for (batch, charge) in batches.values() {
+                    bytes.add(batch, *charge);
+                }
+                self.reservation.resize(bytes.to_reserve());
+            }
             return Err(batch);
         }
-        buffers.count_batch(&batch);
+        let id = queued.next_id;
+        queued.next_id += 1;
+        queued.batches.insert(id, (batch, charge));
         Ok(CoalesceBatch::Tracked(TrackedBatch {
-            batch: Some(batch),
+            id: Some(id),
             memory: Arc::clone(self),
         }))
     }
 }
 
+/// Releases its share of the queue's reservation when taken or dropped.
 #[derive(Debug)]
 struct TrackedBatch {
-    batch: Option<RecordBatch>,
+    id: Option<u64>,
     memory: Arc<QueueMemory>,
 }
 
 impl TrackedBatch {
     fn take(&mut self) -> Option<RecordBatch> {
-        let batch = self.batch.take()?;
-        let mut buffers = self.memory.buffers.lock();
-        let bytes = buffers.uncount_batch(&batch);
-        if bytes > 0 {
-            self.memory.reservation.shrink(bytes);
-        }
+        let id = self.id.take()?;
+        let mut queued = self.memory.queued.lock();
+        let (batch, charge) = queued.batches.remove(&id)?;
+        queued.bytes.remove(&batch, charge);
+        self.memory.reservation.resize(queued.bytes.to_reserve());
         Some(batch)
     }
 }
@@ -648,8 +712,11 @@ mod tests {
 
     use std::time::Duration;
 
-    use arrow::array::RecordBatch;
+    use arrow::array::{Array, RecordBatch, StringViewArray, UInt32Array};
+    use arrow::compute::take;
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion_physical_expr::expressions::col;
 
     use futures::FutureExt;
@@ -1007,6 +1074,22 @@ mod tests {
         .await
     }
 
+    const VALUE_BYTES: usize = 128 * 1024;
+    const VIEW_BYTES: usize = VALUE_BYTES + size_of::<u128>();
+
+    fn view_batch(values: &StringViewArray, rows: Vec<u32>) -> Result<RecordBatch> {
+        let views = take(values, &UInt32Array::from(rows), None)?;
+        Ok(RecordBatch::try_from_iter([("state", views)])?)
+    }
+
+    fn shared_view_batches() -> Result<[RecordBatch; 2]> {
+        let values = StringViewArray::from(vec!["x".repeat(VALUE_BYTES)]);
+        Ok([
+            view_batch(&values, vec![0; 64])?,
+            view_batch(&values, vec![0; 64])?,
+        ])
+    }
+
     #[rstest::rstest]
     #[case::drain(false)]
     #[case::cancel(true)]
@@ -1014,20 +1097,101 @@ mod tests {
     async fn test_coalesce_partitions_reserves_shared_buffers_once(
         #[case] cancel: bool,
     ) -> Result<()> {
-        use arrow::array::{StringViewArray, UInt32Array};
-        use arrow::compute::take;
-
-        let value = "x".repeat(128 * 1024);
-        let values = StringViewArray::from(vec![value.as_str()]);
-        let indices = UInt32Array::from(vec![0; 64]);
-        let make_batch =
-            || RecordBatch::try_from_iter([("state", take(&values, &indices, None)?)]);
-        let batches = [make_batch()?, make_batch()?];
+        let batches = shared_view_batches()?;
         let mut counter = RecordBatchMemoryCounter::new();
         let one_batch = counter.count_batch(&batches[0]);
         let extra = counter.count_batch(&batches[1]);
         assert!(extra > 0 && extra < one_batch);
         check_channel_reservation(batches, one_batch + extra, one_batch, cancel).await
+    }
+
+    /// Join outputs that each reference only a part of the build side's strings.
+    #[tokio::test]
+    async fn test_coalesce_partitions_deduplicates_partial_views() -> Result<()> {
+        let mut build = StringViewArray::from(vec!["x".repeat(VALUE_BYTES); 3]);
+        build.shrink_to_fit();
+        let batches = [
+            view_batch(&build, vec![0, 1])?,
+            view_batch(&build, vec![1, 2])?,
+        ];
+        let mut counter = RecordBatchMemoryCounter::new();
+        let per_batch = 2 * VIEW_BYTES;
+        assert!(per_batch < counter.count_batch(&batches[0]));
+        counter.count_batch(&batches[1]);
+        assert!(counter.memory_usage() < 2 * per_batch);
+        check_channel_reservation(batches, counter.memory_usage(), per_batch, false).await
+    }
+
+    fn queue_memory(limit: usize) -> (Arc<dyn MemoryPool>, Arc<QueueMemory>) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let reservation = MemoryConsumer::new("queue").register(&pool);
+        (pool, Arc::new(QueueMemory::new(reservation)))
+    }
+
+    #[test]
+    fn test_queued_buffers_need_no_room_in_the_pool() -> Result<()> {
+        let [batch, _] = shared_view_batches()?;
+
+        let (pool, memory) = queue_memory(1024 * 1024);
+        let _queued = memory.try_reserve(batch.clone()).unwrap();
+
+        // `grow` can push the pool over its limit, and then it refuses even 0 bytes
+        let other = MemoryConsumer::new("other").register(&pool);
+        other.grow(1024 * 1024);
+        assert!(memory.try_reserve(batch).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_slice_does_not_increase_charge_for_shared_views() -> Result<()> {
+        let [a, b] = shared_view_batches()?;
+        let values = StringViewArray::from(vec!["z".repeat(VALUE_BYTES); 3]);
+        let slice = view_batch(&values, vec![0, 1, 2])?.slice(1, 1);
+        let mut counter = RecordBatchMemoryCounter::new();
+        let shared = counter.count_batch(&a) + counter.count_batch(&b);
+        let limit = shared + VIEW_BYTES;
+        let (pool, memory) = queue_memory(limit);
+        let first = memory.try_reserve(a).unwrap();
+        let second = memory.try_reserve(b).unwrap();
+        let partial = memory.try_reserve(slice).expect("slice should fit");
+        assert_eq!(pool.reserved(), limit);
+        drop(partial);
+        assert_eq!(pool.reserved(), shared);
+        drop((first, second));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Imported buffers can start at the same address with different capacities.
+    #[test]
+    fn test_refused_batch_does_not_raise_the_reservation() -> Result<()> {
+        use arrow::array::BinaryViewArray;
+        use arrow::buffer::{Buffer, ScalarBuffer};
+        use bytes::Bytes;
+
+        let data = Bytes::from(vec![0; 8 * VALUE_BYTES]);
+        let make_batch = |len: usize| {
+            let buffer = Buffer::from(data.slice(..len));
+            let view = arrow::array::make_view(&buffer, 0, 0);
+            let views = ScalarBuffer::from(vec![view; 64]);
+            let array = BinaryViewArray::try_new(views, vec![buffer], None)?;
+            RecordBatch::try_from_iter([("state", Arc::new(array) as _)])
+        };
+
+        let (pool, memory) = queue_memory(2 * VALUE_BYTES);
+        let small = make_batch(VALUE_BYTES)?;
+        let first = memory.try_reserve(small.clone()).unwrap();
+        let second = memory.try_reserve(small.clone()).unwrap();
+        let reserved = pool.reserved();
+        memory.try_reserve(make_batch(data.len())?).unwrap_err();
+        assert_eq!(pool.reserved(), reserved);
+
+        assert!(memory.try_reserve(small).is_ok());
+        drop(first);
+        assert_eq!(pool.reserved(), reserved);
+        drop(second);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 
     async fn check_channel_reservation(
@@ -1039,6 +1203,7 @@ mod tests {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
         let schema = batch1.schema();
+        let rows = batch1.num_rows();
         let runtime = RuntimeEnvBuilder::default()
             .with_memory_limit(expected_reserved, 1.0)
             .build_arc()?;
@@ -1055,8 +1220,7 @@ mod tests {
         let coalesce = CoalescePartitionsExec::new(Arc::clone(&input) as _);
         let mut stream = coalesce.execute(0, task_ctx)?;
 
-        // Wait until both input tasks finish sending their batches into the channel
-        // and reach the finish barrier
+        // Wait until all batches are queued before reading the reservation.
         tokio::time::timeout(Duration::from_secs(5), async {
             while !input.is_finish_barrier_reached() {
                 tokio::task::yield_now().await;
@@ -1067,11 +1231,11 @@ mod tests {
 
         assert_eq!(pool.reserved(), expected_reserved);
         assert_eq!(coalesce.metrics().unwrap().spilled_rows(), Some(0));
-        assert_eq!(stream.next().await.unwrap()?.num_rows(), 64);
+        assert_eq!(stream.next().await.unwrap()?.num_rows(), rows);
         assert_eq!(pool.reserved(), after_first);
         if !cancel {
             input.wait_finish().await;
-            assert_eq!(stream.next().await.unwrap()?.num_rows(), 64);
+            assert_eq!(stream.next().await.unwrap()?.num_rows(), rows);
             assert_eq!(pool.reserved(), 0);
             assert!(stream.next().await.is_none());
         }

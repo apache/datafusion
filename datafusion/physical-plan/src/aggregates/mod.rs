@@ -227,9 +227,8 @@ fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
     in_flight_batch_reservation_bytes(batch, buffer_bytes)
 }
 
-/// Bytes to reserve for a batch waiting between operators, capped at its
-/// unique buffer size. The coalesce queue also needs that size to distinguish
-/// batches charged in full from slices.
+/// Bytes referenced by the rows, capped at the size of the batch's unique buffers.
+/// The coalesce queue also needs the buffer size to identify fully charged batches.
 pub(crate) fn in_flight_batch_reservation_bytes(
     batch: &RecordBatch,
     buffer_bytes: usize,
