@@ -55,11 +55,12 @@ fn create_context() -> SessionContext {
             format!(
                 "env:prod,service:{},topic:{},version:v1",
                 service(i),
-                topic(i)
+                topic(i / NUM_SERVICES)
             )
         }));
         let a = StringArray::from_iter_values(rows.iter().map(|&i| service(i)));
-        let b = StringArray::from_iter_values(rows.iter().map(|&i| topic(i)));
+        let b =
+            StringArray::from_iter_values(rows.iter().map(|&i| topic(i / NUM_SERVICES)));
         tags_batches.push(
             RecordBatch::try_new(Arc::clone(&tags_schema), vec![Arc::new(tags)]).unwrap(),
         );
@@ -144,8 +145,12 @@ fn criterion_benchmark(c: &mut Criterion) {
                 BenchmarkId::new(format!("plan/{name}"), branches),
                 |b| {
                     b.iter(|| {
-                        let df = rt.block_on(ctx.sql(&sql)).unwrap();
-                        black_box(rt.block_on(df.create_physical_plan()).unwrap())
+                        let plan = rt
+                            .block_on(async {
+                                ctx.sql(&sql).await?.create_physical_plan().await
+                            })
+                            .unwrap();
+                        black_box(plan)
                     })
                 },
             );
