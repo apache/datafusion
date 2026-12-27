@@ -311,7 +311,7 @@ pub fn propagate_arithmetic(
 /// floats (`to_bits`), under which `-0.0 != +0.0`; runtime `Eq` normalizes
 /// them via [`ScalarValue::normalize`] (see
 /// `physical-expr-common/src/datum.rs`).
-fn singleton_values_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
+pub(crate) fn singleton_values_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
     left.clone().normalize() == right.clone().normalize()
 }
 
@@ -366,6 +366,19 @@ pub fn propagate_comparison(
 ) -> Result<Option<(Interval, Interval)>> {
     if parent == &Interval::TRUE {
         match op {
+            // A shared intersection would discard one sign of zero. Apply
+            // both inclusive constraints so each input keeps its own bounds.
+            Operator::Eq
+                if left_child.data_type().is_floating()
+                    && left_child.data_type() == right_child.data_type() =>
+            {
+                let Some((left, right)) =
+                    satisfy_greater(left_child, right_child, false)?
+                else {
+                    return Ok(None);
+                };
+                satisfy_greater(&right, &left, false).map(|t| t.map(reverse_tuple))
+            }
             Operator::Eq => left_child.intersect(right_child).map(|result| {
                 result.map(|intersection| (intersection.clone(), intersection))
             }),
@@ -1784,6 +1797,69 @@ mod tests {
     }
 
     #[test]
+    fn test_propagate_signed_zero_comparisons() -> Result<()> {
+        for dt in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let zero = ScalarValue::new_zero(&dt)?;
+            let neg_zero = zero.arithmetic_negate()?;
+            let positive = Interval::from(&zero);
+            let negative = Interval::from(&neg_zero);
+            let both = Interval::try_new(neg_zero, zero)?;
+            for (left, right) in [
+                (&negative, &positive),
+                (&positive, &negative),
+                (&both, &positive),
+                (&negative, &both),
+            ] {
+                for op in [
+                    Operator::Eq,
+                    Operator::GtEq,
+                    Operator::LtEq,
+                    Operator::Gt,
+                    Operator::Lt,
+                ] {
+                    let expected =
+                        matches!(op, Operator::Eq | Operator::GtEq | Operator::LtEq)
+                            .then(|| (left.clone(), right.clone()));
+                    assert_eq!(
+                        propagate_comparison(&op, &Interval::TRUE, left, right)?,
+                        expected,
+                        "{left} {op} {right}"
+                    );
+                }
+            }
+            // A descending stream at -0.0 can still match a buffered +0.0.
+            let unbounded = Interval::make_unbounded(&dt)?;
+            let descending =
+                Interval::try_new(unbounded.lower().clone(), negative.upper().clone())?;
+            let through_zero =
+                Interval::try_new(unbounded.lower().clone(), positive.upper().clone())?;
+            assert_eq!(
+                propagate_comparison(
+                    &Operator::LtEq,
+                    &Interval::TRUE,
+                    &unbounded,
+                    &descending,
+                )?,
+                Some((through_zero, descending))
+            );
+
+            // Either sign can satisfy equality, but the literal must keep its sign.
+            for literal in [&positive, &negative] {
+                assert_eq!(
+                    propagate_comparison(
+                        &Operator::Eq,
+                        &Interval::TRUE,
+                        &unbounded,
+                        literal
+                    )?,
+                    Some((both.clone(), literal.clone()))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_propagate_eq_false_identical_singletons() -> Result<()> {
         // When both children are the same single-point interval, `a = b` is
         // certainly true, so `NOT(a = b)` (parent = FALSE) is infeasible.
@@ -1806,10 +1882,6 @@ mod tests {
         // treats them as distinct. When both children are singletons that
         // are equal under comparison semantics, `a = b` is certainly true
         // and `NOT(a = b)` is infeasible.
-        //
-        // This case is reachable in nested boolean contexts (e.g.
-        // `NOT(a = +0.0) AND b`) where the bottom-up pass does not
-        // short-circuit before reaching `propagate_comparison`.
         let left = Interval::try_new(
             ScalarValue::Float32(Some(-0.0f32)),
             ScalarValue::Float32(Some(-0.0f32)),
