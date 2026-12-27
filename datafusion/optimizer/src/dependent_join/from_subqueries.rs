@@ -120,7 +120,7 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{Column, DFSchema, NullEquality, Result};
 use datafusion_expr::expr::{
-    AggregateFunction, AggregateFunctionParams, Case, Exists, InSubquery,
+    AggregateFunction, AggregateFunctionParams, BinaryExpr, Case, Exists, InSubquery,
     in_subquery_tuple_values,
 };
 use datafusion_expr::logical_plan::{
@@ -227,8 +227,13 @@ fn create_for_filter(
             }
             conjunct => conjunct,
         };
-        let (conjunct, found) =
-            extract_subqueries(conjunct, &input_schema, names, scalar)?;
+        let (conjunct, found) = extract_subqueries(
+            conjunct,
+            &input_schema,
+            ReadAs::FilterCondition,
+            names,
+            scalar,
+        )?;
         if found.is_empty() {
             below.push(conjunct);
         } else {
@@ -297,7 +302,8 @@ fn create_for_projection(
     let mut extracted = vec![];
     let mut new_expr = Vec::with_capacity(expr.len());
     for (expr, (qualifier, field)) in expr.into_iter().zip(schema.iter()) {
-        let (expr, found) = extract_subqueries(expr, input.schema(), names, scalar)?;
+        let (expr, found) =
+            extract_subqueries(expr, input.schema(), ReadAs::Value, names, scalar)?;
         if found.is_empty() {
             new_expr.push(expr);
         } else {
@@ -368,20 +374,27 @@ fn create_for_aggregate(
                     null_treatment,
                 } = params;
                 let filter = filter
-                    .map(|filter| extractor.extract(*filter, None).map(Box::new))
+                    .map(|filter| {
+                        extractor
+                            .extract(*filter, None, ReadAs::Value)
+                            .map(Box::new)
+                    })
                     .transpose()?;
                 let guard = filter
                     .as_ref()
                     .map(|filter| filter.as_ref().clone().is_true());
                 let args = args
                     .into_iter()
-                    .map(|arg| extractor.extract(arg, guard.as_ref()))
+                    .map(|arg| extractor.extract(arg, guard.as_ref(), ReadAs::Value))
                     .collect::<Result<_>>()?;
                 let order_by = order_by
                     .into_iter()
                     .map(|sort| {
-                        let expr =
-                            extractor.extract(sort.expr.clone(), guard.as_ref())?;
+                        let expr = extractor.extract(
+                            sort.expr.clone(),
+                            guard.as_ref(),
+                            ReadAs::Value,
+                        )?;
                         Ok(sort.with_expr(expr))
                     })
                     .collect::<Result<_>>()?;
@@ -559,11 +572,22 @@ enum Replacement {
     /// The value of a scalar subquery, in a column with this name.
     Scalar(String),
     /// The column of a mark join for an `EXISTS` or `IN` subquery, with the
-    /// `IN` comparison as the join's condition.
+    /// `IN` comparison as the join's condition. See
+    /// [`DependentJoinKind::Mark`] for `three_valued`.
     Mark {
         condition: Option<Expr>,
         column: String,
+        three_valued: bool,
     },
+}
+
+/// How the operator around an expression reads its value.
+#[derive(Clone, Copy)]
+enum ReadAs {
+    /// As the condition of a filter, which keeps a row only if it is TRUE.
+    FilterCondition,
+    /// As a value, which can tell NULL from FALSE.
+    Value,
 }
 
 /// Replaces each `EXISTS` and `IN` subquery and each scalar subquery that
@@ -571,9 +595,17 @@ enum Replacement {
 /// column with a fresh name.
 ///
 /// An `IN` subquery stays if [`in_condition`] can't build its comparison.
+///
+/// The mark column of an `IN` is three-valued unless `expr` is a filter's
+/// condition and reaches the `IN` through nothing but `AND` and `OR`, as in
+/// `DecorrelatePredicateSubquery`: `AND` and `OR` give TRUE only from TRUE,
+/// so the filter keeps the same rows whether the column is NULL or FALSE. A
+/// `NOT IN` is always three-valued, since NOT turns FALSE into TRUE but keeps
+/// NULL.
 fn extract_subqueries(
     expr: Expr,
     input_schema: &DFSchema,
+    read_as: ReadAs,
     names: &Names,
     scalar: ScalarSubqueries,
 ) -> Result<(Expr, Vec<Extracted>)> {
@@ -583,7 +615,7 @@ fn extract_subqueries(
         scalar,
         found: vec![],
     };
-    let expr = extractor.extract(expr, None)?;
+    let expr = extractor.extract(expr, None, read_as)?;
     Ok((expr, extractor.found))
 }
 
@@ -598,16 +630,34 @@ struct Extractor<'a> {
 
 impl Extractor<'_> {
     /// Extracts the subqueries of `expr`, which is evaluated only for the rows
-    /// for which `guard` is true.
+    /// for which `guard` is true, and whose value is read as `read_as` says.
     ///
     /// The subqueries are extracted in the order in which they are evaluated,
     /// so that a guard reads only the columns of subqueries found before it.
-    fn extract(&mut self, expr: Expr, guard: Option<&Expr>) -> Result<Expr> {
+    fn extract(
+        &mut self,
+        expr: Expr,
+        guard: Option<&Expr>,
+        read_as: ReadAs,
+    ) -> Result<Expr> {
         if let Expr::Case(case) = expr {
             return self.extract_case(case, guard);
         }
+        let children_read_as = match (&expr, read_as) {
+            (
+                Expr::BinaryExpr(BinaryExpr {
+                    op: Operator::And | Operator::Or,
+                    ..
+                }),
+                ReadAs::FilterCondition,
+            ) => ReadAs::FilterCondition,
+            _ => ReadAs::Value,
+        };
         let expr = expr
-            .map_children(|child| self.extract(child, guard).map(Transformed::yes))?
+            .map_children(|child| {
+                self.extract(child, guard, children_read_as)
+                    .map(Transformed::yes)
+            })?
             .data;
         let (subquery, right_alias, replacement, negated) = match expr {
             Expr::ScalarSubquery(subquery) if self.scalar.replaces(&subquery)? => {
@@ -621,6 +671,7 @@ impl Extractor<'_> {
                 let replacement = Replacement::Mark {
                     condition: None,
                     column,
+                    three_valued: false,
                 };
                 (subquery, right_alias, replacement, negated)
             }
@@ -651,9 +702,11 @@ impl Extractor<'_> {
                     }));
                 };
                 let column = self.names.next("mark");
+                let three_valued = negated || matches!(read_as, ReadAs::Value);
                 let replacement = Replacement::Mark {
                     condition: Some(condition),
                     column,
+                    three_valued,
                 };
                 (subquery, right_alias, replacement, negated)
             }
@@ -683,26 +736,29 @@ impl Extractor<'_> {
             else_expr,
         } = case;
         let operand = operand
-            .map(|operand| self.extract(*operand, guard).map(Box::new))
+            .map(|operand| self.extract(*operand, guard, ReadAs::Value).map(Box::new))
             .transpose()?;
 
         let mut conditions = vec![];
         let mut extracted_when_then = Vec::with_capacity(when_then_expr.len());
         for (when, then) in when_then_expr {
             let when_guard = branch_guard(guard, &conditions, None);
-            let when = self.extract(*when, when_guard.as_ref())?;
+            let when = self.extract(*when, when_guard.as_ref(), ReadAs::Value)?;
             let condition = match &operand {
                 Some(operand) => operand.as_ref().clone().eq(when.clone()),
                 None => when.clone(),
             };
             let then_guard = branch_guard(guard, &conditions, Some(&condition));
-            let then = self.extract(*then, then_guard.as_ref())?;
+            let then = self.extract(*then, then_guard.as_ref(), ReadAs::Value)?;
             conditions.push(condition);
             extracted_when_then.push((Box::new(when), Box::new(then)));
         }
         let else_guard = branch_guard(guard, &conditions, None);
         let else_expr = else_expr
-            .map(|else_expr| self.extract(*else_expr, else_guard.as_ref()).map(Box::new))
+            .map(|else_expr| {
+                self.extract(*else_expr, else_guard.as_ref(), ReadAs::Value)
+                    .map(Box::new)
+            })
             .transpose()?;
         Ok(Expr::Case(Case {
             expr: operand,
@@ -831,9 +887,16 @@ fn add_dependent_joins(
                 .build()?;
                 (Arc::new(right), DependentJoinKind::Single, None)
             }
-            Replacement::Mark { condition, column } => (
+            Replacement::Mark {
+                condition,
+                column,
+                three_valued,
+            } => (
                 Arc::clone(&subquery.subquery),
-                DependentJoinKind::Mark { column },
+                DependentJoinKind::Mark {
+                    column,
+                    three_valued,
+                },
                 condition,
             ),
         };

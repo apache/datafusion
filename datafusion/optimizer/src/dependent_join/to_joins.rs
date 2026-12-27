@@ -357,7 +357,13 @@ fn join_inputs(
     // its value, the subquery's column, and whether either can be NULL in
     // scope.
     let in_elements = match (&join.kind, &join.condition) {
-        (DependentJoinKind::Mark { .. } | DependentJoinKind::Anti, Some(condition)) => {
+        (
+            DependentJoinKind::Mark {
+                three_valued: true, ..
+            }
+            | DependentJoinKind::Anti,
+            Some(condition),
+        ) => {
             let elements = split_conjunction(condition)
                 .into_iter()
                 .map(|equality| {
@@ -668,7 +674,7 @@ fn in_from_mark_joins(
         .otherwise(lit(false))?;
     let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
     let plan = match &join.kind {
-        DependentJoinKind::Mark { column } => LogicalPlanBuilder::from(joined)
+        DependentJoinKind::Mark { column, .. } => LogicalPlanBuilder::from(joined)
             .project(left_columns.chain([result.alias(column)]))?
             .build()?,
         DependentJoinKind::Anti => LogicalPlanBuilder::from(joined)
@@ -833,7 +839,7 @@ fn restore_schema(
         DependentJoinKind::Semi | DependentJoinKind::Anti => return Ok(joined),
         // `LeftMark` names its column `mark` and qualifies it with the alias
         // of the right input.
-        DependentJoinKind::Mark { column } => {
+        DependentJoinKind::Mark { column, .. } => {
             vec![
                 Expr::Column(Column::new(Some(right.alias.as_str()), "mark"))
                     .alias(column),

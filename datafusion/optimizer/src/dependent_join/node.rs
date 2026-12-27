@@ -35,12 +35,15 @@ pub(crate) enum DependentJoinKind {
     Anti,
     /// Adds a Boolean column with the given name to each row of the left
     /// input. Without a condition, the column is TRUE if the right input
-    /// returns a row and FALSE otherwise. With a condition, the column follows
-    /// SQL three-valued logic, as `IN` does: TRUE if the condition is TRUE for
-    /// a row of the right input, otherwise NULL if it is NULL for a row, and
-    /// FALSE otherwise.
+    /// returns a row and FALSE otherwise. With a condition and
+    /// `three_valued`, the column follows SQL three-valued logic, as `IN`
+    /// does: TRUE if the condition is TRUE for a row of the right input,
+    /// otherwise NULL if it is NULL for a row, and FALSE otherwise. With a
+    /// condition and without `three_valued`, the column is TRUE if the
+    /// condition is TRUE for a row of the right input and FALSE otherwise.
     Mark {
         column: String,
+        three_valued: bool,
     },
     Single,
 }
@@ -55,7 +58,7 @@ impl DependentJoinKind {
             Self::Anti => JoinType::LeftAnti,
             // The join type `LeftMark` names its column `mark`, which two mark
             // joins over the same table would both add.
-            Self::Mark { column } => {
+            Self::Mark { column, .. } => {
                 let mark = Field::new(column, DataType::Boolean, true);
                 return left.join(&DFSchema::from_unqualified_fields(
                     vec![mark].into(),

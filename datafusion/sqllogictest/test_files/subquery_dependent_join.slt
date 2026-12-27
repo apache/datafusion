@@ -606,6 +606,48 @@ SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k 
 5
 7
 
+# The filter keeps the same rows whether the `IN` under `OR` is NULL or FALSE,
+# so a plain mark join replaces the null-aware one. Unlike a null-aware one,
+# it can be swapped to build on the subquery (`RightMark`).
+query TT
+EXPLAIN SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k);
+----
+logical_plan
+01)Projection: mo.id
+02)--Filter: mo.id = Int32(5) OR __dj_right_1.mark
+03)----Projection: mo.id, __dj_right_1.mark
+04)------LeftMark Join: mo.p = __dj_right_1.v, mo.k = __dj_right_1.k
+05)--------TableScan: mo projection=[id, k, p]
+06)--------SubqueryAlias: __dj_right_1
+07)----------Projection: mi.v, mi.k
+08)------------TableScan: mi projection=[k, v]
+
+# Also under an `AND` inside the `OR`.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 3 OR (mo.k > 1 AND mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k)) ORDER BY mo.id;
+----
+3
+7
+
+# `NOT` turns FALSE into TRUE but keeps NULL, so `NOT IN` and `NOT (... IN
+# ...)` under `OR` keep the three-valued mark: rows 3 and 6 are NULL and
+# dropped.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR NOT (mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k)) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
 # `IN` in a projection follows three-valued logic: NULL when the value is
 # NULL and the subquery returns rows (row 6), or when the subquery returns
 # NULL and no match (row 3). FALSE when the subquery returns no rows, also
