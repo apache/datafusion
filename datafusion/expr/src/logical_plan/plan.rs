@@ -5079,6 +5079,9 @@ impl Subquery {
     /// Correlated subqueries form a correlation scope boundary and must be
     /// decorrelated before physical planning. Uncorrelated subqueries act as
     /// plain (optionally aliased) relations.
+    ///
+    /// See [`Subquery`] for more details about how DataFusion represents subqueries in
+    /// logical plans.
     pub fn is_correlated(&self) -> bool {
         !self.outer_ref_columns.is_empty()
     }
