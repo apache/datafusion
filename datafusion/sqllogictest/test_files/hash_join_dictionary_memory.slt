@@ -11,6 +11,13 @@ SET datafusion.execution.batch_size = 8192;
 statement ok
 SET datafusion.optimizer.join_reordering = false;
 
+# The SQL unparser cannot round-trip range() in a query.
+statement ok
+CREATE TABLE join_input AS SELECT value FROM range(0, 131072);
+
+statement ok
+CREATE TABLE small_join_input AS SELECT value FROM range(0, 16384);
+
 statement ok
 SET datafusion.runtime.memory_limit = '28M';
 
@@ -20,9 +27,9 @@ SELECT count(l.s)
 FROM (
   SELECT value AS k,
          arrow_cast(repeat('x', 100) || (value % 8192), 'Dictionary(Int32, Utf8)') AS s
-  FROM range(0, 131072)
+  FROM join_input
 ) l
-JOIN range(0, 131072) r(k) ON l.k = r.k;
+JOIN join_input r ON l.k = r.value;
 ----
 131072
 
@@ -34,11 +41,17 @@ query I
 SELECT count(*) FILTER (WHERE arrow_cast(l.s, 'Utf8') = arrow_cast(l.k, 'Utf8'))
 FROM (
   SELECT value AS k, arrow_cast(value, 'Dictionary(Int32, Utf8)') AS s
-  FROM range(0, 16384)
+  FROM small_join_input
 ) l
-JOIN range(0, 16384) r(k) ON l.k = r.k;
+JOIN small_join_input r ON l.k = r.value;
 ----
 16384
+
+statement ok
+DROP TABLE small_join_input;
+
+statement ok
+DROP TABLE join_input;
 
 statement ok
 RESET datafusion.optimizer.join_reordering;
