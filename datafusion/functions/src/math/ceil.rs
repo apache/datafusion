@@ -457,4 +457,14 @@ mod tests {
             ScalarValue::Decimal128(Some(-49999), 12, 4), // -4.9999
         );
     }
+
+    #[test]
+    fn test_ceil_preimage_float_argument_type_mismatch_returns_none() {
+        // next_up is a larger step in f32, so the range would drop -5.9999999
+        assert_preimage_none_with_arg_type(
+            &CeilFunc::new(),
+            ScalarValue::Float32(Some(-5.0)),
+            DataType::Float64,
+        );
+    }
 }

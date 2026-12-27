@@ -7,6 +7,7 @@ use arrow::compute::{DecimalCast, rescale_decimal};
 use arrow::datatypes::{
     DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
 };
+use arrow_buffer::ArrowNativeType;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
 use datafusion_expr::preimage::PreimageResult;
@@ -19,6 +20,7 @@ use num_traits::{CheckedAdd, Float, One};
 pub(super) enum Rounding {
     Floor,
     Ceil,
+    Round,
 }
 
 /// [`Float`] with the IEEE 754 `next_up`, which `num_traits` does not provide.
@@ -84,7 +86,7 @@ macro_rules! preimage_bounds {
     };
 }
 
-/// Compute the preimage for floor and ceil functions.
+/// Compute the preimage for floor, ceil and round functions.
 ///
 /// For `floor(x) = N`, the preimage is `x >= N AND x < N + 1`
 /// because floor(x) = N for all x in [N, N+1).
@@ -93,17 +95,23 @@ macro_rules! preimage_bounds {
 /// interval [next_up(N - 1), next_up(N)) required by the preimage API, where
 /// `next_up` is the next value representable in the argument's type.
 ///
+/// For `round(x) = N`, the bounds are the ties `N - 0.5` and `N + 0.5`, and ties
+/// round away from zero. A positive tie rounds up, so it belongs to the range
+/// above it, as in any half-open interval. A negative tie rounds down, so it
+/// belongs to the range below it, and the bound becomes `next_up` of the tie.
+///
 /// This enables predicate pushdown optimizations, transforming:
 /// `floor(col) = 100` into `col >= 100 AND col < 101`, and on `DECIMAL(10,2)`
-/// `ceil(col) = 100` into `col >= 99.01 AND col < 100.01`
+/// `ceil(col) = 100` into `col >= 99.01 AND col < 100.01` and
+/// `round(col) = -5` into `col >= -5.49 AND col < -4.49`
 pub(super) fn preimage(
     rounding: Rounding,
     args: &[Expr],
     lit_expr: &Expr,
     info: &SimplifyContext,
 ) -> datafusion_common::Result<PreimageResult> {
-    // floor/ceil take exactly one argument and we do not expect to reach here with multiple arguments.
-    debug_assert!(args.len() == 1, "floor()/ceil() take exactly one argument");
+    // floor/ceil take exactly one argument, and round does not call this with `decimal_places`.
+    debug_assert!(args.len() == 1, "expected exactly one argument");
 
     let arg = args[0].clone();
 
@@ -114,17 +122,25 @@ pub(super) fn preimage(
 
     // Compute lower and upper bounds using helper functions
     let Some((lower, upper)) = (match lit_value {
+        // The bounds are computed in the literal's type, so the argument must have
+        // the same type, which is not guaranteed before type coercion.
+        ScalarValue::Float64(_) | ScalarValue::Float32(_)
+            if info.get_data_type(&arg).ok() != Some(lit_value.data_type()) =>
+        {
+            None
+        }
+
         // Floating-point types
         ScalarValue::Float64(Some(n)) => preimage_bounds!(float: rounding, Float64, *n),
         ScalarValue::Float32(Some(n)) => preimage_bounds!(float: rounding, Float32, *n),
 
-        // `[n, n + 1)` is only the ceil preimage if the argument is an integer too,
+        // `[n, n + 1)` is only the ceil or round preimage if the argument is an integer too,
         // which an integer literal does not guarantee before type coercion.
         ScalarValue::Int8(_)
         | ScalarValue::Int16(_)
         | ScalarValue::Int32(_)
         | ScalarValue::Int64(_)
-            if matches!(rounding, Rounding::Ceil) =>
+            if matches!(rounding, Rounding::Ceil | Rounding::Round) =>
         {
             None
         }
@@ -142,7 +158,7 @@ pub(super) fn preimage(
         // DECIMAL(precision, scale) where precision > 38 -> Decimal256(precision, scale)
         // Decimal32 and Decimal64 are unreachable from SQL/SLT.
         //
-        // Since floor()/ceil() do not preserve argument's scale, the preimage bounds
+        // Since floor()/ceil()/round() do not preserve argument's scale, the preimage bounds
         // must be expressed in `arg`'s own (precision, scale), not the literal's
         // Arg type resolution failure won't fail the query
         ScalarValue::Decimal32(Some(n), lit_precision, lit_scale) => {
@@ -192,21 +208,24 @@ pub(super) fn preimage(
 
 // ============ Helper functions for preimage bounds ============
 
-/// Compute preimage bounds for floor and ceil functions on floating-point types.
+/// Compute preimage bounds for floor, ceil and round functions on floating-point types.
 /// For floor(x) = n, the preimage is [n, n+1).
 /// For ceil(x) = n, the preimage is (n - 1, n], expressed as the half-open
 /// interval [next_up(n - 1), next_up(n)) required by the preimage API.
+/// For round(x) = n, the preimage is [n - 0.5, n + 0.5) with `next_up` applied to
+/// each negative bound, see [`preimage`].
 /// Returns None if:
 /// - The value is non-finite (infinity, NaN)
-/// - The value is not an integer (floor and ceil always return integers, so floor(x) = 1.3 has no solution)
+/// - The value is not an integer (all three functions return integers, so floor(x) = 1.3 has no solution)
 /// - Adding 1 (floor) or subtracting 1 (ceil) would lose precision at extreme values
+/// - n - 0.5 or n + 0.5 (round) is not exactly representable
 fn float_preimage_bounds<F: FloatNextUp>(rounding: Rounding, n: F) -> Option<(F, F)> {
     let one = F::one();
     // Check for non-finite values (infinity, NaN)
     if !n.is_finite() {
         return None;
     }
-    // floor and ceil always return an integer, so if n has a fractional part, there's no solution
+    // All three functions return an integer, so if n has a fractional part, there's no solution
     if n.fract() != F::zero() {
         return None;
     }
@@ -224,6 +243,26 @@ fn float_preimage_bounds<F: FloatNextUp>(rounding: Rounding, n: F) -> Option<(F,
             }
             Some(((n - one).next_up(), n.next_up()))
         }
+        Rounding::Round => {
+            let half = F::from(0.5)?;
+            let lower = n - half;
+            let upper = n + half;
+            // Comparing against n is not enough: for n = 2^52 + 1, n + 0.5 rounds to n + 1
+            if upper - n != half || n - lower != half {
+                return None;
+            }
+            let lower = if lower < F::zero() {
+                lower.next_up()
+            } else {
+                lower
+            };
+            let upper = if upper < F::zero() {
+                upper.next_up()
+            } else {
+                upper
+            };
+            Some((lower, upper))
+        }
     }
 }
 
@@ -235,13 +274,15 @@ fn int_preimage_bounds<I: CheckedAdd + One + Copy>(n: I) -> Option<(I, I)> {
     Some((n, upper))
 }
 
-/// Compute preimage bounds for floor and ceil functions on decimal types.
+/// Compute preimage bounds for floor, ceil and round functions on decimal types.
 /// Argument and literal have different precision and scales.
 ///
 /// For floor(x) = n, the preimage is [n, n+1) in the argument's own scale.
 /// For ceil(x) = n, the preimage is (n - 1, n] in the argument's own scale,
 /// expressed as the half-open interval [n - 1 + ε, n + ε) where ε is the
 /// smallest step at that scale (a raw value of 1).
+/// For round(x) = n, the preimage is [n - 0.5, n + 0.5) in the argument's own
+/// scale, with ε added to each negative bound, see [`preimage`].
 /// Returns None if:
 /// - The literal has a fractional part at its own scale
 /// - Rescaling to the argument's scale, or computing either bound, would overflow
@@ -284,10 +325,30 @@ where
 
             Some((lower, upper))
         }
+        Rounding::Round => {
+            let half = one_scaled.div_wrapping(D::Native::from_usize(2)?);
+            if half.is_zero() {
+                // At scale 0 every value is an integer, so round(x) = x
+                return Some((base, base.add_checked(D::Native::ONE).ok()?));
+            }
+            let lower = base.sub_checked(half).ok()?;
+            let upper = base.add_checked(half).ok()?;
+            let lower = if lower < D::Native::ZERO {
+                lower.add_checked(D::Native::ONE).ok()?
+            } else {
+                lower
+            };
+            let upper = if upper < D::Native::ZERO {
+                upper.add_checked(D::Native::ONE).ok()?
+            } else {
+                upper
+            };
+            Some((lower, upper))
+        }
     }
 }
 
-/// Shared first step of the floor/ceil preimage on decimal types, whose
+/// Shared first step of the floor/ceil/round preimage on decimal types, whose
 /// argument and literal may have different precision and scale.
 ///
 /// Returns `(base, one)`: the literal and the value `1`, both as raw values at

@@ -645,4 +645,14 @@ mod tests {
         };
         assert_eq!(result, ScalarValue::Decimal32(Some(1), 8, 0));
     }
+
+    #[test]
+    fn test_floor_preimage_float_argument_type_mismatch_returns_none() {
+        // n + 1 rounds to n + 2 in f32, so the range would keep 16777219.0
+        assert_preimage_none_with_arg_type(
+            &FloorFunc::new(),
+            ScalarValue::Float32(Some(16_777_218.0)),
+            DataType::Float64,
+        );
+    }
 }

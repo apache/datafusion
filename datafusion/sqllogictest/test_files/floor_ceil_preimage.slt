@@ -3,11 +3,13 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 ##########
-## Floor and Ceil Preimage Tests
+## Floor, Ceil and Round Preimage Tests
 ##
-## Tests for floor and ceil function preimage optimization:
+## Tests for floor, ceil and round function preimage optimization:
 ## floor(col) = N transforms to col >= N AND col < N + 1
 ## ceil(col) = N transforms to col >= next_up(N - 1) AND col < next_up(N)
+## round(col) = N transforms to col >= N - 0.5 AND col < N + 0.5, where next_up
+## is applied to each negative bound
 ##
 ## Uses representative types only (Float64, Int32, Decimal128).
 ## Unit tests cover all type variants.
@@ -499,8 +501,172 @@ statement ok
 RESET datafusion.explain.logical_plan_only;
 
 ##########
+## Round
+##
+## round rounds ties away from zero, so which end of the range is included
+## depends on the sign. As for ceil, the other operators are checked above.
+##########
+
+# Float64: round(x) = 6 matches values in [5.5, 6.5)
+query I rowsort
+SELECT id FROM test_data WHERE round(float_val) = 6;
+----
+2
+3
+
+# Decimal128: round(x) = 101 matches values in [100.50, 101.50)
+query I rowsort
+SELECT id FROM test_data WHERE round(decimal_val) = 101;
+----
+2
+3
+
+# Int32: not rewritten
+query I rowsort
+SELECT id FROM test_data WHERE round(int_val) = 100;
+----
+1
+
+statement ok
+CREATE TABLE round_ties (
+    id INT,
+    float_val DOUBLE,
+    decimal_val DECIMAL(10,2)
+) AS VALUES
+    (1, -5.5, -5.50),
+    (2, -5.4, -5.49),
+    (3, -4.5, -4.50),
+    (4, -4.4, -4.49),
+    (5, -0.5, -0.50),
+    (6, -0.4, -0.49),
+    (7, 0.4,  0.49),
+    (8, 0.5,  0.50);
+
+# round(x) = -5 matches values in (-5.5, -4.5]
+query I rowsort
+SELECT id FROM round_ties WHERE round(float_val) = -5;
+----
+2
+3
+
+query I rowsort
+SELECT id FROM round_ties WHERE round(decimal_val) = -5;
+----
+2
+3
+
+# round(x) = 0 matches values in (-0.5, 0.5)
+query I rowsort
+SELECT id FROM round_ties WHERE round(float_val) = 0;
+----
+6
+7
+
+query I rowsort
+SELECT id FROM round_ties WHERE round(decimal_val) = 0;
+----
+6
+7
+
+# round(x) > -5 matches values in (-4.5, inf)
+query I rowsort
+SELECT id FROM round_ties WHERE round(float_val) > -5;
+----
+4
+5
+6
+7
+8
+
+# round(x) < 0 matches values in (-inf, -0.5]
+query I rowsort
+SELECT id FROM round_ties WHERE round(decimal_val) < 0;
+----
+1
+2
+3
+4
+5
+
+# round(col) = 2^52 + 1: N - 0.5 rounds to N - 1, so rewriting would also match
+# the row equal to N - 1.
+query I rowsort
+SELECT id FROM (VALUES
+    (1, arrow_cast(4503599627370496, 'Float64')),
+    (2, arrow_cast(4503599627370497, 'Float64')),
+    (3, arrow_cast(4503599627370498, 'Float64'))
+) AS t(id, v)
+WHERE round(v) = 4503599627370497;
+----
+2
+
+# decimal_places must not be ignored: round(x, 1) = 6 does not match 5.7
+query I rowsort
+SELECT id FROM test_data WHERE round(float_val, 1) = 6;
+----
+3
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+# Float64 - positive bounds are used as they are
+query TT
+EXPLAIN SELECT * FROM test_data WHERE round(float_val) = 6;
+----
+logical_plan
+01)Filter: test_data.float_val >= Float64(5.5) AND test_data.float_val < Float64(6.5)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Float64 - negative bounds are moved up to the next value
+query TT
+EXPLAIN SELECT * FROM test_data WHERE round(float_val) = -5;
+----
+logical_plan
+01)Filter: test_data.float_val >= Float64(-5.499999999999999) AND test_data.float_val < Float64(-4.499999999999999)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Decimal128 - the next value is one unit (0.01) up
+query TT
+EXPLAIN SELECT * FROM test_data WHERE round(decimal_val) = 0;
+----
+logical_plan
+01)Filter: test_data.decimal_val >= Decimal128(-0.49,10,2) AND test_data.decimal_val < Decimal128(0.50,10,2)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Non-optimizable: integer argument
+query TT
+EXPLAIN SELECT * FROM test_data WHERE round(int_val) = 100;
+----
+logical_plan
+01)Filter: round(test_data.int_val) = Int32(100)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Non-optimizable: large float literal (2^52 + 1) where N - 0.5 is not exact
+query TT
+EXPLAIN SELECT * FROM test_data WHERE round(float_val) = 4503599627370497;
+----
+logical_plan
+01)Filter: round(test_data.float_val) = Float64(4503599627370497)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Non-optimizable: decimal_places argument
+query TT
+EXPLAIN SELECT * FROM test_data WHERE round(float_val, 1) = 6;
+----
+logical_plan
+01)Filter: round(test_data.float_val, Int32(1)) = Float64(6)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Config reset
+statement ok
+RESET datafusion.explain.logical_plan_only;
+
+##########
 ## Cleanup
 ##########
+
+statement ok
+DROP TABLE round_ties;
 
 statement ok
 DROP TABLE test_data;
