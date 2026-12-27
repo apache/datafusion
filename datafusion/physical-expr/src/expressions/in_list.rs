@@ -304,6 +304,10 @@ impl PhysicalExpr for InListExpr {
         Ok(DataType::Boolean)
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn nullable(&self, input_schema: &Schema) -> Result<bool> {
         if self.expr.nullable(input_schema)? {
             return Ok(true);

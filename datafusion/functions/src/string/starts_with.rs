@@ -65,6 +65,10 @@ impl ScalarUDFImpl for StartsWithFunc {
         "starts_with"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

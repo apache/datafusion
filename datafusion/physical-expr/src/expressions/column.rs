@@ -130,6 +130,10 @@ impl PhysicalExpr for Column {
         write!(f, "{}", self.name)
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn placement(&self) -> ExpressionPlacement {
         ExpressionPlacement::Column
     }

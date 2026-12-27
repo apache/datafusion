@@ -50,6 +50,10 @@ impl ScalarUDFImpl for ArrowTypeOfFunc {
         "arrow_typeof"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
