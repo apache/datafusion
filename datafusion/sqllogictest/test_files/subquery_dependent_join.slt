@@ -1032,6 +1032,58 @@ CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 
 statement ok
 CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
 
+# `EXISTS` asks only whether the subquery returns a row, which a limit that
+# skips no rows and fetches at least one doesn't change. The rule removes it
+# and joins on the pulled-up filter.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 1) ORDER BY lo.id;
+----
+1
+2
+
+query TT
+EXPLAIN SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 1);
+----
+logical_plan
+01)Projection: lo.id
+02)--LeftSemi Join: lo.k = __dj_right_1.k
+03)----TableScan: lo projection=[id, k]
+04)----SubqueryAlias: __dj_right_1
+05)------TableScan: li projection=[k]
+
+query I
+SELECT lo.id FROM lo WHERE NOT EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 1 OFFSET 0) ORDER BY lo.id;
+----
+3
+4
+
+# A limit of no rows returns no row.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 0) ORDER BY lo.id;
+----
+
+# Also below a sort, in a projection.
+query IB
+SELECT lo.id, EXISTS (SELECT li.v FROM li WHERE li.k = lo.k ORDER BY li.v LIMIT 2) AS e FROM lo ORDER BY lo.id;
+----
+1 true
+2 true
+3 false
+4 false
+
+# Below a filter the limit stays: without it, the filter would see row 2 of
+# `li` for row 1 of `lo`.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT 1 FROM (SELECT li.v FROM li WHERE li.k = lo.k ORDER BY li.v LIMIT 1) AS s WHERE s.v > 15) ORDER BY lo.id;
+----
+2
+
+# An offset stays: only row 1 of `lo` has more than one match.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k OFFSET 1) ORDER BY lo.id;
+----
+1
+
 # A limit above a sort keeps the first rows of each binding in the sort's
 # order. The projection between the limit and the sort drops `i.id`.
 query II

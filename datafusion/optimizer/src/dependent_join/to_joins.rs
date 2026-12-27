@@ -14,7 +14,9 @@
 //!
 //! # The three steps of [`remove_dependent_join`]
 //!
-//! 1. Choose the join type from the kind, and refuse what the rule can't
+//! 1. Remove the limits that can't change whether the right input returns a
+//!    row, if that is all the kind asks ([`without_existence_limits`]).
+//!    Choose the join type from the kind, and refuse what the rule can't
 //!    remove yet: a scalar subquery that [`returns_one_row_per_binding`]
 //!    can't show to return at most one row per binding, a subquery expression
 //!    inside the right input that reads the left input
@@ -122,7 +124,9 @@ use datafusion_common::{
     Column, DFSchema, DFSchemaRef, NullEquality, Result, ScalarValue, internal_err,
 };
 use datafusion_expr::expr::{BinaryExpr, Case};
-use datafusion_expr::logical_plan::{FetchType, Projection, SubqueryAlias};
+use datafusion_expr::logical_plan::{
+    Distinct, EmptyRelation, FetchType, Projection, SkipType, SubqueryAlias,
+};
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
@@ -155,6 +159,19 @@ pub(super) fn remove_dependent_join(
     names: &Names,
     registry: Option<&dyn FunctionRegistry>,
 ) -> Result<Removal> {
+    if let Some(right) = without_existence_limits(join)? {
+        let join = DependentJoin::try_new(
+            Arc::clone(&join.left),
+            Arc::new(right),
+            join.right_alias.clone(),
+            join.kind.clone(),
+            join.bindings.clone(),
+            join.condition.clone(),
+            join.guard.clone(),
+        )?;
+        return remove_dependent_join(&join, names, registry);
+    }
+
     let join_type = match &join.kind {
         DependentJoinKind::Semi => JoinType::LeftSemi,
         DependentJoinKind::Anti => JoinType::LeftAnti,
@@ -862,6 +879,61 @@ fn restore_schema(
     LogicalPlanBuilder::from(joined)
         .project(left_columns.chain(right_columns))?
         .build()
+}
+
+/// Returns the right input of `join` without the limits that can't change
+/// whether it returns a row, or `None` if it has no such limit or if `join`
+/// reads more of the right input than whether it returns a row.
+///
+/// A semi, anti or mark join without a condition, as for `EXISTS`, reads only
+/// whether the right input returns a row for each binding. A limit that skips
+/// no rows and fetches at least one returns a row exactly when its input does,
+/// so the rule removes it, as `PullUpCorrelatedExpr` does for `EXISTS`; a
+/// limit of no rows becomes an empty relation. That holds below operators
+/// whose output has rows depending only on whether their input has rows, and
+/// not, for example, below a filter, which a limit hands different rows.
+fn without_existence_limits(join: &DependentJoin) -> Result<Option<LogicalPlan>> {
+    let reads_only_existence = join.condition.is_none()
+        && matches!(
+            join.kind,
+            DependentJoinKind::Semi
+                | DependentJoinKind::Anti
+                | DependentJoinKind::Mark { .. }
+        );
+    if !reads_only_existence {
+        return Ok(None);
+    }
+    let right = remove_existence_limits(Arc::unwrap_or_clone(Arc::clone(&join.right)))?;
+    Ok(right.transformed.then_some(right.data))
+}
+
+/// Removes the limits of `plan` that [`without_existence_limits`] describes.
+fn remove_existence_limits(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    match plan {
+        LogicalPlan::Limit(limit) => {
+            match (limit.get_skip_type()?, limit.get_fetch_type()?) {
+                (SkipType::Literal(0), FetchType::Literal(Some(0))) => Ok(
+                    Transformed::yes(LogicalPlan::EmptyRelation(EmptyRelation {
+                        produce_one_row: false,
+                        schema: Arc::clone(limit.input.schema()),
+                    })),
+                ),
+                (SkipType::Literal(0), FetchType::Literal(_)) => {
+                    let input = Arc::unwrap_or_clone(limit.input);
+                    Ok(Transformed::yes(remove_existence_limits(input)?.data))
+                }
+                _ => Ok(Transformed::no(LogicalPlan::Limit(limit))),
+            }
+        }
+        LogicalPlan::Projection(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Aggregate(_) => plan.map_children(remove_existence_limits),
+        other => Ok(Transformed::no(other)),
+    }
 }
 
 /// Returns true if `plan` returns at most one row for each binding: if
