@@ -1,0 +1,122 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Regression tests for https://github.com/apache/datafusion/issues/28673:
+# filters that guard a fallible expression in the same AND must not be
+# reordered or bypassed during scan pushdown.
+
+statement ok
+CREATE TABLE t AS VALUES ('num', '50', 2), ('text', 'abc', 0);
+
+# Case 1: reorder_predicates must not move a fallible cast ahead of a regex guard.
+query I
+SELECT count(*) FROM t WHERE column2 ~ '^[0-9]+$' AND CAST(column2 AS INT) = 50;
+----
+1
+
+# Case 1 with division by zero guarded by a LIKE predicate.
+query I
+SELECT count(*) FROM t WHERE column1 LIKE 'nu%' AND 100 / column3 = 50;
+----
+1
+
+# Case 3: Parquet row filter reordering must keep fallible conjuncts after guards.
+query I
+COPY (
+  SELECT CASE WHEN i % 100 = 0 THEN 'num' ELSE 'text-' || md5(CAST(i AS VARCHAR)) END AS kind,
+         CASE WHEN i % 100 = 0 THEN '50' ELSE 'abc' END AS s,
+         CASE WHEN i % 100 = 0 THEN 2 ELSE 0 END AS denom,
+         CASE WHEN i % 100 = 0 THEN CAST('10' AS DECIMAL(38, 0)) ELSE CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)) END AS big_dec,
+         CASE WHEN i % 100 = 0 THEN named_struct('x', 1) ELSE NULL END AS st
+  FROM generate_series(1, 10000) g(i)
+) TO 'test_files/scratch/fallible_filters/t.parquet' STORED AS PARQUET;
+----
+10000
+
+statement ok
+CREATE EXTERNAL TABLE t_parquet STORED AS PARQUET
+LOCATION 'test_files/scratch/fallible_filters/t.parquet';
+
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+statement ok
+SET datafusion.execution.parquet.reorder_filters = true;
+
+# Cast guarded by larger column `kind`.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND CAST(s AS INT) = 50;
+----
+100
+
+# Division by zero guarded by larger column `kind`.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND 100 / denom = 50;
+----
+100
+
+# Decimal overflow guarded by larger column `kind`.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND big_dec + CAST(1 AS DECIMAL(38, 0)) = CAST(11 AS DECIMAL(38, 0));
+----
+100
+
+# TRY_CAST wrapping a fallible child is still fallible.
+query I
+SELECT count(*) FROM t_parquet
+WHERE kind = 'num' AND TRY_CAST(100 / denom AS VARCHAR) = '50';
+----
+100
+
+# Unpushable whole-struct guard before a fallible conjunct must not be bypassed.
+query I
+SELECT count(*) FROM t_parquet
+WHERE st IS NOT NULL AND CAST(s AS INT) = 50;
+----
+100
+
+# Volatile guard before a fallible conjunct must not be bypassed at TableScan pushdown.
+query I
+SELECT count(*) FROM t_parquet
+WHERE random() > 2.0 AND CAST(s AS INT) = 50;
+----
+0
+
+statement ok
+SET datafusion.execution.parquet.reorder_filters = false;
+
+# Unpushable whole-struct guard also stays ahead of fallible conjunct when reorder_filters = false.
+query I
+SELECT count(*) FROM t_parquet
+WHERE st IS NOT NULL AND CAST(s AS INT) = 50;
+----
+100
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+RESET datafusion.execution.parquet.reorder_filters;
+
+statement ok
+DROP TABLE t_parquet;
+
+statement ok
+DROP TABLE t;

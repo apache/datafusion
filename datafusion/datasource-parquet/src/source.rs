@@ -880,12 +880,20 @@ impl FileSource for ParquetSource {
         let pushdown_filters = table_pushdown_enabled || config_pushdown_enabled;
 
         let mut source = self.clone();
+        let mut saw_unsupported = false;
         let filters: Vec<PushedDownPredicate> = filters
             .into_iter()
             .map(|filter| {
-                if can_expr_be_pushed_down_with_schemas(&filter, pushable_schema) {
+                if (!saw_unsupported
+                    || !datafusion_physical_expr_common::physical_expr::is_fallible(
+                        &filter,
+                        pushable_schema,
+                    ))
+                    && can_expr_be_pushed_down_with_schemas(&filter, pushable_schema)
+                {
                     PushedDownPredicate::supported(filter)
                 } else {
+                    saw_unsupported = true;
                     PushedDownPredicate::unsupported(filter)
                 }
             })
