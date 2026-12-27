@@ -2362,13 +2362,12 @@ async fn join_selection_swaps_larger_single_partition_input() -> Result<()> {
         .await?
         .create_physical_plan()
         .await?;
-    assert_snapshot!(displayable(plan.as_ref()).indent(true), @r"
-    ProjectionExec: expr=[a@1 as a, b@0 as b]
-      CrossJoinExec
-        CoalescePartitionsExec
-          DataSourceExec: partitions=2, partition_sizes=[1, 1]
-        RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
-          DataSourceExec: partitions=1, partition_sizes=[1]
+    assert_snapshot!(displayable(plan.as_ref()).indent(true), @"
+    NestedLoopJoinExec: join_type=Inner, projection=[a@1, b@0]
+      CoalescePartitionsExec
+        DataSourceExec: partitions=2, partition_sizes=[1, 1]
+      RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+        DataSourceExec: partitions=1, partition_sizes=[1]
     ");
     Ok(())
 }
