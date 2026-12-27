@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    qualify_having_expr,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -416,19 +417,8 @@ fn build_join(
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
         let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
-        let pull_up_having_expr = pull_up
-            .pull_up_having_expr
-            .map(|f| {
-                f.transform_up(|e| match e {
-                    Expr::Column(c) => Ok(Transformed::yes(Expr::Column(Column::new(
-                        Some(subquery_alias),
-                        c.name,
-                    )))),
-                    _ => Ok(Transformed::no(e)),
-                })
-                .data()
-            })
-            .transpose()?;
+        let pull_up_having_expr =
+            qualify_having_expr(pull_up.pull_up_having_expr, subquery_alias)?;
         let having_arm = pull_up_having_expr
             .as_ref()
             .map(|f| (f.clone().is_not_true(), lit(ScalarValue::Null)));

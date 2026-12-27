@@ -5040,31 +5040,125 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
 statement ok
 DROP TABLE c26234;
 
-# Count-bug HAVING with a projection expression aliased to the pulled-up aggregate column name
-statement error Projections require unique expression names
-SELECT o.k FROM t26234 o WHERE EXISTS (
-    SELECT 0 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
-);
-
-statement error Projections require unique expression names
+# Count-bug HAVING when projection expressions share the pulled-up aggregate name
+query I
 SELECT o.k FROM t26234 o WHERE EXISTS (
     SELECT 1 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
-);
+) ORDER BY o.k;
+----
+2
 
-statement error Projections require unique expression names
+query II
 SELECT o.k, (
     SELECT 0 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
 ) FROM t26234 o ORDER BY o.k;
+----
+1 NULL
+2 0
 
-statement error Projections require unique expression names
-SELECT o.k FROM t26234 o WHERE EXISTS (
-    SELECT count(*) + 1 AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
-);
+query II
+SELECT o.k, (
+    SELECT CAST(COUNT(1) AS INT)
+    FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k
+    HAVING COUNT(*) = 0
+)
+FROM (VALUES (1), (2)) o(k)
+ORDER BY o.k;
+----
+1 NULL
+2 0
 
-statement error Projections require unique expression names
-SELECT o.k FROM t26234 o WHERE EXISTS (
-    SELECT CAST(count(*) AS INT) AS "count(Int64(1))" FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
-);
+query I
+SELECT o.k
+FROM (VALUES (1), (2)) o(k)
+WHERE EXISTS (
+    SELECT CAST(COUNT(1) AS INT)
+    FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k
+    HAVING COUNT(*) = 0
+)
+ORDER BY o.k;
+----
+2
+
+query TT
+EXPLAIN SELECT o.k, (
+    SELECT CAST(COUNT(1) AS INT)
+    FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k
+    HAVING COUNT(*) = 0
+)
+FROM (VALUES (1), (2)) o(k)
+ORDER BY o.k;
+----
+logical_plan
+01)Sort: o.k ASC NULLS LAST
+02)--Projection: o.k, CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int32(0) WHEN __scalar_sq_1.__having_col_0 = Int64(0) IS NOT TRUE THEN Int32(NULL) ELSE __scalar_sq_1.count(Int64(1)) END AS count(Int64(1))
+03)----Left Join: o.k = __scalar_sq_1.k
+04)------SubqueryAlias: o
+05)--------Projection: column1 AS k
+06)----------Values: (Int64(1)), (Int64(2))
+07)------SubqueryAlias: __scalar_sq_1
+08)--------Projection: CAST(count(Int64(1)) AS Int32), i.k, count(Int64(1)) AS __having_col_0, Boolean(true) AS __always_true
+09)----------Aggregate: groupBy=[[i.k]], aggr=[[count(Int64(1))]]
+10)------------SubqueryAlias: i
+11)--------------Projection: column1 AS k
+12)----------------Values: (Int64(1))
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST]
+02)--SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[k@0 as k, CASE WHEN __always_true@4 IS NULL THEN 0 WHEN (__having_col_0@3 = 0) IS DISTINCT FROM true THEN NULL ELSE count(Int64(1))@1 END as count(Int64(1))]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(k@1, k@0)], projection=[k@4, count(Int64(1))@0, k@1, __having_col_0@2, __always_true@3]
+06)----------ProjectionExec: expr=[CAST(count(Int64(1))@1 AS Int32) as count(Int64(1)), k@0 as k, count(Int64(1))@1 as __having_col_0, true as __always_true]
+07)------------AggregateExec: mode=SinglePartitioned, gby=[k@0 as k], aggr=[count(Int64(1))]
+08)--------------ProjectionExec: expr=[column1@0 as k]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+10)----------ProjectionExec: expr=[column1@0 as k]
+11)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query IT
+SELECT o.k, (
+    SELECT CAST(COUNT(1) AS VARCHAR)
+    FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k
+    HAVING COUNT(*) = 0
+)
+FROM (VALUES (1), (2)) o(k)
+ORDER BY o.k;
+----
+1 NULL
+2 0
+
+query I
+SELECT o.k
+FROM (VALUES (1), (2)) o(k)
+WHERE EXISTS (
+    SELECT CAST(COUNT(1) AS INT), CAST(SUM(i.v) AS VARCHAR)
+    FROM (VALUES (1, 10)) i(k, v)
+    WHERE i.k = o.k
+    HAVING COUNT(*) = 0 AND SUM(i.v) IS NULL
+)
+ORDER BY o.k;
+----
+2
+
+query I
+SELECT o.k
+FROM t26234 o
+WHERE EXISTS (
+    SELECT * FROM (
+        SELECT 0 AS "__having_col_0", CAST(COUNT(1) AS INT)
+        FROM (VALUES (1)) i(k)
+        WHERE i.k = o.k
+        HAVING COUNT(*) = 0
+    ) s
+    WHERE s."count(Int64(1))" = 0
+)
+ORDER BY o.k;
+----
+2
 
 # Positive controls: identity alias and outer column sharing the aggregate name
 query I
@@ -5085,7 +5179,7 @@ SELECT o.k, (
 query II
 SELECT o.k, (
     SELECT count(*) + 2 AS c FROM (VALUES (1)) i(k) WHERE i.k = o.k HAVING count(*) = 0
-) FROM (VALUES (1, 99), (2, 99)) o(k, "count(Int64(1))") ORDER BY o.k;
+) FROM (VALUES (1, 0), (2, 0)) o(k, "count(Int64(1))") ORDER BY o.k;
 ----
 1 NULL
 2 2

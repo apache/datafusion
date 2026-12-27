@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    qualify_having_expr,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -1298,18 +1299,7 @@ fn build_join_with_count_bug(
     expr_map: &crate::decorrelate::ExprResultMap,
     pull_up_having_expr: Option<Expr>,
 ) -> Result<LogicalPlan> {
-    let pull_up_having_expr = pull_up_having_expr
-        .map(|f| {
-            f.transform_up(|e| match e {
-                Expr::Column(c) => Ok(Transformed::yes(Expr::Column(Column::new(
-                    Some(alias),
-                    c.name,
-                )))),
-                _ => Ok(Transformed::no(e)),
-            })
-            .data()
-        })
-        .transpose()?;
+    let pull_up_having_expr = qualify_having_expr(pull_up_having_expr, alias)?;
 
     let joined = LogicalPlanBuilder::from(left.clone())
         .join_on(sub_query_alias, JoinType::Left, join_filter_opt)?
