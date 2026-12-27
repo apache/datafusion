@@ -607,6 +607,23 @@ impl PullUpCorrelatedExpr {
                     &self.correlated_subquery_cols_map,
                     &mut local_correlated_cols,
                 );
+                // A qualified correlated column such as `t2.c` cannot be added
+                // next to an output the projection already names `c` without a
+                // qualifier, such as `b + 1 AS c`: a schema holding both is
+                // ambiguous. We stop the rewrite here and keep the subquery
+                // correlated. The rewrite can't continue upwards: the nodes
+                // above would expect the column in this projection's output.
+                let output_has_unqualified_name = |name: &str| {
+                    projection.schema.iter().any(|(qualifier, field)| {
+                        qualifier.is_none() && field.name() == name
+                    })
+                };
+                if local_correlated_cols.iter().any(|col| {
+                    col.relation.is_some() && output_has_unqualified_name(&col.name)
+                }) {
+                    self.can_pull_up = false;
+                    return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
+                }
                 // add missing columns to Projection
                 let mut missing_exprs = self.collect_missing_exprs(
                     &projection.expr,

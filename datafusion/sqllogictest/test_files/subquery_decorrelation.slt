@@ -1029,13 +1029,8 @@ CREATE TABLE t2(a INT, b INT, c INT) AS VALUES
 # 3 2
 # 4 0
 # NULL 2
-query error
+query error Physical plan does not support logical expression ScalarSubquery
 SELECT t1.a, (SELECT count(*) FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) AS v FROM t1;
-----
-DataFusion error: Optimizer rule 'scalar_subquery_to_join' failed
-caused by
-Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
-
 
 # exists_derived_table_redefines_correlated_column
 # Fails today. Expected (DuckDB):
@@ -1045,13 +1040,8 @@ Schema error: Schema contains qualified field name t2.c and unqualified field na
 # 2
 # 3
 # NULL
-query error
+query error Physical plan does not support logical expression Exists
 SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x);
-----
-DataFusion error: Optimizer rule 'decorrelate_predicate_subquery' failed
-caused by
-Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
-
 
 # lateral_derived_table_redefines_correlated_column
 # Fails today. Expected (DuckDB):
@@ -1066,13 +1056,14 @@ Schema error: Schema contains qualified field name t2.c and unqualified field na
 # 3 2
 # NULL 1
 # NULL 2
-query error
+# The first optimizer pass keeps the lateral join correlated. A later pass
+# prunes the derived table's `c`, and then decorrelates the lateral join into a
+# plan whose join filter reads columns its inputs don't have. That rewrite also
+# adds the join column `s.c` to the plan's output, which the optimizer's schema
+# check rejects. With https://github.com/apache/datafusion/pull/28826 the
+# lateral rule leaves the join correlated in that pass too.
+query error Check optimizer-specific invariants after optimizer rule: decorrelate_lateral_join
 SELECT t1.a, s.x FROM t1 CROSS JOIN LATERAL (SELECT x.a AS x FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) s;
-----
-DataFusion error: Optimizer rule 'decorrelate_lateral_join' failed
-caused by
-Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
-
 
 # exists_with_rollup
 # Fails today. Expected (DuckDB):
