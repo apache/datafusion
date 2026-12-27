@@ -199,7 +199,12 @@ impl<T: RowId> DenseIntegerDirectory<T> {
             distinct,
             build_unique: num_groups == 0,
         };
-        Ok((dense, MatchedGroups { offsets, rows }))
+        let groups = MatchedGroups {
+            offsets,
+            rows,
+            scratch: None,
+        };
+        Ok((dense, groups))
     }
 
     pub(super) fn lookup_batch(

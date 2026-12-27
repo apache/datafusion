@@ -77,6 +77,23 @@ impl<T: RowId> MatchHandle<T> {
 pub(super) struct MatchedGroups<T> {
     pub(super) offsets: Vec<T>,
     pub(super) rows: Vec<T>,
+    /// [`MatchedGroupsBuilder::pending`], until taken as [`GroupScratch`].
+    pub(super) scratch: Option<(Vec<(T, T)>, MemoryReservation)>,
+}
+
+/// Memory left over from building an index, still charged to its reservation.
+///
+/// Most of its pages have already been touched, so filling it causes far fewer page
+/// faults than a new allocation. The contents are meaningless.
+pub(crate) struct GroupScratch {
+    pub(crate) memory: ScratchMemory,
+    // Drop the memory before releasing its reservation.
+    pub(crate) reservation: MemoryReservation,
+}
+
+pub(crate) enum ScratchMemory {
+    U32(Vec<(u32, u32)>),
+    U64(Vec<(u64, u64)>),
 }
 
 /// Builds [`MatchedGroups`].
@@ -181,7 +198,8 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
     ) -> Result<()> {
         Self::reserve_for_push(
             &mut self.pending,
-            self.num_rows.saturating_sub(1),
+            // Never needs the last slot, but `GroupScratch` does.
+            self.num_rows,
             &self.reservation,
         )?;
         if group_plus_one.as_index() == 0 {
@@ -207,6 +225,7 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
             return Ok(MatchedGroups {
                 offsets: vec![],
                 rows: vec![],
+                scratch: None,
             });
         }
         let num_rows = self.pending.len() + num_groups;
@@ -233,7 +252,14 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
             rows[position.as_index()] = row;
             *position = T::usize_as(position.as_index() + 1);
         }
-        Ok(MatchedGroups { offsets, rows })
+        let first_rows_bytes = self.first_rows.capacity() * size_of::<T>();
+        drop(self.first_rows);
+        self.reservation.shrink(first_rows_bytes);
+        Ok(MatchedGroups {
+            offsets,
+            rows,
+            scratch: Some((self.pending, self.reservation)),
+        })
     }
 }
 
@@ -494,5 +520,30 @@ impl<'a, T: RowId> HandleBuilder<'a, T> {
             self.group_ends
         };
         MatchHandles::from_parts(self.row_or_start, self.probe_indices, group_ends)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion_execution::memory_pool::{
+        MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+    };
+
+    use super::*;
+
+    #[test]
+    fn scratch_has_room_for_every_grouped_row() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut builder = MatchedGroupsBuilder::<u32>::new(100, &reservation);
+        let mut group_plus_one = 0;
+        for row in 1..100 {
+            builder.add_duplicate(&mut group_plus_one, 0, row).unwrap();
+        }
+        let groups = builder.finish(&reservation).unwrap();
+        let (memory, _) = groups.scratch.unwrap();
+        assert!(memory.capacity() >= groups.rows.len());
     }
 }

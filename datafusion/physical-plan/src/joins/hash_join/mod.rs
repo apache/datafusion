@@ -32,7 +32,9 @@ pub use partitioned_hash_eval::{HashExpr, SeededRandomState};
 
 mod batched_join_processor;
 mod build;
+mod clustered_filter;
 mod exec;
+mod group_values;
 mod inlist_builder;
 mod not_in;
 mod partitioned_hash_eval;
