@@ -26,7 +26,7 @@ use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::scalar::copy_array_data;
 use datafusion_common::utils::map_dictionary_values;
-use datafusion_common::utils::memory::estimate_memory_size;
+use datafusion_common::utils::memory::{RecordBatchMemoryCounter, estimate_memory_size};
 use datafusion_common::utils::proxy::HashTableAllocExt;
 use datafusion_common::utils::{SingleRowListArrayBuilder, offset_span};
 use datafusion_common::{
@@ -539,22 +539,7 @@ impl Accumulator for ArrayAggAccumulator {
     fn size(&self) -> usize {
         size_of_val(self)
             + (size_of::<ArrayRef>() * self.values.capacity())
-            + self
-                .values
-                .iter()
-                // Each ArrayRef might be just a reference to a bigger array, and many
-                // ArrayRefs here might be referencing exactly the same array, so if we
-                // were to call `arr.get_array_memory_size()`, we would be double-counting
-                // the same underlying data many times.
-                //
-                // Instead, we do an approximation by estimating how much memory each
-                // ArrayRef would occupy if its underlying data was fully owned by this
-                // accumulator.
-                //
-                // Note that this is just an estimation, but the reality is that this
-                // accumulator might not own any data.
-                .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
-                .sum::<usize>()
+            + retained_arrays_size(&self.values)
             + self.value_field.size()
     }
 }
@@ -860,11 +845,7 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
     }
     fn size(&self) -> usize {
         self.value_field.size()
-            + self
-                .batches
-                .iter()
-                .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
-                .sum::<usize>()
+            + retained_arrays_size(&self.batches)
             + self.batches.capacity() * size_of::<ArrayRef>()
             + self
                 .batch_entries
@@ -873,6 +854,26 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
                 .sum::<usize>()
             + self.batch_entries.capacity() * size_of::<Vec<(u32, u32)>>()
     }
+}
+
+/// Estimates total memory retained by `arrays` without over-counting shared
+/// backing allocations.
+///
+/// Each `ArrayRef` may be a slice of a larger array, or multiple buffers and
+/// slices may share one backing allocation (for example, view data buffers read
+/// back as slices of one spilled IPC allocation). Summing
+/// `get_slice_memory_size()` preserves small slice estimates for non-view
+/// arrays, while `RecordBatchMemoryCounter` bounds the total by unique
+/// physical buffer allocations.
+fn retained_arrays_size<'a>(arrays: impl IntoIterator<Item = &'a ArrayRef>) -> usize {
+    let mut sliced_size = 0usize;
+    let mut counter = RecordBatchMemoryCounter::new();
+    for arr in arrays {
+        sliced_size = sliced_size
+            .saturating_add(arr.to_data().get_slice_memory_size().unwrap_or_default());
+        counter.count_array(arr.as_ref());
+    }
+    sliced_size.min(counter.memory_usage())
 }
 
 /// Converts each input row into a one-element list, the state shape of
@@ -2755,6 +2756,62 @@ mod tests {
 
         Ok(())
     }
+
+    fn shared_buffer_string_view_array(
+        slices: usize,
+        slice_bytes: usize,
+    ) -> Result<(ArrayRef, usize)> {
+        use arrow::array::builder::StringViewBuilder;
+        use arrow::buffer::Buffer;
+
+        let shared = Buffer::from_vec(vec![b'a'; slices * slice_bytes]);
+        let shared_capacity = shared.capacity();
+        let mut builder = StringViewBuilder::new();
+        for i in 0..slices {
+            let block = builder
+                .append_block(shared.slice_with_length(i * slice_bytes, slice_bytes));
+            builder.try_append_view(block, 0, slice_bytes as u32)?;
+        }
+        Ok((Arc::new(builder.finish()), shared_capacity))
+    }
+
+    #[test]
+    fn accumulator_size_deduplicates_shared_view_buffers() -> Result<()> {
+        use arrow::buffer::NullBuffer;
+
+        let (values, shared_capacity) = shared_buffer_string_view_array(8, 4096)?;
+        assert!(values.to_data().get_slice_memory_size()? >= 8 * shared_capacity);
+
+        let mut acc = ArrayAggAccumulator::try_new(&DataType::Utf8View, false)?;
+        acc.update_batch(std::slice::from_ref(&values))?;
+        assert!(acc.size() >= shared_capacity);
+        assert!(acc.size() < 2 * shared_capacity);
+
+        // Include a non-empty null list entry so `merge_batch` pushes
+        // per-row slices referencing the same backing view buffers.
+        let list_field = Arc::new(Field::new_list_field(DataType::Utf8View, true));
+        let offsets = OffsetBuffer::from_lengths([2, 2, 2, 2]);
+        let nulls = NullBuffer::from(vec![true, false, true, true]);
+        let state: ArrayRef = Arc::new(ListArray::new(
+            list_field,
+            offsets,
+            Arc::clone(&values),
+            Some(nulls),
+        ));
+
+        let mut merged = ArrayAggAccumulator::try_new(&DataType::Utf8View, false)?;
+        merged.merge_batch(&[state])?;
+        assert_eq!(merged.values.len(), 3);
+        assert!(merged.size() >= shared_capacity);
+        assert!(merged.size() < 2 * shared_capacity);
+
+        let ScalarValue::List(out) = merged.evaluate()? else {
+            panic!("expected list output");
+        };
+        assert_eq!(out.value_length(0), 6);
+
+        Ok(())
+    }
     #[test]
     fn does_not_over_account_memory_distinct() -> Result<()> {
         let (mut acc1, mut acc2) = ArrayAggAccumulatorBuilder::new(DataType::List(
@@ -4440,6 +4497,67 @@ mod tests {
         assert_eq!(acc.size(), acc.value_field.size());
         assert_eq!(acc.batches.capacity(), 0);
         assert_eq!(acc.batch_entries.capacity(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_size_deduplicates_shared_view_buffers() -> Result<()> {
+        let (values, shared_capacity) = shared_buffer_string_view_array(8, 4096)?;
+        assert!(values.to_data().get_slice_memory_size()? >= 8 * shared_capacity);
+
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Utf8View, true)),
+            false,
+        );
+        acc.update_batch(&[values], &[0, 1, 0, 1, 0, 1, 0, 1], None, 2)?;
+
+        assert!(acc.size() >= shared_capacity);
+        assert!(acc.size() < 2 * shared_capacity);
+
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_size_deduplicates_shared_list_merge_batches() -> Result<()> {
+        let (values, shared_capacity) = shared_buffer_string_view_array(8, 4096)?;
+        let list_field = Arc::new(Field::new_list_field(DataType::Utf8View, true));
+        let full_list: ArrayRef = Arc::new(ListArray::new(
+            Arc::clone(&list_field),
+            OffsetBuffer::from_repeated_length(1, 8),
+            values,
+            None,
+        ));
+
+        let mut acc = ArrayAggGroupsAccumulator::new(list_field, false);
+        for chunk in 0..4 {
+            let sliced = full_list.slice(chunk * 2, 2);
+            acc.merge_batch(&[sliced], &[0, 1], 2)?;
+        }
+
+        assert_eq!(acc.batches.len(), 4);
+        assert!(acc.size() >= shared_capacity);
+        assert!(acc.size() < 2 * shared_capacity);
+
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_size_preserves_small_slice_bound() -> Result<()> {
+        use arrow::array::StringArray;
+
+        let long = "x".repeat(128);
+        let big_array: ArrayRef = Arc::new(StringArray::from(vec![long.as_str(); 1024]));
+        assert!(big_array.get_buffer_memory_size() > 64 * 1024);
+
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, true)),
+            false,
+        );
+        let small_slice = big_array.slice(0, 1);
+        acc.update_batch(&[small_slice], &[0], None, 1)?;
+
+        assert!(acc.size() < 4096);
 
         Ok(())
     }

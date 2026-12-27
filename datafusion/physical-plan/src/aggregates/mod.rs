@@ -4085,6 +4085,125 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn aggregate_spill_merge_array_agg_shared_view_buffers() -> Result<()> {
+        use arrow::array::builder::StringViewBuilder;
+        use arrow::array::{Array, StringViewArray};
+
+        const BUFFERS_PER_BATCH: usize = 16;
+        const STRING_BYTES: usize = 32 * 1024;
+        const ROWS_PER_BATCH: usize = 128;
+        const SHARDS: usize = 10;
+        const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("value", DataType::Utf8View, false),
+        ]));
+
+        let mut shard_values = Vec::with_capacity(SHARDS);
+        for shard in 0..SHARDS {
+            let mut builder =
+                StringViewBuilder::new().with_fixed_block_size(STRING_BYTES as u32);
+            for buf in 0..BUFFERS_PER_BATCH {
+                let prefix = format!("{shard:02}{buf:02}");
+                builder.append_value(format!(
+                    "{prefix}{}",
+                    "x".repeat(STRING_BYTES - prefix.len())
+                ));
+            }
+            let base = builder.finish();
+            assert_eq!(base.data_buffers().len(), BUFFERS_PER_BATCH);
+            let repeated_views: Vec<u128> = base
+                .views()
+                .iter()
+                .copied()
+                .cycle()
+                .take(ROWS_PER_BATCH)
+                .collect();
+            let view_array = Arc::new(StringViewArray::try_new(
+                repeated_views.into(),
+                base.data_buffers().to_vec(),
+                None,
+            )?) as ArrayRef;
+            shard_values.push(view_array);
+        }
+
+        let mut batches = Vec::new();
+        for _pass in 0..2 {
+            for (shard, values) in shard_values.iter().enumerate() {
+                let keys = Arc::new(Int64Array::from_iter_values(
+                    (0..ROWS_PER_BATCH).map(|row| {
+                        (shard * BUFFERS_PER_BATCH + row % BUFFERS_PER_BATCH) as i64
+                    }),
+                )) as ArrayRef;
+                batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![keys, Arc::clone(values)],
+                )?);
+            }
+        }
+
+        let input = TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".into())]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(array_agg_udaf(), vec![col("value", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("values")
+                    .build()?,
+            )],
+            vec![None],
+            Arc::new(input),
+            Arc::clone(&schema),
+        )?;
+
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            MEMORY_LIMIT,
+        ))));
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(hash_session_config(ROWS_PER_BATCH))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+                        .build_arc()?,
+                ),
+        );
+
+        let result = collect(aggregate.execute(0, Arc::clone(&context))?).await?;
+        let expected_repeats = 2 * (ROWS_PER_BATCH / BUFFERS_PER_BATCH);
+        let mut seen = HashSet::new();
+        for batch in &result {
+            let keys = batch.column(0).as_primitive::<Int64Type>();
+            let lists = batch.column(1).as_list::<i32>();
+            for row in 0..batch.num_rows() {
+                let key = keys.value(row);
+                let shard = (key as usize) / BUFFERS_PER_BATCH;
+                let buf = (key as usize) % BUFFERS_PER_BATCH;
+                assert!(seen.insert(key), "duplicate group {key}");
+                let list_values = lists.value(row);
+                let views = list_values.as_string_view();
+                assert_eq!(views.len(), expected_repeats);
+                let expected_prefix = format!("{shard:02}{buf:02}");
+                for i in 0..views.len() {
+                    let s = views.value(i);
+                    assert_eq!(s.len(), STRING_BYTES);
+                    assert!(s.starts_with(&expected_prefix));
+                }
+            }
+        }
+        assert_eq!(seen.len(), SHARDS * BUFFERS_PER_BATCH);
+        assert!(aggregate.metrics().unwrap().spill_count().unwrap() > 0);
+        assert!(pool.peak_reserved() <= MEMORY_LIMIT);
+        assert_eq!(pool.reserved(), 0);
+        let progress = context.runtime_env().disk_manager.spilling_progress();
+        assert_eq!(progress.current_bytes, 0);
+        assert_eq!(progress.active_files_count, 0);
+        Ok(())
+    }
+
     async fn check_grouping_sets(
         input: Arc<dyn ExecutionPlan>,
         spill: bool,
