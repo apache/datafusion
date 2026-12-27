@@ -292,8 +292,9 @@ pub enum LogicalPlan {
     /// Sorts its input according to a list of sort expressions. This
     /// is used to implement SQL `ORDER BY`
     Sort(Sort),
-    /// Join two logical plans on one or more join columns.
-    /// This is used to implement SQL `JOIN`
+    /// Joins two logical plans to implement SQL `JOIN`.
+    ///
+    /// See [`Join`] for more details.
     Join(Join),
     /// Repartitions the input based on a partitioning scheme. This is
     /// used to add parallelism and is sometimes referred to as an
@@ -2009,20 +2010,14 @@ impl LogicalPlan {
     /// assert_eq!("Filter: t1.id = Int32(5)\n  TableScan: t1", display_string);
     /// ```
     pub fn display_indent(&self) -> impl Display + '_ {
-        // Boilerplate structure to wrap LogicalPlan with something
-        // that can be formatted
-        struct Wrapper<'a>(&'a LogicalPlan);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let with_schema = false;
-                let mut visitor = IndentVisitor::new(f, with_schema);
-                match self.0.visit_with_subqueries(&mut visitor) {
-                    Ok(_) => Ok(()),
-                    Err(_) => Err(fmt::Error),
-                }
+        fmt::from_fn(move |f| {
+            let with_schema = false;
+            let mut visitor = IndentVisitor::new(f, with_schema);
+            match self.visit_with_subqueries(&mut visitor) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(fmt::Error),
             }
-        }
-        Wrapper(self)
+        })
     }
 
     /// Return a `format`able structure that produces a single line
@@ -2055,40 +2050,28 @@ impl LogicalPlan {
     /// );
     /// ```
     pub fn display_indent_schema(&self) -> impl Display + '_ {
-        // Boilerplate structure to wrap LogicalPlan with something
-        // that can be formatted
-        struct Wrapper<'a>(&'a LogicalPlan);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let with_schema = true;
-                let mut visitor = IndentVisitor::new(f, with_schema);
-                match self.0.visit_with_subqueries(&mut visitor) {
-                    Ok(_) => Ok(()),
-                    Err(_) => Err(fmt::Error),
-                }
+        fmt::from_fn(move |f| {
+            let with_schema = true;
+            let mut visitor = IndentVisitor::new(f, with_schema);
+            match self.visit_with_subqueries(&mut visitor) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(fmt::Error),
             }
-        }
-        Wrapper(self)
+        })
     }
 
     /// Return a displayable structure that produces plan in postgresql JSON format.
     ///
     /// Users can use this format to visualize the plan in existing plan visualization tools, for example [dalibo](https://explain.dalibo.com/)
     pub fn display_pg_json(&self) -> impl Display + '_ {
-        // Boilerplate structure to wrap LogicalPlan with something
-        // that can be formatted
-        struct Wrapper<'a>(&'a LogicalPlan);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let mut visitor = PgJsonVisitor::new(f);
-                visitor.with_schema(true);
-                match self.0.visit_with_subqueries(&mut visitor) {
-                    Ok(_) => Ok(()),
-                    Err(_) => Err(fmt::Error),
-                }
+        fmt::from_fn(move |f| {
+            let mut visitor = PgJsonVisitor::new(f);
+            visitor.with_schema(true);
+            match self.visit_with_subqueries(&mut visitor) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(fmt::Error),
             }
-        }
-        Wrapper(self)
+        })
     }
 
     /// Return a `format`able structure that produces lines meant for
@@ -2121,33 +2104,25 @@ impl LogicalPlan {
     ///   dot -Tpdf < /tmp/example.dot  > /tmp/example.pdf
     /// ```
     pub fn display_graphviz(&self) -> impl Display + '_ {
-        // Boilerplate structure to wrap LogicalPlan with something
-        // that can be formatted
-        struct Wrapper<'a>(&'a LogicalPlan);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                let mut visitor = GraphvizVisitor::new(f);
+        fmt::from_fn(move |f| {
+            let mut visitor = GraphvizVisitor::new(f);
 
-                visitor.start_graph()?;
+            visitor.start_graph()?;
 
-                visitor.pre_visit_plan("LogicalPlan")?;
-                self.0
-                    .visit_with_subqueries(&mut visitor)
-                    .map_err(|_| fmt::Error)?;
-                visitor.post_visit_plan()?;
+            visitor.pre_visit_plan("LogicalPlan")?;
+            self.visit_with_subqueries(&mut visitor)
+                .map_err(|_| fmt::Error)?;
+            visitor.post_visit_plan()?;
 
-                visitor.set_with_schema(true);
-                visitor.pre_visit_plan("Detailed LogicalPlan")?;
-                self.0
-                    .visit_with_subqueries(&mut visitor)
-                    .map_err(|_| fmt::Error)?;
-                visitor.post_visit_plan()?;
+            visitor.set_with_schema(true);
+            visitor.pre_visit_plan("Detailed LogicalPlan")?;
+            self.visit_with_subqueries(&mut visitor)
+                .map_err(|_| fmt::Error)?;
+            visitor.post_visit_plan()?;
 
-                visitor.end_graph()?;
-                Ok(())
-            }
-        }
-        Wrapper(self)
+            visitor.end_graph()?;
+            Ok(())
+        })
     }
 
     /// Return a `format`able structure with the a human readable
@@ -2172,413 +2147,390 @@ impl LogicalPlan {
     /// assert_eq!("TableScan: t1", display_string);
     /// ```
     pub fn display(&self) -> impl Display + '_ {
-        // Boilerplate structure to wrap LogicalPlan with something
-        // that can be formatted
-        struct Wrapper<'a>(&'a LogicalPlan);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-                match self.0 {
-                    LogicalPlan::EmptyRelation(EmptyRelation {
-                        produce_one_row,
-                        schema: _,
-                    }) => {
-                        let rows = i32::from(*produce_one_row);
-                        write!(f, "EmptyRelation: rows={rows}")
-                    }
-                    LogicalPlan::RecursiveQuery(RecursiveQuery {
-                        is_distinct, ..
-                    }) => {
-                        write!(f, "RecursiveQuery: is_distinct={is_distinct}")
-                    }
-                    LogicalPlan::Values(Values { values, .. }) => {
-                        let str_values: Vec<_> = values
-                            .iter()
-                            // limit to only 5 values to avoid horrible display
-                            .take(5)
-                            .map(|row| {
-                                let item = row
-                                    .iter()
-                                    .map(|expr| expr.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                format!("({item})")
-                            })
-                            .collect();
+        fmt::from_fn(move |f| {
+            match self {
+                LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row,
+                    schema: _,
+                }) => {
+                    let rows = i32::from(*produce_one_row);
+                    write!(f, "EmptyRelation: rows={rows}")
+                }
+                LogicalPlan::RecursiveQuery(RecursiveQuery { is_distinct, .. }) => {
+                    write!(f, "RecursiveQuery: is_distinct={is_distinct}")
+                }
+                LogicalPlan::Values(Values { values, .. }) => {
+                    let str_values: Vec<_> = values
+                        .iter()
+                        // limit to only 5 values to avoid horrible display
+                        .take(5)
+                        .map(|row| {
+                            let item = row
+                                .iter()
+                                .map(|expr| expr.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("({item})")
+                        })
+                        .collect();
 
-                        let eclipse = if values.len() > 5 { "..." } else { "" };
-                        write!(f, "Values: {}{}", str_values.join(", "), eclipse)
-                    }
+                    let eclipse = if values.len() > 5 { "..." } else { "" };
+                    write!(f, "Values: {}{}", str_values.join(", "), eclipse)
+                }
 
-                    LogicalPlan::TableScan(TableScan {
-                        source,
-                        table_name,
-                        projection,
-                        filters,
-                        fetch,
-                        skip,
-                        ..
-                    }) => {
-                        let projected_fields = match projection {
-                            Some(indices) => {
-                                let schema = source.schema();
-                                let names: Vec<&str> = indices
-                                    .iter()
-                                    .map(|i| schema.field(*i).name().as_str())
-                                    .collect();
-                                format!(" projection=[{}]", names.join(", "))
-                            }
-                            _ => "".to_string(),
-                        };
+                LogicalPlan::TableScan(TableScan {
+                    source,
+                    table_name,
+                    projection,
+                    filters,
+                    fetch,
+                    skip,
+                    ..
+                }) => {
+                    let projected_fields = match projection {
+                        Some(indices) => {
+                            let schema = source.schema();
+                            let names: Vec<&str> = indices
+                                .iter()
+                                .map(|i| schema.field(*i).name().as_str())
+                                .collect();
+                            format!(" projection=[{}]", names.join(", "))
+                        }
+                        _ => "".to_string(),
+                    };
 
-                        write!(f, "TableScan: {table_name}{projected_fields}")?;
+                    write!(f, "TableScan: {table_name}{projected_fields}")?;
 
-                        if !filters.is_empty() {
-                            let mut full_filter = vec![];
-                            let mut partial_filter = vec![];
-                            let mut unsupported_filters = vec![];
-                            let filters: Vec<&Expr> = filters.iter().collect();
+                    if !filters.is_empty() {
+                        let mut full_filter = vec![];
+                        let mut partial_filter = vec![];
+                        let mut unsupported_filters = vec![];
+                        let filters: Vec<&Expr> = filters.iter().collect();
 
-                            if let Ok(results) =
-                                source.supports_filters_pushdown(&filters)
-                            {
-                                filters.iter().zip(results.iter()).for_each(
-                                    |(x, res)| match res {
-                                        TableProviderFilterPushDown::Exact => {
-                                            full_filter.push(x)
-                                        }
-                                        TableProviderFilterPushDown::Inexact => {
-                                            partial_filter.push(x)
-                                        }
-                                        TableProviderFilterPushDown::Unsupported => {
-                                            unsupported_filters.push(x)
-                                        }
-                                    },
-                                );
-                            }
-
-                            if !full_filter.is_empty() {
-                                write!(
-                                    f,
-                                    ", full_filters=[{}]",
-                                    expr_vec_fmt!(full_filter)
-                                )?;
-                            }
-                            if !partial_filter.is_empty() {
-                                write!(
-                                    f,
-                                    ", partial_filters=[{}]",
-                                    expr_vec_fmt!(partial_filter)
-                                )?;
-                            }
-                            if !unsupported_filters.is_empty() {
-                                write!(
-                                    f,
-                                    ", unsupported_filters=[{}]",
-                                    expr_vec_fmt!(unsupported_filters)
-                                )?;
-                            }
+                        if let Ok(results) = source.supports_filters_pushdown(&filters) {
+                            filters.iter().zip(results.iter()).for_each(|(x, res)| {
+                                match res {
+                                    TableProviderFilterPushDown::Exact => {
+                                        full_filter.push(x)
+                                    }
+                                    TableProviderFilterPushDown::Inexact => {
+                                        partial_filter.push(x)
+                                    }
+                                    TableProviderFilterPushDown::Unsupported => {
+                                        unsupported_filters.push(x)
+                                    }
+                                }
+                            });
                         }
 
-                        if let Some(n) = fetch {
-                            write!(f, ", fetch={n}")?;
+                        if !full_filter.is_empty() {
+                            write!(f, ", full_filters=[{}]", expr_vec_fmt!(full_filter))?;
                         }
-
-                        if let Some(n) = skip {
-                            write!(f, ", skip={n}")?;
+                        if !partial_filter.is_empty() {
+                            write!(
+                                f,
+                                ", partial_filters=[{}]",
+                                expr_vec_fmt!(partial_filter)
+                            )?;
                         }
-
-                        Ok(())
+                        if !unsupported_filters.is_empty() {
+                            write!(
+                                f,
+                                ", unsupported_filters=[{}]",
+                                expr_vec_fmt!(unsupported_filters)
+                            )?;
+                        }
                     }
-                    LogicalPlan::Projection(Projection { expr, .. }) => {
-                        write!(f, "Projection:")?;
-                        for (i, expr_item) in expr.iter().enumerate() {
-                            if i > 0 {
-                                write!(f, ",")?;
+
+                    if let Some(n) = fetch {
+                        write!(f, ", fetch={n}")?;
+                    }
+
+                    if let Some(n) = skip {
+                        write!(f, ", skip={n}")?;
+                    }
+
+                    Ok(())
+                }
+                LogicalPlan::Projection(Projection { expr, .. }) => {
+                    write!(f, "Projection:")?;
+                    for (i, expr_item) in expr.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ",")?;
+                        }
+                        write!(f, " {expr_item}")?;
+                    }
+                    Ok(())
+                }
+                LogicalPlan::Dml(DmlStatement { table_name, op, .. }) => {
+                    write!(f, "Dml: op=[{op}] table=[{table_name}]")?;
+                    if let WriteOp::MergeInto(merge_op) = op {
+                        write!(f, " {merge_op}")?;
+                    }
+                    Ok(())
+                }
+                LogicalPlan::Copy(CopyTo {
+                    input: _,
+                    output_url,
+                    file_type,
+                    options,
+                    ..
+                }) => {
+                    let op_str = options
+                        .iter()
+                        .map(|(k, v)| format!("{k} {v}"))
+                        .collect::<Vec<String>>()
+                        .join(", ");
+
+                    write!(
+                        f,
+                        "CopyTo: format={} output_url={output_url} options: ({op_str})",
+                        file_type.get_ext()
+                    )
+                }
+                LogicalPlan::Ddl(ddl) => {
+                    write!(f, "{}", ddl.display())
+                }
+                LogicalPlan::Filter(Filter {
+                    predicate: expr, ..
+                }) => write!(f, "Filter: {expr}"),
+                LogicalPlan::Window(Window { window_expr, .. }) => {
+                    write!(
+                        f,
+                        "WindowAggr: windowExpr=[[{}]]",
+                        expr_vec_fmt!(window_expr)
+                    )
+                }
+                LogicalPlan::Aggregate(Aggregate {
+                    group_expr,
+                    aggr_expr,
+                    ..
+                }) => write!(
+                    f,
+                    "Aggregate: groupBy=[[{}]], aggr=[[{}]]",
+                    expr_vec_fmt!(group_expr),
+                    expr_vec_fmt!(aggr_expr)
+                ),
+                LogicalPlan::Sort(Sort { expr, fetch, .. }) => {
+                    write!(f, "Sort: ")?;
+                    for (i, expr_item) in expr.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{expr_item}")?;
+                    }
+                    if let Some(a) = fetch {
+                        write!(f, ", fetch={a}")?;
+                    }
+
+                    Ok(())
+                }
+                LogicalPlan::Join(Join {
+                    on: keys,
+                    filter,
+                    join_constraint,
+                    join_type,
+                    null_aware,
+                    null_aware_value_keys,
+                    ..
+                }) => {
+                    let join_expr: Vec<String> =
+                        keys.iter().map(|(l, r)| format!("{l} = {r}")).collect();
+                    let filter_expr = filter
+                        .as_ref()
+                        .map(|expr| format!(" Filter: {expr}"))
+                        .unwrap_or_else(|| "".to_string());
+                    let null_aware_expr = match (*null_aware, *null_aware_value_keys) {
+                        (false, _) => "".to_string(),
+                        (true, 0 | 1) => " null_aware".to_string(),
+                        (true, n) => format!(" null_aware(value_keys={n})"),
+                    };
+                    let join_type = if filter.is_none()
+                        && keys.is_empty()
+                        && *join_type == JoinType::Inner
+                    {
+                        "Cross".to_string()
+                    } else {
+                        join_type.to_string()
+                    };
+                    match join_constraint {
+                        JoinConstraint::On => {
+                            write!(f, "{join_type} Join:")?;
+                            if !join_expr.is_empty() || !filter_expr.is_empty() {
+                                write!(f, " {}{}", join_expr.join(", "), filter_expr)?;
                             }
-                            write!(f, " {expr_item}")?;
+                            write!(f, "{null_aware_expr}")?;
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                    LogicalPlan::Dml(DmlStatement { table_name, op, .. }) => {
-                        write!(f, "Dml: op=[{op}] table=[{table_name}]")?;
-                        if let WriteOp::MergeInto(merge_op) = op {
-                            write!(f, " {merge_op}")?;
+                        JoinConstraint::Using => {
+                            write!(
+                                f,
+                                "{} Join: Using {}{}{}",
+                                join_type,
+                                join_expr.join(", "),
+                                filter_expr,
+                                null_aware_expr,
+                            )
                         }
-                        Ok(())
                     }
-                    LogicalPlan::Copy(CopyTo {
-                        input: _,
-                        output_url,
-                        file_type,
-                        options,
-                        ..
-                    }) => {
-                        let op_str = options
-                            .iter()
-                            .map(|(k, v)| format!("{k} {v}"))
-                            .collect::<Vec<String>>()
-                            .join(", ");
-
+                }
+                LogicalPlan::AsOfJoin(AsOfJoin {
+                    on,
+                    match_condition,
+                    join_constraint,
+                    ..
+                }) => {
+                    let equality = on
+                        .iter()
+                        .map(|(left, right)| format!("{left} = {right}"))
+                        .join(", ");
+                    write!(
+                        f,
+                        "AsOf Join: match=[{match_condition}], constraint={join_constraint:?}"
+                    )?;
+                    if !equality.is_empty() {
+                        write!(f, ", on=[{equality}]")?;
+                    }
+                    Ok(())
+                }
+                LogicalPlan::Repartition(Repartition {
+                    partitioning_scheme,
+                    ..
+                }) => match partitioning_scheme {
+                    Partitioning::RoundRobinBatch(n) => {
+                        write!(f, "Repartition: RoundRobinBatch partition_count={n}")
+                    }
+                    Partitioning::Hash(expr, n) => {
+                        let hash_expr: Vec<String> =
+                            expr.iter().map(|e| format!("{e}")).collect();
                         write!(
                             f,
-                            "CopyTo: format={} output_url={output_url} options: ({op_str})",
-                            file_type.get_ext()
+                            "Repartition: Hash({}) partition_count={}",
+                            hash_expr.join(", "),
+                            n
                         )
                     }
-                    LogicalPlan::Ddl(ddl) => {
-                        write!(f, "{}", ddl.display())
+                    Partitioning::Range(range) => {
+                        write!(f, "Repartition: {range}")
                     }
-                    LogicalPlan::Filter(Filter {
-                        predicate: expr, ..
-                    }) => write!(f, "Filter: {expr}"),
-                    LogicalPlan::Window(Window { window_expr, .. }) => {
+                    Partitioning::DistributeBy(expr) => {
+                        let dist_by_expr: Vec<String> =
+                            expr.iter().map(|e| format!("{e}")).collect();
                         write!(
                             f,
-                            "WindowAggr: windowExpr=[[{}]]",
-                            expr_vec_fmt!(window_expr)
+                            "Repartition: DistributeBy({})",
+                            dist_by_expr.join(", "),
                         )
                     }
-                    LogicalPlan::Aggregate(Aggregate {
-                        group_expr,
-                        aggr_expr,
+                },
+                LogicalPlan::Limit(limit) => {
+                    // Attempt to display `skip` and `fetch` as literals if possible, otherwise as expressions.
+                    let skip_str = match limit.get_skip_type() {
+                        Ok(SkipType::Literal(n)) => n.to_string(),
+                        _ => limit
+                            .skip
+                            .as_ref()
+                            .map_or_else(|| "None".to_string(), |x| x.to_string()),
+                    };
+                    let fetch_str = match limit.get_fetch_type() {
+                        Ok(FetchType::Literal(Some(n))) => n.to_string(),
+                        Ok(FetchType::Literal(None)) => "None".to_string(),
+                        _ => limit
+                            .fetch
+                            .as_ref()
+                            .map_or_else(|| "None".to_string(), |x| x.to_string()),
+                    };
+                    write!(f, "Limit: skip={skip_str}, fetch={fetch_str}")
+                }
+                LogicalPlan::Subquery(Subquery { .. }) => {
+                    write!(f, "Subquery:")
+                }
+                LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
+                    write!(f, "SubqueryAlias: {alias}")
+                }
+                LogicalPlan::Statement(statement) => {
+                    write!(f, "{}", statement.display())
+                }
+                LogicalPlan::Distinct(distinct) => match distinct {
+                    Distinct::All(_) => write!(f, "Distinct:"),
+                    Distinct::On(DistinctOn {
+                        on_expr,
+                        select_expr,
+                        sort_expr,
                         ..
                     }) => write!(
                         f,
-                        "Aggregate: groupBy=[[{}]], aggr=[[{}]]",
-                        expr_vec_fmt!(group_expr),
-                        expr_vec_fmt!(aggr_expr)
-                    ),
-                    LogicalPlan::Sort(Sort { expr, fetch, .. }) => {
-                        write!(f, "Sort: ")?;
-                        for (i, expr_item) in expr.iter().enumerate() {
-                            if i > 0 {
-                                write!(f, ", ")?;
-                            }
-                            write!(f, "{expr_item}")?;
-                        }
-                        if let Some(a) = fetch {
-                            write!(f, ", fetch={a}")?;
-                        }
-
-                        Ok(())
-                    }
-                    LogicalPlan::Join(Join {
-                        on: keys,
-                        filter,
-                        join_constraint,
-                        join_type,
-                        null_aware,
-                        null_aware_value_keys,
-                        ..
-                    }) => {
-                        let join_expr: Vec<String> =
-                            keys.iter().map(|(l, r)| format!("{l} = {r}")).collect();
-                        let filter_expr = filter
-                            .as_ref()
-                            .map(|expr| format!(" Filter: {expr}"))
-                            .unwrap_or_else(|| "".to_string());
-                        let null_aware_expr = match (*null_aware, *null_aware_value_keys)
-                        {
-                            (false, _) => "".to_string(),
-                            (true, 0 | 1) => " null_aware".to_string(),
-                            (true, n) => format!(" null_aware(value_keys={n})"),
-                        };
-                        let join_type = if filter.is_none()
-                            && keys.is_empty()
-                            && *join_type == JoinType::Inner
-                        {
-                            "Cross".to_string()
+                        "DistinctOn: on_expr=[[{}]], select_expr=[[{}]], sort_expr=[[{}]]",
+                        expr_vec_fmt!(on_expr),
+                        expr_vec_fmt!(select_expr),
+                        if let Some(sort_expr) = sort_expr {
+                            expr_vec_fmt!(sort_expr)
                         } else {
-                            join_type.to_string()
-                        };
-                        match join_constraint {
-                            JoinConstraint::On => {
-                                write!(f, "{join_type} Join:")?;
-                                if !join_expr.is_empty() || !filter_expr.is_empty() {
-                                    write!(
-                                        f,
-                                        " {}{}",
-                                        join_expr.join(", "),
-                                        filter_expr
-                                    )?;
-                                }
-                                write!(f, "{null_aware_expr}")?;
-                                Ok(())
-                            }
-                            JoinConstraint::Using => {
-                                write!(
-                                    f,
-                                    "{} Join: Using {}{}{}",
-                                    join_type,
-                                    join_expr.join(", "),
-                                    filter_expr,
-                                    null_aware_expr,
-                                )
-                            }
-                        }
-                    }
-                    LogicalPlan::AsOfJoin(AsOfJoin {
-                        on,
-                        match_condition,
-                        join_constraint,
-                        ..
-                    }) => {
-                        let equality = on
+                            "".to_string()
+                        },
+                    ),
+                },
+                LogicalPlan::Explain { .. } => write!(f, "Explain"),
+                LogicalPlan::Analyze { .. } => write!(f, "Analyze"),
+                LogicalPlan::Union(_) => write!(f, "Union"),
+                LogicalPlan::Extension(e) => e.node.fmt_for_explain(f),
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
+                    MaterializedCte { name, .. },
+                )) => {
+                    write!(f, "MaterializedCte: name={name}")
+                }
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
+                    write!(f, "MaterializedCteScan: name={}", scan.name())?;
+                    if scan.projection().is_some() {
+                        let names: Vec<&str> = scan
+                            .schema()
+                            .fields()
                             .iter()
-                            .map(|(left, right)| format!("{left} = {right}"))
-                            .join(", ");
-                        write!(
-                            f,
-                            "AsOf Join: match=[{match_condition}], constraint={join_constraint:?}"
-                        )?;
-                        if !equality.is_empty() {
-                            write!(f, ", on=[{equality}]")?;
-                        }
-                        Ok(())
+                            .map(|field| field.name().as_str())
+                            .collect();
+                        write!(f, " projection=[{}]", names.join(", "))?;
                     }
-                    LogicalPlan::Repartition(Repartition {
-                        partitioning_scheme,
+                    Ok(())
+                }
+                LogicalPlan::Show(Show { kind, .. }) => match kind {
+                    ShowKind::Describe { .. }
+                    | ShowKind::Columns {
+                        detail: ColumnsDetail::Describe,
                         ..
-                    }) => match partitioning_scheme {
-                        Partitioning::RoundRobinBatch(n) => {
-                            write!(f, "Repartition: RoundRobinBatch partition_count={n}")
-                        }
-                        Partitioning::Hash(expr, n) => {
-                            let hash_expr: Vec<String> =
-                                expr.iter().map(|e| format!("{e}")).collect();
-                            write!(
-                                f,
-                                "Repartition: Hash({}) partition_count={}",
-                                hash_expr.join(", "),
-                                n
-                            )
-                        }
-                        Partitioning::Range(range) => {
-                            write!(f, "Repartition: {range}")
-                        }
-                        Partitioning::DistributeBy(expr) => {
-                            let dist_by_expr: Vec<String> =
-                                expr.iter().map(|e| format!("{e}")).collect();
-                            write!(
-                                f,
-                                "Repartition: DistributeBy({})",
-                                dist_by_expr.join(", "),
-                            )
-                        }
-                    },
-                    LogicalPlan::Limit(limit) => {
-                        // Attempt to display `skip` and `fetch` as literals if possible, otherwise as expressions.
-                        let skip_str = match limit.get_skip_type() {
-                            Ok(SkipType::Literal(n)) => n.to_string(),
-                            _ => limit
-                                .skip
-                                .as_ref()
-                                .map_or_else(|| "None".to_string(), |x| x.to_string()),
-                        };
-                        let fetch_str = match limit.get_fetch_type() {
-                            Ok(FetchType::Literal(Some(n))) => n.to_string(),
-                            Ok(FetchType::Literal(None)) => "None".to_string(),
-                            _ => limit
-                                .fetch
-                                .as_ref()
-                                .map_or_else(|| "None".to_string(), |x| x.to_string()),
-                        };
-                        write!(f, "Limit: skip={skip_str}, fetch={fetch_str}")
-                    }
-                    LogicalPlan::Subquery(Subquery { .. }) => {
-                        write!(f, "Subquery:")
-                    }
-                    LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
-                        write!(f, "SubqueryAlias: {alias}")
-                    }
-                    LogicalPlan::Statement(statement) => {
-                        write!(f, "{}", statement.display())
-                    }
-                    LogicalPlan::Distinct(distinct) => match distinct {
-                        Distinct::All(_) => write!(f, "Distinct:"),
-                        Distinct::On(DistinctOn {
-                            on_expr,
-                            select_expr,
-                            sort_expr,
-                            ..
-                        }) => write!(
-                            f,
-                            "DistinctOn: on_expr=[[{}]], select_expr=[[{}]], sort_expr=[[{}]]",
-                            expr_vec_fmt!(on_expr),
-                            expr_vec_fmt!(select_expr),
-                            if let Some(sort_expr) = sort_expr {
-                                expr_vec_fmt!(sort_expr)
-                            } else {
-                                "".to_string()
-                            },
-                        ),
-                    },
-                    LogicalPlan::Explain { .. } => write!(f, "Explain"),
-                    LogicalPlan::Analyze { .. } => write!(f, "Analyze"),
-                    LogicalPlan::Union(_) => write!(f, "Union"),
-                    LogicalPlan::Extension(e) => e.node.fmt_for_explain(f),
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        MaterializedCte { name, .. },
-                    )) => {
-                        write!(f, "MaterializedCte: name={name}")
-                    }
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
-                        write!(f, "MaterializedCteScan: name={}", scan.name())?;
-                        if scan.projection().is_some() {
-                            let names: Vec<&str> = scan
-                                .schema()
-                                .fields()
-                                .iter()
-                                .map(|field| field.name().as_str())
-                                .collect();
-                            write!(f, " projection=[{}]", names.join(", "))?;
-                        }
-                        Ok(())
-                    }
-                    LogicalPlan::Show(Show { kind, .. }) => match kind {
-                        ShowKind::Describe { .. }
-                        | ShowKind::Columns {
-                            detail: ColumnsDetail::Describe,
-                            ..
-                        } => write!(f, "DescribeTable"),
-                        ShowKind::Tables => write!(f, "ShowTables"),
-                        ShowKind::Columns { .. } => write!(f, "ShowColumns"),
-                        ShowKind::CreateTable { .. } => write!(f, "ShowCreateTable"),
-                        ShowKind::Variables { .. } => write!(f, "ShowVariables"),
-                        ShowKind::Functions { .. } => write!(f, "ShowFunctions"),
-                    },
-                    LogicalPlan::Unnest(Unnest {
-                        input: plan,
-                        list_type_columns: list_col_indices,
-                        struct_type_columns: struct_col_indices,
-                        ..
-                    }) => {
-                        let input_columns = plan.schema().columns();
-                        let list_type_columns = list_col_indices
-                            .iter()
-                            .map(|(i, unnest_info)| {
-                                format!(
-                                    "{}|depth={}",
-                                    input_columns[*i], unnest_info.depth
-                                )
-                            })
-                            .collect::<Vec<String>>();
-                        let struct_type_columns = struct_col_indices
-                            .iter()
-                            .map(|i| &input_columns[*i])
-                            .collect::<Vec<&Column>>();
-                        // get items from input_columns indexed by list_col_indices
-                        write!(
-                            f,
-                            "Unnest: lists[{}] structs[{}]",
-                            expr_vec_fmt!(list_type_columns),
-                            expr_vec_fmt!(struct_type_columns)
-                        )
-                    }
+                    } => write!(f, "DescribeTable"),
+                    ShowKind::Tables => write!(f, "ShowTables"),
+                    ShowKind::Columns { .. } => write!(f, "ShowColumns"),
+                    ShowKind::CreateTable { .. } => write!(f, "ShowCreateTable"),
+                    ShowKind::Variables { .. } => write!(f, "ShowVariables"),
+                    ShowKind::Functions { .. } => write!(f, "ShowFunctions"),
+                },
+                LogicalPlan::Unnest(Unnest {
+                    input: plan,
+                    list_type_columns: list_col_indices,
+                    struct_type_columns: struct_col_indices,
+                    ..
+                }) => {
+                    let input_columns = plan.schema().columns();
+                    let list_type_columns = list_col_indices
+                        .iter()
+                        .map(|(i, unnest_info)| {
+                            format!("{}|depth={}", input_columns[*i], unnest_info.depth)
+                        })
+                        .collect::<Vec<String>>();
+                    let struct_type_columns = struct_col_indices
+                        .iter()
+                        .map(|i| &input_columns[*i])
+                        .collect::<Vec<&Column>>();
+                    // get items from input_columns indexed by list_col_indices
+                    write!(
+                        f,
+                        "Unnest: lists[{}] structs[{}]",
+                        expr_vec_fmt!(list_type_columns),
+                        expr_vec_fmt!(struct_type_columns)
+                    )
                 }
             }
-        }
-        Wrapper(self)
+        })
     }
 
     /// Return a `LogicalPLan` with all [`LambdaVariable`]'s resolved
@@ -4685,7 +4637,10 @@ pub struct Sort {
     pub fetch: Option<usize>,
 }
 
-/// Join two logical plans on one or more join columns
+/// Joins two logical plans according to the [`JoinType`] and join conditions.
+///
+/// See the [output schema rules](JoinType#output-schema) for field order,
+/// nullability, and metadata precedence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Join {
     /// Left input
@@ -4700,7 +4655,7 @@ pub struct Join {
     pub join_type: JoinType,
     /// Join constraint
     pub join_constraint: JoinConstraint,
-    /// The output schema, containing fields from the left and right inputs
+    /// The [output schema](JoinType#output-schema) for this join type.
     pub schema: DFSchemaRef,
     /// Defines the null equality for the join.
     pub null_equality: NullEquality,
@@ -4709,8 +4664,8 @@ pub struct Join {
     /// For `LeftAnti`, if the right side contains any NULL in join keys, no rows are output and
     /// left rows with NULL join keys are also excluded.
     ///
-    /// For `LeftMark`, the generated `mark` column becomes nullable so unmatched rows can produce
-    /// `NULL` rather than `false` when SQL three-valued logic requires it.
+    /// For [`JoinType::LeftMark`], an unmatched row can produce a NULL mark
+    /// when the result is SQL UNKNOWN.
     pub null_aware: bool,
     /// Number of `NOT IN` value keys of a null-aware join; ignored unless
     /// [`Self::null_aware`] is set.
@@ -4777,6 +4732,8 @@ impl Display for AsOfMatch {
 }
 
 /// Match each left row with at most one ordered row from the right input.
+///
+/// The [output schema](JoinType#output-schema) follows the rules for a left outer join.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AsOfJoin {
     /// Left input. Every left row is preserved exactly once.
@@ -4915,10 +4872,8 @@ impl PartialOrd for AsOfJoin {
 }
 
 impl Join {
-    /// Creates a new Join operator with automatically computed schema.
-    ///
-    /// This constructor computes the schema based on the join type and inputs,
-    /// removing the need to manually specify the schema or call `recompute_schema`.
+    /// Creates a [`Join`] and computes its [output schema](JoinType#output-schema)
+    /// from the join type and inputs.
     ///
     /// # Arguments
     ///

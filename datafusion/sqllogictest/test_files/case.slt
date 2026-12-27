@@ -1105,6 +1105,16 @@ physical_plan
 01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE lower(s@0) WHEN a THEN x WHEN b THEN y WHEN c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN lower(case_eq.s) = Utf8("b") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
+query TT rowsort
+SELECT s, CASE WHEN 'a' = lower(s) THEN 'first'
+               WHEN lower(s) = 'b' THEN 'second'
+               ELSE 'other' END
+FROM (VALUES ('A'), ('B'), ('C')) AS t(s);
+----
+A first
+B second
+C other
+
 
 ## When function is volitale, it can't be pulled up
 query TT

@@ -319,7 +319,7 @@ physical_plan
 12)----AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
 13)------CoalescePartitionsExec
 14)--------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
-15)----------CrossJoinExec
+15)----------NestedLoopJoinExec: join_type=Inner
 16)------------CoalescePartitionsExec
 17)--------------MaterializedCteScanExec: name=r, projection=[]
 18)------------MaterializedCteScanExec: name=r, projection=[]

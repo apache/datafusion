@@ -422,6 +422,10 @@ main() {
                     # dict generates in-memory data, no data generation needed
                     echo "DICT benchmark does not require data generation"
                     ;;
+                array_agg_distinct)
+                    # Data is generated inline by the suite's SQL from range().
+                    echo "array_agg_distinct: no external data to generate"
+                    ;;
                 compile_profile)
                     data_tpch "1" "parquet"
                     ;;

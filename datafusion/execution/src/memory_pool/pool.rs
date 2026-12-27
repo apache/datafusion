@@ -138,9 +138,11 @@ impl Display for GreedyMemoryPool {
     }
 }
 
-/// A [`MemoryPool`] that prevents spillable reservations from using more than
+/// A [`MemoryPool`] that prevents spillable consumers from using more than
 /// an even fraction of the available memory sans any unspillable reservations
-/// (i.e. `(pool_size - unspillable_memory) / num_spillable_reservations`)
+/// (i.e. `(pool_size - unspillable_memory) / num_spillable_consumers`),
+/// across all sibling reservations belonging to the same consumer, while also
+/// respecting the remaining total pool capacity.
 ///
 /// This pool works best when you know beforehand the query has
 /// multiple spillable operators that will likely all need to
@@ -170,8 +172,10 @@ pub struct FairSpillPool {
 
 #[derive(Debug)]
 struct FairSpillPoolState {
-    /// The number of consumers that can spill
-    num_spill: usize,
+    /// Reserved bytes per registered spillable consumer, keyed by [`MemoryConsumer::id`].
+    ///
+    /// Its length is the number of registered spillable consumers.
+    spillable_consumers: HashMap<usize, usize>,
 
     /// The total amount of memory reserved that can be spilled
     spillable: usize,
@@ -187,7 +191,7 @@ impl FairSpillPool {
         Self {
             pool_size,
             state: Mutex::new(FairSpillPoolState {
-                num_spill: 0,
+                spillable_consumers: HashMap::new(),
                 spillable: 0,
                 unspillable: 0,
             }),
@@ -202,21 +206,41 @@ impl MemoryPool for FairSpillPool {
 
     fn register(&self, consumer: &MemoryConsumer) {
         if consumer.can_spill {
-            self.state.lock().num_spill += 1;
+            let mut state = self.state.lock();
+            let existing = state.spillable_consumers.insert(consumer.id(), 0);
+            debug_assert!(
+                existing.is_none(),
+                "register was called twice on the same consumer"
+            );
         }
     }
 
     fn unregister(&self, consumer: &MemoryConsumer) {
         if consumer.can_spill {
             let mut state = self.state.lock();
-            state.num_spill = state.num_spill.checked_sub(1).unwrap();
+            let removed = state
+                .spillable_consumers
+                .remove(&consumer.id())
+                .expect("unregister called for unregistered spillable consumer");
+            debug_assert_eq!(
+                removed, 0,
+                "unregister called with non-zero reserved bytes"
+            );
         }
     }
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
         let mut state = self.state.lock();
         match reservation.registration.consumer.can_spill {
-            true => state.spillable += additional,
+            true => {
+                state.spillable += additional;
+                if let Some(used) = state
+                    .spillable_consumers
+                    .get_mut(&reservation.registration.consumer.id)
+                {
+                    *used += additional;
+                }
+            }
             false => state.unspillable += additional,
         }
     }
@@ -224,29 +248,56 @@ impl MemoryPool for FairSpillPool {
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         let mut state = self.state.lock();
         match reservation.registration.consumer.can_spill {
-            true => state.spillable -= shrink,
+            true => {
+                state.spillable -= shrink;
+                if let Some(used) = state
+                    .spillable_consumers
+                    .get_mut(&reservation.registration.consumer.id)
+                {
+                    *used -= shrink;
+                }
+            }
             false => state.unspillable -= shrink,
         }
     }
 
     fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         let from_spills = from.registration.consumer.can_spill;
-        // Bytes that stay spillable, or unspillable, change neither total
-        if from_spills == to.registration.consumer.can_spill {
+        let to_spills = to.registration.consumer.can_spill;
+        if !from_spills && !to_spills {
+            return;
+        }
+        let from_id = from.registration.consumer.id;
+        let to_id = to.registration.consumer.id;
+        if from_spills && to_spills && from_id == to_id {
             return;
         }
         let mut state = self.state.lock();
-        if from_spills {
-            state.spillable -= bytes;
-            state.unspillable += bytes;
-        } else {
-            state.unspillable -= bytes;
-            state.spillable += bytes;
+        if from_spills != to_spills {
+            if from_spills {
+                state.spillable -= bytes;
+                state.unspillable += bytes;
+            } else {
+                state.unspillable -= bytes;
+                state.spillable += bytes;
+            }
+        }
+        if from_spills && let Some(used) = state.spillable_consumers.get_mut(&from_id) {
+            *used -= bytes;
+        }
+        if to_spills && let Some(used) = state.spillable_consumers.get_mut(&to_id) {
+            *used += bytes;
         }
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         let mut state = self.state.lock();
+        let pool_remaining = self
+            .pool_size
+            .saturating_sub(state.unspillable.saturating_add(state.spillable));
 
         match reservation.registration.consumer.can_spill {
             true => {
@@ -254,11 +305,21 @@ impl MemoryPool for FairSpillPool {
                 let spill_available = self.pool_size.saturating_sub(state.unspillable);
 
                 // No spiller may use more than their fraction of the memory available
-                let available = spill_available
-                    .checked_div(state.num_spill)
+                let fair_share = spill_available
+                    .checked_div(state.spillable_consumers.len())
                     .unwrap_or(spill_available);
 
-                if reservation.size() + additional > available {
+                let consumer_id = reservation.registration.consumer.id;
+                let consumer_entry = state.spillable_consumers.get_mut(&consumer_id);
+                let consumer_used = consumer_entry
+                    .as_deref()
+                    .copied()
+                    .unwrap_or_else(|| reservation.size());
+
+                let fair_remaining = fair_share.saturating_sub(consumer_used);
+                let available = fair_remaining.min(pool_remaining);
+
+                if available < additional {
                     return Err(insufficient_capacity_err(
                         reservation,
                         additional,
@@ -266,18 +327,17 @@ impl MemoryPool for FairSpillPool {
                         self,
                     ));
                 }
+                if let Some(used) = consumer_entry {
+                    *used += additional;
+                }
                 state.spillable += additional;
             }
             false => {
-                let available = self
-                    .pool_size
-                    .saturating_sub(state.unspillable + state.spillable);
-
-                if available < additional {
+                if pool_remaining < additional {
                     return Err(insufficient_capacity_err(
                         reservation,
                         additional,
-                        available,
+                        pool_remaining,
                         self,
                     ));
                 }
@@ -780,6 +840,163 @@ mod tests {
         a#[ID](can spill: true) consumed 25.0 B, peak 40.0 B,
         b#[ID](can spill: true) consumed 10.0 B, peak 40.0 B.
         ");
+    }
+
+    #[test]
+    fn test_fair_transfer_per_consumer_accounting() {
+        let pool = Arc::new(FairSpillPool::new(100)) as Arc<dyn MemoryPool>;
+        let unspillable = MemoryConsumer::new("u").register(&pool);
+        let a = MemoryConsumer::new("a")
+            .with_can_spill(true)
+            .register(&pool);
+        let b = MemoryConsumer::new("b")
+            .with_can_spill(true)
+            .register(&pool);
+        let b_sib = b.new_empty();
+
+        // Split creates a sibling reservation under consumer `a` (fair share = 50 B).
+        a.try_grow(40).unwrap();
+        let a_sib = a.split(15);
+        a_sib.try_grow(10).unwrap();
+        assert!(a.try_grow(1).is_err());
+        assert!(a_sib.try_grow(1).is_err());
+
+        // Transfer between distinct spillable consumers moves per-consumer accounting,
+        // including when `b` exceeds its fair share (60 B > 50 B).
+        b.try_grow(40).unwrap();
+        a.transfer_to(&b, 20).unwrap(); // a=30 (5+25), b=60, total=90
+        assert!(b_sib.try_grow(1).is_err());
+        a_sib.try_grow(10).unwrap(); // a=40 (5+35), b=60, total=100
+        assert!(a.try_grow(1).is_err());
+
+        // Spillable -> unspillable updates both totals and per-consumer usage.
+        b.transfer_to(&unspillable, 40).unwrap(); // unspillable=40, a=40, b=20, fair_share=30
+        a_sib.shrink(10); // a=30, b=20, unspillable=40, total=90
+        assert!(a.try_grow(1).is_err());
+        b_sib.try_grow(10).unwrap(); // b=30, total=100
+        assert!(b.try_grow(1).is_err());
+
+        // Unspillable -> spillable updates both totals and per-consumer usage.
+        unspillable.transfer_to(&a, 20).unwrap(); // unspillable=20, a=50, b=30, fair_share=40
+        assert!(a_sib.try_grow(1).is_err());
+        a_sib.shrink(20); // a=30, b=30, unspillable=20, total=80
+        b_sib.try_grow(10).unwrap(); // b=40, total=90
+        assert!(b.try_grow(1).is_err());
+
+        drop((a, a_sib, b, b_sib, unspillable));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn test_fair_sibling_reservations() {
+        let pool = Arc::new(FairSpillPool::new(100)) as Arc<dyn MemoryPool>;
+
+        // Single spillable consumer: sibling reservations share the 100 B limit.
+        let mut r1 = MemoryConsumer::new("c1")
+            .with_can_spill(true)
+            .register(&pool);
+        r1.try_grow(60).unwrap();
+
+        let r2 = r1.new_empty();
+        assert!(r2.try_grow(41).is_err());
+        assert_eq!(pool.reserved(), 60);
+        r2.try_grow(40).unwrap();
+        assert_eq!(pool.reserved(), 100);
+        assert!(r1.try_grow(1).is_err());
+
+        // `split` and `take` transfer bytes between siblings without changing consumer total.
+        let r3 = r1.split(20);
+        let r4 = r1.take();
+        assert_eq!(r1.size(), 0);
+        assert_eq!(r3.size(), 20);
+        assert_eq!(r4.size(), 40);
+        assert_eq!(pool.reserved(), 100);
+        assert!(r1.try_grow(1).is_err());
+
+        // Dropping some siblings frees their bytes for remaining siblings, keeping consumer registered.
+        drop(r2);
+        drop(r4);
+        assert_eq!(pool.reserved(), 20);
+
+        // Register a second spillable consumer: fair share drops to 50 B each.
+        let c2 = MemoryConsumer::new("c2")
+            .with_can_spill(true)
+            .register(&pool);
+        assert!(r1.try_grow(31).is_err());
+        r1.try_grow(30).unwrap();
+        assert_eq!(r1.size() + r3.size(), 50);
+        assert!(r3.try_grow(1).is_err());
+
+        c2.try_grow(50).unwrap();
+        assert_eq!(pool.reserved(), 100);
+        assert!(c2.try_grow(1).is_err());
+
+        // Dropping all siblings of c1 unregisters c1 so c2 gets the full pool.
+        drop(r1);
+        drop(r3);
+        assert_eq!(pool.reserved(), 50);
+        c2.try_grow(50).unwrap();
+        assert_eq!(pool.reserved(), 100);
+    }
+
+    #[test]
+    fn test_fair_respects_pool_total_limit_and_overflow() {
+        let pool = Arc::new(FairSpillPool::new(100)) as Arc<dyn MemoryPool>;
+
+        // c1 registers alone and grows to 80 B.
+        let c1 = MemoryConsumer::new("c1")
+            .with_can_spill(true)
+            .register(&pool);
+        c1.try_grow(80).unwrap();
+        assert_eq!(pool.reserved(), 80);
+
+        // c2 registers later: its fair share is 50 B, but only 20 B remain in the pool.
+        let c2 = MemoryConsumer::new("c2")
+            .with_can_spill(true)
+            .register(&pool);
+        assert!(c2.try_grow(50).is_err());
+        assert_eq!(pool.reserved(), 80);
+        c2.try_grow(20).unwrap();
+        assert_eq!(pool.reserved(), 100);
+        assert!(c2.try_grow(1).is_err());
+
+        // Once c1 shrinks back to its fair share, c2 can claim the rest of its 50 B share.
+        c1.shrink(30);
+        c2.try_grow(30).unwrap();
+        assert_eq!(pool.reserved(), 100);
+        assert!(c1.try_grow(1).is_err());
+        assert!(c2.try_grow(1).is_err());
+
+        // Huge request on a non-empty reservation returns Err without overflowing.
+        assert!(c1.try_grow(usize::MAX).is_err());
+        assert_eq!(pool.reserved(), 100);
+    }
+
+    #[test]
+    fn test_fair_concurrent_sibling_try_grow() {
+        let pool = Arc::new(FairSpillPool::new(100)) as Arc<dyn MemoryPool>;
+        let base = MemoryConsumer::new("c1")
+            .with_can_spill(true)
+            .register(&pool);
+        let _other = MemoryConsumer::new("c2")
+            .with_can_spill(true)
+            .register(&pool);
+
+        // Fair share for c1 is 50 B across all 8 concurrent sibling reservations.
+        let siblings: Vec<_> = (0..8).map(|_| base.new_empty()).collect();
+        std::thread::scope(|scope| {
+            for sibling in &siblings {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let _ = sibling.try_grow(1);
+                    }
+                });
+            }
+        });
+
+        let total: usize = siblings.iter().map(MemoryReservation::size).sum();
+        assert_eq!(total, 50);
+        assert_eq!(pool.reserved(), 50);
     }
 
     #[test]

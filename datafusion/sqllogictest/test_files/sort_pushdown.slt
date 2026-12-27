@@ -140,6 +140,82 @@ physical_plan
 statement ok
 DROP TABLE sort_pushdown_sales;
 
+# The filter keeps the nullability cast introduced by UNION ALL above the scan.
+# The scan should still receive the descending order for row group reordering.
+statement ok
+SET datafusion.execution.parquet.max_row_group_size = 10;
+
+query I
+COPY (SELECT CAST(value AS INT) AS id, CAST(value % 7 AS INT) AS v,
+             CAST(value AS INT) AS b
+      FROM generate_series(1, 100) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/cast_union.parquet';
+----
+100
+
+statement ok
+RESET datafusion.execution.parquet.max_row_group_size;
+
+statement ok
+CREATE EXTERNAL TABLE cast_union STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown/cast_union.parquet'
+WITH ORDER (id ASC);
+
+query TT
+EXPLAIN SELECT id FROM cast_union WHERE v > 2
+UNION ALL SELECT CASE WHEN v > 100 THEN NULL ELSE id END FROM cast_union
+ORDER BY id DESC LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [id@0 DESC], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[id@0 DESC], preserve_partitioning=[true]
+03)----UnionExec
+04)------ProjectionExec: expr=[CAST(id@0 AS Int32;N) as id]
+05)--------FilterExec: v@1 > 2, projection=[id@0]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v], file_type=parquet, predicate=v@1 > 2 AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@1 != row_count@2 AND v_max@0 > 2, required_guarantees=[]
+07)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[CASE WHEN v@1 > 100 THEN NULL ELSE id@0 END as id], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible
+
+# The non-nullable scan satisfies either null placement, but its nullable
+# projection cannot guarantee NULLS FIRST to the merge.
+query I
+SELECT id FROM cast_union WHERE v > 2 AND id < 6
+UNION ALL SELECT CASE WHEN id = 1 THEN NULL ELSE id END FROM cast_union WHERE id < 3
+ORDER BY id NULLS FIRST;
+----
+NULL
+2
+3
+4
+5
+
+# Both sort keys map to id at the scan. The projection cannot prove that
+# x is descending within ties of id.
+query II
+SELECT id, CAST(id AS BIGINT) AS x FROM cast_union WHERE v > 2 AND id < 6
+UNION ALL SELECT id, CAST(id AS BIGINT) FROM cast_union WHERE v > 2 AND id < 5
+ORDER BY id, x DESC;
+----
+3 3
+3 3
+4 4
+4 4
+5 5
+
+# The filter infers that b is sorted from id = b.
+# Keep the sorted prefix on x so TopK can stop early.
+query TT
+EXPLAIN SELECT CAST(b AS BIGINT) AS x, v FROM cast_union
+WHERE id = b ORDER BY x, v LIMIT 3;
+----
+physical_plan
+01)SortExec: TopK(fetch=3), expr=[x@0 ASC NULLS LAST, v@1 ASC NULLS LAST], preserve_partitioning=[false], sort_prefix=[x@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[CAST(b@0 AS Int64) as x, v@1 as v]
+03)----FilterExec: id@0 = b@2, projection=[b@2, v@1]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+statement ok
+DROP TABLE cast_union;
+
 statement ok
 SET datafusion.explain.physical_plan_only = false;
 

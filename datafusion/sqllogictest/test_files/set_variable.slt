@@ -60,31 +60,31 @@ statement ok
 set datafusion.catalog.information_schema = true
 
 statement ok
-SET datafusion.execution.coalesce_batches to true
+SET datafusion.execution.collect_statistics to true
 
 query TT
-SHOW datafusion.execution.coalesce_batches
+SHOW datafusion.execution.collect_statistics
 ----
-datafusion.execution.coalesce_batches true
+datafusion.execution.collect_statistics true
 
 statement ok
-SET datafusion.execution.coalesce_batches to 'false'
+SET datafusion.execution.collect_statistics to 'false'
 
 query TT
-SHOW datafusion.execution.coalesce_batches
+SHOW datafusion.execution.collect_statistics
 ----
-datafusion.execution.coalesce_batches false
+datafusion.execution.collect_statistics false
 
 # set bool variable bad value
 
 statement ok
 set datafusion.catalog.information_schema = true
 
-statement error DataFusion error: Error setting config datafusion\.execution\.coalesce_batches\ncaused by\nError parsing '1' as bool
-SET datafusion.execution.coalesce_batches to 1
+statement error DataFusion error: Error setting config datafusion\.execution\.collect_statistics\ncaused by\nError parsing '1' as bool
+SET datafusion.execution.collect_statistics to 1
 
-statement error DataFusion error: Error setting config datafusion\.execution\.coalesce_batches\ncaused by\nError parsing 'abc' as bool
-SET datafusion.execution.coalesce_batches to abc
+statement error DataFusion error: Error setting config datafusion\.execution\.collect_statistics\ncaused by\nError parsing 'abc' as bool
+SET datafusion.execution.collect_statistics to abc
 
 # set u64 variable
 statement ok
@@ -1019,6 +1019,26 @@ caused by
 Invalid or Unsupported Configuration: value must be greater than 0
 
 
+statement ok
+SET datafusion.execution.parquet.maximum_buffered_record_batches_per_stream = 1
+
+statement error
+SET datafusion.execution.parquet.maximum_buffered_record_batches_per_stream = 0
+----
+DataFusion error: Error setting config datafusion.execution.parquet.maximum_buffered_record_batches_per_stream
+caused by
+Invalid or Unsupported Configuration: value must be greater than 0
+
+
+query TT
+SHOW datafusion.execution.parquet.maximum_buffered_record_batches_per_stream
+----
+datafusion.execution.parquet.maximum_buffered_record_batches_per_stream 1
+
+statement ok
+RESET datafusion.execution.parquet.maximum_buffered_record_batches_per_stream
+
+
 statement error
 SET datafusion.sql_parser.recursion_limit = 0
 ----
@@ -1176,4 +1196,4 @@ statement ok
 RESET datafusion.catalog.information_schema
 
 statement ok
-RESET datafusion.execution.coalesce_batches
+RESET datafusion.execution.collect_statistics

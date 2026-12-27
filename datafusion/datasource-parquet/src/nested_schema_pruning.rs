@@ -136,7 +136,7 @@ pub(crate) fn type_for_leaf_subset(
     let total = count_leaves(physical);
     if kept.is_empty()
         || kept.len() >= total
-        || kept.windows(2).any(|pair| pair[0] >= pair[1])
+        || kept.array_windows().any(|[a, b]| a >= b)
         || kept.last().is_some_and(|last| *last >= total)
     {
         return None;

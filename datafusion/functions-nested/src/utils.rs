@@ -71,9 +71,9 @@ pub(crate) fn prepare_list_filter<O: OffsetSizeTrait>(
         // stores elements. Copy the bits of the preceding rows when that first
         // happens.
         let mut keep_mask: Option<BooleanBufferBuilder> = None;
-        for (row, window) in list_offsets.windows(2).enumerate() {
-            let start = window[0].as_usize() - first_offset;
-            let end = window[1].as_usize() - first_offset;
+        for (row, &[start, end]) in list_offsets.array_windows().enumerate() {
+            let start = start.as_usize() - first_offset;
+            let end = end.as_usize() - first_offset;
             let len = end - start;
             let bit_start = keep.offset() + start;
             if list.is_valid(row) {
@@ -662,9 +662,9 @@ pub(crate) mod tests {
         let first = list.offsets()[0].as_usize();
         let mut expected = keep.iter().collect::<Vec<_>>();
         let mut expected_offsets = vec![0];
-        for (row, window) in list.offsets().windows(2).enumerate() {
-            let start = window[0].as_usize() - first;
-            let end = window[1].as_usize() - first;
+        for (row, &[start, end]) in list.offsets().array_windows().enumerate() {
+            let start = start.as_usize() - first;
+            let end = end.as_usize() - first;
             if list.is_null(row) {
                 expected[start..end].fill(false);
             }
