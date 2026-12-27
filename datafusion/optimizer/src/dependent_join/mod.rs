@@ -28,7 +28,7 @@ use log::debug;
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
-use from_subqueries::create_dependent_joins;
+use from_subqueries::{ScalarSubqueries, create_dependent_joins};
 use node::DependentJoin;
 pub(crate) use sort::MoveSubqueriesOutOfSort;
 use to_joins::remove_dependent_join;
@@ -41,7 +41,9 @@ use to_joins::remove_dependent_join;
 ///
 /// The rule creates dependent joins for the `EXISTS` and `IN` subqueries and the
 /// correlated scalar subqueries of filters, projections and aggregate functions,
-/// and for correlated `LATERAL` joins.
+/// and for correlated `LATERAL` joins. When
+/// `enable_physical_uncorrelated_scalar_subquery` is off, it also creates them
+/// for uncorrelated scalar subqueries.
 #[derive(Default, Debug)]
 pub(crate) struct DecorrelateDependentJoins {}
 
@@ -75,9 +77,10 @@ impl OptimizerRule for DecorrelateDependentJoins {
         // subqueries first, so that the right input of a dependent join already
         // holds the dependent joins of the subqueries nested in it.
         let names = Names::for_plan(&plan)?;
-        let with_joins = plan
-            .clone()
-            .transform_up_with_subqueries(|plan| create_dependent_joins(plan, &names))?;
+        let scalar = ScalarSubqueries::from_options(&config.options());
+        let with_joins = plan.clone().transform_up_with_subqueries(|plan| {
+            create_dependent_joins(plan, &names, scalar)
+        })?;
         if !with_joins.transformed {
             return Ok(Transformed::no(plan));
         }

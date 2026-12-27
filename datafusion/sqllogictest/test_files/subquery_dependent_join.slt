@@ -1904,6 +1904,102 @@ DROP TABLE ao;
 statement ok
 DROP TABLE ai;
 
+# With `enable_physical_uncorrelated_scalar_subquery` off, the rule also
+# replaces uncorrelated scalar subqueries, as `ScalarSubqueryToJoin` does.
+# Expected rows as with `off`.
+statement ok
+CREATE TABLE ut(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, NULL, 40);
+
+statement ok
+CREATE TABLE uu(k INT, v INT) AS VALUES (1, 5), (1, 25), (2, 35);
+
+# With the option on, the physical planner evaluates the subquery.
+query TT
+EXPLAIN SELECT id FROM ut WHERE v > (SELECT avg(v) FROM uu);
+----
+logical_plan
+01)Projection: ut.id
+02)--Filter: CAST(ut.v AS Float64) > (<subquery>)
+03)----Subquery:
+04)------Aggregate: groupBy=[[]], aggr=[[avg(CAST(uu.v AS Float64))]]
+05)--------TableScan: uu projection=[v]
+06)----TableScan: ut projection=[id, v]
+
+statement ok
+SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+query TT
+EXPLAIN SELECT id FROM ut WHERE v > (SELECT avg(v) FROM uu);
+----
+logical_plan
+01)Projection: ut.id
+02)--Inner Join:  Filter: CAST(ut.v AS Float64) > __dj_right_1.__dj_scalar_2
+03)----TableScan: ut projection=[id, v]
+04)----SubqueryAlias: __dj_right_1
+05)------Projection: avg(uu.v) AS __dj_scalar_2
+06)--------Aggregate: groupBy=[[]], aggr=[[avg(CAST(uu.v AS Float64))]]
+07)----------TableScan: uu projection=[v]
+
+query I rowsort
+SELECT id FROM ut WHERE v > (SELECT avg(v) FROM uu);
+----
+3
+4
+
+# An empty subquery gives NULL.
+query III rowsort
+SELECT id, (SELECT max(v) FROM uu) AS m, (SELECT max(v) FROM uu WHERE v > 100) AS e FROM ut;
+----
+1 35 NULL
+2 35 NULL
+3 35 NULL
+4 35 NULL
+
+query II rowsort
+SELECT id, CASE WHEN id > 2 THEN (SELECT min(v) FROM uu) ELSE -1 END FROM ut;
+----
+1 -1
+2 -1
+3 5
+4 5
+
+# Nested in a correlated subquery.
+query I rowsort
+SELECT id FROM ut WHERE EXISTS (SELECT 1 FROM uu WHERE uu.k = ut.k AND uu.v > (SELECT avg(v) FROM uu));
+----
+1
+2
+3
+
+# A subquery that doesn't end in an aggregate becomes a left join as well.
+query I rowsort
+SELECT id FROM ut WHERE v = (SELECT v + 5 FROM uu WHERE k = 2);
+----
+4
+
+# With two rows, each outer row appears twice, as with `off`. With the option
+# on, the query fails with "Scalar subquery returned more than one row".
+query II rowsort
+SELECT id, (SELECT v FROM uu WHERE k = 1) FROM ut;
+----
+1 25
+1 5
+2 25
+2 5
+3 25
+3 5
+4 25
+4 5
+
+statement ok
+RESET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
+
+statement ok
+DROP TABLE ut;
+
+statement ok
+DROP TABLE uu;
+
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;
 

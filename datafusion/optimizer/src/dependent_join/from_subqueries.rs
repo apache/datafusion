@@ -51,13 +51,16 @@
 //!
 //! | Subquery               | Column                                | Kind                               |
 //! | ---------------------- | ------------------------------------- | ---------------------------------- |
-//! | Correlated scalar      | `__dj_scalar_N`, the subquery's value | `Single`                           |
+//! | Scalar                 | `__dj_scalar_N`, the subquery's value | `Single`                           |
 //! | `EXISTS`               | `__dj_mark_N`                         | `Mark`, without condition          |
 //! | `IN`                   | `__dj_mark_N`                         | `Mark`, with the comparison        |
 //! | `NOT EXISTS`, `NOT IN` | `NOT __dj_mark_N`                     | As above                           |
 //!
-//! An `IN` whose comparison [`in_condition`] can't build, and an uncorrelated
-//! scalar subquery, stay in the expression.
+//! An `IN` whose comparison [`in_condition`] can't build stays in the
+//! expression. So does an uncorrelated scalar subquery, unless
+//! `enable_physical_uncorrelated_scalar_subquery` is off ([`ScalarSubqueries`]).
+//! When that option is off, the dependent join that replaces the subquery has
+//! no bindings, and the second phase removes it as a left join on `true`.
 //!
 //! [`add_dependent_joins`] then stacks one dependent join for each
 //! [`Extracted`] on the operator's input, in the order of extraction.
@@ -111,6 +114,7 @@
 
 use std::sync::Arc;
 
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -137,11 +141,16 @@ use super::{Names, free_outer_references};
 pub(super) fn create_dependent_joins(
     plan: LogicalPlan,
     names: &Names,
+    scalar: ScalarSubqueries,
 ) -> Result<Transformed<LogicalPlan>> {
     match plan {
-        LogicalPlan::Filter(filter) => create_for_filter(filter, names),
-        LogicalPlan::Projection(projection) => create_for_projection(projection, names),
-        LogicalPlan::Aggregate(aggregate) => create_for_aggregate(aggregate, names),
+        LogicalPlan::Filter(filter) => create_for_filter(filter, names, scalar),
+        LogicalPlan::Projection(projection) => {
+            create_for_projection(projection, names, scalar)
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            create_for_aggregate(aggregate, names, scalar)
+        }
         LogicalPlan::Join(join) => create_for_lateral_join(join, names),
         other => Ok(Transformed::no(other)),
     }
@@ -161,10 +170,14 @@ pub(super) fn create_dependent_joins(
 /// input on its own, so the order gives the same rows. A comma-separated
 /// `FROM` is a cross join below the filter until `push_down_filter` turns it
 /// into joins, and the left input must contain the join conditions for that.
-fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<LogicalPlan>> {
+fn create_for_filter(
+    filter: Filter,
+    names: &Names,
+    scalar: ScalarSubqueries,
+) -> Result<Transformed<LogicalPlan>> {
     if !split_conjunction(&filter.predicate)
         .into_iter()
-        .any(has_supported_subquery)
+        .any(|conjunct| has_supported_subquery(conjunct, scalar))
     {
         return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     }
@@ -195,6 +208,7 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
                     &in_subquery.subquery,
                     &input_schema,
                     &[],
+                    scalar,
                     &right_alias,
                 );
                 match condition {
@@ -213,7 +227,8 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
             }
             conjunct => conjunct,
         };
-        let (conjunct, found) = extract_subqueries(conjunct, &input_schema, names)?;
+        let (conjunct, found) =
+            extract_subqueries(conjunct, &input_schema, names, scalar)?;
         if found.is_empty() {
             below.push(conjunct);
         } else {
@@ -263,8 +278,13 @@ fn create_for_filter(filter: Filter, names: &Names) -> Result<Transformed<Logica
 fn create_for_projection(
     projection: Projection,
     names: &Names,
+    scalar: ScalarSubqueries,
 ) -> Result<Transformed<LogicalPlan>> {
-    if !projection.expr.iter().any(has_supported_subquery) {
+    if !projection
+        .expr
+        .iter()
+        .any(|expr| has_supported_subquery(expr, scalar))
+    {
         return Ok(Transformed::no(LogicalPlan::Projection(projection)));
     }
 
@@ -277,7 +297,7 @@ fn create_for_projection(
     let mut extracted = vec![];
     let mut new_expr = Vec::with_capacity(expr.len());
     for (expr, (qualifier, field)) in expr.into_iter().zip(schema.iter()) {
-        let (expr, found) = extract_subqueries(expr, input.schema(), names)?;
+        let (expr, found) = extract_subqueries(expr, input.schema(), names, scalar)?;
         if found.is_empty() {
             new_expr.push(expr);
         } else {
@@ -303,8 +323,13 @@ fn create_for_projection(
 fn create_for_aggregate(
     aggregate: Aggregate,
     names: &Names,
+    scalar: ScalarSubqueries,
 ) -> Result<Transformed<LogicalPlan>> {
-    if !aggregate.aggr_expr.iter().any(has_supported_subquery) {
+    if !aggregate
+        .aggr_expr
+        .iter()
+        .any(|expr| has_supported_subquery(expr, scalar))
+    {
         return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
     }
 
@@ -319,12 +344,13 @@ fn create_for_aggregate(
     let mut extractor = Extractor {
         input_schema: &input_schema,
         names,
+        scalar,
         found: vec![],
     };
     let aggr_fields = schema.iter().skip(schema.fields().len() - aggr_expr.len());
     let mut new_aggr_expr = Vec::with_capacity(aggr_expr.len());
     for (expr, (qualifier, field)) in aggr_expr.into_iter().zip(aggr_fields) {
-        if !has_supported_subquery(&expr) {
+        if !has_supported_subquery(&expr, scalar) {
             new_aggr_expr.push(expr);
             continue;
         }
@@ -468,17 +494,53 @@ fn create_for_lateral_join(
 }
 
 /// Returns true if `expr` contains a subquery that the rule tries to replace:
-/// an `EXISTS` or `IN` subquery, or a scalar subquery that the physical
-/// planner treats as correlated.
-pub(super) fn has_supported_subquery(expr: &Expr) -> bool {
+/// an `EXISTS` or `IN` subquery, or a scalar subquery that `scalar` selects.
+/// The rule still leaves an `IN` in place if [`in_condition`] can't build its
+/// comparison.
+pub(super) fn has_supported_subquery(expr: &Expr, scalar: ScalarSubqueries) -> bool {
     expr.exists(|expr| {
         Ok(match expr {
             Expr::Exists(_) | Expr::InSubquery(_) => true,
-            Expr::ScalarSubquery(subquery) => is_planned_as_correlated(subquery)?,
+            Expr::ScalarSubquery(subquery) => scalar.replaces(subquery)?,
             _ => false,
         })
     })
     .unwrap_or(false)
+}
+
+/// Which scalar subqueries the rule replaces with dependent joins.
+///
+/// An uncorrelated scalar subquery needs no decorrelation: by default, the
+/// physical planner evaluates it once, with `ScalarSubqueryExec`. Only when
+/// `enable_physical_uncorrelated_scalar_subquery` is off does the rule
+/// replace it, as `ScalarSubqueryToJoin` does, because then nothing else
+/// evaluates it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ScalarSubqueries {
+    /// The scalar subqueries that the physical planner treats as correlated.
+    Correlated,
+    /// All scalar subqueries.
+    All,
+}
+
+impl ScalarSubqueries {
+    pub(super) fn from_options(options: &ConfigOptions) -> Self {
+        if options
+            .optimizer
+            .enable_physical_uncorrelated_scalar_subquery
+        {
+            Self::Correlated
+        } else {
+            Self::All
+        }
+    }
+
+    fn replaces(self, subquery: &Subquery) -> Result<bool> {
+        match self {
+            Self::Correlated => is_planned_as_correlated(subquery),
+            Self::All => Ok(true),
+        }
+    }
 }
 
 /// A subquery that [`extract_subqueries`] replaced with a column.
@@ -494,7 +556,7 @@ struct Extracted {
 
 /// The column that replaces an extracted subquery.
 enum Replacement {
-    /// The value of a correlated scalar subquery, in a column with this name.
+    /// The value of a scalar subquery, in a column with this name.
     Scalar(String),
     /// The column of a mark join for an `EXISTS` or `IN` subquery, with the
     /// `IN` comparison as the join's condition.
@@ -504,19 +566,21 @@ enum Replacement {
     },
 }
 
-/// Replaces each `EXISTS` and `IN` subquery and each correlated scalar
-/// subquery in `expr`, an expression over `input_schema`, with a column with a
-/// fresh name.
+/// Replaces each `EXISTS` and `IN` subquery and each scalar subquery that
+/// `scalar` selects in `expr`, an expression over `input_schema`, with a
+/// column with a fresh name.
 ///
 /// An `IN` subquery stays if [`in_condition`] can't build its comparison.
 fn extract_subqueries(
     expr: Expr,
     input_schema: &DFSchema,
     names: &Names,
+    scalar: ScalarSubqueries,
 ) -> Result<(Expr, Vec<Extracted>)> {
     let mut extractor = Extractor {
         input_schema,
         names,
+        scalar,
         found: vec![],
     };
     let expr = extractor.extract(expr, None)?;
@@ -528,6 +592,7 @@ fn extract_subqueries(
 struct Extractor<'a> {
     input_schema: &'a DFSchema,
     names: &'a Names,
+    scalar: ScalarSubqueries,
     found: Vec<Extracted>,
 }
 
@@ -545,7 +610,7 @@ impl Extractor<'_> {
             .map_children(|child| self.extract(child, guard).map(Transformed::yes))?
             .data;
         let (subquery, right_alias, replacement, negated) = match expr {
-            Expr::ScalarSubquery(subquery) if is_planned_as_correlated(&subquery)? => {
+            Expr::ScalarSubquery(subquery) if self.scalar.replaces(&subquery)? => {
                 let right_alias = self.names.next("right");
                 let name = self.names.next("scalar");
                 (subquery, right_alias, Replacement::Scalar(name), false)
@@ -575,6 +640,7 @@ impl Extractor<'_> {
                     &subquery,
                     self.input_schema,
                     &extracted_columns,
+                    self.scalar,
                     &right_alias,
                 );
                 let Some(condition) = condition else {
@@ -710,6 +776,7 @@ fn in_condition(
     subquery: &Subquery,
     input_schema: &DFSchema,
     extracted_columns: &[&str],
+    scalar: ScalarSubqueries,
     right_alias: &str,
 ) -> Option<Expr> {
     let values =
@@ -723,7 +790,7 @@ fn in_condition(
         .into_iter()
         .enumerate()
         .map(|(i, probe)| {
-            if has_supported_subquery(&probe)
+            if has_supported_subquery(&probe, scalar)
                 || probe.column_refs().iter().any(|column| {
                     let extracted = column.relation.is_none()
                         && extracted_columns.contains(&column.name.as_str());

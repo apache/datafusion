@@ -18,7 +18,7 @@ use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::logical_plan::Sort;
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Projection, col};
 
-use super::from_subqueries::has_supported_subquery;
+use super::from_subqueries::{ScalarSubqueries, has_supported_subquery};
 use super::{Names, free_outer_references};
 use crate::analyzer::AnalyzerRule;
 
@@ -48,14 +48,15 @@ impl AnalyzerRule for MoveSubqueriesOutOfSort {
             return Ok(plan);
         }
         let names = Names::for_plan(&plan)?;
+        let scalar = ScalarSubqueries::from_options(config);
         plan.transform_up_with_subqueries(|plan| match plan {
             LogicalPlan::Sort(sort)
                 if sort
                     .expr
                     .iter()
-                    .any(|sort| has_supported_subquery(&sort.expr)) =>
+                    .any(|sort| has_supported_subquery(&sort.expr, scalar)) =>
             {
-                move_subqueries(sort, &names).map(Transformed::yes)
+                move_subqueries(sort, &names, scalar).map(Transformed::yes)
             }
             other => Ok(Transformed::no(other)),
         })
@@ -75,10 +76,14 @@ impl AnalyzerRule for MoveSubqueriesOutOfSort {
 /// below the `Sort`. If the input of the `Sort` is such a projection, and its
 /// own input has the column, the moved expressions go into that projection
 /// instead. A column that neither has belongs to an enclosing query.
-fn move_subqueries(sort: Sort, names: &Names) -> Result<LogicalPlan> {
+fn move_subqueries(
+    sort: Sort,
+    names: &Names,
+    scalar: ScalarSubqueries,
+) -> Result<LogicalPlan> {
     let mut read = vec![];
     for sort_expr in &sort.expr {
-        if has_supported_subquery(&sort_expr.expr) {
+        if has_supported_subquery(&sort_expr.expr, scalar) {
             collect_read_columns(&sort_expr.expr, &mut read)?;
         }
     }
@@ -110,7 +115,7 @@ fn move_subqueries(sort: Sort, names: &Names) -> Result<LogicalPlan> {
     let expr = expr
         .into_iter()
         .map(|sort| {
-            if !has_supported_subquery(&sort.expr) {
+            if !has_supported_subquery(&sort.expr, scalar) {
                 return sort;
             }
             let name = names.next("sort");

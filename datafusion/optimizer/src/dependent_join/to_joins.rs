@@ -138,7 +138,7 @@ use crate::decorrelate_predicate_subquery::{
 use super::node::{DependentJoin, DependentJoinKind};
 use super::pull_up::{PulledUp, pull_up};
 use super::push_down::Domain;
-use super::{Names, Removal};
+use super::{Names, Removal, free_outer_references};
 
 /// Replaces a dependent join with ordinary joins.
 ///
@@ -163,6 +163,16 @@ pub(super) fn remove_dependent_join(
         // that returns at most one row for each binding, for which a left join
         // gives the same rows.
         DependentJoinKind::Single if returns_one_row_per_binding(&join.right) => {
+            JoinType::Left
+        }
+        // A scalar subquery that reads no outer column reaches the rule when
+        // `enable_physical_uncorrelated_scalar_subquery` is off, or when a
+        // rule removed its outer references but left them in
+        // `outer_ref_columns`. `ScalarSubqueryToJoin` makes either a left join
+        // on `true` whether or not it returns at most one row, and so does the
+        // rule: for a subquery that returns more rows, each row of the left
+        // input appears once per row, as the option's documentation warns.
+        DependentJoinKind::Single if free_outer_references(&join.right)?.is_empty() => {
             JoinType::Left
         }
         DependentJoinKind::Single => {
