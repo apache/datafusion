@@ -1084,6 +1084,47 @@ SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k OFFSET 1) 
 ----
 1
 
+# An aggregate without `GROUP BY` returns a row even for no input rows, so
+# `EXISTS` over it is TRUE for every row and `NOT EXISTS` is FALSE, and the
+# rule builds no join.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k) ORDER BY lo.id;
+----
+1
+2
+3
+4
+
+query TT
+EXPLAIN SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k);
+----
+logical_plan TableScan: lo projection=[id]
+
+query I
+SELECT lo.id FROM lo WHERE NOT EXISTS (SELECT max(li.v) FROM li WHERE li.k = lo.k) ORDER BY lo.id;
+----
+
+# Also in a projection, above a limit.
+query IB
+SELECT lo.id, EXISTS (SELECT sum(s.v) FROM (SELECT li.v FROM li WHERE li.k = lo.k LIMIT 1) AS s) AS e FROM lo ORDER BY lo.id;
+----
+1 true
+2 true
+3 true
+4 true
+
+# `HAVING` and `GROUP BY` can leave no row.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k HAVING count(*) > 1) ORDER BY lo.id;
+----
+1
+
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k GROUP BY li.v) ORDER BY lo.id;
+----
+1
+2
+
 # A limit above a sort keeps the first rows of each binding in the sort's
 # order. The projection between the limit and the sort drops `i.id`.
 query II

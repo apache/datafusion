@@ -14,8 +14,10 @@
 //!
 //! # The three steps of [`remove_dependent_join`]
 //!
-//! 1. Remove the limits that can't change whether the right input returns a
-//!    row, if that is all the kind asks ([`without_existence_limits`]).
+//! 1. If the kind asks only whether the right input returns a row
+//!    ([`reads_only_existence`]), remove the limits that can't change that
+//!    ([`without_existence_limits`]), and answer without a join if the right
+//!    input always returns a row ([`always_returns_a_row`]).
 //!    Choose the join type from the kind, and refuse what the rule can't
 //!    remove yet: a scalar subquery that [`returns_one_row_per_binding`]
 //!    can't show to return at most one row per binding, a subquery expression
@@ -125,7 +127,7 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{BinaryExpr, Case};
 use datafusion_expr::logical_plan::{
-    Distinct, EmptyRelation, FetchType, Projection, SkipType, SubqueryAlias,
+    Distinct, EmptyRelation, FetchType, Projection, SkipType, Sort, SubqueryAlias,
 };
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, split_conjunction};
@@ -170,6 +172,9 @@ pub(super) fn remove_dependent_join(
             join.guard.clone(),
         )?;
         return remove_dependent_join(&join, names, registry);
+    }
+    if reads_only_existence(join) && always_returns_a_row(&join.right) {
+        return without_join_for_existing_row(join).map(Removal::Removed);
     }
 
     let join_type = match &join.kind {
@@ -881,26 +886,73 @@ fn restore_schema(
         .build()
 }
 
-/// Returns the right input of `join` without the limits that can't change
-/// whether it returns a row, or `None` if it has no such limit or if `join`
-/// reads more of the right input than whether it returns a row.
-///
-/// A semi, anti or mark join without a condition, as for `EXISTS`, reads only
-/// whether the right input returns a row for each binding. A limit that skips
-/// no rows and fetches at least one returns a row exactly when its input does,
-/// so the rule removes it, as `PullUpCorrelatedExpr` does for `EXISTS`; a
-/// limit of no rows becomes an empty relation. That holds below operators
-/// whose output has rows depending only on whether their input has rows, and
-/// not, for example, below a filter, which a limit hands different rows.
-fn without_existence_limits(join: &DependentJoin) -> Result<Option<LogicalPlan>> {
-    let reads_only_existence = join.condition.is_none()
+/// Returns true if `join` reads only whether its right input returns a row
+/// for each binding: if it is a semi, anti or mark join without a condition,
+/// as for `EXISTS`.
+fn reads_only_existence(join: &DependentJoin) -> bool {
+    join.condition.is_none()
         && matches!(
             join.kind,
             DependentJoinKind::Semi
                 | DependentJoinKind::Anti
                 | DependentJoinKind::Mark { .. }
-        );
-    if !reads_only_existence {
+        )
+}
+
+/// Returns true if `plan` returns a row whatever its input returns: if it
+/// ends in an aggregate without `GROUP BY`, which returns one row even for no
+/// input rows, through operators whose output has rows exactly when their
+/// input has rows.
+fn always_returns_a_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        LogicalPlan::Sort(Sort { fetch: Some(0), .. }) => false,
+        LogicalPlan::Projection(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Distinct(Distinct::All(_)) => {
+            plan.inputs().into_iter().all(always_returns_a_row)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the plan that replaces `join`, which [`reads_only_existence`],
+/// when its right input [`always_returns_a_row`]: the left input for a semi
+/// join, no rows for an anti join, and the left input with a TRUE column for
+/// a mark join.
+fn without_join_for_existing_row(join: &DependentJoin) -> Result<LogicalPlan> {
+    let left = Arc::unwrap_or_clone(Arc::clone(&join.left));
+    match &join.kind {
+        DependentJoinKind::Semi => Ok(left),
+        DependentJoinKind::Anti => Ok(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::clone(join.left.schema()),
+        })),
+        DependentJoinKind::Mark { column, .. } => {
+            let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
+            LogicalPlanBuilder::from(left)
+                .project(left_columns.chain([lit(true).alias(column)]))?
+                .build()
+        }
+        kind => internal_err!("a {kind} join reads more than whether a row exists"),
+    }
+}
+
+/// Returns the right input of `join` without the limits that can't change
+/// whether it returns a row, or `None` if it has no such limit or if `join`
+/// doesn't [read only that](reads_only_existence).
+///
+/// A limit that skips no rows and fetches at least one returns a row exactly
+/// when its input does, so the rule removes it, as `PullUpCorrelatedExpr` does
+/// for `EXISTS`; a limit of no rows becomes an empty relation. That holds
+/// below operators whose output has rows depending only on whether their
+/// input has rows, and not, for example, below a filter, which a limit hands
+/// different rows.
+fn without_existence_limits(join: &DependentJoin) -> Result<Option<LogicalPlan>> {
+    if !reads_only_existence(join) {
         return Ok(None);
     }
     let right = remove_existence_limits(Arc::unwrap_or_clone(Arc::clone(&join.right)))?;
