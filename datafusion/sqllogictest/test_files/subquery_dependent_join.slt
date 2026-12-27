@@ -433,6 +433,43 @@ DROP TABLE go;
 statement ok
 DROP TABLE gi;
 
+# A scalar subquery without an aggregate returns at most one row per outer row
+# when its filter fixes every column of a unique key, or when it reads a
+# relation of one row. The analyzer accepts these subqueries for the same
+# reason. Expected rows from DuckDB.
+statement ok
+CREATE TABLE uo(a INT, b INT) AS VALUES (1, 10), (2, 99), (3, 30), (NULL, 40);
+
+statement ok
+CREATE TABLE uk(id INT PRIMARY KEY, v INT) AS VALUES (1, 10), (2, 20), (4, 40);
+
+query II
+SELECT uo.a, (SELECT uk.v FROM uk WHERE uk.id = uo.a) AS v FROM uo ORDER BY uo.a;
+----
+1 10
+2 20
+3 NULL
+NULL NULL
+
+query I
+SELECT uo.a FROM uo WHERE uo.b = (SELECT uk.v FROM uk WHERE uk.id = uo.a) ORDER BY uo.a;
+----
+1
+
+query II
+SELECT uo.a, (SELECT x FROM (SELECT 1 AS x) WHERE x = uo.a) AS v FROM uo ORDER BY uo.a;
+----
+1 1
+2 NULL
+3 NULL
+NULL NULL
+
+statement ok
+DROP TABLE uo;
+
+statement ok
+DROP TABLE uk;
+
 # DecorrelateDependentJoins pushes a dependent join through grouping sets by
 # putting the columns of D in every set. An empty grouping set returns a row on
 # empty input. Expected rows from DuckDB.

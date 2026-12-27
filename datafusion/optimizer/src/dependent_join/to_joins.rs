@@ -177,7 +177,7 @@ pub(super) fn remove_dependent_join(
         }
         DependentJoinKind::Single => {
             return Ok(Removal::Declined(format!(
-                "the scalar subquery `{}` doesn't end in an aggregate without GROUP BY or grouped by columns fixed by outer references, or in a limit of one row",
+                "the scalar subquery `{}` doesn't return at most one row per binding: it doesn't end in an aggregate without GROUP BY or grouped by columns fixed by outer references, or in a limit of one row, and its maximum number of rows isn't 1",
                 join.right.display()
             )));
         }
@@ -721,15 +721,24 @@ fn restore_schema(
         .build()
 }
 
-/// Returns true if `plan` ends in an aggregate or in a limit of at most one
-/// row, through operators that return at most as many rows as their input, so
-/// that it returns at most one row for each binding.
+/// Returns true if `plan` returns at most one row for each binding: if
+/// [`LogicalPlan::max_rows`] is at most 1, or if `plan` ends in an aggregate
+/// or in a limit of at most one row, through operators that return at most as
+/// many rows as their input.
+///
+/// `max_rows` covers a filter that fixes every column of a unique key, as in
+/// `WHERE t2.id = t1.id` with `t2.id` a primary key: it counts an outer
+/// reference as a fixed value. That is the check with which the analyzer
+/// accepts a scalar subquery that isn't aggregated.
 ///
 /// The aggregate has no `GROUP BY`, or groups only by columns that filters
 /// directly below it fix for each binding, as in
 /// `WHERE t2.a = t1.a GROUP BY t2.a`: for one binding, all its input rows then
 /// have the same group key.
 fn returns_one_row_per_binding(plan: &LogicalPlan) -> bool {
+    if plan.max_rows().is_some_and(|max_rows| max_rows <= 1) {
+        return true;
+    }
     match plan {
         LogicalPlan::Projection(Projection { input, .. })
         | LogicalPlan::Filter(Filter { input, .. })
