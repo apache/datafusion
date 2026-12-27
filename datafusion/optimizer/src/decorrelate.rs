@@ -1338,6 +1338,24 @@ pub(crate) fn build_join_filter<'a>(
         .transpose()
 }
 
+/// Returns true if every column `filter` reads is a column of `left` or `right`.
+///
+/// The rules use this to leave a subquery correlated rather than build a join
+/// whose filter reads a column neither input has. For example, a subquery nested
+/// in another subquery can read a column of a query further out than the one
+/// directly enclosing it: once [`build_join_filter`] strips the outer-reference
+/// markers, that column is not in scope at the join.
+pub(crate) fn join_filter_resolves(
+    filter: &Expr,
+    left: &DFSchema,
+    right: &DFSchema,
+) -> bool {
+    filter
+        .column_refs()
+        .iter()
+        .all(|col| left.has_column(col) || right.has_column(col))
+}
+
 fn remove_duplicated_filter(
     filters: Vec<Expr>,
     in_predicate: &Expr,

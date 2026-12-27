@@ -29,7 +29,7 @@ CREATE TABLE t3(t3_id INT PRIMARY KEY, t3_name TEXT, t3_int INT) AS VALUES
 # 11
 # 22
 # 44
-query error Schema error: No field named t1\.t1_id
+query error Physical plan does not support logical expression Exists
 SELECT t1.t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.t2_id = t1.t1_id AND EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id > t1.t1_id));
 
 # exists_depth_2_correlation_one_level_each
@@ -45,7 +45,7 @@ SELECT t1.t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.t2_id = t1.t1_id
 # 11
 # 22
 # 44
-query error Schema error: No field named t2\.t2_id
+query error Physical plan does not support logical expression Exists
 SELECT t1.t1_id FROM t1 JOIN t2 ON EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id = t1.t1_id AND t3.t3_id = t2.t2_id);
 
 # exists_in_scalar_subquery_correlated_to_both_levels
@@ -54,7 +54,7 @@ SELECT t1.t1_id FROM t1 JOIN t2 ON EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id = t1.
 # 22 1
 # 33 0
 # 44 1
-query error Schema error: No field named t1\.t1_id
+query error Physical plan does not support logical expression Exists
 SELECT t1.t1_id, (SELECT COUNT(*) FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id = t2.t2_id AND t3.t3_id = t1.t1_id)) AS c FROM t1;
 
 # outer_column_in_aggregate_argument
@@ -237,7 +237,7 @@ INSERT INTO employees VALUES (1,'a',1,10),(2,'b',1,20),(3,'c',1,30),(4,'d',2,40)
 # Fails today. Expected (DuckDB):
 # c
 # d
-query error Schema error: No field named e1\.dept_id
+query error Physical plan does not support logical expression ScalarSubquery
 SELECT e1.employee_name FROM employees e1 WHERE e1.salary >= (SELECT AVG(e2.salary) FROM employees e2 WHERE e2.dept_id = e1.dept_id AND e2.salary >= (SELECT AVG(e3.salary) FROM employees e3 WHERE e3.dept_id = e1.dept_id)) ORDER BY 1;
 
 statement ok
@@ -265,7 +265,7 @@ INSERT INTO t2 VALUES (1);
 # exists_grandparent_reference_at_deepest_level
 # Fails today. Expected (DuckDB):
 # 1
-query error Schema error: No field named t0\.g
+query error Physical plan does not support logical expression Exists
 SELECT g FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.c = t0.g)) ORDER BY g;
 
 statement ok
@@ -678,7 +678,7 @@ CREATE TABLE s (b INT) AS VALUES (1);
 # Fails today. Expected (DuckDB):
 # 1 1
 # 1 2
-query error Schema error: No field named x\.a
+query error Physical plan does not support logical expression Exists
 SELECT * FROM t AS x JOIN t AS y ON x.a = ANY (SELECT b FROM s) ORDER BY 1,2;
 
 statement ok
@@ -718,7 +718,7 @@ CREATE TABLE i(y INT) AS VALUES (1), (2), (3);
 # Fails today. Expected (DuckDB):
 # 1
 # 2
-query error Schema error: No field named __correlated_sq_\d+\.y
+query error Physical plan does not support logical expression InSubquery
 SELECT o.k FROM o WHERE o.b IN (SELECT i.y FROM i WHERE i.y = o.k) ORDER BY o.k;
 
 statement ok
@@ -769,7 +769,7 @@ CREATE TABLE l(id INT, v INT) AS VALUES (1, 10), (2, 20);
 # Fails today. Expected (DuckDB):
 # 1 10
 # 2 20
-query error Schema error: No field named l\.id
+query error Physical plan does not support logical expression OuterReferenceColumn
 SELECT o.k, s.v FROM o, LATERAL (SELECT l2.v FROM (SELECT * FROM l WHERE l.id = o.k) AS l2) AS s ORDER BY o.k;
 
 statement ok
@@ -1193,16 +1193,10 @@ CREATE TABLE u (b INT) AS VALUES (10), (20);
 # Fails today. Expected (DuckDB):
 # 1
 # 2
-query error
+query error Physical plan does not support logical expression Exists
 SELECT o.a FROM t o WHERE EXISTS (
     SELECT 1 FROM i JOIN u ON u.b > o.a * 5
 ) ORDER BY o.a;
-----
-DataFusion error: Optimizer rule 'simplify_expressions' failed
-caused by
-Schema error: No field named o.a. Did you mean 't.a'?
-Valid fields are t.a, __correlated_sq_2.b.
-
 
 statement ok
 DROP TABLE t;

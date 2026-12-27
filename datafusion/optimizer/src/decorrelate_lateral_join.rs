@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, check_alias_keeps_column_name,
+    join_filter_resolves,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -157,27 +158,10 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
 
     let correlation_filter = correlation_filter.map(strip_outer_reference);
 
-    // For LEFT lateral joins, verify that all column references in the
-    // correlation filter are resolvable within the join's left and right
-    // schemas. If the lateral subquery references columns from an outer scope,
-    // the extracted filter will contain unresolvable columns and we must skip
-    // decorrelation.
-    //
-    // INNER lateral joins do not need this check: later optimizer passes
-    // (filter pushdown, join reordering) can restructure the plan to resolve
-    // cross-scope references. LEFT joins cannot be freely reordered.
-    if original_join_type == JoinType::Left
-        && let Some(ref filter) = correlation_filter
+    if let Some(ref filter) = correlation_filter
+        && !join_filter_resolves(filter, join.left.schema(), right_plan.schema())
     {
-        let left_schema = join.left.schema();
-        let right_schema = right_plan.schema();
-        let has_outer_scope_refs = filter
-            .column_refs()
-            .iter()
-            .any(|col| !left_schema.has_column(col) && !right_schema.has_column(col));
-        if has_outer_scope_refs {
-            return Ok(Transformed::no(LogicalPlan::Join(join)));
-        }
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
     // Use a left join when the user wrote LEFT LATERAL or when a scalar

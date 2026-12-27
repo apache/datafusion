@@ -630,6 +630,21 @@ ORDER BY t1.id, sub.t2_id, sub.t3_id;
 2 30 300
 3 NULL NULL
 
+# Nested lateral whose inner level reads a column of t1, two levels up.
+# Decorrelating the inner level would build a join filter that reads t1.id,
+# which is not an input of that join, so both levels stay correlated.
+# Expected result once supported: (1, 20, 200) and (2, 30, 300).
+statement error OuterReferenceColumn
+SELECT t1.id, sub.t2_id, sub.t3_id
+FROM t1, LATERAL (
+    SELECT t2_sub.id AS t2_id, t3_sub.id AS t3_id
+    FROM t2 AS t2_sub, LATERAL (
+        SELECT t3.id FROM t3 WHERE t3.t2_id = t2_sub.id AND t3.id >= t1.id * 150
+    ) AS t3_sub
+    WHERE t2_sub.t1_id = t1.id
+) AS sub
+ORDER BY t1.id, sub.t2_id, sub.t3_id;
+
 ###########################################################
 # Section 5: Semantically invalid queries (permanent errors)
 ###########################################################

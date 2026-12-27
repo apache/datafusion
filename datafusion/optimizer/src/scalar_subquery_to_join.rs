@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    join_filter_resolves,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -390,6 +391,15 @@ fn build_join(
     let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)
         .alias(subquery_alias.to_string())?
         .build()?;
+    if let Some(join_filter) = &join_filter_opt
+        && !join_filter_resolves(
+            join_filter,
+            outer_input.schema(),
+            aliased_subquery.schema(),
+        )
+    {
+        return Ok(None);
+    }
 
     // When pull-up did not extract any usable join keys (a correlated subquery
     // whose predicate references only outer columns), fall back to `ON true`:

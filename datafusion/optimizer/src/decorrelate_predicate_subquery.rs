@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    join_filter_resolves,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -959,6 +960,11 @@ fn build_join(
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
         .alias(alias.to_string())?
         .build()?;
+    if let Some(join_filter) = &join_filter_opt
+        && !join_filter_resolves(join_filter, left.schema(), sub_query_alias.schema())
+    {
+        return Ok(None);
+    }
 
     if let Some(expr_map) = count_bug_compensation
         && !expr_map.is_empty()
