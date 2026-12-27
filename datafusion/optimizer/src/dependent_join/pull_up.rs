@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
-use datafusion_expr::logical_plan::Join;
+use datafusion_expr::logical_plan::{AsOfJoin, Join};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{
     Expr, Filter, LogicalPlan, MaterializedCte, MaterializedCtePlan, Operator,
@@ -33,18 +33,20 @@ pub(super) struct PulledUp {
 ///
 /// Returns `None` if a binding is read anywhere else: by an operator other
 /// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest`, an inner
-/// join or the continuation of a materialized CTE, by a projection, or below
-/// such an operator. Bindings read in subqueries of `plan` are not considered: the
+/// join, the left input of an ASOF join or the continuation of a materialized
+/// CTE, by a projection, or below such an operator. Bindings read in subqueries of `plan` are not considered: the
 /// caller declines a dependent join whose right input has such a subquery.
 ///
 /// The path from each removed conjunct to the top of `plan` passes only
-/// through filters, projections, aliases, unnests, inner joins and
-/// continuations of materialized CTEs. Filters, projections and aliases
-/// evaluate each row on its own, an unnest turns each row into rows of its
-/// own, an inner join returns the same rows when a conjunct of its condition
-/// or of a filter of its input is evaluated above it instead, and a
-/// materialized CTE returns the rows of its continuation. So a join with the
-/// removed conjuncts as condition matches the same rows as the dependent join.
+/// through filters, projections, aliases, unnests, inner joins, left inputs of
+/// ASOF joins and continuations of materialized CTEs. Filters, projections and
+/// aliases evaluate each row on its own, an unnest turns each row into rows of
+/// its own, an inner join returns the same rows when a conjunct of its
+/// condition or of a filter of its input is evaluated above it instead, an
+/// ASOF join keeps each row of its left input once and matches it on its own,
+/// and a materialized CTE returns the rows of its continuation. So a join with
+/// the removed conjuncts as condition matches the same rows as the dependent
+/// join.
 pub(super) fn pull_up(
     plan: LogicalPlan,
     bindings: &[Column],
@@ -68,6 +70,7 @@ pub(super) fn pull_up(
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
             pull_up_from_materialized_cte(cte, bindings)
         }
+        LogicalPlan::AsOfJoin(join) => pull_up_through_asof_join(join, bindings),
         LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner && !join.null_aware =>
         {
@@ -341,6 +344,53 @@ fn pull_up_through_inner_join(
         join_constraint,
         null_equality,
         false,
+    )?);
+    Ok(Some(PulledUp { plan, predicates }))
+}
+
+/// Pulls the predicates up out of the left input of an ASOF join, which keeps
+/// each row of its left input once and matches it with at most one row of
+/// its right input, on its own. The predicates read only columns of the left
+/// input, so they give the same rows above the join. A binding read by the
+/// right input or by the condition stops the pull-up.
+fn pull_up_through_asof_join(
+    join: AsOfJoin,
+    bindings: &[Column],
+) -> Result<Option<PulledUp>> {
+    if reads_binding(&join.right, bindings)? {
+        return Ok(None);
+    }
+    let condition = join
+        .on
+        .iter()
+        .flat_map(|(left_key, right_key)| [left_key, right_key])
+        .chain([&join.match_condition.left, &join.match_condition.right]);
+    for expr in condition {
+        if contains_binding(expr, bindings)? {
+            return Ok(None);
+        }
+    }
+    let AsOfJoin {
+        left,
+        right,
+        on,
+        match_condition,
+        join_constraint,
+        schema: _,
+    } = join;
+    let Some(PulledUp {
+        plan: left,
+        predicates,
+    }) = pull_up(Arc::unwrap_or_clone(left), bindings)?
+    else {
+        return Ok(None);
+    };
+    let plan = LogicalPlan::AsOfJoin(AsOfJoin::try_new(
+        Arc::new(left),
+        right,
+        on,
+        *match_condition,
+        join_constraint,
     )?);
     Ok(Some(PulledUp { plan, predicates }))
 }

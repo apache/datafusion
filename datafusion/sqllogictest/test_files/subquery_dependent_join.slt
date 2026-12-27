@@ -1485,6 +1485,24 @@ SELECT aso.k FROM aso WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE a
 4
 NULL
 
+# The rule pulls the filter that reads the binding up out of the left input,
+# so the plan has no domain.
+query TT
+EXPLAIN SELECT aso.k FROM aso WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE r.val > 1);
+----
+logical_plan
+01)LeftSemi Join: aso.k = __dj_right_1.id
+02)--TableScan: aso projection=[k]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: l.id
+05)------Filter: r.val > Int32(1)
+06)--------Projection: l.id, r.val
+07)----------AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.g = r.g]
+08)------------SubqueryAlias: l
+09)--------------TableScan: asl projection=[id, g, ts]
+10)------------SubqueryAlias: r
+11)--------------TableScan: asr projection=[g, ts, val]
+
 # An aggregate over an ASOF join. Row 3 has a left row without a match, which
 # `count(*)` counts and `count(r.val)` doesn't; row 4 has no left row.
 query II
