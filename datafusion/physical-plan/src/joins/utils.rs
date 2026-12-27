@@ -61,7 +61,7 @@ use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::stats::Precision;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
-    DataFusionError, JoinSide, JoinType, NullEquality, Result, SharedResult,
+    DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, SharedResult,
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::Operator;
@@ -392,6 +392,95 @@ struct PartialJoinStatistics {
     pub column_statistics: Vec<ColumnStatistics>,
 }
 
+/// Statistics of the cartesian product of the two inputs: every left row with every right
+/// row, left columns first.
+pub(crate) fn stats_cartesian_product(
+    left_stats: Statistics,
+    right_stats: Statistics,
+) -> Statistics {
+    let left_row_count = left_stats.num_rows;
+    let right_row_count = right_stats.num_rows;
+
+    // Calculate global stats
+    let num_rows = left_row_count.multiply(&right_row_count);
+
+    // Each output row includes every left and right column, so the left side is
+    // repeated once per right row and the right side once per left row.
+    let left_byte_size = left_stats.total_byte_size.multiply(&right_row_count);
+    let right_byte_size = right_stats.total_byte_size.multiply(&left_row_count);
+    let total_byte_size = left_byte_size.add(&right_byte_size);
+
+    let left_col_stats = left_stats.column_statistics;
+    let right_col_stats = right_stats.column_statistics;
+
+    // An empty other side drops every row, so exact values stay exact only if the
+    // other side is known to have rows. Null counts don't need this: multiplying
+    // by the other side's row count already gives an exact 0 for an empty side.
+    let relax_exactness = |s: ColumnStatistics, other_row_count: Precision<usize>| {
+        if matches!(other_row_count, Precision::Exact(rows) if rows > 0) {
+            s
+        } else {
+            s.to_inexact()
+        }
+    };
+
+    // The null counts and sums must be multiplied by the row counts of the other side
+    // (if defined). Min, max and distinct_count keep their values.
+    let cross_join_stats = left_col_stats
+        .into_iter()
+        .map(|s| {
+            let null_count = s.null_count.multiply(&right_row_count);
+            let s = relax_exactness(s, right_row_count);
+            let widened_sum = s.sum_value.cast_to_sum_type();
+            ColumnStatistics {
+                null_count,
+                distinct_count: s.distinct_count,
+                min_value: s.min_value,
+                max_value: s.max_value,
+                sum_value: widened_sum
+                    .get_value()
+                    // Cast the row count into the same type as any existing sum value
+                    .and_then(|v| {
+                        Precision::<ScalarValue>::from(right_row_count)
+                            .cast_to(&v.data_type())
+                            .ok()
+                    })
+                    .map(|row_count| widened_sum.multiply(&row_count))
+                    .unwrap_or(Precision::Absent),
+                byte_size: Precision::Absent,
+            }
+        })
+        .chain(right_col_stats.into_iter().map(|s| {
+            let null_count = s.null_count.multiply(&left_row_count);
+            let s = relax_exactness(s, left_row_count);
+            let widened_sum = s.sum_value.cast_to_sum_type();
+            ColumnStatistics {
+                null_count,
+                distinct_count: s.distinct_count,
+                min_value: s.min_value,
+                max_value: s.max_value,
+                sum_value: widened_sum
+                    .get_value()
+                    // Cast the row count into the same type as any existing sum value
+                    .and_then(|v| {
+                        Precision::<ScalarValue>::from(left_row_count)
+                            .cast_to(&v.data_type())
+                            .ok()
+                    })
+                    .map(|row_count| widened_sum.multiply(&row_count))
+                    .unwrap_or(Precision::Absent),
+                byte_size: Precision::Absent,
+            }
+        }))
+        .collect();
+
+    Statistics {
+        num_rows,
+        total_byte_size,
+        column_statistics: cross_join_stats,
+    }
+}
+
 /// Estimates the output statistics for a join operation based on input statistics.
 ///
 /// # Statistics Propagation
@@ -435,6 +524,10 @@ pub(crate) fn estimate_join_statistics(
     schema: &Schema,
     filter: Option<&JoinFilter>,
 ) -> Result<Statistics> {
+    // Without keys or a filter, an inner join pairs every left row with every right row.
+    if on.is_empty() && filter.is_none() && *join_type == JoinType::Inner {
+        return Ok(stats_cartesian_product(left_stats, right_stats));
+    }
     let filter_selectivity = if *join_type == JoinType::Inner {
         filter
             .map(|filter| {
@@ -678,14 +771,14 @@ fn estimate_join_cardinality(
                     )
                 })
                 .unzip();
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut left_column_statistics,
                 &left_side,
                 &left_keys,
                 null_equality,
                 null_matches,
             );
-            estimate_join_null_counts(
+            estimate_join_side_column_statistics(
                 &mut right_column_statistics,
                 &right_side,
                 &right_keys,
@@ -698,10 +791,10 @@ fn estimate_join_cardinality(
                     .saturating_add(unmatched_left)
                     .saturating_add(unmatched_right),
                 total_byte_size: Precision::Absent,
-                // Apart from the null counts estimated above, we just combine
-                // the existing statistics, which might yield subpar results
-                // (although it is true, esp regarding min/max). For a better
-                // estimation, we need filter selectivity analysis first.
+                // Apart from the null counts estimated above, these are the
+                // input values marked inexact, which might yield subpar results.
+                // For a better estimation, we need filter selectivity analysis
+                // first.
                 column_statistics: left_column_statistics
                     .into_iter()
                     .chain(right_column_statistics)
@@ -965,14 +1058,19 @@ struct JoinSideRows {
     preserved: bool,
 }
 
-/// Estimates the null counts of one side's columns in the output of a join
-/// that keeps both sides' columns. A join repeats and drops rows, so a null
-/// count scales with the rows that carry the column, and padding adds NULLs.
+/// Estimates the statistics of one side's columns in the output of a join that
+/// keeps both sides' columns.
+///
+/// The distinct count, min, max, sum and byte size keep their input values but
+/// become inexact, because the join can drop or repeat rows.
+///
+/// The null count scales with the rows that carry the column, and padding adds
+/// NULLs. It stays exact only when it is known to be zero.
 /// NULL keys never match under `NullEqualsNothing`, so only the unmatched rows
 /// of a preserved side keep them, each once. The same holds for null-safe keys
 /// whose opposite key has exactly zero NULLs. Each `keys` entry contains the
 /// column index and the opposite key's input null count.
-fn estimate_join_null_counts(
+fn estimate_join_side_column_statistics(
     column_statistics: &mut [ColumnStatistics],
     side: &JoinSideRows,
     keys: &[(usize, Precision<usize>)],
@@ -1010,9 +1108,19 @@ fn estimate_join_null_counts(
         };
         // Padding is an estimate. An unknown contribution from matched rows
         // stays unknown rather than being treated as zero.
-        column_stats.null_count = match side.padded {
+        let null_count = match side.padded {
             Some(padded) => own_nulls.add(&Precision::Inexact(padded)),
             None => own_nulls,
+        };
+        // The join can drop or repeat input rows, and `AggregateStatistics`
+        // answers `COUNT(DISTINCT)` and `SUM` from exact values without looking
+        // at the row count. A preserved side keeps its distinct count, but it
+        // must not be exact either: `Statistics::with_fetch` returns its input
+        // unchanged when the estimated rows fit the limit, so an exact count
+        // would survive a `LIMIT` that drops rows.
+        *column_stats = ColumnStatistics {
+            null_count,
+            ..std::mem::take(column_stats).to_inexact()
         };
     }
 }
@@ -3634,6 +3742,24 @@ mod tests {
             Some(&filter),
         )?;
         assert_eq!(with_filter.num_rows, Inexact(49));
+        Ok(())
+    }
+
+    #[test]
+    fn test_inner_join_without_keys_or_filter_is_a_cartesian_product() -> Result<()> {
+        let (left_stats, right_stats, _, join_schema, _, _) = residual_join_test_inputs();
+        let expected = left_stats.num_rows.multiply(&right_stats.num_rows);
+        let stats = estimate_join_statistics(
+            left_stats,
+            right_stats,
+            &vec![],
+            NullEquality::NullEqualsNothing,
+            &JoinType::Inner,
+            &join_schema,
+            None,
+        )?;
+        assert!(expected.is_exact().unwrap_or(false));
+        assert_eq!(stats.num_rows, expected);
         Ok(())
     }
 

@@ -29,8 +29,8 @@ use crate::physical_plan::explain::ExplainExec;
 use crate::physical_plan::filter::FilterExecBuilder;
 use crate::physical_plan::joins::utils as join_utils;
 use crate::physical_plan::joins::{
-    AsOfJoinExec, AsOfMatchExpr, CrossJoinExec, HashJoinExecBuilder, NestedLoopJoinExec,
-    PartitionMode, SortMergeJoinExec,
+    AsOfJoinExec, AsOfMatchExpr, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+    SortMergeJoinExec,
 };
 use crate::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use crate::physical_plan::materialized_cte::{
@@ -1699,10 +1699,9 @@ impl DefaultPhysicalPlanner {
 
                 // TODO: Allow PWMJ to deal with residual equijoin conditions
                 let join: Arc<dyn ExecutionPlan> = if join_on.is_empty() {
-                    if join_filter.is_none() && *join_type == JoinType::Inner {
-                        // cross join if there is no join conditions and no join filter set
-                        Arc::new(CrossJoinExec::new(physical_left, physical_right))
-                    } else if num_range_filters == 1
+                    // A cross join (no condition at all) is an inner nested loop join
+                    // without a filter.
+                    if num_range_filters == 1
                         && total_filters == 1
                         && session
                             .config_options()
