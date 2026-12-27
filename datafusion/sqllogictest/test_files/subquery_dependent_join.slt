@@ -1338,6 +1338,23 @@ SELECT uno.k FROM uno WHERE NOT EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u
 3
 NULL
 
+# The rule pulls the filter that reads the binding up through the unnest, so
+# the plan has no domain.
+query TT
+EXPLAIN SELECT uno.k FROM uno WHERE EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM uni WHERE uni.id = uno.k) AS t) AS x WHERE x.u > 4);
+----
+logical_plan
+01)LeftSemi Join: uno.k = __dj_right_1.id
+02)--TableScan: uno projection=[k]
+03)--SubqueryAlias: __dj_right_1
+04)----SubqueryAlias: x
+05)------Projection: t.id
+06)--------Filter: __unnest_placeholder(t.arr,depth=1) > Int32(4)
+07)----------Unnest: lists[__unnest_placeholder(t.arr)|depth=1] structs[]
+08)------------Projection: t.arr AS __unnest_placeholder(t.arr), t.id
+09)--------------SubqueryAlias: t
+10)----------------TableScan: uni projection=[id, arr]
+
 # An aggregate over an unnest: an outer row whose arrays are empty, or that
 # has none, counts 0.
 query II

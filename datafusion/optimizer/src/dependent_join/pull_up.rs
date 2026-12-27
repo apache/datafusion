@@ -13,7 +13,7 @@ use datafusion_common::{Column, DFSchema, JoinType, NullEquality, Result};
 use datafusion_expr::logical_plan::Join;
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{
-    Expr, Filter, LogicalPlan, Operator, Projection, SubqueryAlias, binary_expr,
+    Expr, Filter, LogicalPlan, Operator, Projection, SubqueryAlias, Unnest, binary_expr,
 };
 
 /// The right input of a dependent join without the predicates that read
@@ -31,13 +31,14 @@ pub(super) struct PulledUp {
 /// from the conditions of its inner joins.
 ///
 /// Returns `None` if a binding is read anywhere else: by an operator other
-/// than a `Filter`, a `Projection`, a `SubqueryAlias` or an inner join, by a
-/// projection, or below such an operator. Bindings read in subqueries of `plan` are not considered: the
+/// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest` or an inner
+/// join, by a projection, or below such an operator. Bindings read in subqueries of `plan` are not considered: the
 /// caller declines a dependent join whose right input has such a subquery.
 ///
 /// The path from each removed conjunct to the top of `plan` passes only
-/// through filters, projections, aliases and inner joins. Filters, projections
-/// and aliases evaluate each row on its own, and an inner join returns the same rows when a
+/// through filters, projections, aliases, unnests and inner joins. Filters,
+/// projections and aliases evaluate each row on its own, an unnest turns each
+/// row into rows of its own, and an inner join returns the same rows when a
 /// conjunct of its condition or of a filter of its input is evaluated above it
 /// instead. So a join with the removed conjuncts as condition matches the same
 /// rows as the dependent join.
@@ -60,6 +61,7 @@ pub(super) fn pull_up(
         LogicalPlan::SubqueryAlias(alias) => {
             pull_up_through_subquery_alias(alias, bindings)
         }
+        LogicalPlan::Unnest(unnest) => pull_up_through_unnest(unnest, bindings),
         LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner && !join.null_aware =>
         {
@@ -199,6 +201,42 @@ fn pull_up_through_subquery_alias(
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(PulledUp {
         plan: LogicalPlan::SubqueryAlias(aliased),
+        predicates,
+    }))
+}
+
+/// Pulls the predicates up through an unnest, which turns each input row into
+/// rows of its own, unless a predicate reads a column that the unnest
+/// replaces with its elements: such a predicate means something else above
+/// the unnest. The unnest passes every other column of its input through
+/// under the same name.
+fn pull_up_through_unnest(
+    unnest: Unnest,
+    bindings: &[Column],
+) -> Result<Option<PulledUp>> {
+    let Unnest {
+        input,
+        exec_columns,
+        options,
+        ..
+    } = unnest;
+    let Some(PulledUp {
+        plan: input,
+        predicates,
+    }) = pull_up(Arc::unwrap_or_clone(input), bindings)?
+    else {
+        return Ok(None);
+    };
+    let reads_unnested_column = predicates
+        .iter()
+        .flat_map(|predicate| predicate.column_refs())
+        .any(|column| exec_columns.contains(column));
+    if reads_unnested_column {
+        return Ok(None);
+    }
+    let unnest = Unnest::try_new(Arc::new(input), exec_columns, options)?;
+    Ok(Some(PulledUp {
+        plan: LogicalPlan::Unnest(unnest),
         predicates,
     }))
 }
