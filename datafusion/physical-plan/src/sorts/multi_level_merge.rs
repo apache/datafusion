@@ -11,11 +11,14 @@ use std::fmt::{Debug, Formatter};
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Result, internal_err, resources_err};
-use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation, MergeMemoryPool};
+use datafusion_execution::memory_pool::{
+    MemoryLimit, MemoryPool, MemoryReservation, MergeMemoryPool,
+};
 
 use crate::sorts::builder::try_grow_reservation_to_at_least;
 use crate::sorts::sort::get_reserved_bytes_for_record_batch_size;
@@ -28,22 +31,46 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::TryStreamExt;
 use futures::{Stream, StreamExt};
 
-/// Leave memory for others sharing the execution pool when a merge seats
-/// more than the minimum two runs.
+/// Leave memory for others sharing the execution pool by limiting extra
+/// read buffers and runs beyond the minimum.
 #[derive(Debug, Clone)]
 pub(crate) struct FanInHeadroom {
     /// The execution pool: the parent of the merge pool when there is one.
     pub(crate) pool: Arc<dyn MemoryPool>,
-    /// Other partitions share `pool`, even if they hold nothing right now.
-    pub(crate) siblings: bool,
+    /// Active partitions of the owning sort sharing `pool`, this one included.
+    pub(crate) active_partitions: Arc<AtomicUsize>,
 }
 
 impl FanInHeadroom {
-    /// Whether another consumer may need the pool: sibling partitions exist,
-    /// or the pool holds more than the `owned` bytes this merge holds in it.
-    fn is_contended(&self, owned: usize) -> bool {
-        self.siblings || self.pool.reserved() > owned
+    fn active_partitions(&self) -> usize {
+        self.active_partitions.load(Ordering::Acquire)
     }
+
+    /// Whether another consumer may need the pool: another active sibling
+    /// partition exists, or the pool holds more than the `owned` bytes this
+    /// merge holds in it.
+    fn is_contended(&self, owned: usize) -> bool {
+        self.active_partitions() > 1 || self.pool.reserved() > owned
+    }
+
+    fn per_partition_cap(&self, owned: usize) -> Option<usize> {
+        let active = self.active_partitions();
+        if active <= 1 {
+            return None;
+        }
+        let MemoryLimit::Finite(limit) = self.pool.memory_limit() else {
+            return None;
+        };
+        Some((limit / active).max(owned))
+    }
+}
+
+/// Fixed for one merge pass, including retries with fewer read buffers.
+struct SpillMergeBudget {
+    initial_reservation: usize,
+    owned: usize,
+    fan_in_contended: bool,
+    per_partition_cap: Option<usize>,
 }
 
 /// Merges a stream of sorted cursors and record batches into a single sorted stream
@@ -240,9 +267,9 @@ impl MultiLevelMergeBuilder {
         self
     }
 
-    /// Leave headroom when seating runs beyond the minimum two while the pool
-    /// is shared. The minimum merge is admitted against the pool alone, as
-    /// without headroom.
+    /// Limit extra read buffers and runs beyond the minimum while the pool is
+    /// shared. The minimum merge with one read buffer per run needs only the
+    /// pool's approval.
     pub(super) fn with_fan_in_headroom(
         mut self,
         headroom: Option<FanInHeadroom>,
@@ -435,9 +462,8 @@ impl MultiLevelMergeBuilder {
                         (sorted_spill_files, buffer_size)
                     }
                     // Not enough memory to seat 2 streams. Re-spill the blocking file
-                    // smaller and retry. `get_sorted_spill_files_to_merge` already freed
-                    // the reservation and `self.sorted_streams` is untouched, so the
-                    // retry starts clean.
+                    // smaller and retry. The local reservation drops here and
+                    // `self.sorted_streams` is untouched.
                     SpillFilesToMerge::SplitThenRetry(index) => {
                         return Ok(MergeStep::SplitThenRetry(index));
                     }
@@ -594,10 +620,7 @@ impl MultiLevelMergeBuilder {
         builder.build()
     }
 
-    /// Return the sorted spill files to use for the next phase, and the buffer size
-    /// This will try to get as many spill files as possible to merge, and if we don't have enough streams
-    /// it will try to reduce the buffer size until we have enough streams to merge
-    /// otherwise it will return an error
+    /// Select runs and a read buffer length for one merge pass.
     fn get_sorted_spill_files_to_merge(
         &mut self,
         buffer_len: usize,
@@ -606,150 +629,143 @@ impl MultiLevelMergeBuilder {
         allow_minimum_without_headroom: bool,
     ) -> Result<SpillFilesToMerge> {
         assert_ne!(buffer_len, 0, "Buffer length must be greater than 0");
-        let mut number_of_spills_to_read_for_current_phase = 0;
+        // A retry can reuse buffers already granted to this pass. Counting
+        // them as retained workspace would understate the headroom it needs.
+        let initial_reservation = reservation.size();
+        let owned = self
+            .merge_pool
+            .as_ref()
+            .map_or(initial_reservation, |pool| pool.reserved());
+        let headroom = self
+            .fan_in_headroom
+            .as_ref()
+            .filter(|headroom| headroom.is_contended(owned));
+        let budget = SpillMergeBudget {
+            initial_reservation,
+            owned,
+            fan_in_contended: headroom.is_some(),
+            per_partition_cap: headroom.and_then(|h| h.per_partition_cap(owned)),
+        };
+        self.select_spill_files(
+            buffer_len,
+            minimum_number_of_required_streams,
+            reservation,
+            allow_minimum_without_headroom,
+            &budget,
+        )
+    }
+
+    fn select_spill_files(
+        &mut self,
+        buffer_len: usize,
+        minimum_spills: usize,
+        reservation: &mut MemoryReservation,
+        allow_minimum_without_headroom: bool,
+        budget: &SpillMergeBudget,
+    ) -> Result<SpillFilesToMerge> {
+        let mut admitted = 0;
         let configured_fan_in = self
             .spill_manager
             .env()
             .disk_manager
             .max_spill_merge_fan_in();
         let max_spill_files = effective_spill_merge_fan_in(configured_fan_in);
-        // Track total memory needed for spill file buffers. When the
-        // reservation has pre-reserved bytes (from sort_spill_reservation_bytes),
-        // those bytes cover the first N spill files without additional pool
-        // allocation, preventing starvation under memory pressure.
-        let mut total_needed: usize = 0;
-        let mut accepted_memory: usize = 0;
-        // What this merge already holds from the pool: its retained workspace
-        // when it has one. Seating runs within it takes nothing from others.
-        let owned = self
-            .merge_pool
-            .as_ref()
-            .map_or_else(|| reservation.size(), |pool| pool.reserved());
-        // Headroom is for others sharing the pool. With no sibling partitions
-        // and nobody else holding memory in it, seat every run that fits, as
-        // without headroom, rather than rewrite runs in an extra merge pass
-        // for no one.
-        let fan_in_contended = self
-            .fan_in_headroom
-            .as_ref()
-            .is_some_and(|headroom| headroom.is_contended(owned));
+        let mut accepted_memory = 0;
+        let mut retry = false;
 
         for (spill, _) in &self.sorted_spill_files {
-            if number_of_spills_to_read_for_current_phase >= max_spill_files
-                || (allow_minimum_without_headroom
-                    && number_of_spills_to_read_for_current_phase
-                        >= minimum_number_of_required_streams)
+            let minimum_met = admitted >= minimum_spills;
+            if admitted >= max_spill_files
+                || (allow_minimum_without_headroom && minimum_met)
             {
                 break;
             }
 
             let per_spill = get_reserved_bytes_for_record_batch_size(
                 spill.max_record_batch_memory,
-                // Size will be the same as the sliced size, bc it is a spilled batch.
                 spill.max_record_batch_memory,
             ) * buffer_len;
-            total_needed += per_spill;
+            let total_needed = accepted_memory + per_spill;
+
+            // Drop extra read buffers before rewriting runs in an extra pass.
+            // With one read buffer per run, allow the minimum merge to exceed
+            // the share for progress, but still require the pool to admit it.
+            let over_cap = budget
+                .per_partition_cap
+                .is_some_and(|cap| total_needed > cap);
+            if over_cap && (buffer_len > 1 || minimum_met) {
+                retry = buffer_len > 1;
+                break;
+            }
 
             // If a run cannot shrink, allow only the minimum merge without
-            // replay headroom. Disable read-ahead and still ask the pool for
-            // every byte used by the merge.
-            let skip_headroom = allow_minimum_without_headroom
-                && buffer_len == 1
-                && number_of_spills_to_read_for_current_phase
-                    < minimum_number_of_required_streams;
+            // replay headroom. Use one read buffer per run and still ask the
+            // pool for every byte used by the merge.
+            let skip_headroom =
+                allow_minimum_without_headroom && buffer_len == 1 && !minimum_met;
             let check_headroom = self.reserve_replay_headroom && !skip_headroom;
-            let check_fan_in_headroom = !check_headroom
-                && fan_in_contended
-                && number_of_spills_to_read_for_current_phase
-                    >= minimum_number_of_required_streams;
-            let admission = if check_fan_in_headroom {
-                // Ask the pool for what this merge takes beyond its own
-                // workspace, plus as much again, then return the spare bytes.
-                match total_needed.checked_add(total_needed.saturating_sub(owned)) {
-                    Some(with_headroom) => {
-                        try_grow_reservation_to_at_least(reservation, with_headroom)
-                    }
-                    None => resources_err!("Spill merge headroom exceeds usize::MAX"),
-                }
-            } else if check_headroom {
-                // Ask the pool for merge buffers plus equal replay space, then
-                // return the spare bytes before exposing the merge stream.
-                match total_needed.checked_mul(2) {
-                    Some(with_headroom) => {
-                        try_grow_reservation_to_at_least(reservation, with_headroom)
-                    }
-                    None => resources_err!("Spill merge headroom exceeds usize::MAX"),
-                }
+            let needed = if check_headroom {
+                total_needed.checked_mul(2)
+            } else if budget.fan_in_contended && minimum_met {
+                total_needed.checked_add(total_needed.saturating_sub(budget.owned))
             } else {
-                try_grow_reservation_to_at_least(reservation, total_needed)
+                Some(total_needed)
+            };
+            let admission = match needed {
+                Some(bytes) => try_grow_reservation_to_at_least(reservation, bytes),
+                None => resources_err!("Spill merge headroom exceeds usize::MAX"),
             };
             match admission {
-                Ok(_) => {
-                    number_of_spills_to_read_for_current_phase += 1;
+                Ok(()) => {
+                    admitted += 1;
                     accepted_memory = total_needed;
                 }
-                // If we can't grow the reservation, we need to stop
+                Err(_) if minimum_met => break,
+                Err(_) if buffer_len > 1 => {
+                    retry = true;
+                    break;
+                }
                 Err(err) => {
-                    // We must have at least 2 streams to merge, so if we don't have enough memory
-                    // fail
-                    if minimum_number_of_required_streams
-                        > number_of_spills_to_read_for_current_phase
-                    {
-                        // Free the memory we reserved for this merge as we either try again or fail
-                        reservation.free();
-                        if buffer_len > 1 {
-                            // Try again with smaller buffer size, it will be slower but at least we can merge
-                            return self.get_sorted_spill_files_to_merge(
-                                buffer_len - 1,
-                                minimum_number_of_required_streams,
-                                reservation,
-                                allow_minimum_without_headroom,
-                            );
+                    if admitted == 0 {
+                        if check_headroom {
+                            // Replay has not started, so splitting may use the
+                            // full pool to leave room for replay afterward.
+                            return Ok(SpillFilesToMerge::SplitThenRetry(0));
                         }
-
-                        // buffer_len == 1 and we still can't seat the minimum of 2 streams.
-                        if number_of_spills_to_read_for_current_phase == 0 {
-                            if check_headroom {
-                                // Replay has not started, so splitting may use the
-                                // full pool to leave room for replay afterward.
-                                return Ok(SpillFilesToMerge::SplitThenRetry(0));
-                            }
-                            // We couldn't even reserve a single stream - one record batch
-                            // is larger than the whole merge budget. That's the lone-batch
-                            // case, not the 2-stream merge skew we rescue here - surface it.
-                            return Err(err);
-                        }
-
-                        // We seated one stream (index 0) but not the second (index 1, the
-                        // batch that just failed to reserve). Those are by definition the
-                        // only two streams we are trying to merge, so re-spill the larger
-                        // of them with a smaller batch size and retry, the smaller max
-                        // batch lowers the per-stream reservation enough to seat both.
-                        let split_index = usize::from(
-                            self.sorted_spill_files[1].0.max_record_batch_memory
-                                > self.sorted_spill_files[0].0.max_record_batch_memory,
-                        );
-                        return Ok(SpillFilesToMerge::SplitThenRetry(split_index));
+                        return Err(err);
                     }
 
-                    // We reached the maximum amount of memory we can use
-                    // for this merge
-                    break;
+                    // Only one run fits. Split the larger of the first two.
+                    let split_index = usize::from(
+                        self.sorted_spill_files[1].0.max_record_batch_memory
+                            > self.sorted_spill_files[0].0.max_record_batch_memory,
+                    );
+                    return Ok(SpillFilesToMerge::SplitThenRetry(split_index));
                 }
             }
         }
 
-        if self.reserve_replay_headroom || fan_in_contended {
-            // `total_needed` may include a rejected candidate. Keep only the
-            // buffers that were admitted, releasing temporary replay headroom.
-            reservation.shrink(reservation.size() - accepted_memory);
+        // Keep the grant across retries so another consumer cannot take it
+        // between attempts. An in-memory-only merge inherits its workspace.
+        let keep = if retry || admitted == 0 {
+            accepted_memory.max(budget.initial_reservation)
+        } else {
+            accepted_memory
+        };
+        if reservation.size() > keep {
+            reservation.shrink(reservation.size() - keep);
+        }
+        if retry {
+            return self.select_spill_files(
+                buffer_len - 1,
+                minimum_spills,
+                reservation,
+                allow_minimum_without_headroom,
+                budget,
+            );
         }
 
-        let spills = self
-            .sorted_spill_files
-            .drain(..number_of_spills_to_read_for_current_phase)
-            .collect::<Vec<_>>();
-
+        let spills = self.sorted_spill_files.drain(..admitted).collect();
         Ok(SpillFilesToMerge::Ready(spills, buffer_len))
     }
 
@@ -1039,7 +1055,7 @@ mod tests {
     use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion_physical_expr::expressions::{Column, col};
@@ -1548,7 +1564,7 @@ mod tests {
     fn headroom(pool: &Arc<dyn MemoryPool>, siblings: bool) -> FanInHeadroom {
         FanInHeadroom {
             pool: Arc::clone(pool),
-            siblings,
+            active_partitions: Arc::new(AtomicUsize::new(1 + usize::from(siblings))),
         }
     }
 
@@ -1620,6 +1636,272 @@ mod tests {
         assert_eq!(spills.len(), 2);
         assert_eq!(reservation.size(), 4 * batch_memory);
         drop((reservation, spills, builder, other));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Pool wrapper that immediately lets a competing consumer grab any bytes
+    /// released by `shrink`, ensuring retry logic cannot release and reacquire
+    /// its grant mid-pass.
+    #[derive(Debug)]
+    struct StealOnShrinkPool {
+        inner: Arc<dyn MemoryPool>,
+        contender: MemoryReservation,
+    }
+
+    impl std::fmt::Display for StealOnShrinkPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "StealOnShrinkPool({})", self.inner)
+        }
+    }
+
+    impl MemoryPool for StealOnShrinkPool {
+        fn name(&self) -> &str {
+            "steal_on_shrink"
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+            if shrink > 0 {
+                let _ = self.contender.try_grow(shrink);
+            }
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            self.inner.try_grow(reservation, additional)
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    /// Active partitions sharing a finite pool. Each run has one batch.
+    /// Pool and workspace sizes are multiples of the first batch's size.
+    fn partitioned_merge_with_pool(
+        rows_per_run: &[usize],
+        parent: Arc<dyn MemoryPool>,
+        active_partitions: usize,
+        workspace_in_batches: usize,
+    ) -> Result<(MultiLevelMergeBuilder, usize)> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let manager = build_spill_manager(&env, &schema);
+        let spills = rows_per_run
+            .iter()
+            .map(|&rows| make_sorted_spill_file(&manager, &schema, vec![0; rows]))
+            .collect::<Vec<_>>();
+        let batch = spills[0].max_record_batch_memory;
+        let merge_pool = Arc::new(MergeMemoryPool::new(
+            Arc::clone(&parent),
+            MemoryConsumer::new("merge workspace"),
+        ));
+        let pool = Arc::clone(&merge_pool) as Arc<dyn MemoryPool>;
+        let batch_size = *rows_per_run.iter().max().unwrap();
+        let builder = build_merge_builder(manager, schema, spills, &pool, batch_size)
+            .with_merge_pool(Some(Arc::clone(&merge_pool)))
+            .with_fan_in_headroom(Some(FanInHeadroom {
+                pool: Arc::clone(&parent),
+                active_partitions: Arc::new(AtomicUsize::new(active_partitions)),
+            }));
+        builder.reservation.try_grow(workspace_in_batches * batch)?;
+        merge_pool.retain(builder.reservation.size());
+        Ok((builder, batch))
+    }
+
+    fn partitioned_merge(
+        rows_per_run: &[usize],
+        limit_in_batches: usize,
+        workspace_in_batches: usize,
+    ) -> Result<(MultiLevelMergeBuilder, Arc<dyn MemoryPool>, usize)> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let manager = build_spill_manager(&env, &schema);
+        let batch = make_sorted_spill_file(&manager, &schema, vec![0; rows_per_run[0]])
+            .max_record_batch_memory;
+        let parent: Arc<dyn MemoryPool> =
+            Arc::new(FairSpillPool::new(limit_in_batches * batch));
+        let (builder, batch) = partitioned_merge_with_pool(
+            rows_per_run,
+            Arc::clone(&parent),
+            4,
+            workspace_in_batches,
+        )?;
+        Ok((builder, parent, batch))
+    }
+
+    #[rstest::rstest]
+    #[case::within_share(28)]
+    #[case::minimum_exceeds_share(12)]
+    fn per_partition_cap_degrades_minimum_merge_read_buffers(
+        #[case] limit: usize,
+    ) -> Result<()> {
+        let (mut builder, pool, batch) = partitioned_merge(&[1, 1], limit, 0)?;
+        let mut reservation = builder.reservation.take();
+        let SpillFilesToMerge::Ready(spills, buffer_len) =
+            builder.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("the minimum merge should fit");
+        };
+        assert_eq!((spills.len(), buffer_len), (2, 1));
+        assert_eq!(reservation.size(), 4 * batch);
+        drop((reservation, builder));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn per_partition_cap_degrades_read_buffers_before_extra_merge_pass() -> Result<()> {
+        let (mut builder, pool, batch) = partitioned_merge(&[1, 1, 1], 40, 2)?;
+        let mut reservation = builder.reservation.take();
+        let SpillFilesToMerge::Ready(spills, buffer_len) =
+            builder.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("all three runs should fit in one pass");
+        };
+        assert_eq!((spills.len(), buffer_len), (3, 1));
+        assert!(builder.sorted_spill_files.is_empty());
+        assert_eq!(reservation.size(), 6 * batch);
+        assert_eq!(pool.reserved(), 6 * batch);
+        drop((reservation, builder));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn per_partition_cap_retry_preserves_initial_owned_headroom_and_grant() -> Result<()>
+    {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let manager = build_spill_manager(&env, &schema);
+        let batch =
+            make_sorted_spill_file(&manager, &schema, vec![0]).max_record_batch_memory;
+        let inner: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(40 * batch));
+        let other = hold(&inner, 32 * batch)?;
+        let stealing_pool = Arc::new(StealOnShrinkPool {
+            inner: Arc::clone(&inner),
+            contender: MemoryConsumer::new("thief").register(&inner),
+        });
+        let parent: Arc<dyn MemoryPool> = Arc::clone(&stealing_pool) as _;
+        let (mut builder, batch) = partitioned_merge_with_pool(&[1, 1, 1], parent, 4, 2)?;
+        let mut reservation = builder.reservation.take();
+        // With two buffers per run the first two runs take eight batches, and
+        // the third exceeds the ten-batch cap. Keeping those eight batches
+        // across the retry prevents `thief` from stealing them before the
+        // one-buffer attempt; only the final excess four batches are released
+        // afterward, preserving headroom over the original two-batch workspace.
+        let SpillFilesToMerge::Ready(spills, buffer_len) =
+            builder.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("two runs should fit without losing the grant during retry");
+        };
+        assert_eq!((spills.len(), buffer_len), (2, 1));
+        assert_eq!(reservation.size(), 4 * batch);
+        assert_eq!(stealing_pool.contender.size(), 4 * batch);
+        assert_eq!(inner.reserved(), 40 * batch);
+        drop((reservation, builder, other, stealing_pool));
+        assert_eq!(inner.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn per_partition_cap_inactive_when_sole_active_partition() -> Result<()> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let manager = build_spill_manager(&env, &schema);
+        let batch =
+            make_sorted_spill_file(&manager, &schema, vec![0]).max_record_batch_memory;
+        // 63 of 64 sibling partitions have finished (`active_partitions == 1`).
+        // An unrelated consumer holding 1 B keeps fan-in headroom active, but
+        // must not impose a 1/64 per-partition cap that forces six rewrites.
+        let parent: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * batch));
+        let other = hold(&parent, 1)?;
+        let (mut builder, batch) =
+            partitioned_merge_with_pool(&[1; 8], Arc::clone(&parent), 1, 1)?;
+        let mut reservation = builder.reservation.take();
+        let SpillFilesToMerge::Ready(spills, buffer_len) =
+            builder.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("all eight runs should fit in one pass");
+        };
+        assert_eq!((spills.len(), buffer_len), (8, 2));
+        assert!(builder.sorted_spill_files.is_empty());
+        assert_eq!(reservation.size(), 32 * batch);
+        assert_eq!(parent.reserved(), 32 * batch + 1);
+        drop((reservation, builder, other));
+        assert_eq!(parent.reserved(), 0);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn per_partition_cap_allows_retained_workspace_above_share(
+        #[values(false, true)] empty_child: bool,
+    ) -> Result<()> {
+        let (mut builder, pool, batch) = partitioned_merge(&[1, 1, 1], 20, 7)?;
+        // The parent retains seven batches even with an empty child. Six
+        // fit in that workspace despite the five-batch share and full pool.
+        if empty_child {
+            builder.reservation.free();
+        }
+        let other = hold(&pool, 13 * batch)?;
+        let mut reservation = builder.reservation.take();
+        let SpillFilesToMerge::Ready(spills, buffer_len) =
+            builder.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("the retained workspace should cover all runs");
+        };
+        assert_eq!((spills.len(), buffer_len), (3, 1));
+        assert_eq!(reservation.size(), 6 * batch);
+        assert_eq!(pool.reserved(), 20 * batch);
+        drop((reservation, builder, other));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn per_partition_cap_retry_restores_workspace_without_a_merge() -> Result<()> {
+        let (mut builder, pool, batch) = partitioned_merge(&[1, 2], 28, 1)?;
+        // The first run fits with two buffers. The second is twice as wide
+        // and hits the cap, then fails to fit even with one buffer per run.
+        // Dropping the local reservation frees the temporary grant while the
+        // merge pool keeps the retained workspace on the parent pool.
+        let other = hold(&pool, 24 * batch)?;
+        assert!(matches!(
+            builder.merge_sorted_runs_within_mem_limit(false)?,
+            MergeStep::SplitThenRetry(1)
+        ));
+        assert_eq!(pool.reserved(), 25 * batch);
+
+        // No room for the first run. Caller still frees any temporary grant on
+        // error, and an in-memory-only pass preserves the initial workspace.
+        other.try_grow(3 * batch)?;
+        assert!(matches!(
+            builder.merge_sorted_runs_within_mem_limit(false),
+            Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(pool.reserved(), 28 * batch);
+
+        let mut reservation = builder.reservation.take();
+        reservation.try_grow(batch)?;
+        assert!(matches!(
+            builder.get_sorted_spill_files_to_merge(2, 0, &mut reservation, false)?,
+            SpillFilesToMerge::Ready(spills, _) if spills.is_empty()
+        ));
+        assert_eq!(reservation.size(), batch);
+        assert_eq!(builder.sorted_spill_files.len(), 2);
+        drop((reservation, builder, other));
         assert_eq!(pool.reserved(), 0);
         Ok(())
     }

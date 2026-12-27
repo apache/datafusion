@@ -22,6 +22,7 @@ use datafusion_execution::memory_pool::{
 };
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 macro_rules! primitive_merge_helper {
     ($t:ty, $($v:ident),+) => {
@@ -168,20 +169,27 @@ impl<'a> StreamingMergeBuilder<'a> {
         self
     }
 
-    /// While `siblings` is true or another consumer holds memory in `pool`,
-    /// seat spill runs beyond the minimum two only if the pool can admit their
-    /// buffers plus as much again as they exceed the retained workspace.
-    /// Release the headroom before merging.
+    /// While more than one partition of this sort is active or another
+    /// consumer holds memory in `pool`, seat spill runs beyond the minimum two
+    /// only if the pool can admit their buffers plus as much again as they
+    /// exceed the retained workspace. While sibling partitions remain active,
+    /// also limit extra read buffers and runs beyond the minimum to this
+    /// partition's share of a finite pool or its retained workspace, whichever
+    /// is larger. Release the headroom before merging.
     ///
     /// `pool` is the execution pool: the parent of the merge pool when one is
-    /// set, not the merge pool itself. `siblings` says other partitions share
-    /// that pool even when they hold nothing at the moment.
+    /// set, not the merge pool itself. `active_partitions` counts partitions
+    /// of the owning sort that have not finished or been dropped, including
+    /// this one.
     pub(crate) fn with_fan_in_headroom(
         mut self,
         pool: Arc<dyn MemoryPool>,
-        siblings: bool,
+        active_partitions: Arc<AtomicUsize>,
     ) -> Self {
-        self.fan_in_headroom = Some(FanInHeadroom { pool, siblings });
+        self.fan_in_headroom = Some(FanInHeadroom {
+            pool,
+            active_partitions,
+        });
         self
     }
 
