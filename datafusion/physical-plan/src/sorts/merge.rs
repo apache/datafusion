@@ -8,7 +8,7 @@
 use std::fmt::Debug;
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::SendableRecordBatchStream;
 use crate::metrics::BaselineMetrics;
@@ -189,7 +189,7 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             return Poll::Ready(Ok(()));
         }
 
-        match futures::ready!(self.streams.poll_next(cx, idx)) {
+        match ready!(self.streams.poll_next(cx, idx)) {
             None => Poll::Ready(Ok(())),
             Some(Err(e)) => Poll::Ready(Err(e)),
             Some(Ok((cursor, batch))) => {

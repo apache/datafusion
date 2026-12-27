@@ -829,17 +829,17 @@ mod tests {
             total_byte_size: Precision::Absent,
             column_statistics: vec![
                 ColumnStatistics {
-                    distinct_count: Precision::Exact(5),
-                    max_value: Precision::Exact(ScalarValue::Int64(Some(21))),
-                    min_value: Precision::Exact(ScalarValue::Int64(Some(-4))),
+                    distinct_count: Precision::Inexact(5),
+                    max_value: Precision::Inexact(ScalarValue::Int64(Some(21))),
+                    min_value: Precision::Inexact(ScalarValue::Int64(Some(-4))),
                     sum_value: Precision::Absent, // we don't know the row count on the right
                     null_count: Precision::Absent, // we don't know the row count on the right
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
-                    distinct_count: Precision::Exact(1),
-                    max_value: Precision::Exact(ScalarValue::from("x")),
-                    min_value: Precision::Exact(ScalarValue::from("a")),
+                    distinct_count: Precision::Inexact(1),
+                    max_value: Precision::Inexact(ScalarValue::from("x")),
+                    min_value: Precision::Inexact(ScalarValue::from("a")),
                     sum_value: Precision::Absent,
                     null_count: Precision::Absent, // we don't know the row count on the right
                     byte_size: Precision::Absent,

@@ -29,6 +29,7 @@ mod dynamic_filters;
 mod expr_registry;
 mod exprs;
 mod extensions;
+mod file_extensions;
 mod filters;
 mod function_registry;
 mod joins;

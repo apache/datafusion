@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 1024;
+
+# Count the build column only once when it also serves as the match key.
+query TT
+EXPLAIN ANALYZE
+SELECT r.value
+FROM generate_series(4096, 4096) l
+ASOF JOIN generate_series(1, 4096) r
+MATCH_CONDITION (l.value >= r.value);
+----
+Plan with Metrics
+<slt:ignore>AsOfJoinExec: <slt:ignore>build_mem_used=32.0 KB<slt:ignore>
+
+# Reserve additional memory for computed equality and match keys.
+query TT
+EXPLAIN ANALYZE
+SELECT r.value
+FROM generate_series(4096, 4096) l
+ASOF JOIN generate_series(1, 4096) r
+MATCH_CONDITION (l.value >= r.value + 1)
+ON l.value % 2 = r.value % 2;
+----
+Plan with Metrics
+<slt:ignore>AsOfJoinExec: <slt:ignore>build_mem_used=96.0 KB<slt:ignore>
+
+# Reserve memory only once for a buffer shared by multiple build-side batches.
+query TT
+EXPLAIN ANALYZE
+SELECT r.s
+FROM generate_series(4096, 4096) l
+ASOF JOIN (
+  SELECT -value AS ts,
+         arrow_cast(lpad(CAST(value AS VARCHAR), 64, '0'), 'Utf8View') AS s
+  FROM generate_series(1, 4096)
+) r
+MATCH_CONDITION (l.value >= r.ts);
+----
+Plan with Metrics
+<slt:ignore>AsOfJoinExec: <slt:ignore>build_mem_used=352.0 KB<slt:ignore>
+
+# Check the memory reservation when the build side has multiple columns.
+query TT
+EXPLAIN ANALYZE
+SELECT r.ts
+FROM generate_series(4096, 4096) l
+ASOF JOIN (
+  SELECT value / 4 AS k, CASE WHEN value % 4 <> 0 THEN value END AS ts
+  FROM generate_series(1, 4096)
+) r
+MATCH_CONDITION (l.value >= r.ts)
+ON l.value = r.k;
+----
+Plan with Metrics
+<slt:ignore>AsOfJoinExec: <slt:ignore>build_mem_used=48.0 KB<slt:ignore>
+
+# The first join must keep its reservation while streaming, leaving too
+# little memory for the second join.
+statement ok
+SET datafusion.runtime.memory_limit = '80K';
+
+statement error Resources exhausted: .*AsOfJoinInput
+SELECT r.value, s.value
+FROM generate_series(1, 4096) l
+ASOF JOIN generate_series(1, 4096) r MATCH_CONDITION (l.value >= r.value::DOUBLE)
+ASOF JOIN generate_series(1, 4096) s MATCH_CONDITION (l.value >= s.value);
+
+statement ok
+RESET datafusion.runtime.memory_limit;
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
