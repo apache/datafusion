@@ -19,7 +19,7 @@ use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, powerset};
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union,
+    MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, Unnest,
     WindowFunctionDefinition, binary_expr, cast, lit, when,
 };
 
@@ -73,6 +73,7 @@ impl Domain<'_> {
             LogicalPlan::Window(window) => self.push_through_window(window),
             LogicalPlan::Join(join) => self.push_through_join(join),
             LogicalPlan::SubqueryAlias(alias) => self.push_through_subquery_alias(alias),
+            LogicalPlan::Unnest(unnest) => self.push_through_unnest(unnest),
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -400,6 +401,24 @@ impl Domain<'_> {
             .project(columns)?
             .build()?;
         Ok(Removal::Removed(plan))
+    }
+
+    /// An unnest turns each input row into rows of its own, so it can run
+    /// above the dependent join. It passes the columns of $D$ through,
+    /// after the columns of its input.
+    fn push_through_unnest(&self, unnest: Unnest) -> Result<Removal> {
+        let Unnest {
+            input,
+            exec_columns,
+            options,
+            ..
+        } = unnest;
+        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+            Removal::Removed(input) => input,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let unnest = Unnest::try_new(Arc::new(input), exec_columns, options)?;
+        Ok(Removal::Removed(LogicalPlan::Unnest(unnest)))
     }
 
     /// Partitions each window by the columns of $D$ as well, so that it

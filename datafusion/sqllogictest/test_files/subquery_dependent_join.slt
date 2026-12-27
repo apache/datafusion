@@ -1318,6 +1318,61 @@ DROP TABLE li;
 statement ok
 DROP TABLE lj;
 
+# Unnest. Expected rows from DuckDB.
+statement ok
+CREATE TABLE uno(k INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE uni(id INT, arr INT[]) AS VALUES (1, [3, 4]), (2, [5]), (2, [6, NULL]), (3, []), (NULL, [7]);
+
+# A filter that reads a binding below an unnest.
+query I
+SELECT uno.k FROM uno WHERE EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM uni WHERE uni.id = uno.k) AS t) AS x WHERE x.u > 4) ORDER BY uno.k;
+----
+2
+
+query I
+SELECT uno.k FROM uno WHERE NOT EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM uni WHERE uni.id = uno.k) AS t) AS x WHERE x.u > 4) ORDER BY uno.k;
+----
+1
+3
+NULL
+
+# An aggregate over an unnest: an outer row whose arrays are empty, or that
+# has none, counts 0.
+query II
+SELECT uno.k, (SELECT count(x.u) FROM (SELECT unnest(t.arr) AS u FROM uni AS t WHERE t.id = uno.k) AS x) AS c FROM uno ORDER BY uno.k;
+----
+1 2
+2 2
+3 0
+NULL 0
+
+query II
+SELECT uno.k, s.u FROM uno, LATERAL (SELECT unnest(i.arr) AS u FROM uni AS i WHERE i.id = uno.k) AS s ORDER BY uno.k, s.u;
+----
+1 3
+1 4
+2 5
+2 6
+2 NULL
+
+# An unnest over an aggregate without GROUP BY. For row 3 no input row passes
+# the filter, so `max` is NULL and the `IN` is NULL.
+query IB
+SELECT uno.k, uno.k + 1 IN (SELECT unnest([m, m + 1]) FROM (SELECT max(id) m FROM uni WHERE uni.id = uno.k AND uni.id < 3) e) AS r FROM uno ORDER BY uno.k;
+----
+1 true
+2 true
+3 NULL
+NULL NULL
+
+statement ok
+DROP TABLE uno;
+
+statement ok
+DROP TABLE uni;
+
 # Nested subqueries. Expected rows from DuckDB.
 
 statement ok
