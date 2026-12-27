@@ -938,27 +938,31 @@ mod tests {
         let ids = 0..400_000_i64;
         let ints = Int64Array::from_iter_values(ids.clone());
         let strings = StringArray::from_iter_values(ids.map(|id| format!("key-{id}")));
-        for keys in [Arc::new(ints) as ArrayRef, Arc::new(strings)] {
+        let ints = Arc::new(ints) as ArrayRef;
+        let strings = Arc::new(strings) as ArrayRef;
+        for keys in [
+            vec![("a", Arc::clone(&ints))],
+            vec![("a", Arc::clone(&strings))],
+            vec![("a", ints), ("b", strings)],
+        ] {
             for partitions in [4, 7, 12] {
-                let mut rows = RecordBatch::try_from_iter([("key", Arc::clone(&keys))])?;
+                let mut rows = RecordBatch::try_from_iter(keys.clone())?;
                 let splits = (0..3).map(|depth| (split_seed(depth), NUM_BUCKETS));
                 for (seed, buckets) in std::iter::once((0, partitions)).chain(splits) {
-                    let key = Arc::new(Column::new("key", 0)) as PhysicalExprRef;
+                    let exprs = (keys.iter().enumerate())
+                        .map(|(i, (name, _))| Arc::new(Column::new(name, i)) as _)
+                        .collect();
                     let mut sizes = vec![0; buckets];
                     let mut largest = rows.slice(0, 0);
-                    BatchPartitioner::new_hash_partitioner(
-                        vec![key],
-                        buckets,
-                        Time::new(),
-                    )?
-                    .with_hash_seed(seed)
-                    .partition(rows.clone(), |bucket, rows| {
-                        sizes[bucket] = rows.num_rows();
-                        if rows.num_rows() > largest.num_rows() {
-                            largest = rows;
-                        }
-                        Ok(())
-                    })?;
+                    BatchPartitioner::new_hash_partitioner(exprs, buckets, Time::new())?
+                        .with_hash_seed(seed)
+                        .partition(rows.clone(), |bucket, rows| {
+                            sizes[bucket] = rows.num_rows();
+                            if rows.num_rows() > largest.num_rows() {
+                                largest = rows;
+                            }
+                            Ok(())
+                        })?;
                     let even = rows.num_rows() / buckets;
                     assert!(
                         sizes
