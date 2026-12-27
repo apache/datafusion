@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::UnsafeCell;
 use std::panic::RefUnwindSafe;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -148,16 +148,8 @@ impl TrackedAllocator {
 #[derive(Clone, Copy)]
 pub(super) struct IdAllocator(usize);
 
-struct Local {
-    entries: UnsafeCell<Vec<isize>>,
-    in_cold: Cell<bool>,
-}
-
 thread_local! {
-    static LOCAL: Local = const { Local {
-        entries: UnsafeCell::new(Vec::new()),
-        in_cold: Cell::new(false),
-    } };
+    static LOCAL: UnsafeCell<Vec<isize>> = const { UnsafeCell::new(Vec::new()) };
 }
 
 impl IdAllocator {
@@ -175,9 +167,8 @@ impl IdAllocator {
     fn record(self, delta: isize) {
         if LOCAL
             .try_with(|local| {
-                // No operation between this read and write can reenter the allocator.
                 let found = unsafe {
-                    let entries = &mut *local.entries.get();
+                    let entries = &mut *local.get();
                     if let Some(balance) = entries.get_mut(self.0) {
                         *balance = balance.wrapping_add(delta);
                         true
@@ -191,13 +182,13 @@ impl IdAllocator {
             })
             .is_err()
         {
-            self.record_reentrant(delta);
+            self.record_tls_destroyed(delta);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn record_reentrant(self, delta: isize) {
+    fn record_tls_destroyed(self, delta: isize) {
         let account =
             account(self).expect("tracked allocator owner must outlive its allocations");
         account.published.fetch_add(delta, Ordering::Relaxed);
@@ -205,41 +196,19 @@ impl IdAllocator {
 
     #[cold]
     #[inline(never)]
-    fn record_cold(self, local: &Local, delta: isize) {
-        if local.in_cold.replace(true) {
-            self.record_reentrant(delta);
-            return;
-        }
-        struct ColdGuard<'a>(&'a Cell<bool>);
-        impl Drop for ColdGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _guard = ColdGuard(&local.in_cold);
-        // Move the table out before any operation that can allocate or drop.
-        let mut entries = unsafe { std::mem::take(&mut *local.entries.get()) };
-        if entries.len() <= self.0 {
-            entries.resize(self.0 + 1, 0);
-        }
-        let displaced = unsafe { std::mem::replace(&mut *local.entries.get(), entries) };
-        drop(displaced);
-        // Any reentrant update during table growth went directly to the account.
-        unsafe {
-            let balance = &mut (&mut *local.entries.get())[self.0];
-            *balance = balance.wrapping_add(delta);
-        }
+    fn record_cold(self, local: &UnsafeCell<Vec<isize>>, delta: isize) {
+        let mut entries = unsafe { std::mem::take(&mut *local.get()) };
+        entries.resize(self.0 + 1, 0);
+        entries[self.0] = delta;
+        unsafe { *local.get() = entries };
     }
 
     fn take_delta(self) -> isize {
         LOCAL
-            .try_with(|local| {
-                // Take the delta before publishing, so reentry cannot overwrite it.
-                unsafe {
-                    (&mut *local.entries.get())
-                        .get_mut(self.0)
-                        .map_or(0, std::mem::take)
-                }
+            .try_with(|local| unsafe {
+                (&mut *local.get())
+                    .get_mut(self.0)
+                    .map_or(0, std::mem::take)
             })
             .unwrap_or(0)
     }
