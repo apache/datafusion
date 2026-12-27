@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, OffsetSizeTrait, RecordBatchOptions, UInt32Array,
+    new_empty_array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::take;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::utils::{compact_view_buffers, offset_span};
 use datafusion_common::{HashMap, Result};
 
@@ -124,14 +126,22 @@ pub(super) fn prune_batch_prefix(
 }
 
 /// [`prune_batch_prefix`] for one array, such as the results a window
-/// expression keeps for a partition; `watermark` is its bookkeeping.
+/// expression keeps for a partition; `watermark` is its bookkeeping, or `None`
+/// if it is not a view array.
 pub(super) fn prune_array_prefix(
     array: &ArrayRef,
     n_prune: usize,
-    watermark: &mut usize,
+    watermark: Option<&mut usize>,
 ) -> ArrayRef {
     let n_keep = array.len() - n_prune;
-    let kept = array.slice(n_prune, n_keep);
+    let kept = if n_keep == 0 && array.get_buffer_memory_size() >= 1024 {
+        new_empty_array(array.data_type())
+    } else {
+        array.slice(n_prune, n_keep)
+    };
+    let Some(watermark) = watermark else {
+        return kept;
+    };
     if n_keep == 0 {
         *watermark = 0;
     }
@@ -171,6 +181,21 @@ pub(super) fn copy_batch_if_sparse(
     Ok(())
 }
 
+/// [`copy_if_sparse`] in place, which lowers the `watermark` of a view array.
+pub(super) fn copy_array_if_sparse(
+    array: &mut ArrayRef,
+    watermark: Option<&mut usize>,
+    copy_budget: &mut usize,
+) -> Result<()> {
+    if let Some(copy) = copy_if_sparse(array, copy_budget)? {
+        if let Some(watermark) = watermark {
+            *watermark = (*watermark).min(view_buffer_count(&copy));
+        }
+        *array = copy;
+    }
+    Ok(())
+}
+
 /// Returns a copy of `array` if its rows use less than half of its backing
 /// buffers and `copy_budget` covers the copy.
 ///
@@ -180,10 +205,7 @@ pub(super) fn copy_batch_if_sparse(
 /// however wide the frame is, a copy of such a column spends
 /// [`EMITTED_PER_COPIED_ROW`] per row, and the stream adds the rows it emits.
 /// One budget for all partitions lets a few kept rows be copied right away.
-pub(super) fn copy_if_sparse(
-    array: &ArrayRef,
-    copy_budget: &mut usize,
-) -> Result<Option<ArrayRef>> {
+fn copy_if_sparse(array: &ArrayRef, copy_budget: &mut usize) -> Result<Option<ArrayRef>> {
     let Ok(len) = u32::try_from(array.len()) else {
         return Ok(None);
     };
@@ -195,7 +217,9 @@ pub(super) fn copy_if_sparse(
     if cost > *copy_budget {
         return Ok(None);
     }
-    let held = array.get_buffer_memory_size();
+    // `get_buffer_memory_size` counts a buffer each time it is listed, and `concat`
+    // lists a Parquet dictionary page once per input.
+    let held = RecordBatchMemoryCounter::new().count_array(array);
     if held <= 4096 || held <= used_memory(array)?.saturating_mul(2) {
         return Ok(None);
     }
@@ -462,12 +486,13 @@ mod tests {
     #[test]
     fn array_attempts_are_amortized() -> Result<()> {
         let mut watermark = 0;
-        let mut kept = prune_array_prefix(&one_buffer_per_row(0..100), 0, &mut watermark);
+        let mut kept =
+            prune_array_prefix(&one_buffer_per_row(0..100), 0, Some(&mut watermark));
         assert_eq!(watermark, 100);
         for i in 100..200 {
             let extended =
                 concat(&[kept.as_ref(), one_buffer_per_row(i..i + 1).as_ref()])?;
-            kept = prune_array_prefix(&extended, 1, &mut watermark);
+            kept = prune_array_prefix(&extended, 1, Some(&mut watermark));
             // Untouched until the 100th addition doubles the list.
             let expected = if i < 199 { i + 1 } else { 100 };
             assert_eq!(view_buffer_count(&kept), expected, "after row {i}");
@@ -476,9 +501,9 @@ mod tests {
         let expected: Vec<_> = (100..200).map(long).collect();
         assert_eq!(s.iter().map(Option::unwrap).collect::<Vec<_>>(), expected);
 
-        let emptied = prune_array_prefix(&kept, 100, &mut watermark);
+        let emptied = prune_array_prefix(&kept, 100, Some(&mut watermark));
         assert_eq!(
-            (emptied.len(), view_buffer_count(&emptied), watermark),
+            (emptied.len(), emptied.get_buffer_memory_size(), watermark),
             (0, 0, 0)
         );
         Ok(())
@@ -487,8 +512,8 @@ mod tests {
     #[test]
     fn copies_rows_that_use_a_small_part_of_their_buffers() -> Result<()> {
         use arrow::array::{
-            BooleanArray, DictionaryArray, FixedSizeListArray, GenericListArray,
-            Int64Array, MapArray, StringArray, StructArray,
+            BooleanArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray,
+            GenericListArray, Int64Array, MapArray, StringArray, StructArray,
         };
         use arrow::datatypes::{Field, Int32Type};
 
@@ -529,6 +554,7 @@ mod tests {
             Arc::clone(&view),
             binary_view,
             Arc::new(few_values),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(values.iter())?),
             list::<i32>(Arc::clone(&ints)),
             list::<i32>(Arc::clone(&view)),
             list::<i64>(Arc::clone(&view)),
@@ -546,6 +572,14 @@ mod tests {
             assert_eq!(&copy, &slice);
             let copy_size = copy.get_buffer_memory_size();
             assert!(copy_size < size / 10, "{data_type}: {copy_size} of {size}");
+            let is_free = matches!(
+                data_type,
+                DataType::Int64
+                    | DataType::Dictionary(_, _)
+                    | DataType::FixedSizeBinary(_)
+            );
+            let without_budget = copy_if_sparse(&slice, &mut 0)?;
+            assert_eq!(without_budget.is_some(), is_free, "{data_type}");
 
             let slice = column.slice(0, ROWS * 3 / 4);
             assert!(
@@ -567,6 +601,24 @@ mod tests {
         for array in small {
             assert!(copy_if_sparse(&array, &mut budget)?.is_none());
         }
+        Ok(())
+    }
+
+    /// `concat` lists a shared buffer, such as a Parquet dictionary page, once
+    /// per input. A copy would repeat its values for every row.
+    #[test]
+    fn rows_that_share_a_repeated_buffer_are_not_copied() -> Result<()> {
+        let page = Buffer::from_vec(vec![b'x'; 100_000]);
+        let mut builder = StringViewBuilder::new();
+        for _ in 0..10 {
+            let block = builder.append_block(page.clone());
+            for i in 0..100 {
+                builder.try_append_view(block, i * 100, 100)?;
+            }
+        }
+        let array: ArrayRef = Arc::new(builder.finish());
+        assert!(array.get_buffer_memory_size() > 1_000_000);
+        assert!(copy_if_sparse(&array, &mut { usize::MAX })?.is_none());
         Ok(())
     }
 
@@ -593,6 +645,12 @@ mod tests {
         assert_eq!((n_buffers(&batch, 1), n_buffers(&batch, 2)), (1, 1));
         assert_eq!((budget, watermarks), (1, [1, 1]));
         assert_eq!(batch, expected);
+
+        let mut array = views.slice(0, 10);
+        let (mut watermark, mut budget) = (200, 10 * EMITTED_PER_COPIED_ROW);
+        copy_array_if_sparse(&mut array, Some(&mut watermark), &mut budget)?;
+        assert_eq!((view_buffer_count(&array), watermark, budget), (1, 1, 0));
+        assert_eq!(&array, expected.column(1));
         Ok(())
     }
 
