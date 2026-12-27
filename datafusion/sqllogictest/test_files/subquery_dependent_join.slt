@@ -1460,6 +1460,65 @@ DROP TABLE mco;
 statement ok
 DROP TABLE mci;
 
+# ASOF joins. Expected rows from DuckDB, with `ASOF LEFT JOIN`: an ASOF join
+# keeps the rows of its left input without a match.
+statement ok
+CREATE TABLE aso(k INT) AS VALUES (1), (2), (3), (4), (NULL);
+
+statement ok
+CREATE TABLE asl(id INT, g INT, ts INT) AS VALUES (1, 1, 10), (1, 2, 5), (2, 1, 3), (3, 2, 1), (NULL, 1, 10);
+
+statement ok
+CREATE TABLE asr(g INT, ts INT, val INT) AS VALUES (1, 2, 1), (1, 8, 2), (2, 4, 3), (2, 6, NULL);
+
+# The left input reads a binding.
+query I
+SELECT aso.k FROM aso WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE r.val > 1) ORDER BY aso.k;
+----
+1
+
+query I
+SELECT aso.k FROM aso WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE r.val > 1) ORDER BY aso.k;
+----
+2
+3
+4
+NULL
+
+# An aggregate over an ASOF join. Row 3 has a left row without a match, which
+# `count(*)` counts and `count(r.val)` doesn't; row 4 has no left row.
+query II
+SELECT aso.k, (SELECT count(r.val) FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g) AS c FROM aso ORDER BY aso.k;
+----
+1 2
+2 1
+3 0
+4 0
+NULL 0
+
+query II
+SELECT aso.k, (SELECT count(*) FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g) AS c FROM aso ORDER BY aso.k;
+----
+1 2
+2 1
+3 1
+4 0
+NULL 0
+
+# A binding read in the right input would restrict the rows each left row can
+# match, so the rule declines, as the existing rules do.
+statement error Physical plan does not support logical expression Exists
+SELECT aso.k FROM aso WHERE EXISTS (SELECT 1 FROM asl l ASOF JOIN (SELECT * FROM asr WHERE asr.val = aso.k) r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE l.id = aso.k);
+
+statement ok
+DROP TABLE aso;
+
+statement ok
+DROP TABLE asl;
+
+statement ok
+DROP TABLE asr;
+
 # Nested subqueries. Expected rows from DuckDB.
 
 statement ok

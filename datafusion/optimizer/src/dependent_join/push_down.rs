@@ -14,7 +14,9 @@ use datafusion_common::{
     Column, DFSchema, JoinType, NullEquality, Result, TableReference, internal_err,
 };
 use datafusion_expr::expr::{GroupingSet, Sort as SortExpr, WindowFunction};
-use datafusion_expr::logical_plan::{FetchType, Join, Limit, SkipType, Sort, Window};
+use datafusion_expr::logical_plan::{
+    AsOfJoin, AsOfMatch, FetchType, Join, Limit, SkipType, Sort, Window,
+};
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, powerset};
 use datafusion_expr::{
@@ -72,6 +74,7 @@ impl Domain<'_> {
             LogicalPlan::Sort(sort) => self.push_through_sort(sort),
             LogicalPlan::Window(window) => self.push_through_window(window),
             LogicalPlan::Join(join) => self.push_through_join(join),
+            LogicalPlan::AsOfJoin(join) => self.push_through_asof_join(join),
             LogicalPlan::SubqueryAlias(alias) => self.push_through_subquery_alias(alias),
             LogicalPlan::Unnest(unnest) => self.push_through_unnest(unnest),
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
@@ -684,6 +687,89 @@ impl Domain<'_> {
             })
             .chain(domain)
             .collect::<Result<Vec<_>>>()?;
+        let projection = Projection::try_new(expr, Arc::new(joined))?;
+        Ok(Removal::Removed(LogicalPlan::Projection(projection)))
+    }
+
+    /// An ASOF join keeps each row of its left input once and matches it with
+    /// at most one row of its right input, on its own. So when the right side
+    /// reads no binding, the dependent join can go into the left input, and
+    /// the left-side expressions of the condition read the columns of $D$
+    /// there. A binding read on the right side would have to restrict the
+    /// rows each left row can match to those of its binding, which the
+    /// condition can't express, so the push-down declines.
+    fn push_through_asof_join(&self, join: AsOfJoin) -> Result<Removal> {
+        let AsOfJoin {
+            left,
+            right,
+            on,
+            match_condition,
+            join_constraint,
+            schema,
+        } = join;
+        let AsOfMatch {
+            left: match_left,
+            op,
+            right: match_right,
+        } = *match_condition;
+        let right_side_reads_binding = self.is_read_by(&right)?
+            || self.reads_binding(&match_right)?
+            || on
+                .iter()
+                .map(|(_, right_key)| self.reads_binding(right_key))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .any(|reads| reads);
+        if right_side_reads_binding {
+            return Ok(Removal::Declined(
+                "the dependent join can't be pushed through an ASOF join whose right side reads a binding"
+                    .to_string(),
+            ));
+        }
+
+        let left_width = left.schema().fields().len();
+        let left = match self.push_down(Arc::unwrap_or_clone(left))? {
+            Removal::Removed(left) => left,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let on = on
+            .into_iter()
+            .map(|(left_key, right_key)| {
+                Ok((self.replace_outer_references(left_key)?, right_key))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let match_condition =
+            AsOfMatch::new(self.replace_outer_references(match_left)?, op, match_right);
+        let joined = LogicalPlan::AsOfJoin(AsOfJoin::try_new(
+            Arc::new(left),
+            right,
+            on,
+            match_condition,
+            join_constraint,
+        )?);
+
+        // The join returns the columns of the left input, those of D among
+        // them, then those of the right input. Return the columns of the
+        // original join, under their original names, followed by those of D.
+        let domain_width = self.bindings.len();
+        let joined_schema = Arc::clone(joined.schema());
+        let column_at = |position: usize| {
+            Expr::Column(Column::from(joined_schema.qualified_field(position)))
+        };
+        let positions = (0..left_width)
+            .chain(left_width + domain_width..joined_schema.fields().len());
+        let expr = positions
+            .zip(schema.iter())
+            .map(|(position, (qualifier, field))| {
+                column_at(position).alias_qualified(qualifier.cloned(), field.name())
+            })
+            .chain(
+                self.bindings
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, name))| column_at(left_width + index).alias(name)),
+            )
+            .collect::<Vec<_>>();
         let projection = Projection::try_new(expr, Arc::new(joined))?;
         Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
