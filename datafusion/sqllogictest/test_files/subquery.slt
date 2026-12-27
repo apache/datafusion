@@ -4936,37 +4936,44 @@ statement ok
 CREATE TABLE t26234(k INT) AS VALUES (1), (2);
 
 # Query 1: EXISTS
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression Exists
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
 # Query 2: NOT EXISTS
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression Exists
 SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
 # Query 3: IN
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression InSubquery
 SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
     SELECT one.k FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
 # Query 4: Scalar subquery
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression ScalarSubquery
 SELECT t_outer.k, (
     SELECT count(*) FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 ) FROM t26234 t_outer ORDER BY t_outer.k;
 
 # Query 5: IN with projection from one relation and correlation from another
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression InSubquery
 SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
     SELECT one.k FROM t26234 one, t26234 two WHERE two.k = t_outer.k + 1
 );
 
 # Query 6: LATERAL join
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+# The first optimizer pass keeps the lateral join correlated. A later pass
+# pushes the correlated filters into `one` and `two`, and then decorrelates the
+# lateral join into a plan whose join filter reads a column its inputs don't
+# have. That rewrite also adds the join columns to the plan's output, which the
+# optimizer's schema check rejects. With
+# https://github.com/apache/datafusion/pull/28826 the lateral rule leaves the
+# join correlated in that pass too.
+statement error Check optimizer-specific invariants after optimizer rule: decorrelate_lateral_join
 SELECT t_outer.k, s.c FROM t26234 t_outer, LATERAL (
     SELECT count(*) AS c FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 ) s;
@@ -4998,14 +5005,14 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
 2
 
 # Same-named columns of a derived table inside the subquery
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression Exists
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT 1 FROM (
         SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
     ) d
 );
 
-statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression Exists
 SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT 1 FROM (
         SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
@@ -5025,13 +5032,13 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
 statement ok
 CREATE TABLE c26234("k:1" INT) AS VALUES (1), (2);
 
-statement error Unsupported correlated subquery: correlated column c.k:1 has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression Exists
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT * FROM t26234 one, t26234 two, c26234 c
     WHERE c."k:1" = t_outer.k AND two.k = 1
 );
 
-statement error Unsupported correlated subquery: correlated column c.k:1 has the same name as an earlier column of the subquery output
+statement error Physical plan does not support logical expression Exists
 SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT * FROM t26234 one, t26234 two, c26234 c
     WHERE c."k:1" = t_outer.k AND two.k = 1
@@ -5101,7 +5108,7 @@ WHERE EXISTS (
 
 # After a first pass keeps the subquery, the filters move below each `s`, so
 # the two `s` differ and the equal scans below them collide instead.
-query error Unsupported correlated subquery: correlated column x\.a has the same name as an earlier column of the subquery output
+query error Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t
 WHERE EXISTS (
   SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
@@ -5292,14 +5299,10 @@ SELECT o.a, (
 
 # The check for a correlated column whose name repeats also holds through the
 # join.
-query error
+query error Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (SELECT a FROM t27691_i WHERE a = o.a) e, t27691_i
 ) ORDER BY o.a;
-----
-DataFusion error: Optimizer rule 'decorrelate_predicate_subquery' failed
-caused by
-Error during planning: Unsupported correlated subquery: correlated column t27691_i.a has the same name as an earlier column of the subquery output
 
 
 # A correlated non-equality filter is not decorrelated.

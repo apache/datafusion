@@ -5,6 +5,7 @@
 //! [`PullUpCorrelatedExpr`] converts correlated subqueries to `Joins`
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::push_down_filter::lr_is_preserved;
@@ -17,8 +18,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::has_float_leaf;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, assert_or_internal_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, ScalarValue,
+    assert_or_internal_err, plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
@@ -1304,11 +1305,43 @@ pub(crate) fn check_alias_keeps_column_name(
         return Ok(());
     };
     if unique_field_aliases(schema.fields())[index].is_some() {
-        return plan_err!(
-            "Unsupported correlated subquery: correlated column {col} has the same name as an earlier column of the subquery output"
-        );
+        return Err(DataFusionError::External(Box::new(
+            AliasRenamesCorrelatedColumn(col.clone()),
+        )));
     }
     Ok(())
+}
+
+/// The error [`check_alias_keeps_column_name`] returns, which the rules catch
+/// with [`none_if_alias_renames_column`] to leave the subquery correlated.
+#[derive(Debug)]
+struct AliasRenamesCorrelatedColumn(Column);
+
+impl fmt::Display for AliasRenamesCorrelatedColumn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Unsupported correlated subquery: correlated column {} has the same name as an earlier column of the subquery output",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AliasRenamesCorrelatedColumn {}
+
+/// Turns the error [`check_alias_keeps_column_name`] returns into `Ok(None)`,
+/// so the rule that gets `None` can leave the subquery correlated. Wraps any
+/// other value in `Some` and returns any other error unchanged.
+pub(crate) fn none_if_alias_renames_column<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(DataFusionError::External(err))
+            if err.is::<AliasRenamesCorrelatedColumn>() =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Combines join filters and qualifies their inner columns with the subquery alias.
