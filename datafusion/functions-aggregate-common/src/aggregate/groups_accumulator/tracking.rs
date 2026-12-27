@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::cell::{Cell, UnsafeCell};
+use std::panic::RefUnwindSafe;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -46,9 +47,12 @@ impl Drop for Account {
     }
 }
 
+type ReleaseCallback = Arc<dyn Fn(&TrackedAllocator) + Send + Sync + RefUnwindSafe>;
+
 #[derive(Clone)]
-pub(super) struct TrackedAllocator {
+pub struct TrackedAllocator {
     account: Arc<Account>,
+    on_release: Option<ReleaseCallback>,
 }
 
 impl Default for TrackedAllocator {
@@ -69,7 +73,10 @@ impl Default for TrackedAllocator {
                 let mut registry =
                     slots().lock().unwrap_or_else(|error| error.into_inner());
                 registry.slots[id] = Slot::Live(Arc::downgrade(&account));
-                return Self { account };
+                return Self {
+                    account,
+                    on_release: None,
+                };
             }
             if registry.slots.len() == registry.slots.capacity() {
                 if spare.capacity() > registry.slots.len() {
@@ -91,7 +98,10 @@ impl Default for TrackedAllocator {
             });
             let mut registry = slots().lock().unwrap_or_else(|error| error.into_inner());
             registry.slots[id] = Slot::Live(Arc::downgrade(&account));
-            return Self { account };
+            return Self {
+                account,
+                on_release: None,
+            };
         }
     }
 }
@@ -101,16 +111,32 @@ impl TrackedAllocator {
         IdAllocator(self.account.id)
     }
 
-    fn publish(&self) {
+    pub fn publish(&self) {
         let delta = self.id().take_delta();
         if delta != 0 {
             self.account.published.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
-    pub(super) fn requested(&self) -> usize {
+    pub fn requested(&self) -> usize {
         // Unpublished concurrent deltas are not part of this snapshot.
         self.signed_requested().max(0) as usize
+    }
+
+    pub fn account_id(&self) -> usize {
+        self.account.id
+    }
+
+    pub fn set_on_release(&mut self, callback: ReleaseCallback) {
+        self.on_release = Some(callback);
+    }
+
+    pub(super) fn publish_release(&self) {
+        if let Some(callback) = &self.on_release {
+            callback(self);
+        } else {
+            self.publish();
+        }
     }
 
     pub(super) fn signed_requested(&self) -> isize {
@@ -220,11 +246,11 @@ impl IdAllocator {
 }
 
 #[derive(Clone)]
-pub(super) struct PublishOnDrop(pub(super) TrackedAllocator);
+pub(super) struct PublishOnDrop(pub(super) TrackedAllocator, pub(super) bool);
 
 impl PublishOnDrop {
     pub(super) fn new(allocator: &TrackedAllocator) -> Self {
-        Self(allocator.clone())
+        Self(allocator.clone(), true)
     }
 }
 
@@ -238,7 +264,9 @@ impl std::ops::Deref for PublishOnDrop {
 
 impl Drop for PublishOnDrop {
     fn drop(&mut self) {
-        self.0.publish();
+        if self.1 {
+            self.0.publish();
+        }
     }
 }
 

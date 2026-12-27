@@ -11,6 +11,7 @@ use crate::aggregates::{AggregateExec, evaluate_group_by};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::TrackedAllocator;
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
@@ -31,6 +32,7 @@ impl AggregateHashTable<PartialMarker> {
         partition: usize,
         output_schema: SchemaRef,
         batch_size: usize,
+        tracker: Option<&TrackedAllocator>,
     ) -> Result<Self> {
         Self::new_with_filters(
             agg,
@@ -39,6 +41,7 @@ impl AggregateHashTable<PartialMarker> {
             output_schema,
             batch_size,
             agg.filter_expr().to_vec(),
+            tracker,
         )
     }
 

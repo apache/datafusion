@@ -17,6 +17,7 @@ use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::TrackedAllocator;
 use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use log::debug;
@@ -56,6 +57,14 @@ pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
 ) -> Result<Box<dyn GroupsAccumulator>> {
+    create_group_accumulator_with_tracker(agg_expr, metrics, None)
+}
+
+fn create_group_accumulator_with_tracker(
+    agg_expr: &Arc<AggregateFunctionExpr>,
+    metrics: Arc<dyn AggregateMetrics>,
+    tracker: Option<&TrackedAllocator>,
+) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator_with_metrics(metrics)
     } else {
@@ -65,8 +74,14 @@ pub(in crate::aggregates) fn create_group_accumulator(
             agg_expr.name()
         );
         let agg_expr = Arc::clone(agg_expr);
-        let mut adapter =
-            GroupsAccumulatorAdapter::new(move || agg_expr.create_accumulator());
+        let mut adapter = if let Some(tracker) = tracker {
+            GroupsAccumulatorAdapter::new_with_shared_tracker(
+                move || agg_expr.create_accumulator(),
+                tracker.clone(),
+            )
+        } else {
+            GroupsAccumulatorAdapter::new(move || agg_expr.create_accumulator())
+        };
         adapter.set_metrics(metrics);
         Ok(Box::new(adapter))
     }
@@ -140,6 +155,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         state_schema: SchemaRef,
         batch_size: usize,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+        tracker: Option<&TrackedAllocator>,
     ) -> Result<Self> {
         if batch_size == 0 {
             return internal_err!("AggregateHashTable requires config batch_size >= 1");
@@ -159,8 +175,11 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .zip(filters)
             .zip(metrics.submetrics.iter())
             .map(|(((agg_expr, arguments), filter), submetrics)| {
-                let accumulator =
-                    create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
+                let accumulator = create_group_accumulator_with_tracker(
+                    agg_expr,
+                    Arc::clone(submetrics),
+                    tracker,
+                )?;
                 let arguments = arguments
                     .into_iter()
                     .map(|expr| AggregateArgument::try_new(expr, &input_schema))
