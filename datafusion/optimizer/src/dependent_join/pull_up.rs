@@ -17,6 +17,8 @@ use datafusion_expr::{
     Projection, SubqueryAlias, Unnest, binary_expr,
 };
 
+use crate::push_down_filter::lr_is_preserved;
+
 /// The right input of a dependent join without the predicates that read
 /// bindings.
 pub(super) struct PulledUp {
@@ -32,21 +34,24 @@ pub(super) struct PulledUp {
 /// from the conditions of its inner joins.
 ///
 /// Returns `None` if a binding is read anywhere else: by an operator other
-/// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest`, an inner
-/// join, the left input of an ASOF join or the continuation of a materialized
-/// CTE, by a projection, or below such an operator. Bindings read in subqueries of `plan` are not considered: the
+/// than a `Filter`, a `Projection`, a `SubqueryAlias`, an `Unnest`, a join
+/// whose condition reads no binding unless it is an inner join, the left input
+/// of an ASOF join or the continuation of a materialized CTE, by a projection,
+/// by an input of a join that the join doesn't preserve, or below such an
+/// operator. Bindings read in subqueries of `plan` are not considered: the
 /// caller declines a dependent join whose right input has such a subquery.
 ///
 /// The path from each removed conjunct to the top of `plan` passes only
-/// through filters, projections, aliases, unnests, inner joins, left inputs of
-/// ASOF joins and continuations of materialized CTEs. Filters, projections and
-/// aliases evaluate each row on its own, an unnest turns each row into rows of
-/// its own, an inner join returns the same rows when a conjunct of its
-/// condition or of a filter of its input is evaluated above it instead, an
-/// ASOF join keeps each row of its left input once and matches it on its own,
-/// and a materialized CTE returns the rows of its continuation. So a join with
-/// the removed conjuncts as condition matches the same rows as the dependent
-/// join.
+/// through filters, projections, aliases, unnests, preserved inputs of joins,
+/// conditions of inner joins, left inputs of ASOF joins and continuations of
+/// materialized CTEs. Filters, projections and aliases evaluate each row on
+/// its own, an unnest turns each row into rows of its own, a join returns each
+/// row of a preserved input with its columns unchanged or not at all, an inner
+/// join returns the same rows when a conjunct of its condition is evaluated
+/// above it instead, an ASOF join keeps each row of its left input once and
+/// matches it on its own, and a materialized CTE returns the rows of its
+/// continuation. So a join with the removed conjuncts as condition matches the
+/// same rows as the dependent join.
 pub(super) fn pull_up(
     plan: LogicalPlan,
     bindings: &[Column],
@@ -71,10 +76,8 @@ pub(super) fn pull_up(
             pull_up_from_materialized_cte(cte, bindings)
         }
         LogicalPlan::AsOfJoin(join) => pull_up_through_asof_join(join, bindings),
-        LogicalPlan::Join(join)
-            if join.join_type == JoinType::Inner && !join.null_aware =>
-        {
-            pull_up_through_inner_join(join, bindings)
+        LogicalPlan::Join(join) if !join.null_aware => {
+            pull_up_through_join(join, bindings)
         }
         _ => Ok(None),
     }
@@ -277,14 +280,37 @@ fn pull_up_from_materialized_cte(
     }))
 }
 
-/// Pulls the predicates up out of both inputs of an inner join, and removes the
-/// conjuncts that read a binding from its condition. An equality of the join's
-/// keys becomes `=`, or `IS NOT DISTINCT FROM` if the join matches NULL with
-/// NULL.
-fn pull_up_through_inner_join(
-    join: Join,
-    bindings: &[Column],
-) -> Result<Option<PulledUp>> {
+/// Pulls the predicates up out of the inputs of a join that the join
+/// preserves (see `lr_is_preserved`): both inputs of an inner join, and for
+/// example the left input of a left join. A predicate on such an input reads
+/// only its columns, which the join returns unchanged, so it gives the same
+/// rows above the join. A binding read by an input that the join doesn't
+/// preserve stops the pull-up.
+///
+/// Removes the conjuncts that read a binding from the condition of an inner
+/// join. An equality of the join's keys becomes `=`, or `IS NOT DISTINCT FROM`
+/// if the join matches NULL with NULL. In the condition of another join, a
+/// conjunct decides which rows match and which are filled with NULL, so a
+/// binding read there stops the pull-up.
+fn pull_up_through_join(join: Join, bindings: &[Column]) -> Result<Option<PulledUp>> {
+    let (left_preserved, right_preserved) = lr_is_preserved(join.join_type);
+    if (!left_preserved && reads_binding(&join.left, bindings)?)
+        || (!right_preserved && reads_binding(&join.right, bindings)?)
+    {
+        return Ok(None);
+    }
+    if join.join_type != JoinType::Inner {
+        let condition = join
+            .on
+            .iter()
+            .flat_map(|(left_key, right_key)| [left_key, right_key])
+            .chain(&join.filter);
+        for expr in condition {
+            if contains_binding(expr, bindings)? {
+                return Ok(None);
+            }
+        }
+    }
     let Join {
         left,
         right,

@@ -1359,6 +1359,66 @@ SELECT o.id, (SELECT count(*) FROM (SELECT i.v FROM li i EXCEPT SELECT j.w + 5 F
 3 1
 4 1
 
+# A left join returns each row of its left input with its columns
+# unchanged, so the rule pulls a filter that reads a binding up out of the
+# left input, and builds no D.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k) AS i LEFT JOIN lj j ON i.id = j.id WHERE j.w IS NULL) ORDER BY o.id;
+----
+1
+
+query IB
+SELECT o.id, EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k) AS i LEFT JOIN lj j ON i.id = j.id WHERE j.w IS NULL) AS e FROM lo o ORDER BY o.id;
+----
+1 true
+2 false
+3 false
+4 false
+
+query TT
+EXPLAIN SELECT o.id, EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k) AS i LEFT JOIN lj j ON i.id = j.id WHERE j.w IS NULL) AS e FROM lo o;
+----
+logical_plan
+01)Projection: o.id, __dj_right_1.mark AS e
+02)--LeftMark Join: o.k = __dj_right_1.k
+03)----SubqueryAlias: o
+04)------TableScan: lo projection=[id, k]
+05)----SubqueryAlias: __dj_right_1
+06)------Projection: i.k
+07)--------Filter: j.w IS NULL
+08)----------Projection: i.k, j.w
+09)------------Left Join: i.id = j.id
+10)--------------SubqueryAlias: i
+11)----------------TableScan: li projection=[id, k]
+12)--------------SubqueryAlias: j
+13)----------------TableScan: lj projection=[id, w]
+
+# The same for the right input of a right join.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM lj j RIGHT JOIN (SELECT * FROM li WHERE li.k = o.k) AS i ON i.id = j.id WHERE j.w IS NULL) ORDER BY o.id;
+----
+1
+
+# The right input of a left join gets D: its columns are NULL for a row of
+# the left input without a match, which a filter above the join would drop.
+query IB
+SELECT o.id, EXISTS (SELECT 1 FROM lj j LEFT JOIN (SELECT * FROM li WHERE li.k = o.k) AS i ON i.id = j.id WHERE i.v IS NULL AND j.w > 10) AS e FROM lo o ORDER BY o.id;
+----
+1 true
+2 true
+3 true
+4 true
+
+# The condition of a left join decides which rows of the right input match,
+# so a binding read there gets D as well.
+query IB
+SELECT o.id, EXISTS (SELECT 1 FROM li i LEFT JOIN lj j ON i.id = j.id AND j.w > o.t WHERE j.w IS NULL AND i.v < 15) AS e FROM lo o ORDER BY o.id;
+----
+1 true
+2 true
+3 false
+4 false
+
 statement ok
 DROP TABLE lo;
 
