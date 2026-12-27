@@ -2,10 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::panic::RefUnwindSafe;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use allocator_api2::alloc::{AllocError, Allocator, Global};
+use allocator_api2::vec::Vec as AllocVec;
 
 struct Account {
     id: usize,
@@ -28,7 +33,7 @@ fn slots() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-fn account(id: IdAllocator) -> Option<Arc<Account>> {
+fn account(id: TrackingAllocator) -> Option<Arc<Account>> {
     let registry = slots().lock().unwrap_or_else(|error| error.into_inner());
     match registry.slots.get(id.0) {
         Some(Slot::Live(account)) => account.upgrade(),
@@ -47,15 +52,26 @@ impl Drop for Account {
     }
 }
 
-type ReleaseCallback = Arc<dyn Fn(&TrackedAllocator) + Send + Sync + RefUnwindSafe>;
+type ReleaseCallback = Arc<dyn Fn(&MemoryAccount) + Send + Sync + RefUnwindSafe>;
 
+/// Shared owner of an account for tracked allocations.
+///
+/// All allocations and thread-local deltas must be settled before the last
+/// account owner is dropped. Allocator handles do not extend its lifetime.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 #[derive(Clone)]
-pub struct TrackedAllocator {
+pub struct MemoryAccount {
     account: Arc<Account>,
     on_release: Option<ReleaseCallback>,
 }
 
-impl Default for TrackedAllocator {
+impl Default for MemoryAccount {
     fn default() -> Self {
         let mut spare = Vec::new();
         loop {
@@ -106,32 +122,83 @@ impl Default for TrackedAllocator {
     }
 }
 
-impl TrackedAllocator {
-    pub(super) fn id(&self) -> IdAllocator {
-        IdAllocator(self.account.id)
+impl MemoryAccount {
+    /// Returns a copyable allocator handle that does not keep this account alive.
+    ///
+    /// All allocations using the handle must be released and every thread-local
+    /// delta published before the last account owner is dropped.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn allocator(&self) -> TrackingAllocator {
+        TrackingAllocator(self.account.id)
     }
 
+    /// Publishes the current thread’s pending accounting delta.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
     pub fn publish(&self) {
-        let delta = self.id().take_delta();
+        let delta = self.allocator().take_delta();
         if delta != 0 {
             self.account.published.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
+    /// Returns the published allocation total, including the current thread’s delta.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
     pub fn requested(&self) -> usize {
         // Unpublished concurrent deltas are not part of this snapshot.
         self.signed_requested().max(0) as usize
     }
 
+    /// Returns the account identifier for tracing.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
     pub fn account_id(&self) -> usize {
         self.account.id
     }
 
+    /// Sets the callback used when tracked buffers are released.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
     pub fn set_on_release(&mut self, callback: ReleaseCallback) {
         self.on_release = Some(callback);
     }
 
-    pub(super) fn publish_release(&self) {
+    /// Notifies the release callback, or publishes the current thread’s delta.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn publish_release(&self) {
         if let Some(callback) = &self.on_release {
             callback(self);
         } else {
@@ -139,27 +206,49 @@ impl TrackedAllocator {
         }
     }
 
-    pub(super) fn signed_requested(&self) -> isize {
+    fn signed_requested(&self) -> isize {
         self.publish();
         self.account.published.load(Ordering::Relaxed)
     }
 }
 
+/// Copyable allocation handle for a [`MemoryAccount`].
+///
+/// The handle does not extend the account lifetime. All allocations made
+/// through it must be released and every thread-local delta published before
+/// the last account owner is dropped.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(super) struct IdAllocator(usize);
+pub struct TrackingAllocator(usize);
+
+/// Vector whose allocation capacity is charged to a [`MemoryAccount`].
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub type TrackedVec<T> = AllocVec<T, TrackingAllocator>;
 
 thread_local! {
     static LOCAL: UnsafeCell<Vec<isize>> = const { UnsafeCell::new(Vec::new()) };
 }
 
-impl IdAllocator {
+impl TrackingAllocator {
     #[inline(always)]
-    pub(super) fn charge(self, bytes: usize) {
+    fn charge(self, bytes: usize) {
         self.record(bytes as isize);
     }
 
     #[inline(always)]
-    pub(super) fn release(self, bytes: usize) {
+    fn release(self, bytes: usize) {
         self.record((bytes as isize).wrapping_neg());
     }
 
@@ -214,28 +303,43 @@ impl IdAllocator {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct PublishOnDrop(pub(super) TrackedAllocator, pub(super) bool);
-
-impl PublishOnDrop {
-    pub(super) fn new(allocator: &TrackedAllocator) -> Self {
-        Self(allocator.clone(), true)
+// SAFETY: every request is forwarded to `Global`, so a block is only reported
+// as allocated when `Global` allocated it, and the pointer and layout passed
+// back to each method are the ones `Global` produced.
+unsafe impl Allocator for TrackingAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = Global.allocate(layout)?;
+        self.charge(layout.size());
+        Ok(ptr)
     }
-}
 
-impl std::ops::Deref for PublishOnDrop {
-    type Target = TrackedAllocator;
-
-    fn deref(&self) -> &TrackedAllocator {
-        &self.0
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { Global.deallocate(ptr, layout) };
+        self.release(layout.size());
     }
-}
 
-impl Drop for PublishOnDrop {
-    fn drop(&mut self) {
-        if self.1 {
-            self.0.publish();
-        }
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = unsafe { Global.grow(ptr, old_layout, new_layout)? };
+        // `Allocator::grow` requires the new layout to be the larger one
+        self.charge(new_layout.size() - old_layout.size());
+        Ok(ptr)
+    }
+
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = unsafe { Global.shrink(ptr, old_layout, new_layout)? };
+        // `Allocator::shrink` requires the new layout to be the smaller one
+        self.release(old_layout.size() - new_layout.size());
+        Ok(ptr)
     }
 }
 
@@ -243,14 +347,14 @@ impl Drop for PublishOnDrop {
 mod tests {
     use std::sync::{Arc, Weak};
 
-    use super::{Slot, TrackedAllocator, slots};
+    use super::{MemoryAccount, Slot, slots};
 
     #[test]
     fn dropped_account_releases_its_registry_slot() {
-        let allocator = TrackedAllocator::default();
-        let id = allocator.id().0;
-        let old = Arc::downgrade(&allocator.account);
-        drop(allocator);
+        let account = MemoryAccount::default();
+        let id = account.account_id();
+        let old = Arc::downgrade(&account.account);
+        drop(account);
 
         let registry = slots().lock().unwrap_or_else(|error| error.into_inner());
         if let Slot::Live(current) = &registry.slots[id] {
@@ -261,12 +365,12 @@ mod tests {
 
     #[test]
     fn negative_snapshot_is_clamped_after_summing_shards() {
-        let allocator = TrackedAllocator::default();
-        allocator.id().release(64);
-        assert_eq!(allocator.signed_requested(), -64);
-        assert_eq!(allocator.requested(), 0);
-        allocator.id().charge(64);
-        assert_eq!(allocator.signed_requested(), 0);
-        assert_eq!(allocator.requested(), 0);
+        let account = MemoryAccount::default();
+        account.allocator().release(64);
+        assert_eq!(account.signed_requested(), -64);
+        assert_eq!(account.requested(), 0);
+        account.allocator().charge(64);
+        assert_eq!(account.signed_requested(), 0);
+        assert_eq!(account.requested(), 0);
     }
 }

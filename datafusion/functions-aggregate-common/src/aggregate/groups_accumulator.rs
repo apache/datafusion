@@ -10,13 +10,9 @@ pub mod bool_op;
 pub mod nulls;
 pub mod prim_op;
 
-use std::alloc::Layout;
 use std::mem::size_of;
-use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
-use allocator_api2::alloc::{AllocError, Allocator, Global};
-use allocator_api2::vec::Vec as AllocVec;
 use arrow::array::new_empty_array;
 use arrow::{
     array::{ArrayRef, AsArray, BooleanArray, PrimitiveArray},
@@ -25,6 +21,7 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
+use datafusion_common::memory_tracking::{MemoryAccount, TrackedVec, TrackingAllocator};
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
@@ -108,18 +105,14 @@ pub struct GroupsAccumulatorAdapter {
 
     factory: Box<dyn Fn() -> Result<Box<dyn Accumulator>> + Send>,
 
-    /// Shared allocator and live byte count of the buffers the adapter owns:
+    /// Shared account and live byte count of the buffers the adapter owns:
     /// the row indices of each group and the scratch buffers.
-    allocator: PublishOnDrop,
+    account: PublishOnDrop,
 }
-
-/// Buffer whose capacity is charged to the adapter's [`TrackedAllocator`] for
-/// as long as the buffer is alive.
-type TrackedVec<T> = AllocVec<T, IdAllocator>;
 
 struct IndicesOwner {
     indices: Option<TrackedVec<u32>>,
-    allocator: TrackedAllocator,
+    account: MemoryAccount,
 }
 
 impl AsRef<[u32]> for IndicesOwner {
@@ -132,7 +125,7 @@ impl Drop for IndicesOwner {
     fn drop(&mut self) {
         if self.indices.is_some() {
             drop(self.indices.take());
-            self.allocator.publish_release();
+            self.account.publish_release();
         }
     }
 }
@@ -163,7 +156,7 @@ const MAX_RETAINED_SCRATCH_ENTRIES: usize = 64 * 1024;
 const SCRATCH_RETAIN_RATIO: usize = 4;
 
 impl Scratch {
-    fn new(allocator: IdAllocator) -> Self {
+    fn new(allocator: TrackingAllocator) -> Self {
         Self {
             groups_with_rows: TrackedVec::new_in(allocator),
             offsets: TrackedVec::new_in(allocator),
@@ -219,7 +212,7 @@ struct AccumulatorState {
 }
 
 impl AccumulatorState {
-    fn new(accumulator: Box<dyn Accumulator>, allocator: IdAllocator) -> Self {
+    fn new(accumulator: Box<dyn Accumulator>, allocator: TrackingAllocator) -> Self {
         Self {
             accumulator,
             indices: TrackedVec::new_in(allocator),
@@ -235,56 +228,28 @@ impl AccumulatorState {
     }
 }
 
-mod tracking;
-use tracking::{IdAllocator, PublishOnDrop};
+#[derive(Clone)]
+struct PublishOnDrop(MemoryAccount, bool);
 
-/// Shared accounting for adapter-owned buffers.
-///
-/// # Public Only for Internal Use:
-///
-/// This is not a public API; see [API policy] for details.
-///
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-pub use tracking::TrackedAllocator;
-
-// SAFETY: every request is forwarded to `Global`, so a block is only reported
-// as allocated when `Global` allocated it, and the pointer and layout passed
-// back to each method are the ones `Global` produced.
-unsafe impl Allocator for IdAllocator {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let ptr = Global.allocate(layout)?;
-        self.charge(layout.size());
-        Ok(ptr)
+impl PublishOnDrop {
+    fn new(account: &MemoryAccount) -> Self {
+        Self(account.clone(), true)
     }
+}
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        unsafe { Global.deallocate(ptr, layout) };
-        self.release(layout.size());
+impl std::ops::Deref for PublishOnDrop {
+    type Target = MemoryAccount;
+
+    fn deref(&self) -> &MemoryAccount {
+        &self.0
     }
+}
 
-    unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        let ptr = unsafe { Global.grow(ptr, old_layout, new_layout)? };
-        // `Allocator::grow` requires the new layout to be the larger one
-        self.charge(new_layout.size() - old_layout.size());
-        Ok(ptr)
-    }
-
-    unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        let ptr = unsafe { Global.shrink(ptr, old_layout, new_layout)? };
-        // `Allocator::shrink` requires the new layout to be the smaller one
-        self.release(old_layout.size() - new_layout.size());
-        Ok(ptr)
+impl Drop for PublishOnDrop {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.publish();
+        }
     }
 }
 
@@ -295,7 +260,7 @@ impl GroupsAccumulatorAdapter {
     where
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
     {
-        Self::new_with_tracker_inner(factory, TrackedAllocator::default(), false)
+        Self::new_with_tracker_inner(factory, MemoryAccount::default(), false)
     }
 
     /// Create an adapter whose buffer account is owned by the execution layer.
@@ -306,38 +271,34 @@ impl GroupsAccumulatorAdapter {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    pub fn new_with_shared_tracker<F>(factory: F, allocator: TrackedAllocator) -> Self
+    pub fn new_with_shared_tracker<F>(factory: F, account: MemoryAccount) -> Self
     where
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
     {
-        Self::new_with_tracker_inner(factory, allocator, true)
+        Self::new_with_tracker_inner(factory, account, true)
     }
 
     #[cfg(test)]
-    fn new_with_tracker<F>(factory: F, allocator: TrackedAllocator) -> Self
+    fn new_with_tracker<F>(factory: F, account: MemoryAccount) -> Self
     where
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
     {
-        Self::new_with_tracker_inner(factory, allocator, false)
+        Self::new_with_tracker_inner(factory, account, false)
     }
 
-    fn new_with_tracker_inner<F>(
-        factory: F,
-        allocator: TrackedAllocator,
-        shared: bool,
-    ) -> Self
+    fn new_with_tracker_inner<F>(factory: F, account: MemoryAccount, shared: bool) -> Self
     where
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
     {
-        let scratch = Scratch::new(allocator.id());
+        let scratch = Scratch::new(account.allocator());
         Self {
             factory: Box::new(factory),
-            states: TrackedVec::new_in(allocator.id()),
+            states: TrackedVec::new_in(account.allocator()),
             allocation_bytes: 0,
             metrics: None,
             grouped_update_metric: OnceLock::new(),
             scratch,
-            allocator: PublishOnDrop(allocator, !shared),
+            account: PublishOnDrop(account, !shared),
         }
     }
 
@@ -370,7 +331,7 @@ impl GroupsAccumulatorAdapter {
         let new_accumulators = total_num_groups - self.states.len();
         for _ in 0..new_accumulators {
             let accumulator = self.create_accumulator()?;
-            let state = AccumulatorState::new(accumulator, self.allocator.id());
+            let state = AccumulatorState::new(accumulator, self.account.allocator());
             self.add_allocation(state.size());
             self.states.push(state);
         }
@@ -413,10 +374,7 @@ impl GroupsAccumulatorAdapter {
     where
         F: Fn(&mut dyn Accumulator, &[ArrayRef]) -> Result<()>,
     {
-        let _publish = self
-            .allocator
-            .1
-            .then(|| PublishOnDrop::new(&self.allocator));
+        let _publish = self.account.1.then(|| PublishOnDrop::new(&self.account));
         self.make_accumulators_if_needed(total_num_groups)?;
 
         assert_eq!(values[0].len(), group_indices.len());
@@ -472,7 +430,7 @@ impl GroupsAccumulatorAdapter {
         let empty = TrackedVec::new_in(*batch_indices.allocator());
         let indices_owner = IndicesOwner {
             indices: Some(std::mem::replace(batch_indices, empty)),
-            allocator: (*self.allocator).clone(),
+            account: (*self.account).clone(),
         };
         let indices_buffer = ScalarBuffer::<u32>::from_owner(indices_owner);
         let indices_array = PrimitiveArray::<UInt32Type>::new(indices_buffer, None);
@@ -605,10 +563,10 @@ impl GroupsAccumulatorAdapter {
         let states = match emit_to {
             EmitTo::All => std::mem::replace(
                 &mut self.states,
-                TrackedVec::new_in(self.allocator.id()),
+                TrackedVec::new_in(self.account.allocator()),
             ),
             EmitTo::First(n) if n <= self.states.len() / 2 => {
-                let mut taken = TrackedVec::with_capacity_in(n, self.allocator.id());
+                let mut taken = TrackedVec::with_capacity_in(n, self.account.allocator());
                 taken.extend(self.states.drain(..n));
                 taken
             }
@@ -628,7 +586,7 @@ impl GroupsAccumulatorAdapter {
 
     /// Release the scratch buffers. The next batch allocates them again.
     fn free_scratch(&mut self) {
-        self.scratch = Scratch::new(self.allocator.id());
+        self.scratch = Scratch::new(self.account.allocator());
     }
 
     /// Adjusts the allocation for something that started with
@@ -669,10 +627,7 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        let _publish = self
-            .allocator
-            .1
-            .then(|| PublishOnDrop::new(&self.allocator));
+        let _publish = self.account.1.then(|| PublishOnDrop::new(&self.account));
         let states = self.take_states(emit_to);
 
         let results: Vec<ScalarValue> = states
@@ -713,10 +668,7 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
 
     // filtered_null_mask(opt_filter, &values);
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let _publish = self
-            .allocator
-            .1
-            .then(|| PublishOnDrop::new(&self.allocator));
+        let _publish = self.account.1.then(|| PublishOnDrop::new(&self.account));
         let states = self.take_states(emit_to);
         let num_states = states.len();
 
@@ -768,18 +720,15 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
 
     fn size(&self) -> usize {
         self.allocation_bytes
-            + if self.allocator.1 {
-                self.allocator.requested()
+            + if self.account.1 {
+                self.account.requested()
             } else {
                 0
             }
     }
 
     fn shrink_to_fit(&mut self) {
-        let _publish = self
-            .allocator
-            .1
-            .then(|| PublishOnDrop::new(&self.allocator));
+        let _publish = self.account.1.then(|| PublishOnDrop::new(&self.account));
         self.free_scratch();
         // Each group keeps the capacity of its row indices after a batch, so
         // a group that had many rows in the last batch still holds them
@@ -950,6 +899,14 @@ mod tests {
                 })
                 .sum::<usize>()
             + adapter.scratch.allocated_size()
+    }
+
+    fn assert_account_empty(account: &MemoryAccount) {
+        let probe = TrackedVec::<u8>::with_capacity_in(1, account.allocator());
+        assert_eq!(probe.capacity(), 1);
+        assert_eq!(account.requested(), 1);
+        drop(probe);
+        account.publish();
     }
 
     #[derive(Debug)]
@@ -1557,46 +1514,46 @@ mod tests {
     /// stays charged until that last owner is dropped.
     #[test]
     fn tracked_indices_stay_charged_until_the_last_shared_owner() {
-        let allocator = TrackedAllocator::default();
-        let mut indices: TrackedVec<u32> = TrackedVec::new_in(allocator.id());
+        let account = MemoryAccount::default();
+        let mut indices: TrackedVec<u32> = TrackedVec::new_in(account.allocator());
         indices.try_reserve(4).expect("reserve the row indices");
         indices.extend_from_slice(&[0, 1, 2, 3]);
-        let charged = allocator.requested();
+        let charged = account.requested();
         assert_eq!(charged, indices.capacity() * size_of::<u32>());
 
         let buffer = ScalarBuffer::<u32>::from_owner(IndicesOwner {
             indices: Some(indices),
-            allocator: allocator.clone(),
+            account: account.clone(),
         });
         let shared = buffer.clone();
         let Err(buffer) = buffer.try_into_owner::<IndicesOwner>() else {
             panic!("a shared buffer must not be taken back");
         };
         assert_eq!(
-            allocator.requested(),
+            account.requested(),
             charged,
             "a failed take-back keeps the allocation charged"
         );
 
         drop(shared);
         assert_eq!(
-            allocator.requested(),
+            account.requested(),
             charged,
             "the remaining owner keeps the allocation charged"
         );
         drop(buffer);
-        assert_eq!(allocator.requested(), 0);
+        assert_eq!(account.requested(), 0);
     }
 
     #[test]
     fn adapters_share_tracking_across_threads_and_release_exactly() -> Result<()> {
-        fn make_adapter(allocator: TrackedAllocator) -> GroupsAccumulatorAdapter {
+        fn make_adapter(account: MemoryAccount) -> GroupsAccumulatorAdapter {
             GroupsAccumulatorAdapter::new_with_tracker(
                 || {
                     Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
                         as Box<dyn Accumulator>)
                 },
-                allocator,
+                account,
             )
         }
 
@@ -1610,7 +1567,7 @@ mod tests {
                 + adapter.scratch.allocated_size()
         }
 
-        let tracker = TrackedAllocator::default();
+        let tracker = MemoryAccount::default();
         let mut first = make_adapter(tracker.clone());
         let mut second = make_adapter(tracker.clone());
         let first_thread = std::thread::spawn(move || -> Result<_> {
@@ -1628,31 +1585,22 @@ mod tests {
         assert!(first_bytes > 0);
         assert!(second_bytes > 0);
         assert_eq!(tracker.requested(), first_bytes + second_bytes);
-        assert_eq!(
-            tracker.signed_requested(),
-            (first_bytes + second_bytes) as isize
-        );
 
         first.shrink_to_fit();
         let first_shrunk = capacity(&first);
         assert!(first_shrunk < first_bytes);
         assert_eq!(tracker.requested(), first_shrunk + second_bytes);
-        assert_eq!(
-            tracker.signed_requested(),
-            (first_shrunk + second_bytes) as isize
-        );
         drop(first);
         assert_eq!(tracker.requested(), second_bytes);
-        assert_eq!(tracker.signed_requested(), second_bytes as isize);
         drop(second);
         assert_eq!(tracker.requested(), 0);
-        assert_eq!(tracker.signed_requested(), 0);
+        assert_account_empty(&tracker);
         Ok(())
     }
 
     #[test]
     fn adapter_publishes_before_a_live_writer_hands_it_off() {
-        let tracker = TrackedAllocator::default();
+        let tracker = MemoryAccount::default();
         let producer_tracker = tracker.clone();
         let (adapter_tx, adapter_rx) = std::sync::mpsc::channel();
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
@@ -1697,16 +1645,16 @@ mod tests {
                 .as_primitive::<Int64Type>(),
             &Int64Array::from(vec![Some(8), Some(2)])
         );
-        assert_eq!(tracker.signed_requested(), 0);
+        assert_account_empty(&tracker);
         drop(adapter);
-        assert_eq!(tracker.signed_requested(), 0);
+        assert_account_empty(&tracker);
         exit_tx.send(()).unwrap();
         writer.join().unwrap();
     }
 
     #[test]
     fn adapter_publishes_after_failed_update_before_writer_exits() {
-        let tracker = TrackedAllocator::default();
+        let tracker = MemoryAccount::default();
         let producer_tracker = tracker.clone();
         let (adapter_tx, adapter_rx) = std::sync::mpsc::channel();
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
@@ -1732,18 +1680,18 @@ mod tests {
         let adapter = adapter_rx.recv().unwrap();
         assert!(adapter.states.capacity() > 0);
         assert_eq!(
-            tracker.signed_requested(),
-            (expected_size(&adapter) - adapter.allocation_bytes) as isize
+            tracker.requested(),
+            expected_size(&adapter) - adapter.allocation_bytes
         );
         drop(adapter);
-        assert_eq!(tracker.signed_requested(), 0);
+        assert_account_empty(&tracker);
         exit_tx.send(()).unwrap();
         writer.join().unwrap();
     }
 
     #[test]
     fn shared_tracker_adapter_reports_only_accumulator_state() -> Result<()> {
-        let tracker = TrackedAllocator::default();
+        let tracker = MemoryAccount::default();
         let mut adapter = GroupsAccumulatorAdapter::new_with_shared_tracker(
             || {
                 Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
@@ -1766,7 +1714,7 @@ mod tests {
 
     #[test]
     fn shared_indices_owner_publishes_last_drop_on_another_live_thread() -> Result<()> {
-        let tracker = TrackedAllocator::default();
+        let tracker = MemoryAccount::default();
         let mut adapter = GroupsAccumulatorAdapter::new_with_tracker(
             || {
                 Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
@@ -1778,12 +1726,12 @@ mod tests {
         adapter.update_batch(&[values], &[0, 1, 2, 3], None, 4)?;
         let indices = std::mem::replace(
             &mut adapter.scratch.batch_indices,
-            TrackedVec::new_in(tracker.id()),
+            TrackedVec::new_in(tracker.allocator()),
         );
         let bytes = indices.capacity() * size_of::<u32>();
         let buffer = ScalarBuffer::<u32>::from_owner(IndicesOwner {
             indices: Some(indices),
-            allocator: tracker.clone(),
+            account: tracker.clone(),
         });
         let shared = buffer.clone();
         drop(buffer);
@@ -1798,7 +1746,7 @@ mod tests {
             let _ = exit_rx.recv();
         });
         done_rx.recv().unwrap();
-        assert_eq!(tracker.signed_requested(), 0);
+        assert_account_empty(&tracker);
         exit_tx.send(()).unwrap();
         writer.join().unwrap();
         Ok(())
@@ -1807,19 +1755,19 @@ mod tests {
     #[test]
     fn shared_owner_release_invokes_callback_on_final_thread() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let mut tracker = TrackedAllocator::default();
+        let mut tracker = MemoryAccount::default();
         let observed = Arc::new(AtomicUsize::new(usize::MAX));
         let captured = Arc::clone(&observed);
         tracker.set_on_release(Arc::new(move |tracker| {
             captured.store(tracker.requested(), Ordering::SeqCst);
         }));
-        let mut indices: TrackedVec<u32> = TrackedVec::new_in(tracker.id());
+        let mut indices: TrackedVec<u32> = TrackedVec::new_in(tracker.allocator());
         indices.extend_from_slice(&[1, 2, 3, 4]);
         let bytes = tracker.requested();
         assert!(bytes > 0);
         let buffer = ScalarBuffer::<u32>::from_owner(IndicesOwner {
             indices: Some(indices),
-            allocator: tracker.clone(),
+            account: tracker.clone(),
         });
         let shared = buffer.clone();
         drop(buffer);

@@ -14,10 +14,10 @@ use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
-use datafusion_functions_aggregate_common::aggregate::groups_accumulator::TrackedAllocator;
 use futures::stream::{Stream, StreamExt};
 
 use super::aggregate_hash_table::{
@@ -40,7 +40,7 @@ struct SharedBufferReservation {
 }
 
 impl SharedBufferReservation {
-    fn sync(&self, tracker: &TrackedAllocator, allow_growth: bool) -> Result<()> {
+    fn sync(&self, tracker: &MemoryAccount, allow_growth: bool) -> Result<()> {
         let reservation = self.reservation.lock().unwrap_or_else(|e| e.into_inner());
         let before = reservation.size();
         let requested = tracker.requested();
@@ -64,13 +64,13 @@ impl SharedBufferReservation {
 }
 
 struct HashBufferAccount {
-    tracker: TrackedAllocator,
+    tracker: MemoryAccount,
     reservation: Mutex<Weak<SharedBufferReservation>>,
 }
 
 #[derive(Clone)]
 struct HashBufferLease {
-    tracker: TrackedAllocator,
+    tracker: MemoryAccount,
     reservation: Arc<SharedBufferReservation>,
 }
 
@@ -103,7 +103,7 @@ impl HashBufferAccount {
             _ => return None,
         };
         let account = context.task_extension(node, || Self {
-            tracker: TrackedAllocator::default(),
+            tracker: MemoryAccount::default(),
             reservation: Mutex::new(Weak::new()),
         });
         let mut weak = account

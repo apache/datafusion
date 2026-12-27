@@ -1911,6 +1911,7 @@ dependencies = [
 name = "datafusion-common"
 version = "57.0.0-dev"
 dependencies = [
+ "allocator-api2",
  "arrow",
  "arrow-ipc",
  "arrow-schema",
@@ -2343,7 +2344,6 @@ dependencies = [
 name = "datafusion-functions-aggregate-common"
 version = "57.0.0-dev"
 dependencies = [
- "allocator-api2",
  "arrow",
  "criterion",
  "datafusion-common",

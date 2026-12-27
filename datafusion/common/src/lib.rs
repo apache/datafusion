@@ -38,6 +38,15 @@ pub mod format;
 pub mod hash_utils;
 pub mod heap_size;
 pub mod instant;
+/// Shared allocation tracking for DataFusion components.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub mod memory_tracking;
 pub mod metadata;
 pub mod nested_struct;
 mod null_equality;
