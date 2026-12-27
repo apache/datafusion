@@ -34,7 +34,7 @@ use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
-    HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
+    DataFusionError, HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
     memory_pool::{MemoryConsumer, MemoryReservation, proxy::VecAllocExt},
@@ -321,7 +321,7 @@ impl TopKDynamicFilters {
         Arc::clone(&self.expr)
     }
 
-    fn mark_topk_emitted(&self) {
+    pub(crate) fn mark_topk_emitted(&self) {
         let previous = self
             .remaining_topk_emitters
             .try_update(
@@ -413,6 +413,18 @@ impl TopK {
     /// Insert `batch`, remembering if any of its values are among
     /// the top k seen so far.
     pub fn insert_batch(&mut self, batch: RecordBatch) -> Result<()> {
+        match self.insert_batch_may_spill(batch)? {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Reports a reservation failure separately from other errors. The heap
+    /// already contains this batch's winners when it asks the pool for memory.
+    pub(crate) fn insert_batch_may_spill(
+        &mut self,
+        batch: RecordBatch,
+    ) -> Result<Option<DataFusionError>> {
         // Updates on drop
         let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
         let _timer = elapsed_compute.timer();
@@ -429,7 +441,7 @@ impl TopK {
             // The heap is unchanged, but a fully rejected batch can still prove
             // that the shared sort prefix has passed the heap boundary.
             self.attempt_early_completion(&batch)?;
-            return Ok(());
+            return Ok(None);
         }
 
         // Sort keys are only needed once some row passes the threshold
@@ -491,7 +503,12 @@ impl TopK {
             self.heap.maybe_compact()?;
 
             // update memory reservation
-            self.reservation.try_resize(self.size())?;
+            if let Err(error) = self.reservation.try_resize(self.size()) {
+                if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
+                    return Ok(Some(error));
+                }
+                return Err(error);
+            }
 
             // flag the topK as finished if we know that all
             // subsequent batches are guaranteed to be greater (by byte order, after row conversion) than the top K,
@@ -506,7 +523,7 @@ impl TopK {
             self.attempt_early_completion(&batch_entry.batch)?;
         }
 
-        Ok(())
+        Ok(None)
     }
 
     fn find_new_topk_items(
@@ -840,6 +857,60 @@ impl TopK {
 
         prefix_converter.append(scratch, &prefix_columns)?;
         Ok(())
+    }
+
+    /// Enumerate the winning prefix in sorted order without marking the
+    /// dynamic filter complete or materializing all output in one batch.
+    pub(crate) fn into_spill_batches(
+        self,
+    ) -> impl Iterator<Item = Result<RecordBatch>> + Send {
+        let Self {
+            batch_size,
+            reservation,
+            heap: TopKHeap {
+                inner, mut store, ..
+            },
+            ..
+        } = self;
+        let mut rows = inner.into_sorted_vec().into_iter();
+        let mut pending = VecDeque::new();
+        std::iter::from_fn(move || {
+            if let Some(batch) = pending.pop_front() {
+                return Some(Ok(batch));
+            }
+            let chunk: Vec<_> = rows.by_ref().take(batch_size).collect();
+            if chunk.is_empty() {
+                return None;
+            }
+
+            let mut fitting = Vec::new();
+            let result = {
+                let mut batches = Vec::new();
+                let mut positions = HashMap::new();
+                let mut indices = Vec::with_capacity(chunk.len());
+                for row in &chunk {
+                    let position = *positions.entry(row.batch_id).or_insert_with(|| {
+                        let position = batches.len();
+                        batches.push(&store.batches[&row.batch_id].batch);
+                        position
+                    });
+                    indices.push((position, row.index));
+                }
+                let mut remap = vec![usize::MAX; batches.len()];
+                interleave_fitting(&batches, &indices, &mut remap, &mut fitting)
+            };
+
+            for row in chunk {
+                store.unuse(row.batch_id);
+            }
+            // Keep the original grant while references to its input remain.
+            let _reservation = &reservation;
+            if let Err(error) = result {
+                return Some(Err(error));
+            }
+            pending = fitting.into();
+            pending.pop_front().map(Ok)
+        })
     }
 
     /// Returns the top k results broken into `batch_size` [`RecordBatch`]es, consuming the heap
