@@ -28,8 +28,8 @@ use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
 use datafusion_expr::{
     Aggregate, BinaryExpr, Cast, Distinct, EmptyRelation, Expr, ExprSchemable, FetchType,
-    LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, Operator, SkipType, Window,
-    expr, lit,
+    LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, Operator, SkipType, Subquery,
+    Window, expr, lit,
 };
 
 /// This struct rewrite the sub query plan by pull up the correlated
@@ -1309,6 +1309,105 @@ pub(crate) fn check_alias_keeps_column_name(
         );
     }
     Ok(())
+}
+
+/// Returns true if a subquery nested in `subquery` reads a column of
+/// `outer_schema` as an outer reference.
+///
+/// Decorrelating `subquery` makes it the right input of a join with the plan
+/// whose schema is `outer_schema`. A subquery nested in it cannot read that
+/// plan's columns there, so the rules leave such a subquery correlated. For
+/// example, in `SELECT g FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE EXISTS
+/// (SELECT 1 FROM t2 WHERE t2.c = t0.g))`, the middle subquery reads no column
+/// of `t0`, but the subquery nested in it does.
+pub(crate) fn nested_subquery_reads_outer_columns(
+    subquery: &LogicalPlan,
+    outer_schema: &DFSchema,
+) -> Result<bool> {
+    let mut found = false;
+    for_each_nested_subquery(subquery, &mut |nested, scope| {
+        found |= free_outer_references(nested)?
+            .iter()
+            .any(|col| !binds(scope, col) && outer_schema.has_column(col));
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Returns the outer references of `plan` that no plan inside it provides.
+///
+/// An outer reference reads a column of the nearest enclosing plan that has
+/// it. So a reference in a nested subquery escapes `plan` only if the plan
+/// whose expressions hold that subquery lacks the column.
+fn free_outer_references(plan: &LogicalPlan) -> Result<Vec<Column>> {
+    let mut free = vec![];
+    plan.apply(|node| {
+        // The subquery of a lateral join is visited below, with its scope.
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let Expr::OuterReferenceColumn(_, col) = expr {
+                    free.push(col.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    for_each_nested_subquery(plan, &mut |nested, scope| {
+        free.extend(
+            free_outer_references(nested)?
+                .into_iter()
+                .filter(|col| !binds(scope, col)),
+        );
+        Ok(())
+    })?;
+    Ok(free)
+}
+
+/// Calls `f` with each subquery nested in `plan` and with the schemas whose
+/// columns that subquery can read as outer references.
+///
+/// Subqueries nested more deeply, inside those subqueries, are not visited.
+fn for_each_nested_subquery(
+    plan: &LogicalPlan,
+    f: &mut impl FnMut(&LogicalPlan, &[&DFSchemaRef]) -> Result<()>,
+) -> Result<()> {
+    plan.apply(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let LogicalPlan::Join(join) = node
+            && let Some(lateral) = lateral_subquery(&join.right)
+        {
+            f(&lateral.subquery, &[join.left.schema()])?;
+        }
+        let scope: Vec<_> = node.inputs().iter().map(|input| input.schema()).collect();
+        node.apply_subqueries(|nested| {
+            if let LogicalPlan::Subquery(nested) = nested {
+                f(&nested.subquery, &scope)?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(())
+}
+
+/// Returns the subquery of a lateral join's right input, if it has one.
+fn lateral_subquery(right: &LogicalPlan) -> Option<&Subquery> {
+    match right {
+        LogicalPlan::Subquery(subquery) => Some(subquery),
+        LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
+            LogicalPlan::Subquery(subquery) => Some(subquery),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn binds(scope: &[&DFSchemaRef], col: &Column) -> bool {
+    scope.iter().any(|schema| schema.has_column(col))
 }
 
 /// Combines join filters and qualifies their inner columns with the subquery alias.

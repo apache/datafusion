@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, check_alias_keeps_column_name,
-    join_filter_resolves,
+    join_filter_resolves, nested_subquery_reads_outer_columns,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -89,6 +89,9 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     }
 
     let subquery_plan = subquery.subquery.as_ref();
+    if nested_subquery_reads_outer_columns(subquery_plan, join.left.schema())? {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
     let original_join_filter = join.filter.clone();
 
     // Walk the subquery plan bottom-up, extracting correlated filter

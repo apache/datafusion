@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
-    join_filter_resolves,
+    join_filter_resolves, nested_subquery_reads_outer_columns,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -876,6 +876,9 @@ fn build_join(
     alias: &str,
     needs_null_aware_mark: bool,
 ) -> Result<Option<BuiltJoin>> {
+    if nested_subquery_reads_outer_columns(subquery, left.schema())? {
+        return Ok(None);
+    }
     let exists_sub_query = in_predicate_opt.is_none();
     let rewrite =
         |handle_count_bug: bool| -> Result<(LogicalPlan, PullUpCorrelatedExpr)> {
