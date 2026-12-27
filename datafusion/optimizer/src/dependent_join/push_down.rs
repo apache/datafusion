@@ -19,8 +19,8 @@ use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, powerset};
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, Unnest,
-    WindowFunctionDefinition, binary_expr, cast, lit, when,
+    MaterializedCte, MaterializedCteBuilder, MaterializedCtePlan, Operator, Projection,
+    SubqueryAlias, Union, Unnest, WindowFunctionDefinition, binary_expr, cast, lit, when,
 };
 
 use datafusion_expr::UserDefinedLogicalNodeCore;
@@ -74,6 +74,9 @@ impl Domain<'_> {
             LogicalPlan::Join(join) => self.push_through_join(join),
             LogicalPlan::SubqueryAlias(alias) => self.push_through_subquery_alias(alias),
             LogicalPlan::Unnest(unnest) => self.push_through_unnest(unnest),
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                self.push_through_materialized_cte(cte)
+            }
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
                 other.display()
@@ -419,6 +422,27 @@ impl Domain<'_> {
         };
         let unnest = Unnest::try_new(Arc::new(input), exec_columns, options)?;
         Ok(Removal::Removed(LogicalPlan::Unnest(unnest)))
+    }
+
+    /// The body of a materialized CTE is computed once for all its scans, so
+    /// the dependent join can only go into the continuation, and only if the
+    /// body reads no binding.
+    fn push_through_materialized_cte(&self, cte: MaterializedCte) -> Result<Removal> {
+        if self.is_read_by(cte.body())? {
+            return Ok(Removal::Declined(format!(
+                "the body of the materialized CTE {} reads a binding",
+                cte.name()
+            )));
+        }
+        let continuation = LogicalPlan::clone(cte.continuation());
+        let continuation = match self.push_down(continuation)? {
+            Removal::Removed(continuation) => continuation,
+            declined @ Removal::Declined(_) => return Ok(declined),
+        };
+        let cte = cte
+            .map_continuation(|_| Ok(Transformed::yes(continuation)))?
+            .data;
+        Ok(Removal::Removed(cte.into()))
     }
 
     /// Partitions each window by the columns of $D$ as well, so that it

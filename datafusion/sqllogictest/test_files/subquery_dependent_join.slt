@@ -1390,6 +1390,61 @@ DROP TABLE uno;
 statement ok
 DROP TABLE uni;
 
+# Materialized CTEs inside a subquery. Expected rows from DuckDB. sqlparser
+# only parses `MATERIALIZED` for the PostgreSQL dialect.
+statement ok
+CREATE TABLE mco(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);
+
+statement ok
+CREATE TABLE mci(k INT, v INT) AS VALUES (2, 1), (3, 2), (3, 3), (NULL, 4);
+
+statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+# The continuation reads a binding.
+query I
+SELECT k FROM mco WHERE EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT 1 FROM r WHERE r.rk = mco.k + 1) ORDER BY k;
+----
+1
+2
+
+query I
+SELECT k FROM mco WHERE NOT EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT 1 FROM r WHERE r.rk = mco.k + 1) ORDER BY k;
+----
+3
+NULL
+
+query I
+SELECT k FROM mco WHERE v / 10 IN (WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM mci) SELECT rv FROM r WHERE r.rk = mco.k) ORDER BY k;
+----
+3
+
+# An aggregate in the continuation: row 1 has no match and counts 0.
+query I
+SELECT k FROM mco WHERE v / 10 - 1 IN (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT count(*) FROM r WHERE r.rk = mco.k) ORDER BY k;
+----
+1
+2
+3
+
+# Two scans of the CTE in the continuation.
+query IB
+SELECT k, v / 10 - 1 IN (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT count(*) FROM r a JOIN r b ON a.rk = b.rk WHERE a.rk = mco.k) AS m FROM mco ORDER BY k;
+----
+1 true
+2 true
+3 false
+NULL false
+
+statement ok
+SET datafusion.sql_parser.dialect = generic;
+
+statement ok
+DROP TABLE mco;
+
+statement ok
+DROP TABLE mci;
+
 # Nested subqueries. Expected rows from DuckDB.
 
 statement ok
