@@ -16,8 +16,8 @@ use crate::execution::session_state::SessionStateBuilder;
 use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
-        CatalogProvider, CatalogProviderFactory, CatalogProviderList, TableProvider,
-        TableProviderFactory,
+        CatalogProvider, CatalogProviderFactory, CatalogProviderList,
+        DynamicFileSchemaProvider, TableProvider, TableProviderFactory,
     },
     dataframe::DataFrame,
     datasource::listing::{
@@ -71,7 +71,7 @@ use datafusion_execution::cache::cache_manager::{
 };
 pub use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{
-    DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerBuilder,
+    DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
 };
 use datafusion_execution::memory_pool::{
     FairSpillPool, MemoryLimit, MemoryPool, TrackConsumersPool,
@@ -315,8 +315,13 @@ impl SessionContext {
                 let schema = cat
                     .schema(schema_name.as_str())?
                     .ok_or_else(|| internal_datafusion_err!("Schema not found!"))?;
-                let lister = schema.downcast_ref::<ListingSchemaProvider>();
-                if let Some(lister) = lister {
+                let mut schema = schema.as_ref();
+                while let Some(wrapper) =
+                    schema.downcast_ref::<DynamicFileSchemaProvider>()
+                {
+                    schema = wrapper.inner();
+                }
+                if let Some(lister) = schema.downcast_ref::<ListingSchemaProvider>() {
                     lister.refresh(&self.state()).await?;
                 }
             }
@@ -1338,7 +1343,7 @@ impl SessionContext {
                     builder.with_max_temp_directory_size(DEFAULT_MAX_TEMP_DIRECTORY_SIZE);
             }
             "temp_directory" => {
-                builder.disk_manager_builder = Some(DiskManagerBuilder::default());
+                builder = builder.with_os_temp_directory();
             }
             "metadata_cache_limit" => {
                 builder = builder.with_metadata_cache_limit(DEFAULT_METADATA_CACHE_LIMIT);
@@ -1348,6 +1353,13 @@ impl SessionContext {
                     .with_object_list_cache_limit(DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT);
             }
             "list_files_cache_ttl" => {
+                // `CacheManager::try_new` keeps the cache's TTL when the config
+                // has none, so clear it on the cache
+                if let Some(cache) =
+                    state.runtime_env().cache_manager.get_list_files_cache()
+                {
+                    cache.update_cache_ttl(DEFAULT_LIST_FILES_CACHE_TTL);
+                }
                 builder =
                     builder.with_object_list_cache_ttl(DEFAULT_LIST_FILES_CACHE_TTL);
             }

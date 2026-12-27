@@ -49,18 +49,27 @@ pub(crate) fn row_group_in_range(
     range: &FileRange,
     assignment: RowGroupRangeAssignment,
 ) -> bool {
-    let col = metadata.column(0);
-    let data_page_offset = col.data_page_offset();
     let offset = match assignment {
-        // The rule from before this option existed. Unlike `Midpoint`, it
-        // keeps a dictionary page offset that follows the first data page.
+        // The rule from before this option existed. Unlike `Midpoint`, it uses
+        // column 0 and keeps a dictionary page offset that follows the first
+        // data page.
         RowGroupRangeAssignment::StartOffset => {
-            col.dictionary_page_offset().unwrap_or(data_page_offset)
+            let col = metadata.column(0);
+            col.dictionary_page_offset()
+                .unwrap_or_else(|| col.data_page_offset())
         }
-        // Like parquet-java, ignore a dictionary page after the first data page
-        RowGroupRangeAssignment::Midpoint => col
-            .dictionary_page_offset()
-            .map_or(data_page_offset, |offset| offset.min(data_page_offset))
+        // Start from the row group's first page. Unlike parquet-java
+        // (https://github.com/apache/parquet-java/issues/4023), don't assume
+        // it is column 0's. No page starts at offset 0, which the parquet crate
+        // reports for a column encrypted with a key the reader doesn't have.
+        RowGroupRangeAssignment::Midpoint => metadata
+            .columns()
+            .iter()
+            .flat_map(|col| [col.dictionary_page_offset(), Some(col.data_page_offset())])
+            .flatten()
+            .filter(|&offset| offset > 0)
+            .min()
+            .unwrap_or_default()
             .saturating_add(metadata.compressed_size() / 2),
     };
     range.contains(offset)
@@ -862,6 +871,43 @@ mod tests {
             &range,
             RowGroupRangeAssignment::StartOffset
         ));
+    }
+
+    #[test]
+    fn midpoint_starts_at_first_readable_page() {
+        // The last row group of a 1200 byte file. `c2` is stored at
+        // [200, 1000) and `c1` at [1000, 1100). `c3` is encrypted with a key
+        // the reader doesn't have, so its offset and size are 0.
+        let schema_descr = get_test_schema_descr(vec![
+            PrimitiveTypeField::new("c1", PhysicalType::INT32),
+            PrimitiveTypeField::new("c2", PhysicalType::INT32),
+            PrimitiveTypeField::new("c3", PhysicalType::INT32),
+        ]);
+        let columns = [(1000, 100), (200, 800), (0, 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (offset, size))| {
+                ColumnChunkMetaData::builder(schema_descr.column(i))
+                    .set_data_page_offset(offset)
+                    .set_total_compressed_size(size)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let groups = [RowGroupMetaData::builder(schema_descr)
+            .set_column_metadata(columns)
+            .build()
+            .unwrap()];
+
+        // Midpoint is 200 + 900 / 2 = 650, start offset is 1000
+        for assignment in [
+            RowGroupRangeAssignment::StartOffset,
+            RowGroupRangeAssignment::Midpoint,
+        ] {
+            let first = row_groups_in_range(&groups, 0, 600, assignment);
+            let second = row_groups_in_range(&groups, 600, 1200, assignment);
+            assert_eq!((first, second), (vec![], vec![0]), "{assignment}");
+        }
     }
 
     #[test]

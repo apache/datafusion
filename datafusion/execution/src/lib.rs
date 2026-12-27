@@ -23,6 +23,8 @@ pub mod memory_pool;
 pub mod object_store;
 #[cfg(feature = "parquet_encryption")]
 pub mod parquet_encryption;
+#[cfg(feature = "proto")]
+pub mod proto;
 pub mod runtime_env;
 pub mod spill_file;
 mod stream;

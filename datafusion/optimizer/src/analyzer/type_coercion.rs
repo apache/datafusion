@@ -16,8 +16,9 @@ use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::datatype::FieldExt;
-use datafusion_common::metadata::merge_metadata_for_union;
+use datafusion_common::metadata::{
+    FieldMetadata, has_extension_type_metadata, merge_metadata_for_union,
+};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
@@ -1930,29 +1931,120 @@ fn coerce_window_frame(
     Ok(window_frame)
 }
 
+/// Returns `expressions` coerced to types compatible with
+/// `signature`, if possible.
+///
+/// See the module level documentation for more detail on coercion.
+fn coerce_arguments_for_signature<F: UDFCoercionExt>(
+    expressions: Vec<Expr>,
+    schema: &DFSchema,
+    func: &F,
+) -> Result<Vec<Expr>> {
+    let fields = coerced_argument_fields(&expressions, schema, func)?;
+
+    expressions
+        .into_iter()
+        .zip(fields)
+        .map(|(expr, (current, coerced))| {
+            cast_to_with_type(expr, current.data_type(), coerced.data_type())
+        })
+        .collect()
+}
+
+/// Coerces scalar function arguments while materializing successful implicit
+/// casts of literals. This preserves the literal for subsequent calls to
+/// `return_field_from_args` without treating user-written `Cast` or `TryCast`
+/// expressions as scalar arguments.
+fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
+    expressions: Vec<Expr>,
+    schema: &DFSchema,
+    func: &F,
+) -> Result<Vec<Expr>> {
+    let fields = coerced_argument_fields(&expressions, schema, func)?;
+
+    expressions
+        .into_iter()
+        .zip(fields)
+        .map(|(expr, (current, coerced))| {
+            coerce_scalar_function_argument(expr, &current, &coerced)
+        })
+        .collect()
+}
+
+/// Returns each argument's current field paired with the field that `func`'s
+/// signature coerces it to.
+fn coerced_argument_fields<F: UDFCoercionExt>(
+    expressions: &[Expr],
+    schema: &DFSchema,
+    func: &F,
+) -> Result<Vec<(FieldRef, FieldRef)>> {
+    let current_fields = expressions
+        .iter()
+        .map(|e| e.to_field(schema).map(|(_, f)| f))
+        .collect::<Result<Vec<_>>>()?;
+
+    let coerced_fields = fields_with_udf(&current_fields, func)?;
+    Ok(current_fields.into_iter().zip(coerced_fields).collect())
+}
+
 fn coerce_scalar_function_argument(
     expr: Expr,
-    current_type: &DataType,
-    data_type: &DataType,
+    current_field: &FieldRef,
+    target_field: &FieldRef,
 ) -> Result<Expr> {
-    if matches!(&expr, Expr::Cast(_) | Expr::TryCast(_)) && current_type == data_type {
+    let data_type = target_field.data_type();
+    if current_field.data_type() == data_type {
         return Ok(expr);
     }
 
-    let Expr::Literal(value, metadata) = expr else {
-        return cast_to_with_type(expr, current_type, data_type);
+    let expr = match expr {
+        Expr::Literal(value, metadata) => {
+            if let Ok(value) = value.cast_to(data_type) {
+                let metadata = if current_field.data_type().is_null() {
+                    None
+                } else {
+                    metadata.map(|_| FieldMetadata::new_from_field(target_field))
+                };
+                return Ok(Expr::Literal(value, metadata));
+            }
+            // A failed value cast remains an expression cast so execution produces the
+            // same error as before. Since it is no longer a literal at the coerced type,
+            // it is reported as `None` in `ReturnFieldArgs::scalar_arguments`.
+            cast_to_with_type(
+                Expr::Literal(value, metadata),
+                current_field.data_type(),
+                data_type,
+            )?
+        }
+        expr => cast_to_with_type(expr, current_field.data_type(), data_type)?,
     };
 
-    if value.data_type() != *data_type
-        && let Ok(value) = value.cast_to(data_type)
+    let untyped_null_with_metadata =
+        current_field.data_type().is_null() && !current_field.metadata().is_empty();
+    if !has_extension_type_metadata(target_field.metadata())
+        && !untyped_null_with_metadata
     {
-        return Ok(Expr::Literal(value, metadata));
+        return Ok(expr);
     }
 
-    // A failed value cast remains an expression cast so execution produces the
-    // same error as before. Since it is no longer a literal at the coerced type,
-    // it is reported as `None` in `ReturnFieldArgs::scalar_arguments`.
-    cast_to_with_type(Expr::Literal(value, metadata), current_type, data_type)
+    let cast_field =
+        if target_field.name().is_empty() && target_field.metadata().is_empty() {
+            // Prevent `Cast` output field derivation from misclassifying an explicit
+            // empty-metadata target on an untyped NULL source as a type-only cast.
+            Arc::new(target_field.as_ref().clone().with_name("null"))
+        } else {
+            Arc::clone(target_field)
+        };
+
+    Ok(match expr {
+        Expr::Cast(cast) => Expr::Cast(Cast::new_from_field(cast.expr, cast_field)),
+        // `cast_to_with_type` rewrites a scalar subquery's inner projection with a type-only
+        // cast rather than returning `Expr::Cast`, which strips its extension keys.
+        expr @ Expr::ScalarSubquery(_) => {
+            Expr::Cast(Cast::new_from_field(Box::new(expr), cast_field))
+        }
+        expr => expr,
+    })
 }
 
 fn coerce_case(
@@ -2332,13 +2424,14 @@ mod test {
     use std::sync::Arc;
 
     use arrow::datatypes::DataType::Utf8;
-    use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, TimeUnit};
+    use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, TimeUnit};
     use insta::assert_snapshot;
 
     use crate::analyzer::type_coercion::{TypeCoercion, TypeCoercionRewriter};
     use crate::analyzer::{Analyzer, AnalyzerRule};
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
+    use datafusion_common::metadata::FieldMetadata;
     use datafusion_common::{
         DFSchema, DFSchemaRef, Result, ScalarValue, Spans, TableReference,
     };
@@ -4311,6 +4404,43 @@ mod test {
           EmptyRelation: rows=0
         "#,
         )
+    }
+
+    #[test]
+    fn literal_coercion_preserves_metadata_presence() -> Result<()> {
+        let extension = Metadata::new()
+            .with("ARROW:extension:name", "example.id")
+            .with("ARROW:extension:metadata", "{}");
+        let int64_udf = ScalarUDF::from(TestScalarUDF {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        });
+        for (metadata, expected) in [
+            (None, None),
+            (
+                Some(FieldMetadata::new_empty()),
+                Some(FieldMetadata::new_empty()),
+            ),
+            (
+                Some(FieldMetadata::from(extension.clone())),
+                Some(FieldMetadata::new_empty()),
+            ),
+            (
+                Some(FieldMetadata::from(extension.clone().with("origin", "lit"))),
+                Some(FieldMetadata::from(Metadata::new().with("origin", "lit"))),
+            ),
+        ] {
+            let mut coerced = super::coerce_scalar_function_arguments_for_signature(
+                vec![Expr::Literal(ScalarValue::Int32(Some(1)), metadata)],
+                &DFSchema::empty(),
+                &int64_udf,
+            )?;
+            assert_eq!(
+                coerced.pop().unwrap(),
+                Expr::Literal(ScalarValue::Int64(Some(1)), expected),
+            );
+        }
+
+        Ok(())
     }
 
     #[test]

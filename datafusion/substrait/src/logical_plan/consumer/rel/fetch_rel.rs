@@ -3,12 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use async_recursion::async_recursion;
 use datafusion::common::{DFSchema, DFSchemaRef, not_impl_err};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, lit};
 use substrait::proto::{FetchRel, fetch_rel};
 
-#[async_recursion]
 pub async fn from_fetch_rel(
     consumer: &impl SubstraitConsumer,
     fetch: &FetchRel,

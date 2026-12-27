@@ -245,6 +245,28 @@ pub fn propagate_arithmetic(
 ) -> Result<Option<(Interval, Interval)>> {
     let inverse_op = get_inverse_op(*op)?;
     match (left_child.data_type(), right_child.data_type()) {
+        // Subtracting two dates gives an `Int64` day count (not a calendar
+        // interval), month-end clamping makes date/interval inversion
+        // ambiguous, and `Time` arithmetic wraps around midnight / lacks
+        // inverse Arrow kernels. Skip backward propagation conservatively.
+        (
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_),
+            DataType::Interval(_),
+        )
+        | (
+            DataType::Interval(_),
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_),
+        )
+        | (DataType::Date32, DataType::Date32)
+        | (DataType::Date64, DataType::Date64) => {
+            Ok(Some((left_child.clone(), right_child.clone())))
+        }
         // If we have a child whose type is a time interval (i.e. DataType::Interval),
         // we need special handling since timestamp differencing results in a
         // Duration type.
@@ -2056,6 +2078,66 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_date_time_arithmetic_keeps_children() -> Result<()> {
+        let day = 86_400_000;
+        let hour = 3_600_000_000_000;
+        let date32 = |v| ScalarValue::Date32(Some(v));
+        let date64 = |v: i64| ScalarValue::Date64(Some(v * day));
+        let time32 = |v: i32| ScalarValue::Time32Second(Some(v * 3_600));
+        let time64 = |v: i64| ScalarValue::Time64Nanosecond(Some(v * hour));
+        let interval = Interval::from(ScalarValue::new_interval_mdn(0, 1, 0));
+
+        for (child, parent) in [
+            (
+                Interval::try_new(date32(1), date32(3))?,
+                Interval::try_new(date32(2), date32(4))?,
+            ),
+            (
+                Interval::try_new(date64(1), date64(3))?,
+                Interval::try_new(date64(2), date64(4))?,
+            ),
+            (
+                Interval::try_new(time32(1), time32(3))?,
+                Interval::try_new(time32(5), time32(7))?,
+            ),
+            (
+                Interval::try_new(time64(1), time64(3))?,
+                Interval::try_new(time64(5), time64(7))?,
+            ),
+        ] {
+            assert_eq!(
+                propagate_arithmetic(&Operator::Plus, &parent, &child, &interval)?,
+                Some((child.clone(), interval.clone())),
+                "{} + interval",
+                child.data_type()
+            );
+            assert_eq!(
+                propagate_arithmetic(&Operator::Plus, &parent, &interval, &child)?,
+                Some((interval.clone(), child.clone())),
+                "interval + {}",
+                child.data_type()
+            );
+        }
+
+        // `Date - Date` is an `Int64` day count.
+        let days = Interval::make(Some(0_i64), Some(1_i64))?;
+        for dates in [
+            Interval::try_new(date32(1), date32(3))?,
+            Interval::try_new(date64(1), date64(3))?,
+        ] {
+            assert_eq!(
+                propagate_arithmetic(&Operator::Minus, &days, &dates, &dates)?,
+                Some((dates.clone(), dates.clone()))
+            );
+            assert_eq!(
+                dates.sub(&dates)?,
+                Interval::make_unbounded(&DataType::Int64)?
+            );
+        }
         Ok(())
     }
 }

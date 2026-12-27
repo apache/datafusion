@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::utils::{
     BuildProbeJoinMetrics, OnceAsync, OnceFut, adjust_right_output_partitioning,
-    reorder_output_after_swap,
+    build_join_schema, reorder_output_after_swap, stats_cartesian_product,
 };
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -21,15 +21,14 @@ use crate::projection::{
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::{EmptyRecordBatchStream, ObservedStream, RecordBatchStreamAdapter};
 use crate::{
-    ChildrenPropertiesMode, ColumnStatistics, DisplayAs, DisplayFormatType, Distribution,
-    ExecutionPlan, ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
+    ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream, Statistics, validate_child_count,
 };
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::concat_batches;
-use arrow::datatypes::{Fields, Schema, SchemaRef};
-use datafusion_common::stats::Precision;
+use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     DataFusionError, JoinType, Result, ScalarValue, assert_eq_or_internal_err,
@@ -89,25 +88,16 @@ pub struct CrossJoinExec {
 }
 
 impl CrossJoinExec {
-    /// Create a new [CrossJoinExec].
+    /// Create a new [`CrossJoinExec`].
+    ///
+    /// See [`JoinType::Inner`] and the [output schema rules](JoinType#output-schema)
+    /// for field order and metadata precedence.
     pub fn new(left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>) -> Self {
-        // left then right
-        let (all_columns, metadata) = {
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            let left_fields = left_schema.fields().iter();
-            let right_fields = right_schema.fields().iter();
-
-            let mut metadata = left_schema.metadata().clone();
-            metadata.extend(right_schema.metadata().clone());
-
-            (
-                left_fields.chain(right_fields).cloned().collect::<Fields>(),
-                metadata,
-            )
-        };
-
-        let schema = Arc::new(Schema::new(all_columns).with_metadata(metadata));
+        // Use the shared helper (inner join) so metadata merges the same way as
+        // the logical plan; merging it here independently let schemas diverge.
+        let (schema, _) =
+            build_join_schema(&left.schema(), &right.schema(), &JoinType::Inner);
+        let schema = Arc::new(schema);
         let cache = Self::compute_properties(&left, &right, Arc::clone(&schema)).unwrap();
 
         CrossJoinExec {
@@ -521,79 +511,6 @@ impl CrossJoinExec {
     }
 }
 
-/// [left/right]_col_count are required in case the column statistics are None
-fn stats_cartesian_product(
-    left_stats: Statistics,
-    right_stats: Statistics,
-) -> Statistics {
-    let left_row_count = left_stats.num_rows;
-    let right_row_count = right_stats.num_rows;
-
-    // Calculate global stats
-    let num_rows = left_row_count.multiply(&right_row_count);
-
-    // Each output row includes every left and right column, so the left side is
-    // repeated once per right row and the right side once per left row.
-    let left_byte_size = left_stats.total_byte_size.multiply(&right_row_count);
-    let right_byte_size = right_stats.total_byte_size.multiply(&left_row_count);
-    let total_byte_size = left_byte_size.add(&right_byte_size);
-
-    let left_col_stats = left_stats.column_statistics;
-    let right_col_stats = right_stats.column_statistics;
-
-    // the null counts must be multiplied by the row counts of the other side (if defined)
-    // Min, max and distinct_count on the other hand are invariants.
-    let cross_join_stats = left_col_stats
-        .into_iter()
-        .map(|s| {
-            let widened_sum = s.sum_value.cast_to_sum_type();
-            ColumnStatistics {
-                null_count: s.null_count.multiply(&right_row_count),
-                distinct_count: s.distinct_count,
-                min_value: s.min_value,
-                max_value: s.max_value,
-                sum_value: widened_sum
-                    .get_value()
-                    // Cast the row count into the same type as any existing sum value
-                    .and_then(|v| {
-                        Precision::<ScalarValue>::from(right_row_count)
-                            .cast_to(&v.data_type())
-                            .ok()
-                    })
-                    .map(|row_count| widened_sum.multiply(&row_count))
-                    .unwrap_or(Precision::Absent),
-                byte_size: Precision::Absent,
-            }
-        })
-        .chain(right_col_stats.into_iter().map(|s| {
-            let widened_sum = s.sum_value.cast_to_sum_type();
-            ColumnStatistics {
-                null_count: s.null_count.multiply(&left_row_count),
-                distinct_count: s.distinct_count,
-                min_value: s.min_value,
-                max_value: s.max_value,
-                sum_value: widened_sum
-                    .get_value()
-                    // Cast the row count into the same type as any existing sum value
-                    .and_then(|v| {
-                        Precision::<ScalarValue>::from(left_row_count)
-                            .cast_to(&v.data_type())
-                            .ok()
-                    })
-                    .map(|row_count| widened_sum.multiply(&row_count))
-                    .unwrap_or(Precision::Absent),
-                byte_size: Precision::Absent,
-            }
-        }))
-        .collect();
-
-    Statistics {
-        num_rows,
-        total_byte_size,
-        column_statistics: cross_join_stats,
-    }
-}
-
 /// A stream that issues [RecordBatch]es as they arrive from the right of the join.
 struct CrossJoinStream {
     /// Input schema
@@ -701,14 +618,46 @@ impl CrossJoinStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColumnStatistics;
     use crate::common;
     use crate::test::{
         TestMemoryExec, assert_join_metrics, build_table_i32, build_table_scan_i32,
     };
+    use datafusion_common::stats::Precision;
 
+    use arrow::datatypes::{DataType, Field};
     use datafusion_common::{assert_contains, test_util::batches_to_sort_string};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use insta::assert_snapshot;
+    use std::collections::HashMap;
+
+    // On a conflicting schema-metadata key, the cross join keeps the LEFT value,
+    // matching `build_join_schema` and the logical plan (mirrors the per-join-type
+    // metadata tests #16221 added in joins/utils.rs and the logical builder.rs).
+    #[test]
+    fn cross_join_schema_metadata_is_left_biased() {
+        let input = |field: &str, meta_value: &str| {
+            let schema = Arc::new(
+                Schema::new(vec![Field::new(field, DataType::Int32, false)])
+                    .with_metadata(HashMap::from([(
+                        String::from("metadata_key"),
+                        String::from(meta_value),
+                    )])),
+            );
+            TestMemoryExec::try_new_exec(&[vec![]], schema, None).unwrap()
+        };
+
+        let join =
+            CrossJoinExec::new(input("a", "left value"), input("b", "right value"));
+
+        assert_eq!(
+            join.schema()
+                .metadata()
+                .get("metadata_key")
+                .map(String::as_str),
+            Some("left value"),
+        );
+    }
 
     async fn join_collect(
         left: Arc<dyn ExecutionPlan>,
@@ -880,17 +829,17 @@ mod tests {
             total_byte_size: Precision::Absent,
             column_statistics: vec![
                 ColumnStatistics {
-                    distinct_count: Precision::Exact(5),
-                    max_value: Precision::Exact(ScalarValue::Int64(Some(21))),
-                    min_value: Precision::Exact(ScalarValue::Int64(Some(-4))),
+                    distinct_count: Precision::Inexact(5),
+                    max_value: Precision::Inexact(ScalarValue::Int64(Some(21))),
+                    min_value: Precision::Inexact(ScalarValue::Int64(Some(-4))),
                     sum_value: Precision::Absent, // we don't know the row count on the right
                     null_count: Precision::Absent, // we don't know the row count on the right
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics {
-                    distinct_count: Precision::Exact(1),
-                    max_value: Precision::Exact(ScalarValue::from("x")),
-                    min_value: Precision::Exact(ScalarValue::from("a")),
+                    distinct_count: Precision::Inexact(1),
+                    max_value: Precision::Inexact(ScalarValue::from("x")),
+                    min_value: Precision::Inexact(ScalarValue::from("a")),
                     sum_value: Precision::Absent,
                     null_count: Precision::Absent, // we don't know the row count on the right
                     byte_size: Precision::Absent,

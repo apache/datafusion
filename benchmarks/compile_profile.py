@@ -5,7 +5,7 @@
 
 """Compile profile benchmark runner for DataFusion.
 
-Builds the `dfbench` benchmark binary with several Cargo profiles
+Builds the `benchmark_runner` benchmark binary with several Cargo profiles
 (e.g. `--release` or `--profile ci`), runs the full TPC-H suite against
 the Parquet data under `benchmarks/data/tpch_sf1`, and reports compile
 time, execution time, and resulting binary size.
@@ -29,7 +29,7 @@ DEFAULT_ITERATIONS = 1
 DEFAULT_FORMAT = "parquet"
 DEFAULT_PARTITIONS: int | None = None
 BENCHMARK_PACKAGE = "datafusion-benchmarks"
-BENCHMARK_BINARY = "dfbench.exe" if os.name == "nt" else "dfbench"
+BENCHMARK_BINARY = "benchmark_runner.exe" if os.name == "nt" else "benchmark_runner"
 PROFILE_TARGET_DIR = {
     "dev": "debug",
     "release": "release",
@@ -84,7 +84,7 @@ def cargo_build(profile: str) -> float:
             "--package",
             BENCHMARK_PACKAGE,
             "--bin",
-            "dfbench",
+            "benchmark_runner",
         ]
     else:
         command = [
@@ -95,7 +95,7 @@ def cargo_build(profile: str) -> float:
             "--package",
             BENCHMARK_PACKAGE,
             "--bin",
-            "dfbench",
+            "benchmark_runner",
         ]
     return timed_run(command)
 
@@ -121,8 +121,11 @@ def run_benchmark(profile: str, data_path: Path) -> float:
         "tpch",
         "--iterations",
         str(DEFAULT_ITERATIONS),
+        # benchmark_runner expects the directory that holds tpch_sf1
         "--path",
-        str(data_path),
+        str(data_path.parent),
+        "--scale-factor",
+        "1",
         "--format",
         DEFAULT_FORMAT,
     ]

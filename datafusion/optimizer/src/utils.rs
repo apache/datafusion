@@ -153,11 +153,20 @@ pub(crate) fn has_all_column_refs(
     // note can't use HashSet::intersect because of different types (owned vs References)
     column_refs
         .iter()
-        .filter(|c| {
-            schema_cols.contains(&ColumnReference::new(c.relation.as_ref(), c.name()))
-        })
+        .filter(|c| is_column_from_schema(c, schema_cols))
         .count()
         == column_refs.len()
+}
+
+/// Returns true if `column` is in `schema_cols`
+pub(crate) fn is_column_from_schema(
+    column: &Column,
+    schema_cols: &HashSet<ColumnReference>,
+) -> bool {
+    schema_cols.contains(&ColumnReference::new(
+        column.relation.as_ref(),
+        column.name(),
+    ))
 }
 
 pub(crate) fn replace_qualified_name(

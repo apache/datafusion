@@ -15,7 +15,7 @@
 use std::fmt::{self, Debug};
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::vec;
 
 use crate::common::SharedMemoryReservation;
@@ -70,7 +70,7 @@ use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequiremen
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 
 const HASHMAP_SHRINK_SCALE_FACTOR: usize = 4;
 
@@ -83,6 +83,8 @@ const HASHMAP_SHRINK_SCALE_FACTOR: usize = 4;
 /// only considers the elements from the stream that fall within a certain sliding window (w/ range conditions),
 /// making it more efficient and less likely to store stale data. This enables operating on unbounded streaming
 /// data without any memory issues.
+///
+/// See the [join output schema](JoinType#output-schema).
 ///
 /// For each input stream, create a hash table.
 ///   - For each new [RecordBatch] in build side, hash and insert into inputs hash table. Update offsets.
