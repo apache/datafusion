@@ -601,6 +601,84 @@ between cases obvious.</p></li>
 the fix locally and check that the new test fails without it (i.e. the test
 actually reproduces the bug or covers the new feature).</p></li>
 </ol>
+<section id="reporting-gaps-found-by-mutation-testing">
+<h3>Reporting Gaps Found by Mutation Testing<a class="headerlink" href="#reporting-gaps-found-by-mutation-testing" title="Link to this heading">#</a></h3>
+<p>Mutation testing makes a small change to the implementation and reruns the
+tests. If they still pass, the <em>mutant</em> survives, which may indicate a gap
+in test coverage.</p>
+<ul class="simple">
+<li><p>Mutation testing in PR reviews is still experimental. If you choose to
+report a gap, please use the template below to make your report easy to
+understand and verify.</p></li>
+<li><p>Suggest an end-to-end <code class="docutils literal notranslate"><span class="pre">.slt</span></code> test that makes sense on its own. Skip mutants
+that require complex setup or direct tests of low-level helpers.</p></li>
+<li><p>Extra coverage is optional and should not block the PR. If you think the
+test is worth adding, please open a follow-up PR.</p></li>
+</ul>
+<section id="review-comment-template">
+<h4>Review Comment Template<a class="headerlink" href="#review-comment-template" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p>Name the <code class="docutils literal notranslate"><span class="pre">.slt</span></code> file where the test belongs. Prefer an existing file that
+covers similar behavior.</p></li>
+<li><p>Show only the mutation in the inline diff and attach it as a <code class="docutils literal notranslate"><span class="pre">.patch</span></code> file.</p></li>
+<li><p>Include the exact command that shows the existing tests still pass.</p></li>
+</ul>
+<div class="highlight-markdown notranslate"><div class="highlight"><pre><span></span><span class="gs">**Suggested test**</span>
+
+Add this case to <span class="sb">`&lt;file&gt;.slt`</span>.
+
+<span class="sb">```sql</span>
+<span class="o">&lt;</span><span class="n">Test</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">and</span><span class="w"> </span><span class="n">expected</span><span class="w"> </span><span class="k">output</span><span class="o">&gt;</span>
+<span class="sb">```</span>
+
+<span class="gs">**Patch**</span> — <span class="sb">`mutant.patch`</span> (attached)
+
+<span class="sb">```diff</span>
+&lt;Paste the contents of mutant.patch here&gt;
+<span class="sb">```</span>
+
+<span class="gs">**Reproduction**</span>
+
+<span class="sb">```shell</span>
+git<span class="w"> </span>apply<span class="w"> </span>mutant.patch
+<span class="c1"># Paste the test command here</span>
+<span class="sb">```</span>
+</pre></div>
+</div>
+</section>
+<section id="example-using-the-template">
+<h4>Example Using the Template<a class="headerlink" href="#example-using-the-template" title="Link to this heading">#</a></h4>
+<p>Suppose a PR introduces <code class="docutils literal notranslate"><span class="pre">generate_series</span></code> with a single test. The mutant
+changes the stop condition from <code class="docutils literal notranslate"><span class="pre">val</span> <span class="pre">&gt;</span> <span class="pre">end</span></code> to <code class="docutils literal notranslate"><span class="pre">val</span> <span class="pre">&gt;=</span> <span class="pre">end</span></code>.</p>
+<blockquote>
+<div><p><strong>Suggested test</strong></p>
+<p>Add this case to the <code class="docutils literal notranslate"><span class="pre">generate_series</span></code> section of <code class="docutils literal notranslate"><span class="pre">table_functions.slt</span></code>.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="n">query</span><span class="w"> </span><span class="n">I</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">generate_series</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">)</span>
+<span class="c1">----</span>
+<span class="mi">1</span>
+<span class="mi">3</span>
+<span class="mi">5</span>
+</pre></div>
+</div>
+<p><strong>Patch</strong> — <code class="docutils literal notranslate"><span class="pre">endpoint.patch</span></code> (attached)</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">--- a/datafusion/functions-table/src/generate_series.rs</span>
+<span class="gi">+++ b/datafusion/functions-table/src/generate_series.rs</span>
+<span class="gu">@@ -639,3 +639,3 @@</span>
+<span class="w"> </span>    if step &gt; 0 {
+<span class="gd">-        if include_end { val &gt; end } else { val &gt;= end }</span>
+<span class="gi">+        if include_end { val &gt;= end } else { val &gt;= end }</span>
+<span class="w"> </span>    } else if include_end {
+</pre></div>
+</div>
+<p><strong>Reproduction</strong></p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>apply<span class="w"> </span>endpoint.patch
+cargo<span class="w"> </span>ci-step<span class="w"> </span><span class="nb">test</span><span class="w"> </span>workspace
+</pre></div>
+</div>
+</div></blockquote>
+</section>
+</section>
 </section>
 <section id="review-the-code">
 <h2>Review the Code<a class="headerlink" href="#review-the-code" title="Link to this heading">#</a></h2>
@@ -757,7 +835,14 @@ approved.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-pr-description">Review the PR Description</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-change-as-a-whole">Review the Change as a Whole</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-code-comments">Review the Code Comments</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-test-coverage">Review the Test Coverage</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-test-coverage">Review the Test Coverage</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#reporting-gaps-found-by-mutation-testing">Reporting Gaps Found by Mutation Testing</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#review-comment-template">Review Comment Template</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#example-using-the-template">Example Using the Template</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-code">Review the Code</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#review-the-performance">Review the Performance</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#best-practices-for-reviewers">Best Practices for Reviewers</a><ul class="nav section-nav flex-column">
