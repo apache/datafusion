@@ -79,9 +79,23 @@ fn test_struct_coercion_keeps_metadata_of_children_null_in_every_input() -> Resu
     let coerced = try_type_union_resolution_with_struct(std::slice::from_ref(&single))?;
     assert_eq!(coerced, vec![single]);
 
-    let first = struct_with_child(DataType::Null, &[("k", "first"), ("only_first", "1")]);
-    let second =
-        struct_with_child(DataType::Null, &[("k", "second"), ("only_second", "2")]);
+    let first = struct_with_child(
+        DataType::Null,
+        &[
+            ("k", "first"),
+            ("only_first", "1"),
+            (EXTENSION_TYPE_NAME_KEY, "example.first"),
+        ],
+    );
+    let second = struct_with_child(
+        DataType::Null,
+        &[
+            ("k", "second"),
+            ("only_second", "2"),
+            (EXTENSION_TYPE_NAME_KEY, "example.second"),
+            (EXTENSION_TYPE_METADATA_KEY, "{}"),
+        ],
+    );
     let coerced = try_type_union_resolution_with_struct(&[first, second])?;
     assert_eq!(
         child_metadata(&coerced[0]),
@@ -89,6 +103,7 @@ fn test_struct_coercion_keeps_metadata_of_children_null_in_every_input() -> Resu
             .with("k", "first")
             .with("only_first", "1")
             .with("only_second", "2")
+            .with(EXTENSION_TYPE_NAME_KEY, "example.first")
     );
     Ok(())
 }
@@ -96,13 +111,45 @@ fn test_struct_coercion_keeps_metadata_of_children_null_in_every_input() -> Resu
 #[test]
 fn test_struct_coercion_prefers_typed_child_metadata_over_null_children() -> Result<()> {
     let null_child = struct_with_child(DataType::Null, &[("k", "null")]);
-    let typed_child = struct_with_child(DataType::Int64, &[("k", "typed")]);
-    for inputs in [
-        [null_child.clone(), typed_child.clone()],
-        [typed_child.clone(), null_child.clone()],
+    for typed_child in [
+        struct_with_child(DataType::Int64, &[("k", "typed")]),
+        struct_with_child(DataType::Int64, &[]),
     ] {
-        let coerced = try_type_union_resolution_with_struct(&inputs)?;
-        assert_eq!(coerced[0], typed_child);
+        for inputs in [
+            [null_child.clone(), typed_child.clone()],
+            [typed_child.clone(), null_child.clone()],
+        ] {
+            let coerced = try_type_union_resolution_with_struct(&inputs)?;
+            assert_eq!(coerced[0], typed_child);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_struct_coercion_drops_parent_extension_when_children_change() -> Result<()> {
+    let extension = Metadata::new().with(EXTENSION_TYPE_NAME_KEY, "example.leaf");
+    let leaf = Field::new("leaf", DataType::Int64, true).with_metadata(extension.clone());
+    let sibling = leaf.clone().with_name("sibling");
+    let first = struct_with_child(
+        DataType::Struct(vec![leaf.clone(), sibling.clone()].into()),
+        &[],
+    );
+    let parent = [
+        (EXTENSION_TYPE_NAME_KEY, "example.parent"),
+        (EXTENSION_TYPE_METADATA_KEY, "{}"),
+    ];
+    let with_leaf = |field| vec![field, sibling.clone()];
+    for fields in [
+        with_leaf(leaf.clone().with_data_type(DataType::Int32)),
+        with_leaf(leaf.clone().with_nullable(false)),
+        vec![sibling.clone(), leaf.clone()],
+        with_leaf(leaf.clone().with_metadata(Metadata::new())),
+        with_leaf(leaf.with_metadata(extension.with(EXTENSION_TYPE_METADATA_KEY, "{}"))),
+    ] {
+        let second = struct_with_child(DataType::Struct(fields.into()), &parent);
+        let coerced = try_type_union_resolution_with_struct(&[first.clone(), second])?;
+        assert_eq!(coerced[0], first);
     }
     Ok(())
 }

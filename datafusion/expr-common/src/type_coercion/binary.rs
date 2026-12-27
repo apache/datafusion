@@ -993,7 +993,7 @@ fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fi
                 .iter()
                 .filter(|field| !field.data_type().is_null())
                 .map(|field| {
-                    if field.data_type() == &data_type {
+                    if same_extension_storage(field.data_type(), &data_type) {
                         Cow::Borrowed(*field)
                     } else {
                         let mut field =
@@ -1027,6 +1027,23 @@ fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fi
             ))
         })
         .collect()
+}
+
+fn same_extension_storage(input: &DataType, target: &DataType) -> bool {
+    match (input, target) {
+        (DataType::Struct(input), DataType::Struct(target)) => {
+            input.len() == target.len()
+                && input.iter().zip(target).all(|(source, merged)| {
+                    source.name() == merged.name()
+                        && source.is_nullable() == merged.is_nullable()
+                        && source.extension_type_name() == merged.extension_type_name()
+                        && source.extension_type_metadata()
+                            == merged.extension_type_metadata()
+                        && same_extension_storage(source.data_type(), merged.data_type())
+                })
+        }
+        _ => input == target,
+    }
 }
 
 /// Merge metadata from untyped NULL fields, with earlier fields taking

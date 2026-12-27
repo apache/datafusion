@@ -981,6 +981,43 @@ async fn test_reordered_struct_coercion_field_metadata() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_make_array_merges_null_leaf_metadata_with_parent_extension() -> Result<()> {
+    use arrow::array::{NullArray, StructArray};
+
+    let ctx = SessionContext::new();
+    let parent_extension = Metadata::new()
+        .with("ARROW:extension:name", "example.parent")
+        .with("ARROW:extension:metadata", "{}");
+    let field_id = Metadata::new().with("field_id", "17");
+    let make_struct = |parent_metadata: Metadata, leaf_metadata: Metadata| -> ArrayRef {
+        let leaf = Field::new("leaf", DataType::Null, true).with_metadata(leaf_metadata);
+        let inner =
+            StructArray::new(vec![leaf].into(), vec![Arc::new(NullArray::new(1))], None);
+        let parent = Field::new("parent", inner.data_type().clone(), false)
+            .with_metadata(parent_metadata);
+        Arc::new(StructArray::new(
+            vec![parent].into(),
+            vec![Arc::new(inner)],
+            None,
+        ))
+    };
+    let s1 = make_struct(parent_extension.clone(), Metadata::new());
+    let s2 = make_struct(Metadata::new(), field_id.clone());
+    ctx.register_batch("t", RecordBatch::try_from_iter([("s1", s1), ("s2", s2)])?)?;
+
+    let expected = make_struct(parent_extension, field_id);
+    let df = ctx.sql("SELECT make_array(s1, s2) FROM t").await?;
+    assert_eq!(
+        df.schema().field(0).data_type(),
+        &DataType::new_list(expected.data_type().clone(), true)
+    );
+    let batches = df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.values().data_type(), expected.data_type());
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_struct_coercion_field_metadata_conflict() -> Result<()> {
     let ctx = SessionContext::new();
     let struct_field = |col_name: &str, ext_name: &str| {
