@@ -41,7 +41,7 @@ pub(crate) fn reorder_predicates(predicates: Vec<Expr>) -> (Vec<Expr>, bool) {
     let classes: Vec<bool> = predicates.iter().map(is_cheap_predicate).collect();
 
     // A reorder is needed iff an expensive predicate precedes a cheap one
-    let needs_reorder = classes.windows(2).any(|w| !w[0] && w[1]);
+    let needs_reorder = classes.array_windows().any(|&[a, b]| !a && b);
     if !needs_reorder {
         return (predicates, false);
     }

@@ -2,9 +2,13 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+#[cfg(feature = "proto")]
+mod proto;
+
 use arrow::array::BooleanBufferBuilder;
 use arrow::datatypes::Schema;
 use datafusion_common::{Result, assert_eq_or_internal_err, exec_err};
+use datafusion_datasource::FileExtension;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use log::debug;
@@ -124,6 +128,26 @@ impl ParquetRowSelection {
 impl From<RowSelection> for ParquetRowSelection {
     fn from(selection: RowSelection) -> Self {
         Self::new(selection)
+    }
+}
+
+impl FileExtension for ParquetAccessPlan {
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileExtensionNode>> {
+        proto::encode_access_plan(self).map(Some)
+    }
+}
+
+impl FileExtension for ParquetRowSelection {
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileExtensionNode>> {
+        proto::encode_row_selection(self).map(Some)
     }
 }
 
