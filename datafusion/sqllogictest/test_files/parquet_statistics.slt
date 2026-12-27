@@ -493,6 +493,105 @@ SET datafusion.explain.show_statistics = false;
 statement ok
 DROP TABLE nullable_key;
 
+# Parquet has bounds for size but no distinct count. The LIKE conjunct
+# uses the default selectivity without discarding the size estimate.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.explain.show_statistics = true;
+
+statement ok
+COPY (
+    SELECT CAST(value % 50 + 1 AS INT) AS size,
+           CASE WHEN value % 250 >= 200 THEN 'POLISHED BRASS' ELSE 'STEEL' END AS kind
+    FROM range(1000)
+)
+TO 'test_files/scratch/parquet_statistics/part.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE part STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/part.parquet';
+
+query TT
+EXPLAIN SELECT size FROM part WHERE size = 15;
+----
+physical_plan
+01)FilterExec: size@0 = 15, statistics=[Rows=Inexact(20), Bytes=Inexact(80), [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(80))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size], file_type=parquet, predicate=size@0 = 15, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Inexact(4000), [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000))]]
+
+query TT
+EXPLAIN SELECT size FROM part WHERE size = 15 AND kind LIKE '%BRASS%';
+----
+physical_plan
+01)FilterExec: size@0 = 15 AND kind@1 LIKE %BRASS%, projection=[size@0], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(16))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size, kind], file_type=parquet, predicate=size@0 = 15 AND kind@1 LIKE %BRASS%, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Absent, [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000)),(Col[1]: Min=Inexact(Utf8View("POLISHED BRASS")) Max=Inexact(Utf8View("STEEL")) Null=Inexact(0) ScanBytes=Inexact(80))]]
+
+statement ok
+DROP TABLE part;
+
+######
+# date_bin bounds propagation
+######
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (
+            TIMESTAMP '1969-12-31T23:57:30',
+            arrow_cast(TIMESTAMP '1969-12-31T23:57:30', 'Timestamp(Microsecond, None)'),
+            arrow_cast(TIMESTAMP '1969-12-31T23:57:30', 'Timestamp(Millisecond, None)'),
+            arrow_cast(TIMESTAMP '1969-12-31T23:57:30', 'Timestamp(Second, None)'),
+            arrow_cast(TIMESTAMP '1969-12-31T23:57:30', 'Timestamp(Nanosecond, Some("UTC"))')
+        ),
+        (
+            TIMESTAMP '2024-03-15T12:07:45',
+            arrow_cast(TIMESTAMP '2024-03-15T12:07:45', 'Timestamp(Microsecond, None)'),
+            arrow_cast(TIMESTAMP '2024-03-15T12:07:45', 'Timestamp(Millisecond, None)'),
+            arrow_cast(TIMESTAMP '2024-03-15T12:07:45', 'Timestamp(Second, None)'),
+            arrow_cast(TIMESTAMP '2024-03-15T12:07:45', 'Timestamp(Nanosecond, Some("UTC"))')
+        )
+    ) AS t(ts_ns, ts_us, ts_ms, ts_s, ts_tz)
+)
+TO 'test_files/scratch/parquet_statistics/date_bin_bounds.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE date_bin_bounds STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/date_bin_bounds.parquet';
+
+# Default epoch origin across timestamp precisions and timezone
+query TT
+EXPLAIN SELECT
+    date_bin(INTERVAL '5 minutes', ts_ns),
+    date_bin(INTERVAL '5 minutes', ts_us),
+    date_bin(INTERVAL '5 minutes', ts_ms),
+    date_bin(INTERVAL '5 minutes', ts_s),
+    date_bin(INTERVAL '5 minutes', ts_tz)
+FROM date_bin_bounds;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/date_bin_bounds.parquet]]}, projection=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }, ts_ns@0) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }"),date_bin_bounds.ts_ns), date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }, ts_us@1) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }"),date_bin_bounds.ts_us), date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }, ts_ms@2) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }"),date_bin_bounds.ts_ms), date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }, ts_s@3) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }"),date_bin_bounds.ts_s), date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }, ts_tz@4) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }"),date_bin_bounds.ts_tz)], file_type=parquet, statistics=[Rows=Exact(2), Bytes=Exact(80), [(Col[0]: Min=Inexact(TimestampNanosecond(-300000000000, None)) Max=Inexact(TimestampNanosecond(1710504300000000000, None))),(Col[1]: Min=Inexact(TimestampMicrosecond(-300000000, None)) Max=Inexact(TimestampMicrosecond(1710504300000000, None))),(Col[2]: Min=Inexact(TimestampMillisecond(-300000, None)) Max=Inexact(TimestampMillisecond(1710504300000, None))),(Col[3]: Min=Inexact(TimestampSecond(-300, None)) Max=Inexact(TimestampSecond(1710504300, None))),(Col[4]: Min=Inexact(TimestampNanosecond(-300000000000, Some("UTC"))) Max=Inexact(TimestampNanosecond(1710504300000000000, Some("UTC"))))]]
+
+# Explicit origin and month stride
+query TT
+EXPLAIN SELECT
+    date_bin(INTERVAL '5 minutes', ts_us, TIMESTAMP '2001-01-01T00:01:00'),
+    date_bin(INTERVAL '1 month', ts_us)
+FROM date_bin_bounds;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/date_bin_bounds.parquet]]}, projection=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }, ts_us@1, 978307260000000000) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 300000000000 }"),date_bin_bounds.ts_us,Utf8("2001-01-01T00:01:00")), date_bin(IntervalMonthDayNano { months: 1, days: 0, nanoseconds: 0 }, ts_us@1) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 1, days: 0, nanoseconds: 0 }"),date_bin_bounds.ts_us)], file_type=parquet, statistics=[Rows=Exact(2), Bytes=Exact(32), [(Col[0]: Min=Inexact(TimestampMicrosecond(-240000000, None)) Max=Inexact(TimestampMicrosecond(1710504360000000, None))),(Col[1]: Min=Inexact(TimestampMicrosecond(-2678400000000, None)) Max=Inexact(TimestampMicrosecond(1709251200000000, None)))]]
+
+# NULL or non-positive stride falls back to unbounded statistics without planning errors
+query TT
+EXPLAIN SELECT
+    date_bin(CAST(NULL AS INTERVAL), ts_us),
+    date_bin(INTERVAL '0 seconds', ts_us)
+FROM date_bin_bounds;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/date_bin_bounds.parquet]]}, projection=[date_bin(NULL, ts_us@1) as date_bin(NULL,date_bin_bounds.ts_us), date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 0 }, ts_us@1) as date_bin(IntervalMonthDayNano("IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 0 }"),date_bin_bounds.ts_us)], file_type=parquet, statistics=[Rows=Exact(2), Bytes=Exact(32), [(Col[0]:),(Col[1]:)]]
+
+statement ok
+DROP TABLE date_bin_bounds;
+
 statement ok
 SET datafusion.execution.target_partitions = 4;
 

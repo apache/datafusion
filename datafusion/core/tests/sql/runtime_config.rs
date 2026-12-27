@@ -10,14 +10,18 @@ use std::time::Duration;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::context::TaskContext;
 use datafusion::prelude::SessionConfig;
+use datafusion_common::{Result, assert_contains, exec_err};
 use datafusion_execution::cache::cache_manager::{
     CacheManagerConfig, DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
     DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT,
 };
 use datafusion_execution::cache::default_cache::DefaultCache;
+use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+use datafusion_execution::{SpillFile, TempFileFactory};
 use datafusion_physical_plan::common::collect;
 
+use super::plan_and_collect;
 use crate::helper::plan_metrics::plan_spill_count;
 
 #[tokio::test]
@@ -150,11 +154,10 @@ async fn test_invalid_memory_limit_when_unit_is_invalid() {
 
     assert!(result.is_err());
     let error_message = result.unwrap_err().to_string();
-    assert!(
-        error_message
-            .contains("Unsupported unit 'X' in 'datafusion.runtime.memory_limit'")
-            && error_message.contains("Unit must be one of: 'K', 'M', 'G'")
-    );
+    assert!(error_message.contains(
+        "Invalid value '100X' for 'datafusion.runtime.memory_limit': \
+         invalid byte size: unsupported unit 'X', expected K, M or G"
+    ));
 }
 
 #[tokio::test]
@@ -162,13 +165,14 @@ async fn test_invalid_memory_limit_when_limit_is_not_numeric() {
     let ctx = SessionContext::new();
 
     let result = ctx
-        .sql("SET datafusion.runtime.memory_limit = 'invalid_memory_limit'")
+        .sql("SET datafusion.runtime.memory_limit = 'invalidM'")
         .await;
 
     assert!(result.is_err());
     let error_message = result.unwrap_err().to_string();
     assert!(error_message.contains(
-        "Failed to parse number from 'datafusion.runtime.memory_limit', limit 'invalid_memory_limit'"
+        "Invalid value 'invalidM' for 'datafusion.runtime.memory_limit': \
+         invalid byte size: expected digits"
     ));
 }
 
@@ -218,6 +222,70 @@ async fn test_max_temp_directory_size_enforcement() {
         result.is_ok(),
         "Should not fail due to max temp directory size limit"
     );
+}
+
+#[tokio::test]
+async fn test_temp_directory_runtime_config() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = SessionContext::new();
+    let spills_to_dir = |ctx: &SessionContext| {
+        let file = ctx.runtime_env().disk_manager.create_tmp_file("Testing");
+        file.unwrap().path().unwrap().starts_with(dir.path())
+    };
+
+    let set_dir = format!(
+        "SET datafusion.runtime.temp_directory = '{}'",
+        dir.path().display()
+    );
+    plan_and_collect(&ctx, &set_dir).await.unwrap();
+    plan_and_collect(
+        &ctx,
+        "SET datafusion.runtime.max_temp_directory_size = '10G'",
+    )
+    .await
+    .unwrap();
+    assert!(spills_to_dir(&ctx));
+
+    plan_and_collect(&ctx, "RESET datafusion.runtime.temp_directory")
+        .await
+        .unwrap();
+    assert!(!spills_to_dir(&ctx));
+}
+
+#[tokio::test]
+async fn test_disk_limit_keeps_disk_manager_mode() {
+    struct FailingFactory;
+    impl TempFileFactory for FailingFactory {
+        fn create_temp_file(&self, _: &str) -> Result<Arc<dyn SpillFile>> {
+            exec_err!("custom factory")
+        }
+    }
+
+    for (disk_manager, expected_error) in [
+        (
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            "DiskManager is disabled",
+        ),
+        (
+            DiskManagerBuilder::default()
+                .with_temp_file_factory(Arc::new(FailingFactory)),
+            "custom factory",
+        ),
+    ] {
+        let rt = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(disk_manager)
+            .build_arc()
+            .unwrap();
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::default(), rt);
+        plan_and_collect(
+            &ctx,
+            "SET datafusion.runtime.max_temp_directory_size = '10G'",
+        )
+        .await
+        .unwrap();
+        let result = ctx.runtime_env().disk_manager.create_tmp_file("Testing");
+        assert_contains!(result.err().unwrap().to_string(), expected_error);
+    }
 }
 
 #[tokio::test]

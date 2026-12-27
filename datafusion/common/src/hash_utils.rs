@@ -9,7 +9,7 @@ use crate::utils::compact_oversized_dictionary;
 use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
 use arrow::array::*;
 #[cfg(not(feature = "force_hash_collisions"))]
-use arrow::buffer::ScalarBuffer;
+use arrow::buffer::{NullBuffer, ScalarBuffer};
 #[cfg(not(feature = "force_hash_collisions"))]
 use arrow::compute::{nullif, take};
 use arrow::datatypes::*;
@@ -85,11 +85,14 @@ use std::cell::RefCell;
 
 mod build_hasher;
 
-// Combines two hashes into one hash
+/// Folds `value_hash` into `row_hash`, the hash of the values before it.
+///
+/// The order matters: only `row_hash` is multiplied, so with the arguments
+/// swapped, values only add up and `(x, a, b)` and `(x, b, a)` hash the same.
 #[inline]
-pub fn combine_hashes(l: u64, r: u64) -> u64 {
-    let hash = (17 * 37u64).wrapping_add(l);
-    hash.wrapping_mul(37).wrapping_add(r)
+pub fn combine_hashes(row_hash: u64, value_hash: u64) -> u64 {
+    let hash = (17 * 37u64).wrapping_add(row_hash);
+    hash.wrapping_mul(37).wrapping_add(value_hash)
 }
 
 /// Maximum size for the thread-local hash buffer before truncation (4MB = 524,288 u64 elements).
@@ -208,7 +211,7 @@ fn hash_null<S: HashState>(
     if multi_col {
         for hash in hashes_buffer {
             // stable hash for null value
-            *hash = combine_hashes(random_state.hash_one(1), *hash);
+            *hash = combine_hashes(*hash, random_state.hash_one(1));
         }
     } else {
         for hash in hashes_buffer {
@@ -305,23 +308,115 @@ fn hash_array_primitive<T>(
         "hashes_buffer and array should be of equal length"
     );
 
-    if array.null_count() == 0 {
-        if rehash {
-            hash_prim_rehash_dense(array.values(), hashes_buffer, random_state);
-        } else {
-            hash_prim_fresh_dense(array.values(), hashes_buffer, random_state);
+    match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None if rehash => {
+            hash_prim_rehash_dense(array.values(), hashes_buffer, random_state)
         }
-    } else if rehash {
-        for i in array.nulls().unwrap().valid_indices() {
-            let value = unsafe { array.value_unchecked(i) };
-            let mut hasher = random_state.seeded_state(hashes_buffer[i]).build_hasher();
-            value.hash_write(&mut hasher);
-            hashes_buffer[i] = hasher.finish();
+        None => hash_prim_fresh_dense(array.values(), hashes_buffer, random_state),
+        // Null rows keep their previous hash, so an all-null array, such as a
+        // column that ROLLUP or GROUPING SETS nulls out, changes nothing
+        Some(nulls) if nulls.null_count() == nulls.len() => {}
+        Some(nulls) if rehash => hash_prim_with_nulls::<_, _, true>(
+            array.values(),
+            nulls,
+            hashes_buffer,
+            random_state,
+        ),
+        Some(nulls) => hash_prim_with_nulls::<_, _, false>(
+            array.values(),
+            nulls,
+            hashes_buffer,
+            random_state,
+        ),
+    }
+}
+
+/// The positions of the set bits of `bits`, lowest first
+#[cfg(not(feature = "force_hash_collisions"))]
+fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (bits != 0).then(|| {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            i
+        })
+    })
+}
+
+/// The fewest valid rows in a 64-row chunk for which hashing every row of the
+/// chunk and restoring its null rows costs less than hashing only its valid rows
+/// one at a time.
+/// The null densities in the `with_hashes` benchmark cluster around where random
+/// chunks cross this count, so rerun it when changing the value.
+#[cfg(not(feature = "force_hash_collisions"))]
+const MIN_VALID_FOR_DENSE: u32 = 48;
+
+/// Hashes 64 rows at a time. A chunk with at least [`MIN_VALID_FOR_DENSE`]
+/// valid rows is hashed in place with the dense loops, which have no branch per
+/// row, and the previous hashes of its null rows are saved before and written
+/// back after. A sparser chunk, and the last `len % 64` rows, hash only their
+/// valid rows.
+#[cfg(not(feature = "force_hash_collisions"))]
+fn hash_prim_with_nulls<N, S, const REHASH: bool>(
+    values: &[N],
+    nulls: &NullBuffer,
+    hashes: &mut [u64],
+    state: &S,
+) where
+    N: HashValue + Copy,
+    S: HashState,
+{
+    let chunks = nulls.inner().bit_chunks();
+    let (value_chunks, value_tail) = values.as_chunks::<64>();
+    let (hash_chunks, hash_tail) = hashes.as_chunks_mut::<64>();
+    let rows = value_chunks.iter().zip(hash_chunks.iter_mut());
+    for ((values, hashes), valid) in rows.zip(chunks.iter()) {
+        if valid.count_ones() < MIN_VALID_FOR_DENSE {
+            hash_prim_valid::<_, _, REHASH>(values, hashes, valid, state);
+            continue;
+        }
+        // The check above leaves at most `64 - MIN_VALID_FOR_DENSE` null rows,
+        // so `kept` has room for every one of them
+        let mut kept = [0u64; 64 - MIN_VALID_FOR_DENSE as usize];
+        for (kept, i) in kept.iter_mut().zip(set_bits(!valid)) {
+            *kept = hashes[i];
+        }
+        if REHASH {
+            hash_prim_rehash_dense(values, hashes, state);
+        } else {
+            hash_prim_fresh_dense(values, hashes, state);
+        }
+        for (&kept, i) in kept.iter().zip(set_bits(!valid)) {
+            hashes[i] = kept;
+        }
+    }
+    let valid = chunks.remainder_bits();
+    hash_prim_valid::<_, _, REHASH>(value_tail, hash_tail, valid, state);
+}
+
+/// Hashes the rows whose bit is set in `valid`, one at a time
+// Inlined because a sparse chunk has few valid rows, so a call per chunk costs
+// about as much as hashing them.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[inline(always)]
+fn hash_prim_valid<N, S, const REHASH: bool>(
+    values: &[N],
+    hashes: &mut [u64],
+    valid: u64,
+    state: &S,
+) where
+    N: HashValue + Copy,
+    S: HashState,
+{
+    if REHASH {
+        for i in set_bits(valid) {
+            let mut hasher = state.seeded_state(hashes[i]).build_hasher();
+            values[i].hash_write(&mut hasher);
+            hashes[i] = hasher.finish();
         }
     } else {
-        for i in array.nulls().unwrap().valid_indices() {
-            let value = unsafe { array.value_unchecked(i) };
-            hashes_buffer[i] = value.hash_one(random_state);
+        for i in set_bits(valid) {
+            hashes[i] = values[i].hash_one(state);
         }
     }
 }
@@ -394,7 +489,7 @@ fn hash_array<T>(
         if rehash {
             for (i, hash) in hashes_buffer.iter_mut().enumerate() {
                 let value = unsafe { array.value_unchecked(i) };
-                *hash = combine_hashes(value.hash_one(random_state), *hash);
+                *hash = combine_hashes(*hash, value.hash_one(random_state));
             }
         } else {
             for (i, hash) in hashes_buffer.iter_mut().enumerate() {
@@ -406,7 +501,7 @@ fn hash_array<T>(
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] =
-                combine_hashes(value.hash_one(random_state), hashes_buffer[i]);
+                combine_hashes(hashes_buffer[i], value.hash_one(random_state));
         }
     } else {
         for i in array.nulls().unwrap().valid_indices() {
@@ -569,7 +664,7 @@ fn hash_dictionary_scatter<
             // SAFETY: `idx` is a valid Arrow dict key, in-bounds for `dict_hashes`.
             let dict_hash = unsafe { *dict_hashes.get_unchecked(idx) };
             *hash = if MULTI_COL {
-                combine_hashes(dict_hash, *hash)
+                combine_hashes(*hash, dict_hash)
             } else {
                 dict_hash
             };
@@ -1162,7 +1257,7 @@ fn hash_run_array_inner<
 
         if REHASH {
             for hash in run_slice.iter_mut() {
-                *hash = combine_hashes(value_hash, *hash);
+                *hash = combine_hashes(*hash, value_hash);
             }
         } else {
             run_slice.fill(value_hash);
@@ -1404,6 +1499,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "force_hash_collisions"))]
+    use std::collections::HashSet;
     #[cfg(not(feature = "force_hash_collisions"))]
     use std::hash::{BuildHasherDefault, Hasher};
     use std::sync::Arc;
@@ -1791,7 +1888,7 @@ mod tests {
             .unwrap();
         for (hash, value) in expected_hashes.iter_mut().zip(&values) {
             if let Some(value) = value {
-                *hash = combine_hashes(hash_builder.hash_one(value.as_bytes()), *hash);
+                *hash = combine_hashes(*hash, hash_builder.hash_one(value.as_bytes()));
             }
         }
 
@@ -2980,5 +3077,138 @@ mod tests {
         assert_eq!(primitive_hashes, run_hashes);
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn multi_column_hash_depends_on_value_order() -> Result<()> {
+        const COLUMNS: usize = 5;
+        const ROWS: usize = 1 << COLUMNS;
+
+        // Row `i` holds bit `c` of `i` in column `c`, so each row is distinct and
+        // many rows hold the same values in a different order
+        let columns: Vec<BooleanArray> = (0..COLUMNS)
+            .map(|c| (0..ROWS).map(|i| Some((i >> c) & 1 == 1)).collect())
+            .collect();
+        let run_ends = Int32Array::from_iter_values(1..=ROWS as i32);
+
+        type FromBits<'a> = &'a dyn Fn(&BooleanArray) -> Result<ArrayRef>;
+        let from_bits: [(&str, FromBits); 6] = [
+            ("Boolean", &|bits| Ok(Arc::new(bits.clone()))),
+            ("Int32", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Int32)?)
+            }),
+            ("Utf8", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Utf8)?)
+            }),
+            ("Utf8View", &|bits| {
+                Ok(arrow::compute::cast(bits, &DataType::Utf8View)?)
+            }),
+            ("Dictionary", &|bits| {
+                let strings = arrow::compute::cast(bits, &DataType::Utf8)?;
+                let dictionary: DictionaryArray<Int32Type> =
+                    as_string_array(&strings)?.iter().collect();
+                Ok(Arc::new(dictionary))
+            }),
+            ("RunEndEncoded", &|bits| {
+                let strings = arrow::compute::cast(bits, &DataType::Utf8)?;
+                Ok(Arc::new(RunArray::try_new(&run_ends, &strings)?))
+            }),
+        ];
+
+        let random_state = RandomState::with_seed(0);
+        for (name, from_bits) in from_bits {
+            let arrays = columns.iter().map(from_bits).collect::<Result<Vec<_>>>()?;
+
+            let mut hashes = vec![0; ROWS];
+            create_hashes(&arrays, &random_state, &mut hashes)?;
+            let distinct: HashSet<_> = hashes.iter().collect();
+            assert_eq!(distinct.len(), ROWS, "{name}");
+
+            let mut hashes = vec![0; ROWS];
+            create_hashes_with_hasher(&arrays, &random_state, &mut hashes)?;
+            let distinct: HashSet<_> = hashes.iter().collect();
+            assert_eq!(distinct.len(), ROWS, "{name} with a custom hasher");
+
+            // A null in another row picks a different loop, which must hash the
+            // same key to the same value
+            let with_null = arrays
+                .iter()
+                .map(|array| {
+                    let null = new_null_array(array.data_type(), 1);
+                    arrow::compute::concat(&[array.as_ref(), null.as_ref()])
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut hashes_with_null = vec![0; ROWS + 1];
+            create_hashes_with_hasher(&with_null, &random_state, &mut hashes_with_null)?;
+            assert_eq!(hashes_with_null[..ROWS], hashes, "{name} with a null row");
+        }
+
+        Ok(())
+    }
+
+    /// Checks that `array` hashes like its values without nulls, except that
+    /// null rows keep their previous hash
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn check_primitive_with_nulls<T>(array: &PrimitiveArray<T>)
+    where
+        T: ArrowPrimitiveType<Native: HashValue>,
+    {
+        let state = RandomState::with_seed(0);
+        // Distinct values, so a null row that loses its previous hash shows up
+        let previous: Vec<u64> = (0..array.len() as u64).map(|i| i * 31 + 1).collect();
+        let no_nulls = PrimitiveArray::<T>::new(array.values().clone(), None);
+        for rehash in [false, true] {
+            let mut hashes = previous.clone();
+            hash_array_primitive(array, &state, &mut hashes, rehash);
+            let mut expected = previous.clone();
+            hash_array_primitive(&no_nulls, &state, &mut expected, rehash);
+            for i in (0..array.len()).filter(|&i| array.is_null(i)) {
+                expected[i] = previous[i];
+            }
+            assert_eq!(
+                hashes,
+                expected,
+                "len {}, offset {}, rehash {rehash}",
+                array.len(),
+                array.offset()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn hash_array_primitive_with_nulls() {
+        for len in [1, 63, 64, 65, 127, 128, 129, 200] {
+            let patterns: [&dyn Fn(usize) -> bool; 5] = [
+                // One null
+                &|i| i != len / 2,
+                // Exactly `MIN_VALID_FOR_DENSE` valid rows in every 64 rows, the
+                // most nulls a dense chunk saves and restores
+                &|i| i % 64 >= 64 - MIN_VALID_FOR_DENSE as usize,
+                &|i| i % 3 != 0,
+                // A run of nulls longer than one 64-row chunk
+                &|i| !(1..70).contains(&i),
+                &|_| false,
+            ];
+            for valid in patterns {
+                // Offset 5 puts the validity bits off a byte boundary
+                for offset in [0, 5] {
+                    let n = offset + len;
+                    let nulls = NullBuffer::from((0..n).map(valid).collect::<Vec<_>>());
+                    let ints = Int64Array::new(
+                        (0..n as i64).map(|i| i * 7919 - 3).collect(),
+                        Some(nulls.clone()),
+                    );
+                    check_primitive_with_nulls(&ints.slice(offset, len));
+                    // Values past 64 bits, so a hash of a truncated value shows up
+                    let decimals = Decimal128Array::new(
+                        (0..n as i128).map(|i| (i << 70) - i * 7919).collect(),
+                        Some(nulls),
+                    );
+                    check_primitive_with_nulls(&decimals.slice(offset, len));
+                }
+            }
+        }
     }
 }

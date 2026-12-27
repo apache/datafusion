@@ -1194,7 +1194,7 @@ ascii(str)
 
 ### `bit_length`
 
-Returns the bit length of a string.
+Returns the bit length of a string or a binary.
 
 ```sql
 bit_length(str)
@@ -2286,6 +2286,16 @@ SELECT regexp_like('aBc', '(b|d)', 'i');
 ```
 
 Additional examples can be found [here](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/builtin_functions/regexp.rs)
+
+#### Alternative Syntax
+
+```sql
+str RLIKE regexp
+```
+
+```sql
+str REGEXP regexp
+```
 
 ### `regexp_match`
 
@@ -5320,6 +5330,7 @@ _Alias of [string_to_array](#string_to_array)._
 - [named_struct](#named_struct)
 - [row](#row)
 - [struct](#struct)
+- [to_json](#to_json)
 
 ### `named_struct`
 
@@ -5414,6 +5425,29 @@ select struct(a as field_a, b) from t;
 #### Aliases
 
 - row
+
+### `to_json`
+
+Converts a value to JSON text, using the same logic as DataFusion's JSON writer (`COPY ... TO 'file.json'`). Returns NULL if the input is NULL.
+
+```sql
+to_json(expression)
+```
+
+#### Arguments
+
+- **expression**: Expression to convert. Can be a constant, column, or function, and any combination of operators. Unions and maps with non-string keys are not supported.
+
+#### Example
+
+```sql
+> select to_json(named_struct('a', 1, 'b', 'x', 'c', NULL)) as s, to_json([1, 2]) as l, to_json('text') as t;
++-----------------+-------+--------+
+| s               | l     | t      |
++-----------------+-------+--------+
+| {"a":1,"b":"x"} | [1,2] | "text" |
++-----------------+-------+--------+
+```
 
 ## Map Functions
 

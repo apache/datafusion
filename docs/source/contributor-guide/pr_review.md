@@ -78,6 +78,14 @@ Check that the description:
 
 [pr template]: https://github.com/apache/datafusion/blob/main/.github/pull_request_template.md
 
+## Review the Change as a Whole
+
+As the reviewer, you should understand how the change affects the subsystem it
+modifies, and evaluate whether the change is a good and useful one for the
+project. If you do not understand the affected code well enough to make that
+judgment, say so in your review and request review from another reviewer who
+has worked on that subsystem.
+
 ## Review the Code Comments
 
 The goal of code comments is to help future readers of the code understand what
@@ -144,6 +152,87 @@ Guidelines for evaluating tests:
 
 [`cargo llvm-cov`]: https://github.com/taiki-e/cargo-llvm-cov
 
+### Reporting Gaps Found by Mutation Testing
+
+Mutation testing makes a small change to the implementation and reruns the
+tests. If they still pass, the _mutant_ survives, which may indicate a gap
+in test coverage.
+
+- Mutation testing in PR reviews is still experimental. If you choose to
+  report a gap, please use the template below to make your report easy to
+  understand and verify.
+- Suggest an end-to-end `.slt` test that makes sense on its own. Skip mutants
+  that require complex setup or direct tests of low-level helpers.
+- Extra coverage is optional and should not block the PR. If you think the
+  test is worth adding, please open a follow-up PR.
+
+#### Review Comment Template
+
+- Name the `.slt` file where the test belongs. Prefer an existing file that
+  covers similar behavior.
+- Show only the mutation in the inline diff and attach it as a `.patch` file.
+- Include the exact command that shows the existing tests still pass.
+
+````markdown
+**Suggested test**
+
+Add this case to `<file>.slt`.
+
+```sql
+<Test case and expected output>
+```
+
+**Patch** — `mutant.patch` (attached)
+
+```diff
+<Paste the contents of mutant.patch here>
+```
+
+**Reproduction**
+
+```shell
+git apply mutant.patch
+# Paste the test command here
+```
+````
+
+#### Example Using the Template
+
+Suppose a PR introduces `generate_series` with a single test. The mutant
+changes the stop condition from `val > end` to `val >= end`.
+
+> **Suggested test**
+>
+> Add this case to the `generate_series` section of `table_functions.slt`.
+>
+> ```sql
+> query I
+> SELECT * FROM generate_series(1, 5, 2)
+> ----
+> 1
+> 3
+> 5
+> ```
+>
+> **Patch** — `endpoint.patch` (attached)
+>
+> ```diff
+> --- a/datafusion/functions-table/src/generate_series.rs
+> +++ b/datafusion/functions-table/src/generate_series.rs
+> @@ -639,3 +639,3 @@
+>      if step > 0 {
+> -        if include_end { val > end } else { val >= end }
+> +        if include_end { val >= end } else { val >= end }
+>      } else if include_end {
+> ```
+>
+> **Reproduction**
+>
+> ```shell
+> git apply endpoint.patch
+> cargo ci-step test workspace
+> ```
+
 ## Review the Code
 
 Check that:
@@ -157,7 +246,9 @@ Check that:
 3. New APIs are consistent with existing public APIs and patterns; where a
    similar mechanism already exists, the PR should extend it rather than
    introduce a parallel one.
-4. Any changes to the public API follow the [API health policy].
+4. Any changes to the public API follow the [API health policy], and new or
+   revised upgrade guide entries follow its
+   [guidance on writing them](api-health.md#upgrade-guides).
 5. The change is appropriately scoped: unrelated refactoring, formatting
    churn, or drive-by changes make review longer and are better as separate
    PRs.

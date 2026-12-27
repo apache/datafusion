@@ -114,8 +114,7 @@ pub(super) enum ExistencePWMJStreamState {
 }
 
 pub(super) struct ExistencePWMJStream {
-    /// Output schema, which for `LeftSemi`/`LeftAnti` is the buffered side's schema, and for
-    /// `LeftMark` is that schema plus a trailing `mark` column
+    /// [Join output schema](JoinType#output-schema) for the buffered left side.
     schema: SchemaRef,
     /// Physical expression evaluated on the streamed side. The buffered side's
     /// equivalent is already evaluated when the buffered side is collected.
@@ -419,9 +418,7 @@ impl ExistencePWMJStream {
             };
 
             if num_rows > 0 {
-                // Existence joins output the buffered (left) columns only (plus `mark` for
-                // `LeftMark`); rebuild against the join's own schema, which keeps a slice
-                // zero-copy.
+                // Reuse the sliced arrays while preserving the join's schema metadata.
                 let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
                 self.output_batches.push_batch(batch)?;
                 self.output_batches.finish_buffered_batch()?;

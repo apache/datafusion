@@ -35,15 +35,10 @@ use crate::PhysicalOptimizerRule;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_physical_plan::execution_plan::replace_children_if_necessary;
-use std::sync::Arc;
-// CoalesceBatchesExec is deprecated on main (replaced by arrow-rs BatchCoalescer),
-// but older DataFusion versions may still insert it between SortExec and RepartitionExec.
-#[expect(deprecated)]
-use datafusion_physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::{ExecutionPlan, Partitioning};
+use std::sync::Arc;
 
 /// A physical optimizer rule that pushes TopK (Sort with fetch) past
 /// hash repartition when the partition key is a prefix of the sort key.
@@ -59,7 +54,6 @@ impl TopKRepartition {
 }
 
 impl PhysicalOptimizerRule for TopKRepartition {
-    #[expect(deprecated)] // CoalesceBatchesExec: kept for older DataFusion versions
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -77,23 +71,8 @@ impl PhysicalOptimizerRule for TopKRepartition {
                 return Ok(Transformed::no(node));
             };
 
-            // The child might be a CoalesceBatchesExec; look through it
-            let sort_input = sort_exec.input();
-            let (repart_parent, repart_exec) = if let Some(rp) =
-                sort_input.downcast_ref::<RepartitionExec>()
-            {
-                // found a RepartitionExec, use it
-                (None, rp)
-            } else if let Some(cb_exec) = sort_input.downcast_ref::<CoalesceBatchesExec>()
-            {
-                // There's a CoalesceBatchesExec between TopK & RepartitionExec
-                // in this case we will need to reconstruct both nodes
-                let cb_input = cb_exec.input();
-                let Some(rp) = cb_input.downcast_ref::<RepartitionExec>() else {
-                    return Ok(Transformed::no(node));
-                };
-                (Some(Arc::clone(sort_input)), rp)
-            } else {
+            let Some(repart_exec) = sort_exec.input().downcast_ref::<RepartitionExec>()
+            else {
                 return Ok(Transformed::no(node));
             };
 
@@ -137,15 +116,8 @@ impl PhysicalOptimizerRule for TopKRepartition {
             let new_repartition: Arc<dyn ExecutionPlan> =
                 Arc::new(RepartitionExec::try_new(new_sort, new_partitioning)?);
 
-            // Rebuild the tree above the repartition
-            let new_sort_input = if let Some(parent) = repart_parent {
-                replace_children_if_necessary(parent, vec![new_repartition])?
-            } else {
-                new_repartition
-            };
-
             let new_top_sort: Arc<dyn ExecutionPlan> = Arc::new(
-                SortExec::new(sort_exprs.clone(), new_sort_input)
+                SortExec::new(sort_exprs.clone(), new_repartition)
                     .with_fetch(Some(fetch))
                     .with_preserve_partitioning(sort_exec.preserve_partitioning()),
             );
@@ -283,45 +255,6 @@ mod tests {
         SortExec: TopK(fetch=3), expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
           RepartitionExec: partitioning=Hash([b@1], 4), input_partitions=1
             DataSourceExec: partitions=1, partition_sizes=[1]
-        ");
-    }
-
-    /// TopK above CoalesceBatchesExec above Hash(a) repartition should
-    /// push through both, inserting a new TopK below the repartition.
-    #[expect(deprecated)]
-    #[test]
-    fn topk_pushed_through_coalesce_batches() {
-        let s = schema();
-        let input = scan_partitioned(1);
-        let ordering = sort_exprs(&s);
-
-        let repartition = Arc::new(
-            RepartitionExec::try_new(
-                input,
-                Partitioning::Hash(vec![col("a", &s).unwrap()], 4),
-            )
-            .unwrap(),
-        );
-
-        let coalesce: Arc<dyn ExecutionPlan> =
-            Arc::new(CoalesceBatchesExec::new(repartition, 8192));
-
-        let sort = Arc::new(
-            SortExec::new(ordering, coalesce)
-                .with_fetch(Some(3))
-                .with_preserve_partitioning(true),
-        );
-
-        let config = ConfigOptions::new();
-        let optimized = TopKRepartition::new().optimize(sort, &config).unwrap();
-
-        let display = displayable(optimized.as_ref()).indent(true).to_string();
-        assert_snapshot!(display, @r"
-        SortExec: TopK(fetch=3), expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true], sort_prefix=[a@0 ASC]
-          CoalesceBatchesExec: target_batch_size=8192
-            RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1, maintains_sort_order=true
-              SortExec: TopK(fetch=3), expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
-                DataSourceExec: partitions=1, partition_sizes=[1]
         ");
     }
 

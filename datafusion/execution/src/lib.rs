@@ -15,6 +15,7 @@
 //! DataFusion execution configuration and runtime structures
 
 mod async_stream;
+pub mod byte_size;
 pub mod cache;
 pub mod config;
 pub mod disk_manager;
@@ -22,6 +23,8 @@ pub mod memory_pool;
 pub mod object_store;
 #[cfg(feature = "parquet_encryption")]
 pub mod parquet_encryption;
+#[cfg(feature = "proto")]
+pub mod proto;
 pub mod runtime_env;
 pub mod spill_file;
 mod stream;

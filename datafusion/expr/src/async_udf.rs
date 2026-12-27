@@ -93,6 +93,14 @@ impl ScalarUDFImpl for AsyncScalarUDF {
         self.inner.name()
     }
 
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(&ctx.with_async())
+    }
+
     fn signature(&self) -> &Signature {
         self.inner.signature()
     }
