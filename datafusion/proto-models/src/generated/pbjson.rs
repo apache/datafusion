@@ -20631,6 +20631,15 @@ impl serde::Serialize for PartitionedFile {
         if !self.extensions.is_empty() {
             len += 1;
         }
+        if self.e_tag.is_some() {
+            len += 1;
+        }
+        if self.version.is_some() {
+            len += 1;
+        }
+        if self.table_reference.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PartitionedFile", len)?;
         if !self.path.is_empty() {
             struct_ser.serialize_field("path", &self.path)?;
@@ -20665,6 +20674,15 @@ impl serde::Serialize for PartitionedFile {
         if !self.extensions.is_empty() {
             struct_ser.serialize_field("extensions", &self.extensions)?;
         }
+        if let Some(v) = self.e_tag.as_ref() {
+            struct_ser.serialize_field("eTag", v)?;
+        }
+        if let Some(v) = self.version.as_ref() {
+            struct_ser.serialize_field("version", v)?;
+        }
+        if let Some(v) = self.table_reference.as_ref() {
+            struct_ser.serialize_field("tableReference", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -20688,6 +20706,11 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             "metadata_size_hint",
             "metadataSizeHint",
             "extensions",
+            "e_tag",
+            "eTag",
+            "version",
+            "table_reference",
+            "tableReference",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -20701,6 +20724,9 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             ArrowSchema,
             MetadataSizeHint,
             Extensions,
+            ETag,
+            Version,
+            TableReference,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -20731,6 +20757,9 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             "arrowSchema" | "arrow_schema" => Ok(GeneratedField::ArrowSchema),
                             "metadataSizeHint" | "metadata_size_hint" => Ok(GeneratedField::MetadataSizeHint),
                             "extensions" => Ok(GeneratedField::Extensions),
+                            "eTag" | "e_tag" => Ok(GeneratedField::ETag),
+                            "version" => Ok(GeneratedField::Version),
+                            "tableReference" | "table_reference" => Ok(GeneratedField::TableReference),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -20759,6 +20788,9 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                 let mut arrow_schema__ = None;
                 let mut metadata_size_hint__ = None;
                 let mut extensions__ = None;
+                let mut e_tag__ = None;
+                let mut version__ = None;
+                let mut table_reference__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Path => {
@@ -20821,6 +20853,24 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             }
                             extensions__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ETag => {
+                            if e_tag__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("eTag"));
+                            }
+                            e_tag__ = map_.next_value()?;
+                        }
+                        GeneratedField::Version => {
+                            if version__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            version__ = map_.next_value()?;
+                        }
+                        GeneratedField::TableReference => {
+                            if table_reference__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableReference"));
+                            }
+                            table_reference__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(PartitionedFile {
@@ -20833,6 +20883,9 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                     arrow_schema: arrow_schema__,
                     metadata_size_hint: metadata_size_hint__,
                     extensions: extensions__.unwrap_or_default(),
+                    e_tag: e_tag__,
+                    version: version__,
+                    table_reference: table_reference__,
                 })
             }
         }

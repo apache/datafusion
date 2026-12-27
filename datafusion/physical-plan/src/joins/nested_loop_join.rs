@@ -301,6 +301,7 @@ impl NestedLoopJoinExecBuilder {
             &right,
             &join_schema,
             join_type,
+            filter.is_none(),
             projection.as_deref(),
         )?;
         let left_chunk_barrier = Arc::new(LeftChunkBarrier::new(
@@ -379,6 +380,7 @@ impl NestedLoopJoinExec {
         right: &Arc<dyn ExecutionPlan>,
         schema: &SchemaRef,
         join_type: JoinType,
+        no_filter: bool,
         projection: Option<&[usize]>,
     ) -> Result<PlanProperties> {
         // Calculate equivalence properties:
@@ -396,32 +398,6 @@ impl NestedLoopJoinExec {
         let mut output_partitioning =
             asymmetric_join_output_partitioning(left, right, &join_type)?;
 
-        let emission_type =
-            // LeftSemi does not emit rows during probing. It records matching build-side
-            // rows in a bitmap and can only emit them after the probe side is exhausted.
-            if left.boundedness().is_unbounded() || join_type == JoinType::LeftSemi {
-                EmissionType::Final
-            } else if right.pipeline_behavior() == EmissionType::Incremental {
-                match join_type {
-                    // If we only need to generate matched rows from the probe side,
-                    // we can emit rows incrementally.
-                    JoinType::Inner
-                    | JoinType::LeftSemi
-                    | JoinType::RightSemi
-                    | JoinType::Right
-                    | JoinType::RightAnti
-                    | JoinType::RightMark => EmissionType::Incremental,
-                    // If we need to generate unmatched rows from the *build side*,
-                    // we need to emit them at the end.
-                    JoinType::Left
-                    | JoinType::LeftAnti
-                    | JoinType::LeftMark
-                    | JoinType::Full => EmissionType::Both,
-                }
-            } else {
-                right.pipeline_behavior()
-            };
-
         if let Some(projection) = projection {
             // construct a map from the input expressions to the output expression of the Projection
             let projection_mapping = ProjectionMapping::from_indices(projection, schema)?;
@@ -434,9 +410,39 @@ impl NestedLoopJoinExec {
         Ok(PlanProperties::new(
             eq_properties,
             output_partitioning,
-            emission_type,
+            Self::compute_emission_type(left, right, join_type, no_filter),
             boundedness_from_children([left, right]),
         ))
+    }
+
+    /// An unbounded build prevents probing, and a left semi join emits matches
+    /// only after probing ends. These cases report [`EmissionType::Final`].
+    /// Cross joins also report `Final` for an unbounded probe so the plan
+    /// sanity check rejects them as it did for [`super::CrossJoinExec`].
+    ///
+    /// Otherwise the join inherits the probe's emission type. With an
+    /// incremental probe, it reports [`EmissionType::Both`] if it also emits
+    /// build rows in a final pass.
+    fn compute_emission_type(
+        left: &Arc<dyn ExecutionPlan>,
+        right: &Arc<dyn ExecutionPlan>,
+        join_type: JoinType,
+        no_filter: bool,
+    ) -> EmissionType {
+        let is_cross_join = join_type == JoinType::Inner && no_filter;
+        if left.boundedness().is_unbounded()
+            || join_type == JoinType::LeftSemi
+            || (is_cross_join && right.boundedness().is_unbounded())
+        {
+            return EmissionType::Final;
+        }
+
+        match right.pipeline_behavior() {
+            EmissionType::Incremental if need_produce_result_in_final(join_type) => {
+                EmissionType::Both
+            }
+            emission => emission,
+        }
     }
 
     /// This join implementation does not preserve the input order of either side.
@@ -2661,7 +2667,15 @@ impl NestedLoopJoinStream {
                             Some(Arc::clone(probe_completion));
                         self.buffered_left_data = Some(Arc::clone(left_data));
                         self.left_exhausted = true;
-                        self.state = NLJState::FetchingRight;
+                        // An empty left side joins no right row, so the right side is
+                        // read only by join types that output right rows on their own.
+                        self.state = if left_data.batch().num_rows() == 0
+                            && !need_produce_right_in_final(self.join_type)
+                        {
+                            NLJState::ProbeEnd
+                        } else {
+                            NLJState::FetchingRight
+                        };
                         ControlFlow::Continue(())
                     }
                     LeftLoad::Spilled(left_spill) => {

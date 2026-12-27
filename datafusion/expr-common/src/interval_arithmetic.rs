@@ -1302,6 +1302,8 @@ fn div_bounds<const UPPER: bool>(
 ///   - The maximum representable number with the given datatype (`dt`) if
 ///     we are calculating a lower bound and we have a positive overflow.
 ///
+/// Temporal results are always converted to an unbounded endpoint.
+///
 /// **Caution:** This function contains multiple calls to `unwrap()`, and may
 /// return non-standardized interval bounds. Therefore, it should be used
 /// with caution. Currently, it is used in contexts where the `DataType`
@@ -1314,6 +1316,13 @@ fn handle_overflow<const UPPER: bool>(
     lhs: &ScalarValue,
     rhs: &ScalarValue,
 ) -> ScalarValue {
+    // The operands do not reliably give the overflow direction here: a timestamp
+    // cannot be compared with an interval, and intervals with mixed-sign fields
+    // are ordered field by field. A wrong guess prunes rows that still match.
+    if dt.is_temporal() {
+        return ScalarValue::try_from(dt).unwrap();
+    }
+
     let lhs_zero = ScalarValue::new_zero(&lhs.data_type()).unwrap();
     let rhs_zero = ScalarValue::new_zero(&rhs.data_type()).unwrap();
     let positive_sign = match op {
@@ -4944,6 +4953,16 @@ mod tests {
         let result = handle_overflow::<false>(&dt, op, &lhs, &rhs);
         assert_eq!(result, ScalarValue::Decimal64(None, 3, 2));
 
+        // Temporal overflow leaves both bounds open:
+        let max = ScalarValue::TimestampNanosecond(Some(i64::MAX), None);
+        let minus_one_second = ScalarValue::new_interval_mdn(0, 0, -1_000_000_000);
+        let dt = max.data_type();
+        let op = Operator::Minus;
+        let result = handle_overflow::<true>(&dt, op, &max, &minus_one_second);
+        assert_eq!(result, ScalarValue::TimestampNanosecond(None, None));
+        let result = handle_overflow::<false>(&dt, op, &max, &minus_one_second);
+        assert_eq!(result, ScalarValue::TimestampNanosecond(None, None));
+
         Ok(())
     }
 
@@ -6025,6 +6044,42 @@ mod tests {
                 ts.data_type()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_with_timezone_overflow_preserves_timezone() -> Result<()> {
+        use arrow::datatypes::{IntervalDayTime, TimeUnit};
+
+        // Day arithmetic in DST zones already yields unbounded endpoints.
+        let tz: Option<std::sync::Arc<str>> = Some("+05:30".into());
+        let days = |days| -> Interval {
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, 0))).into()
+        };
+
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            let dt = DataType::Timestamp(unit, tz.clone());
+            let max: Interval = ScalarValue::max(&dt).unwrap().into();
+            let min: Interval = ScalarValue::min(&dt).unwrap().into();
+            for result in [
+                max.add(days(1))?,
+                min.add(days(-1))?,
+                max.sub(days(-1))?,
+                min.sub(days(1))?,
+            ] {
+                // ScalarValue equality ignores the time zone.
+                for bound in [result.lower(), result.upper()] {
+                    assert!(bound.is_null(), "{bound:?}");
+                    assert_eq!(bound.data_type(), dt);
+                }
+            }
+        }
+
         Ok(())
     }
 }
