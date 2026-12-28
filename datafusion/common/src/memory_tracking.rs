@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::alloc::Layout;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -211,7 +211,18 @@ pub type TrackVec<T> = AllocVec<T, TrackAlloc>;
 
 thread_local! {
     static LOCAL: UnsafeCell<Vec<isize>> = const { UnsafeCell::new(Vec::new()) };
+    static TICKS: Cell<usize> = const { Cell::new(0) };
 }
+
+/// Publishes between opportunistic trims of the thread-local delta vector.
+const TRIM_INTERVAL: usize = 4096;
+
+/// Entries kept above the last non-zero delta, so that a nearby account id does
+/// not immediately regrow the vector.
+const TRIM_HEADROOM: usize = 64;
+
+/// Unused capacity, in entries, worth a reallocation.
+const TRIM_THRESHOLD: usize = 1024;
 
 impl TrackAlloc {
     #[inline(always)]
@@ -267,12 +278,44 @@ impl TrackAlloc {
     fn take_delta(self) -> isize {
         LOCAL
             .try_with(|local| unsafe {
+                if (&*local.get()).capacity() >= TRIM_THRESHOLD && trim_due() {
+                    trim_tail(local);
+                }
                 (&mut *local.get())
                     .get_mut(self.0)
                     .map_or(0, std::mem::take)
             })
             .unwrap_or(0)
     }
+}
+
+#[inline]
+fn trim_due() -> bool {
+    TICKS
+        .try_with(|ticks| {
+            let next = ticks.get().wrapping_add(1);
+            ticks.set(next);
+            next.is_multiple_of(TRIM_INTERVAL)
+        })
+        .unwrap_or(false)
+}
+
+#[cold]
+#[inline(never)]
+fn trim_tail(local: &UnsafeCell<Vec<isize>>) {
+    let mut entries = unsafe { std::mem::take(&mut *local.get()) };
+    let live = entries
+        .iter()
+        .rposition(|balance| *balance != 0)
+        .map_or(0, |index| index + 1);
+    let keep = live.saturating_add(TRIM_HEADROOM);
+    let capacity = entries.capacity();
+    let unused = capacity.saturating_sub(keep);
+    if unused >= TRIM_THRESHOLD && unused >= keep {
+        entries.truncate(keep);
+        entries.shrink_to(keep);
+    }
+    unsafe { *local.get() = entries };
 }
 
 // SAFETY: every request is forwarded to `Global`, so a block is only reported
@@ -317,7 +360,7 @@ unsafe impl Allocator for TrackAlloc {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryAccount, TrackVec};
+    use super::{LOCAL, MemoryAccount, TRIM_INTERVAL, TrackAlloc, TrackVec};
 
     #[test]
     fn dropping_account_publishes_allocation_before_live_writer_exits() {
@@ -339,5 +382,39 @@ mod tests {
         assert_eq!(tracker.requested(), 0);
         exit_tx.send(()).unwrap();
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn take_delta_trims_zero_tail_after_interval() {
+        std::thread::spawn(|| {
+            let capacity = || LOCAL.with(|local| unsafe { (&*local.get()).capacity() });
+            let drain = TrackAlloc(0);
+            let pending_up = TrackAlloc(1);
+            let pending_down = TrackAlloc(3);
+            let high = TrackAlloc(2048);
+            pending_up.charge(256);
+            pending_down.release(16);
+            high.charge(128);
+            let large = capacity();
+            assert!(large > 2048);
+
+            assert_eq!(high.take_delta(), 128);
+
+            for _ in 1..TRIM_INTERVAL - 1 {
+                drain.take_delta();
+            }
+            assert_eq!(capacity(), large);
+            drain.take_delta();
+            assert!(capacity() < large);
+
+            assert_eq!(pending_up.take_delta(), 256);
+            assert_eq!(pending_down.take_delta(), -16);
+            assert_eq!(high.take_delta(), 0);
+            high.charge(8);
+            assert!(capacity() > 2048);
+            assert_eq!(high.take_delta(), 8);
+        })
+        .join()
+        .unwrap();
     }
 }
