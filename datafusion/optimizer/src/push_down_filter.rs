@@ -5839,4 +5839,60 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Optimizes `other AND v != 0 AND v != 1 AND ...` over a projection with
+    /// `u = a + 1`, `v = b + 1` and a volatile `r`, and returns how many
+    /// conjuncts reach the scan.
+    fn pushed_filters_with_v_conjuncts(other: Expr, v_conjuncts: u32) -> Result<usize> {
+        let volatile = ScalarUDF::new_from_impl(TestScalarUDF {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        });
+        let predicate = (0..v_conjuncts)
+            .map(|i| col("v").not_eq(lit(i)))
+            .fold(other, and);
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                (col("a") + lit(1u32)).alias("u"),
+                (col("b") + lit(1u32)).alias("v"),
+                volatile.call(vec![]).alias("r"),
+            ])?
+            .filter(predicate)?
+            .build()?;
+
+        let optimized = optimize_push_down_filter(plan)?;
+        let LogicalPlan::Filter(filter) = &optimized else {
+            panic!("expected outer Filter above Projection, got:\n{optimized}");
+        };
+        let LogicalPlan::Projection(projection) = filter.input.as_ref() else {
+            panic!("expected Projection under outer Filter, got:\n{optimized}");
+        };
+        let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
+            panic!("expected TableScan under Projection, got:\n{optimized}");
+        };
+        Ok(scan.filters.len())
+    }
+
+    #[test]
+    fn filter_bloat_counts_columns_of_non_pushable_predicates() -> Result<()> {
+        // `r > v` stays above because `r` is volatile, so the projection still
+        // evaluates `v` (3 nodes) and every pushed reference adds 2 nodes.
+        let kept = || col("r").gt(col("v"));
+        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 50)?, 50);
+        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 51)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn filter_bloat_counts_columns_of_bloated_predicates() -> Result<()> {
+        // `u > v` stays above because `u` exceeds the limit, so the projection
+        // still evaluates `v` (3 nodes) and every pushed reference adds 2 nodes.
+        let kept = || {
+            (0..60u32)
+                .map(|i| col("u").not_eq(lit(i)))
+                .fold(col("u").gt(col("v")), and)
+        };
+        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 50)?, 50);
+        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 51)?, 0);
+        Ok(())
+    }
 }
