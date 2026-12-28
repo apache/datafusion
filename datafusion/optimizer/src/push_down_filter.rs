@@ -804,7 +804,9 @@ fn infer_join_predicates_impl<
                 }
             }
         }
-        if join_cols_to_replace.is_empty() {
+        // Inference adds a copy of the predicate for the other input and keeps the
+        // original, so a volatile predicate would run on both inputs
+        if join_cols_to_replace.is_empty() || predicate.is_volatile() {
             continue;
         }
 

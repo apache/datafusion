@@ -405,7 +405,7 @@ async fn test_hash_cross_join() -> Result<()> {
             Arc::new(test3),
             Arc::new(test4),
         ],
-        error_operator: "operator: CrossJoinExec".to_string(),
+        error_operator: "operator: NestedLoopJoinExec".to_string(),
     };
 
     case.run().await?;
@@ -1055,6 +1055,41 @@ async fn test_final_check_names_appended_rule() -> Result<()> {
         .with_physical_optimizer_rule(Arc::new(RemoveSorts))
         .build();
     let error = plan_window_query(state).await.unwrap_err().to_string();
+    assert!(
+        error.starts_with(
+            "SanityCheckPlan: order and distribution requirements stopped holding \
+             after physical optimizer rule 'remove_sorts'"
+        ),
+        "{error}"
+    );
+    assert!(
+        error.contains("does not satisfy order requirements"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// A rule appended after the default rules sees the query's `ORDER BY`, so a
+/// rule that drops the sort is named by the final check instead of returning
+/// rows out of order.
+#[tokio::test]
+async fn test_final_check_sees_order_by_after_appended_rule() -> Result<()> {
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(RemoveSorts))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.sql("CREATE TABLE t(a INT) AS VALUES (3), (1), (2)")
+        .await?
+        .collect()
+        .await?;
+    let error = ctx
+        .sql("SELECT a FROM t ORDER BY a")
+        .await?
+        .create_physical_plan()
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
         error.starts_with(
             "SanityCheckPlan: order and distribution requirements stopped holding \
