@@ -830,6 +830,20 @@ Any other extension is an error unless it implements `FileExtension::try_to_prot
 
 See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
 
+### `JoinType` has `LeftSingle` and `RightSingle` variants
+
+Add arms for both to exhaustive matches on `JoinType`. They are `Left` and
+`Right` joins that return an error if an outer row has a second match, so reject
+them if your code cannot check for one:
+
+```rust,ignore
+JoinType::LeftSingle | JoinType::RightSingle => {
+    return not_impl_err!("{join_type} joins");
+}
+```
+
+See [#28840](https://github.com/apache/datafusion/pull/28840) for details.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
