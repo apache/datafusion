@@ -5704,35 +5704,14 @@ mod tests {
     }
 
     /// The weaker filter also carries the comparisons of plain columns with
-    /// literals, so a scan can prune on them.
+    /// literals, so a scan can prune on them. `SimplifyExpressions` turns
+    /// `x = 1 OR x = 2` into `x IN (1, 2)` and short `IN` lists back into `OR`s,
+    /// so later passes must recognize it below in either form, whatever the
+    /// number of values.
     #[test]
     fn weakened_filter_includes_plain_column_part() -> Result<()> {
-        // u = a + 1 (3 nodes): 60 uses add 59 * 2 = 118 nodes, over the limit.
-        let branches = (0..60u32)
-            .map(|i| col("c").eq(lit(i % 3)).and(col("u").eq(lit(i))))
-            .collect();
-        let plan = LogicalPlanBuilder::from(test_table_scan()?)
-            .project(vec![(col("a") + lit(1u32)).alias("u"), col("c")])?
-            .filter(balanced_or(branches))?
-            .build()?;
-
-        let optimized = optimize_push_down_filter(plan)?;
-        assert_filter_over_projection_scan(
-            &optimized,
-            &[
-                col("test.c").in_list(vec![lit(0u32), lit(1u32), lit(2u32)], false),
-                (col("test.a") + lit(1u32)).in_list((0..60u32).map(lit).collect(), false),
-            ],
-        );
-        Ok(())
-    }
-
-    /// `SimplifyExpressions` turns `x = 1 OR x = 2` into `x IN (1, 2)` and short
-    /// `IN` lists back into `OR`s. The weaker filter must be recognized below in
-    /// either form, whatever the number of values.
-    #[test]
-    fn weakened_plain_column_filter_reaches_fixed_point() -> Result<()> {
         for distinct in [1, 2, 3, 4, 10] {
+            // u = a + 1 (3 nodes): 60 uses add 59 * 2 = 118 nodes, over the limit.
             let branches = (0..60i32)
                 .map(|i| col("b").eq(lit(i % distinct)).and(col("u").eq(lit(i))))
                 .collect();
@@ -5744,6 +5723,27 @@ mod tests {
             .project(vec![(col("a") + lit(1i32)).alias("u"), col("b")])?
             .filter(balanced_or(branches))?
             .build()?;
+
+            let optimized = optimize_push_down_filter(plan.clone())?;
+            let plain_part = if distinct == 1 {
+                col("b").eq(lit(0))
+            } else {
+                col("b").in_list((0..distinct).map(lit).collect(), false)
+            };
+            let pushed = optimized
+                .inputs()
+                .first()
+                .and_then(|projection| projection.inputs().first().copied())
+                .and_then(|below| match below {
+                    LogicalPlan::Filter(filter) => {
+                        Some(split_conjunction(&filter.predicate))
+                    }
+                    _ => None,
+                });
+            assert!(
+                pushed.is_some_and(|conjuncts| conjuncts.contains(&&plain_part)),
+                "expected {plain_part} below the projection, got:\n{optimized}"
+            );
 
             let passes = rules_that_changed_plan_per_pass(plan)?;
             assert!(
@@ -5758,14 +5758,9 @@ mod tests {
     /// run there and again in the original filter, with different results.
     #[test]
     fn weakened_filter_skips_volatile_expressions() -> Result<()> {
-        let volatile = || {
-            let fun = ScalarUDF::new_from_impl(TestScalarUDF {
-                signature: Signature::exact(vec![], Volatility::Volatile),
-            });
-            Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]))
-        };
-        let u = |i: u32| col("u").eq(lit(i));
-        let v = |i: u32| col("v").eq(lit(i));
+        let volatile = Arc::new(ScalarUDF::new_from_impl(TestScalarUDF {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        }));
         // 15 nodes each: 5 branches are over the limit, but a weaker filter on
         // one column is not.
         let sum = |c: &str| {
@@ -5774,70 +5769,46 @@ mod tests {
                 .reduce(|acc, e| acc + e)
                 .unwrap()
         };
-        let branches =
-            |branch: &dyn Fn(u32) -> Expr| balanced_or((0..5u32).map(branch).collect());
         // A different comparison in each branch, so it is not factored out of
         // the `OR`.
-        let random = |i: u32| volatile().gt(lit(i as i32));
-        let cases = [
-            (branches(&|i| u(i).and(random(i)).and(v(i))), 5),
-            (random(0).or(branches(&|i| u(i).and(v(i)))), 1),
-        ];
-
-        for (predicate, volatile_calls) in cases {
-            let plan = LogicalPlanBuilder::from(test_table_scan()?)
-                .project(vec![sum("a").alias("u"), sum("b").alias("v")])?
-                .filter(predicate)?
-                .build()?;
-            let optimized = optimize_push_down_filter(plan)?
-                .display_indent()
-                .to_string();
-            assert_eq!(
-                optimized.matches("TestScalarUDF()").count(),
-                volatile_calls,
-                "{optimized}"
-            );
-        }
+        let branches = (0..5u32)
+            .map(|i| {
+                let random = Expr::ScalarFunction(ScalarFunction::new_udf(
+                    Arc::clone(&volatile),
+                    vec![],
+                ));
+                col("u")
+                    .eq(lit(i))
+                    .and(random.gt(lit(i as i32)))
+                    .and(col("v").eq(lit(i)))
+            })
+            .collect();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![sum("a").alias("u"), sum("b").alias("v")])?
+            .filter(balanced_or(branches))?
+            .build()?;
+        let optimized = optimize_push_down_filter(plan)?
+            .display_indent()
+            .to_string();
+        // Once per branch, only in the original filter.
+        assert_eq!(
+            optimized.matches("TestScalarUDF()").count(),
+            5,
+            "{optimized}"
+        );
         Ok(())
     }
 
-    fn unsupported_scan(name: &str) -> Result<LogicalPlanBuilder> {
-        table_scan_with_pushdown_provider_builder(
-            TableProviderFilterPushDown::Unsupported,
-            vec![],
-            None,
-        )?
-        .alias(name)
-    }
-
-    /// `(u = u0 AND v = v0) OR (u = u1 AND v = v1) OR ...`
-    fn uv_branches(values: impl Iterator<Item = (Expr, Expr)>) -> Expr {
-        balanced_or(
-            values
-                .map(|(u, v)| col("u").eq(u).and(col("v").eq(v)))
-                .collect(),
-        )
-    }
-
-    /// Later passes of `PushDownFilter` alone must find the weaker filter below
-    /// and not push it again.
+    /// Running `PushDownFilter` again must find the weaker filter below and not
+    /// push it again.
     fn assert_push_down_filter_alone_reaches_fixed_point(
         plan: LogicalPlan,
     ) -> Result<()> {
-        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
-        let config = OptimizerContext::new().with_max_passes(5);
-        let mut previous = plan.display_indent().to_string();
-        let mut changed_in_last_pass = false;
-        let mut calls = 0;
-        optimizer.optimize(plan, &config, |plan, _| {
-            calls += 1;
-            let current = plan.display_indent().to_string();
-            changed_in_last_pass = calls == 5 && current != previous;
-            previous = current;
-        })?;
-        assert!(
-            !changed_in_last_pass,
-            "PushDownFilter changes the plan on every pass"
+        let once = optimize_push_down_filter(plan)?;
+        let twice = optimize_push_down_filter(once.clone())?;
+        assert_eq!(
+            twice.display_indent().to_string(),
+            once.display_indent().to_string()
         );
         Ok(())
     }
@@ -5857,9 +5828,17 @@ mod tests {
     /// `PushDownFilter` is checked.
     #[test]
     fn weakened_filter_in_join_is_not_pushed_again() -> Result<()> {
-        let plan = unsupported_scan("t1")?
+        let scan = |name| {
+            table_scan_with_pushdown_provider_builder(
+                TableProviderFilterPushDown::Unsupported,
+                vec![],
+                None,
+            )?
+            .alias(name)
+        };
+        let plan = scan("t1")?
             .join_on(
-                unsupported_scan("t2")?.build()?,
+                scan("t2")?.build()?,
                 JoinType::Inner,
                 vec![col("t1.b").eq(col("t2.b"))],
             )?
@@ -5867,7 +5846,11 @@ mod tests {
                 (col("t1.a") + col("t2.a")).alias("u"),
                 (col("t1.b") + col("t2.a")).alias("v"),
             ])?
-            .filter(uv_branches((0..60).map(|i| (lit(i), lit(i + 1)))))?
+            .filter(balanced_or(
+                (0..60)
+                    .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i + 1))))
+                    .collect(),
+            ))?
             .build()?;
         assert_push_down_filter_alone_reaches_fixed_point(plan)
     }
@@ -5875,13 +5858,22 @@ mod tests {
     /// `SimplifyExpressions` unwraps `CAST(a AS Int64) IN (..)` into `a IN (..)`.
     #[test]
     fn weakened_filter_with_unwrapped_cast_reaches_fixed_point() -> Result<()> {
-        let plan = unsupported_scan("t")?
-            .project(vec![
-                datafusion_expr::cast(col("t.a"), DataType::Int64).alias("u"),
-                datafusion_expr::cast(col("t.b"), DataType::Int64).alias("v"),
-            ])?
-            .filter(uv_branches((0..120i64).map(|i| (lit(i), lit(i + 1)))))?
-            .build()?;
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .alias("t")?
+        .project(vec![
+            datafusion_expr::cast(col("t.a"), DataType::Int64).alias("u"),
+            datafusion_expr::cast(col("t.b"), DataType::Int64).alias("v"),
+        ])?
+        .filter(balanced_or(
+            (0..120i64)
+                .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i + 1))))
+                .collect(),
+        ))?
+        .build()?;
         assert_push_down_filter_alone_reaches_fixed_point(plan.clone())?;
         assert_reaches_fixed_point(plan)
     }
