@@ -35,7 +35,7 @@ mod test {
     use datafusion_physical_plan::empty::EmptyExec;
     use datafusion_physical_plan::filter::FilterExec;
     use datafusion_physical_plan::joins::{
-        CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+        HashJoinExec, NestedLoopJoinExec, PartitionMode,
     };
     use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
     use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
@@ -565,6 +565,7 @@ mod test {
     }
 
     #[tokio::test]
+    #[expect(deprecated)]
     async fn test_statistic_by_partition_of_cross_join() -> Result<()> {
         let left_scan = create_scan_exec_with_statistics(None, Some(1)).await;
         let right_create_table_sql = "CREATE EXTERNAL TABLE t2 (id INT NOT NULL) \
@@ -572,8 +573,9 @@ mod test {
                                                 WITH ORDER (id ASC);";
         let right_scan =
             create_scan_exec_with_statistics(Some(right_create_table_sql), Some(2)).await;
-        let cross_join: Arc<dyn ExecutionPlan> =
-            Arc::new(CrossJoinExec::new(left_scan, right_scan));
+        let cross_join: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion_physical_plan::joins::CrossJoinExec::new(left_scan, right_scan),
+        );
         let statistics = (0..cross_join.output_partitioning().partition_count())
             .map(|idx| {
                 StatisticsContext::new().compute(

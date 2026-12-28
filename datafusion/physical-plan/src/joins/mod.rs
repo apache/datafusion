@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use arrow::array::BooleanBufferBuilder;
 pub use asof_join::{AsOfJoinExec, AsOfMatchExpr};
+#[expect(deprecated)]
 pub use cross_join::CrossJoinExec;
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::PhysicalExprRef;

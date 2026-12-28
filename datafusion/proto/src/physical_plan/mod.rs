@@ -50,9 +50,11 @@ use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::explain::ExplainExec;
 use datafusion_physical_plan::filter::FilterExec;
+#[expect(deprecated)]
+use datafusion_physical_plan::joins::CrossJoinExec;
 use datafusion_physical_plan::joins::{
-    AsOfJoinExec, CrossJoinExec, HashJoinExec, NestedLoopJoinExec,
-    PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
+    AsOfJoinExec, HashJoinExec, NestedLoopJoinExec, PiecewiseMergeJoinExec,
+    SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::materialized_cte::{
@@ -1399,6 +1401,10 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::Interleave(_) => {
                 InterleaveExec::try_from_proto(self.node(), &decode_ctx)
             }
+            #[expect(
+                deprecated,
+                reason = "decodes plans serialized before cross joins became `NestedLoopJoinExec`"
+            )]
             PhysicalPlanType::CrossJoin(_) => {
                 CrossJoinExec::try_from_proto(self.node(), &decode_ctx)
             }
