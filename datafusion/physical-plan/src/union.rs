@@ -1245,15 +1245,19 @@ mod tests {
         // <https://github.com/apache/datafusion/issues/15394>.
         let task_ctx = Arc::new(TaskContext::default());
 
-        let schema_not_null =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let schema_not_null = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("a", DataType::Int32, false)],
+            Metadata::from([("source".to_owned(), "left".to_owned())]),
+        ));
         let batch_not_null = RecordBatch::try_new(
             Arc::clone(&schema_not_null),
             vec![Arc::new(arrow::array::Int32Array::from(vec![1, 2]))],
         )?;
 
-        let schema_nullable =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let schema_nullable = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("a", DataType::Int32, true)],
+            Metadata::from([("source".to_owned(), "right".to_owned())]),
+        ));
         let batch_nullable = RecordBatch::try_new(
             Arc::clone(&schema_nullable),
             vec![Arc::new(arrow::array::Int32Array::from(vec![3, 4]))],

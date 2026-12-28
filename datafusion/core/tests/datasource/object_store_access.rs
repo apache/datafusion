@@ -962,6 +962,75 @@ async fn query_single_parquet_file() {
 }
 
 #[tokio::test]
+async fn query_single_parquet_file_without_column_index() {
+    // Without statistics, the writer adds an OffsetIndex but no ColumnIndex.
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .build();
+    let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..200));
+    let batch = RecordBatch::try_from_iter([("a", a)]).unwrap();
+    let mut buffer = vec![];
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    let metadata = writer.close().unwrap();
+    let column = metadata.row_group(0).column(0);
+    assert_eq!(column.column_index_range(), None);
+    // The file ends with the OffsetIndex, the footer metadata, and an 8 byte tail.
+    let offset_index = column.offset_index_range().unwrap();
+    let (data_start, data_len) = column.byte_range();
+    let data_end = data_start + data_len;
+    let file_size = buffer.len();
+    let tail_start = file_size - 8;
+
+    let test = Test::new()
+        // Read only the footer length first, so that each metadata read is a
+        // separate request.
+        .with_parquet_metadata_size_hint(Some(8))
+        .with_bytes("/parquet_table.parquet", buffer)
+        .await
+        .register_parquet("parquet_table", "/parquet_table.parquet")
+        .await;
+    let requests = || {
+        test.object_store
+            .recorded_requests()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let head = "GET  (opts) path=parquet_table.parquet head=true".to_string();
+    let get = |start, end| {
+        format!("GET  (ranges) path=parquet_table.parquet ranges={start}-{end}")
+    };
+    assert_eq!(
+        requests(),
+        [
+            head.clone(),
+            get(tail_start as u64, file_size as u64),
+            get(offset_index.end as u64, tail_start as u64),
+            get(offset_index.start as u64, offset_index.end as u64),
+        ]
+    );
+
+    // The query reuses the cached OffsetIndex, and reads only the data.
+    test.object_store.clear_requests();
+    let batches = test
+        .session_context
+        .sql("select count(distinct a) as n from parquet_table")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_batches_eq!(
+        ["+-----+", "| n   |", "+-----+", "| 200 |", "+-----+"],
+        &batches
+    );
+    assert_eq!(requests(), [head, get(data_start, data_end)]);
+}
+
+#[tokio::test]
 async fn projected_parquet_ranges_across_files() -> datafusion_common::Result<()> {
     // Keep both files in one scan partition, and read just the footer when
     // looking up metadata so those requests are distinct from column chunks.

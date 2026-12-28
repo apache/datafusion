@@ -1105,9 +1105,7 @@ impl LogicalPlan {
         mut f: F,
     ) -> Result<Transformed<Self>> {
         self.map_subqueries(|subquery_plan| match &subquery_plan {
-            LogicalPlan::Subquery(sq) if sq.outer_ref_columns.is_empty() => {
-                f(subquery_plan)
-            }
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => f(subquery_plan),
             _ => Ok(Transformed::no(subquery_plan)),
         })
     }
