@@ -21,7 +21,6 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::TrackAlloc;
 
 use crate::aggregates::{
     AggregateExec, AggregateMode, aggregate_hash_table::PartialMarker,
@@ -45,7 +44,6 @@ impl ClusteredAggregateTable<PartialMarker> {
         agg: &AggregateExec,
         partition: usize,
         output_schema: SchemaRef,
-        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         let input_schema = agg.input().schema();
         let state_schema = Arc::clone(&output_schema);
@@ -59,7 +57,6 @@ impl ClusteredAggregateTable<PartialMarker> {
             &AggregateMode::Partial,
             agg.filter_expr().to_vec(),
             metrics,
-            allocator,
         )
     }
 

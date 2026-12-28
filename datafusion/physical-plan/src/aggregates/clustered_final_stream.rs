@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
@@ -77,7 +76,6 @@ struct ClusteredFinalAggregateContext {
     schema: SchemaRef,
     batch_size: usize,
     baseline_metrics: BaselineMetrics,
-    account: MemoryAccount,
 }
 
 impl ClusteredFinalAggregateStream {
@@ -178,14 +176,12 @@ impl ClusteredFinalAggregateStream {
             None
         };
 
-        let account = agg.memory_account.clone();
         let table = ClusteredAggregateTable::<FinalMarker>::new_with_group_clustering(
             agg,
             &input_schema,
             Arc::clone(&schema),
             group_clustering_mode,
             metrics,
-            Some(account.allocator()),
         )?;
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
@@ -197,7 +193,6 @@ impl ClusteredFinalAggregateStream {
                 schema,
                 batch_size,
                 baseline_metrics,
-                account,
             },
             stage: ExecutionStage::Aggregating(Aggregating {
                 input,
@@ -344,7 +339,6 @@ impl Aggregating {
                     };
                     if !self.table.is_empty() {
                         spill_context.sort_and_spill(self.table.take_state_batch()?)?;
-                        context.account.requested();
                         reservation.try_resize(self.table.memory_size())?;
                     }
                     if reservation.try_grow(batch_memory).is_err() {
@@ -357,9 +351,7 @@ impl Aggregating {
                 }
                 Err(e) => return Err(e),
             }
-            let result = self.table.aggregate_batch(&batch);
-            context.account.requested();
-            result?;
+            self.table.aggregate_batch(&batch)?;
 
             // Replace the input-batch reservation with the table footprint before
             // taking completed groups, as the partial stream does. A table growth
@@ -375,7 +367,6 @@ impl Aggregating {
                             }
                             spill_context
                                 .sort_and_spill(self.table.take_state_batch()?)?;
-                            context.account.requested();
                             reservation.try_resize(self.table.memory_size()).map_err(
                                 |e| {
                                     e.context(
@@ -406,7 +397,6 @@ impl Aggregating {
                 // reserving the remaining groups can succeed.
                 self.table.shrink_to_fit();
             }
-            context.account.requested();
             timer.done();
             return Ok(Some(ExecutionStage::Outputting(Outputting {
                 batch,
@@ -421,7 +411,6 @@ impl Aggregating {
             spill_context.sort_and_spill(self.table.take_state_batch()?)?;
             let metrics = self.table.metrics();
             drop(self.table);
-            context.account.requested();
             reservation.try_resize(0)?;
             // The outer ObservedStream counts output; replay only shares compute time.
             let stream = (*spill_context).into_replay_stream(
@@ -436,7 +425,6 @@ impl Aggregating {
         self.table.input_done();
         let output = self.table.take_completed_result_batch()?;
         drop(self.table);
-        context.account.requested();
         timer.done();
         let Some(batch) = output else {
             reservation.try_resize(0)?;

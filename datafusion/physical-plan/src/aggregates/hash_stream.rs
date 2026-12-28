@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
@@ -156,7 +155,6 @@ pub(crate) struct PartialHashAggregateStream {
 
     /// The hash table owns the lower-level state for emitting output batches.
     hash_table: Option<AggregateHashTable<PartialMarker>>,
-    account: MemoryAccount,
 }
 
 /// Hash aggregation is implemented in two stages: partial and final. This
@@ -186,7 +184,6 @@ pub(crate) struct FinalHashAggregateStream {
     hash_table: Option<AggregateHashTable<FinalMarker>>,
     /// `None` if spilling is not supported by the configured `DiskManager`.
     spill_context: Option<Box<AggregateSpill>>,
-    account: MemoryAccount,
 }
 
 #[derive(PartialEq)]
@@ -207,23 +204,24 @@ impl PartialHashAggregateStream {
         debug_assert_eq!(agg.mode, super::AggregateMode::Partial);
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
-        let input = agg.input.execute(partition, Arc::clone(context))?;
-        let account = agg.memory_account.clone();
         let schema = Arc::clone(&agg.schema);
+        let input = agg.input.execute(partition, Arc::clone(context))?;
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
+
+        // Preserve the existing aggregate metric surface for this plan node.
         let _spill_metrics = SpillMetrics::new(&agg.metrics, partition);
         let reduction_factor = MetricBuilder::new(&agg.metrics)
             .with_type(metrics::MetricType::Summary)
             .ratio_metrics("reduction_factor", partition);
         let early_emit_count =
             MetricBuilder::new(&agg.metrics).counter("early_emit_count", partition);
+
         let hash_table = AggregateHashTable::<PartialMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             batch_size,
-            Some(account.allocator()),
         )?;
         let skip_aggregation_probe = if agg.group_by().is_single() {
             let options = &context.session_config().options().execution;
@@ -269,7 +267,6 @@ impl PartialHashAggregateStream {
             skip_aggregation_probe,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             hash_table: Some(hash_table),
-            account,
         })
     }
 
@@ -309,7 +306,6 @@ impl PartialHashAggregateStream {
                                 "Partial hash aggregate ran out of memory with no aggregated groups"
                             )
                         })?;
-                        self.account.requested();
 
                         self.early_emit_count.add(1);
                         timer.done();
@@ -388,9 +384,7 @@ impl PartialHashAggregateStream {
         let input_rows = batch.num_rows();
         self.reduction_factor.add_total(input_rows);
         let groups_before = hash_table.building_group_count();
-        let result = hash_table.aggregate_batch(batch);
-        self.account.requested();
-        result?;
+        hash_table.aggregate_batch(batch)?;
 
         // --------------------------------
         // Step 2: Soft limit optimization
@@ -489,7 +483,6 @@ impl PartialHashAggregateStream {
                 self.reservation.try_resize(0)?;
                 return Ok(());
             };
-            self.account.requested();
 
             debug_assert!(batch.num_rows() > 0);
 
@@ -557,18 +550,17 @@ impl FinalHashAggregateStream {
         partition: usize,
         input: SendableRecordBatchStream,
     ) -> Result<Self> {
-        let account = agg.memory_account.clone();
         let schema = Arc::clone(&agg.schema);
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
+
         let hash_table = AggregateHashTable::<FinalMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             batch_size,
-            Some(account.allocator()),
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
@@ -603,7 +595,6 @@ impl FinalHashAggregateStream {
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             hash_table: Some(hash_table),
             spill_context,
-            account,
         })
     }
 
@@ -726,7 +717,6 @@ impl FinalHashAggregateStream {
                         ));
                     };
                     Self::spill_table(hash_table, spill_ctx.as_mut(), &self.reservation)?;
-                    self.account.requested();
                     if self.reservation.try_grow(batch_memory).is_err() {
                         // The batch itself cannot fit into the pool even with an empty table.
                         // Spill the incoming state batch directly so execution can proceed via
@@ -737,9 +727,7 @@ impl FinalHashAggregateStream {
                 }
                 Err(e) => return Err(e),
             }
-            let result = hash_table.aggregate_batch(&batch);
-            self.account.requested();
-            result?;
+            hash_table.aggregate_batch(&batch)?;
 
             // Soft group limits are usually small and rarely coincide with
             // spilling. Once spilling has occurred, skip this optimization to
@@ -772,7 +760,6 @@ impl FinalHashAggregateStream {
                         ));
                     };
                     Self::spill_table(hash_table, spill_ctx.as_mut(), &self.reservation)?;
-                    self.account.requested();
                 }
                 Err(e) => return Err(e),
             }
@@ -827,7 +814,6 @@ impl FinalHashAggregateStream {
     ) -> Result<SendableRecordBatchStream> {
         let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
         drop(hash_table);
-        self.account.requested();
         self.reservation.try_resize(0)?;
         spill_context.into_replay_stream(
             &self.baseline_metrics,
@@ -860,7 +846,6 @@ impl FinalHashAggregateStream {
                 self.reservation.try_resize(0)?;
                 return Ok(());
             };
-            self.account.requested();
 
             // The table hands over its groups as they are materialized and
             // reports a size of 0 once it reaches `Done`, so this releases the
@@ -883,7 +868,6 @@ impl FinalHashAggregateStream {
                         std::iter::once(Ok(batch)).chain(remaining),
                     )?;
                     drop(hash_table);
-                    self.account.requested();
                     self.reservation.try_resize(0)?;
                     timer.done();
 

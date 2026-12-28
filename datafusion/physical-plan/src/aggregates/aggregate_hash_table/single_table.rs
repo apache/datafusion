@@ -5,7 +5,6 @@
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::TrackAlloc;
 
 use crate::aggregates::AggregateExec;
 use crate::aggregates::group_values::AccumulatorPhase;
@@ -27,7 +26,6 @@ impl AggregateHashTable<SingleMarker> {
         output_schema: SchemaRef,
         state_schema: SchemaRef,
         batch_size: usize,
-        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         Self::new_with_filters(
             agg,
@@ -36,7 +34,6 @@ impl AggregateHashTable<SingleMarker> {
             state_schema,
             batch_size,
             agg.filter_expr().to_vec(),
-            allocator,
         )
     }
 

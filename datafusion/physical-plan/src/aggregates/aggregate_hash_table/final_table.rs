@@ -7,7 +7,6 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::TrackAlloc;
 
 use crate::aggregates::AggregateExec;
 use crate::aggregates::group_values::AccumulatorPhase;
@@ -28,7 +27,6 @@ impl AggregateHashTable<FinalMarker> {
         partition: usize,
         output_schema: SchemaRef,
         batch_size: usize,
-        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         Self::new_with_filters(
             agg,
@@ -37,7 +35,6 @@ impl AggregateHashTable<FinalMarker> {
             Arc::clone(&agg.input().schema()),
             batch_size,
             vec![None; agg.aggr_expr().len()],
-            allocator,
         )
     }
 

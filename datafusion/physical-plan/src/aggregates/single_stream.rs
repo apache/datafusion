@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, assert_ne_or_internal_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
@@ -136,7 +135,6 @@ struct SingleHashAggregateContext {
     schema: SchemaRef,
     /// Execution metrics shared with the aggregate plan node.
     baseline_metrics: BaselineMetrics,
-    account: MemoryAccount,
     /// See the "Optimization: DISTINCT LIMIT Soft Limit" section in
     /// [`SingleHashAggregateStream`] for details.
     group_values_soft_limit: Option<usize>,
@@ -167,14 +165,12 @@ impl SingleHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        let account = agg.memory_account.clone();
         let hash_table = AggregateHashTable::<SingleMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             Arc::clone(&state_schema),
             batch_size,
-            Some(account.allocator()),
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
@@ -206,7 +202,6 @@ impl SingleHashAggregateStream {
             context: SingleHashAggregateContext {
                 schema,
                 baseline_metrics,
-                account,
                 group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             },
             stage: ExecutionStage::Aggregating(Aggregating {
@@ -344,9 +339,7 @@ impl Aggregating {
 
         while let Some(batch) = self.input.next().await.transpose()? {
             let _timer = elapsed_compute.timer();
-            let result = self.hash_table.aggregate_batch(&batch);
-            context.account.requested();
-            result?;
+            self.hash_table.aggregate_batch(&batch)?;
 
             match reservation.try_resize(self.reservation_size()) {
                 Ok(()) => {}
@@ -362,7 +355,6 @@ impl Aggregating {
                         "Single hash aggregate ran out of memory with no aggregated groups"
                     );
                     spill_context.sort_and_spill(self.hash_table.take_state_batch()?)?;
-                    context.account.requested();
                     reservation
                         .try_resize(self.hash_table.memory_size())
                         .map_err(|e| {
@@ -398,7 +390,6 @@ impl Aggregating {
             // over the sort-preserving merge of all spill runs.
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
-            context.account.requested();
             reservation.try_resize(0)?;
             // The replay stage records the output; replay only shares compute time.
             let stream = spill_context.into_replay_stream(
@@ -440,7 +431,6 @@ impl Outputting {
                 reservation.try_resize(0)?;
                 return Ok(None);
             };
-            context.account.requested();
 
             debug_assert!(batch.num_rows() > 0);
 

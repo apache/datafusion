@@ -10,12 +10,11 @@ use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{AggregateExec, evaluate_group_by};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::TrackAlloc;
 use datafusion_common::{Result, assert_eq_or_internal_err};
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
-    HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
+    AggregateTableMemory, HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
 };
 use crate::metrics::BaselineMetrics;
 
@@ -32,7 +31,6 @@ impl AggregateHashTable<PartialMarker> {
         partition: usize,
         output_schema: SchemaRef,
         batch_size: usize,
-        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         Self::new_with_filters(
             agg,
@@ -41,7 +39,6 @@ impl AggregateHashTable<PartialMarker> {
             output_schema,
             batch_size,
             agg.filter_expr().to_vec(),
-            allocator,
         )
     }
 
@@ -94,6 +91,7 @@ impl AggregateHashTable<PartialMarker> {
                 batch_group_indices: Default::default(),
                 accumulators,
             }),
+            memory: AggregateTableMemory::new(&self.memory.account),
             _mode: PhantomData,
         })
     }

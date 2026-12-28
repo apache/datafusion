@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
@@ -129,7 +128,6 @@ struct ClusteredPartialAggregateContext {
     batch_size: usize,
     baseline_metrics: BaselineMetrics,
     reduction_factor: metrics::RatioMetrics,
-    account: MemoryAccount,
 }
 
 impl ClusteredPartialAggregateStream {
@@ -152,12 +150,10 @@ impl ClusteredPartialAggregateStream {
             .with_type(metrics::MetricType::Summary)
             .ratio_metrics("reduction_factor", partition);
 
-        let account = agg.memory_account.clone();
         let table = ClusteredAggregateTable::<PartialMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
-            Some(account.allocator()),
         )?;
         let reservation =
             MemoryConsumer::new(format!("ClusteredPartialAggregateStream[{partition}]"))
@@ -177,7 +173,6 @@ impl ClusteredPartialAggregateStream {
                 batch_size,
                 baseline_metrics,
                 reduction_factor,
-                account,
             },
             stage: ExecutionStage::Aggregating(Aggregating { input, table }),
         })
@@ -308,9 +303,7 @@ impl Aggregating {
         while let Some(batch) = self.input.next().await.transpose()? {
             context.reduction_factor.add_total(batch.num_rows());
             let timer = elapsed_compute.timer();
-            let result = self.table.aggregate_batch(&batch);
-            context.account.requested();
-            result?;
+            self.table.aggregate_batch(&batch)?;
 
             let output = match reservation.try_resize(self.table.memory_size()) {
                 Ok(()) => self.table.take_completed_state_batch()?,
@@ -331,7 +324,6 @@ impl Aggregating {
                 }
                 Err(e) => return Err(e),
             };
-            context.account.requested();
             let Some(batch) = output else {
                 continue;
             };
@@ -352,7 +344,6 @@ impl Aggregating {
         let timer = elapsed_compute.timer();
         let output = self.table.take_completed_state_batch()?;
         drop(self.table);
-        context.account.requested();
         timer.done();
 
         let Some(batch) = output else {

@@ -135,11 +135,22 @@ impl MemoryAccount {
         TrackAlloc(self.account.id)
     }
 
-    fn publish(&self) {
+    /// Publishes the current thread’s delta for this account.
+    ///
+    /// Returns the signed delta published by this call, not the account total.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn publish(&self) -> isize {
         let delta = self.allocator().take_delta();
         if delta != 0 {
             self.account.published.fetch_add(delta, Ordering::Relaxed);
         }
+        delta
     }
 
     /// Returns the published allocation total, including the current thread’s delta.

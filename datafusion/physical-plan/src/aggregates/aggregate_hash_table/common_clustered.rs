@@ -10,7 +10,6 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::TrackAlloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo};
 
@@ -28,8 +27,8 @@ use crate::aggregates::{
 
 use super::AggregateTableMetrics;
 use super::common::{
-    AggregateAccumulator, AggregateBatchFn, AggregateHashTable, EvaluatedAggregateBatch,
-    MaterializeAccumulatorFn, create_group_accumulator,
+    AggregateAccumulator, AggregateBatchFn, AggregateHashTable, AggregateTableMemory,
+    EvaluatedAggregateBatch, MaterializeAccumulatorFn, create_group_accumulator,
 };
 
 #[derive(Clone)]
@@ -129,6 +128,13 @@ pub(in crate::aggregates) struct ClusteredAggregateTable<AggrMode> {
     /// Group keys, completion state, and accumulator states.
     pub(super) buffer: ClusteredAggregateTableBuffer,
 
+    /// Account shared with the operator, plus the bytes this table allocated
+    /// through it.
+    ///
+    /// Declared after `buffer` so the buffers holding tracked allocations are
+    /// released before this publishes the last delta.
+    pub(super) memory: AggregateTableMemory,
+
     _mode: PhantomData<AggrMode>,
 }
 
@@ -175,9 +181,10 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         aggregate_mode: &AggregateMode,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
         metrics: ClusteredAggregateTableMetrics,
-        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         let group_clustering = GroupClustering::try_new(group_clustering_mode)?;
+        let allocator = Some(agg.memory_account.allocator());
+        let memory = AggregateTableMemory::new(&agg.memory_account);
         let group_schema = agg.group_by().group_schema(input_schema)?;
         let group_values = new_group_values(group_schema, &group_clustering)?;
         let aggregate_arguments = aggregate_expressions(
@@ -226,6 +233,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                 group_indices: vec![],
                 accumulators,
             },
+            memory,
             _mode: PhantomData,
         })
     }
@@ -287,14 +295,16 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
 
     /// All internal buffer's memory size.
     pub(in crate::aggregates) fn memory_size(&self) -> usize {
-        self.buffer
+        let size = self
+            .buffer
             .accumulators
             .iter()
             .map(|acc| acc.size())
             .sum::<usize>()
             + self.buffer.group_values.size()
             + self.buffer.group_clustering.size()
-            + self.buffer.group_indices.allocated_size()
+            + self.buffer.group_indices.allocated_size();
+        self.memory.memory_size(size)
     }
 
     /// Releases the capacity that the buffer holds beyond its stored groups,
@@ -308,6 +318,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         for acc in &mut self.buffer.accumulators {
             acc.shrink_to_fit();
         }
+        self.memory.settle();
     }
 
     pub(in crate::aggregates) fn metrics(&self) -> ClusteredAggregateTableMetrics {
@@ -329,39 +340,42 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
     pub(in crate::aggregates) fn take_state_batch(
         &mut self,
     ) -> Result<Option<RecordBatch>> {
-        if self.buffer.group_values.is_empty() {
-            return Ok(None);
-        }
-
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
-        let output = self.group_by_metrics.time_emitting(|| {
-            let mut output = self.buffer.group_values.emit(EmitTo::All)?;
-            for (idx, acc) in self.buffer.accumulators.iter_mut().enumerate() {
-                output.extend(accumulator_metrics.time(
-                    idx,
-                    AccumulatorPhase::State,
-                    || acc.state(EmitTo::All),
-                )?);
+
+        self.memory.settle_after(|| {
+            if self.buffer.group_values.is_empty() {
+                return Ok(None);
             }
-            Ok::<_, datafusion_common::DataFusionError>(output)
-        })?;
 
-        let batch = RecordBatch::try_new(Arc::clone(&self.state_schema), output)?;
-        debug_assert!(batch.num_rows() > 0);
+            let output = self.group_by_metrics.time_emitting(|| {
+                let mut output = self.buffer.group_values.emit(EmitTo::All)?;
+                for (idx, acc) in self.buffer.accumulators.iter_mut().enumerate() {
+                    output.extend(accumulator_metrics.time(
+                        idx,
+                        AccumulatorPhase::State,
+                        || acc.state(EmitTo::All),
+                    )?);
+                }
+                Ok::<_, datafusion_common::DataFusionError>(output)
+            })?;
 
-        // `emit(EmitTo::All)` resets accumulator state. Explicitly shrink the
-        // key/index buffers and accumulator scratch too so the memory
-        // reservation can be released before the batch is passed downstream or
-        // sorted for spilling.
-        self.buffer.group_values.clear_shrink(0);
-        self.buffer.group_indices.clear();
-        self.buffer.group_indices.shrink_to_fit();
-        self.buffer.group_clustering.reset();
-        for acc in &mut self.buffer.accumulators {
-            acc.shrink_to_fit();
-        }
+            let batch = RecordBatch::try_new(Arc::clone(&self.state_schema), output)?;
+            debug_assert!(batch.num_rows() > 0);
 
-        Ok(Some(batch))
+            // `emit(EmitTo::All)` resets accumulator state. Explicitly shrink the
+            // key/index buffers and accumulator scratch too so the memory
+            // reservation can be released before the batch is passed downstream or
+            // sorted for spilling.
+            self.buffer.group_values.clear_shrink(0);
+            self.buffer.group_indices.clear();
+            self.buffer.group_indices.shrink_to_fit();
+            self.buffer.group_clustering.reset();
+            for acc in &mut self.buffer.accumulators {
+                acc.shrink_to_fit();
+            }
+
+            Ok(Some(batch))
+        })
     }
 
     /// Aggregates one evaluated input batch after selecting the mode-specific
@@ -379,45 +393,49 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
     ) -> Result<()> {
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
-        for group_values in &evaluated_batch.grouping_set_args {
-            let total_num_groups = group_by_metrics.time_group_key_preparation(|| {
-                let starting_num_groups = self.buffer.group_values.len();
-                self.buffer
-                    .group_values
-                    .intern(group_values, &mut self.buffer.group_indices)?;
-                let total_num_groups = self.buffer.group_values.len();
-                if total_num_groups > starting_num_groups {
-                    self.buffer.group_clustering.new_groups(
-                        group_values,
-                        &self.buffer.group_indices,
-                        total_num_groups,
-                    )?;
-                }
-                Ok::<_, datafusion_common::DataFusionError>(total_num_groups)
-            })?;
 
-            group_by_metrics.time_aggregation(|| {
-                for (idx, (acc, values)) in self
-                    .buffer
-                    .accumulators
-                    .iter_mut()
-                    .zip(evaluated_batch.accumulator_args.iter())
-                    .enumerate()
-                {
-                    accumulator_metrics.time(idx, accumulator_phase, || {
-                        aggregate_fn(
-                            acc,
-                            values,
-                            &self.buffer.group_indices,
-                            total_num_groups,
-                        )
+        self.memory.settle_after(|| {
+            for group_values in &evaluated_batch.grouping_set_args {
+                let total_num_groups =
+                    group_by_metrics.time_group_key_preparation(|| {
+                        let starting_num_groups = self.buffer.group_values.len();
+                        self.buffer
+                            .group_values
+                            .intern(group_values, &mut self.buffer.group_indices)?;
+                        let total_num_groups = self.buffer.group_values.len();
+                        if total_num_groups > starting_num_groups {
+                            self.buffer.group_clustering.new_groups(
+                                group_values,
+                                &self.buffer.group_indices,
+                                total_num_groups,
+                            )?;
+                        }
+                        Ok::<_, datafusion_common::DataFusionError>(total_num_groups)
                     })?;
-                }
-                Ok::<(), datafusion_common::DataFusionError>(())
-            })?;
-        }
 
-        Ok(())
+                group_by_metrics.time_aggregation(|| {
+                    for (idx, (acc, values)) in self
+                        .buffer
+                        .accumulators
+                        .iter_mut()
+                        .zip(evaluated_batch.accumulator_args.iter())
+                        .enumerate()
+                    {
+                        accumulator_metrics.time(idx, accumulator_phase, || {
+                            aggregate_fn(
+                                acc,
+                                values,
+                                &self.buffer.group_indices,
+                                total_num_groups,
+                            )
+                        })?;
+                    }
+                    Ok::<(), datafusion_common::DataFusionError>(())
+                })?;
+            }
+
+            Ok(())
+        })
     }
 
     /// Removes the selected groups once and materializes their output columns.
@@ -429,27 +447,29 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         accumulator_phase: AccumulatorPhase,
     ) -> Result<RecordBatch> {
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
-        let output = self.group_by_metrics.time_emitting(|| {
-            let mut output = self.buffer.group_values.emit(emit_to)?;
-            // `EmitTo::All` is only used after `input_done`, when the completion
-            // state no longer tracks group indexes.
-            if let EmitTo::First(n) = emit_to {
-                self.buffer.group_clustering.remove_groups(n);
-            }
 
-            for (idx, acc) in self.buffer.accumulators.iter_mut().enumerate() {
-                output.extend(accumulator_metrics.time(
-                    idx,
-                    accumulator_phase,
-                    || materialize_accumulator_fn(acc, emit_to),
-                )?);
-            }
-            Ok::<_, datafusion_common::DataFusionError>(output)
-        })?;
+        self.memory.settle_after(|| {
+            let output = self.group_by_metrics.time_emitting(|| {
+                let mut output = self.buffer.group_values.emit(emit_to)?;
+                // `EmitTo::All` is only used after `input_done`, when the completion
+                // state no longer tracks group indexes.
+                if let EmitTo::First(n) = emit_to {
+                    self.buffer.group_clustering.remove_groups(n);
+                }
 
-        let batch = RecordBatch::try_new(Arc::clone(&self.output_schema), output)?;
-        debug_assert!(batch.num_rows() > 0);
+                for (idx, acc) in self.buffer.accumulators.iter_mut().enumerate() {
+                    output.extend(accumulator_metrics.time(
+                        idx,
+                        accumulator_phase,
+                        || materialize_accumulator_fn(acc, emit_to),
+                    )?);
+                }
+                Ok::<_, datafusion_common::DataFusionError>(output)
+            })?;
 
-        Ok(batch)
+            let batch = RecordBatch::try_new(Arc::clone(&self.output_schema), output)?;
+            debug_assert!(batch.num_rows() > 0);
+            Ok(batch)
+        })
     }
 }
