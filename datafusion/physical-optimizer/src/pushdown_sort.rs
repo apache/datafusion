@@ -172,12 +172,7 @@ fn pushdown_sorts(
                 }
                 SortOrderPushdownResult::Inexact { inner } => {
                     let Some(inner) = select_inexact_input(sort_child, inner)? else {
-                        // Do not revisit this sort as a standalone TopK.
-                        return Ok(Transformed::new(
-                            plan,
-                            false,
-                            TreeNodeRecursion::Jump,
-                        ));
+                        return Ok(Transformed::no(plan));
                     };
                     let new_sort = SortExec::new(required_ordering.clone(), inner)
                         .with_fetch(sort_child.fetch())
@@ -270,23 +265,19 @@ fn pushdown_sorts(
                 }
             }
             SortOrderPushdownResult::Inexact { inner } => {
-                // A standalone multi-partition TopK still needs a global merge
-                // even when the input rewrite would lose useful ordering.
+                let Some(inner) = select_inexact_input(sort_exec, inner)? else {
+                    return Ok(Transformed::no(plan));
+                };
+                // A rewritten partitioned TopK needs a global merge so a later
+                // coalesce cannot concatenate locally sorted partitions.
                 let needs_global_topk = sort_exec.preserve_partitioning()
                     && sort_exec.fetch().is_some()
                     && input_partitions > 1;
-                let new_sort: Arc<dyn ExecutionPlan> =
-                    match select_inexact_input(sort_exec, inner)? {
-                        Some(inner) => Arc::new(
-                            SortExec::new(required_ordering.clone(), inner)
-                                .with_fetch(sort_exec.fetch())
-                                .with_preserve_partitioning(
-                                    sort_exec.preserve_partitioning(),
-                                ),
-                        ),
-                        None if needs_global_topk => Arc::clone(&plan),
-                        None => return Ok(Transformed::no(plan)),
-                    };
+                let new_sort: Arc<dyn ExecutionPlan> = Arc::new(
+                    SortExec::new(required_ordering.clone(), inner)
+                        .with_fetch(sort_exec.fetch())
+                        .with_preserve_partitioning(sort_exec.preserve_partitioning()),
+                );
                 if needs_global_topk {
                     let new_spm =
                         SortPreservingMergeExec::new(required_ordering.clone(), new_sort)

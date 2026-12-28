@@ -502,7 +502,7 @@ impl ExecutionPlan for UnionExec {
         // such as a parquet scan that buffers a row group to read it back to
         // front, only pays off when it replaces the sort (see
         // `FileScanConfig::try_pushdown_sort`).
-        let Some(order) = LexOrdering::new(order.iter().cloned()) else {
+        let Some(ordering) = LexOrdering::new(order.iter().cloned()) else {
             return Ok(SortOrderPushdownResult::Unsupported);
         };
         // Losing the common prefix in one branch prevents TopK from stopping
@@ -510,13 +510,17 @@ impl ExecutionPlan for UnionExec {
         let (prefix, _) = self
             .cache
             .equivalence_properties()
-            .extract_common_sort_prefix(order)?;
+            .extract_common_sort_prefix(ordering)?;
         let mut any_inexact = false;
         let mut inputs = self.inputs.clone();
         for (input, result) in inputs.iter_mut().zip(results) {
             if let SortOrderPushdownResult::Inexact { inner } = result
                 && input.output_partitioning().partition_count()
                     == inner.output_partitioning().partition_count()
+                // An input already in this order returns its best rows first.
+                && !input
+                    .equivalence_properties()
+                    .ordering_satisfy(order.iter().cloned())?
                 && inner
                     .equivalence_properties()
                     .ordering_satisfy(prefix.iter().cloned())?

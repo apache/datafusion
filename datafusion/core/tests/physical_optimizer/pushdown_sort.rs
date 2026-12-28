@@ -34,7 +34,7 @@ use datafusion_physical_plan::limit::GlobalLimitExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, SortOrderPushdownResult, collect, displayable,
+    ExecutionPlan, ExecutionPlanProperties, SortOrderPushdownResult, collect,
 };
 use std::sync::Arc;
 
@@ -1918,18 +1918,17 @@ fn test_inexact_pushdown_preserves_union_ordering() -> Result<()> {
         let sort = merge.input().downcast_ref::<SortExec>().unwrap();
         let buffer = sort.input().downcast_ref::<BufferExec>().unwrap();
         assert_eq!(sort.input().output_ordering(), Some(&prefix));
-        let left = displayable(buffer.input().children()[0].as_ref())
-            .one_line()
-            .to_string();
+        let left =
+            datafusion_physical_plan::displayable(buffer.input().children()[0].as_ref())
+                .one_line()
+                .to_string();
         assert!(left.contains("requested_ordering="), "{left}");
     }
 
-    // A sort on [a] streams the already ordered input. A standalone TopK
-    // still needs a global limit when the scan rewrite is rejected.
+    // A sort on [a] streams the already ordered input, so the plan stays as is.
     let sort = sort_exec_with_fetch_and_preserve_partitioning(short, Some(3), input);
     let standalone = PushdownSort::new().optimize(Arc::clone(&sort), &config)?;
-    assert_eq!(standalone.output_partitioning().partition_count(), 1);
-    assert_eq!(standalone.fetch(), Some(3));
+    assert!(Arc::ptr_eq(&standalone, &sort));
 
     // An existing merge may also rely on the tie-breaker b.
     let plan = sort_preserving_merge_exec_with_fetch(prefix, sort, 3);

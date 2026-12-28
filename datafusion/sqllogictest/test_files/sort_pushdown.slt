@@ -332,8 +332,129 @@ physical_plan
 08)--------BoundedWindowAggExec: wdw=[row_number() ORDER BY [window_input.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [window_input.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
 09)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/window/f1.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/window/f0.parquet]]}, projection=[id], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
 
+# The filter fixes v, so the left input already satisfies both sort keys
+# even though the union has no common ordering.
+query TT
+EXPLAIN SELECT v AS x, id AS y FROM cast_union WHERE v = 1
+UNION ALL SELECT * FROM (VALUES (0, 0))
+ORDER BY x DESC, y LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [x@0 DESC, y@1 ASC NULLS LAST], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[x@0 DESC, y@1 ASC NULLS LAST], preserve_partitioning=[true]
+03)----UnionExec
+04)------ProjectionExec: expr=[CAST(v@1 AS Int64) as x, CAST(id@0 AS Int64) as y]
+05)--------FilterExec: v@1 = 1
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=v@1 = 1 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@2 != row_count@3 AND v_min@0 <= 1 AND 1 <= v_max@1, required_guarantees=[v in (1)]
+07)------ProjectionExec: expr=[column1@0 as x, column2@1 as y]
+08)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Keep the ordered left input and eliminate the sort under the window.
+query TT
+EXPLAIN SELECT b AS x FROM cast_union WHERE id = b
+UNION ALL SELECT -CAST(row_number() OVER (ORDER BY id) AS BIGINT) FROM window_input
+ORDER BY x LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [x@0 ASC NULLS LAST], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[x@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----UnionExec
+04)------ProjectionExec: expr=[CAST(b@0 AS Int64) as x]
+05)--------FilterExec: id@0 = b@1, projection=[b@1]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+07)------ProjectionExec: expr=[(- CAST(row_number() ORDER BY [window_input.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int64)) as x]
+08)--------BoundedWindowAggExec: wdw=[row_number() ORDER BY [window_input.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [window_input.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+09)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/window/f1.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/window/f0.parquet]]}, projection=[id], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+
 statement ok
 DROP TABLE window_input;
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+statement ok
+SET datafusion.optimizer.repartition_file_min_size = 1;
+
+# Give each build partition two files in reverse id order.
+query I
+COPY (SELECT id FROM cast_union WHERE id <= 25)
+TO 'test_files/scratch/sort_pushdown/join_build/f3.parquet';
+----
+25
+
+query I
+COPY (SELECT id FROM cast_union WHERE id > 25 AND id <= 50)
+TO 'test_files/scratch/sort_pushdown/join_build/f2.parquet';
+----
+25
+
+query I
+COPY (SELECT id FROM cast_union WHERE id > 50 AND id <= 75)
+TO 'test_files/scratch/sort_pushdown/join_build/f1.parquet';
+----
+25
+
+query I
+COPY (SELECT id FROM cast_union WHERE id > 75)
+TO 'test_files/scratch/sort_pushdown/join_build/f0.parquet';
+----
+25
+
+statement ok
+CREATE EXTERNAL TABLE join_build STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown/join_build/'
+WITH ORDER (id ASC);
+
+# Rejecting the probe rewrite must still let the build-side window
+# use the file ordering instead of sorting its input.
+query TT
+EXPLAIN SELECT CAST(p.b AS BIGINT) AS x, p.v AS y
+FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM join_build) d
+JOIN cast_union p ON d.id = p.v
+WHERE p.id = p.b AND d.rn <= 5 ORDER BY x, y DESC LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [x@0 ASC NULLS LAST, y@1 DESC], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[x@0 ASC NULLS LAST, y@1 DESC], preserve_partitioning=[true], sort_prefix=[x@0 ASC NULLS LAST]
+03)----ProjectionExec: expr=[CAST(b@0 AS Int64) as x, v@1 as y]
+04)------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, v@0)], projection=[b@2, v@1]
+05)--------FilterExec: row_number() ORDER BY [join_build.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 <= 5, projection=[id@0]
+06)----------BoundedWindowAggExec: wdw=[row_number() ORDER BY [join_build.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [join_build.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+07)------------SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+08)--------------BufferExec: capacity=1073741824
+09)----------------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/join_build/f1.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/join_build/f0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/join_build/f3.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/join_build/f2.parquet]]}, projection=[id], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+10)--------FilterExec: id@0 = b@2, projection=[v@1, b@2]
+11)----------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet:0..3553], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet:3553..7105]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+statement ok
+DROP TABLE join_build;
+
+# The projection separates the local TopK from its global merge.
+# Rejecting the scan rewrite must not add a second merge.
+query TT
+EXPLAIN SELECT x, y, x AS x2 FROM (
+  SELECT CAST(b AS BIGINT) AS x, v AS y FROM cast_union WHERE id = b
+) ORDER BY x, y DESC LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [x@0 ASC NULLS LAST, y@1 DESC], fetch=3
+02)--ProjectionExec: expr=[x@0 as x, y@1 as y, x@0 as x2]
+03)----SortExec: TopK(fetch=3), expr=[x@0 ASC NULLS LAST, y@1 DESC], preserve_partitioning=[true], sort_prefix=[x@0 ASC NULLS LAST]
+04)------ProjectionExec: expr=[CAST(b@0 AS Int64) as x, v@1 as y]
+05)--------FilterExec: id@0 = b@2, projection=[b@2, v@1]
+06)----------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet:0..3553], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet:3553..7105]]}, projection=[id, v, b], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 = b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query III
+SELECT x, y, x AS x2 FROM (
+  SELECT CAST(b AS BIGINT) AS x, v AS y FROM cast_union WHERE id = b
+) ORDER BY x, y DESC LIMIT 3;
+----
+1 1 1
+2 2 2
+3 3 3
+
+statement ok
+RESET datafusion.optimizer.repartition_file_min_size;
 
 statement ok
 DROP TABLE cast_union;
