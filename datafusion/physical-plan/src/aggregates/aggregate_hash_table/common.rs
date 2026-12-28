@@ -362,14 +362,20 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         accumulator_phase: AccumulatorPhase,
         baseline_metrics: &BaselineMetrics,
     ) -> Result<Option<RecordBatch>> {
-        let output_schema = Arc::clone(&self.output_schema);
-        let batch_size = self.batch_size;
-        let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
-
-        self.memory.settle_after(|| {
-            let mut output =
-                match std::mem::replace(&mut self.state, AggregateHashTableState::Done) {
-                    AggregateHashTableState::Outputting(mut state) => {
+        let mut output =
+            match std::mem::replace(&mut self.state, AggregateHashTableState::Done) {
+                AggregateHashTableState::OutputtingMaterialized(output) => output,
+                AggregateHashTableState::Done => return Ok(None),
+                state => {
+                    let group_by_metrics = &self.group_by_metrics;
+                    let output_schema = &self.output_schema;
+                    let accumulator_metrics = &self.aggregate_accumulator_metrics;
+                    let materialized = self.memory.settle_after(move || {
+                        let AggregateHashTableState::Outputting(mut state) = state else {
+                            return internal_err!(
+                                "next_output_batch must be called in the outputting state"
+                            );
+                        };
                         if state.group_values.is_empty() {
                             return Ok(None);
                         }
@@ -377,7 +383,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                         // Accumulator output consumes internal state. Materialize all
                         // groups once, then slice the materialized batch on later polls.
                         let emit_to = EmitTo::All;
-                        let columns = self.group_by_metrics.time_emitting(|| {
+                        let columns = group_by_metrics.time_emitting(|| {
                             let mut columns = state.group_values.emit(emit_to)?;
                             for (idx, acc) in state.accumulators.iter_mut().enumerate() {
                                 columns.extend(accumulator_metrics.time(
@@ -389,31 +395,29 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                             Ok::<_, datafusion_common::DataFusionError>(columns)
                         })?;
 
-                        let batch = RecordBatch::try_new(output_schema, columns)?;
+                        let batch =
+                            RecordBatch::try_new(Arc::clone(output_schema), columns)?;
                         debug_assert!(batch.num_rows() > 0);
                         baseline_metrics.record_output_bytes(&batch);
-                        MaterializedAggregateOutput::new(batch)
-                    }
-                    AggregateHashTableState::OutputtingMaterialized(output) => output,
-                    AggregateHashTableState::Done => return Ok(None),
-                    AggregateHashTableState::Building(_) => {
-                        return internal_err!(
-                            "next_output_batch must be called in the outputting state"
-                        );
-                    }
-                };
+                        Ok(Some(MaterializedAggregateOutput::new(batch)))
+                    })?;
+                    let Some(output) = materialized else {
+                        return Ok(None);
+                    };
+                    output
+                }
+            };
 
-            let batch = output.next_batch(batch_size)?;
-            if batch.is_some() {
-                baseline_metrics.record_output_batch();
-            }
-            if output.is_exhausted() {
-                self.state = AggregateHashTableState::Done;
-            } else {
-                self.state = AggregateHashTableState::OutputtingMaterialized(output);
-            }
-            Ok(batch)
-        })
+        let batch = output.next_batch(self.batch_size)?;
+        if batch.is_some() {
+            baseline_metrics.record_output_batch();
+        }
+        if output.is_exhausted() {
+            self.state = AggregateHashTableState::Done;
+        } else {
+            self.state = AggregateHashTableState::OutputtingMaterialized(output);
+        }
+        Ok(batch)
     }
 
     pub(in crate::aggregates) fn memory_size(&self) -> usize {
