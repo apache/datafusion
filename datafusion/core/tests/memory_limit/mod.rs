@@ -657,6 +657,26 @@ async fn oom_bounded_window_agg_exec() {
 }
 
 #[tokio::test]
+async fn oom_bounded_window_agg_exec_results() {
+    // The input fits the limit, the results of its only partition do not
+    TestCase::new()
+        .with_query(
+            "select count(v) over w, sum(v) over w, avg(v) over w, min(v) over w, \
+                    max(v) over w, first_value(v) over w, last_value(v) over w \
+             from generate_series(1, 100000) as s(v) \
+             window w as (order by v rows between current row and 1000000 following)",
+        )
+        .with_expected_errors(vec![
+            "Resources exhausted: Additional allocation failed",
+            "BoundedWindowAggStream",
+        ])
+        .with_memory_limit(3_000_000)
+        .with_config(SessionConfig::new().with_target_partitions(1))
+        .run()
+        .await
+}
+
+#[tokio::test]
 async fn bounded_window_agg_exec_releases_pruned_rows() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let batches = (0..100)
