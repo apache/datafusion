@@ -644,7 +644,7 @@ impl Statistics {
             .column_statistics
             .iter()
             .map(|cs| cs.byte_size.get_value().copied())
-            .try_fold(0usize, |acc, val| val.map(|v| acc + v));
+            .try_fold(0usize, |acc, val| val.map(|v| acc.saturating_add(v)));
 
         self.total_byte_size = match sum_scan_bytes {
             Some(sum) => Precision::Inexact(sum),
@@ -2311,6 +2311,21 @@ mod tests {
 
             assert_eq!(actual, case.expected, "case {} failed", case.name);
         }
+    }
+
+    #[test]
+    fn test_with_fetch_saturates_total_byte_size() {
+        let column = ColumnStatistics {
+            byte_size: Precision::Inexact(usize::MAX),
+            ..ColumnStatistics::new_unknown()
+        };
+        let stats = Statistics {
+            num_rows: Precision::Inexact(1000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![column.clone(), column],
+        };
+        let result = stats.with_fetch(Some(900), 0, 1).unwrap();
+        assert_eq!(result.total_byte_size, Precision::Inexact(usize::MAX));
     }
 
     #[test]
