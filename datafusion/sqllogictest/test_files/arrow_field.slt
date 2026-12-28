@@ -137,3 +137,40 @@ query I
 SELECT count(*) FROM table_with_metadata WHERE arrow_field(id)['nullable']
 ----
 3
+
+statement ok
+CREATE TABLE arrow_field_merge(id INT NOT NULL, x TEXT) AS VALUES (1, 'ab'), (2, 'Cd'), (3, NULL);
+
+# Extracting the repeated predicate must not change the CASE field observed by a UDF.
+query BB rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'], x IS NOT NULL FROM arrow_field_merge;
+----
+false false
+false true
+false true
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+# CSE can share the whole call but must leave its argument in place.
+query TT
+EXPLAIN SELECT arrow_field(sha512(x))['name'] AS n, arrow_field(sha512(x))['nullable'] AS b, sha512(x) FROM arrow_field_merge;
+----
+logical_plan
+01)Projection: get_field(__common_expr_1, Utf8("name")) AS n, get_field(__common_expr_1, Utf8("nullable")) AS b, sha512(arrow_field_merge.x)
+02)--Projection: arrow_field(sha512(arrow_field_merge.x)) AS __common_expr_1, arrow_field_merge.x
+03)----TableScan: arrow_field_merge projection=[x]
+
+# A volatile argument makes the whole call unsafe to share.
+query TT
+EXPLAIN SELECT arrow_field(random())['name'], arrow_field(random())['nullable'] FROM arrow_field_merge;
+----
+logical_plan
+01)Projection: get_field(arrow_field(random()), Utf8("name")), get_field(arrow_field(random()), Utf8("nullable"))
+02)--TableScan: arrow_field_merge projection=[]
+
+statement ok
+SET datafusion.explain.logical_plan_only = false;
+
+statement ok
+DROP TABLE arrow_field_merge;

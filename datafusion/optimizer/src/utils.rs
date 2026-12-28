@@ -29,6 +29,10 @@ use std::sync::Arc;
 /// as it was initially placed here and then moved elsewhere.
 pub use datafusion_expr::expr_rewriter::NamePreserver;
 
+pub(crate) fn uses_argument_fields(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(function) if function.func.uses_argument_fields())
+}
+
 /// Whether an expression is free of volatile functions and subqueries.
 /// Subqueries are conservative barriers because their plans may contain
 /// volatile expressions that [`Expr::is_volatile`] does not visit.
