@@ -1520,10 +1520,11 @@ fn partition_bloated_predicates(
 /// copy projected expressions too many times, returns weaker predicates that it
 /// implies and that reference each computed column once.
 ///
-/// For example, `(a = 1 AND b = 2) OR (a = 3 AND b = 4)` implies `a IN (1, 3)`
-/// and `b IN (2, 4)`. Pushing those below the projection discards rows before
-/// `a` and `b` are computed for every row, and `b` is still only computed for
-/// rows that pass `a IN (1, 3)`. The original predicate stays above.
+/// For example, `(a = 1 AND b = 2) OR (a = 3 AND b = 4)` implies
+/// `a IN (1, 3) AND b IN (2, 4)`. This weaker filter goes below the projection,
+/// where it computes `a` once per row, and `b` only for the rows where `a`
+/// matched, however many branches the `OR` has. The original filter stays
+/// above and keeps only the rows that really match.
 ///
 /// Branches that only use plain columns are kept once, in front:
 /// `c = 0 OR (a = 1 AND b = 2) OR ...` implies `c = 0 OR (a IN (..) AND b IN (..))`.
@@ -1567,6 +1568,13 @@ fn weaken_bloated_predicates(
             if let Some(weak) = extract_or_clause(&computed_part, &allowed) {
                 per_column.push(collapse_or_equalities(weak));
             }
+        }
+        // Comparisons of plain columns with literals copy no expression, and
+        // they let the scan prune, for example Parquet row groups. Collapsing
+        // them into an `IN` list matches what `SimplifyExpressions` leaves, so a
+        // later pass finds the filter below and does not push it again.
+        if let Some(weak) = implied_plain_filter(&computed_part, pushable_map) {
+            per_column.insert(0, collapse_or_equalities(weak));
         }
         if per_column.is_empty() {
             continue;
@@ -1691,6 +1699,53 @@ fn is_applied_below(input: &LogicalPlan, predicate: &Expr) -> bool {
         }
         LogicalPlan::TableScan(scan) => scan.filters.contains(predicate),
         _ => false,
+    }
+}
+
+/// Returns the part of `expr` that compares plain projected columns (columns
+/// the projection passes through unchanged) with literals, or `None` if a
+/// branch of an `OR` has no such comparison.
+///
+/// Other expressions are left out: they can be volatile or fail, for example
+/// `100 / c > 2`, and in the weaker filter they would run without the rest of
+/// their branch.
+fn implied_plain_filter(
+    expr: &Expr,
+    pushable_map: &HashMap<Column, &Expr>,
+) -> Option<Expr> {
+    let is_plain = |e: &Expr| matches!(e, Expr::Column(c) if matches!(pushable_map.get(c), Some(Expr::Column(_))));
+    let is_literal = |e: &Expr| matches!(e, Expr::Literal(..));
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Or,
+            right,
+        }) => Some(or(
+            implied_plain_filter(left, pushable_map)?,
+            implied_plain_filter(right, pushable_map)?,
+        )),
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => conjunction(
+            [left, right]
+                .into_iter()
+                .filter_map(|side| implied_plain_filter(side, pushable_map)),
+        ),
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if op.supports_propagation()
+                && (is_plain(left) && is_literal(right)
+                    || is_literal(left) && is_plain(right)) =>
+        {
+            Some(expr.clone())
+        }
+        Expr::InList(InList { expr: e, list, .. })
+            if is_plain(e) && list.iter().all(is_literal) =>
+        {
+            Some(expr.clone())
+        }
+        _ => None,
     }
 }
 
@@ -5847,6 +5902,57 @@ mod tests {
             assert!(
                 passes.last().is_some_and(|p| p.is_empty()),
                 "expected optimizer to reach a fixed point (plain_branch = {plain_branch}), passes: {passes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The weaker filter also carries the comparisons of plain columns with
+    /// literals, so a scan can prune on them.
+    #[test]
+    fn weakened_filter_includes_plain_column_part() -> Result<()> {
+        // u = a + 1 (3 nodes): 60 uses add 59 * 2 = 118 nodes, over the limit.
+        let branches = (0..60u32)
+            .map(|i| col("c").eq(lit(i % 3)).and(col("u").eq(lit(i))))
+            .collect();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![(col("a") + lit(1u32)).alias("u"), col("c")])?
+            .filter(balanced_or(branches))?
+            .build()?;
+
+        let optimized = optimize_push_down_filter(plan)?;
+        assert_filter_over_projection_scan(
+            &optimized,
+            &[
+                col("test.c").in_list(vec![lit(0u32), lit(1u32), lit(2u32)], false),
+                (col("test.a") + lit(1u32)).in_list((0..60u32).map(lit).collect(), false),
+            ],
+        );
+        Ok(())
+    }
+
+    /// `SimplifyExpressions` turns `x = 1 OR x = 2` into `x IN (1, 2)` and short
+    /// `IN` lists back into `OR`s. The weaker filter must be recognized below in
+    /// either form, whatever the number of values.
+    #[test]
+    fn weakened_plain_column_filter_reaches_fixed_point() -> Result<()> {
+        for distinct in [1, 2, 3, 4, 10] {
+            let branches = (0..60i32)
+                .map(|i| col("b").eq(lit(i % distinct)).and(col("u").eq(lit(i))))
+                .collect();
+            let plan = table_scan_with_pushdown_provider_builder(
+                TableProviderFilterPushDown::Unsupported,
+                vec![],
+                None,
+            )?
+            .project(vec![(col("a") + lit(1i32)).alias("u"), col("b")])?
+            .filter(balanced_or(branches))?
+            .build()?;
+
+            let passes = rules_that_changed_plan_per_pass(plan)?;
+            assert!(
+                passes.last().is_some_and(|p| p.is_empty()),
+                "expected a fixed point with {distinct} distinct values, passes: {passes:?}"
             );
         }
         Ok(())
