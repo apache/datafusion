@@ -22,9 +22,7 @@ use datafusion_expr::utils::{
 };
 use datafusion_expr::{BinaryExpr, Expr, LogicalPlan, Operator, Projection, or};
 
-use crate::push_down_filter::{
-    partition_bloated_predicates, replace_cols_by_column, unalias,
-};
+use crate::push_down_filter::{replace_cols_by_column, unalias};
 use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 
 /// For each `OR` predicate kept above `projection` because inlining it would
@@ -44,7 +42,6 @@ use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 /// longer find them below and push them again.
 pub(crate) fn weaken_bloated_predicates(
     bloated: &[Expr],
-    keep_predicates: &[Expr],
     projection: &Projection,
     pushable_map: &HashMap<Column, &Expr>,
 ) -> Result<Vec<Expr>> {
@@ -117,14 +114,7 @@ pub(crate) fn weaken_bloated_predicates(
         }
     }
 
-    // A weakened predicate can still be too large, for example when a branch
-    // compares a computed column with another column instead of a literal.
-    let (pushable, _) = partition_bloated_predicates(
-        weakened,
-        pushable_map,
-        keep_predicates.iter().chain(bloated),
-    );
-    Ok(pushable)
+    Ok(weakened)
 }
 
 /// Returns literals such that `expr` implies `column IN (literals)`, or `None`

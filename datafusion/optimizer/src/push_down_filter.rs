@@ -1486,7 +1486,7 @@ fn pushable_column_uses<'a>(
 /// `ProjectionExec::gather_filters_for_pushdown`: see
 /// [`exceeds_projection_inlining_bloat`]. `kept` are the predicates that stay
 /// above the projection for another reason.
-pub(crate) fn partition_bloated_predicates<'a>(
+fn partition_bloated_predicates<'a>(
     predicates: Vec<Expr>,
     pushable_map: &HashMap<Column, &Expr>,
     kept: impl IntoIterator<Item = &'a Expr>,
@@ -1615,7 +1615,6 @@ fn rewrite_projection(
     );
     push_predicates.extend(weaken_bloated_predicates(
         &bloated,
-        &keep_predicates,
         &projection,
         &pushable_map,
     )?);
@@ -5885,6 +5884,33 @@ mod tests {
             .build()?;
         assert_push_down_filter_alone_reaches_fixed_point(plan.clone())?;
         assert_reaches_fixed_point(plan)
+    }
+
+    /// A weaker filter uses each computed column once, so it is pushed even when
+    /// that column's expression alone is larger than the bloat limit.
+    #[test]
+    fn weakened_filter_with_large_expression() -> Result<()> {
+        // u = a + 1 + 1 + ... (60 additions => 121 nodes), v = b + 1 (3 nodes).
+        let large = (0..60u32).fold(col("a"), |acc, _| acc + lit(1u32));
+        let branches = (0..5u32)
+            .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
+            .collect();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![large.alias("u"), (col("b") + lit(1u32)).alias("v")])?
+            .filter(balanced_or(branches))?
+            .build()?;
+
+        let large_in_scan = (0..60u32).fold(col("test.a"), |acc, _| acc + lit(1u32));
+        let values = (0..5u32).map(lit).collect::<Vec<_>>();
+        let optimized = optimize_push_down_filter(plan)?;
+        assert_filter_over_projection_scan(
+            &optimized,
+            &[
+                large_in_scan.in_list(values.clone(), false),
+                (col("test.b") + lit(1u32)).in_list(values, false),
+            ],
+        );
+        Ok(())
     }
 
     #[test]
