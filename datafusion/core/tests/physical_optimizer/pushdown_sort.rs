@@ -1685,6 +1685,38 @@ fn test_sort_pushdown_through_union_inexact_input_keeps_sort() {
     );
 }
 
+#[rstest::rstest]
+#[case::existing_merge(Some(2), Some(4))]
+#[case::new_merge(Some(2), None)]
+#[case::no_merge(None, None)]
+fn test_inexact_sort_pushdown_visits_nested_sort_once(
+    #[case] sort_fetch: Option<usize>,
+    #[case] merge_fetch: Option<usize>,
+) -> Result<()> {
+    let schema = schema();
+    let a = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
+    let b = LexOrdering::new(vec![sort_expr("b", &schema)]).unwrap();
+    let left = Arc::new(TestScan::new(Arc::clone(&schema), vec![]));
+    let right = Arc::new(TestScan::new(schema, vec![]));
+    // An inexact inner sort stays in the plan, so a second visit would
+    // issue another pushdown request to the same scan.
+    let union = union_exec(vec![left.clone(), sort_exec(b, right.clone())]);
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(a.clone(), sort_fetch, union);
+    let plan = match merge_fetch {
+        Some(fetch) => sort_preserving_merge_exec_with_fetch(a, sort, fetch),
+        None => sort,
+    };
+
+    let mut config = ConfigOptions::new();
+    config.optimizer.enable_sort_pushdown = true;
+    let optimized = PushdownSort::new().optimize(plan, &config)?;
+    assert_eq!(optimized.fetch(), merge_fetch.or(sort_fetch));
+    assert_eq!(left.sort_pushdown_calls(), 1);
+    assert_eq!(right.sort_pushdown_calls(), 1);
+    Ok(())
+}
+
 #[test]
 fn test_sort_pushdown_through_union_under_coalesce_becomes_merge() {
     // Every input is exact, so the coalesce above the union gives way to a

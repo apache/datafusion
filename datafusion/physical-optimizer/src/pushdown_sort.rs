@@ -178,6 +178,9 @@ fn pushdown_sorts(
                     return Ok(Transformed::no(plan));
                 }
                 SortOrderPushdownResult::Inexact { inner } => {
+                    // Jump skips the whole subtree, so visit the sort's input
+                    // before rebuilding the merge and its local sort.
+                    let inner = pushdown_sorts(inner, buffer_capacity, stats_ctx)?;
                     let new_sort = SortExec::new(required_ordering.clone(), inner)
                         .with_fetch(sort_child.fetch())
                         .with_preserve_partitioning(true);
@@ -186,10 +189,7 @@ fn pushdown_sorts(
                         Arc::new(new_sort),
                     )
                     .with_fetch(spm.fetch());
-                    // The replacement already has the required
-                    // `SortPreservingMergeExec` parent. Do not descend
-                    // into its `SortExec` child and treat it as a
-                    // standalone TopK.
+                    // Do not treat the local sort as a standalone TopK.
                     return Ok(Transformed::new(
                         Arc::new(new_spm),
                         true,
@@ -282,15 +282,22 @@ fn pushdown_sorts(
                 // merge; otherwise a later coalesce can concatenate
                 // locally sorted partitions.
                 let preserve_partitioning = sort_exec.preserve_partitioning();
-                let needs_global_topk =
-                    preserve_partitioning && sort_exec.fetch().is_some();
-                let input_partitions = inner.output_partitioning().partition_count();
+                let needs_global_topk = preserve_partitioning
+                    && sort_exec.fetch().is_some()
+                    && input_partitions > 1;
+                // Only the merge path jumps. Otherwise transform_down visits
+                // the sort's input itself.
+                let inner = if needs_global_topk {
+                    pushdown_sorts(inner, buffer_capacity, stats_ctx)?
+                } else {
+                    inner
+                };
                 let new_sort: Arc<dyn ExecutionPlan> = Arc::new(
                     SortExec::new(required_ordering.clone(), inner)
                         .with_fetch(sort_exec.fetch())
                         .with_preserve_partitioning(preserve_partitioning),
                 );
-                if needs_global_topk && input_partitions > 1 {
+                if needs_global_topk {
                     let new_spm =
                         SortPreservingMergeExec::new(required_ordering.clone(), new_sort)
                             .with_fetch(sort_exec.fetch());

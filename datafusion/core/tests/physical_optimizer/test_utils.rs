@@ -5,6 +5,7 @@
 //! Test utilities for physical optimizer tests
 
 use std::fmt::{Display, Formatter};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::Int32Array;
@@ -956,6 +957,7 @@ pub struct TestScan {
     plan_properties: Arc<PlanProperties>,
     // Store the requested ordering for display
     requested_ordering: Option<LexOrdering>,
+    sort_pushdown_calls: Arc<AtomicUsize>,
     /// If true, `try_pushdown_sort` returns `Exact` instead of `Inexact`.
     exact_pushdown: bool,
     /// If true, `with_fetch()` returns `Some(...)` (source absorbs the limit).
@@ -1002,12 +1004,18 @@ impl TestScan {
             output_ordering,
             plan_properties: Arc::new(plan_properties),
             requested_ordering: None,
+            sort_pushdown_calls: Arc::new(AtomicUsize::new(0)),
             exact_pushdown: false,
             supports_fetch: false,
             fetch: None,
             pushdown_partition_count: None,
             leading_key_constant_per_partition: false,
         }
+    }
+
+    /// Number of sort pushdown attempts across this scan and its rewrites.
+    pub(super) fn sort_pushdown_calls(&self) -> usize {
+        self.sort_pushdown_calls.load(Ordering::Relaxed)
     }
 
     /// Create a TestScan with a single output ordering
@@ -1162,6 +1170,7 @@ impl ExecutionPlan for TestScan {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.sort_pushdown_calls.fetch_add(1, Ordering::Relaxed);
         // For testing purposes, accept ANY ordering request
         // and create a new TestScan that shows what was requested
         let requested_ordering = LexOrdering::new(order.to_vec());
