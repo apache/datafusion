@@ -2199,6 +2199,16 @@ impl ExecutionPlan for HashJoinExec {
         } else {
             Default::default()
         };
+        let join_schema = self.schema();
+        let fallible_parents: Vec<bool> = parent_filters
+            .iter()
+            .map(|f| {
+                datafusion_physical_expr_common::physical_expr::is_fallible(
+                    f,
+                    join_schema.as_ref(),
+                )
+            })
+            .collect();
         let describe_child = |preserved: bool,
                               column_mapping: HashMap<usize, usize>,
                               key_map: &KeyTransferMap,
@@ -2213,6 +2223,15 @@ impl ExecutionPlan for HashJoinExec {
                 child,
             )?;
             transfer_key_filters(&parent_filters, key_map, &mut description)?;
+            for ((filter, pushed), &fallible) in parent_filters
+                .iter()
+                .zip(&mut description.parent_filters)
+                .zip(&fallible_parents)
+            {
+                if fallible {
+                    *pushed = PushedDownPredicate::unsupported(Arc::clone(filter));
+                }
+            }
             Ok(description)
         };
 

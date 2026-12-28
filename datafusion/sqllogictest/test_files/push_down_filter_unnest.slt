@@ -135,6 +135,36 @@ physical_plan
 statement ok
 drop table d;
 
+# Unnest drops empty-array rows and guards unnest-column filters:
+# do not push a fallible predicate on a non-unnest column below Unnest.
+statement ok
+CREATE TABLE t_unnest1 (s TEXT, arr INT[]) AS VALUES ('50', [1]), ('abc', []);
+
+query I
+SELECT count(*) FROM (
+  SELECT s, unnest(arr) AS u
+  FROM t_unnest1
+) WHERE CAST(s AS INT) = 50;
+----
+1
+
+statement ok
+CREATE TABLE t_unnest2 (s TEXT, arr INT[]) AS VALUES ('50', [1]), ('abc', [2]);
+
+query I
+SELECT count(*) FROM (
+  SELECT s, unnest(arr) AS u
+  FROM t_unnest2
+) WHERE u = 1 AND CAST(s AS INT) = 50;
+----
+1
+
+statement ok
+DROP TABLE t_unnest1;
+
+statement ok
+DROP TABLE t_unnest2;
+
 # Config reset
 statement ok
 RESET datafusion.explain.physical_plan_only;
