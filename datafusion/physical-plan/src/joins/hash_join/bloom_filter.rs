@@ -347,17 +347,23 @@ impl Hash for BloomFilterExpr {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.on_columns.dyn_hash(state);
         self.filter.as_ref().map(Arc::as_ptr).hash(state);
+        self.pruning_bitmap.as_ref().map(Arc::as_ptr).hash(state);
     }
 }
 
 impl PartialEq for BloomFilterExpr {
     fn eq(&self, other: &Self) -> bool {
         self.on_columns == other.on_columns
-            && match (&self.filter, &other.filter) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+            && same_arc(self.filter.as_ref(), other.filter.as_ref())
+            && same_arc(self.pruning_bitmap.as_ref(), other.pruning_bitmap.as_ref())
+    }
+}
+
+fn same_arc<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -762,6 +768,25 @@ mod tests {
         assert_eq!(results.len(), 1);
         let filter = results.into_iter().next().unwrap().unwrap().unwrap();
         assert_eq!(bitset(&filter.filter), bitset(&expected));
+    }
+
+    #[test]
+    fn bitmap_is_part_of_equality() {
+        let bitmap = |keys: Vec<i64>| {
+            let (min, max) = (keys[0], keys[keys.len() - 1]);
+            let len = keys.len();
+            let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+            KeyRangeBitmap::try_new(&keys, &min.into(), &max.into(), len).map(Arc::new)
+        };
+        let expr = |bitmap| {
+            BloomFilterExpr::new(vec![Arc::new(Column::new("k", 0))], None, bitmap)
+        };
+        let a = bitmap(vec![0, 1000]);
+        let b = bitmap(vec![0, 500, 1000]);
+        assert!(a.is_some() && b.is_some());
+        assert_eq!(expr(a.clone()), expr(a.clone()));
+        assert_ne!(expr(a.clone()), expr(b));
+        assert_ne!(expr(a), expr(None));
     }
 
     /// A build side that is too large reads no key and reserves no memory.
