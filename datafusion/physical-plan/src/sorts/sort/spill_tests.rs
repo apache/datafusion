@@ -13,9 +13,9 @@ use crate::spill::spill_manager::GetSlicedSize;
 use crate::test::TestMemoryExec;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
-    Int32Array, Int64Array, StringArray, StringViewArray,
+    Int32Array, Int64Array, ListBuilder, StringArray, StringViewArray,
 };
-use arrow::compute::{SortOptions, cast, concat_batches};
+use arrow::compute::{SortOptions, cast, concat_batches, take_record_batch};
 use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::{ExecutionOptions, SpillCompression};
@@ -871,6 +871,77 @@ async fn test_large_run_borrows_what_earlier_runs_hand_over() -> Result<()> {
     drop(sorter);
     assert_released(&pool, &runtime).await;
     Ok(())
+}
+
+/// Only runs that share buffers, here zero-copy slices of one batch, reserve
+/// just their sorted copy. The other runs also reserve their input, so sorting
+/// their lists, whose sorted copies exceed the estimate, fits in what the sort
+/// reserved while buffering.
+async fn check_shared_and_owned_runs_sort_in_buffered_memory() -> Result<()> {
+    let rows = 1024;
+    let keys = Int64Array::from_iter_values((0..10 * rows as i64).rev());
+    let mut lists = ListBuilder::new(Int64Array::builder(0));
+    for i in 0..10 * rows {
+        lists.values().append_slice(&[0, 1, 2][..i % 4]);
+        lists.append(i % 7 != 0);
+    }
+    let parent = RecordBatch::try_from_iter([
+        ("k", Arc::new(keys) as ArrayRef),
+        ("l", Arc::new(lists.finish()) as ArrayRef),
+    ])?;
+    let own = Int32Array::from_iter_values(0..rows as i32);
+    // Two slices of one batch, then eight batches with their own buffers
+    let batches = (0..10)
+        .map(|run| {
+            let slice = parent.slice(run * rows, rows);
+            Ok(if run < 2 {
+                slice
+            } else {
+                take_record_batch(&slice, &own)?
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let pool = AdjustablePool::new(1 << 30);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))].into();
+    let mut sorter = ExternalSorter::new(
+        0,
+        parent.schema(),
+        ordering.clone(),
+        8192,
+        0,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    pool.set_limit(pool.reserved() + 16 * 1024);
+    let output: Vec<RecordBatch> = sorter.sort().await?.try_collect().await?;
+    let input = concat_batches(&parent.schema(), &batches)?;
+    assert_eq!(
+        concat_batches(&input.schema(), &output)?,
+        sort_batch(&input, &ordering, None)?
+    );
+    drop(sorter);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_shared_and_owned_runs_sort_in_buffered_memory() -> Result<()> {
+    check_shared_and_owned_runs_sort_in_buffered_memory().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shared_and_owned_runs_sort_in_buffered_memory_multithreaded() -> Result<()>
+{
+    check_shared_and_owned_runs_sort_in_buffered_memory().await
 }
 
 /// Sorts 4 runs of 4 batches each of `columns(run)` on the unique keys
