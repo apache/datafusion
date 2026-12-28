@@ -690,6 +690,9 @@ tests. For example, helper functions should be defined close to where they are u
 and new tests should be placed in the same module as the code they test.
 SLT tests should be placed in an existing .slt file with related functionality,
 unless the new tests are large enough to justify their own file.</p></li>
+<li><p>For each new helper or algorithm, including private helpers, search DataFusion
+and its dependencies for existing code that could be reused or extended.
+If you find a good fit, link to it and explain how it could be used.</p></li>
 <li><p>New APIs are consistent with existing public APIs and patterns; where a
 similar mechanism already exists, the PR should extend it rather than
 introduce a parallel one.</p></li>
