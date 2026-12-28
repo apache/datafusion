@@ -149,6 +149,15 @@ false false
 false true
 false true
 
+# Logical leaf extraction must not replace a nested field with a generated name.
+query TI rowsort
+SELECT arrow_field(s['value'])['name'], id + 1
+FROM (VALUES (1, {value: 100}), (2, {value: 200}), (3, {value: 300})) AS t(id, s)
+WHERE s['value'] < 250;
+----
+value 2
+value 3
+
 statement ok
 SET datafusion.explain.logical_plan_only = true;
 
