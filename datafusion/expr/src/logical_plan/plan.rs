@@ -6819,6 +6819,8 @@ mod tests {
             (JoinType::Right, 1),
             (JoinType::Full, 2),
             (JoinType::LeftSemi, 0),
+            (JoinType::LeftSingle, 2),
+            (JoinType::RightSingle, 1),
         ] {
             let join = LogicalPlanBuilder::from(two_rows.clone())
                 .join_on(

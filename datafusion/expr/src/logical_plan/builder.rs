@@ -3473,6 +3473,28 @@ mod tests {
     }
 
     #[test]
+    fn single_join_schema_matches_outer_join() -> Result<()> {
+        let input = |name: &str| {
+            DFSchema::new_with_metadata(
+                vec![(None, Arc::new(Field::new(name, DataType::Int32, false)))],
+                HashMap::from([("key".to_string(), name.to_string())]),
+            )
+        };
+        let (left, right) = (input("a")?, input("b")?);
+
+        for (single, outer) in [
+            (JoinType::LeftSingle, JoinType::Left),
+            (JoinType::RightSingle, JoinType::Right),
+        ] {
+            assert_eq!(
+                build_join_schema(&left, &right, &single)?,
+                build_join_schema(&left, &right, &outer)?,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn asof_join_schema_preserves_dependencies() -> Result<()> {
         let left = DFSchema::try_from_qualified_schema(
             "left",

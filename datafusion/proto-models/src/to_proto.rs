@@ -255,6 +255,8 @@ mod tests {
             JoinType::RightAnti,
             JoinType::LeftMark,
             JoinType::RightMark,
+            JoinType::LeftSingle,
+            JoinType::RightSingle,
         ] {
             assert_eq!(
                 JoinType::from(protobuf::JoinType::from(join_type)),

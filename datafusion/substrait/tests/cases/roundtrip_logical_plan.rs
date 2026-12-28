@@ -25,7 +25,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    DFSchema, DFSchemaRef, DataFusionError, Spans, not_impl_err, plan_err,
+    DFSchema, DFSchemaRef, DataFusionError, JoinType, Spans, not_impl_err, plan_err,
 };
 use datafusion::error::Result;
 use datafusion::execution::registry::SerializerRegistry;
@@ -1004,6 +1004,26 @@ async fn roundtrip_inlist_5() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_cross_join() -> Result<()> {
     roundtrip("SELECT * FROM data CROSS JOIN data2").await
+}
+
+#[tokio::test]
+async fn roundtrip_single_join() -> Result<()> {
+    let ctx = create_context().await?;
+    for join_type in [JoinType::LeftSingle, JoinType::RightSingle] {
+        let right = ctx.table("data2").await?.into_unoptimized_plan();
+        let plan =
+            LogicalPlanBuilder::from(ctx.table("data").await?.into_unoptimized_plan())
+                .join(
+                    right,
+                    join_type,
+                    (vec!["data.a"], vec!["data2.a"]),
+                    Some(col("data.e").gt(col("data2.e"))),
+                )?
+                .build()?;
+        let proto = to_substrait_plan(&plan, &ctx.state())?;
+        assert_eq!(from_substrait_plan(&ctx.state(), &proto).await?, plan);
+    }
+    Ok(())
 }
 
 #[tokio::test]

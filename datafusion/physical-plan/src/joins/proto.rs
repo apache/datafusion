@@ -162,7 +162,7 @@ pub(crate) fn join_filter_from_proto(
 mod tests {
     use super::*;
 
-    const JOIN_TYPES: [JoinType; 10] = [
+    const JOIN_TYPES: [JoinType; 12] = [
         JoinType::Inner,
         JoinType::Left,
         JoinType::Right,
@@ -173,6 +173,8 @@ mod tests {
         JoinType::RightAnti,
         JoinType::LeftMark,
         JoinType::RightMark,
+        JoinType::LeftSingle,
+        JoinType::RightSingle,
     ];
 
     #[test]
