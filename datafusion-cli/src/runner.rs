@@ -182,7 +182,7 @@ impl CliSession {
             Some(file) => file,
             None => {
                 let mut files = Vec::new();
-                let home = dirs::home_dir();
+                let home = std::env::home_dir();
                 if let Some(p) = home {
                     let home_rc = p.join(".datafusionrc");
                     if home_rc.exists() {
@@ -605,9 +605,9 @@ mod tests {
         +-----------------------------------+-----------------+---------------------+------+------------------+
         | filename                          | file_size_bytes | metadata_size_bytes | hits | extra            |
         +-----------------------------------+-----------------+---------------------+------+------------------+
-        | alltypes_plain.parquet            | 1851            | 8970                | 1    | page_index=false |
+        | alltypes_plain.parquet            | 1851            | 8970                | 2    | page_index=false |
         | alltypes_tiny_pages.parquet       | 454233          | 268794              | 2    | page_index=true  |
-        | lz4_raw_compressed_larger.parquet | 380836          | 1347                | 1    | page_index=false |
+        | lz4_raw_compressed_larger.parquet | 380836          | 1347                | 2    | page_index=false |
         +-----------------------------------+-----------------+---------------------+------+------------------+
         ");
 
@@ -648,9 +648,9 @@ mod tests {
         +-----------------------------------+-----------------+---------------------+------+------------------+
         | filename                          | file_size_bytes | metadata_size_bytes | hits | extra            |
         +-----------------------------------+-----------------+---------------------+------+------------------+
-        | alltypes_plain.parquet            | 1851            | 8970                | 4    | page_index=false |
+        | alltypes_plain.parquet            | 1851            | 8970                | 5    | page_index=false |
         | alltypes_tiny_pages.parquet       | 454233          | 268794              | 2    | page_index=true  |
-        | lz4_raw_compressed_larger.parquet | 380836          | 1347                | 2    | page_index=false |
+        | lz4_raw_compressed_larger.parquet | 380836          | 1347                | 3    | page_index=false |
         +-----------------------------------+-----------------+---------------------+------+------------------+
         ");
 

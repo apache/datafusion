@@ -21,7 +21,7 @@ use datafusion_common::{
     not_impl_err, plan_err,
     types::{NativeType, logical_string},
     utils::{
-        hex::{HexCase, encode_bytes, encode_bytes_to_slice},
+        hex::{self, HexCase, encode_bytes, encode_bytes_to_slice},
         offset_span_len, take_function_args,
     },
 };

@@ -6,7 +6,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use super::work_table::{ReservedBatches, WorkTable};
 use crate::aggregates::group_values::{GroupValues, new_group_values};
@@ -35,7 +35,7 @@ use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 
 /// Recursive query execution plan.
 ///
@@ -610,7 +610,7 @@ mod tests {
     }
 
     /// The test "deduplicating recursive CTE keeps rows whose hashes collide within a batch" in
-    /// `cte.slt` relies on `('x', 'a', 'b')` and `('x', 'b', 'a')` having the same hash in the
+    /// `cte.slt` relies on `('x', 'a', NULL)` and `('x', NULL, 'a')` having the same hash in the
     /// deduplication. If this test fails, the hashing changed and the SLT test needs new rows
     /// whose hashes collide.
     #[test]
@@ -621,8 +621,8 @@ mod tests {
 
         let columns: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(vec!["x", "x"])),
-            Arc::new(StringArray::from(vec!["a", "b"])),
-            Arc::new(StringArray::from(vec!["b", "a"])),
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+            Arc::new(StringArray::from(vec![None, Some("a")])),
         ];
         let mut hashes = vec![0; 2];
         create_hashes(&columns, &AGGREGATION_HASH_SEED, &mut hashes)?;

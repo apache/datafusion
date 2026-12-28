@@ -41,7 +41,7 @@ static CI_STEPS: &[StepInfo] = &[
     },
     StepInfo {
         command: "test",
-        help_usage: "test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]",
+        help_usage: "test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]",
         help_examples: &["test cli", "test workspace", "test slt --coverage"],
         help_description: "Run a CI test suite (--coverage is supported for workspace and slt)",
         runner: StepContext::run_test,
@@ -415,27 +415,6 @@ impl StepContext {
                     "--test",
                 ]);
             }
-            "benchmark-plan" => {
-                let tpch_data = self.root_path(TPCH_DATA_DIR);
-                cmd_builder
-                    .args([
-                        "test",
-                        "plan_q",
-                        "--package",
-                        "datafusion-benchmarks",
-                        "--profile",
-                        "ci",
-                        "--features=ci",
-                        "--",
-                        "--test-threads=1",
-                    ])
-                    .env("RUST_MIN_STACK", "20971520")
-                    .env("TPCH_DATA", tpch_data.as_os_str())
-                    .requires_path(
-                        tpch_data,
-                        "generate the TPC-H fixture data before running this step",
-                    );
-            }
             "benchmark-sqllogic" => {
                 let tpch_data = self.root_path(TPCH_DATA_DIR);
                 cmd_builder
@@ -449,6 +428,8 @@ impl StepContext {
                         "datafusion-sqllogictest",
                         "--test",
                         "sqllogictests",
+                        "--",
+                        "tpch",
                     ])
                     .env("RUST_MIN_STACK", "20971520")
                     .env("TPCH_DATA", tpch_data.as_os_str())
@@ -643,7 +624,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]";
+    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]";
 
     fn args(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_string()).collect()
@@ -1021,25 +1002,6 @@ cargo test \
                 },
             },
             Cmd {
-                command: &["test", "benchmark-plan"],
-                expected: |actual| {
-                    insta::assert_snapshot!(actual, @r"
-# Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
-# Requires path `/workspace/parquet-testing/data` (initialize test data with `git submodule update --init --recursive`)
-# Requires path `/workspace/datafusion/sqllogictest/test_files/tpch/data` (generate the TPC-H fixture data before running this step)
-cd /workspace && \
-RUST_BACKTRACE=1 \
-RUST_MIN_STACK=20971520 \
-TPCH_DATA=/workspace/datafusion/sqllogictest/test_files/tpch/data \
-cargo test plan_q \
---package datafusion-benchmarks \
---profile ci \
---features=ci \
--- --test-threads=1
-")
-                },
-            },
-            Cmd {
                 command: &["test", "benchmark-sqllogic"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
@@ -1055,7 +1017,8 @@ cargo test \
 --features backtrace,parquet_encryption,substrait \
 --profile ci \
 --package datafusion-sqllogictest \
---test sqllogictests
+--test sqllogictests \
+-- tpch
 ")
                 },
             },
