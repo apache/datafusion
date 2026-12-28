@@ -417,11 +417,13 @@ impl PiecewiseMergeJoinExec {
             | JoinType::Full
             | JoinType::RightSemi
             | JoinType::RightAnti
-            | JoinType::RightMark => JoinSide::Right,
+            | JoinType::RightMark
+            | JoinType::RightSingle => JoinSide::Right,
             JoinType::Left
             | JoinType::LeftAnti
             | JoinType::LeftSemi
-            | JoinType::LeftMark => JoinSide::Left,
+            | JoinType::LeftMark
+            | JoinType::LeftSingle => JoinSide::Left,
         }
     }
 
@@ -788,6 +790,9 @@ impl ExecutionPlan for PiecewiseMergeJoinExec {
                     metrics,
                     batch_size,
                 )))
+            }
+            JoinType::LeftSingle | JoinType::RightSingle => {
+                unreachable!("physical plans do not support single joins")
             }
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
                 unreachable!(

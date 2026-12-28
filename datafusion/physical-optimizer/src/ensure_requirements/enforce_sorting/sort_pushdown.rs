@@ -958,6 +958,7 @@ fn expr_source_side(
             all_from_input(&ordering, join.right().schema().fields().len())
                 .then_some((JoinSide::Right, ordering))
         }
+        JoinType::LeftSingle | JoinType::RightSingle => None,
     }
 }
 

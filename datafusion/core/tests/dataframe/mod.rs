@@ -2812,6 +2812,7 @@ async fn verify_join_output_partitioning() -> Result<()> {
                         out_partitioning,
                     &Partitioning::UnknownPartitioning(partition_count) if partition_count == default_partition_count));
             }
+            JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
         }
     }
 

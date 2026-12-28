@@ -4404,6 +4404,7 @@ pub(crate) mod tests {
                         | JoinType::RightAnti
                         | JoinType::RightMark => [false, side == JoinSide::Right],
                         JoinType::Full => [false, false],
+                        JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
                     };
                     // Update after routing to prove the remapped consumer stays live.
                     source.update(Arc::new(BinaryExpr::new(

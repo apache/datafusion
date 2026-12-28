@@ -25,7 +25,8 @@ use crate::{DataFusionError, Result};
 /// only one input contributes fields. If a key appears in both schemas, the
 /// left input's value takes precedence except for when the right input's value
 /// takes precedence: [`Right`](Self::Right), [`RightSemi`](Self::RightSemi),
-/// [`RightAnti`](Self::RightAnti), and [`RightMark`](Self::RightMark)
+/// [`RightAnti`](Self::RightAnti), [`RightMark`](Self::RightMark), and
+/// [`RightSingle`](Self::RightSingle)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum JoinType {
     /// Inner Join - Returns only rows where there is a matching value in both tables based on the join condition.
@@ -101,16 +102,37 @@ pub enum JoinType {
     /// Output schema: all right fields unchanged, followed by a
     /// nullable Boolean field named `mark`.
     RightMark,
+    /// Returns one row for each left row. If no right row satisfies the full
+    /// join condition, the right fields are NULL. If more than one right row
+    /// matches, the join returns an error (even if the matches are identical).
+    ///
+    /// Note this join type is used to rewrite scalar subqueries into joins.
+    ///
+    /// Output fields have the same order and nullability as for [`Self::Left`].
+    /// Unique keys from the left input remain unique.
+    LeftSingle,
+    /// Returns one row for each right row. If no left row satisfies the full
+    /// join condition, the left fields are NULL. If more than one left row
+    /// matches, the join returns an error (even if the matches are identical).
+    ///
+    /// Note this join type is used to rewrite scalar subqueries into joins.
+    ///
+    /// Output fields have the same order and nullability as for [`Self::Right`].
+    /// Unique keys from the right input remain unique.
+    RightSingle,
 }
 
 impl JoinType {
+    /// Returns true if the join pads unmatched rows with NULLs.
     pub fn is_outer(self) -> bool {
-        self == JoinType::Left || self == JoinType::Right || self == JoinType::Full
+        self == JoinType::Left
+            || self == JoinType::Right
+            || self == JoinType::Full
+            || self == JoinType::LeftSingle
+            || self == JoinType::RightSingle
     }
 
     /// Returns the `JoinType` if the (2) inputs were swapped
-    ///
-    /// Panics if [`Self::supports_swap`] returns false
     pub fn swap(&self) -> JoinType {
         match self {
             JoinType::Inner => JoinType::Inner,
@@ -123,6 +145,8 @@ impl JoinType {
             JoinType::RightAnti => JoinType::LeftAnti,
             JoinType::LeftMark => JoinType::RightMark,
             JoinType::RightMark => JoinType::LeftMark,
+            JoinType::LeftSingle => JoinType::RightSingle,
+            JoinType::RightSingle => JoinType::LeftSingle,
         }
     }
 
@@ -185,6 +209,12 @@ impl JoinType {
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
                 (false, true)
             }
+            // Pushing filters into the outer side would be correct, but it must
+            // stay `false`: `PullUpCorrelatedExpr` uses it to pull correlated
+            // filters above the join. The join would then see rows those filters
+            // used to remove, and a second match for one of them would fail a
+            // query that should succeed.
+            JoinType::LeftSingle | JoinType::RightSingle => (false, false),
         }
     }
 
@@ -206,8 +236,8 @@ impl JoinType {
     pub fn on_lr_is_preserved(&self) -> (bool, bool) {
         match self {
             JoinType::Inner => (true, true),
-            JoinType::Left => (false, true),
-            JoinType::Right => (true, false),
+            JoinType::Left | JoinType::LeftSingle => (false, true),
+            JoinType::Right | JoinType::RightSingle => (true, false),
             JoinType::Full => (false, false),
             JoinType::LeftSemi | JoinType::RightSemi => (true, true),
             JoinType::LeftAnti => (false, true),
@@ -280,6 +310,8 @@ impl Display for JoinType {
             JoinType::RightAnti => "RightAnti",
             JoinType::LeftMark => "LeftMark",
             JoinType::RightMark => "RightMark",
+            JoinType::LeftSingle => "LeftSingle",
+            JoinType::RightSingle => "RightSingle",
         };
         write!(f, "{join_type}")
     }
@@ -301,6 +333,8 @@ impl FromStr for JoinType {
             "RIGHTANTI" => Ok(JoinType::RightAnti),
             "LEFTMARK" => Ok(JoinType::LeftMark),
             "RIGHTMARK" => Ok(JoinType::RightMark),
+            "LEFTSINGLE" => Ok(JoinType::LeftSingle),
+            "RIGHTSINGLE" => Ok(JoinType::RightSingle),
             _ => _not_impl_err!("The join type {s} does not exist or is not implemented"),
         }
     }
