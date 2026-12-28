@@ -685,42 +685,48 @@ mod test {
                 None,
             )?);
 
+        // The join only drops rows, so a null count of exactly zero stays exact.
+        let estimate = |stats: Statistics| {
+            let mut stats = stats.to_inexact();
+            for column_stats in &mut stats.column_statistics {
+                column_stats.null_count = Precision::Exact(0);
+            }
+            stats
+        };
+
         // Test partition_statistics(None) - returns overall statistics
         // For RightSemi join, output columns come from right side only
         let full_statistics = StatisticsContext::new()
             .compute(nested_loop_join.as_ref(), &StatisticsArgs::new())?;
         // With empty join columns, estimate_join_statistics returns Inexact row count
         // based on the outer side (right side for RightSemi)
-        let expected_full_statistics = create_partition_statistics(
+        let expected_full_statistics = estimate(create_partition_statistics(
             4,
             32,
             1,
             4,
             Some((DATE_2025_03_01, DATE_2025_03_04)),
-        )
-        .to_inexact();
+        ));
         assert_eq!(*full_statistics, expected_full_statistics);
 
         // Test partition_statistics(Some(idx)) - returns partition-specific statistics
         // Partition 1: ids [3,4], dates [2025-03-01, 2025-03-02]
-        let expected_statistic_partition_1 = create_partition_statistics(
+        let expected_statistic_partition_1 = estimate(create_partition_statistics(
             2,
             16,
             3,
             4,
             Some((DATE_2025_03_01, DATE_2025_03_02)),
-        )
-        .to_inexact();
+        ));
 
         // Partition 2: ids [1,2], dates [2025-03-03, 2025-03-04]
-        let expected_statistic_partition_2 = create_partition_statistics(
+        let expected_statistic_partition_2 = estimate(create_partition_statistics(
             2,
             16,
             1,
             2,
             Some((DATE_2025_03_03, DATE_2025_03_04)),
-        )
-        .to_inexact();
+        ));
 
         let statistics = (0..nested_loop_join.output_partitioning().partition_count())
             .map(|idx| {
