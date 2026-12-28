@@ -239,6 +239,15 @@ SELECT a.id FROM arrow_field_merge a WHERE EXISTS (
 1
 2
 
+# Inlining y below the join would reverse the TopK ordering.
+query IT
+SELECT id, y FROM (
+    SELECT a.id, upper(a.x) AS y, b.j FROM arrow_field_merge a LEFT JOIN arrow_field_keys b ON a.id = b.j
+)
+ORDER BY CASE WHEN arrow_field(y)['name'] = 'y' THEN id ELSE -id END LIMIT 1;
+----
+1 AB
+
 statement ok
 DROP TABLE arrow_field_keys;
 

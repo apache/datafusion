@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::utils::{has_all_column_refs, schema_columns};
+use crate::utils::{has_all_column_refs, has_field_sensitive_call, schema_columns};
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result, internal_err};
@@ -81,10 +81,11 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
         return Ok(Transformed::no(LogicalPlan::Sort(sort)));
     };
 
-    // Don't push if any sort expression is non-deterministic (e.g.
-    // `random()`). Duplicating such expressions would produce different
-    // values at each evaluation point, potentially changing results.
-    if sort.expr.iter().any(|se| se.expr.is_volatile()) {
+    // Duplicating a volatile expression or substituting a field-sensitive
+    // call's arguments can make the inner sort choose different rows.
+    let unsafe_to_push =
+        |se: &SortExpr| se.expr.is_volatile() || has_field_sensitive_call(&se.expr);
+    if sort.expr.iter().any(unsafe_to_push) {
         return Ok(Transformed::no(LogicalPlan::Sort(sort)));
     }
 
@@ -128,9 +129,8 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
     };
 
     // After resolving through projections, sort expressions may now
-    // contain volatile functions (e.g. `random() AS col`). Duplicating
-    // them would change results.
-    if resolved_sort_exprs.iter().any(|se| se.expr.is_volatile()) {
+    // contain calls that were hidden behind aliases (e.g. `random() AS col`).
+    if resolved_sort_exprs.iter().any(unsafe_to_push) {
         return Ok(Transformed::no(LogicalPlan::Sort(sort)));
     }
 
@@ -226,9 +226,9 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
     // structural equality with an existing inner Sort is unsound: two
     // identical `random()` exprs evaluate to different values. Fall
     // back to inserting a new Sort with `resolved_sort_exprs`.
-    let deep_exprs_volatile = deep_resolved_exprs.iter().any(|se| se.expr.is_volatile());
+    let unsafe_to_tighten = deep_resolved_exprs.iter().any(unsafe_to_push);
     let inner_sort = match inner_child {
-        LogicalPlan::Sort(s) if !deep_exprs_volatile => Some(s),
+        LogicalPlan::Sort(s) if !unsafe_to_tighten => Some(s),
         _ => None,
     };
     let same_exprs_sort = inner_sort
