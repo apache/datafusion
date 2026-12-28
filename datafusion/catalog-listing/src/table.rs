@@ -13,8 +13,8 @@ use datafusion_catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::{Precision, is_known_empty};
 use datafusion_common::{
-    Constraints, DFSchema, SchemaExt, SplitPoint, Statistics, internal_datafusion_err,
-    plan_err, project_schema,
+    Constraints, DFSchema, SchemaExt, SplitPoint, Statistics, TableReference,
+    internal_datafusion_err, plan_err, project_schema,
 };
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
@@ -917,17 +917,22 @@ impl ListingTable {
         file_limit: Option<usize>,
     ) -> datafusion_common::Result<(FileGroup, bool)> {
         // list files (with partitions)
-        let file_list = future::try_join_all(self.table_paths.iter().map(|table_path| {
-            pruned_partition_list(
-                ctx,
-                store.as_ref(),
-                table_path,
-                listing_time_filters,
-                &self.options.file_extension,
-                &self.options.table_partition_cols,
-            )
-        }))
-        .await?;
+        let file_list =
+            future::try_join_all(self.table_paths.iter().map(|table_path| async move {
+                let files = pruned_partition_list(
+                    ctx,
+                    store.as_ref(),
+                    table_path,
+                    listing_time_filters,
+                    &self.options.file_extension,
+                    &self.options.table_partition_cols,
+                )
+                .await?;
+                datafusion_common::Result::<_>::Ok(
+                    files.map_ok(move |file| (table_path.get_table_ref().as_ref(), file)),
+                )
+            }))
+            .await?;
         let meta_fetch_concurrency =
             ctx.config_options().execution.meta_fetch_concurrency.get();
         // Table paths can overlap, for example when one path is a directory and
@@ -936,16 +941,18 @@ impl ListingTable {
         let mut seen_files = HashSet::new();
         let file_list = stream::iter(file_list)
             .flatten_unordered(meta_fetch_concurrency)
-            .try_filter(move |file| {
+            .try_filter(move |(_, file)| {
                 future::ready(seen_files.insert(file.object_meta.location.clone()))
             });
         // collect the statistics and ordering if required by the config
         let files = file_list
             .map(|part_file| async {
-                let part_file = part_file?;
+                let (table_ref, part_file) = part_file?;
                 let (statistics, ordering) = if ctx.config().collect_statistics() {
-                    self.do_collect_statistics_and_ordering(ctx, store, &part_file)
-                        .await?
+                    self.do_collect_statistics_and_ordering(
+                        ctx, store, table_ref, &part_file,
+                    )
+                    .await?
                 } else {
                     (Arc::new(Statistics::new_unknown(&self.file_schema)), None)
                 };
@@ -1179,10 +1186,11 @@ impl ListingTable {
         &self,
         ctx: &dyn Session,
         store: &Arc<dyn ObjectStore>,
+        table_ref: Option<&TableReference>,
         part_file: &PartitionedFile,
     ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
         let path = TableScopedPath {
-            table: part_file.table_reference.clone(),
+            table: table_ref.cloned(),
             path: part_file.object_meta.location.clone(),
         };
         let meta = &part_file.object_meta;

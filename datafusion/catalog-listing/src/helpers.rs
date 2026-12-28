@@ -9,11 +9,9 @@ use std::sync::Arc;
 
 use datafusion_catalog::Session;
 use datafusion_common::{
-    HashMap, Result, ScalarValue, TableReference, assert_or_internal_err, internal_err,
-    plan_err,
+    HashMap, Result, ScalarValue, assert_or_internal_err, internal_err, plan_err,
 };
-use datafusion_datasource::PartitionedFile;
-use datafusion_datasource::{FileExtensions, ListingTableUrl};
+use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use datafusion_expr::{BinaryExpr, Operator, lit, utils};
 
 use arrow::{
@@ -373,7 +371,6 @@ fn try_into_partitioned_file(
 
     let mut pf: PartitionedFile = object_meta.into();
     pf.partition_values = partition_values;
-    pf.table_reference.clone_from(table_path.get_table_ref());
 
     Ok(Some(pf))
 }
@@ -424,12 +421,7 @@ pub async fn pruned_partition_list<'a>(
                 } else {
                     Ok(())
                 };
-                futures::future::ready(checked.and_then(|()| {
-                    object_meta_to_partitioned_file(
-                        object_meta,
-                        table_path.get_table_ref().as_ref(),
-                    )
-                }))
+                futures::future::ready(checked.map(|()| Some(object_meta.into())))
             })
             .boxed())
     } else {
@@ -521,23 +513,6 @@ fn strict_partitions_err<T>(
 /// `col` may itself contain `=`, so this must not split `dir` at its first `=`.
 pub(crate) fn partition_dir_value<'a>(dir: &'a str, col: &str) -> Option<&'a str> {
     dir.strip_prefix(col)?.strip_prefix('=')
-}
-
-fn object_meta_to_partitioned_file(
-    object_meta: ObjectMeta,
-    table_ref: Option<&TableReference>,
-) -> Result<Option<PartitionedFile>> {
-    Ok(Some(PartitionedFile {
-        object_meta,
-        arrow_schema: None,
-        partition_values: vec![],
-        range: None,
-        statistics: None,
-        ordering: None,
-        extensions: FileExtensions::new(),
-        metadata_size_hint: None,
-        table_reference: table_ref.cloned(),
-    }))
 }
 
 /// Extract the partition values for the given `file_path` (in the given `table_path`)
