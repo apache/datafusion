@@ -1780,6 +1780,118 @@ async fn single_join() -> Result<()> {
     Ok(())
 }
 
+/// Puts the orders on the outer side for either join type.
+fn single_join_orders_to_prices(
+    ctx: &SessionContext,
+    join_type: JoinType,
+    prices: RecordBatch,
+    on: Vec<Expr>,
+) -> Result<DataFrame> {
+    let orders = record_batch!(("id", Int32, [1, 2, 3]), ("cap", Int32, [5, 5, 5]))?;
+    let orders = ctx.read_batch(orders)?.alias("o")?;
+    let prices = ctx.read_batch(prices)?.alias("p")?;
+    match join_type {
+        JoinType::LeftSingle => orders.join_on(prices, join_type, on),
+        _ => prices.join_on(orders, join_type, on),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_returns_each_outer_row_once(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+    #[values(1, 4)] target_partitions: usize,
+) -> Result<()> {
+    let config = SessionConfig::new()
+        .with_batch_size(1)
+        .with_target_partitions(target_partitions)
+        .set_bool("datafusion.optimizer.prefer_hash_join", false);
+    let ctx = SessionContext::new_with_config(config);
+    // Order 2 has three equal keys, but only one of them is within the cap.
+    let prices = record_batch!(
+        ("item", Int32, [2, 2, 2, 4]),
+        ("price", Int32, [8, 4, 9, 1])
+    )?;
+    let on = vec![
+        (col("o.id") + lit(0)).eq(col("p.item")),
+        col("p.price").lt(col("o.cap")),
+    ];
+    let joined = single_join_orders_to_prices(&ctx, join_type, prices, on)?;
+
+    // The planner sorts the outer rows before the join and relies on the join to keep
+    // that order. Planning fails if the join reports the wrong column as sorted.
+    let batches = joined.sort_by(vec![col("o.id")])?.collect().await?;
+    let expected = match join_type {
+        JoinType::LeftSingle => [
+            "+----+-----+------+-------+",
+            "| id | cap | item | price |",
+            "+----+-----+------+-------+",
+            "| 1  | 5   |      |       |",
+            "| 2  | 5   | 2    | 4     |",
+            "| 3  | 5   |      |       |",
+            "+----+-----+------+-------+",
+        ],
+        _ => [
+            "+------+-------+----+-----+",
+            "| item | price | id | cap |",
+            "+------+-------+----+-----+",
+            "|      |       | 1  | 5   |",
+            "| 2    | 4     | 2  | 5   |",
+            "|      |       | 3  | 5   |",
+            "+------+-------+----+-----+",
+        ],
+    };
+    assert_batches_eq!(expected, &batches);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_checks_for_a_second_match_before_returning_a_row(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+    #[values(true, false)] enable_migration: bool,
+) -> Result<()> {
+    let config = SessionConfig::new().with_batch_size(1).set_bool(
+        "datafusion.execution.enable_migration_hash_join",
+        enable_migration,
+    );
+    let ctx = SessionContext::new_with_config(config);
+    // The matches within the cap are in different chunks. A join that returned each
+    // chunk right away would reach the LIMIT before it saw the second match.
+    let prices = record_batch!(("item", Int32, [1, 1, 1]), ("price", Int32, [3, 9, 4]))?;
+    let on = vec![
+        col("o.id").eq(col("p.item")),
+        col("p.price").lt(col("o.cap")),
+    ];
+    let joined = single_join_orders_to_prices(&ctx, join_type, prices, on)?;
+
+    let error = joined.limit(0, Some(1))?.collect().await.unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        "Scalar subquery returned more than one row"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn single_join_without_equality_is_not_implemented(
+    #[values(JoinType::LeftSingle, JoinType::RightSingle)] join_type: JoinType,
+) -> Result<()> {
+    let ctx = SessionContext::new();
+    let prices = record_batch!(("item", Int32, [1]), ("price", Int32, [3]))?;
+    let on = vec![col("p.price").lt(col("o.cap"))];
+    let error = single_join_orders_to_prices(&ctx, join_type, prices, on)?
+        .collect()
+        .await
+        .unwrap_err();
+    assert_contains!(
+        error.to_string(),
+        format!("NestedLoopJoinExec does not support {join_type} joins")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn join_ambiguous_filter() -> Result<()> {
     let left = test_table_with_name("a")
