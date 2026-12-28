@@ -1762,7 +1762,7 @@ async fn single_join() -> Result<()> {
     ");
     assert_snapshot!(
         left_single.collect().await.unwrap_err().strip_backtrace(),
-        @"This feature is not implemented: Physical plans do not support LeftSingle joins"
+        @"This feature is not implemented: HashJoinExec does not support LeftSingle joins, swap the inputs and use RightSingle"
     );
 
     let right_single = join(JoinType::RightSingle)?;
@@ -1775,7 +1775,7 @@ async fn single_join() -> Result<()> {
     ");
     assert_snapshot!(
         right_single.collect().await.unwrap_err().strip_backtrace(),
-        @"This feature is not implemented: Physical plans do not support RightSingle joins"
+        @"Execution error: Scalar subquery returned more than one row"
     );
     Ok(())
 }

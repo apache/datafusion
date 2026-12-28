@@ -84,7 +84,7 @@ use datafusion_common::utils::memory::{
 };
 use datafusion_common::{
     JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
-    plan_err, project_schema,
+    not_impl_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -816,6 +816,10 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
 /// The two inputs are treated differently and it is VERY important that the
 /// *smaller* input is placed on the build side to minimize the work of creating
 /// the hash table.
+///
+/// Single joins are the exception. Their outer side must be the probe side, where
+/// one lookup finds every match for a row, so only [`JoinType::RightSingle`] can
+/// run.
 ///
 /// ```text
 ///          ┌───────────┐
@@ -1894,9 +1898,19 @@ impl ExecutionPlan for HashJoinExec {
                 .execution
                 .enable_migration_hash_join
         };
-        let regular_join = use_regular
-            .then(|| RegularJoinKind::from_join_type(self.join_type))
-            .flatten();
+        let regular_join = match self.join_type {
+            // Ignore `enable_migration_hash_join` here, because `HashJoinStream` doesn't
+            // check for a second match.
+            JoinType::RightSingle => Some(RegularJoinKind::RightSingle),
+            JoinType::LeftSingle => {
+                return not_impl_err!(
+                    "HashJoinExec does not support LeftSingle joins, swap the inputs and use RightSingle"
+                );
+            }
+            _ => use_regular
+                .then(|| RegularJoinKind::from_join_type(self.join_type))
+                .flatten(),
+        };
 
         // Both paths share collection, then create their own left-side data inside
         // the once-only future before sibling probes can access it.
@@ -6826,6 +6840,7 @@ mod tests {
             JoinType::RightAnti,
             JoinType::LeftMark,
             JoinType::RightMark,
+            JoinType::RightSingle,
         ] {
             let (_, batches, metrics) = join_collect_with_partition_mode(
                 Arc::clone(&left),
@@ -6873,7 +6888,7 @@ mod tests {
                         ");
                     }
                 }
-                JoinType::Right => {
+                JoinType::Right | JoinType::RightSingle => {
                     allow_duplicates! {
                         assert_snapshot!(batches_to_sort_string(&batches), @r"
                         +----+----+----+----+
@@ -6951,7 +6966,7 @@ mod tests {
                         ");
                     }
                 }
-                JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
+                JoinType::LeftSingle => unreachable!(),
             }
         }
 

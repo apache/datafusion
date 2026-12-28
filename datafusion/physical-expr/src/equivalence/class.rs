@@ -15,7 +15,7 @@ use crate::scalar_subquery::ScalarSubqueryExpr;
 use crate::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, PhysicalSortRequirement};
 
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{HashMap, JoinType, Result, ScalarValue, not_impl_err};
+use datafusion_common::{HashMap, JoinType, Result, ScalarValue};
 use datafusion_expr::sort_properties::SortProperties;
 use datafusion_physical_expr_common::physical_expr::{
     format_physical_expr_list, is_volatile,
@@ -993,7 +993,12 @@ impl EquivalenceGroup {
         on: &[(PhysicalExprRef, PhysicalExprRef)],
     ) -> Result<Self> {
         let group = match join_type {
-            JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
+            JoinType::Inner
+            | JoinType::Left
+            | JoinType::Full
+            | JoinType::Right
+            | JoinType::LeftSingle
+            | JoinType::RightSingle => {
                 let mut result = Self::new(
                     self.iter()
                         .cloned()
@@ -1001,7 +1006,10 @@ impl EquivalenceGroup {
                             // Rows without a match on the left side are
                             // padded with NULLs, so its constants and computed
                             // equalities no longer hold.
-                            if matches!(join_type, JoinType::Right | JoinType::Full) {
+                            if matches!(
+                                join_type,
+                                JoinType::Right | JoinType::Full | JoinType::RightSingle
+                            ) {
                                 cls.null_pad();
                             }
                             cls
@@ -1016,7 +1024,9 @@ impl EquivalenceGroup {
                                     // equalities no longer hold.
                                     if matches!(
                                         join_type,
-                                        JoinType::Left | JoinType::Full
+                                        JoinType::Left
+                                            | JoinType::Full
+                                            | JoinType::LeftSingle
                                     ) {
                                         cls.null_pad();
                                     }
@@ -1041,11 +1051,6 @@ impl EquivalenceGroup {
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => self.clone(),
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
                 right_equivalences.clone()
-            }
-            // Every physical join with a join type calls this when it is created.
-            // None of them checks for a second match yet, so fail here.
-            JoinType::LeftSingle | JoinType::RightSingle => {
-                return not_impl_err!("Physical plans do not support {join_type} joins");
             }
         };
         Ok(group)

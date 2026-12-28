@@ -1913,7 +1913,9 @@ pub(crate) fn adjust_indices_by_join_type(
             ))
         }
         JoinType::LeftSingle | JoinType::RightSingle => {
-            not_impl_err!("Physical plans do not support {join_type} joins")
+            internal_err!(
+                "adjust_indices_by_join_type does not support {join_type} joins"
+            )
         }
     }
 }

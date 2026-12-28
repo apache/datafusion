@@ -15,7 +15,7 @@ use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{
-    JoinSide, JoinType, Result, assert_or_internal_err, internal_err,
+    JoinSide, JoinType, Result, assert_or_internal_err, exec_err, internal_err,
 };
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -61,7 +61,9 @@ pub(super) struct BatchedJoinProcessorConfig {
 ///    [`JoinIndexMap`](crate::joins::join_index::JoinIndexMap), which returns
 ///    constant-size match handles without materializing duplicates. It then
 ///    expands duplicate groups in chunks of at most `batch_size` key-equal pairs.
-/// 2. Applies residual filters and handles unmatched rows for outer joins.
+/// 2. Applies residual filters and handles unmatched rows for outer joins. A right
+///    single join also returns an error if a probe row has a second match, so it
+///    holds back the probe batch until all of its pairs are checked.
 /// 3. Materializes output and coalesces it toward `batch_size` rows.
 ///
 /// # Design Example
@@ -129,6 +131,8 @@ struct ProbeBatch {
     /// Right and full joins retain this across chunks so a previously matched
     /// probe row is not emitted as unmatched when later pairs fail the filter.
     last_probe_row_with_on_match: Option<u32>,
+    /// The build row that matches each probe row. Only single joins use this.
+    single_matches: Vec<Option<u64>>,
 }
 
 /// The next action for the caller of [`BatchedJoinProcessor::next_output_batch`].
@@ -215,10 +219,15 @@ impl BatchedJoinProcessor {
                 &mut self.lookup_scratch,
             )?
         };
+        let single_matches = match self.context.kind {
+            RegularJoinKind::RightSingle => vec![None; batch.num_rows()],
+            _ => vec![],
+        };
         self.probe = Some(ProbeBatch {
             input: batch,
             cursor: GroupCursor::new(matches),
             last_probe_row_with_on_match: None,
+            single_matches,
         });
         Ok(())
     }
@@ -395,6 +404,23 @@ impl BatchedJoinProcessor {
                 context.kind.join_type(),
                 context.right_side_ordered,
             )?
+        } else if matches!(context.kind, RegularJoinKind::RightSingle) {
+            for (&build_row, &probe_row) in
+                build_indices.values().iter().zip(probe_indices.values())
+            {
+                let matched = &mut probe.single_matches[probe_row as usize];
+                if matched.replace(build_row).is_some() {
+                    return exec_err!("Scalar subquery returned more than one row");
+                }
+            }
+            if !exhausted {
+                let empty = RecordBatch::new_empty(Arc::clone(&context.schema));
+                return Ok(Some(empty));
+            }
+            (
+                UInt64Array::from(std::mem::take(&mut probe.single_matches)),
+                UInt32Array::from_iter_values(0..input.num_rows() as u32),
+            )
         } else {
             (build_indices, probe_indices)
         };
@@ -433,6 +459,7 @@ pub(super) enum RegularJoinKind {
     Left,
     Right,
     Full,
+    RightSingle,
 }
 
 impl RegularJoinKind {
@@ -442,6 +469,7 @@ impl RegularJoinKind {
             JoinType::Left => Some(Self::Left),
             JoinType::Right => Some(Self::Right),
             JoinType::Full => Some(Self::Full),
+            JoinType::RightSingle => Some(Self::RightSingle),
             _ => None,
         }
     }
@@ -452,6 +480,7 @@ impl RegularJoinKind {
             Self::Left => JoinType::Left,
             Self::Right => JoinType::Right,
             Self::Full => JoinType::Full,
+            Self::RightSingle => JoinType::RightSingle,
         }
     }
 
