@@ -7,7 +7,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
 
@@ -1073,7 +1072,7 @@ fn may_reintroduce_nulls(plan: &LogicalPlan) -> bool {
 /// rows the join preserves, so a correlated filter below it can be pulled above
 /// the join without changing the result.
 fn correlated_inputs_are_preserved(join: &Join) -> bool {
-    let (left_preserved, right_preserved) = lr_is_preserved(join.join_type);
+    let (left_preserved, right_preserved) = join.join_type.lr_is_preserved();
     (left_preserved || !holds_outer_reference(&join.left))
         && (right_preserved || !holds_outer_reference(&join.right))
 }
