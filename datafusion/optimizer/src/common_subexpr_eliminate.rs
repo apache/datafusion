@@ -22,7 +22,7 @@ use datafusion_expr::expr::{
     ScalarFunction, WindowFunction, WindowFunctionParams,
 };
 use datafusion_expr::logical_plan::{
-    Aggregate, Filter, LogicalPlan, Projection, Sort, Window,
+    Aggregate, DmlStatement, Filter, LogicalPlan, Projection, Sort, Window, WriteOp,
 };
 use datafusion_expr::{
     BinaryExpr, Case, Expr, ExpressionPlacement, Operator, SortExpr, col,
@@ -564,6 +564,17 @@ impl OptimizerRule for CommonSubexprEliminate {
             LogicalPlan::Filter(filter) => self.try_optimize_filter(filter, config)?,
             LogicalPlan::Window(window) => self.try_optimize_window(window, config)?,
             LogicalPlan::Aggregate(agg) => self.try_optimize_aggregate(agg, config)?,
+            LogicalPlan::Dml(DmlStatement {
+                op: WriteOp::Delete | WriteOp::Update,
+                ..
+            }) => {
+                // `DefaultPhysicalPlanner` extracts `DELETE` filters and `UPDATE`
+                // assignments directly from the input plan against the target
+                // table's schema rather than executing it as a physical plan, so
+                // inserting `__common_expr_*` projections below it would introduce
+                // synthetic column references that the `TableProvider` cannot resolve.
+                plan.map_uncorrelated_subqueries(|c| self.rewrite(c, config))?
+            }
             LogicalPlan::Join(_)
             | LogicalPlan::AsOfJoin(_)
             | LogicalPlan::Repartition(_)
@@ -2189,6 +2200,57 @@ mod test {
         };
         let derived = projection_schema(&projection.input, &projection.expr)?;
         assert_eq!(projection.schema.as_ref(), derived.as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn dml_update_and_delete_skip_cse() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?.build()?;
+        let repeated = col("a") + lit(1);
+        let target = scan.clone();
+        let LogicalPlan::TableScan(ts) = target else {
+            unreachable!();
+        };
+
+        // DELETE with repeated predicate expression
+        let delete_input = LogicalPlanBuilder::from(scan.clone())
+            .filter(
+                repeated
+                    .clone()
+                    .gt(lit(0))
+                    .and(repeated.clone().lt(lit(10))),
+            )?
+            .build()?;
+        let delete_plan = LogicalPlan::Dml(DmlStatement::new(
+            "t".into(),
+            Arc::clone(&ts.source),
+            WriteOp::Delete,
+            Arc::new(delete_input),
+        ));
+        let optimized_delete = CommonSubexprEliminate::new()
+            .rewrite(delete_plan.clone(), &OptimizerContext::new())?;
+        assert!(!optimized_delete.transformed);
+        assert_eq!(optimized_delete.data, delete_plan);
+
+        // UPDATE with repeated assignment expression
+        let update_input = LogicalPlanBuilder::from(scan)
+            .project(vec![col("a"), (repeated.clone() + repeated).alias("b")])?
+            .build()?;
+        let update_plan = LogicalPlan::Dml(DmlStatement::new(
+            "t".into(),
+            Arc::clone(&ts.source),
+            WriteOp::Update,
+            Arc::new(update_input),
+        ));
+        let optimized_update = CommonSubexprEliminate::new()
+            .rewrite(update_plan.clone(), &OptimizerContext::new())?;
+        assert!(!optimized_update.transformed);
+        assert_eq!(optimized_update.data, update_plan);
+
         Ok(())
     }
 }

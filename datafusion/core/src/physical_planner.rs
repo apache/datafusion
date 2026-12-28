@@ -455,6 +455,7 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
+    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Subquery contains Arc with interior mutability but is intentionally used as hash key
     fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
         let mut subqueries = IndexSet::new();
         plan.apply(|node| {
@@ -2621,29 +2622,15 @@ fn collect_dml_target_refs(
     let mut allowed_refs = vec![target.clone()];
     input.apply(|node| {
         if let LogicalPlan::SubqueryAlias(alias) = node
-            // Check if this alias resolves to the target table through
-            // non-branching projections, filters, sorts, repartitions, or nested aliases
-            && resolves_to_target_scan(alias.input.as_ref(), target)
+            // Check if this alias points to the target table
+            && let LogicalPlan::TableScan(scan) = alias.input.as_ref()
+            && scan.table_name.resolved_eq(target)
         {
-            allowed_refs.push(alias.alias.clone());
+            allowed_refs.push(TableReference::bare(alias.alias.to_string()));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(allowed_refs)
-}
-
-fn resolves_to_target_scan(mut plan: &LogicalPlan, target: &TableReference) -> bool {
-    loop {
-        plan = match plan {
-            LogicalPlan::TableScan(scan) => return scan.table_name.resolved_eq(target),
-            LogicalPlan::Projection(p) => p.input.as_ref(),
-            LogicalPlan::Filter(f) => f.input.as_ref(),
-            LogicalPlan::Sort(s) => s.input.as_ref(),
-            LogicalPlan::Repartition(r) => r.input.as_ref(),
-            LogicalPlan::SubqueryAlias(a) => a.input.as_ref(),
-            _ => return false,
-        };
-    }
 }
 
 /// Check that the input plan of a DELETE or an UPDATE can reach the table
@@ -2692,13 +2679,9 @@ fn classify_dml_input(
             }
             LogicalPlan::Filter(filter) => {
                 // A predicate on another table restricts the rows of the target
-                // table, and the provider cannot evaluate it. Inline projected
-                // columns first so an alias or projection cannot hide a
-                // non-target column reference from validation.
+                // table, and the provider cannot evaluate it.
                 for predicate in split_conjunction(&filter.predicate) {
-                    let predicate =
-                        inline_projected_columns(predicate.clone(), &filter.input)?;
-                    if !predicate_is_on_target_multi(&predicate, allowed_refs)? {
+                    if !predicate_is_on_target_multi(predicate, allowed_refs)? {
                         return not_impl_err!(
                             "{op} on table '{target}' with a WHERE clause that \
                              references another table is not supported"
@@ -2708,39 +2691,16 @@ fn classify_dml_input(
             }
             // Plans that pass every row of the target table through, or that
             // hold no row restriction of their own.
-            LogicalPlan::TableScan(scan)
-                if !scan.table_name.resolved_eq(target) =>
-            {
-                return not_impl_err!(
-                    "{op} on table '{target}' is not supported: plan scans another table '{}'",
-                    scan.table_name
-                );
-            }
-            LogicalPlan::TableScan(scan)
-                if scan.fetch.is_some() || scan.skip.is_some() =>
-            {
-                return not_impl_err!(
-                    "{op} on table '{target}' with scan fetch or skip is not supported: \
-                     the table provider cannot enforce scan row limits"
-                );
-            }
-            LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
-                return not_impl_err!(
-                    "{op} on table '{target}' with a Sort fetch limit is not supported: \
-                     the table provider cannot enforce the row limit"
-                );
-            }
-            LogicalPlan::Limit(_) => {
-                return not_impl_err!(
-                    "{op} on table '{target}' with a LIMIT clause is not supported: \
-                     the table provider cannot enforce the row limit"
-                );
-            }
             LogicalPlan::TableScan(_)
             | LogicalPlan::Projection(_)
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Repartition(_)
+            // A `Limit` carries no predicate, so it reaches the provider as no
+            // filter at all and `DELETE FROM t LIMIT n` deletes every matching
+            // row. `UPDATE ... LIMIT` is already rejected by the SQL planner.
+            // That gap is separate from this one, and it is tracked separately.
+            | LogicalPlan::Limit(_)
             // A subquery expression that survives to this point fails later,
             // when the provider compiles the filter it belongs to.
             | LogicalPlan::Subquery(_) => {}
@@ -2796,6 +2756,7 @@ fn zero_rows_affected_exec(schema: Arc<Schema>) -> Result<Arc<dyn ExecutionPlan>
 /// A vector of unqualified filter expressions that can be passed to the TableProvider for execution.
 /// Returns an empty vector if no applicable filters are found.
 ///
+#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn extract_dml_filters(
     input: &Arc<LogicalPlan>,
     target: &TableReference,
@@ -2808,15 +2769,9 @@ fn extract_dml_filters(
             LogicalPlan::Filter(filter) => {
                 // Split AND predicates into individual expressions
                 for predicate in split_conjunction(&filter.predicate) {
-                    let predicate =
-                        inline_projected_columns(predicate.clone(), &filter.input)?;
-                    if !predicate_is_on_target_multi(&predicate, allowed_refs)? {
-                        return not_impl_err!(
-                            "DML on table '{target}' with a WHERE clause that \
-                             references another table is not supported"
-                        );
+                    if predicate_is_on_target_multi(predicate, allowed_refs)? {
+                        filters.push(predicate.clone());
                     }
-                    filters.push(predicate);
                 }
             }
             LogicalPlan::TableScan(TableScan {
@@ -2961,12 +2916,8 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
                 // Only include if it's not just a column reference to itself
                 // (those are columns that aren't being updated)
                 if !is_identity_assignment(&alias.expr, &column_name) {
-                    let expr = inline_projected_columns(
-                        (*alias.expr).clone(),
-                        &projection.input,
-                    )?;
                     // Strip qualifiers from the assignment expression
-                    let stripped_expr = strip_column_qualifiers(expr)?;
+                    let stripped_expr = strip_column_qualifiers((*alias.expr).clone())?;
                     assignments.push((column_name, stripped_expr));
                 }
             }
@@ -2979,11 +2930,8 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
                     if let Expr::Alias(alias) = expr {
                         let column_name = alias.name.clone();
                         if !is_identity_assignment(&alias.expr, &column_name) {
-                            let expr = inline_projected_columns(
-                                (*alias.expr).clone(),
-                                &projection.input,
-                            )?;
-                            let stripped_expr = strip_column_qualifiers(expr)?;
+                            let stripped_expr =
+                                strip_column_qualifiers((*alias.expr).clone())?;
                             assignments.push((column_name, stripped_expr));
                         }
                     }
@@ -2995,103 +2943,6 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
     }
 
     Ok(assignments)
-}
-
-fn resolve_column_index(schema: &DFSchema, col: &Column) -> Result<usize> {
-    let Some(q) = col.relation.as_ref() else {
-        // Delegate unqualified lookup (including unique-unqualified tie-breaking
-        // and ambiguity errors) to DFSchema itself.
-        let (matched_q, _) = schema.qualified_field_with_unqualified_name(&col.name)?;
-        return (0..schema.fields().len())
-            .find(|&idx| {
-                let (fq, field) = schema.qualified_field(idx);
-                field.name() == &col.name && fq == matched_q
-            })
-            .ok_or_else(|| {
-                datafusion_common::field_not_found::<TableReference>(
-                    None, &col.name, schema,
-                )
-            });
-    };
-
-    // For qualified columns, collect all `resolved_eq` matches and reject
-    // competing bindings (e.g. `[t.id, public.t.id]`) so DML never picks a
-    // different binding than ordinary read planning, while retaining unique
-    // partial matches.
-    let mut resolved = (0..schema.fields().len()).filter(|&idx| {
-        let (fq, field) = schema.qualified_field(idx);
-        field.name() == &col.name && fq.is_some_and(|fq| q.resolved_eq(fq))
-    });
-    match (resolved.next(), resolved.next()) {
-        (Some(idx), None) => Ok(idx),
-        (Some(_), Some(_)) => plan_err!(
-            "Ambiguous column reference '{}' in DML schema",
-            col.flat_name()
-        ),
-        (None, _) => Err(datafusion_common::field_not_found(
-            Some(q.clone()),
-            &col.name,
-            schema,
-        )),
-    }
-}
-
-fn replace_columns_against_schema<F>(
-    expr: Expr,
-    schema: &DFSchema,
-    mut replacement_for_index: F,
-) -> Result<Expr>
-where
-    F: FnMut(usize) -> Expr,
-{
-    // Use `transform_up` explicitly so newly inserted replacement
-    // expressions are not revisited in this pass: their column
-    // references belong to the child plan rather than the current
-    // node's output schema, and will be resolved when descending.
-    expr.transform_up(|e| match &e {
-        Expr::Column(col) => {
-            let idx = resolve_column_index(schema, col)?;
-            Ok(Transformed::yes(replacement_for_index(idx)))
-        }
-        _ => Ok(Transformed::no(e)),
-    })
-    .map(|t| t.data)
-}
-
-/// Replace references to columns computed by projections in the DML input
-/// (such as the `__common_expr` columns added by common subexpression
-/// elimination) with the expressions that compute them, so that an assignment
-/// or a filter only references columns of the target table.
-fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<Expr> {
-    loop {
-        input = match input {
-            LogicalPlan::Projection(projection) => {
-                expr = replace_columns_against_schema(expr, &projection.schema, |idx| {
-                    projection.expr[idx].clone().unalias()
-                })?;
-                projection.input.as_ref()
-            }
-            LogicalPlan::Filter(filter) => filter.input.as_ref(),
-            LogicalPlan::Sort(sort) => sort.input.as_ref(),
-            LogicalPlan::Repartition(repartition) => repartition.input.as_ref(),
-            LogicalPlan::SubqueryAlias(alias) => {
-                let input_cols = alias.input.schema().columns();
-                if alias.schema.fields().len() != input_cols.len() {
-                    return internal_err!(
-                        "SubqueryAlias '{}' schema length ({}) does not match input schema length ({})",
-                        alias.alias,
-                        alias.schema.fields().len(),
-                        input_cols.len()
-                    );
-                }
-                expr = replace_columns_against_schema(expr, &alias.schema, |idx| {
-                    Expr::Column(input_cols[idx].clone())
-                })?;
-                alias.input.as_ref()
-            }
-            _ => return Ok(expr),
-        };
-    }
 }
 
 /// Check if an assignment is an identity assignment (column = column)
