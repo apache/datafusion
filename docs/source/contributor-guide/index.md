@@ -170,12 +170,15 @@ benchmarks:
 - [System level SQL Benchmarks](https://github.com/apache/datafusion/tree/main/benchmarks)
 - Microbenchmarks such as those in [functions/benches](https://github.com/apache/datafusion/tree/main/datafusion/functions/benches)
 
+For guidance on profiling benchmark runs, see the [Profiling Cookbook].
+
 If there is no suitable existing benchmark, you can create a new one. It helps
 to isolate the effects of your change by creating a separate PR with the
 benchmark, and then a PR with the code change that improves the benchmark.
 
 [system level sql benchmarks]: https://github.com/apache/datafusion/tree/main/benchmarks
 [functions/benches]: https://github.com/apache/datafusion/tree/main/datafusion/functions/benches
+[profiling cookbook]: ../library-user-guide/profiling.md
 
 ## "Major" and "Minor" PRs
 

@@ -27,15 +27,19 @@ benchmarks that compare performance with other engines. For example:
 
 The easiest way to run benchmarks is the [bench.sh](bench.sh) script. It
 creates or downloads the data, runs the benchmarks and compares results
-between branches.
+between branches.  For guidance on profiling benchmark runs, see the
+[profiling cookbook].
 
 Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
 `bench.sh` runs with the `benchmark_runner` binary. See
 [sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
-and how to write a suite.
+and how to write a suite. 
 
 `cancellation` is a Criterion benchmark. `ITERATIONS`, `MAX_TIME`,
 `BENCH_SUBGROUP` and the lockstep variables have no effect on it.
+
+[profiling cookbook]: ../docs/source/library-user-guide/profiling.md
+
 
 ## `bench.sh`
 

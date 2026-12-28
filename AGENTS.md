@@ -87,6 +87,16 @@ For modified code identify local benchmarks(if any) and run them against `main`,
 and poorly predicted input, plus one case the change does not touch. See [Benchmarks](benchmarks/README.md)
 and [Review the Performance](docs/source/contributor-guide/pr_review.md#review-the-performance).
 
+## Investigating Performance
+
+Treat bottlenecks inferred from code inspection as hypotheses until you verify
+them with a profile. Use [`samply`](docs/source/library-user-guide/profiling.md)
+to identify where a workload spends CPU time before proposing a
+[performance improvement](docs/source/contributor-guide/index.md#performance-improvements).
+
+Help the user verify your findings. Share the exact commands to reproduce the
+profiles and point out which threads and call paths to inspect in the flame graph.
+
 ## Code Guidelines
 
 - A PR merges as one squashed commit titled with the PR title, so it should do only what that title says. Put unrelated renames, reformatting, refactors, and drive-by fixes in a
