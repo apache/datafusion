@@ -1072,6 +1072,21 @@ WHERE f.value = 10;
 ----
 A 10
 
+# The same query without the dynamic filter gives the same rows.
+statement ok
+set datafusion.optimizer.enable_join_dynamic_filter_pushdown = false;
+
+query TI
+SELECT f.f_dkey, f.value
+FROM pruning_fact f
+INNER JOIN pruning_dim d ON f.f_dkey = d.d_dkey
+WHERE f.value = 10;
+----
+A 10
+
+statement ok
+reset datafusion.optimizer.enable_join_dynamic_filter_pushdown;
+
 statement ok
 reset datafusion.explain.analyze_categories;
 
