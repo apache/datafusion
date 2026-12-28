@@ -543,6 +543,28 @@ async fn roundtrip_compressed_json_array_scan_executes() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "avro"))]
+#[test]
+fn avro_scan_decode_returns_error() {
+    let proto = protobuf::PhysicalPlanNode {
+        physical_plan_type: Some(
+            protobuf::physical_plan_node::PhysicalPlanType::AvroScan(
+                Default::default(),
+            ),
+        ),
+    };
+    let err = proto
+        .try_into_physical_plan(
+            &TaskContext::default(),
+            &DefaultPhysicalExtensionCodec {},
+        )
+        .unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Unable to process an Avro PhysicalPlan when the `avro` feature is not enabled"
+    );
+}
+
 #[cfg(feature = "avro")]
 #[test]
 fn roundtrip_avro_scan() -> Result<()> {
