@@ -255,6 +255,38 @@ impl AggregateUDFImpl for VariancePopulation {
     // deduplicates the input when `is_distinct` is set.
 }
 
+/// Tracks loss of precision in one input of a sliding statistic.
+/// A mean is stored relative to `origin` but exported in the original units.
+#[derive(Debug, Default)]
+pub(crate) struct SlidingMoment {
+    pub(crate) origin: f64,
+    peak_m2: f64,
+}
+
+impl SlidingMoment {
+    pub(crate) fn before_retract(&mut self, count: u64, mean: &mut f64, m2: f64) {
+        // Removing values can only decrease M2. Track the peak across
+        // batches to catch several successive drops as well as a single one.
+        self.peak_m2 = self.peak_m2.max(m2);
+
+        // If the standard deviation is tiny relative to the mean, rounding
+        // each change to the absolute mean can accumulate significant error.
+        if self.origin == 0.0
+            && mean.is_finite()
+            && m2 < *mean * *mean * f64::EPSILON * count as f64
+        {
+            self.origin = *mean;
+            *mean = 0.0;
+        }
+    }
+
+    pub(crate) fn needs_recompute(&self, m2: f64) -> bool {
+        // Even a positive residual may be mostly rounding error. Rebuild
+        // after cancelling roughly half the significand.
+        self.peak_m2 > 0.0 && m2 <= self.peak_m2 * f64::EPSILON.sqrt()
+    }
+}
+
 /// An accumulator to compute variance
 /// The algorithm used is an online implementation and numerically stable. It is based on this paper:
 /// Welford, B. P. (1962). "Note on a method for calculating corrected sums of squares and products".
@@ -266,6 +298,7 @@ impl AggregateUDFImpl for VariancePopulation {
 
 #[derive(Debug)]
 pub struct VarianceAccumulator {
+    sliding: SlidingMoment,
     m2: f64,
     mean: f64,
     count: u64,
@@ -276,6 +309,7 @@ impl VarianceAccumulator {
     /// Creates a new `VarianceAccumulator`
     pub fn try_new(s_type: StatsType) -> Result<Self> {
         Ok(Self {
+            sliding: SlidingMoment::default(),
             m2: 0_f64,
             mean: 0_f64,
             count: 0_u64,
@@ -288,7 +322,7 @@ impl VarianceAccumulator {
     }
 
     pub fn get_mean(&self) -> f64 {
-        self.mean
+        self.sliding.origin + self.mean
     }
 
     pub fn get_m2(&self) -> f64 {
@@ -348,7 +382,7 @@ impl Accumulator for VarianceAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![
             ScalarValue::from(self.count),
-            ScalarValue::from(self.mean),
+            ScalarValue::from(self.get_mean()),
             ScalarValue::from(self.m2),
         ])
     }
@@ -357,7 +391,7 @@ impl Accumulator for VarianceAccumulator {
         let arr = as_float64_array(&values[0])?;
         for value in arr.iter().flatten() {
             (self.count, self.mean, self.m2) =
-                update(self.count, self.mean, self.m2, value)
+                update(self.count, self.mean, self.m2, value - self.sliding.origin)
         }
 
         Ok(())
@@ -365,12 +399,20 @@ impl Accumulator for VarianceAccumulator {
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let arr = as_float64_array(&values[0])?;
+        self.sliding
+            .before_retract(self.count, &mut self.mean, self.m2);
         for value in arr.iter().flatten() {
             (self.count, self.mean, self.m2) =
-                retract(self.count, self.mean, self.m2, value)
+                retract(self.count, self.mean, self.m2, value - self.sliding.origin);
         }
-
+        if self.count == 0 {
+            self.sliding = SlidingMoment::default();
+        }
         Ok(())
+    }
+
+    fn needs_recompute(&self) -> bool {
+        self.sliding.needs_recompute(self.m2)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -388,7 +430,7 @@ impl Accumulator for VarianceAccumulator {
                 self.mean,
                 self.m2,
                 c,
-                means.value(i),
+                means.value(i) - self.sliding.origin,
                 m2s.value(i),
             )
         }
@@ -799,6 +841,33 @@ mod tests {
         // in f64).
         assert_eq!(dense_acc.evaluate()?, ScalarValue::Float64(Some(0.5)));
         assert_eq!(dense_acc.evaluate()?, sparse_acc.evaluate()?);
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_state_uses_absolute_mean() -> Result<()> {
+        let base = 2_f64.powi(34);
+        let values: ArrayRef =
+            Arc::new(Float64Array::from(vec![base, base + 2.0, base + 4.0]));
+        let mut acc = VarianceAccumulator::try_new(StatsType::Population)?;
+        acc.update_batch(std::slice::from_ref(&values))?;
+        acc.retract_batch(&[values.slice(0, 1)])?;
+        assert_eq!(acc.state()?[1], ScalarValue::from(base + 3.0));
+
+        // Merge another copy of the remaining pair into the sliding state.
+        let states = acc
+            .state()?
+            .iter()
+            .map(|s| s.to_array())
+            .collect::<Result<Vec<_>>>()?;
+        acc.merge_batch(&states)?;
+        assert_eq!(acc.get_mean(), base + 3.0);
+        assert_eq!(acc.evaluate()?, ScalarValue::from(1.0));
+
+        acc.retract_batch(&[values.slice(1, 2)])?;
+        acc.retract_batch(&[values.slice(1, 2)])?;
+        assert_eq!(acc.get_mean(), 0.0);
+        assert!(!acc.needs_recompute());
         Ok(())
     }
 

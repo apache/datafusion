@@ -4,6 +4,7 @@
 
 //! [`CovarianceSample`]: covariance sample aggregations.
 
+use crate::variance::SlidingMoment;
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_float64_array, as_uint64_array};
@@ -231,6 +232,12 @@ impl AggregateUDFImpl for CovariancePopulation {
 
 #[derive(Debug)]
 pub struct CovarianceAccumulator {
+    // Covariance may legitimately cross zero without any loss of spread.
+    // Monitor the two marginal sums of squares instead of the signed product.
+    sliding1: SlidingMoment,
+    sliding2: SlidingMoment,
+    // Partial covariance states do not include the marginal moments.
+    m2: Option<(f64, f64)>,
     algo_const: f64,
     mean1: f64,
     mean2: f64,
@@ -242,6 +249,9 @@ impl CovarianceAccumulator {
     /// Creates a new `CovarianceAccumulator`
     pub fn try_new(s_type: StatsType) -> Result<Self> {
         Ok(Self {
+            sliding1: SlidingMoment::default(),
+            sliding2: SlidingMoment::default(),
+            m2: Some((0.0, 0.0)),
             algo_const: 0_f64,
             mean1: 0_f64,
             mean2: 0_f64,
@@ -255,11 +265,11 @@ impl CovarianceAccumulator {
     }
 
     pub fn get_mean1(&self) -> f64 {
-        self.mean1
+        self.sliding1.origin + self.mean1
     }
 
     pub fn get_mean2(&self) -> f64 {
-        self.mean2
+        self.sliding2.origin + self.mean2
     }
 
     pub fn get_algo_const(&self) -> f64 {
@@ -271,8 +281,8 @@ impl Accumulator for CovarianceAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![
             ScalarValue::from(self.count),
-            ScalarValue::from(self.mean1),
-            ScalarValue::from(self.mean2),
+            ScalarValue::from(self.get_mean1()),
+            ScalarValue::from(self.get_mean2()),
             ScalarValue::from(self.algo_const),
         ])
     }
@@ -286,6 +296,8 @@ impl Accumulator for CovarianceAccumulator {
                 continue;
             };
 
+            let value1 = value1 - self.sliding1.origin;
+            let value2 = value2 - self.sliding2.origin;
             let new_count = self.count + 1;
             let delta1 = value1 - self.mean1;
             let new_mean1 = delta1 / new_count as f64 + self.mean1;
@@ -293,6 +305,10 @@ impl Accumulator for CovarianceAccumulator {
             let new_mean2 = delta2 / new_count as f64 + self.mean2;
             let new_c = delta1 * (value2 - new_mean2) + self.algo_const;
 
+            if let Some((m2x, m2y)) = &mut self.m2 {
+                *m2x += delta1 * (value1 - new_mean1);
+                *m2y += delta2 * (value2 - new_mean2);
+            }
             self.count += 1;
             self.mean1 = new_mean1;
             self.mean2 = new_mean2;
@@ -306,19 +322,24 @@ impl Accumulator for CovarianceAccumulator {
         let values1 = as_float64_array(&values[0])?;
         let values2 = as_float64_array(&values[1])?;
 
+        if let Some((m2x, m2y)) = self.m2 {
+            self.sliding1
+                .before_retract(self.count, &mut self.mean1, m2x);
+            self.sliding2
+                .before_retract(self.count, &mut self.mean2, m2y);
+        }
         for (value1, value2) in values1.iter().zip(values2) {
             let (Some(value1), Some(value2)) = (value1, value2) else {
                 continue;
             };
 
             if self.count <= 1 {
-                self.count = 0;
-                self.mean1 = 0.0;
-                self.mean2 = 0.0;
-                self.algo_const = 0.0;
+                *self = Self::try_new(self.stats_type)?;
                 continue;
             }
 
+            let value1 = value1 - self.sliding1.origin;
+            let value2 = value2 - self.sliding2.origin;
             let new_count = self.count - 1;
             let delta1 = self.mean1 - value1;
             let new_mean1 = delta1 / new_count as f64 + self.mean1;
@@ -326,6 +347,10 @@ impl Accumulator for CovarianceAccumulator {
             let new_mean2 = delta2 / new_count as f64 + self.mean2;
             let new_c = self.algo_const - delta1 * (new_mean2 - value2);
 
+            if let Some((m2x, m2y)) = &mut self.m2 {
+                *m2x -= delta1 * (new_mean1 - value1);
+                *m2y -= delta2 * (new_mean2 - value2);
+            }
             self.count -= 1;
             self.mean1 = new_mean1;
             self.mean2 = new_mean2;
@@ -333,6 +358,16 @@ impl Accumulator for CovarianceAccumulator {
         }
 
         Ok(())
+    }
+
+    fn needs_recompute(&self) -> bool {
+        match self.m2 {
+            Some((x, y)) => {
+                self.sliding1.needs_recompute(x) || self.sliding2.needs_recompute(y)
+            }
+            // Rebuild on retraction if a merge discarded the marginal moments.
+            None => true,
+        }
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -346,13 +381,14 @@ impl Accumulator for CovarianceAccumulator {
             if c == 0_u64 {
                 continue;
             }
+            self.m2 = None;
             let new_count = self.count + c;
             let new_mean1 = self.mean1 * self.count as f64 / new_count as f64
-                + means1.value(i) * c as f64 / new_count as f64;
+                + (means1.value(i) - self.sliding1.origin) * c as f64 / new_count as f64;
             let new_mean2 = self.mean2 * self.count as f64 / new_count as f64
-                + means2.value(i) * c as f64 / new_count as f64;
-            let delta1 = self.mean1 - means1.value(i);
-            let delta2 = self.mean2 - means2.value(i);
+                + (means2.value(i) - self.sliding2.origin) * c as f64 / new_count as f64;
+            let delta1 = self.mean1 - (means1.value(i) - self.sliding1.origin);
+            let delta2 = self.mean2 - (means2.value(i) - self.sliding2.origin);
             let new_c = self.algo_const
                 + cs.value(i)
                 + delta1 * delta2 * self.count as f64 * c as f64 / new_count as f64;
@@ -390,5 +426,53 @@ impl Accumulator for CovarianceAccumulator {
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Float64Array;
+
+    #[test]
+    fn sliding_covariance_preserves_absolute_means_across_merge() -> Result<()> {
+        let base = 2_f64.powi(34);
+        let x: ArrayRef =
+            Arc::new(Float64Array::from(vec![base, base + 2.0, base + 4.0]));
+        let y: ArrayRef =
+            Arc::new(Float64Array::from(vec![base, base - 2.0, base - 4.0]));
+        let mut acc = CovarianceAccumulator::try_new(StatsType::Population)?;
+        acc.update_batch(&[Arc::clone(&x), Arc::clone(&y)])?;
+        acc.retract_batch(&[x.slice(0, 1), y.slice(0, 1)])?;
+
+        let state = acc.state()?;
+        assert_eq!(state[1], ScalarValue::from(base + 3.0));
+        assert_eq!(state[2], ScalarValue::from(base - 3.0));
+        let arrays = state
+            .iter()
+            .map(|v| v.to_array())
+            .collect::<Result<Vec<_>>>()?;
+        acc.merge_batch(&arrays)?;
+        assert_eq!(acc.evaluate()?, ScalarValue::from(-1.0));
+
+        // The four-field partial state lacks the marginal sums of squares.
+        acc.retract_batch(&[x.slice(1, 2), y.slice(1, 2)])?;
+        assert!(acc.needs_recompute());
+        acc.retract_batch(&[x.slice(1, 2), y.slice(1, 2)])?;
+        assert!(!acc.needs_recompute());
+        assert_eq!(acc.evaluate()?, ScalarValue::Float64(None));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_covariance_with_nonconstant_inputs_does_not_force_rebuild() -> Result<()> {
+        let x: ArrayRef = Arc::new(Float64Array::from(vec![2.0, -1.0, 0.0, 1.0]));
+        let y: ArrayRef = Arc::new(Float64Array::from(vec![2.0, 1.0, -2.0, 1.0]));
+        let mut acc = CovarianceAccumulator::try_new(StatsType::Population)?;
+        acc.update_batch(&[Arc::clone(&x), Arc::clone(&y)])?;
+        acc.retract_batch(&[x.slice(0, 1), y.slice(0, 1)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::from(0.0));
+        assert!(!acc.needs_recompute());
+        Ok(())
     }
 }
