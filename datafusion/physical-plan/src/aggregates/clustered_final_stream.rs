@@ -178,7 +178,7 @@ impl ClusteredFinalAggregateStream {
             None
         };
 
-        let account = context.memory_account().clone();
+        let account = agg.memory_account.clone();
         let table = ClusteredAggregateTable::<FinalMarker>::new_with_group_clustering(
             agg,
             &input_schema,

@@ -368,6 +368,7 @@ impl AggregateExec {
             }
         }
         new.metrics = ExecutionPlanMetricsSet::new();
+        new.memory_account = Default::default();
         new
     }
 
@@ -567,6 +568,7 @@ impl AggregateExec {
             cache.emission_type = EmissionType::Final;
         }
         self.metrics = ExecutionPlanMetricsSet::new();
+        self.memory_account = Default::default();
         Some(Transformed::yes(self))
     }
 

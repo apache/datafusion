@@ -6,12 +6,11 @@ use crate::{
     config::SessionConfig, memory_pool::MemoryPool, registry::FunctionRegistry,
     runtime_env::RuntimeEnv,
 };
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{Result, internal_datafusion_err, plan_datafusion_err};
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashSet;
+use std::{collections::HashMap, sync::Arc};
 
 /// Task Execution Context
 ///
@@ -54,7 +53,6 @@ pub struct TaskContext {
     window_functions: HashMap<String, Arc<WindowUDF>>,
     /// Runtime environment associated with this task context
     runtime: Arc<RuntimeEnv>,
-    memory_account: OnceLock<MemoryAccount>,
 }
 
 impl Default for TaskContext {
@@ -71,7 +69,6 @@ impl Default for TaskContext {
             aggregate_functions: HashMap::new(),
             window_functions: HashMap::new(),
             runtime,
-            memory_account: OnceLock::new(),
         }
     }
 }
@@ -102,7 +99,6 @@ impl TaskContext {
             aggregate_functions,
             window_functions,
             runtime,
-            memory_account: OnceLock::new(),
         }
     }
 
@@ -124,18 +120,6 @@ impl TaskContext {
     /// Return the [`MemoryPool`] associated with this [TaskContext]
     pub fn memory_pool(&self) -> &Arc<dyn MemoryPool> {
         &self.runtime.memory_pool
-    }
-
-    /// Return the memory account associated with this task context.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn memory_account(&self) -> &MemoryAccount {
-        self.memory_account.get_or_init(MemoryAccount::default)
     }
 
     /// Return the [RuntimeEnv] associated with this [TaskContext]

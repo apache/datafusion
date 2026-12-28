@@ -111,7 +111,7 @@ impl PartialReduceHashAggregateStream {
         let early_emit_count =
             MetricBuilder::new(&agg.metrics).counter("early_emit_count", partition);
 
-        let account = context.memory_account().clone();
+        let account = agg.memory_account.clone();
         let hash_table = AggregateHashTable::<PartialReduceMarker>::new(
             agg,
             partition,

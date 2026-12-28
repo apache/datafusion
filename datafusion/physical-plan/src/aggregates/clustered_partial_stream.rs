@@ -152,7 +152,7 @@ impl ClusteredPartialAggregateStream {
             .with_type(metrics::MetricType::Summary)
             .ratio_metrics("reduction_factor", partition);
 
-        let account = context.memory_account().clone();
+        let account = agg.memory_account.clone();
         let table = ClusteredAggregateTable::<PartialMarker>::new(
             agg,
             partition,

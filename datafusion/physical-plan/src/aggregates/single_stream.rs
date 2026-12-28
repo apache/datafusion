@@ -167,7 +167,7 @@ impl SingleHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        let account = context.memory_account().clone();
+        let account = agg.memory_account.clone();
         let hash_table = AggregateHashTable::<SingleMarker>::new(
             agg,
             partition,

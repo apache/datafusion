@@ -208,7 +208,7 @@ impl PartialHashAggregateStream {
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
         let input = agg.input.execute(partition, Arc::clone(context))?;
-        let account = context.memory_account().clone();
+        let account = agg.memory_account.clone();
         let schema = Arc::clone(&agg.schema);
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
@@ -557,7 +557,7 @@ impl FinalHashAggregateStream {
         partition: usize,
         input: SendableRecordBatchStream,
     ) -> Result<Self> {
-        let account = context.memory_account().clone();
+        let account = agg.memory_account.clone();
         let schema = Arc::clone(&agg.schema);
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
