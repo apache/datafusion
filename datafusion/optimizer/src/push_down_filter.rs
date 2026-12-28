@@ -68,7 +68,9 @@ use datafusion_expr_common::projection_inlining::exceeds_projection_inlining_blo
 
 use crate::extract_leaf_expressions::is_pure_extraction_projection;
 use crate::optimizer::ApplyOrder;
-use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
+use crate::simplify_expressions::{
+    ExprSimplifier, SimplifyContext, reorder_predicates, simplify_predicates,
+};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
     is_column_from_schema, is_restrict_null_predicate, schema_columns,
@@ -1736,15 +1738,102 @@ fn collapse_or_equalities(expr: Expr) -> Expr {
         .expect("a disjunction has at least one branch")
 }
 
-/// Whether `predicate` is already applied directly below, so a later optimizer
-/// pass does not push the same weakened predicate again.
+/// Whether `predicate`, written over the output of `input`, is already applied
+/// somewhere below `input`: in a `Filter`, a `TableScan` filter or a join filter.
+///
+/// After a weaker filter is pushed, other rules rewrite it or move it further
+/// down: common subexpression elimination extracts parts of it, the simplifier
+/// unwraps casts, and it can go through an alias or into a join. A later pass
+/// must still find it, so both sides are compared after simplifying and after
+/// resolving every column to the expression below that produces it.
 fn is_applied_below(input: &LogicalPlan, predicate: &Expr) -> bool {
-    match input {
-        LogicalPlan::Filter(filter) => {
-            split_conjunction(&filter.predicate).contains(&predicate)
-        }
-        LogicalPlan::TableScan(scan) => scan.filters.contains(predicate),
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(input.schema()))
+            .build(),
+    );
+    let Ok(simplified) = simplifier.simplify(predicate.clone()) else {
+        return false;
+    };
+    contains_predicate(input, &resolve_columns(simplified, input))
+}
+
+/// Whether `plan` or a node below it applies `target`, a predicate whose
+/// columns are resolved with [`resolve_columns`].
+fn contains_predicate(plan: &LogicalPlan, target: &Expr) -> bool {
+    let applied_here = match plan {
+        LogicalPlan::Filter(filter) => split_conjunction(&filter.predicate)
+            .into_iter()
+            .any(|p| resolve_columns(p.clone(), &filter.input) == *target),
+        LogicalPlan::TableScan(scan) => scan.filters.contains(target),
+        LogicalPlan::Join(join) => join.filter.as_ref().is_some_and(|filter| {
+            split_conjunction(filter)
+                .into_iter()
+                .any(|p| resolve_columns(p.clone(), plan) == *target)
+        }),
         _ => false,
+    };
+    applied_here
+        || plan
+            .inputs()
+            .into_iter()
+            .any(|input| contains_predicate(input, target))
+}
+
+/// Replaces each column of `expr`, written over the output of `plan`, with the
+/// expression that produces it, looking through projections, aliases, joins
+/// and nodes that pass their input columns through.
+fn resolve_columns(expr: Expr, plan: &LogicalPlan) -> Expr {
+    expr.transform_up(|e| match e {
+        Expr::Column(column) => Ok(Transformed::yes(resolve_column(&column, plan))),
+        other => Ok(Transformed::no(other)),
+    })
+    .data()
+    .expect("closure never fails")
+}
+
+fn resolve_column(column: &Column, plan: &LogicalPlan) -> Expr {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            match projection.schema.index_of_column(column) {
+                Ok(i) => resolve_columns(
+                    unalias(&projection.expr[i]).clone(),
+                    &projection.input,
+                ),
+                Err(_) => Expr::Column(column.clone()),
+            }
+        }
+        LogicalPlan::SubqueryAlias(alias) => match alias.schema.index_of_column(column) {
+            Ok(i) => {
+                let (qualifier, field) = alias.input.schema().qualified_field(i);
+                resolve_column(
+                    &Column::new(qualifier.cloned(), field.name()),
+                    &alias.input,
+                )
+            }
+            Err(_) => Expr::Column(column.clone()),
+        },
+        LogicalPlan::Join(join) => {
+            if join.left.schema().has_column(column) {
+                resolve_column(column, &join.left)
+            } else if join.right.schema().has_column(column) {
+                resolve_column(column, &join.right)
+            } else {
+                Expr::Column(column.clone())
+            }
+        }
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Repartition(_) => resolve_column(column, plan.inputs()[0]),
+        // Rules can drop the qualifier of a column (for example when they
+        // unwrap a cast), so compare qualified columns.
+        _ => match plan.schema().qualified_field_from_column(column) {
+            Ok((qualifier, field)) => {
+                Expr::Column(Column::new(qualifier.cloned(), field.name()))
+            }
+            Err(_) => Expr::Column(column.clone()),
+        },
     }
 }
 
@@ -6051,6 +6140,123 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn unsupported_scan(name: &str) -> Result<LogicalPlanBuilder> {
+        table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .alias(name)
+    }
+
+    /// `(u = u0 AND v = v0) OR (u = u1 AND v = v1) OR ...`
+    fn uv_branches(values: impl Iterator<Item = (Expr, Expr)>) -> Expr {
+        balanced_or(
+            values
+                .map(|(u, v)| col("u").eq(u).and(col("v").eq(v)))
+                .collect(),
+        )
+    }
+
+    /// Later passes of `PushDownFilter` alone must find the weaker filter below
+    /// and not push it again.
+    fn assert_push_down_filter_alone_reaches_fixed_point(
+        plan: LogicalPlan,
+    ) -> Result<()> {
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let config = OptimizerContext::new().with_max_passes(5);
+        let mut previous = plan.display_indent().to_string();
+        let mut changed_in_last_pass = false;
+        let mut calls = 0;
+        optimizer.optimize(plan, &config, |plan, _| {
+            calls += 1;
+            let current = plan.display_indent().to_string();
+            changed_in_last_pass = calls == 5 && current != previous;
+            previous = current;
+        })?;
+        assert!(
+            !changed_in_last_pass,
+            "PushDownFilter changes the plan on every pass"
+        );
+        Ok(())
+    }
+
+    fn assert_reaches_fixed_point(plan: LogicalPlan) -> Result<()> {
+        let passes = rules_that_changed_plan_per_pass(plan)?;
+        assert!(
+            passes.last().is_some_and(|p| p.is_empty()),
+            "expected a fixed point, passes: {passes:?}"
+        );
+        Ok(())
+    }
+
+    /// Common subexpression elimination extracts `a * 2 + a * 3` from the
+    /// weaker filter. The full optimizer does not reach a fixed point here even
+    /// without a weaker filter (common subexpression elimination and
+    /// `PushDownFilter` undo each other), so only `PushDownFilter` is checked.
+    #[test]
+    fn weakened_filter_with_shared_subexpression_is_not_pushed_again() -> Result<()> {
+        let shared = || col("t.a") * lit(2) + col("t.a") * lit(3);
+        let plan = unsupported_scan("t")?
+            .project(vec![
+                (shared() + lit(1)).alias("u"),
+                (shared() + lit(2)).alias("v"),
+            ])?
+            .filter(uv_branches((0..30).map(|i| (lit(i), lit(i + 1)))))?
+            .build()?;
+        assert_push_down_filter_alone_reaches_fixed_point(plan)
+    }
+
+    /// The weaker filter goes through the alias into a filter below it.
+    #[test]
+    fn weakened_filter_below_subquery_alias_reaches_fixed_point() -> Result<()> {
+        let plan = unsupported_scan("t")?
+            .alias("s")?
+            .project(vec![
+                (col("s.a") + lit(1)).alias("u"),
+                (col("s.b") + lit(1)).alias("v"),
+            ])?
+            .filter(uv_branches((0..60).map(|i| (lit(i), lit(i + 1)))))?
+            .build()?;
+        assert_push_down_filter_alone_reaches_fixed_point(plan.clone())?;
+        assert_reaches_fixed_point(plan)
+    }
+
+    /// The weaker filter becomes part of the join. The full optimizer does not
+    /// reach a fixed point here even without a weaker filter
+    /// (`eliminate_cross_join` and `PushDownFilter` undo each other), so only
+    /// `PushDownFilter` is checked.
+    #[test]
+    fn weakened_filter_in_join_is_not_pushed_again() -> Result<()> {
+        let plan = unsupported_scan("t1")?
+            .join_on(
+                unsupported_scan("t2")?.build()?,
+                JoinType::Inner,
+                vec![col("t1.b").eq(col("t2.b"))],
+            )?
+            .project(vec![
+                (col("t1.a") + col("t2.a")).alias("u"),
+                (col("t1.b") + col("t2.a")).alias("v"),
+            ])?
+            .filter(uv_branches((0..60).map(|i| (lit(i), lit(i + 1)))))?
+            .build()?;
+        assert_push_down_filter_alone_reaches_fixed_point(plan)
+    }
+
+    /// `SimplifyExpressions` unwraps `CAST(a AS Int64) IN (..)` into `a IN (..)`.
+    #[test]
+    fn weakened_filter_with_unwrapped_cast_reaches_fixed_point() -> Result<()> {
+        let plan = unsupported_scan("t")?
+            .project(vec![
+                datafusion_expr::cast(col("t.a"), DataType::Int64).alias("u"),
+                datafusion_expr::cast(col("t.b"), DataType::Int64).alias("v"),
+            ])?
+            .filter(uv_branches((0..120i64).map(|i| (lit(i), lit(i + 1)))))?
+            .build()?;
+        assert_push_down_filter_alone_reaches_fixed_point(plan.clone())?;
+        assert_reaches_fixed_point(plan)
     }
 
     #[test]
