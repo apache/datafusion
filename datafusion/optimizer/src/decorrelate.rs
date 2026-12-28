@@ -77,8 +77,8 @@ pub struct PullUpCorrelatedExpr {
     /// matched, and a scalar subquery must yield NULL for a rejected group.
     /// `build_join` uses them to reject such queries up front.
     pub having_like_join_filters: Vec<Expr>,
-    /// whether we have converted a scalar aggregation into a group aggregation. When unnesting
-    /// lateral joins, we need to produce a left outer join in such cases.
+    /// Whether the pull up processed an ungrouped aggregate. This includes an
+    /// uncorrelated aggregate visited after a correlated filter in another input.
     ///
     /// An `Aggregate` above stops the pull up when this is set. `f_up` visits
     /// the aggregate that sets it before any node above.
@@ -86,7 +86,7 @@ pub struct PullUpCorrelatedExpr {
     /// Whether the pull up added a correlated column to the `GROUP BY` of an
     /// aggregate that had none. Unlike [`Self::pulled_up_scalar_agg`], an
     /// uncorrelated aggregate visited after a correlated filter leaves it unset.
-    regrouped_scalar_agg: bool,
+    pub(super) regrouped_scalar_agg: bool,
     /// Every correlated conjunct that a `Filter` of the subquery applies,
     /// before `remove_duplicated_filter` drops the ones that the `IN`
     /// predicate already covers. The outer references are kept, so that a
