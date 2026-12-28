@@ -16,12 +16,6 @@ use datafusion_common::utils::{compact_view_buffers, has_view_types};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err};
 use datafusion_expr::{EmitTo, GroupSelection};
 
-fn checked_selected_value_length(current: usize, additional: usize) -> Result<usize> {
-    current
-        .checked_add(additional)
-        .ok_or_else(|| exec_datafusion_err!("First/last selected value length overflow"))
-}
-
 fn validate_selected_value_offset<O: OffsetSizeTrait>(total_len: usize) -> Result<()> {
     if total_len > O::MAX_OFFSET {
         let offset_type = if O::IS_LARGE { "i64" } else { "i32" };
@@ -323,12 +317,10 @@ impl ValueState for BytesValueState {
 
     fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
         selection.validate_num_groups(self.vals.len())?;
-        let total_len = selection.iter().try_fold(0, |total, i| {
-            checked_selected_value_length(
-                total,
-                self.vals[i].as_ref().map_or(0, Vec::len),
-            )
-        })?;
+        let total_len = selection
+            .iter()
+            .map(|i| self.vals[i].as_ref().map_or(0, Vec::len))
+            .fold(0, usize::saturating_add);
         self.build_array(
             selection.iter().map(|i| self.vals[i].as_deref()),
             selection.len(),
@@ -473,11 +465,30 @@ mod tests {
 
     #[test]
     fn selected_value_length_checks_offset_capacity() {
-        assert!(checked_selected_value_length(usize::MAX, 1).is_err());
         let max = i32::MAX as usize;
         assert!(validate_selected_value_offset::<i32>(max).is_ok());
         assert!(validate_selected_value_offset::<i32>(max + 1).is_err());
         assert!(validate_selected_value_offset::<i64>(max + 1).is_ok());
+    }
+
+    #[test]
+    fn repeated_bytes_over_the_offset_limit_error() -> Result<()> {
+        // 1 MiB repeated 2048 times exceeds i32::MAX by one byte.
+        let value = "x".repeat(1 << 20);
+        let arrays: [ArrayRef; 2] = [
+            Arc::new(StringArray::from(vec![value.as_str()])),
+            Arc::new(BinaryArray::from(vec![value.as_bytes()])),
+        ];
+        let indices = vec![0; 2048];
+        let selection = GroupSelection::try_from_indices(&indices, 1)?;
+        for array in arrays {
+            let mut state = BytesValueState::try_new(array.data_type().clone())?;
+            state.resize(1);
+            state.update(0, &array, 0)?;
+            let err = state.build_preserving(selection).unwrap_err();
+            assert!(err.to_string().contains("i32 offset capacity"), "{err}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -500,6 +511,7 @@ mod tests {
         state.update(0, &array, 2)?;
         assert_eq!(state.total_capacity, state.total_capacity_calculated());
 
+        assert!(state.build_preserving(GroupSelection::all(1)).is_err());
         let selected =
             state.build_preserving(GroupSelection::try_from_indices(&[1, 0, 1], 2)?)?;
         assert_eq!(
@@ -708,6 +720,7 @@ mod tests {
             "size accounting drifted after overwrite"
         );
 
+        assert!(state.build_preserving(GroupSelection::all(1)).is_err());
         let selected =
             state.build_preserving(GroupSelection::try_from_indices(&[1, 0, 1], 2)?)?;
         let indices = Int32Array::from(vec![1, 2, 1]);

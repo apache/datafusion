@@ -649,19 +649,20 @@ impl<T: ArrowNumericType + Debug, I: PercentileInterpolator<T>>
         Ok(())
     }
 
-    fn build_state(
+    fn build_state<G: AsRef<[T::Native]>>(
         &self,
-        groups: &[Vec<T::Native>],
+        groups: Vec<G>,
         percentiles: Option<&[Option<f64>]>,
         selection: GroupSelection<'_>,
     ) -> Result<Vec<ArrayRef>> {
         let offsets = OffsetBuffer::<i32>::try_from_lengths(
-            selection.iter().map(|i| groups[i].len()),
+            groups.iter().map(|g| g.as_ref().len()),
         )
         .map_err(|e| exec_datafusion_err!("Percentile state offsets: {e}"))?;
         let mut flattened = Vec::with_capacity(offsets.last() as usize);
-        for i in selection.iter() {
-            flattened.extend_from_slice(&groups[i]);
+        // Consuming drained groups frees each buffer as it is copied.
+        for group in groups {
+            flattened.extend_from_slice(group.as_ref());
         }
         let values = PrimitiveArray::<T>::new(flattened.into(), None)
             .with_data_type(self.data_type.clone());
@@ -775,11 +776,8 @@ where
             .group_percentiles
             .as_mut()
             .map(|p| emit_to.take_needed(p));
-        self.build_state(
-            &groups,
-            percentiles.as_deref(),
-            GroupSelection::all(groups.len()),
-        )
+        let selection = GroupSelection::all(groups.len());
+        self.build_state(groups, percentiles.as_deref(), selection)
     }
 
     fn state_preserving(
@@ -787,11 +785,8 @@ where
         selection: GroupSelection<'_>,
     ) -> Result<Vec<ArrayRef>> {
         selection.validate_num_groups(self.group_values.len())?;
-        self.build_state(
-            &self.group_values,
-            self.group_percentiles.as_deref(),
-            selection,
-        )
+        let groups = selection.iter().map(|i| &self.group_values[i]).collect();
+        self.build_state(groups, self.group_percentiles.as_deref(), selection)
     }
 
     fn supports_state_preserving(&self) -> bool {
@@ -1421,6 +1416,10 @@ mod tests {
         let mut acc = float_groups(PercentileParamState::Resolved(0.25), false);
         let values = Float64Array::from(vec![4.0, 8.0, 0.0, 20.0, 0.0, 10.0]);
         acc.update_batch(&[Arc::new(values)], &[0, 1, 0, 3, 3, 3], None, 4)?;
+
+        let stale = GroupSelection::all(3);
+        assert!(acc.evaluate_preserving(stale).is_err());
+        assert!(acc.state_preserving(stale).is_err());
 
         let selection = GroupSelection::try_from_indices(&[3, 0, 3, 2], 4)?;
         let expected = Float64Array::from(vec![Some(5.0), Some(1.0), Some(5.0), None]);

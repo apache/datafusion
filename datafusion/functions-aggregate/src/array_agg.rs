@@ -805,12 +805,18 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
             return self.build_prefix(selection.len());
         }
 
-        let mut positions = HashMap::<usize, Vec<usize>>::with_capacity(selection.len());
+        // Link repeated outputs per group. Store positions one-based so zero
+        // ends the chain and each group needs only one usize.
+        let mut last = vec![0; self.num_groups];
+        let mut previous = Vec::with_capacity(selection.len());
         for (output, group) in selection.iter().enumerate() {
-            positions.entry(group).or_default().push(output);
+            previous.push(last[group]);
+            last[group] = output + 1;
         }
         self.build_groups(selection.len(), |group| {
-            positions.get(&group).into_iter().flatten().copied()
+            std::iter::successors(last[group].checked_sub(1), |&output| {
+                previous[output].checked_sub(1)
+            })
         })
     }
 
@@ -4343,6 +4349,7 @@ mod tests {
         let values: ArrayRef = Arc::new(Int32Array::from(vec![40, 50]));
         acc.update_batch(&[values], &[2, 0], None, 4)?;
 
+        assert!(acc.evaluate_preserving(GroupSelection::all(3)).is_err());
         let selection = GroupSelection::try_from_indices(&[2, 0, 2, 3], 4)?;
         let expected = vec![
             Some(vec![Some(30), Some(40)]),
