@@ -5110,9 +5110,14 @@ impl PartialOrd for Join {
 pub struct Subquery {
     /// The subquery
     pub subquery: Arc<LogicalPlan>,
-    /// The outer references used in the subquery.
+    /// References to columns in outer query blocks used in this subquery.
     ///
-    /// Note: An uncorrelated subquery has no outer references.
+    /// This is a list of [`Expr::OuterReferenceColumn`] expressions that
+    /// appear directly in the current query block (recursive
+    /// [`LogicalPlan::inputs`]) .
+    ///
+    /// Note it DOES NOT include references within subqueries embedded in
+    /// [`Expr`]s.
     pub outer_ref_columns: Vec<Expr>,
     /// Span information for subquery projection columns
     pub spans: Spans,
