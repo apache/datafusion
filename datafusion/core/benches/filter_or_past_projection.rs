@@ -11,6 +11,8 @@
 //! `computed` starts the `OR` with a computed column, so common subexpression
 //! elimination can still compute that column once per row. `computed_after_plain`
 //! starts it with a branch on a plain column, so every copy is evaluated.
+//! `computed_all_match` uses branches that together match every row, so a
+//! filter evaluated below the projection removes nothing.
 
 use arrow::array::{RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -101,24 +103,51 @@ fn or_predicate(branches: usize) -> String {
         .join(" OR ")
 }
 
-fn computed_query_with_prefix(prefix: &str, branches: usize) -> String {
+/// Like [`or_predicate`], but every row matches one of the branches: each
+/// branch takes a share of the services and all the topics. Each branch also
+/// has a topic no row has, so the branches share no condition that the
+/// optimizer could take out of the `OR`.
+fn all_match_predicate(branches: usize) -> String {
+    (0..branches)
+        .map(|branch| {
+            let services = (branch..NUM_SERVICES)
+                .step_by(branches)
+                .map(|i| format!("'{}'", service(i)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let topics = (0..NUM_TOPICS)
+                .map(topic)
+                .chain([format!("none-{branch}")])
+                .map(|t| format!("'{t}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("(a IN ({services}) AND b IN ({topics}))")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn computed_query_with_predicate(predicate: &str) -> String {
     format!(
         "SELECT a, b FROM ( \
            SELECT split_part(split_part(tags, 'service:', 2), ',', 1) AS a, \
                   split_part(split_part(tags, 'topic:', 2), ',', 1) AS b, \
                   tags \
            FROM tags_t \
-         ) WHERE {prefix}{}",
-        or_predicate(branches)
+         ) WHERE {predicate}"
     )
 }
 
 fn computed_query(branches: usize) -> String {
-    computed_query_with_prefix("", branches)
+    computed_query_with_predicate(&or_predicate(branches))
 }
 
 fn computed_after_plain_query(branches: usize) -> String {
-    computed_query_with_prefix("tags = '' OR ", branches)
+    computed_query_with_predicate(&format!("tags = '' OR {}", or_predicate(branches)))
+}
+
+fn computed_all_match_query(branches: usize) -> String {
+    computed_query_with_predicate(&all_match_predicate(branches))
 }
 
 fn plain_query(branches: usize) -> String {
@@ -132,6 +161,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     let queries = [
         ("computed", computed_query as fn(usize) -> String),
         ("computed_after_plain", computed_after_plain_query),
+        ("computed_all_match", computed_all_match_query),
         ("plain", plain_query),
     ];
 
