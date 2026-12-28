@@ -1187,7 +1187,7 @@ fn sort_pushdown_inputs_satisfied(plan: &dyn ExecutionPlan) -> Result<bool> {
 }
 
 // For hash join we only maintain the input order for the right child
-// for join type: Inner, Right, RightSemi, RightAnti, RightMark
+// for join type: Inner, Right, RightSemi, RightAnti, RightMark, RightSingle
 fn handle_hash_join(
     plan: &HashJoinExec,
     parent_required: OrderingRequirements,
@@ -1272,7 +1272,7 @@ fn build_join_column_index(plan: &HashJoinExec) -> Vec<ColumnIndex> {
     };
 
     match plan.join_type() {
-        JoinType::Inner | JoinType::Right => {
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
             map_fields(plan.left().schema(), JoinSide::Left)
                 .into_iter()
                 .chain(map_fields(plan.right().schema(), JoinSide::Right))

@@ -1568,6 +1568,7 @@ pub(crate) fn need_produce_result_in_final(join_type: JoinType) -> bool {
             | JoinType::LeftSemi
             | JoinType::LeftMark
             | JoinType::Full
+            | JoinType::LeftSingle
     )
 }
 
@@ -1577,7 +1578,11 @@ pub(crate) fn need_produce_result_in_final(join_type: JoinType) -> bool {
 pub(crate) fn emits_unmatched_left_rows(join_type: JoinType) -> bool {
     matches!(
         join_type,
-        JoinType::Left | JoinType::LeftAnti | JoinType::LeftMark | JoinType::Full
+        JoinType::Left
+            | JoinType::LeftAnti
+            | JoinType::LeftMark
+            | JoinType::Full
+            | JoinType::LeftSingle
     )
 }
 
@@ -2353,21 +2358,20 @@ pub(crate) fn symmetric_join_output_partitioning(
     let left_partitioning = left.output_partitioning();
     let right_partitioning = right.output_partitioning();
     let result = match join_type {
-        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
-            left_partitioning.clone()
-        }
+        JoinType::Left
+        | JoinType::LeftSemi
+        | JoinType::LeftAnti
+        | JoinType::LeftMark
+        | JoinType::LeftSingle => left_partitioning.clone(),
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             right_partitioning.clone()
         }
-        JoinType::Inner | JoinType::Right => {
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
             adjust_right_output_partitioning(right_partitioning, left_columns_len)?
         }
         JoinType::Full => {
             // We could also use left partition count as they are necessarily equal.
             Partitioning::UnknownPartitioning(right_partitioning.partition_count())
-        }
-        JoinType::LeftSingle | JoinType::RightSingle => {
-            return not_impl_err!("Physical plans do not support {join_type} joins");
         }
     };
     Ok(result)
@@ -2393,10 +2397,12 @@ pub(crate) fn asymmetric_join_output_partitioning(
     join_type: &JoinType,
 ) -> Result<Partitioning> {
     let result = match join_type {
-        JoinType::Inner | JoinType::Right => adjust_right_output_partitioning(
-            right.output_partitioning(),
-            left.schema().fields().len(),
-        )?,
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
+            adjust_right_output_partitioning(
+                right.output_partitioning(),
+                left.schema().fields().len(),
+            )?
+        }
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             right.output_partitioning().clone()
         }
@@ -2404,12 +2410,10 @@ pub(crate) fn asymmetric_join_output_partitioning(
         | JoinType::LeftSemi
         | JoinType::LeftAnti
         | JoinType::Full
-        | JoinType::LeftMark => Partitioning::UnknownPartitioning(
+        | JoinType::LeftMark
+        | JoinType::LeftSingle => Partitioning::UnknownPartitioning(
             right.output_partitioning().partition_count(),
         ),
-        JoinType::LeftSingle | JoinType::RightSingle => {
-            return not_impl_err!("Physical plans do not support {join_type} joins");
-        }
     };
     Ok(result)
 }
