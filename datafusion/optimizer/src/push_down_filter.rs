@@ -1484,21 +1484,22 @@ fn pushable_column_uses<'a>(
     uses
 }
 
-/// Partitions `predicates` into those that can be inlined below the projection
-/// and those that stay above it (appended to `keep_predicates`), using the same
-/// rule as the physical `ProjectionExec::gather_filters_for_pushdown`: see
-/// [`exceeds_projection_inlining_bloat`].
-fn partition_bloated_predicates(
+/// Splits `predicates` into those that can be inlined below the projection and
+/// those that stay above it, using the same rule as the physical
+/// `ProjectionExec::gather_filters_for_pushdown`: see
+/// [`exceeds_projection_inlining_bloat`]. `kept` are the predicates that stay
+/// above the projection for another reason.
+fn partition_bloated_predicates<'a>(
     predicates: Vec<Expr>,
     pushable_map: &HashMap<Column, &Expr>,
-    keep_predicates: &mut Vec<Expr>,
-) -> Vec<Expr> {
+    kept: impl IntoIterator<Item = &'a Expr>,
+) -> (Vec<Expr>, Vec<Expr>) {
     let references = predicates
         .iter()
         .map(|predicate| pushable_column_uses(predicate, pushable_map))
         .collect::<Vec<_>>();
-    let kept_columns = keep_predicates
-        .iter()
+    let kept_columns = kept
+        .into_iter()
         .flat_map(|predicate| pushable_column_uses(predicate, pushable_map))
         .map(|(column, _)| column)
         .collect::<HashSet<_>>();
@@ -1507,15 +1508,20 @@ fn partition_bloated_predicates(
             expr_node_count(pushable_map[column])
         });
 
-    let mut push_predicates = Vec::with_capacity(predicates.len());
-    for (predicate, exceeds_bloat) in predicates.into_iter().zip(exceeds_bloat) {
-        if exceeds_bloat {
-            keep_predicates.push(predicate);
-        } else {
-            push_predicates.push(predicate);
-        }
-    }
-    push_predicates
+    let (bloated, pushable): (Vec<_>, Vec<_>) = predicates
+        .into_iter()
+        .zip(exceeds_bloat)
+        .partition(|(_, exceeds_bloat)| *exceeds_bloat);
+    (
+        pushable
+            .into_iter()
+            .map(|(predicate, _)| predicate)
+            .collect(),
+        bloated
+            .into_iter()
+            .map(|(predicate, _)| predicate)
+            .collect(),
+    )
 }
 
 /// For each `OR` predicate kept above `projection` because inlining it would
@@ -1610,12 +1616,12 @@ fn weaken_bloated_predicates(
 
     // A weakened predicate can still be too large, for example when a branch
     // compares a computed column with another column instead of a literal.
-    let mut rejected = keep_predicates.to_vec();
-    Ok(partition_bloated_predicates(
+    let (pushable, _) = partition_bloated_predicates(
         weakened,
         pushable_map,
-        &mut rejected,
-    ))
+        keep_predicates.iter().chain(bloated),
+    );
+    Ok(pushable)
 }
 
 /// Returns literals such that `expr` implies `column IN (literals)`, or `None`
@@ -1971,18 +1977,18 @@ fn rewrite_projection(
         }
     }
 
-    let bloated_from = keep_predicates.len();
-    let mut push_predicates = partition_bloated_predicates(
+    let (mut push_predicates, bloated) = partition_bloated_predicates(
         candidate_predicates,
         &pushable_map,
-        &mut keep_predicates,
+        &keep_predicates,
     );
     push_predicates.extend(weaken_bloated_predicates(
-        &keep_predicates[bloated_from..],
+        &bloated,
         &keep_predicates,
         &projection,
         &pushable_map,
     )?);
+    keep_predicates.extend(bloated);
 
     let projection = if let Some(expr) = conjunction(push_predicates) {
         // re-write all filters based on this projection
