@@ -700,6 +700,59 @@ DROP TABLE co;
 statement ok
 DROP TABLE ci;
 
+# A `DISTINCT` under a subquery that asks only whether a matching row exists.
+# Expected rows from DuckDB.
+statement ok
+CREATE TABLE xo(id INT, k INT, t INT) AS VALUES (1, 1, 10), (2, 2, 30), (3, 3, 99), (4, NULL, 10);
+
+statement ok
+CREATE TABLE xi(k INT, v INT) AS VALUES (1, 10), (2, 10), (2, 20), (3, NULL), (NULL, 30);
+
+# `NOT EXISTS` and `IN` ignore repeated rows, so the rule drops the `DISTINCT`
+# and pulls the inequality up, without D.
+query I
+SELECT xo.id FROM xo WHERE NOT EXISTS (SELECT DISTINCT xi.v FROM xi WHERE xi.k > xo.k) ORDER BY xo.id;
+----
+3
+4
+
+query TT
+EXPLAIN SELECT xo.id FROM xo WHERE NOT EXISTS (SELECT DISTINCT xi.v FROM xi WHERE xi.k > xo.k);
+----
+logical_plan
+01)Projection: xo.id
+02)--LeftAnti Join:  Filter: __dj_right_1.k > xo.k
+03)----TableScan: xo projection=[id, k]
+04)----SubqueryAlias: __dj_right_1
+05)------TableScan: xi projection=[k]
+
+query IB
+SELECT xo.id, xo.t IN (SELECT DISTINCT xi.v FROM xi WHERE xi.k >= xo.k) AS r FROM xo ORDER BY xo.id;
+----
+1 true
+2 NULL
+3 NULL
+4 false
+
+# A lateral join returns each row of the subquery, so the repeated values would
+# show: the subquery gets D.
+query II
+SELECT xo.id, s.v FROM xo, LATERAL (SELECT DISTINCT xi.v FROM xi WHERE xi.k >= xo.k) AS s ORDER BY xo.id, s.v;
+----
+1 10
+1 20
+1 NULL
+2 10
+2 20
+2 NULL
+3 NULL
+
+statement ok
+DROP TABLE xo;
+
+statement ok
+DROP TABLE xi;
+
 # A scalar subquery without an aggregate returns at most one row per outer row
 # when its filter fixes every column of a unique key, or when it reads a
 # relation of one row. The analyzer accepts these subqueries for the same

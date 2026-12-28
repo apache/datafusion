@@ -171,7 +171,11 @@ pub(super) fn remove_dependent_join(
     names: &Names,
     registry: Option<&dyn FunctionRegistry>,
 ) -> Result<Removal> {
-    if let Some(right) = without_existence_limits(join)? {
+    let simplified_right = match without_existence_limits(join)? {
+        Some(right) => Some(right),
+        None => without_distinct(join)?,
+    };
+    if let Some(right) = simplified_right {
         let join = DependentJoin::try_new(
             Arc::clone(&join.left),
             Arc::new(right),
@@ -1253,6 +1257,61 @@ fn remove_existence_limits(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>
         | LogicalPlan::Repartition(_)
         | LogicalPlan::Distinct(Distinct::All(_))
         | LogicalPlan::Aggregate(_) => plan.map_children(remove_existence_limits),
+        other => Ok(Transformed::no(other)),
+    }
+}
+
+/// Returns the right input of `join` without the `DISTINCT`s that can't change
+/// which rows match, or `None` if it has no such `DISTINCT` or if `join`
+/// returns the rows of its right input.
+///
+/// A semi, anti or mark join asks only whether a matching row exists, so it
+/// gives the same result for a row that its right input returns once as for
+/// one it returns several times. A `DISTINCT`, which is an aggregate without
+/// aggregate functions by the time the rule runs, then becomes a projection of
+/// its keys. That holds below filters, projections and aliases, which handle
+/// each row on their own, and not, for example, below an aggregate function,
+/// which counts the repeated rows.
+fn without_distinct(join: &DependentJoin) -> Result<Option<LogicalPlan>> {
+    match join.kind {
+        DependentJoinKind::Semi
+        | DependentJoinKind::Anti
+        | DependentJoinKind::Mark { .. } => {}
+        DependentJoinKind::Inner
+        | DependentJoinKind::Left
+        | DependentJoinKind::Single => return Ok(None),
+    }
+    let right = remove_distinct(Arc::unwrap_or_clone(Arc::clone(&join.right)))?;
+    Ok(right.transformed.then_some(right.data))
+}
+
+/// Removes the `DISTINCT`s of `plan` that [`without_distinct`] describes.
+fn remove_distinct(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    match plan {
+        LogicalPlan::Aggregate(aggregate)
+            if aggregate.aggr_expr.is_empty()
+                && !aggregate.group_expr.is_empty()
+                && !aggregate
+                    .group_expr
+                    .iter()
+                    .any(|expr| matches!(expr, Expr::GroupingSet(_))) =>
+        {
+            let keys = aggregate
+                .group_expr
+                .iter()
+                .zip(aggregate.schema.iter())
+                .map(|(expr, (qualifier, field))| {
+                    expr.clone()
+                        .alias_qualified(qualifier.cloned(), field.name())
+                })
+                .collect::<Vec<_>>();
+            let input = remove_distinct(Arc::unwrap_or_clone(aggregate.input))?.data;
+            let projection = LogicalPlanBuilder::from(input).project(keys)?.build()?;
+            Ok(Transformed::yes(projection))
+        }
+        LogicalPlan::Projection(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::SubqueryAlias(_) => plan.map_children(remove_distinct),
         other => Ok(Transformed::no(other)),
     }
 }
