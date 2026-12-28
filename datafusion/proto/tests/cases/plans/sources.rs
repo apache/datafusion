@@ -559,7 +559,7 @@ fn avro_scan_decode_returns_error() {
             &DefaultPhysicalExtensionCodec {},
         )
         .unwrap_err();
-    assert_contains!(
+    datafusion_common::assert_contains!(
         err.to_string(),
         "Unable to process an Avro PhysicalPlan when the `avro` feature is not enabled"
     );
