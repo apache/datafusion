@@ -990,6 +990,8 @@ impl SharedBuildAccumulator {
     /// keys of all partitions when they fit the limits of one InList together
     /// (`hash_join_inlist_pushdown_max_distinct_values` and
     /// `hash_join_inlist_pushdown_max_size`), and a [`BloomFilterExpr`] otherwise.
+    /// There is no `membership` when the bounds hold exactly the build keys, unless
+    /// the InList is short enough for container pruning.
     /// The filter is true for every build key, whatever the partitioning of the build and probe sides, so it is
     /// correct for hash, range and collect-left joins.
     fn build_global_filter(
@@ -1037,6 +1039,14 @@ impl SharedBuildAccumulator {
             keys_have_null,
             pruning_bitmap: None,
         };
+        // Bounds that hold exactly the build keys make a long InList redundant.
+        // Keep a short InList: scans also prune containers with its values.
+        if num_distinct > options.inlist_max_prunable_values
+            && self.bounds_are_exact(rest.bounds.as_ref(), num_distinct)
+        {
+            self.update_filter(&rest, None)?;
+            return Ok(None);
+        }
         if let Some(values) = in_list_values {
             let in_list = create_in_list_predicate(
                 &self.on_right,
@@ -1860,6 +1870,30 @@ mod tests {
             let keys = (0..10_100).collect();
             let kept = eval_bool(&expr, keys).into_iter().filter(|v| *v).count();
             assert_eq!(kept, 21);
+        }
+    }
+
+    /// Bounds that hold exactly the build keys replace an InList that is too long
+    /// for container pruning. A shorter InList stays.
+    #[test]
+    fn dense_keys_need_no_long_inlist() {
+        for (num_keys, has_in_list) in [(20, true), (21, false)] {
+            let mut acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.global_filter_options.inlist_max_prunable_values = 20;
+            acc.build_filter_for_test(FinalizeInput::Partitioned(vec![
+                in_list_partition((0..10).collect()),
+                in_list_partition((10..num_keys).collect()),
+            ]))
+            .unwrap();
+            let expr = current_expr(&acc);
+            let bounds = format!("probe_key@0 >= 0 AND probe_key@0 <= {}", num_keys - 1);
+            if has_in_list {
+                let and = binary_expr(&expr);
+                assert_eq!(and.left().to_string(), bounds);
+                assert_eq!(in_list_expr(and.right()).list().len(), 20);
+            } else {
+                assert_eq!(expr.to_string(), bounds);
+            }
         }
     }
 
