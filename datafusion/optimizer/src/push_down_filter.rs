@@ -51,13 +51,11 @@ use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err,
     plan_err, qualified_name,
 };
-use datafusion_expr::expr::InList;
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, TableScan};
 use datafusion_expr::utils::{
-    conjunction, disjunction, expr_to_columns, split_binary, split_binary_owned,
-    split_conjunction, split_conjunction_owned,
+    conjunction, expr_to_columns, split_conjunction, split_conjunction_owned,
 };
 use datafusion_expr::{
     BinaryExpr, Distinct, EmptyRelation, Expr, Filter, Operator, Projection,
@@ -68,13 +66,12 @@ use datafusion_expr_common::projection_inlining::exceeds_projection_inlining_blo
 
 use crate::extract_leaf_expressions::is_pure_extraction_projection;
 use crate::optimizer::ApplyOrder;
-use crate::simplify_expressions::{
-    ExprSimplifier, SimplifyContext, reorder_predicates, simplify_predicates,
-};
+use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
     is_column_from_schema, is_restrict_null_predicate, schema_columns,
 };
+use crate::weaker_filter::weaken_bloated_predicates;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::ExpressionPlacement;
 
@@ -1489,7 +1486,7 @@ fn pushable_column_uses<'a>(
 /// `ProjectionExec::gather_filters_for_pushdown`: see
 /// [`exceeds_projection_inlining_bloat`]. `kept` are the predicates that stay
 /// above the projection for another reason.
-fn partition_bloated_predicates<'a>(
+pub(crate) fn partition_bloated_predicates<'a>(
     predicates: Vec<Expr>,
     pushable_map: &HashMap<Column, &Expr>,
     kept: impl IntoIterator<Item = &'a Expr>,
@@ -1522,372 +1519,6 @@ fn partition_bloated_predicates<'a>(
             .map(|(predicate, _)| predicate)
             .collect(),
     )
-}
-
-/// For each `OR` predicate kept above `projection` because inlining it would
-/// copy projected expressions too many times, returns weaker predicates that it
-/// implies and that reference each computed column once.
-///
-/// For example, `(a = 1 AND b = 2) OR (a = 3 AND b = 4)` implies
-/// `a IN (1, 3) AND b IN (2, 4)`. This weaker filter goes below the projection,
-/// where it computes `a` once per row, and `b` only for the rows where `a`
-/// matched, however many branches the `OR` has. The original filter stays
-/// above and keeps only the rows that really match.
-///
-/// Branches that only use plain columns are kept once, in front:
-/// `c = 0 OR (a = 1 AND b = 2) OR ...` implies `c = 0 OR (a IN (..) AND b IN (..))`.
-/// Repeating `c = 0` in a weaker predicate per column would let common
-/// subexpression elimination rewrite them, so the next optimizer pass would no
-/// longer find them below and push them again.
-fn weaken_bloated_predicates(
-    bloated: &[Expr],
-    keep_predicates: &[Expr],
-    projection: &Projection,
-    pushable_map: &HashMap<Column, &Expr>,
-) -> Result<Vec<Expr>> {
-    let mut weakened = vec![];
-    for predicate in bloated {
-        if !matches!(
-            predicate,
-            Expr::BinaryExpr(BinaryExpr {
-                op: Operator::Or,
-                ..
-            })
-        ) {
-            continue;
-        }
-        let (computed_branches, plain_branches): (Vec<&Expr>, Vec<&Expr>) =
-            split_binary(predicate, Operator::Or)
-                .into_iter()
-                .partition(|branch| {
-                    !computed_columns_in_order(branch, pushable_map).is_empty()
-                });
-        // Plain branches are copied whole into the weaker filter, so a volatile
-        // one would run there and again in the original.
-        if plain_branches.iter().any(|branch| branch.is_volatile()) {
-            continue;
-        }
-        let Some(computed_part) = disjunction(computed_branches.into_iter().cloned())
-        else {
-            continue;
-        };
-
-        let mut per_column = vec![];
-        for computed in computed_columns_in_order(&computed_part, pushable_map) {
-            if let Some(values) = implied_literals(&computed_part, &computed) {
-                per_column.push(collapse_or_equalities(
-                    Expr::Column(computed).in_list(values, false),
-                ));
-            }
-        }
-        // Comparisons of plain columns with literals copy no expression, and
-        // they let the scan prune, for example Parquet row groups. Collapsing
-        // them into an `IN` list matches what `SimplifyExpressions` leaves, so a
-        // later pass finds the filter below and does not push it again.
-        if let Some(weak) = implied_plain_filter(&computed_part, pushable_map) {
-            per_column.insert(0, collapse_or_equalities(weak));
-        }
-        if per_column.is_empty() {
-            continue;
-        }
-
-        let candidates = if plain_branches.is_empty() {
-            per_column
-        } else {
-            let weak = disjunction(
-                plain_branches
-                    .into_iter()
-                    .cloned()
-                    .chain(conjunction(per_column)),
-            )
-            .expect("at least one branch");
-            vec![weak]
-        };
-        for weak in candidates {
-            if &weak == predicate {
-                continue;
-            }
-            let inlined = replace_cols_by_column(weak.clone(), pushable_map)?;
-            if !is_applied_below(projection.input.as_ref(), &inlined) {
-                weakened.push(weak);
-            }
-        }
-    }
-
-    // A weakened predicate can still be too large, for example when a branch
-    // compares a computed column with another column instead of a literal.
-    let (pushable, _) = partition_bloated_predicates(
-        weakened,
-        pushable_map,
-        keep_predicates.iter().chain(bloated),
-    );
-    Ok(pushable)
-}
-
-/// Returns literals such that `expr` implies `column IN (literals)`, or `None`
-/// if a branch does not restrict `column` to literals.
-///
-/// Only `=` and `IN` with literals count. The weaker filter runs without the
-/// other conditions of its branch, so an expression that can fail (such as
-/// `100 / column = 7`, guarded by another condition) or that is volatile must
-/// not be part of it. Ranges such as `column > 1 AND column < 5` are left out
-/// too: unlike equalities, they cannot be merged into one `IN` list, so with
-/// many branches they would copy `column` over the bloat limit anyway.
-fn implied_literals(expr: &Expr, column: &Column) -> Option<Vec<Expr>> {
-    let is_column = |e: &Expr| matches!(e, Expr::Column(c) if c == column);
-    let is_literal = |e: &Expr| matches!(e, Expr::Literal(..));
-    match expr {
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
-            Operator::Or => {
-                let mut values = implied_literals(left, column)?;
-                for value in implied_literals(right, column)? {
-                    if !values.contains(&value) {
-                        values.push(value);
-                    }
-                }
-                Some(values)
-            }
-            Operator::And => {
-                implied_literals(left, column).or_else(|| implied_literals(right, column))
-            }
-            Operator::Eq if is_column(left) && is_literal(right) => {
-                Some(vec![right.as_ref().clone()])
-            }
-            Operator::Eq if is_column(right) && is_literal(left) => {
-                Some(vec![left.as_ref().clone()])
-            }
-            _ => None,
-        },
-        Expr::InList(InList {
-            expr,
-            list,
-            negated: false,
-        }) if is_column(expr) && list.iter().all(is_literal) => Some(list.clone()),
-        _ => None,
-    }
-}
-
-/// Returns the computed (non-column, non-literal) projected columns referenced
-/// by `expr`, in order of first reference.
-fn computed_columns_in_order(
-    expr: &Expr,
-    pushable_map: &HashMap<Column, &Expr>,
-) -> Vec<Column> {
-    let mut columns: Vec<Column> = vec![];
-    expr.apply(|e| {
-        if let Expr::Column(col) = e
-            && let Some(projected) = pushable_map.get(col)
-            && !matches!(projected, Expr::Column(_) | Expr::Literal(..))
-            && !columns.contains(col)
-        {
-            columns.push(col.clone());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })
-    .expect("closure never fails");
-    columns
-}
-
-/// Rewrites `c = v1 OR c = v2 OR ...` into `c IN (v1, v2, ...)` for every
-/// column `c` compared with literals in the disjunction, so a weakened
-/// predicate references each column once.
-fn collapse_or_equalities(expr: Expr) -> Expr {
-    let mut lists: Vec<(Expr, Vec<Expr>)> = vec![];
-    let mut others = vec![];
-    for disjunct in split_binary_owned(expr, Operator::Or) {
-        let (col, values) = match disjunct {
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::Eq,
-                right,
-            }) => match (*left, *right) {
-                (col @ Expr::Column(_), lit @ Expr::Literal(..))
-                | (lit @ Expr::Literal(..), col @ Expr::Column(_)) => (col, vec![lit]),
-                (left, right) => {
-                    others.push(left.eq(right));
-                    continue;
-                }
-            },
-            Expr::InList(InList {
-                expr,
-                list,
-                negated: false,
-            }) if matches!(expr.as_ref(), Expr::Column(_))
-                && list.iter().all(|e| matches!(e, Expr::Literal(..))) =>
-            {
-                (*expr, list)
-            }
-            other => {
-                others.push(other);
-                continue;
-            }
-        };
-        match lists.iter_mut().find(|(c, _)| c == &col) {
-            Some((_, existing)) => {
-                for value in values {
-                    if !existing.contains(&value) {
-                        existing.push(value);
-                    }
-                }
-            }
-            None => lists.push((col, values)),
-        }
-    }
-    let collapsed = lists.into_iter().map(|(col, values)| {
-        if values.len() == 1 {
-            col.eq(values.into_iter().next().unwrap())
-        } else {
-            col.in_list(values, false)
-        }
-    });
-    disjunction(others.into_iter().chain(collapsed))
-        .expect("a disjunction has at least one branch")
-}
-
-/// Whether `predicate`, written over the output of `input`, is already applied
-/// somewhere below `input`: in a `Filter`, a `TableScan` filter or a join filter.
-///
-/// After a weaker filter is pushed, other rules rewrite it or move it further
-/// down: common subexpression elimination extracts parts of it, the simplifier
-/// unwraps casts, and it can go through an alias or into a join. A later pass
-/// must still find it, so both sides are compared after simplifying and after
-/// resolving every column to the expression below that produces it.
-fn is_applied_below(input: &LogicalPlan, predicate: &Expr) -> bool {
-    let simplifier = ExprSimplifier::new(
-        SimplifyContext::builder()
-            .with_schema(Arc::clone(input.schema()))
-            .build(),
-    );
-    let Ok(simplified) = simplifier.simplify(predicate.clone()) else {
-        return false;
-    };
-    contains_predicate(input, &resolve_columns(simplified, input))
-}
-
-/// Whether `plan` or a node below it applies `target`, a predicate whose
-/// columns are resolved with [`resolve_columns`].
-fn contains_predicate(plan: &LogicalPlan, target: &Expr) -> bool {
-    let applied_here = match plan {
-        LogicalPlan::Filter(filter) => split_conjunction(&filter.predicate)
-            .into_iter()
-            .any(|p| resolve_columns(p.clone(), &filter.input) == *target),
-        LogicalPlan::TableScan(scan) => scan.filters.contains(target),
-        LogicalPlan::Join(join) => join.filter.as_ref().is_some_and(|filter| {
-            split_conjunction(filter)
-                .into_iter()
-                .any(|p| resolve_columns(p.clone(), plan) == *target)
-        }),
-        _ => false,
-    };
-    applied_here
-        || plan
-            .inputs()
-            .into_iter()
-            .any(|input| contains_predicate(input, target))
-}
-
-/// Replaces each column of `expr`, written over the output of `plan`, with the
-/// expression that produces it, looking through projections, aliases, joins
-/// and nodes that pass their input columns through.
-fn resolve_columns(expr: Expr, plan: &LogicalPlan) -> Expr {
-    expr.transform_up(|e| match e {
-        Expr::Column(column) => Ok(Transformed::yes(resolve_column(&column, plan))),
-        other => Ok(Transformed::no(other)),
-    })
-    .data()
-    .expect("closure never fails")
-}
-
-fn resolve_column(column: &Column, plan: &LogicalPlan) -> Expr {
-    match plan {
-        LogicalPlan::Projection(projection) => {
-            match projection.schema.index_of_column(column) {
-                Ok(i) => resolve_columns(
-                    unalias(&projection.expr[i]).clone(),
-                    &projection.input,
-                ),
-                Err(_) => Expr::Column(column.clone()),
-            }
-        }
-        LogicalPlan::SubqueryAlias(alias) => match alias.schema.index_of_column(column) {
-            Ok(i) => {
-                let (qualifier, field) = alias.input.schema().qualified_field(i);
-                resolve_column(
-                    &Column::new(qualifier.cloned(), field.name()),
-                    &alias.input,
-                )
-            }
-            Err(_) => Expr::Column(column.clone()),
-        },
-        LogicalPlan::Join(join) => {
-            if join.left.schema().has_column(column) {
-                resolve_column(column, &join.left)
-            } else if join.right.schema().has_column(column) {
-                resolve_column(column, &join.right)
-            } else {
-                Expr::Column(column.clone())
-            }
-        }
-        LogicalPlan::Filter(_)
-        | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_)
-        | LogicalPlan::Repartition(_) => resolve_column(column, plan.inputs()[0]),
-        // Rules can drop the qualifier of a column (for example when they
-        // unwrap a cast), so compare qualified columns.
-        _ => match plan.schema().qualified_field_from_column(column) {
-            Ok((qualifier, field)) => {
-                Expr::Column(Column::new(qualifier.cloned(), field.name()))
-            }
-            Err(_) => Expr::Column(column.clone()),
-        },
-    }
-}
-
-/// Returns the part of `expr` that compares plain projected columns (columns
-/// the projection passes through unchanged) with literals, or `None` if a
-/// branch of an `OR` has no such comparison.
-///
-/// Other expressions are left out: they can be volatile or fail, for example
-/// `100 / c > 2`, and in the weaker filter they would run without the rest of
-/// their branch.
-fn implied_plain_filter(
-    expr: &Expr,
-    pushable_map: &HashMap<Column, &Expr>,
-) -> Option<Expr> {
-    let is_plain = |e: &Expr| matches!(e, Expr::Column(c) if matches!(pushable_map.get(c), Some(Expr::Column(_))));
-    let is_literal = |e: &Expr| matches!(e, Expr::Literal(..));
-    match expr {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Or,
-            right,
-        }) => Some(or(
-            implied_plain_filter(left, pushable_map)?,
-            implied_plain_filter(right, pushable_map)?,
-        )),
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And,
-            right,
-        }) => conjunction(
-            [left, right]
-                .into_iter()
-                .filter_map(|side| implied_plain_filter(side, pushable_map)),
-        ),
-        Expr::BinaryExpr(BinaryExpr { left, op, right })
-            if op.supports_propagation()
-                && (is_plain(left) && is_literal(right)
-                    || is_literal(left) && is_plain(right)) =>
-        {
-            Some(expr.clone())
-        }
-        Expr::InList(InList { expr: e, list, .. })
-            if is_plain(e) && list.iter().all(is_literal) =>
-        {
-            Some(expr.clone())
-        }
-        _ => None,
-    }
 }
 
 /// Attempts to push `predicate` into a `FilterExec` below `projection
@@ -2200,7 +1831,7 @@ pub fn replace_cols_by_name(
 /// Keyed by [`Column`] rather than by its flat name, because a qualified column
 /// `t.a` and an unqualified field named `t.a` are different columns that share a
 /// flat name, and a node can output both.
-fn replace_cols_by_column(
+pub(crate) fn replace_cols_by_column(
     e: Expr,
     replace_map: &HashMap<Column, impl AsRef<Expr>>,
 ) -> Result<Expr> {
@@ -2217,7 +1848,7 @@ fn replace_cols_by_column(
 }
 
 /// Unalias expression reference.
-fn unalias(expr: &Expr) -> &Expr {
+pub(crate) fn unalias(expr: &Expr) -> &Expr {
     if let Expr::Alias(alias) = expr {
         unalias(&alias.expr)
     } else {
