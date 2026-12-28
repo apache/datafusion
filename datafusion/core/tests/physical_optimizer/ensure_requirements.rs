@@ -1810,6 +1810,49 @@ fn test_keep_sort_above_local_limit() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_sort_over_projected_right_mark_hash_join() -> Result<()> {
+    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+        Arc::new(MockMultiPartitionExec::new(1)),
+        Arc::new(MockMultiPartitionExec::new(TEST_TARGET_PARTITIONS)),
+        vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0)))],
+        None,
+        &JoinType::RightMark,
+        Some(vec![1, 2]),
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+
+    let order_by = |name, index| {
+        Arc::new(OutputRequirementExec::new(
+            Arc::clone(&join),
+            Some(sort_expr_on(name, index, false, false).into()),
+            Distribution::SinglePartition,
+            None,
+        ))
+    };
+
+    assert_ensure_requirements_plan!(order_by("b", 0), @r"
+    OutputRequirementExec: order_by=[(b@0, asc)], dist_by=SinglePartition
+      SortPreservingMergeExec: [b@0 ASC NULLS LAST]
+        HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(a@0, a@0)], projection=[b@1, mark@2]
+          MockMultiPartitionExec
+          SortExec: expr=[b@1 ASC NULLS LAST], preserve_partitioning=[true]
+            MockMultiPartitionExec
+    ");
+
+    assert_ensure_requirements_plan!(order_by("mark", 1), @r"
+    OutputRequirementExec: order_by=[(mark@1, asc)], dist_by=SinglePartition
+      SortPreservingMergeExec: [mark@1 ASC NULLS LAST]
+        SortExec: expr=[mark@1 ASC NULLS LAST], preserve_partitioning=[true]
+          HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(a@0, a@0)], projection=[b@1, mark@2]
+            MockMultiPartitionExec
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
 /// A sort above `left JOIN right ON left.a = right.a`, where both inputs have
 /// columns `(a, b)` and the sort-merge join outputs only `projection`, given as
 /// indexes into `[left.a, left.b, right.a, right.b]` (for a semi join, into the
