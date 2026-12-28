@@ -5,10 +5,9 @@
 use super::{AsDynArray, HASH_BUFFER, MAX_BUFFER_SIZE};
 #[cfg(not(feature = "force_hash_collisions"))]
 use super::{
-    ChildHashing, combine_hashes, fold_null, fold_null_rows,
-    hash_dictionary_with_child_hashing, hash_fixed_list_array, hash_list_array,
-    hash_list_view_array, hash_map_array, hash_run_array, hash_struct_array,
-    hash_union_array,
+    ChildHashing, combine_hashes, fold_null_rows, hash_dictionary_with_child_hashing,
+    hash_fixed_list_array, hash_list_array, hash_list_view_array, hash_map_array,
+    hash_run_array, hash_struct_array, hash_union_array,
 };
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::cast::{
@@ -216,15 +215,13 @@ fn hash_array_primitive_with_hasher<T, S>(
             }
         }
     } else if rehash {
-        let nulls = array.nulls().unwrap();
-        for i in nulls.valid_indices() {
+        for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] = combine_hashes(
                 hashes_buffer[i],
                 value.hash_one_with_hasher(hash_builder),
             );
         }
-        fold_null_rows(nulls, hashes_buffer);
     } else {
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
@@ -263,15 +260,13 @@ fn hash_array_with_hasher<T, S>(
             }
         }
     } else if rehash {
-        let nulls = array.nulls().unwrap();
-        for i in nulls.valid_indices() {
+        for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] = combine_hashes(
                 hashes_buffer[i],
                 value.hash_one_with_hasher(hash_builder),
             );
         }
-        fold_null_rows(nulls, hashes_buffer);
     } else {
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
@@ -312,9 +307,6 @@ fn hash_string_view_array_inner_with_hasher<
     let hashes_and_views = hashes_buffer.iter_mut().zip(array.views().iter());
     for (i, (hash, &v)) in hashes_and_views.enumerate() {
         if HAS_NULLS && array.is_null(i) {
-            if REHASH {
-                *hash = fold_null(*hash);
-            }
             continue;
         }
         let view_len = v as u32;
@@ -431,31 +423,31 @@ fn hash_single_array_with_hasher<S: BuildHasher>(
         }
         DataType::Struct(_) => {
             let array = as_struct_array(array)?;
-            hash_struct_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_struct_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::List(_) => {
             let array = as_list_array(array)?;
-            hash_list_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::LargeList(_) => {
             let array = as_large_list_array(array)?;
-            hash_list_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::ListView(_) => {
             let array = as_list_view_array(array)?;
-            hash_list_view_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_view_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::LargeListView(_) => {
             let array = as_large_list_view_array(array)?;
-            hash_list_view_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_view_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::Map(_, _) => {
             let array = as_map_array(array)?;
-            hash_map_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_map_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::FixedSizeList(_,_) => {
             let array = as_fixed_size_list_array(array)?;
-            hash_fixed_list_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_fixed_list_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::Union(_, _) => {
             let array = as_union_array(array)?;
@@ -471,6 +463,11 @@ fn hash_single_array_with_hasher<S: BuildHasher>(
                 array.data_type()
             );
         }
+    }
+    // A null in a column after the first changes the row hash. The code above
+    // left the hash of each row that is null in `nulls` as it was.
+    if rehash && let Some(nulls) = array.nulls() {
+        fold_null_rows(nulls, hashes_buffer);
     }
     Ok(())
 }

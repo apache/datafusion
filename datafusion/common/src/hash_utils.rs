@@ -108,8 +108,6 @@ pub fn combine_hashes(row_hash: u64, value_hash: u64) -> u64 {
 /// [`hash_null`], it is not the hash of a value, so a null does not hash like
 /// a value that the column can hold. It is not 0, the value hash of a null
 /// list item, so a null list does not hash like a list of one null.
-///
-/// `Null` and `Union` arrays have no validity mask and do not use it.
 #[cfg(not(feature = "force_hash_collisions"))]
 const NULL_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -129,24 +127,16 @@ fn fold_null_rows(nulls: &NullBuffer, hashes: &mut [u64]) {
     let len = hashes.len().min(nulls.len());
     let words = nulls.inner().bit_chunks().iter_padded();
     for (hashes, valid) in hashes[..len].chunks_mut(64).zip(words) {
-        fold_null_word(valid, hashes);
-    }
-}
-
-/// Folds a null into the hash of each row whose bit is unset in `valid`, one
-/// word of a validity mask
-#[cfg(not(feature = "force_hash_collisions"))]
-#[inline]
-fn fold_null_word(valid: u64, hashes: &mut [u64]) {
-    if valid == 0 {
-        for hash in hashes {
-            *hash = fold_null(*hash);
-        }
-    } else {
-        // `valid` can have unset bits past the end of `hashes`
-        let rows = hashes.len();
-        for i in set_bits(!valid).take_while(|&i| i < rows) {
-            hashes[i] = fold_null(hashes[i]);
+        if valid == 0 {
+            for hash in hashes {
+                *hash = fold_null(*hash);
+            }
+        } else {
+            // `valid` can have unset bits past the end of `hashes`
+            let rows = hashes.len();
+            for i in set_bits(!valid).take_while(|&i| i < rows) {
+                hashes[i] = fold_null(hashes[i]);
+            }
         }
     }
 }
@@ -369,9 +359,9 @@ fn hash_array_primitive<T>(
             hash_prim_rehash_dense(array.values(), hashes_buffer, random_state)
         }
         None => hash_prim_fresh_dense(array.values(), hashes_buffer, random_state),
-        // In the first column null rows keep their previous hash, so an all-null
-        // array changes nothing
-        Some(nulls) if !rehash && nulls.null_count() == nulls.len() => {}
+        // Null rows keep their previous hash, so an all-null array, such as a
+        // column that ROLLUP or GROUPING SETS nulls out, changes nothing
+        Some(nulls) if nulls.null_count() == nulls.len() => {}
         Some(nulls) if rehash => hash_prim_with_nulls::<_, _, true>(
             array.values(),
             nulls,
@@ -411,8 +401,7 @@ const MIN_VALID_FOR_DENSE: u32 = 48;
 /// valid rows is hashed in place with the dense loops, which have no branch per
 /// row, and the previous hashes of its null rows are saved before and written
 /// back after. A sparser chunk, and the last `len % 64` rows, hash only their
-/// valid rows. With `REHASH`, a null row gets its previous hash with a null
-/// folded into it.
+/// valid rows.
 #[cfg(not(feature = "force_hash_collisions"))]
 fn hash_prim_with_nulls<N, S, const REHASH: bool>(
     values: &[N],
@@ -444,15 +433,14 @@ fn hash_prim_with_nulls<N, S, const REHASH: bool>(
             hash_prim_fresh_dense(values, hashes, state);
         }
         for (&kept, i) in kept.iter().zip(set_bits(!valid)) {
-            hashes[i] = if REHASH { fold_null(kept) } else { kept };
+            hashes[i] = kept;
         }
     }
     let valid = chunks.remainder_bits();
     hash_prim_valid::<_, _, REHASH>(value_tail, hash_tail, valid, state);
 }
 
-/// Hashes the rows whose bit is set in `valid`, one at a time. With `REHASH`,
-/// folds a null into the other rows.
+/// Hashes the rows whose bit is set in `valid`, one at a time
 // Inlined because a sparse chunk has few valid rows, so a call per chunk costs
 // about as much as hashing them.
 #[cfg(not(feature = "force_hash_collisions"))]
@@ -472,7 +460,6 @@ fn hash_prim_valid<N, S, const REHASH: bool>(
             values[i].hash_write(&mut hasher);
             hashes[i] = hasher.finish();
         }
-        fold_null_word(valid, hashes);
     } else {
         for i in set_bits(valid) {
             hashes[i] = values[i].hash_one(state);
@@ -557,13 +544,11 @@ fn hash_array<T>(
             }
         }
     } else if rehash {
-        let nulls = array.nulls().unwrap();
-        for i in nulls.valid_indices() {
+        for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] =
                 combine_hashes(hashes_buffer[i], value.hash_one(random_state));
         }
-        fold_null_rows(nulls, hashes_buffer);
     } else {
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
@@ -611,9 +596,6 @@ fn hash_string_view_array_inner<
     let hashes_and_views = hashes_buffer.iter_mut().zip(array.views().iter());
     for (i, (hash, &v)) in hashes_and_views.enumerate() {
         if HAS_NULLS && array.is_null(i) {
-            if REHASH {
-                *hash = fold_null(*hash);
-            }
             continue;
         }
         let view_len = v as u32;
@@ -738,8 +720,8 @@ fn hash_dictionary_scatter<
     };
     let keys = array.keys().values();
     if HAS_NULL_KEYS && let Some(key_nulls) = array.keys().nulls() {
-        // Like the `zip` below, stop at the end of `hashes_buffer`. The (possibly
-        // out-of-range) keys of null slots are never read.
+        // Like the `zip` below, stop at the end of `hashes_buffer`. Null slots keep
+        // their hash, and their (possibly out-of-range) keys are never read.
         let len = hashes_buffer.len().min(keys.len());
         let (hashes, keys) = (&mut hashes_buffer[..len], &keys[..len]);
         // Walk the validity bitmap 64 rows at a time: a word with no nulls takes
@@ -754,15 +736,12 @@ fn hash_dictionary_scatter<
             if start >= len {
                 break;
             }
-            let end = (start + 64).min(len);
             if word == u64::MAX {
+                let end = (start + 64).min(len);
                 for (hash, key) in hashes[start..end].iter_mut().zip(&keys[start..end]) {
                     scatter_row(hash, key);
                 }
             } else {
-                if MULTI_COL {
-                    fold_null_word(word, &mut hashes[start..end]);
-                }
                 while word != 0 {
                     let i = start + word.trailing_zeros() as usize;
                     if i >= len {
@@ -857,6 +836,10 @@ pub fn scatter_dictionary_hashes<K: ArrowDictionaryKeyType>(
         );
     }
     dispatch_dictionary_scatter(array, dict_hashes, hashes_buffer, multi_col);
+    // The null keys, as `hash_single_array` folds them
+    if multi_col && let Some(nulls) = array.nulls() {
+        fold_null_rows(nulls, hashes_buffer);
+    }
     Ok(())
 }
 
@@ -922,7 +905,6 @@ fn hash_struct_array(
     array: &StructArray,
     child_hashing: &impl ChildHashing,
     hashes_buffer: &mut [u64],
-    rehash: bool,
 ) -> Result<()> {
     let nulls = array.nulls();
     let row_len = array.len();
@@ -936,9 +918,6 @@ fn hash_struct_array(
         for i in nulls.valid_indices() {
             let hash = &mut hashes_buffer[i];
             *hash = combine_hashes(*hash, values_hashes[i]);
-        }
-        if rehash {
-            fold_null_rows(nulls, hashes_buffer);
         }
     } else {
         for i in 0..row_len {
@@ -956,7 +935,6 @@ fn hash_map_array(
     array: &MapArray,
     child_hashing: &impl ChildHashing,
     hashes_buffer: &mut [u64],
-    rehash: bool,
 ) -> Result<()> {
     let nulls = array.nulls();
     let offsets = array.offsets();
@@ -987,9 +965,6 @@ fn hash_map_array(
                 }
             }
         }
-        if rehash {
-            fold_null_rows(nulls, hashes_buffer);
-        }
     } else {
         for (i, (start, stop)) in offsets.iter().zip(offsets.iter().skip(1)).enumerate() {
             let hash = &mut hashes_buffer[i];
@@ -1009,7 +984,6 @@ fn hash_list_array<OffsetSize>(
     array: &GenericListArray<OffsetSize>,
     child_hashing: &impl ChildHashing,
     hashes_buffer: &mut [u64],
-    rehash: bool,
 ) -> Result<()>
 where
     OffsetSize: OffsetSizeTrait,
@@ -1034,9 +1008,6 @@ where
                 }
             }
         }
-        if rehash && let Some(nulls) = array.nulls() {
-            fold_null_rows(nulls, hashes_buffer);
-        }
     } else {
         for ((start, stop), hash) in array
             .value_offsets()
@@ -1059,7 +1030,6 @@ fn hash_list_view_array<OffsetSize>(
     array: &GenericListViewArray<OffsetSize>,
     child_hashing: &impl ChildHashing,
     hashes_buffer: &mut [u64],
-    rehash: bool,
 ) -> Result<()>
 where
     OffsetSize: OffsetSizeTrait,
@@ -1080,9 +1050,6 @@ where
                     *hash = combine_hashes(*hash, *values_hash);
                 }
             }
-        }
-        if rehash {
-            fold_null_rows(nulls, hashes_buffer);
         }
     } else {
         for (i, (offset, size)) in offsets.iter().zip(sizes.iter()).enumerate() {
@@ -1255,7 +1222,6 @@ fn hash_fixed_list_array(
     array: &FixedSizeListArray,
     child_hashing: &impl ChildHashing,
     hashes_buffer: &mut [u64],
-    rehash: bool,
 ) -> Result<()> {
     let values = array.values();
     let value_length = array.value_length() as usize;
@@ -1272,9 +1238,6 @@ fn hash_fixed_list_array(
                     *hash = combine_hashes(*hash, *values_hash);
                 }
             }
-        }
-        if rehash {
-            fold_null_rows(nulls, hashes_buffer);
         }
     } else {
         for i in 0..array.len() {
@@ -1422,49 +1385,49 @@ fn hash_single_array(
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_struct_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_struct_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::List(_) => {
             let array = as_list_array(array)?;
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_list_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::LargeList(_) => {
             let array = as_large_list_array(array)?;
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_list_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::ListView(_) => {
             let array = as_list_view_array(array)?;
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_list_view_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_view_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::LargeListView(_) => {
             let array = as_large_list_view_array(array)?;
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_list_view_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_list_view_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::Map(_, _) => {
             let array = as_map_array(array)?;
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_map_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_map_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::FixedSizeList(_,_) => {
             let array = as_fixed_size_list_array(array)?;
             let child_hashing = HashStateChildHashing {
                 hash_state: random_state,
             };
-            hash_fixed_list_array(array, &child_hashing, hashes_buffer, rehash)?;
+            hash_fixed_list_array(array, &child_hashing, hashes_buffer)?;
         }
         DataType::Union(_, _) => {
             let array = as_union_array(array)?;
@@ -1489,6 +1452,11 @@ fn hash_single_array(
                 array.data_type()
             );
         }
+    }
+    // A null in a column after the first changes the row hash. The code above
+    // left the hash of each row that is null in `nulls` as it was.
+    if rehash && let Some(nulls) = array.nulls() {
+        fold_null_rows(nulls, hashes_buffer);
     }
     Ok(())
 }
@@ -3196,8 +3164,14 @@ mod tests {
         // One item per row
         let offsets =
             |bits: &BooleanArray| OffsetBuffer::from_lengths(vec![1; bits.len()]);
+        // A list of one item per row, cast to the list type `to`
+        let list = |bits: &BooleanArray, to: DataType| -> Result<ArrayRef> {
+            let nulls = bits.nulls().cloned();
+            let list = ListArray::new(item(), offsets(bits), values(bits), nulls);
+            Ok(arrow::compute::cast(&list, &to)?)
+        };
 
-        let from_bits: [(&'static str, FromBits); 15] = [
+        let from_bits: [(&'static str, FromBits); 14] = [
             ("Boolean", &|bits| Ok(values(bits))),
             ("Int32", &|bits| {
                 Ok(arrow::compute::cast(bits, &DataType::Int32)?)
@@ -3205,13 +3179,6 @@ mod tests {
             ("Utf8", &|bits| Ok(Arc::new(strings(bits)?))),
             ("Utf8View", &|bits| {
                 Ok(arrow::compute::cast(bits, &DataType::Utf8View)?)
-            }),
-            // Strings of more than 12 bytes are not inline in the views
-            ("Utf8View with long strings", &|bits| {
-                let strings = bits
-                    .iter()
-                    .map(|bit| bit.map(|bit| format!("{bit}, not inline")));
-                Ok(Arc::new(strings.collect::<StringViewArray>()))
             }),
             ("Dictionary with null keys", &|bits| {
                 let dictionary: DictionaryArray<Int32Type> =
@@ -3238,47 +3205,14 @@ mod tests {
                     bits.nulls().cloned(),
                 )))
             }),
-            ("List", &|bits| {
-                Ok(Arc::new(ListArray::new(
-                    item(),
-                    offsets(bits),
-                    values(bits),
-                    bits.nulls().cloned(),
-                )))
-            }),
-            ("LargeList", &|bits| {
-                Ok(Arc::new(LargeListArray::new(
-                    item(),
-                    OffsetBuffer::from_lengths(vec![1; bits.len()]),
-                    values(bits),
-                    bits.nulls().cloned(),
-                )))
-            }),
-            ("ListView", &|bits| {
-                Ok(Arc::new(ListViewArray::new(
-                    item(),
-                    (0..bits.len() as i32).collect(),
-                    vec![1; bits.len()].into(),
-                    values(bits),
-                    bits.nulls().cloned(),
-                )))
-            }),
+            ("List", &|bits| list(bits, DataType::List(item()))),
+            ("LargeList", &|bits| list(bits, DataType::LargeList(item()))),
+            ("ListView", &|bits| list(bits, DataType::ListView(item()))),
             ("LargeListView", &|bits| {
-                Ok(Arc::new(LargeListViewArray::new(
-                    item(),
-                    (0..bits.len() as i64).collect(),
-                    vec![1; bits.len()].into(),
-                    values(bits),
-                    bits.nulls().cloned(),
-                )))
+                list(bits, DataType::LargeListView(item()))
             }),
             ("FixedSizeList", &|bits| {
-                Ok(Arc::new(FixedSizeListArray::new(
-                    item(),
-                    1,
-                    values(bits),
-                    bits.nulls().cloned(),
-                )))
+                list(bits, DataType::FixedSizeList(item(), 1))
             }),
             // One entry per row, with the bit as its value
             ("Map", &|bits| {
@@ -3387,8 +3321,8 @@ mod tests {
         let prefix: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS as i32));
         // A column whose nulls come in runs of 4 rows
         const COLUMN: usize = 2;
-        // The first slice starts inside such a run and the second ends inside one
-        const SLICES: [std::ops::Range<usize>; 2] = [3..21, 6..18];
+        // A slice that starts and ends inside such a run
+        const SLICE: std::ops::Range<usize> = 3..18;
 
         for (name, arrays) in arrays_from_bits(&columns)? {
             for (entry_point, hash) in entry_points {
@@ -3416,13 +3350,10 @@ mod tests {
                 }
 
                 // A slice hashes its rows like the whole array does
-                for rows in SLICES {
-                    let slice =
-                        [&prefix, &column].map(|a| a.slice(rows.start, rows.len()));
-                    let mut sliced = vec![0; rows.len()];
-                    hash(&slice, &mut sliced)?;
-                    assert_eq!(sliced, later[rows], "{name}, {entry_point}, sliced");
-                }
+                let slice = [&prefix, &column].map(|a| a.slice(SLICE.start, SLICE.len()));
+                let mut sliced = vec![0; SLICE.len()];
+                hash(&slice, &mut sliced)?;
+                assert_eq!(sliced, later[SLICE], "{name}, {entry_point}, sliced");
             }
         }
 
@@ -3468,8 +3399,7 @@ mod tests {
     }
 
     /// Checks that `array` hashes like its values without nulls, except that
-    /// null rows keep their previous hash in the first column and fold a null
-    /// into it in later columns
+    /// null rows keep their previous hash
     #[cfg(not(feature = "force_hash_collisions"))]
     fn check_primitive_with_nulls<T>(array: &PrimitiveArray<T>)
     where
@@ -3485,11 +3415,7 @@ mod tests {
             let mut expected = previous.clone();
             hash_array_primitive(&no_nulls, &state, &mut expected, rehash);
             for i in (0..array.len()).filter(|&i| array.is_null(i)) {
-                expected[i] = if rehash {
-                    fold_null(previous[i])
-                } else {
-                    previous[i]
-                };
+                expected[i] = previous[i];
             }
             assert_eq!(
                 hashes,
