@@ -422,13 +422,16 @@ impl OrderSensitiveMapAggAccumulator {
     /// Sorts and de-duplicates all columns using the same row indices.
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     fn sorted_deduped(&self) -> Result<Vec<ArrayRef>> {
-        let columns = std::iter::once(&self.key_type)
-            .chain(std::iter::once(&self.value_type))
-            .chain(self.ordering_dtypes.iter())
+        // Track (batch, row) positions so sorting and de-duplication never
+        // concatenate dictionary columns before losing rows are discarded.
+        let mut rows: Vec<(usize, usize)> = self
+            .batches
+            .iter()
             .enumerate()
-            .map(|(i, dtype)| concat_column(&self.batches, i, dtype))
-            .collect::<Result<Vec<_>>>()?;
-        let mut rows: Vec<usize> = (0..columns[0].len()).collect();
+            .flat_map(|(batch, columns)| {
+                (0..columns[0].len()).map(move |row| (batch, row))
+            })
+            .collect();
         if !self.is_input_pre_ordered {
             let converter = RowConverter::new(
                 self.ordering_dtypes
@@ -439,23 +442,86 @@ impl OrderSensitiveMapAggAccumulator {
                     })
                     .collect(),
             )?;
-            let ordering_rows = converter.convert_columns(&columns[2..])?;
-            rows.sort_by(|&a, &b| ordering_rows.row(a).cmp(&ordering_rows.row(b)));
+            let ordering_rows = self
+                .batches
+                .iter()
+                .map(|batch| Ok(converter.convert_columns(&batch[2..])?))
+                .collect::<Result<Vec<_>>>()?;
+            rows.sort_by(|&(batch_a, row_a), &(batch_b, row_b)| {
+                ordering_rows[batch_a]
+                    .row(row_a)
+                    .cmp(&ordering_rows[batch_b].row(row_b))
+            });
         }
         let mut seen = HashSet::new();
-        let mut indices = Vec::new();
-        for i in rows {
-            if seen.insert(ScalarValue::try_from_array(&columns[0], i)?) {
-                indices.push(i as u64);
+        let mut winners: Vec<(usize, usize)> = Vec::new();
+        for (batch, row) in rows {
+            if seen.insert(ScalarValue::try_from_array(
+                self.batches[batch][0].as_ref(),
+                row,
+            )?) {
+                winners.push((batch, row));
             }
         }
-        if indices.iter().copied().eq(0..columns[0].len() as u64) {
-            return Ok(columns);
+
+        // Take only surviving rows from each batch before concatenating, then
+        // permute back into the sorted winner order across batches.
+        let mut per_batch_rows: Vec<Vec<u64>> = vec![Vec::new(); self.batches.len()];
+        let mut batch_ranks = Vec::with_capacity(winners.len());
+        for &(batch, row) in &winners {
+            let batch_rows = &mut per_batch_rows[batch];
+            batch_ranks.push((batch, batch_rows.len() as u64));
+            batch_rows.push(row as u64);
         }
-        let indices = UInt64Array::from(indices);
-        columns
-            .iter()
-            .map(|array| take_compact(array.as_ref(), &indices))
+        let mut offsets = Vec::with_capacity(per_batch_rows.len());
+        let mut offset = 0_u64;
+        for batch_rows in &per_batch_rows {
+            offsets.push(offset);
+            offset += batch_rows.len() as u64;
+        }
+        let order = UInt64Array::from_iter_values(
+            batch_ranks
+                .into_iter()
+                .map(|(batch, rank)| offsets[batch] + rank),
+        );
+        let order_is_identity = order.values().iter().copied().eq(0..order.len() as u64);
+        let batch_indices: Vec<UInt64Array> =
+            per_batch_rows.into_iter().map(UInt64Array::from).collect();
+
+        std::iter::once(&self.key_type)
+            .chain(std::iter::once(&self.value_type))
+            .chain(self.ordering_dtypes.iter())
+            .enumerate()
+            .map(|(column, dtype)| {
+                let taken = self
+                    .batches
+                    .iter()
+                    .zip(&batch_indices)
+                    .filter(|(_, indices)| !indices.is_empty())
+                    .map(|(batch, indices)| {
+                        if indices
+                            .values()
+                            .iter()
+                            .copied()
+                            .eq(0..batch[0].len() as u64)
+                        {
+                            Ok(Arc::clone(&batch[column]))
+                        } else {
+                            take_compact(batch[column].as_ref(), indices)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let array = match taken.as_slice() {
+                    [] => new_empty_array(dtype),
+                    [single] => Arc::clone(single),
+                    _ => concat(&taken.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?,
+                };
+                if order_is_identity {
+                    Ok(array)
+                } else {
+                    Ok(take(&array, &order, None)?)
+                }
+            })
             .collect()
     }
 
