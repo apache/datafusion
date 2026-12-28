@@ -1133,7 +1133,11 @@ pub fn replace_order_preserving_variants(
         .into_iter()
         .map(|child| {
             if child.data {
-                replace_order_preserving_variants(child)
+                let mut child = replace_order_preserving_variants(child)?;
+                // Nothing is left to replace below `child`. Without this, every
+                // ancestor would walk the same subtree again.
+                child.data = false;
+                Ok(child)
             } else {
                 Ok(child)
             }
