@@ -55,7 +55,7 @@ use arrow::datatypes::{
 use arrow_ord::ord::{DynComparator, make_comparator};
 use arrow_schema::{DataType, SortOptions, TimeUnit};
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::float_semantics;
+use datafusion_common::float_semantics::{self, FloatSemantics};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::stats::Precision;
@@ -3059,19 +3059,30 @@ pub fn compare_join_arrays(
     sort_options: &[SortOptions],
     null_equality: NullEquality,
 ) -> Result<Ordering> {
+    // NaN has no `partial_cmp`, and `-0.0` must stay equal to `+0.0`.
+    fn compare_float<T: FloatSemantics>(left: &T, right: &T) -> Ordering {
+        float_semantics::compare_floats(
+            float_semantics::normalize_float(*left),
+            float_semantics::normalize_float(*right),
+        )
+    }
+
     let mut res = Ordering::Equal;
     for ((left_array, right_array), sort_options) in
         left_arrays.iter().zip(right_arrays).zip(sort_options)
     {
         macro_rules! compare_value {
-            ($T:ty) => {{
+            ($T:ty) => {
+                compare_value!($T, Ord::cmp)
+            };
+            ($T:ty, $compare:expr) => {{
                 let left_array = left_array.as_any().downcast_ref::<$T>().unwrap();
                 let right_array = right_array.as_any().downcast_ref::<$T>().unwrap();
                 match (left_array.is_null(left), right_array.is_null(right)) {
                     (false, false) => {
                         let left_value = &left_array.value(left);
                         let right_value = &right_array.value(right);
-                        res = left_value.partial_cmp(right_value).unwrap();
+                        res = $compare(left_value, right_value);
                         if sort_options.descending {
                             res = res.reverse();
                         }
@@ -3111,8 +3122,8 @@ pub fn compare_join_arrays(
             DataType::UInt16 => compare_value!(UInt16Array),
             DataType::UInt32 => compare_value!(UInt32Array),
             DataType::UInt64 => compare_value!(UInt64Array),
-            DataType::Float32 => compare_value!(Float32Array),
-            DataType::Float64 => compare_value!(Float64Array),
+            DataType::Float32 => compare_value!(Float32Array, compare_float),
+            DataType::Float64 => compare_value!(Float64Array, compare_float),
             DataType::Binary => compare_value!(BinaryArray),
             DataType::BinaryView => compare_value!(BinaryViewArray),
             DataType::FixedSizeBinary(_) => compare_value!(FixedSizeBinaryArray),
@@ -5939,6 +5950,32 @@ mod tests {
         };
         let result = max_distinct_count(&num_rows, &stats);
         assert_eq!(result, Exact(0));
+    }
+
+    #[test]
+    fn compare_join_arrays_float_nan_and_signed_zero() -> Result<()> {
+        let arrays: [ArrayRef; 2] = [
+            Arc::new(Float32Array::from(vec![f32::NAN, 1.0, -0.0, 0.0])),
+            Arc::new(Float64Array::from(vec![f64::NAN, 1.0, -0.0, 0.0])),
+        ];
+        for array in arrays {
+            let keys = std::slice::from_ref(&array);
+            let compare = |left, right| {
+                compare_join_arrays(
+                    keys,
+                    left,
+                    keys,
+                    right,
+                    &[SortOptions::default()],
+                    NullEquality::NullEqualsNothing,
+                )
+            };
+            assert_eq!(compare(0, 0)?, Ordering::Equal);
+            assert_eq!(compare(0, 1)?, Ordering::Greater);
+            assert_eq!(compare(1, 0)?, Ordering::Less);
+            assert_eq!(compare(2, 3)?, Ordering::Equal);
+        }
+        Ok(())
     }
 
     #[test]
