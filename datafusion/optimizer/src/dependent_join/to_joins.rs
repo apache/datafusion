@@ -5,7 +5,7 @@
 //! Replaces dependent joins with ordinary joins: the second phase of
 //! [`DecorrelateDependentJoins`](super::DecorrelateDependentJoins).
 //!
-//! The rule walks the plan from the top down and calls
+//! [`remove_dependent_joins`] walks the plan from the top down and calls
 //! [`remove_dependent_join`] for each [`DependentJoin`] that the first phase,
 //! in [`super::from_subqueries`], created. Each function that can fail to
 //! remove a dependent join returns a [`Removal`]: the replacement plan, or the
@@ -156,6 +156,48 @@ use super::node::{DependentJoin, DependentJoinKind};
 use super::pull_up::{PulledUp, pull_up};
 use super::push_down::{Domain, value_on_empty_input};
 use super::{Names, Removal, free_outer_references};
+
+/// Replaces the dependent joins of `plan` with ordinary joins, from the top
+/// down. Removing a dependent join through $D$ also removes the dependent
+/// joins nested in its right input. Returns the reason of the first dependent
+/// join that can't be removed.
+pub(super) fn remove_dependent_joins(
+    plan: LogicalPlan,
+    names: &Names,
+    registry: Option<&dyn FunctionRegistry>,
+) -> Result<Removal> {
+    let mut declined = None;
+    let removed = plan.transform_down_with_subqueries(|plan| {
+        let Some(join) = DependentJoin::from_plan(&plan) else {
+            return Ok(Transformed::no(plan));
+        };
+        match remove_dependent_join(join, names, registry)? {
+            Removal::Removed(new_plan) => Ok(Transformed::yes(new_plan)),
+            Removal::Declined(reason) => {
+                declined = Some(reason);
+                Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop))
+            }
+        }
+    })?;
+    if let Some(reason) = declined {
+        return Ok(Removal::Declined(reason));
+    }
+
+    let mut remaining = None;
+    removed.data.apply_with_subqueries(|plan| {
+        if DependentJoin::from_plan(plan).is_some() {
+            remaining = Some(plan.display().to_string());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if let Some(remaining) = remaining {
+        return internal_err!(
+            "decorrelate_dependent_joins returned a plan that contains a dependent join: {remaining}"
+        );
+    }
+    Ok(Removal::Removed(removed.data))
+}
 
 /// Replaces a dependent join with ordinary joins.
 ///

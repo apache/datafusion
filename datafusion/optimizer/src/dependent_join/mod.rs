@@ -22,7 +22,7 @@ use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::DependentJoinDecorrelation;
 use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result, internal_err};
+use datafusion_common::{Column, Result};
 use datafusion_expr::{Expr, LogicalPlan, MaterializedCtePlan};
 use log::debug;
 
@@ -33,7 +33,7 @@ use crate::{OptimizerConfig, OptimizerRule};
 use from_subqueries::{ScalarSubqueries, create_dependent_joins};
 use node::DependentJoin;
 pub(crate) use sort::MoveSubqueriesOutOfSort;
-use to_joins::remove_dependent_join;
+use to_joins::remove_dependent_joins;
 
 /// Decorrelates subqueries by replacing each with a [`DependentJoin`], then
 /// removing all dependent joins.
@@ -75,14 +75,9 @@ impl OptimizerRule for DecorrelateDependentJoins {
             return Ok(Transformed::no(plan));
         }
 
-        // Replace each supported subquery with a dependent join, the innermost
-        // subqueries first, so that the right input of a dependent join already
-        // holds the dependent joins of the subqueries nested in it.
         let names = Names::for_plan(&plan)?;
         let scalar = ScalarSubqueries::from_options(&config.options());
-        let with_joins = plan.clone().transform_up_with_subqueries(|plan| {
-            create_dependent_joins(plan, &names, scalar)
-        })?;
+        let with_joins = create_dependent_joins(plan.clone(), &names, scalar)?;
         if !with_joins.transformed {
             return Ok(Transformed::no(plan));
         }
@@ -99,41 +94,14 @@ impl OptimizerRule for DecorrelateDependentJoins {
             return Ok(Transformed::no(plan));
         }
 
-        // Remove the dependent joins from the top down, and stop at the first
-        // one that cannot be removed. Removing a dependent join through D also
-        // removes the dependent joins nested in its right input.
-        let mut declined = None;
-        let removed = with_joins.data.transform_down_with_subqueries(|plan| {
-            let Some(join) = DependentJoin::from_plan(&plan) else {
-                return Ok(Transformed::no(plan));
-            };
-            match remove_dependent_join(join, &names, config.function_registry())? {
-                Removal::Removed(new_plan) => Ok(Transformed::yes(new_plan)),
-                Removal::Declined(reason) => {
-                    declined = Some(reason);
-                    Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop))
-                }
+        match remove_dependent_joins(with_joins.data, &names, config.function_registry())?
+        {
+            Removal::Removed(removed) => Ok(Transformed::yes(removed)),
+            Removal::Declined(reason) => {
+                debug!("decorrelate_dependent_joins left the plan unchanged: {reason}");
+                Ok(Transformed::no(plan))
             }
-        })?;
-        if let Some(reason) = declined {
-            debug!("decorrelate_dependent_joins left the plan unchanged: {reason}");
-            return Ok(Transformed::no(plan));
         }
-
-        let mut remaining = None;
-        removed.data.apply_with_subqueries(|plan| {
-            if DependentJoin::from_plan(plan).is_some() {
-                remaining = Some(plan.display().to_string());
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if let Some(remaining) = remaining {
-            return internal_err!(
-                "decorrelate_dependent_joins returned a plan that contains a dependent join: {remaining}"
-            );
-        }
-        Ok(Transformed::yes(removed.data))
     }
 }
 

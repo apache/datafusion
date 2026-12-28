@@ -5,7 +5,7 @@
 //! Replaces subqueries with dependent joins: the first phase of
 //! [`DecorrelateDependentJoins`](super::DecorrelateDependentJoins).
 //!
-//! [`create_dependent_joins`] runs for every node of the plan, innermost
+//! [`create_dependent_joins`] walks the plan from the bottom up, innermost
 //! subqueries first, so when it replaces a subquery, the dependent joins of
 //! the subqueries nested in it already exist in the subquery's plan. The
 //! second phase, in [`super::to_joins`], removes the dependent joins again.
@@ -23,7 +23,7 @@
 //! | `condition` | `probe = value` for `IN` and `NOT IN`, one such equality per tuple element for a multi-column `IN`, the join condition for `LATERAL` |
 //! | `guard`     | For a subquery in a part of a `CASE` that isn't always evaluated, or in the arguments or `ORDER BY` of an aggregate function with `FILTER`, the condition under which the expression evaluates it |
 //!
-//! [`create_dependent_joins`] handles four operators:
+//! [`create_for_node`] handles four operators:
 //!
 //! | Operator     | Function                    | Subqueries it replaces                                        |
 //! | ------------ | --------------------------- | ------------------------------------------------------------- |
@@ -135,10 +135,21 @@ use datafusion_expr::{
 use super::node::{DependentJoin, DependentJoinKind};
 use super::{Names, free_outer_references};
 
+/// Replaces the supported subqueries of `plan` with dependent joins, the
+/// innermost first, so that the right input of a dependent join already holds
+/// the dependent joins of the subqueries nested in it.
+pub(super) fn create_dependent_joins(
+    plan: LogicalPlan,
+    names: &Names,
+    scalar: ScalarSubqueries,
+) -> Result<Transformed<LogicalPlan>> {
+    plan.transform_up_with_subqueries(|plan| create_for_node(plan, names, scalar))
+}
+
 /// Replaces the supported subqueries of a `Filter`, a `Projection` or an
 /// `Aggregate` with dependent joins below it, and a lateral join with a
 /// dependent join.
-pub(super) fn create_dependent_joins(
+fn create_for_node(
     plan: LogicalPlan,
     names: &Names,
     scalar: ScalarSubqueries,
