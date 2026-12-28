@@ -5,7 +5,7 @@
 pub struct LogicalPlanNode {
     #[prost(
         oneof = "logical_plan_node::LogicalPlanType",
-        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"
+        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37"
     )]
     pub logical_plan_type: ::core::option::Option<logical_plan_node::LogicalPlanType>,
 }
@@ -81,6 +81,10 @@ pub mod logical_plan_node {
         EmptyTableScan(super::EmptyTableScanNode),
         #[prost(message, tag = "35")]
         AsOfJoin(::prost::alloc::boxed::Box<super::AsOfJoinNode>),
+        #[prost(message, tag = "36")]
+        MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteNode>),
+        #[prost(message, tag = "37")]
+        MaterializedCteScan(super::MaterializedCteScanNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -825,7 +829,7 @@ pub struct SubqueryAliasNode {
 pub struct LogicalExprNode {
     #[prost(
         oneof = "logical_expr_node::ExprType",
-        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39"
+        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40"
     )]
     pub expr_type: ::core::option::Option<logical_expr_node::ExprType>,
 }
@@ -911,7 +915,19 @@ pub mod logical_expr_node {
         Lambda(::prost::alloc::boxed::Box<super::Lambda>),
         #[prost(message, tag = "39")]
         LambdaVariable(super::LambdaVariable),
+        #[prost(message, tag = "40")]
+        LiteralWithMetadata(super::LiteralNode),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LiteralNode {
+    #[prost(message, optional, tag = "1")]
+    pub value: ::core::option::Option<super::datafusion_common::ScalarValue>,
+    #[prost(map = "string, string", tag = "2")]
+    pub metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubqueryNode {
@@ -1393,7 +1409,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43"
+        tags = "3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1415,8 +1431,6 @@ pub mod physical_plan_node {
         HashJoin(::prost::alloc::boxed::Box<super::HashJoinExecNode>),
         #[prost(message, tag = "10")]
         Sort(::prost::alloc::boxed::Box<super::SortExecNode>),
-        #[prost(message, tag = "11")]
-        CoalesceBatches(::prost::alloc::boxed::Box<super::CoalesceBatchesExecNode>),
         #[prost(message, tag = "12")]
         Filter(::prost::alloc::boxed::Box<super::FilterExecNode>),
         #[prost(message, tag = "13")]
@@ -1471,6 +1485,10 @@ pub mod physical_plan_node {
         DataSource(super::DataSourceExecNode),
         #[prost(message, tag = "43")]
         DataSink(::prost::alloc::boxed::Box<super::DataSinkExecNode>),
+        #[prost(message, tag = "44")]
+        MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteExecNode>),
+        #[prost(message, tag = "45")]
+        MaterializedCteScan(super::MaterializedCteScanExecNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1696,10 +1714,19 @@ pub struct PhysicalSqlSimilarToPatternNode {
     #[prost(message, optional, boxed, tag = "1")]
     pub expr: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalExprNode>>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PhysicalScalarUdfNode {
+/// Function that serialized its own state through `try_encode_state` and
+/// decodes through `ProtoDecoderRegistry`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExtensionFunctionNode {
+    /// Registry key of the decoder type (for example `my_crate.ScaleBy`).
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
+    /// Function-owned serialized state.
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PhysicalScalarUdfNode {
     #[prost(message, repeated, tag = "2")]
     pub args: ::prost::alloc::vec::Vec<PhysicalExprNode>,
     #[prost(bytes = "vec", optional, tag = "3")]
@@ -1715,15 +1742,49 @@ pub struct PhysicalScalarUdfNode {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// `name` resolves through `FunctionRegistry` or the legacy
+    /// `PhysicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "physical_scalar_udf_node::Function", tags = "1, 8")]
+    pub function: ::core::option::Option<physical_scalar_udf_node::Function>,
+}
+/// Nested message and enum types in `PhysicalScalarUdfNode`.
+pub mod physical_scalar_udf_node {
+    /// `name` resolves through `FunctionRegistry` or the legacy
+    /// `PhysicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Function {
+        #[prost(string, tag = "1")]
+        Name(::prost::alloc::string::String),
+        #[prost(message, tag = "8")]
+        Extension(super::ExtensionFunctionNode),
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalHigherOrderUdfNode {
-    #[prost(string, tag = "1")]
-    pub name: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub args: ::prost::alloc::vec::Vec<PhysicalExprNode>,
     #[prost(bytes = "vec", optional, tag = "3")]
     pub fun_definition: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// `name` resolves through `FunctionRegistry` or the legacy
+    /// `PhysicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "physical_higher_order_udf_node::Function", tags = "1, 4")]
+    pub function: ::core::option::Option<physical_higher_order_udf_node::Function>,
+}
+/// Nested message and enum types in `PhysicalHigherOrderUdfNode`.
+pub mod physical_higher_order_udf_node {
+    /// `name` resolves through `FunctionRegistry` or the legacy
+    /// `PhysicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Function {
+        #[prost(string, tag = "1")]
+        Name(::prost::alloc::string::String),
+        #[prost(message, tag = "4")]
+        Extension(super::ExtensionFunctionNode),
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalLambdaExprNode {
@@ -1755,17 +1816,27 @@ pub struct PhysicalAggregateExprNode {
     pub human_display: ::prost::alloc::string::String,
     #[prost(bool, tag = "9")]
     pub is_reversed: bool,
-    #[prost(oneof = "physical_aggregate_expr_node::AggregateFunction", tags = "4")]
+    /// `user_defined_aggr_function` resolves through `FunctionRegistry` or the
+    /// legacy `PhysicalExtensionCodec` (using `fun_definition`). `extension`
+    /// resolves through `ProtoDecoderRegistry` and must not be paired with
+    /// `fun_definition`.
+    #[prost(oneof = "physical_aggregate_expr_node::AggregateFunction", tags = "4, 10")]
     pub aggregate_function: ::core::option::Option<
         physical_aggregate_expr_node::AggregateFunction,
     >,
 }
 /// Nested message and enum types in `PhysicalAggregateExprNode`.
 pub mod physical_aggregate_expr_node {
+    /// `user_defined_aggr_function` resolves through `FunctionRegistry` or the
+    /// legacy `PhysicalExtensionCodec` (using `fun_definition`). `extension`
+    /// resolves through `ProtoDecoderRegistry` and must not be paired with
+    /// `fun_definition`.
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum AggregateFunction {
         #[prost(string, tag = "4")]
         UserDefinedAggrFunction(::prost::alloc::string::String),
+        #[prost(message, tag = "10")]
+        Extension(super::ExtensionFunctionNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1792,13 +1863,19 @@ pub struct PhysicalWindowExprNode {
     pub is_reversed: bool,
     #[prost(message, repeated, tag = "15")]
     pub ordering_req: ::prost::alloc::vec::Vec<PhysicalSortExprNode>,
-    #[prost(oneof = "physical_window_expr_node::WindowFunction", tags = "3, 10")]
+    /// `user_defined_*` resolves through `FunctionRegistry` or the legacy
+    /// `PhysicalExtensionCodec` (using `fun_definition`). `extension_*` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "physical_window_expr_node::WindowFunction", tags = "3, 10, 16, 17")]
     pub window_function: ::core::option::Option<
         physical_window_expr_node::WindowFunction,
     >,
 }
 /// Nested message and enum types in `PhysicalWindowExprNode`.
 pub mod physical_window_expr_node {
+    /// `user_defined_*` resolves through `FunctionRegistry` or the legacy
+    /// `PhysicalExtensionCodec` (using `fun_definition`). `extension_*` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum WindowFunction {
         /// BuiltInWindowFunction built_in_function = 2;
@@ -1806,6 +1883,10 @@ pub mod physical_window_expr_node {
         UserDefinedAggrFunction(::prost::alloc::string::String),
         #[prost(string, tag = "10")]
         UserDefinedWindowFunction(::prost::alloc::string::String),
+        #[prost(message, tag = "16")]
+        ExtensionAggrFunction(super::ExtensionFunctionNode),
+        #[prost(message, tag = "17")]
+        ExtensionWindowFunction(super::ExtensionFunctionNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2399,15 +2480,6 @@ pub struct NestedLoopJoinExecNode {
     pub projection: ::prost::alloc::vec::Vec<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CoalesceBatchesExecNode {
-    #[prost(message, optional, boxed, tag = "1")]
-    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
-    #[prost(uint32, tag = "2")]
-    pub target_batch_size: u32,
-    #[prost(uint32, optional, tag = "3")]
-    pub fetch: ::core::option::Option<u32>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CoalescePartitionsExecNode {
     #[prost(message, optional, boxed, tag = "1")]
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
@@ -2507,6 +2579,95 @@ pub struct PartitionedFile {
     pub statistics: ::core::option::Option<super::datafusion_common::Statistics>,
     #[prost(message, optional, tag = "7")]
     pub arrow_schema: ::core::option::Option<super::datafusion_common::Schema>,
+    #[prost(uint64, optional, tag = "8")]
+    pub metadata_size_hint: ::core::option::Option<u64>,
+    #[prost(message, repeated, tag = "9")]
+    pub extensions: ::prost::alloc::vec::Vec<FileExtensionNode>,
+    #[prost(string, optional, tag = "10")]
+    pub e_tag: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "11")]
+    pub version: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "12")]
+    pub table_reference: ::core::option::Option<TableReference>,
+}
+/// An entry of `PartitionedFile::extensions`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FileExtensionNode {
+    #[prost(oneof = "file_extension_node::ExtensionType", tags = "1, 2, 15")]
+    pub extension_type: ::core::option::Option<file_extension_node::ExtensionType>,
+}
+/// Nested message and enum types in `FileExtensionNode`.
+pub mod file_extension_node {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum ExtensionType {
+        #[prost(message, tag = "1")]
+        ParquetAccessPlan(super::ParquetAccessPlanNode),
+        #[prost(message, tag = "2")]
+        ParquetRowSelection(super::ParquetRowSelectionNode),
+        #[prost(message, tag = "15")]
+        Custom(super::CustomFileExtensionNode),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CustomFileExtensionNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ParquetAccessPlanNode {
+    #[prost(message, repeated, tag = "1")]
+    pub row_groups: ::prost::alloc::vec::Vec<ParquetRowGroupAccessNode>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowGroupAccessNode {
+    #[prost(bool, tag = "4")]
+    pub fully_matched: bool,
+    #[prost(oneof = "parquet_row_group_access_node::Access", tags = "1, 2, 3")]
+    pub access: ::core::option::Option<parquet_row_group_access_node::Access>,
+}
+/// Nested message and enum types in `ParquetRowGroupAccessNode`.
+pub mod parquet_row_group_access_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Access {
+        #[prost(message, tag = "1")]
+        Skip(super::super::datafusion_common::EmptyMessage),
+        #[prost(message, tag = "2")]
+        Scan(super::super::datafusion_common::EmptyMessage),
+        #[prost(message, tag = "3")]
+        Selection(super::ParquetRowSelectionNode),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowSelectionNode {
+    #[prost(oneof = "parquet_row_selection_node::Selection", tags = "1, 2")]
+    pub selection: ::core::option::Option<parquet_row_selection_node::Selection>,
+}
+/// Nested message and enum types in `ParquetRowSelectionNode`.
+pub mod parquet_row_selection_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Selection {
+        #[prost(message, tag = "1")]
+        Runs(super::ParquetRowRuns),
+        #[prost(message, tag = "2")]
+        Mask(super::ParquetRowMask),
+    }
+}
+/// Lengths of alternating runs of skipped and selected rows. The first run is
+/// skipped rows, so it is 0 when the selection starts with a selected row.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowRuns {
+    #[prost(uint64, repeated, tag = "1")]
+    pub lengths: ::prost::alloc::vec::Vec<u64>,
+}
+/// One bit per row, least significant bit first. A set bit selects the row.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetRowMask {
+    #[prost(uint64, tag = "1")]
+    pub row_count: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub bits: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FileRange {
@@ -2545,6 +2706,54 @@ pub struct CteWorkTableScanNode {
     pub name: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+}
+/// `WITH name AS MATERIALIZED (cte) continuation`
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteNode {
+    /// Binds the scans in `continuation` to this node.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub cte: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub continuation: ::core::option::Option<
+        ::prost::alloc::boxed::Box<LogicalPlanNode>,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanNode {
+    /// The id of the MaterializedCteNode that this scan reads.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub schema: ::core::option::Option<super::datafusion_common::DfSchema>,
+    /// The columns of the CTE body that the scan outputs. Not set means all
+    /// the columns.
+    #[prost(message, optional, tag = "4")]
+    pub projection: ::core::option::Option<MaterializedCteScanProjection>,
+    /// The functional dependencies of `schema`. DfSchema does not encode them,
+    /// and the decoder cannot compute them again, because the scan is a leaf.
+    #[prost(message, repeated, tag = "5")]
+    pub functional_dependencies: ::prost::alloc::vec::Vec<FunctionalDependence>,
+}
+/// A functional dependency between the columns of a schema. The indexes are
+/// column positions in that schema.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FunctionalDependence {
+    #[prost(uint64, repeated, tag = "1")]
+    pub source_indices: ::prost::alloc::vec::Vec<u64>,
+    #[prost(uint64, repeated, tag = "2")]
+    pub target_indices: ::prost::alloc::vec::Vec<u64>,
+    #[prost(bool, tag = "3")]
+    pub nullable: bool,
+    #[prost(enumeration = "super::datafusion_common::NullEquality", tag = "4")]
+    pub null_equality: i32,
+    #[prost(enumeration = "DependencyMode", tag = "5")]
+    pub mode: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EmptyTableScanNode {
@@ -2714,6 +2923,43 @@ pub struct ScalarSubqueryExecNode {
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
     #[prost(message, repeated, tag = "2")]
     pub subqueries: ::prost::alloc::vec::Vec<PhysicalPlanNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteExecNode {
+    /// Binds the scans to this node. The id is valid in one encoded plan only:
+    /// the decoder allocates a new id.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub body: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub continuation: ::core::option::Option<
+        ::prost::alloc::boxed::Box<PhysicalPlanNode>,
+    >,
+}
+/// Reads the buffered output of the MaterializedCteExecNode with the same id.
+/// That node must be in the same encoded plan.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanExecNode {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    #[prost(uint64, tag = "4")]
+    pub partitions: u64,
+    /// The columns of the body that the scan outputs. Not set means all the
+    /// columns.
+    #[prost(message, optional, tag = "5")]
+    pub projection: ::core::option::Option<MaterializedCteScanProjection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MaterializedCteScanProjection {
+    #[prost(uint64, repeated, tag = "1")]
+    pub indices: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalScalarSubqueryExprNode {
@@ -3301,6 +3547,32 @@ impl AggregateMode {
             "SINGLE" => Some(Self::Single),
             "SINGLE_PARTITIONED" => Some(Self::SinglePartitioned),
             "PARTIAL_REDUCE" => Some(Self::PartialReduce),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DependencyMode {
+    Single = 0,
+    Multi = 1,
+}
+impl DependencyMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Single => "DEPENDENCY_MODE_SINGLE",
+            Self::Multi => "DEPENDENCY_MODE_MULTI",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DEPENDENCY_MODE_SINGLE" => Some(Self::Single),
+            "DEPENDENCY_MODE_MULTI" => Some(Self::Multi),
             _ => None,
         }
     }

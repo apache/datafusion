@@ -84,8 +84,11 @@ pub trait GroupValues: Send {
     /// row in `cols`.
     ///
     /// If a row has the same value as a previous row, the same group id is
-    /// assigned. If a row has a new value, the next available group id is
-    /// assigned.
+    /// assigned. If a row has a new value, a new group id is assigned.
+    ///
+    /// Newly allocated group ids are contiguous, but their assignment order
+    /// need not match input row order. Callers must not assume that the first
+    /// new row in `cols` receives the smallest new group id.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
 
     /// Calculates the group id for each input row of `cols` like

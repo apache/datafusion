@@ -5,6 +5,7 @@
 use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Args;
+use datafusion::execution::byte_size::parse_byte_size;
 use datafusion::{
     execution::{
         disk_manager::DiskManagerBuilder,
@@ -90,48 +91,6 @@ pub struct CommonOpt {
     /// FIFO that this process reports `ready` / `elapsed` to. Requires --lockstep-in
     #[arg(long = "lockstep-out", requires = "lockstep_in")]
     pub lockstep_out: Option<PathBuf>,
-}
-
-/// Session configuration overrides shared by query benchmarks.
-///
-/// Only explicitly supplied CLI arguments override `SessionConfig::from_env()`.
-#[derive(Debug, Args, Clone, Default)]
-pub struct QueryOpt {
-    /// Disable collection of statistics (and cost based optimizations).
-    #[arg(short = 'S', long = "disable-statistics")]
-    disable_statistics: bool,
-
-    /// Prefer hash joins over sort merge joins.
-    #[arg(short = 'j', long = "prefer_hash_join")]
-    prefer_hash_join: Option<bool>,
-
-    /// Allow Piecewise Merge Join instead of Nested Loop Join.
-    #[arg(short = 'w', long = "enable_piecewise_merge_join")]
-    enable_piecewise_merge_join: Option<bool>,
-
-    /// How many bytes to buffer on the probe side of hash joins.
-    #[arg(long)]
-    hash_join_buffering_capacity: Option<usize>,
-}
-
-impl QueryOpt {
-    /// Read standard environment settings, then apply explicit CLI overrides.
-    pub fn config(&self, common: &CommonOpt) -> Result<SessionConfig> {
-        let mut config = common.config()?;
-        if self.disable_statistics {
-            config = config.with_collect_statistics(false);
-        }
-        if let Some(value) = self.prefer_hash_join {
-            config.options_mut().optimizer.prefer_hash_join = value;
-        }
-        if let Some(value) = self.enable_piecewise_merge_join {
-            config.options_mut().optimizer.enable_piecewise_merge_join = value;
-        }
-        if let Some(value) = self.hash_join_buffering_capacity {
-            config.options_mut().execution.hash_join_buffering_capacity = value;
-        }
-        Ok(config)
-    }
 }
 
 impl CommonOpt {
@@ -231,28 +190,13 @@ impl CommonOpt {
     }
 }
 
-/// Parse capacity limit from string to number of bytes by allowing units: K, M and G.
-/// Supports formats like '1.5G' -> 1610612736, '100M' -> 104857600
+/// Parses a capacity limit such as `1.5G`, `100M` or `1025` into a number of
+/// bytes with [`parse_byte_size`].
 fn parse_capacity_limit(limit: &str) -> Result<usize, String> {
-    if limit.trim().is_empty() {
-        return Err("Capacity limit cannot be empty".to_string());
-    }
-    let (number, unit) = limit.split_at(limit.len() - 1);
-    let number: f64 = number
-        .parse()
-        .map_err(|_| format!("Failed to parse number from capacity limit '{limit}'"))?;
-    if number.is_sign_negative() || number.is_infinite() {
-        return Err("Limit value should be positive finite number".to_string());
-    }
-
-    match unit {
-        "K" => Ok((number * 1024.0) as usize),
-        "M" => Ok((number * 1024.0 * 1024.0) as usize),
-        "G" => Ok((number * 1024.0 * 1024.0 * 1024.0) as usize),
-        _ => Err(format!(
-            "Unsupported unit '{unit}' in capacity limit '{limit}'. Unit must be one of: 'K', 'M', 'G'"
-        )),
-    }
+    let bytes = parse_byte_size(limit)
+        .map_err(|e| format!("Invalid capacity limit '{limit}': {e}"))?;
+    usize::try_from(bytes)
+        .map_err(|_| format!("Invalid capacity limit '{limit}': the value is too large"))
 }
 
 #[cfg(test)]
@@ -263,8 +207,6 @@ mod tests {
     struct TestOptions {
         #[command(flatten)]
         common: CommonOpt,
-        #[command(flatten)]
-        query: QueryOpt,
     }
 
     #[test]
@@ -282,17 +224,10 @@ mod tests {
                     "512",
                     "--sort-spill-reservation-bytes",
                     "2M",
-                    "--prefer_hash_join",
-                    "true",
-                    "--enable_piecewise_merge_join",
-                    "false",
-                    "--hash-join-buffering-capacity",
-                    "0",
-                    "--disable-statistics",
                 ]);
             }
             let options = TestOptions::try_parse_from(args).unwrap();
-            let config = options.query.config(&options.common).unwrap();
+            let config = options.common.config().unwrap();
             let settings = config.options();
             let cli = mode == "cli";
             assert_eq!(
@@ -307,13 +242,6 @@ mod tests {
                 settings.execution.sort_spill_reservation_bytes,
                 if cli { 2 * 1024 * 1024 } else { 1048576 }
             );
-            assert_eq!(settings.optimizer.prefer_hash_join, cli);
-            assert_eq!(settings.optimizer.enable_piecewise_merge_join, !cli);
-            assert_eq!(
-                settings.execution.hash_join_buffering_capacity,
-                if cli { 0 } else { 4096 }
-            );
-            assert!(!settings.execution.collect_statistics);
 
             // The SQL runner uses the same standard environment settings.
             if !cli {
@@ -354,19 +282,10 @@ mod tests {
                     "DATAFUSION_EXECUTION_SORT_SPILL_RESERVATION_BYTES",
                     "1048576",
                 )
-                .env("DATAFUSION_OPTIMIZER_PREFER_HASH_JOIN", "false")
-                .env("DATAFUSION_OPTIMIZER_ENABLE_PIECEWISE_MERGE_JOIN", "true")
-                .env("DATAFUSION_EXECUTION_HASH_JOIN_BUFFERING_CAPACITY", "4096")
-                .env(
-                    "DATAFUSION_EXECUTION_COLLECT_STATISTICS",
-                    if mode == "cli" { "true" } else { "false" },
-                )
                 // Obsolete aliases must not override the standard settings.
                 .env("PARTITIONS", "8")
                 .env("BATCH_SIZE", "1024")
                 .env("SORT_SPILL_RESERVATION_BYTES", "8M")
-                .env("PREFER_HASH_JOIN", "true")
-                .env("HASH_JOIN_BUFFERING_CAPACITY", "0")
                 .output()
                 .unwrap();
             assert!(
@@ -423,6 +342,7 @@ mod tests {
         assert_eq!(parse_capacity_limit("100K").unwrap(), 102400);
         assert_eq!(parse_capacity_limit("1.5M").unwrap(), 1572864);
         assert_eq!(parse_capacity_limit("2G").unwrap(), 2147483648);
+        assert_eq!(parse_capacity_limit("1025").unwrap(), 1025);
 
         // Test invalid unit
         assert!(parse_capacity_limit("500X").is_err());
@@ -438,5 +358,10 @@ mod tests {
 
         // Test negative infinite number
         assert!(parse_capacity_limit("-infM").is_err());
+
+        assert_eq!(
+            parse_capacity_limit("500X").unwrap_err(),
+            "Invalid capacity limit '500X': invalid byte size: unsupported unit 'X', expected K, M or G"
+        );
     }
 }

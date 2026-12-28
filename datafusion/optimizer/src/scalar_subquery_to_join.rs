@@ -300,7 +300,7 @@ fn contains_scalar_subquery_to_rewrite(expr: &Expr, physical_uncorrelated: bool)
         Ok(matches!(
             expr,
             Expr::ScalarSubquery(sq)
-                if !physical_uncorrelated || !sq.outer_ref_columns.is_empty()
+                if !physical_uncorrelated || sq.is_correlated()
         ))
     })
     .expect("Inner is always Ok")
@@ -322,8 +322,7 @@ impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
             // rewritten — uncorrelated ones are handled later by the physical
             // planner. When false, both are rewritten.
             Expr::ScalarSubquery(ref subquery)
-                if !self.physical_uncorrelated
-                    || !subquery.outer_ref_columns.is_empty() =>
+                if !self.physical_uncorrelated || subquery.is_correlated() =>
             {
                 let subquery = subquery.clone();
                 let scalar_expr = subquery
@@ -471,7 +470,7 @@ fn build_join(
         // `CASE expr WHEN` comparison rule never applies, and the only type
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
-        let mut expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
+        let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
         let having_arm = pull_up
             .pull_up_having_expr
             .as_ref()
@@ -495,10 +494,8 @@ fn build_join(
                 builder = builder.when(when_expr.clone(), then_expr.clone());
             }
             let compensation_expr = builder.otherwise(Expr::Column(value_col.clone()))?;
-            compensation_exprs.insert(
-                value_col,
-                compensation_expr.rewrite(&mut expr_rewrite).data()?,
-            );
+            compensation_exprs
+                .insert(value_col, expr_rewrite.coerce_expr(compensation_expr)?);
         }
     }
 

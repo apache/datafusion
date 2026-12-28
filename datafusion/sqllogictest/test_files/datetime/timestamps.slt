@@ -575,6 +575,68 @@ SELECT
 ----
 NULL NULL
 
+# Strings before the epoch with digits finer than the target unit are floored,
+# the same as strings after the epoch
+# https://github.com/apache/datafusion/issues/28499
+query PPP
+SELECT
+  to_timestamp_seconds('1960-06-15T12:30:45.1'),
+  to_timestamp_seconds('1969-12-31T23:59:59.5'),
+  to_timestamp_seconds('2020-06-15T12:30:45.9')
+----
+1960-06-15T12:30:45 1969-12-31T23:59:59 2020-06-15T12:30:45
+
+query PPPP
+SELECT
+  to_timestamp_millis('1960-06-15T12:30:45.1239'),
+  to_timestamp_millis('2020-06-15T12:30:45.1239'),
+  to_timestamp_micros('1960-06-15T12:30:45.1234569'),
+  to_timestamp_micros('2020-06-15T12:30:45.1234569')
+----
+1960-06-15T12:30:45.123 2020-06-15T12:30:45.123 1960-06-15T12:30:45.123456 2020-06-15T12:30:45.123456
+
+# Strings before the epoch that are exact in the target unit are unchanged
+query PPP
+SELECT
+  to_timestamp_seconds('1960-06-15T12:30:45'),
+  to_timestamp_millis('1960-06-15T12:30:45.123'),
+  to_timestamp_micros('1960-06-15T12:30:45.123456')
+----
+1960-06-15T12:30:45 1960-06-15T12:30:45.123 1960-06-15T12:30:45.123456
+
+# Same with a format string
+query PPP
+SELECT
+  to_timestamp_seconds('1960-06-15 12:30:45.9', '%Y-%m-%d %H:%M:%S%.f'),
+  to_timestamp_millis('1960-06-15 12:30:45.1239', '%Y-%m-%d %H:%M:%S%.f'),
+  to_timestamp_micros('1960-06-15 12:30:45.1234569', '%Y-%m-%d %H:%M:%S%.f')
+----
+1960-06-15T12:30:45 1960-06-15T12:30:45.123 1960-06-15T12:30:45.123456
+
+# Same with array input
+query TPP
+SELECT value, to_timestamp_seconds(value), to_timestamp_seconds(value, '%Y-%m-%dT%H:%M:%S%.f')
+FROM (
+  VALUES
+    ('1960-06-15T12:30:45.1'),
+    ('1969-12-31T23:59:59.999999999'),
+    ('1970-01-01T00:00:00.999999999')
+) AS t(value)
+ORDER BY value
+----
+1960-06-15T12:30:45.1 1960-06-15T12:30:45 1960-06-15T12:30:45
+1969-12-31T23:59:59.999999999 1969-12-31T23:59:59 1969-12-31T23:59:59
+1970-01-01T00:00:00.999999999 1970-01-01T00:00:00 1970-01-01T00:00:00
+
+# to_unixtime parses strings through to_timestamp_seconds
+query III
+SELECT
+  to_unixtime('1960-06-15T12:30:45.9'),
+  to_unixtime('1960-06-15T12:30:45'),
+  to_unixtime('1969-12-31T23:59:59.5')
+----
+-301231755 -301231755 -1
+
 # to_timestamp float inputs
 
 query PPP

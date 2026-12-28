@@ -96,7 +96,8 @@ impl SpillPoolWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if disk I/O fails or disk quota is exceeded.
+    /// Returns an error if disk I/O fails or disk quota is exceeded. The reader
+    /// then never returns `batch`, so the caller can send it another way.
     pub fn push_batch(&self, batch: &RecordBatch) -> Result<()> {
         self.inner.push_batch(batch)
     }
@@ -147,19 +148,8 @@ impl Drop for SpillPoolSink {
 
             for file in files {
                 let mut file_shared = file.lock();
-
-                // Finish the current writer if it exists
-                if let Some(mut writer) = file_shared.writer.take() {
-                    // Ignore errors on drop - we're in destructor
-                    let _ = writer.finish();
-                }
-
-                // Mark as finished so readers know not to wait for more data
-                file_shared.writer_finished = true;
-
-                // Wake reader waiting on this file (it's now finished)
-                file_shared.wake();
-                drop(file_shared);
+                // Ignore errors on drop - we're in destructor
+                let _ = finish_active_file(&mut file_shared);
             }
 
             shared = self.shared.lock();
@@ -188,7 +178,8 @@ impl SpillPoolSink {
     ///
     /// # Errors
     ///
-    /// Returns an error if disk I/O fails or disk quota is exceeded.
+    /// Returns an error if disk I/O fails or disk quota is exceeded. The reader
+    /// then never returns `batch`, so the caller can send it another way.
     pub fn push_batch(&self, batch: &RecordBatch) -> Result<()> {
         if batch.num_rows() == 0 {
             // Skip empty batches
@@ -238,10 +229,15 @@ impl SpillPoolSink {
         let mut file_shared = write_file.lock();
 
         // Append the batch
-        if let Some(ref mut writer) = file_shared.writer {
-            writer.append_batch(batch)?;
-            // make sure we flush the writer for readers
-            writer.flush()?;
+        if let Some(writer) = &mut file_shared.writer {
+            if let Err(err) = writer.append_batch(batch).and_then(|_| writer.flush()) {
+                // Finalize the failed file immediately instead of returning it to
+                // `open_write_files`, otherwise `SpillPoolSink::drop` misses it and
+                // `SpillPoolReader` hangs forever waiting for `writer_finished`.
+                let _ = finish_active_file(&mut file_shared);
+                file_shared.discard_if_empty();
+                return Err(err);
+            }
             file_shared.batches_written += 1;
             file_shared.estimated_size += batch_size;
         }
@@ -252,14 +248,15 @@ impl SpillPoolSink {
         let max_file_size_reached = file_shared.estimated_size > self.max_file_size_bytes;
 
         if max_file_size_reached {
-            // Finish the IPC writer
-            if let Some(mut writer) = file_shared.writer.take() {
-                writer.finish()?;
+            // Mark finished and wake reader even if `finish()` errors so the
+            // file is never left orphaned in `SpillPoolReader`.
+            if let Err(err) = finish_active_file(&mut file_shared) {
+                // The caller still has the batch and may send it another way, so
+                // the reader must not return it too.
+                file_shared.batches_written -= 1;
+                file_shared.discard_if_empty();
+                return Err(err);
             }
-            // Mark as finished so readers know not to wait for more data
-            file_shared.writer_finished = true;
-            // Wake reader waiting on this file (it's now finished)
-            file_shared.wake();
 
             // Don't place `write_file` back in the `open_write_files` queue so we don't
             // try writing to it again
@@ -273,6 +270,16 @@ impl SpillPoolSink {
 
         Ok(())
     }
+}
+
+fn finish_active_file(file_shared: &mut ActiveSpillFileShared) -> Result<()> {
+    let finish_result = file_shared
+        .writer
+        .take()
+        .map_or(Ok(()), |mut writer| writer.finish().map(|_| ()));
+    file_shared.writer_finished = true;
+    file_shared.wake();
+    finish_result
 }
 
 /// Creates a paired writer and reader for a spill pool with SPSC (single-producer,
@@ -530,6 +537,14 @@ impl ActiveSpillFileShared {
     /// Registers a waker to be notified when new data is written to this file
     fn register_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
+    }
+
+    /// Deletes a file whose only write failed, which returns its disk quota. The
+    /// reader would keep it until its next poll, which may never come.
+    fn discard_if_empty(&mut self) {
+        if self.batches_written == 0 {
+            self.file = None;
+        }
     }
 
     /// Wakes the reader waiting on this file
@@ -1969,6 +1984,282 @@ mod tests {
         Ok(())
     }
 
+    fn spill_manager_with_quota(max_bytes: usize) -> Result<Arc<SpillManager>> {
+        let disk_manager = DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::OsTmpDirectory)
+            .with_max_temp_directory_size(max_bytes as u64);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(disk_manager)
+            .build_arc()?;
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        Ok(Arc::new(SpillManager::new(
+            runtime,
+            metrics,
+            create_test_schema(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn test_push_batch_error_on_new_file_does_not_hang_reader() -> Result<()> {
+        let spill_manager = spill_manager_with_quota(512)?;
+        let (writer, mut reader) = spsc_channel(1024 * 1024, spill_manager);
+
+        let big_batch = create_test_batch(0, 500);
+        assert!(writer.push_batch(&big_batch).is_err());
+        drop(writer);
+
+        let next = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must not hang after failed push_batch and writer drop");
+        assert!(next.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_push_batch_error_on_existing_open_file_drains_prior_batches()
+    -> Result<()> {
+        // Quota allows one small batch (10 rows) but rejects a large second batch.
+        let spill_manager = spill_manager_with_quota(2048)?;
+        let (writer, mut reader) = spsc_channel(1024 * 1024, spill_manager);
+
+        let small_batch = create_test_batch(0, 10);
+        writer.push_batch(&small_batch)?;
+
+        let big_batch = create_test_batch(10, 2000);
+        assert!(writer.push_batch(&big_batch).is_err());
+        drop(writer);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must yield prior flushed batch")
+            .expect("expected first batch")?;
+        assert_eq!(first.num_rows(), 10);
+
+        let end = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must signal EOF instead of hanging on orphaned file");
+        assert!(end.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mpsc_push_batch_error_with_remaining_writer_does_not_orphan_file()
+    -> Result<()> {
+        let spill_manager = spill_manager_with_quota(2048)?;
+        let (writer1, mut reader) = mpsc_channel(1024 * 1024, spill_manager);
+        let writer2 = writer1.clone();
+
+        // Fail writer1 on a new file exceeding quota, then drop it while writer2 stays alive.
+        assert!(writer1.push_batch(&create_test_batch(0, 2000)).is_err());
+        drop(writer1);
+
+        // writer2 can still push a small batch within quota.
+        writer2.push_batch(&create_test_batch(100, 10))?;
+        drop(writer2);
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must receive writer2 batch")
+            .expect("expected writer2 batch")?;
+        assert_eq!(id_of(&batch), 100);
+
+        let end = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must reach EOF cleanly");
+        assert!(end.is_none());
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum WriterFailMode {
+        Flush,
+        Finish,
+    }
+
+    struct FailingWriterFactory {
+        inner: Arc<DiskManager>,
+        fail_mode: WriterFailMode,
+        should_fail: Arc<AtomicBool>,
+    }
+
+    impl TempFileFactory for FailingWriterFactory {
+        fn create_temp_file(&self, file_extension: &str) -> Result<Arc<dyn SpillFile>> {
+            Ok(Arc::new(FailingWriterFile {
+                inner: self.inner.create_tmp_file(file_extension)?,
+                fail_mode: self.fail_mode,
+                should_fail: Arc::clone(&self.should_fail),
+            }))
+        }
+    }
+
+    struct FailingWriterFile {
+        inner: Arc<dyn SpillFile>,
+        fail_mode: WriterFailMode,
+        should_fail: Arc<AtomicBool>,
+    }
+
+    impl SpillFile for FailingWriterFile {
+        fn path(&self) -> Option<&std::path::Path> {
+            self.inner.path()
+        }
+
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+
+        fn read_stream(
+            &self,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>> {
+            self.inner.read_stream()
+        }
+
+        fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
+            Ok(Box::new(FailingSpillWriter {
+                inner: self.inner.open_writer()?,
+                fail_mode: self.fail_mode,
+                should_fail: Arc::clone(&self.should_fail),
+            }))
+        }
+    }
+
+    struct FailingSpillWriter {
+        inner: Box<dyn SpillWriter>,
+        fail_mode: WriterFailMode,
+        should_fail: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for FailingSpillWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if matches!(self.fail_mode, WriterFailMode::Flush)
+                && self.should_fail.load(Ordering::Acquire)
+            {
+                return Err(std::io::Error::other("injected spill flush failure"));
+            }
+            self.inner.flush()
+        }
+    }
+
+    impl SpillWriter for FailingSpillWriter {
+        fn finish(&mut self) -> Result<()> {
+            if matches!(self.fail_mode, WriterFailMode::Finish)
+                && self.should_fail.load(Ordering::Acquire)
+            {
+                return Err(exec_datafusion_err!("injected spill finish failure"));
+            }
+            self.inner.finish()
+        }
+    }
+
+    fn spill_manager_with_writer_failure(
+        fail_mode: WriterFailMode,
+        should_fail: Arc<AtomicBool>,
+    ) -> Result<Arc<SpillManager>> {
+        let disk_manager = Arc::new(DiskManagerBuilder::default().build()?);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(
+                DiskManagerMode::Custom(Arc::new(FailingWriterFactory {
+                    inner: disk_manager,
+                    fail_mode,
+                    should_fail,
+                })),
+            ))
+            .build_arc()?;
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        Ok(Arc::new(SpillManager::new(
+            runtime,
+            metrics,
+            create_test_schema(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn test_push_batch_finish_error_on_rotation_does_not_hang_reader() -> Result<()>
+    {
+        let should_fail = Arc::new(AtomicBool::new(true));
+        let spill_manager =
+            spill_manager_with_writer_failure(WriterFailMode::Finish, should_fail)?;
+        // The second batch triggers `max_file_size_reached` -> `finish_active_file`.
+        let first = create_test_batch(0, 10);
+        let (writer, mut reader) =
+            spsc_channel(first.get_array_memory_size(), spill_manager);
+        writer.push_batch(&first)?;
+
+        let err = writer
+            .push_batch(&create_test_batch(10, 10))
+            .expect_err("expected finish failure on rotation");
+        assert!(err.to_string().contains("injected spill finish failure"));
+        drop(writer);
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must yield the batch before the failed one")
+            .expect("expected batch")?;
+        assert_eq!(id_of(&batch), 0);
+
+        let end = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must not hang after finish() error");
+        assert!(end.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_push_batch_flush_error_wakes_parked_reader() -> Result<()> {
+        let should_fail = Arc::new(AtomicBool::new(false));
+        let spill_manager = spill_manager_with_writer_failure(
+            WriterFailMode::Flush,
+            Arc::clone(&should_fail),
+        )?;
+        let (writer1, mut reader) = mpsc_channel(1024 * 1024, spill_manager);
+        let writer2 = writer1.clone();
+
+        // Write one valid batch and drain it so the reader parks on `ActiveSpillFileShared::waker`.
+        writer1.push_batch(&create_test_batch(0, 10))?;
+        let first = reader.next().await.expect("expected first batch")?;
+        assert_eq!(first.num_rows(), 10);
+
+        struct FlagWaker(AtomicBool);
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(
+            reader.poll_next_unpin(&mut cx),
+            std::task::Poll::Pending
+        ));
+
+        // Now fail `flush()` on the active file; `finish_active_file` must mark it
+        // finished and wake the reader so a subsequent batch from `writer2` is read.
+        should_fail.store(true, Ordering::Release);
+        assert!(writer1.push_batch(&create_test_batch(10, 10)).is_err());
+        assert!(woken.0.load(Ordering::Acquire));
+        drop(writer1);
+
+        should_fail.store(false, Ordering::Release);
+        writer2.push_batch(&create_test_batch(20, 5))?;
+        drop(writer2);
+
+        let second = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must not hang on failed flush file")
+            .expect("expected writer2 batch")?;
+        assert_eq!(id_of(&second), 20);
+
+        let end = tokio::time::timeout(Duration::from_secs(2), reader.next())
+            .await
+            .expect("reader must reach EOF cleanly");
+        assert!(end.is_none());
+        Ok(())
+    }
+
     fn id_of(batch: &RecordBatch) -> i32 {
         batch
             .column(0)
@@ -1976,5 +2267,36 @@ mod tests {
             .downcast_ref::<Int32Array>()
             .unwrap()
             .value(0)
+    }
+
+    #[tokio::test]
+    async fn test_failed_push_batch_leaves_nothing_in_the_pool() -> Result<()> {
+        let push = |quota: u64| -> Result<_> {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_max_temp_directory_size(quota)
+                .build_arc()?;
+            let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+            let schema = create_test_schema();
+            let manager = SpillManager::new(Arc::clone(&runtime), metrics, schema);
+            // `max_file_size_bytes = 1` finishes the file after the first batch
+            let (writer, reader) = spsc_channel(1, Arc::new(manager));
+            let result = writer.push_batch(&create_test_batch(0, 500));
+            let disk = runtime.disk_manager.spilling_progress();
+            Ok((result, disk.current_bytes, disk.active_files_count, reader))
+        };
+
+        let (result, file_bytes, _, _reader) = push(u64::MAX)?;
+        result?;
+        // Fails on the schema, on the batch, and on the end marker
+        for quota in [1, file_bytes / 2, file_bytes - 1] {
+            let (result, bytes, files, mut reader) = push(quota)?;
+            assert!(result.is_err());
+            assert_eq!((bytes, files), (0, 0), "quota {quota}");
+            assert!(matches!(
+                futures::FutureExt::now_or_never(reader.next()),
+                Some(None)
+            ));
+        }
+        Ok(())
     }
 }

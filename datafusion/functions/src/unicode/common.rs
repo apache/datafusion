@@ -16,10 +16,26 @@ use datafusion_common::cast::{
     as_generic_string_array, as_int64_array, as_string_view_array,
 };
 use datafusion_common::exec_err;
-use datafusion_expr::ColumnarValue;
+use datafusion_common::types::{logical_int64, logical_string};
+use datafusion_expr::{
+    Coercion, ColumnarValue, Signature, TypeSignature, TypeSignatureClass, Volatility,
+};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
+
+pub(super) fn string_count_signature(string_args: usize) -> Signature {
+    // Preserve the previous signatures' implicit casting of text arguments.
+    let text =
+        Coercion::new_implicit_native(logical_string(), vec![TypeSignatureClass::Any]);
+    let mut args = vec![text; string_args];
+    // Match substr: accept integer counts and let DataFusion cast them to Int64.
+    args.push(Coercion::new_implicit_native(
+        logical_int64(),
+        vec![TypeSignatureClass::Integer],
+    ));
+    Signature::new(TypeSignature::Coercible(args), Volatility::Immutable)
+}
 
 /// If `cv` is a non-null scalar string, return its value.
 pub(crate) fn try_as_scalar_str(cv: &ColumnarValue) -> Option<&str> {

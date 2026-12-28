@@ -117,7 +117,9 @@ fn coerce_schema(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        exprs, input, schema,
+    )?))
 }
 
 /// `UnionExec`: `UNION ALL` execution plan.
@@ -461,8 +463,8 @@ impl ExecutionPlan for UnionExec {
     ///
     /// A union with several partitions sits below a per-partition sort under a
     /// [`SortPreservingMergeExec`], so the merge across partitions is already
-    /// in place, or below a [`CoalescePartitionsExec`], which keeps an `Exact`
-    /// input over several partitions as it was.
+    /// in place, or below a [`CoalescePartitionsExec`], which gives way to a
+    /// merge.
     ///
     /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
     /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
@@ -1243,15 +1245,19 @@ mod tests {
         // <https://github.com/apache/datafusion/issues/15394>.
         let task_ctx = Arc::new(TaskContext::default());
 
-        let schema_not_null =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let schema_not_null = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("a", DataType::Int32, false)],
+            Metadata::from([("source".to_owned(), "left".to_owned())]),
+        ));
         let batch_not_null = RecordBatch::try_new(
             Arc::clone(&schema_not_null),
             vec![Arc::new(arrow::array::Int32Array::from(vec![1, 2]))],
         )?;
 
-        let schema_nullable =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let schema_nullable = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("a", DataType::Int32, true)],
+            Metadata::from([("source".to_owned(), "right".to_owned())]),
+        ));
         let batch_nullable = RecordBatch::try_new(
             Arc::clone(&schema_nullable),
             vec![Arc::new(arrow::array::Int32Array::from(vec![3, 4]))],
@@ -1855,12 +1861,14 @@ mod tests {
 
         // Field and schema metadata are merged in input order, so the last
         // input wins regardless of which field supplies the nullability.
-        for nullability in [
-            [false, false, false],
-            [true, false, false],
-            [false, true, false],
-            [false, false, true],
-            [true, true, true],
+        for (nullability, vary_fields) in [
+            ([false, false, false], true),
+            ([true, false, false], true),
+            ([false, true, false], true),
+            ([false, false, true], true),
+            ([true, true, true], true),
+            // Identical fields use plain Column expressions during schema coercion.
+            ([false, false, false], false),
         ] {
             let inputs = nullability
                 .iter()
@@ -1870,9 +1878,12 @@ mod tests {
                         ("shared".to_owned(), format!("input{i}")),
                         (format!("only{i}"), "kept".to_owned()),
                     ]);
-                    let field =
+                    let field = if vary_fields {
                         Field::new(format!("value{i}"), DataType::Int32, nullable)
-                            .with_metadata(metadata.clone());
+                            .with_metadata(metadata.clone())
+                    } else {
+                        Field::new("value0", DataType::Int32, nullable)
+                    };
                     let schema =
                         Arc::new(Schema::new_with_metadata(vec![field], metadata));
                     let batch = RecordBatch::try_new(
@@ -1894,13 +1905,21 @@ mod tests {
             let expected_schema = Arc::new(Schema::new_with_metadata(
                 vec![
                     Field::new("value0", DataType::Int32, nullability.contains(&true))
-                        .with_metadata(expected_metadata.clone()),
+                        .with_metadata(if vary_fields {
+                            expected_metadata.clone()
+                        } else {
+                            Metadata::default()
+                        }),
                 ],
                 expected_metadata,
             ));
 
             let union = UnionExec::try_new(inputs)?;
-            assert_eq!(union.schema(), expected_schema, "{nullability:?}");
+            assert_eq!(
+                union.schema(),
+                expected_schema,
+                "{nullability:?}, vary_fields={vary_fields}"
+            );
             let batches = collect(union, Arc::new(TaskContext::default())).await?;
             datafusion_common::assert_batches_sorted_eq!(
                 [
@@ -1916,9 +1935,9 @@ mod tests {
             );
             for batch in batches {
                 assert_eq!(
-                    batch.schema().fields(),
-                    expected_schema.fields(),
-                    "{nullability:?}"
+                    batch.schema(),
+                    expected_schema,
+                    "output batch schema for {nullability:?}, vary_fields={vary_fields}"
                 );
             }
         }

@@ -3073,136 +3073,6 @@ impl<'de> serde::Deserialize<'de> for CastNode {
         deserializer.deserialize_struct("datafusion.CastNode", FIELDS, GeneratedVisitor)
     }
 }
-impl serde::Serialize for CoalesceBatchesExecNode {
-    #[allow(deprecated)]
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut len = 0;
-        if self.input.is_some() {
-            len += 1;
-        }
-        if self.target_batch_size != 0 {
-            len += 1;
-        }
-        if self.fetch.is_some() {
-            len += 1;
-        }
-        let mut struct_ser = serializer.serialize_struct("datafusion.CoalesceBatchesExecNode", len)?;
-        if let Some(v) = self.input.as_ref() {
-            struct_ser.serialize_field("input", v)?;
-        }
-        if self.target_batch_size != 0 {
-            struct_ser.serialize_field("targetBatchSize", &self.target_batch_size)?;
-        }
-        if let Some(v) = self.fetch.as_ref() {
-            struct_ser.serialize_field("fetch", v)?;
-        }
-        struct_ser.end()
-    }
-}
-impl<'de> serde::Deserialize<'de> for CoalesceBatchesExecNode {
-    #[allow(deprecated)]
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        const FIELDS: &[&str] = &[
-            "input",
-            "target_batch_size",
-            "targetBatchSize",
-            "fetch",
-        ];
-
-        #[allow(clippy::enum_variant_names)]
-        enum GeneratedField {
-            Input,
-            TargetBatchSize,
-            Fetch,
-        }
-        impl<'de> serde::Deserialize<'de> for GeneratedField {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct GeneratedVisitor;
-
-                impl serde::de::Visitor<'_> for GeneratedVisitor {
-                    type Value = GeneratedField;
-
-                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        write!(formatter, "expected one of: {:?}", &FIELDS)
-                    }
-
-                    #[allow(unused_variables)]
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
-                    where
-                        E: serde::de::Error,
-                    {
-                        match value {
-                            "input" => Ok(GeneratedField::Input),
-                            "targetBatchSize" | "target_batch_size" => Ok(GeneratedField::TargetBatchSize),
-                            "fetch" => Ok(GeneratedField::Fetch),
-                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
-                        }
-                    }
-                }
-                deserializer.deserialize_identifier(GeneratedVisitor)
-            }
-        }
-        struct GeneratedVisitor;
-        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
-            type Value = CoalesceBatchesExecNode;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct datafusion.CoalesceBatchesExecNode")
-            }
-
-            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CoalesceBatchesExecNode, V::Error>
-                where
-                    V: serde::de::MapAccess<'de>,
-            {
-                let mut input__ = None;
-                let mut target_batch_size__ = None;
-                let mut fetch__ = None;
-                while let Some(k) = map_.next_key()? {
-                    match k {
-                        GeneratedField::Input => {
-                            if input__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("input"));
-                            }
-                            input__ = map_.next_value()?;
-                        }
-                        GeneratedField::TargetBatchSize => {
-                            if target_batch_size__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("targetBatchSize"));
-                            }
-                            target_batch_size__ = 
-                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
-                            ;
-                        }
-                        GeneratedField::Fetch => {
-                            if fetch__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("fetch"));
-                            }
-                            fetch__ = 
-                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
-                            ;
-                        }
-                    }
-                }
-                Ok(CoalesceBatchesExecNode {
-                    input: input__,
-                    target_batch_size: target_batch_size__.unwrap_or_default(),
-                    fetch: fetch__,
-                })
-            }
-        }
-        deserializer.deserialize_struct("datafusion.CoalesceBatchesExecNode", FIELDS, GeneratedVisitor)
-    }
-}
 impl serde::Serialize for CoalescePartitionsExecNode {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -5498,6 +5368,118 @@ impl<'de> serde::Deserialize<'de> for CubeNode {
         deserializer.deserialize_struct("datafusion.CubeNode", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for CustomFileExtensionNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.payload.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.CustomFileExtensionNode", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.payload.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("payload", pbjson::private::base64::encode(&self.payload).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CustomFileExtensionNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "payload",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Payload,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "payload" => Ok(GeneratedField::Payload),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CustomFileExtensionNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.CustomFileExtensionNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CustomFileExtensionNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut payload__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Payload => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("payload"));
+                            }
+                            payload__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(CustomFileExtensionNode {
+                    name: name__.unwrap_or_default(),
+                    payload: payload__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.CustomFileExtensionNode", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for CustomTableScanNode {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -6243,6 +6225,77 @@ impl<'de> serde::Deserialize<'de> for DateUnit {
                 match value {
                     "Day" => Ok(DateUnit::Day),
                     "DateMillisecond" => Ok(DateUnit::DateMillisecond),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for DependencyMode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Single => "DEPENDENCY_MODE_SINGLE",
+            Self::Multi => "DEPENDENCY_MODE_MULTI",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for DependencyMode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "DEPENDENCY_MODE_SINGLE",
+            "DEPENDENCY_MODE_MULTI",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl serde::de::Visitor<'_> for GeneratedVisitor {
+            type Value = DependencyMode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "DEPENDENCY_MODE_SINGLE" => Ok(DependencyMode::Single),
+                    "DEPENDENCY_MODE_MULTI" => Ok(DependencyMode::Multi),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }
@@ -7832,6 +7885,242 @@ impl<'de> serde::Deserialize<'de> for ExtensionFileSourceNode {
             }
         }
         deserializer.deserialize_struct("datafusion.ExtensionFileSourceNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ExtensionFunctionNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.payload.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ExtensionFunctionNode", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.payload.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("payload", pbjson::private::base64::encode(&self.payload).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ExtensionFunctionNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "payload",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Payload,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "payload" => Ok(GeneratedField::Payload),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ExtensionFunctionNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.ExtensionFunctionNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ExtensionFunctionNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut payload__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Payload => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("payload"));
+                            }
+                            payload__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(ExtensionFunctionNode {
+                    name: name__.unwrap_or_default(),
+                    payload: payload__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.ExtensionFunctionNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for FileExtensionNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.extension_type.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.FileExtensionNode", len)?;
+        if let Some(v) = self.extension_type.as_ref() {
+            match v {
+                file_extension_node::ExtensionType::ParquetAccessPlan(v) => {
+                    struct_ser.serialize_field("parquetAccessPlan", v)?;
+                }
+                file_extension_node::ExtensionType::ParquetRowSelection(v) => {
+                    struct_ser.serialize_field("parquetRowSelection", v)?;
+                }
+                file_extension_node::ExtensionType::Custom(v) => {
+                    struct_ser.serialize_field("custom", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for FileExtensionNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "parquet_access_plan",
+            "parquetAccessPlan",
+            "parquet_row_selection",
+            "parquetRowSelection",
+            "custom",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            ParquetAccessPlan,
+            ParquetRowSelection,
+            Custom,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "parquetAccessPlan" | "parquet_access_plan" => Ok(GeneratedField::ParquetAccessPlan),
+                            "parquetRowSelection" | "parquet_row_selection" => Ok(GeneratedField::ParquetRowSelection),
+                            "custom" => Ok(GeneratedField::Custom),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FileExtensionNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.FileExtensionNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<FileExtensionNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut extension_type__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::ParquetAccessPlan => {
+                            if extension_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("parquetAccessPlan"));
+                            }
+                            extension_type__ = map_.next_value::<::std::option::Option<_>>()?.map(file_extension_node::ExtensionType::ParquetAccessPlan)
+;
+                        }
+                        GeneratedField::ParquetRowSelection => {
+                            if extension_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("parquetRowSelection"));
+                            }
+                            extension_type__ = map_.next_value::<::std::option::Option<_>>()?.map(file_extension_node::ExtensionType::ParquetRowSelection)
+;
+                        }
+                        GeneratedField::Custom => {
+                            if extension_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("custom"));
+                            }
+                            extension_type__ = map_.next_value::<::std::option::Option<_>>()?.map(file_extension_node::ExtensionType::Custom)
+;
+                        }
+                    }
+                }
+                Ok(FileExtensionNode {
+                    extension_type: extension_type__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.FileExtensionNode", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for FileFormatKind {
@@ -9555,6 +9844,178 @@ impl<'de> serde::Deserialize<'de> for FullTableReference {
             }
         }
         deserializer.deserialize_struct("datafusion.FullTableReference", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for FunctionalDependence {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.source_indices.is_empty() {
+            len += 1;
+        }
+        if !self.target_indices.is_empty() {
+            len += 1;
+        }
+        if self.nullable {
+            len += 1;
+        }
+        if self.null_equality != 0 {
+            len += 1;
+        }
+        if self.mode != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.FunctionalDependence", len)?;
+        if !self.source_indices.is_empty() {
+            struct_ser.serialize_field("sourceIndices", &self.source_indices.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        }
+        if !self.target_indices.is_empty() {
+            struct_ser.serialize_field("targetIndices", &self.target_indices.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        }
+        if self.nullable {
+            struct_ser.serialize_field("nullable", &self.nullable)?;
+        }
+        if self.null_equality != 0 {
+            let v = super::datafusion_common::NullEquality::try_from(self.null_equality)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.null_equality)))?;
+            struct_ser.serialize_field("nullEquality", &v)?;
+        }
+        if self.mode != 0 {
+            let v = DependencyMode::try_from(self.mode)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.mode)))?;
+            struct_ser.serialize_field("mode", &v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for FunctionalDependence {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "source_indices",
+            "sourceIndices",
+            "target_indices",
+            "targetIndices",
+            "nullable",
+            "null_equality",
+            "nullEquality",
+            "mode",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            SourceIndices,
+            TargetIndices,
+            Nullable,
+            NullEquality,
+            Mode,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "sourceIndices" | "source_indices" => Ok(GeneratedField::SourceIndices),
+                            "targetIndices" | "target_indices" => Ok(GeneratedField::TargetIndices),
+                            "nullable" => Ok(GeneratedField::Nullable),
+                            "nullEquality" | "null_equality" => Ok(GeneratedField::NullEquality),
+                            "mode" => Ok(GeneratedField::Mode),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FunctionalDependence;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.FunctionalDependence")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<FunctionalDependence, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut source_indices__ = None;
+                let mut target_indices__ = None;
+                let mut nullable__ = None;
+                let mut null_equality__ = None;
+                let mut mode__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::SourceIndices => {
+                            if source_indices__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sourceIndices"));
+                            }
+                            source_indices__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
+                        GeneratedField::TargetIndices => {
+                            if target_indices__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("targetIndices"));
+                            }
+                            target_indices__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
+                        GeneratedField::Nullable => {
+                            if nullable__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nullable"));
+                            }
+                            nullable__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::NullEquality => {
+                            if null_equality__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nullEquality"));
+                            }
+                            null_equality__ = Some(map_.next_value::<super::datafusion_common::NullEquality>()? as i32);
+                        }
+                        GeneratedField::Mode => {
+                            if mode__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mode"));
+                            }
+                            mode__ = Some(map_.next_value::<DependencyMode>()? as i32);
+                        }
+                    }
+                }
+                Ok(FunctionalDependence {
+                    source_indices: source_indices__.unwrap_or_default(),
+                    target_indices: target_indices__.unwrap_or_default(),
+                    nullable: nullable__.unwrap_or_default(),
+                    null_equality: null_equality__.unwrap_or_default(),
+                    mode: mode__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.FunctionalDependence", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for GenerateSeriesArgsContainsNull {
@@ -14236,6 +14697,116 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
         deserializer.deserialize_struct("datafusion.ListingTableScanNode", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for LiteralNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.value.is_some() {
+            len += 1;
+        }
+        if !self.metadata.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.LiteralNode", len)?;
+        if let Some(v) = self.value.as_ref() {
+            struct_ser.serialize_field("value", v)?;
+        }
+        if !self.metadata.is_empty() {
+            struct_ser.serialize_field("metadata", &self.metadata)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for LiteralNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "value",
+            "metadata",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Value,
+            Metadata,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "value" => Ok(GeneratedField::Value),
+                            "metadata" => Ok(GeneratedField::Metadata),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = LiteralNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.LiteralNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<LiteralNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut value__ = None;
+                let mut metadata__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Value => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value__ = map_.next_value()?;
+                        }
+                        GeneratedField::Metadata => {
+                            if metadata__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("metadata"));
+                            }
+                            metadata__ = Some(
+                                map_.next_value::<std::collections::HashMap<_, _>>()?
+                            );
+                        }
+                    }
+                }
+                Ok(LiteralNode {
+                    value: value__,
+                    metadata: metadata__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.LiteralNode", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for LocalLimitExecNode {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -14571,6 +15142,9 @@ impl serde::Serialize for LogicalExprNode {
                 logical_expr_node::ExprType::LambdaVariable(v) => {
                     struct_ser.serialize_field("lambdaVariable", v)?;
                 }
+                logical_expr_node::ExprType::LiteralWithMetadata(v) => {
+                    struct_ser.serialize_field("literalWithMetadata", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -14638,6 +15212,8 @@ impl<'de> serde::Deserialize<'de> for LogicalExprNode {
             "lambda",
             "lambda_variable",
             "lambdaVariable",
+            "literal_with_metadata",
+            "literalWithMetadata",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -14676,6 +15252,7 @@ impl<'de> serde::Deserialize<'de> for LogicalExprNode {
             HigherOrderUdfExpr,
             Lambda,
             LambdaVariable,
+            LiteralWithMetadata,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -14731,6 +15308,7 @@ impl<'de> serde::Deserialize<'de> for LogicalExprNode {
                             "higherOrderUdfExpr" | "higher_order_udf_expr" => Ok(GeneratedField::HigherOrderUdfExpr),
                             "lambda" => Ok(GeneratedField::Lambda),
                             "lambdaVariable" | "lambda_variable" => Ok(GeneratedField::LambdaVariable),
+                            "literalWithMetadata" | "literal_with_metadata" => Ok(GeneratedField::LiteralWithMetadata),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -14989,6 +15567,13 @@ impl<'de> serde::Deserialize<'de> for LogicalExprNode {
                                 return Err(serde::de::Error::duplicate_field("lambdaVariable"));
                             }
                             expr_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_expr_node::ExprType::LambdaVariable)
+;
+                        }
+                        GeneratedField::LiteralWithMetadata => {
+                            if expr_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("literalWithMetadata"));
+                            }
+                            expr_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_expr_node::ExprType::LiteralWithMetadata)
 ;
                         }
                     }
@@ -15321,6 +15906,12 @@ impl serde::Serialize for LogicalPlanNode {
                 logical_plan_node::LogicalPlanType::AsOfJoin(v) => {
                     struct_ser.serialize_field("asOfJoin", v)?;
                 }
+                logical_plan_node::LogicalPlanType::MaterializedCte(v) => {
+                    struct_ser.serialize_field("materializedCte", v)?;
+                }
+                logical_plan_node::LogicalPlanType::MaterializedCteScan(v) => {
+                    struct_ser.serialize_field("materializedCteScan", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -15384,6 +15975,10 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             "emptyTableScan",
             "as_of_join",
             "asOfJoin",
+            "materialized_cte",
+            "materializedCte",
+            "materialized_cte_scan",
+            "materializedCteScan",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -15422,6 +16017,8 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             Dml,
             EmptyTableScan,
             AsOfJoin,
+            MaterializedCte,
+            MaterializedCteScan,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -15477,6 +16074,8 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
                             "dml" => Ok(GeneratedField::Dml),
                             "emptyTableScan" | "empty_table_scan" => Ok(GeneratedField::EmptyTableScan),
                             "asOfJoin" | "as_of_join" => Ok(GeneratedField::AsOfJoin),
+                            "materializedCte" | "materialized_cte" => Ok(GeneratedField::MaterializedCte),
+                            "materializedCteScan" | "materialized_cte_scan" => Ok(GeneratedField::MaterializedCteScan),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -15737,6 +16336,20 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
                             logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::AsOfJoin)
 ;
                         }
+                        GeneratedField::MaterializedCte => {
+                            if logical_plan_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("materializedCte"));
+                            }
+                            logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::MaterializedCte)
+;
+                        }
+                        GeneratedField::MaterializedCteScan => {
+                            if logical_plan_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("materializedCteScan"));
+                            }
+                            logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::MaterializedCteScan)
+;
+                        }
                     }
                 }
                 Ok(LogicalPlanNode {
@@ -15745,6 +16358,723 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             }
         }
         deserializer.deserialize_struct("datafusion.LogicalPlanNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MaterializedCteExecNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.id != 0 {
+            len += 1;
+        }
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.body.is_some() {
+            len += 1;
+        }
+        if self.continuation.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MaterializedCteExecNode", len)?;
+        if self.id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("id", ToString::to_string(&self.id).as_str())?;
+        }
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if let Some(v) = self.body.as_ref() {
+            struct_ser.serialize_field("body", v)?;
+        }
+        if let Some(v) = self.continuation.as_ref() {
+            struct_ser.serialize_field("continuation", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MaterializedCteExecNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "id",
+            "name",
+            "body",
+            "continuation",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Id,
+            Name,
+            Body,
+            Continuation,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "id" => Ok(GeneratedField::Id),
+                            "name" => Ok(GeneratedField::Name),
+                            "body" => Ok(GeneratedField::Body),
+                            "continuation" => Ok(GeneratedField::Continuation),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MaterializedCteExecNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MaterializedCteExecNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MaterializedCteExecNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut id__ = None;
+                let mut name__ = None;
+                let mut body__ = None;
+                let mut continuation__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Id => {
+                            if id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Body => {
+                            if body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("body"));
+                            }
+                            body__ = map_.next_value()?;
+                        }
+                        GeneratedField::Continuation => {
+                            if continuation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("continuation"));
+                            }
+                            continuation__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(MaterializedCteExecNode {
+                    id: id__.unwrap_or_default(),
+                    name: name__.unwrap_or_default(),
+                    body: body__,
+                    continuation: continuation__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MaterializedCteExecNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MaterializedCteNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.id != 0 {
+            len += 1;
+        }
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.cte.is_some() {
+            len += 1;
+        }
+        if self.continuation.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MaterializedCteNode", len)?;
+        if self.id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("id", ToString::to_string(&self.id).as_str())?;
+        }
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if let Some(v) = self.cte.as_ref() {
+            struct_ser.serialize_field("cte", v)?;
+        }
+        if let Some(v) = self.continuation.as_ref() {
+            struct_ser.serialize_field("continuation", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "id",
+            "name",
+            "cte",
+            "continuation",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Id,
+            Name,
+            Cte,
+            Continuation,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "id" => Ok(GeneratedField::Id),
+                            "name" => Ok(GeneratedField::Name),
+                            "cte" => Ok(GeneratedField::Cte),
+                            "continuation" => Ok(GeneratedField::Continuation),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MaterializedCteNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MaterializedCteNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MaterializedCteNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut id__ = None;
+                let mut name__ = None;
+                let mut cte__ = None;
+                let mut continuation__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Id => {
+                            if id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Cte => {
+                            if cte__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cte"));
+                            }
+                            cte__ = map_.next_value()?;
+                        }
+                        GeneratedField::Continuation => {
+                            if continuation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("continuation"));
+                            }
+                            continuation__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(MaterializedCteNode {
+                    id: id__.unwrap_or_default(),
+                    name: name__.unwrap_or_default(),
+                    cte: cte__,
+                    continuation: continuation__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MaterializedCteNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MaterializedCteScanExecNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.id != 0 {
+            len += 1;
+        }
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.schema.is_some() {
+            len += 1;
+        }
+        if self.partitions != 0 {
+            len += 1;
+        }
+        if self.projection.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MaterializedCteScanExecNode", len)?;
+        if self.id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("id", ToString::to_string(&self.id).as_str())?;
+        }
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if let Some(v) = self.schema.as_ref() {
+            struct_ser.serialize_field("schema", v)?;
+        }
+        if self.partitions != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("partitions", ToString::to_string(&self.partitions).as_str())?;
+        }
+        if let Some(v) = self.projection.as_ref() {
+            struct_ser.serialize_field("projection", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MaterializedCteScanExecNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "id",
+            "name",
+            "schema",
+            "partitions",
+            "projection",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Id,
+            Name,
+            Schema,
+            Partitions,
+            Projection,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "id" => Ok(GeneratedField::Id),
+                            "name" => Ok(GeneratedField::Name),
+                            "schema" => Ok(GeneratedField::Schema),
+                            "partitions" => Ok(GeneratedField::Partitions),
+                            "projection" => Ok(GeneratedField::Projection),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MaterializedCteScanExecNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MaterializedCteScanExecNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MaterializedCteScanExecNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut id__ = None;
+                let mut name__ = None;
+                let mut schema__ = None;
+                let mut partitions__ = None;
+                let mut projection__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Id => {
+                            if id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Schema => {
+                            if schema__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schema"));
+                            }
+                            schema__ = map_.next_value()?;
+                        }
+                        GeneratedField::Partitions => {
+                            if partitions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("partitions"));
+                            }
+                            partitions__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Projection => {
+                            if projection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projection"));
+                            }
+                            projection__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(MaterializedCteScanExecNode {
+                    id: id__.unwrap_or_default(),
+                    name: name__.unwrap_or_default(),
+                    schema: schema__,
+                    partitions: partitions__.unwrap_or_default(),
+                    projection: projection__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MaterializedCteScanExecNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MaterializedCteScanNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.id != 0 {
+            len += 1;
+        }
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.schema.is_some() {
+            len += 1;
+        }
+        if self.projection.is_some() {
+            len += 1;
+        }
+        if !self.functional_dependencies.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MaterializedCteScanNode", len)?;
+        if self.id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("id", ToString::to_string(&self.id).as_str())?;
+        }
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if let Some(v) = self.schema.as_ref() {
+            struct_ser.serialize_field("schema", v)?;
+        }
+        if let Some(v) = self.projection.as_ref() {
+            struct_ser.serialize_field("projection", v)?;
+        }
+        if !self.functional_dependencies.is_empty() {
+            struct_ser.serialize_field("functionalDependencies", &self.functional_dependencies)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MaterializedCteScanNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "id",
+            "name",
+            "schema",
+            "projection",
+            "functional_dependencies",
+            "functionalDependencies",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Id,
+            Name,
+            Schema,
+            Projection,
+            FunctionalDependencies,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "id" => Ok(GeneratedField::Id),
+                            "name" => Ok(GeneratedField::Name),
+                            "schema" => Ok(GeneratedField::Schema),
+                            "projection" => Ok(GeneratedField::Projection),
+                            "functionalDependencies" | "functional_dependencies" => Ok(GeneratedField::FunctionalDependencies),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MaterializedCteScanNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MaterializedCteScanNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MaterializedCteScanNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut id__ = None;
+                let mut name__ = None;
+                let mut schema__ = None;
+                let mut projection__ = None;
+                let mut functional_dependencies__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Id => {
+                            if id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Schema => {
+                            if schema__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schema"));
+                            }
+                            schema__ = map_.next_value()?;
+                        }
+                        GeneratedField::Projection => {
+                            if projection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projection"));
+                            }
+                            projection__ = map_.next_value()?;
+                        }
+                        GeneratedField::FunctionalDependencies => {
+                            if functional_dependencies__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("functionalDependencies"));
+                            }
+                            functional_dependencies__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(MaterializedCteScanNode {
+                    id: id__.unwrap_or_default(),
+                    name: name__.unwrap_or_default(),
+                    schema: schema__,
+                    projection: projection__,
+                    functional_dependencies: functional_dependencies__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MaterializedCteScanNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MaterializedCteScanProjection {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.indices.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MaterializedCteScanProjection", len)?;
+        if !self.indices.is_empty() {
+            struct_ser.serialize_field("indices", &self.indices.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MaterializedCteScanProjection {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "indices",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Indices,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "indices" => Ok(GeneratedField::Indices),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MaterializedCteScanProjection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MaterializedCteScanProjection")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MaterializedCteScanProjection, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut indices__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Indices => {
+                            if indices__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("indices"));
+                            }
+                            indices__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
+                    }
+                }
+                Ok(MaterializedCteScanProjection {
+                    indices: indices__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MaterializedCteScanProjection", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for MaybeFilter {
@@ -17639,6 +18969,558 @@ impl<'de> serde::Deserialize<'de> for OptimizedPhysicalPlanType {
         deserializer.deserialize_struct("datafusion.OptimizedPhysicalPlanType", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for ParquetAccessPlanNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.row_groups.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ParquetAccessPlanNode", len)?;
+        if !self.row_groups.is_empty() {
+            struct_ser.serialize_field("rowGroups", &self.row_groups)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ParquetAccessPlanNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "row_groups",
+            "rowGroups",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            RowGroups,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "rowGroups" | "row_groups" => Ok(GeneratedField::RowGroups),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ParquetAccessPlanNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.ParquetAccessPlanNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ParquetAccessPlanNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut row_groups__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::RowGroups => {
+                            if row_groups__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("rowGroups"));
+                            }
+                            row_groups__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ParquetAccessPlanNode {
+                    row_groups: row_groups__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.ParquetAccessPlanNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ParquetRowGroupAccessNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.fully_matched {
+            len += 1;
+        }
+        if self.access.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ParquetRowGroupAccessNode", len)?;
+        if self.fully_matched {
+            struct_ser.serialize_field("fullyMatched", &self.fully_matched)?;
+        }
+        if let Some(v) = self.access.as_ref() {
+            match v {
+                parquet_row_group_access_node::Access::Skip(v) => {
+                    struct_ser.serialize_field("skip", v)?;
+                }
+                parquet_row_group_access_node::Access::Scan(v) => {
+                    struct_ser.serialize_field("scan", v)?;
+                }
+                parquet_row_group_access_node::Access::Selection(v) => {
+                    struct_ser.serialize_field("selection", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ParquetRowGroupAccessNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "fully_matched",
+            "fullyMatched",
+            "skip",
+            "scan",
+            "selection",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            FullyMatched,
+            Skip,
+            Scan,
+            Selection,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "fullyMatched" | "fully_matched" => Ok(GeneratedField::FullyMatched),
+                            "skip" => Ok(GeneratedField::Skip),
+                            "scan" => Ok(GeneratedField::Scan),
+                            "selection" => Ok(GeneratedField::Selection),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ParquetRowGroupAccessNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.ParquetRowGroupAccessNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ParquetRowGroupAccessNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut fully_matched__ = None;
+                let mut access__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::FullyMatched => {
+                            if fully_matched__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fullyMatched"));
+                            }
+                            fully_matched__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Skip => {
+                            if access__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("skip"));
+                            }
+                            access__ = map_.next_value::<::std::option::Option<_>>()?.map(parquet_row_group_access_node::Access::Skip)
+;
+                        }
+                        GeneratedField::Scan => {
+                            if access__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scan"));
+                            }
+                            access__ = map_.next_value::<::std::option::Option<_>>()?.map(parquet_row_group_access_node::Access::Scan)
+;
+                        }
+                        GeneratedField::Selection => {
+                            if access__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("selection"));
+                            }
+                            access__ = map_.next_value::<::std::option::Option<_>>()?.map(parquet_row_group_access_node::Access::Selection)
+;
+                        }
+                    }
+                }
+                Ok(ParquetRowGroupAccessNode {
+                    fully_matched: fully_matched__.unwrap_or_default(),
+                    access: access__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.ParquetRowGroupAccessNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ParquetRowMask {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.row_count != 0 {
+            len += 1;
+        }
+        if !self.bits.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ParquetRowMask", len)?;
+        if self.row_count != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("rowCount", ToString::to_string(&self.row_count).as_str())?;
+        }
+        if !self.bits.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bits", pbjson::private::base64::encode(&self.bits).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ParquetRowMask {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "row_count",
+            "rowCount",
+            "bits",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            RowCount,
+            Bits,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "rowCount" | "row_count" => Ok(GeneratedField::RowCount),
+                            "bits" => Ok(GeneratedField::Bits),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ParquetRowMask;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.ParquetRowMask")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ParquetRowMask, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut row_count__ = None;
+                let mut bits__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::RowCount => {
+                            if row_count__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("rowCount"));
+                            }
+                            row_count__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Bits => {
+                            if bits__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bits"));
+                            }
+                            bits__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(ParquetRowMask {
+                    row_count: row_count__.unwrap_or_default(),
+                    bits: bits__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.ParquetRowMask", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ParquetRowRuns {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.lengths.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ParquetRowRuns", len)?;
+        if !self.lengths.is_empty() {
+            struct_ser.serialize_field("lengths", &self.lengths.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ParquetRowRuns {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "lengths",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Lengths,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "lengths" => Ok(GeneratedField::Lengths),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ParquetRowRuns;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.ParquetRowRuns")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ParquetRowRuns, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut lengths__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Lengths => {
+                            if lengths__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("lengths"));
+                            }
+                            lengths__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
+                    }
+                }
+                Ok(ParquetRowRuns {
+                    lengths: lengths__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.ParquetRowRuns", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ParquetRowSelectionNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.selection.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.ParquetRowSelectionNode", len)?;
+        if let Some(v) = self.selection.as_ref() {
+            match v {
+                parquet_row_selection_node::Selection::Runs(v) => {
+                    struct_ser.serialize_field("runs", v)?;
+                }
+                parquet_row_selection_node::Selection::Mask(v) => {
+                    struct_ser.serialize_field("mask", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ParquetRowSelectionNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "runs",
+            "mask",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Runs,
+            Mask,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "runs" => Ok(GeneratedField::Runs),
+                            "mask" => Ok(GeneratedField::Mask),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ParquetRowSelectionNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.ParquetRowSelectionNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ParquetRowSelectionNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut selection__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Runs => {
+                            if selection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("runs"));
+                            }
+                            selection__ = map_.next_value::<::std::option::Option<_>>()?.map(parquet_row_selection_node::Selection::Runs)
+;
+                        }
+                        GeneratedField::Mask => {
+                            if selection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mask"));
+                            }
+                            selection__ = map_.next_value::<::std::option::Option<_>>()?.map(parquet_row_selection_node::Selection::Mask)
+;
+                        }
+                    }
+                }
+                Ok(ParquetRowSelectionNode {
+                    selection: selection__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.ParquetRowSelectionNode", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for ParquetSink {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -18743,6 +20625,21 @@ impl serde::Serialize for PartitionedFile {
         if self.arrow_schema.is_some() {
             len += 1;
         }
+        if self.metadata_size_hint.is_some() {
+            len += 1;
+        }
+        if !self.extensions.is_empty() {
+            len += 1;
+        }
+        if self.e_tag.is_some() {
+            len += 1;
+        }
+        if self.version.is_some() {
+            len += 1;
+        }
+        if self.table_reference.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PartitionedFile", len)?;
         if !self.path.is_empty() {
             struct_ser.serialize_field("path", &self.path)?;
@@ -18769,6 +20666,23 @@ impl serde::Serialize for PartitionedFile {
         if let Some(v) = self.arrow_schema.as_ref() {
             struct_ser.serialize_field("arrowSchema", v)?;
         }
+        if let Some(v) = self.metadata_size_hint.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("metadataSizeHint", ToString::to_string(&v).as_str())?;
+        }
+        if !self.extensions.is_empty() {
+            struct_ser.serialize_field("extensions", &self.extensions)?;
+        }
+        if let Some(v) = self.e_tag.as_ref() {
+            struct_ser.serialize_field("eTag", v)?;
+        }
+        if let Some(v) = self.version.as_ref() {
+            struct_ser.serialize_field("version", v)?;
+        }
+        if let Some(v) = self.table_reference.as_ref() {
+            struct_ser.serialize_field("tableReference", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -18789,6 +20703,14 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             "statistics",
             "arrow_schema",
             "arrowSchema",
+            "metadata_size_hint",
+            "metadataSizeHint",
+            "extensions",
+            "e_tag",
+            "eTag",
+            "version",
+            "table_reference",
+            "tableReference",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -18800,6 +20722,11 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
             Range,
             Statistics,
             ArrowSchema,
+            MetadataSizeHint,
+            Extensions,
+            ETag,
+            Version,
+            TableReference,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -18828,6 +20755,11 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             "range" => Ok(GeneratedField::Range),
                             "statistics" => Ok(GeneratedField::Statistics),
                             "arrowSchema" | "arrow_schema" => Ok(GeneratedField::ArrowSchema),
+                            "metadataSizeHint" | "metadata_size_hint" => Ok(GeneratedField::MetadataSizeHint),
+                            "extensions" => Ok(GeneratedField::Extensions),
+                            "eTag" | "e_tag" => Ok(GeneratedField::ETag),
+                            "version" => Ok(GeneratedField::Version),
+                            "tableReference" | "table_reference" => Ok(GeneratedField::TableReference),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -18854,6 +20786,11 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                 let mut range__ = None;
                 let mut statistics__ = None;
                 let mut arrow_schema__ = None;
+                let mut metadata_size_hint__ = None;
+                let mut extensions__ = None;
+                let mut e_tag__ = None;
+                let mut version__ = None;
+                let mut table_reference__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Path => {
@@ -18902,6 +20839,38 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                             }
                             arrow_schema__ = map_.next_value()?;
                         }
+                        GeneratedField::MetadataSizeHint => {
+                            if metadata_size_hint__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("metadataSizeHint"));
+                            }
+                            metadata_size_hint__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::Extensions => {
+                            if extensions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extensions"));
+                            }
+                            extensions__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ETag => {
+                            if e_tag__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("eTag"));
+                            }
+                            e_tag__ = map_.next_value()?;
+                        }
+                        GeneratedField::Version => {
+                            if version__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            version__ = map_.next_value()?;
+                        }
+                        GeneratedField::TableReference => {
+                            if table_reference__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableReference"));
+                            }
+                            table_reference__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(PartitionedFile {
@@ -18912,6 +20881,11 @@ impl<'de> serde::Deserialize<'de> for PartitionedFile {
                     range: range__,
                     statistics: statistics__,
                     arrow_schema: arrow_schema__,
+                    metadata_size_hint: metadata_size_hint__,
+                    extensions: extensions__.unwrap_or_default(),
+                    e_tag: e_tag__,
+                    version: version__,
+                    table_reference: table_reference__,
                 })
             }
         }
@@ -19117,6 +21091,9 @@ impl serde::Serialize for PhysicalAggregateExprNode {
                 physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction(v) => {
                     struct_ser.serialize_field("userDefinedAggrFunction", v)?;
                 }
+                physical_aggregate_expr_node::AggregateFunction::Extension(v) => {
+                    struct_ser.serialize_field("extension", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -19143,6 +21120,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
             "isReversed",
             "user_defined_aggr_function",
             "userDefinedAggrFunction",
+            "extension",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -19155,6 +21133,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
             HumanDisplay,
             IsReversed,
             UserDefinedAggrFunction,
+            Extension,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -19184,6 +21163,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
                             "humanDisplay" | "human_display" => Ok(GeneratedField::HumanDisplay),
                             "isReversed" | "is_reversed" => Ok(GeneratedField::IsReversed),
                             "userDefinedAggrFunction" | "user_defined_aggr_function" => Ok(GeneratedField::UserDefinedAggrFunction),
+                            "extension" => Ok(GeneratedField::Extension),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -19262,6 +21242,13 @@ impl<'de> serde::Deserialize<'de> for PhysicalAggregateExprNode {
                                 return Err(serde::de::Error::duplicate_field("userDefinedAggrFunction"));
                             }
                             aggregate_function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_aggregate_expr_node::AggregateFunction::UserDefinedAggrFunction);
+                        }
+                        GeneratedField::Extension => {
+                            if aggregate_function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extension"));
+                            }
+                            aggregate_function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_aggregate_expr_node::AggregateFunction::Extension)
+;
                         }
                     }
                 }
@@ -21643,19 +23630,16 @@ impl serde::Serialize for PhysicalHigherOrderUdfNode {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.name.is_empty() {
-            len += 1;
-        }
         if !self.args.is_empty() {
             len += 1;
         }
         if self.fun_definition.is_some() {
             len += 1;
         }
-        let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalHigherOrderUdfNode", len)?;
-        if !self.name.is_empty() {
-            struct_ser.serialize_field("name", &self.name)?;
+        if self.function.is_some() {
+            len += 1;
         }
+        let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalHigherOrderUdfNode", len)?;
         if !self.args.is_empty() {
             struct_ser.serialize_field("args", &self.args)?;
         }
@@ -21663,6 +23647,16 @@ impl serde::Serialize for PhysicalHigherOrderUdfNode {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("funDefinition", pbjson::private::base64::encode(&v).as_str())?;
+        }
+        if let Some(v) = self.function.as_ref() {
+            match v {
+                physical_higher_order_udf_node::Function::Name(v) => {
+                    struct_ser.serialize_field("name", v)?;
+                }
+                physical_higher_order_udf_node::Function::Extension(v) => {
+                    struct_ser.serialize_field("extension", v)?;
+                }
+            }
         }
         struct_ser.end()
     }
@@ -21674,17 +23668,19 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
         D: serde::Deserializer<'de>,
     {
         const FIELDS: &[&str] = &[
-            "name",
             "args",
             "fun_definition",
             "funDefinition",
+            "name",
+            "extension",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            Name,
             Args,
             FunDefinition,
+            Name,
+            Extension,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -21706,9 +23702,10 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
                         E: serde::de::Error,
                     {
                         match value {
-                            "name" => Ok(GeneratedField::Name),
                             "args" => Ok(GeneratedField::Args),
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
+                            "name" => Ok(GeneratedField::Name),
+                            "extension" => Ok(GeneratedField::Extension),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -21728,17 +23725,11 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
                 where
                     V: serde::de::MapAccess<'de>,
             {
-                let mut name__ = None;
                 let mut args__ = None;
                 let mut fun_definition__ = None;
+                let mut function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
-                        GeneratedField::Name => {
-                            if name__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("name"));
-                            }
-                            name__ = Some(map_.next_value()?);
-                        }
                         GeneratedField::Args => {
                             if args__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("args"));
@@ -21753,12 +23744,25 @@ impl<'de> serde::Deserialize<'de> for PhysicalHigherOrderUdfNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::Name => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_higher_order_udf_node::Function::Name);
+                        }
+                        GeneratedField::Extension => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extension"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_higher_order_udf_node::Function::Extension)
+;
+                        }
                     }
                 }
                 Ok(PhysicalHigherOrderUdfNode {
-                    name: name__.unwrap_or_default(),
                     args: args__.unwrap_or_default(),
                     fun_definition: fun_definition__,
+                    function: function__,
                 })
             }
         }
@@ -22760,9 +24764,6 @@ impl serde::Serialize for PhysicalPlanNode {
                 physical_plan_node::PhysicalPlanType::Sort(v) => {
                     struct_ser.serialize_field("sort", v)?;
                 }
-                physical_plan_node::PhysicalPlanType::CoalesceBatches(v) => {
-                    struct_ser.serialize_field("coalesceBatches", v)?;
-                }
                 physical_plan_node::PhysicalPlanType::Filter(v) => {
                     struct_ser.serialize_field("filter", v)?;
                 }
@@ -22838,6 +24839,12 @@ impl serde::Serialize for PhysicalPlanNode {
                 physical_plan_node::PhysicalPlanType::DataSink(v) => {
                     struct_ser.serialize_field("dataSink", v)?;
                 }
+                physical_plan_node::PhysicalPlanType::MaterializedCte(v) => {
+                    struct_ser.serialize_field("materializedCte", v)?;
+                }
+                physical_plan_node::PhysicalPlanType::MaterializedCteScan(v) => {
+                    struct_ser.serialize_field("materializedCteScan", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -22860,8 +24867,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
             "hash_join",
             "hashJoin",
             "sort",
-            "coalesce_batches",
-            "coalesceBatches",
             "filter",
             "merge",
             "repartition",
@@ -22900,6 +24905,10 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
             "dataSource",
             "data_sink",
             "dataSink",
+            "materialized_cte",
+            "materializedCte",
+            "materialized_cte_scan",
+            "materializedCteScan",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -22911,7 +24920,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
             Aggregate,
             HashJoin,
             Sort,
-            CoalesceBatches,
             Filter,
             Merge,
             Repartition,
@@ -22937,6 +24945,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
             AsOfJoin,
             DataSource,
             DataSink,
+            MaterializedCte,
+            MaterializedCteScan,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -22965,7 +24975,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
                             "aggregate" => Ok(GeneratedField::Aggregate),
                             "hashJoin" | "hash_join" => Ok(GeneratedField::HashJoin),
                             "sort" => Ok(GeneratedField::Sort),
-                            "coalesceBatches" | "coalesce_batches" => Ok(GeneratedField::CoalesceBatches),
                             "filter" => Ok(GeneratedField::Filter),
                             "merge" => Ok(GeneratedField::Merge),
                             "repartition" => Ok(GeneratedField::Repartition),
@@ -22991,6 +25000,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
                             "asOfJoin" | "as_of_join" => Ok(GeneratedField::AsOfJoin),
                             "dataSource" | "data_source" => Ok(GeneratedField::DataSource),
                             "dataSink" | "data_sink" => Ok(GeneratedField::DataSink),
+                            "materializedCte" | "materialized_cte" => Ok(GeneratedField::MaterializedCte),
+                            "materializedCteScan" | "materialized_cte_scan" => Ok(GeneratedField::MaterializedCteScan),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -23060,13 +25071,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
                                 return Err(serde::de::Error::duplicate_field("sort"));
                             }
                             physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::Sort)
-;
-                        }
-                        GeneratedField::CoalesceBatches => {
-                            if physical_plan_type__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("coalesceBatches"));
-                            }
-                            physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::CoalesceBatches)
 ;
                         }
                         GeneratedField::Filter => {
@@ -23242,6 +25246,20 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
                                 return Err(serde::de::Error::duplicate_field("dataSink"));
                             }
                             physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::DataSink)
+;
+                        }
+                        GeneratedField::MaterializedCte => {
+                            if physical_plan_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("materializedCte"));
+                            }
+                            physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::MaterializedCte)
+;
+                        }
+                        GeneratedField::MaterializedCteScan => {
+                            if physical_plan_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("materializedCteScan"));
+                            }
+                            physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::MaterializedCteScan)
 ;
                         }
                     }
@@ -23760,9 +25778,6 @@ impl serde::Serialize for PhysicalScalarUdfNode {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.name.is_empty() {
-            len += 1;
-        }
         if !self.args.is_empty() {
             len += 1;
         }
@@ -23781,10 +25796,10 @@ impl serde::Serialize for PhysicalScalarUdfNode {
         if !self.return_field_metadata.is_empty() {
             len += 1;
         }
-        let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalScalarUdfNode", len)?;
-        if !self.name.is_empty() {
-            struct_ser.serialize_field("name", &self.name)?;
+        if self.function.is_some() {
+            len += 1;
         }
+        let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalScalarUdfNode", len)?;
         if !self.args.is_empty() {
             struct_ser.serialize_field("args", &self.args)?;
         }
@@ -23805,6 +25820,16 @@ impl serde::Serialize for PhysicalScalarUdfNode {
         if !self.return_field_metadata.is_empty() {
             struct_ser.serialize_field("returnFieldMetadata", &self.return_field_metadata)?;
         }
+        if let Some(v) = self.function.as_ref() {
+            match v {
+                physical_scalar_udf_node::Function::Name(v) => {
+                    struct_ser.serialize_field("name", v)?;
+                }
+                physical_scalar_udf_node::Function::Extension(v) => {
+                    struct_ser.serialize_field("extension", v)?;
+                }
+            }
+        }
         struct_ser.end()
     }
 }
@@ -23815,7 +25840,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
         D: serde::Deserializer<'de>,
     {
         const FIELDS: &[&str] = &[
-            "name",
             "args",
             "fun_definition",
             "funDefinition",
@@ -23826,17 +25850,20 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
             "returnFieldName",
             "return_field_metadata",
             "returnFieldMetadata",
+            "name",
+            "extension",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            Name,
             Args,
             FunDefinition,
             ReturnType,
             Nullable,
             ReturnFieldName,
             ReturnFieldMetadata,
+            Name,
+            Extension,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -23858,13 +25885,14 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                         E: serde::de::Error,
                     {
                         match value {
-                            "name" => Ok(GeneratedField::Name),
                             "args" => Ok(GeneratedField::Args),
                             "funDefinition" | "fun_definition" => Ok(GeneratedField::FunDefinition),
                             "returnType" | "return_type" => Ok(GeneratedField::ReturnType),
                             "nullable" => Ok(GeneratedField::Nullable),
                             "returnFieldName" | "return_field_name" => Ok(GeneratedField::ReturnFieldName),
                             "returnFieldMetadata" | "return_field_metadata" => Ok(GeneratedField::ReturnFieldMetadata),
+                            "name" => Ok(GeneratedField::Name),
+                            "extension" => Ok(GeneratedField::Extension),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -23884,21 +25912,15 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                 where
                     V: serde::de::MapAccess<'de>,
             {
-                let mut name__ = None;
                 let mut args__ = None;
                 let mut fun_definition__ = None;
                 let mut return_type__ = None;
                 let mut nullable__ = None;
                 let mut return_field_name__ = None;
                 let mut return_field_metadata__ = None;
+                let mut function__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
-                        GeneratedField::Name => {
-                            if name__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("name"));
-                            }
-                            name__ = Some(map_.next_value()?);
-                        }
                         GeneratedField::Args => {
                             if args__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("args"));
@@ -23939,16 +25961,29 @@ impl<'de> serde::Deserialize<'de> for PhysicalScalarUdfNode {
                                 map_.next_value::<std::collections::HashMap<_, _>>()?
                             );
                         }
+                        GeneratedField::Name => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_scalar_udf_node::Function::Name);
+                        }
+                        GeneratedField::Extension => {
+                            if function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extension"));
+                            }
+                            function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_scalar_udf_node::Function::Extension)
+;
+                        }
                     }
                 }
                 Ok(PhysicalScalarUdfNode {
-                    name: name__.unwrap_or_default(),
                     args: args__.unwrap_or_default(),
                     fun_definition: fun_definition__,
                     return_type: return_type__,
                     nullable: nullable__.unwrap_or_default(),
                     return_field_name: return_field_name__.unwrap_or_default(),
                     return_field_metadata: return_field_metadata__.unwrap_or_default(),
+                    function: function__,
                 })
             }
         }
@@ -24589,6 +26624,12 @@ impl serde::Serialize for PhysicalWindowExprNode {
                 physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(v) => {
                     struct_ser.serialize_field("userDefinedWindowFunction", v)?;
                 }
+                physical_window_expr_node::WindowFunction::ExtensionAggrFunction(v) => {
+                    struct_ser.serialize_field("extensionAggrFunction", v)?;
+                }
+                physical_window_expr_node::WindowFunction::ExtensionWindowFunction(v) => {
+                    struct_ser.serialize_field("extensionWindowFunction", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -24623,6 +26664,10 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
             "userDefinedAggrFunction",
             "user_defined_window_function",
             "userDefinedWindowFunction",
+            "extension_aggr_function",
+            "extensionAggrFunction",
+            "extension_window_function",
+            "extensionWindowFunction",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -24640,6 +26685,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
             OrderingReq,
             UserDefinedAggrFunction,
             UserDefinedWindowFunction,
+            ExtensionAggrFunction,
+            ExtensionWindowFunction,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -24674,6 +26721,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
                             "orderingReq" | "ordering_req" => Ok(GeneratedField::OrderingReq),
                             "userDefinedAggrFunction" | "user_defined_aggr_function" => Ok(GeneratedField::UserDefinedAggrFunction),
                             "userDefinedWindowFunction" | "user_defined_window_function" => Ok(GeneratedField::UserDefinedWindowFunction),
+                            "extensionAggrFunction" | "extension_aggr_function" => Ok(GeneratedField::ExtensionAggrFunction),
+                            "extensionWindowFunction" | "extension_window_function" => Ok(GeneratedField::ExtensionWindowFunction),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -24786,6 +26835,20 @@ impl<'de> serde::Deserialize<'de> for PhysicalWindowExprNode {
                                 return Err(serde::de::Error::duplicate_field("userDefinedWindowFunction"));
                             }
                             window_function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_window_expr_node::WindowFunction::UserDefinedWindowFunction);
+                        }
+                        GeneratedField::ExtensionAggrFunction => {
+                            if window_function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extensionAggrFunction"));
+                            }
+                            window_function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_window_expr_node::WindowFunction::ExtensionAggrFunction)
+;
+                        }
+                        GeneratedField::ExtensionWindowFunction => {
+                            if window_function__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("extensionWindowFunction"));
+                            }
+                            window_function__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_window_expr_node::WindowFunction::ExtensionWindowFunction)
+;
                         }
                     }
                 }

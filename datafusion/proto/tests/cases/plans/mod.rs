@@ -29,11 +29,14 @@ mod dynamic_filters;
 mod expr_registry;
 mod exprs;
 mod extensions;
+mod file_extensions;
 mod filters;
+mod function_registry;
 mod joins;
 mod lazy_memory;
 mod leaves;
 mod limits;
+mod materialized_cte;
 mod misc;
 mod scalar_subquery;
 mod sinks;
@@ -78,10 +81,7 @@ fn roundtrip_test_and_return(
         proto_converter,
     )?;
 
-    pretty_assertions::assert_eq!(
-        format!("{exec_plan:?}"),
-        format!("{result_exec_plan:?}")
-    );
+    assert_eq!(format!("{exec_plan:?}"), format!("{result_exec_plan:?}"));
     Ok(result_exec_plan)
 }
 
@@ -95,10 +95,7 @@ fn roundtrip_test_json_and_return(
 
     let json = physical_plan_to_json(Arc::clone(&exec_plan))?;
     let result_exec_plan = physical_plan_from_json(&json, ctx.task_ctx().as_ref())?;
-    pretty_assertions::assert_eq!(
-        format!("{exec_plan:?}"),
-        format!("{result_exec_plan:?}")
-    );
+    assert_eq!(format!("{exec_plan:?}"), format!("{result_exec_plan:?}"));
     Ok(result_exec_plan)
 }
 

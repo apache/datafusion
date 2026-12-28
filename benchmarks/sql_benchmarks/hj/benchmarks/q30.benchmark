@@ -1,0 +1,20 @@
+name Q30
+group hj
+
+init sql_benchmarks/hj/init/set_config.sql
+
+load sql_benchmarks/hj/init/load.sql
+
+assert I
+SELECT count(*) > 0 FROM lineitem
+----
+true
+
+expect_plan HashJoinExec
+
+run
+-- Q30: Q29 with one supplier in ten left out of the build side, so about 90% of the
+-- probe rows find one and the probe indices have gaps.
+SELECT l.l_quantity, l.l_extendedprice, l.l_discount, l.l_tax
+FROM (SELECT s_suppkey FROM supplier WHERE s_suppkey % 10 <> 0) s
+JOIN lineitem l ON s.s_suppkey = l.l_suppkey;

@@ -75,10 +75,9 @@ impl ToDateFunc {
                 args,
                 |s| match Date32Type::parse(s) {
                     Some(v) => Ok(v),
-                    None => arrow_err!(ParseError(
-                        "Unable to cast to Date32 for converting from i64 to i32 failed"
-                            .to_string()
-                    )),
+                    None => {
+                        arrow_err!(ParseError(format!("Error parsing '{s}' as Date32")))
+                    }
                 },
                 "to_date",
                 &Date32,
@@ -498,13 +497,24 @@ mod tests {
     fn test_to_date_string_with_invalid_number() {
         let date_str = "202412311";
         let date_scalar = ScalarValue::Utf8(Some(date_str.into()));
+        let err = invoke_to_date_with_args(vec![ColumnarValue::Scalar(date_scalar)], 1)
+            .unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Arrow error: Parser error: Error parsing '202412311' as Date32"
+        );
 
-        let to_date_result =
-            invoke_to_date_with_args(vec![ColumnarValue::Scalar(date_scalar)], 1);
-
-        if let Ok(ColumnarValue::Scalar(ScalarValue::Date32(_))) = to_date_result {
-            panic!("Conversion of {date_str} succeeded, but should have failed. ");
-        }
+        let array = Arc::new(StringViewArray::from(vec![
+            None,
+            Some("2000-02-29"),
+            Some("not-a-date"),
+        ])) as Arc<dyn Array>;
+        let err =
+            invoke_to_date_with_args(vec![ColumnarValue::Array(array)], 3).unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Arrow error: Parser error: Error parsing 'not-a-date' as Date32"
+        );
     }
 
     /// A NULL format must be skipped even when its slot still holds parseable

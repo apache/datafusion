@@ -12,10 +12,12 @@ use arrow::datatypes::{
 };
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::interval_arithmetic::Interval;
+use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    Coercion, ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    TypeSignature, TypeSignatureClass, Volatility,
+    Coercion, ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -211,6 +213,15 @@ impl ScalarUDFImpl for CeilFunc {
         Interval::make_unbounded(&data_type)
     }
 
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        super::preimage::preimage(super::preimage::Rounding::Ceil, args, lit_expr, info)
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -220,14 +231,18 @@ impl ScalarUDFImpl for CeilFunc {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::datatypes::Field;
+    use crate::math::ceil::CeilFunc;
+    use crate::math::preimage::test_utils::{
+        assert_preimage_none, assert_preimage_none_with_arg_type, assert_preimage_range,
+        assert_preimage_range_with_arg_type,
+    };
+    use arrow::datatypes::{DataType, Field};
+    use arrow_buffer::i256;
     use datafusion_common::ScalarValue;
     use datafusion_common::config::ConfigOptions;
     use datafusion_expr::{
         ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
     };
-
-    use crate::math::ceil::CeilFunc;
 
     #[test]
     fn test_ceil_decimal_scalar_zero_rows() {
@@ -253,5 +268,193 @@ mod tests {
             panic!("expected a scalar result, got {result:?}");
         };
         assert_eq!(result, ScalarValue::Decimal32(Some(2), 8, 0));
+    }
+
+    fn assert_f64_preimage_range(n: f64) {
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Float64(Some(n)),
+            ScalarValue::Float64(Some((n - 1.0).next_up())),
+            ScalarValue::Float64(Some(n.next_up())),
+        );
+    }
+
+    #[test]
+    fn test_ceil_preimage_valid_cases() {
+        assert_f64_preimage_range(100.0);
+        assert_f64_preimage_range(-5.0);
+        assert_f64_preimage_range(0.0);
+
+        let n = 50.0_f32;
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Float32(Some(n)),
+            ScalarValue::Float32(Some((n - 1.0).next_up())),
+            ScalarValue::Float32(Some(n.next_up())),
+        );
+    }
+
+    #[test]
+    fn test_ceil_preimage_negative_zero() {
+        // ceil(x) = -0.0 must match the same rows as ceil(x) = 0.0,
+        // including x = -0.0 and x = 0.0, so the upper bound must be above 0.0.
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Float64(Some(-0.0)),
+            ScalarValue::Float64(Some((-1.0_f64).next_up())),
+            ScalarValue::Float64(Some(0.0_f64.next_up())),
+        );
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Float32(Some(-0.0)),
+            ScalarValue::Float32(Some((-1.0_f32).next_up())),
+            ScalarValue::Float32(Some(0.0_f32.next_up())),
+        );
+    }
+
+    #[test]
+    fn test_ceil_preimage_integer_literal_returns_none() {
+        // Before type coercion the argument can be a float, for which the
+        // integer range [5, 6) would drop 4.5 and keep 5.5.
+        for literal in [
+            ScalarValue::Int8(Some(5)),
+            ScalarValue::Int16(Some(5)),
+            ScalarValue::Int32(Some(5)),
+            ScalarValue::Int64(Some(5)),
+        ] {
+            assert_preimage_none_with_arg_type(
+                &CeilFunc::new(),
+                literal,
+                DataType::Float64,
+            );
+        }
+    }
+
+    #[test]
+    fn test_ceil_preimage_large_float() {
+        // Spacing between f64 values is 2 here, so n - 1 rounds down to n - 2
+        // and the lower bound lands exactly on n.
+        let n = 2.0_f64.powi(53) + 2.0;
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Float64(Some(n)),
+            ScalarValue::Float64(Some(n)),
+            ScalarValue::Float64(Some(n.next_up())),
+        );
+
+        // Here n - 1 rounds back up to n; without the precision guard the
+        // bounds would form an empty interval that excludes n itself.
+        assert_preimage_none(
+            &CeilFunc::new(),
+            ScalarValue::Float64(Some(2.0_f64.powi(53) + 4.0)),
+        );
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float32(Some(f32::MAX)));
+    }
+
+    #[test]
+    fn test_ceil_preimage_non_integer_float() {
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float64(Some(1.3)));
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float64(Some(-2.5)));
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float32(Some(3.7)));
+    }
+
+    #[test]
+    fn test_ceil_preimage_float_edge_cases() {
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float64(Some(f64::INFINITY)));
+        assert_preimage_none(
+            &CeilFunc::new(),
+            ScalarValue::Float64(Some(f64::NEG_INFINITY)),
+        );
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float64(Some(f64::NAN)));
+
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float32(Some(f32::INFINITY)));
+        assert_preimage_none(
+            &CeilFunc::new(),
+            ScalarValue::Float32(Some(f32::NEG_INFINITY)),
+        );
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float32(Some(f32::NAN)));
+    }
+
+    #[test]
+    fn test_ceil_preimage_null_values() {
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float64(None));
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Float32(None));
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Decimal128(None, 38, 2));
+    }
+
+    #[test]
+    fn test_ceil_preimage_decimal_valid_cases() {
+        // ceil(x) = 5.00 -> (4.00, 5.00] -> [4.01, 5.01)
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Decimal128(Some(500), 10, 2),
+            ScalarValue::Decimal128(Some(401), 10, 2),
+            ScalarValue::Decimal128(Some(501), 10, 2),
+        );
+
+        // Scale 0: the smallest step is a whole unit, so ceil(x) = 42 -> [42, 43)
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Decimal128(Some(42), 10, 0),
+            ScalarValue::Decimal128(Some(42), 10, 0),
+            ScalarValue::Decimal128(Some(43), 10, 0),
+        );
+
+        // Each decimal width goes through its own match arm
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Decimal32(Some(500), 9, 2),
+            ScalarValue::Decimal32(Some(401), 9, 2),
+            ScalarValue::Decimal32(Some(501), 9, 2),
+        );
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Decimal64(Some(500), 18, 2),
+            ScalarValue::Decimal64(Some(401), 18, 2),
+            ScalarValue::Decimal64(Some(501), 18, 2),
+        );
+        assert_preimage_range(
+            &CeilFunc::new(),
+            ScalarValue::Decimal256(Some(i256::from(500)), 76, 2),
+            ScalarValue::Decimal256(Some(i256::from(401)), 76, 2),
+            ScalarValue::Decimal256(Some(i256::from(501)), 76, 2),
+        );
+    }
+
+    #[test]
+    fn test_ceil_preimage_decimal_non_integer() {
+        assert_preimage_none(&CeilFunc::new(), ScalarValue::Decimal128(Some(130), 38, 2));
+    }
+
+    #[test]
+    fn test_ceil_preimage_decimal_argument_type_mismatch_returns_none() {
+        assert_preimage_none_with_arg_type(
+            &CeilFunc::new(),
+            ScalarValue::Decimal128(Some(100), 9, 0),
+            DataType::Decimal256(10, 2),
+        );
+    }
+
+    #[test]
+    fn test_ceil_preimage_decimal_rescales_to_argument_scale() {
+        // `ceil(x) = arrow_cast(100, 'Decimal128(9,0)')` with x: Decimal128(10, 2)
+        // must produce bounds in `x`'s own (10, 2), not the literal's (9, 0)
+        assert_preimage_range_with_arg_type(
+            &CeilFunc::new(),
+            ScalarValue::Decimal128(Some(100), 9, 0),
+            DataType::Decimal128(10, 2),
+            ScalarValue::Decimal128(Some(9901), 10, 2), // 99.01
+            ScalarValue::Decimal128(Some(10001), 10, 2), // 100.01
+        );
+
+        // Same, but the argument's scale is wide enough that the rescale needs
+        // more than one extra digit of headroom.
+        assert_preimage_range_with_arg_type(
+            &CeilFunc::new(),
+            ScalarValue::Decimal128(Some(-5), 9, 0),
+            DataType::Decimal128(12, 4),
+            ScalarValue::Decimal128(Some(-59999), 12, 4), // -5.9999
+            ScalarValue::Decimal128(Some(-49999), 12, 4), // -4.9999
+        );
     }
 }

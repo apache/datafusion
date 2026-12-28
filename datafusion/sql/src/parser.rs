@@ -270,15 +270,13 @@ impl fmt::Display for CreateExternalTable {
         }
         write!(f, "{} ", self.name)?;
         write!(f, "STORED AS {} ", self.file_type)?;
-        if !self.order_exprs.is_empty() {
+        for order in &self.order_exprs {
             write!(f, "WITH ORDER (")?;
-            let mut first = true;
-            for expr in self.order_exprs.iter().flatten() {
-                if !first {
+            for (idx, expr) in order.iter().enumerate() {
+                if idx > 0 {
                     write!(f, ", ")?;
                 }
                 write!(f, "{expr}")?;
-                first = false;
             }
             write!(f, ") ")?;
         }
@@ -330,7 +328,7 @@ pub struct CreateExternalCatalog {
 
 impl fmt::Display for CreateExternalCatalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CREATE EXTERNAL CATALOG ")?;
+        write!(f, "CREATE ")?;
         if self.or_replace {
             write!(f, "OR REPLACE ")?;
         }
@@ -2111,6 +2109,14 @@ mod tests {
         expect_parse_error(
             "CREATE UNBOUNDED EXTERNAL CATALOG c STORED AS ICEBERG",
             "UNBOUNDED is not supported for CREATE EXTERNAL CATALOG",
+        );
+
+        // Display round-trip
+        verified_stmt("CREATE EXTERNAL CATALOG c STORED AS ICEBERG");
+        verified_stmt("CREATE OR REPLACE EXTERNAL CATALOG c STORED AS ICEBERG");
+        verified_stmt("CREATE EXTERNAL CATALOG IF NOT EXISTS c STORED AS ICEBERG");
+        verified_stmt(
+            "CREATE EXTERNAL CATALOG c STORED AS ICEBERG LOCATION 's3://bucket/warehouse'",
         );
 
         Ok(())

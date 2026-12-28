@@ -17,6 +17,7 @@ use std::mem::{size_of, take};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::expressions::Column;
 use crate::joins::sort_merge_join::filter::{
     FilterMetadata, filter_record_batch_by_join_type, get_corrected_filter_mask,
     get_filter_columns, needs_deferred_filtering,
@@ -24,6 +25,7 @@ use crate::joins::sort_merge_join::filter::{
 use crate::joins::sort_merge_join::metrics::SortMergeJoinMetrics;
 use crate::joins::utils::{
     ColumnIndex, JoinFilter, JoinKeyComparator, boolean_mask_from_filter,
+    is_contiguous_range, spans_range,
 };
 use crate::metrics::Time;
 use crate::spill::spill_manager::SpillManager;
@@ -39,6 +41,7 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatchOptions;
 use datafusion_common::cast::{as_boolean_array, as_uint64_array};
 use datafusion_common::instant::Instant;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, exec_err,
     internal_datafusion_err, internal_err,
@@ -347,13 +350,13 @@ pub(super) struct BufferedBatch {
     pub null_joined: Vec<usize>,
     /// Size estimation used for reserving / releasing memory
     pub size_estimation: usize,
-    /// Memory footprint of `join_arrays` cached at construction time.
+    /// Unique buffer bytes retained by `join_arrays`.
     /// Used during spill to track the residual memory that remains after
     /// the main batch is written to disk.
     pub join_arrays_mem: usize,
     /// Actual amount tracked in the memory reservation for this batch.
     ///
-    /// - `InMemory`: equals `size_estimation` (full batch + join_arrays + metadata)
+    /// - `InMemory`: equals `size_estimation` (full batch + unshared join_arrays + metadata)
     /// - `Spilled`: equals `join_arrays_mem` (join key arrays stay in memory)
     ///
     /// Invariant: `free_reservation()` shrinks by exactly this amount, so we never
@@ -386,22 +389,7 @@ impl BufferedBatch {
     ) -> Result<Self> {
         let join_arrays = join_arrays(&batch, on_column)?;
 
-        // Estimation is calculated as
-        //   inner batch size
-        // + join keys size
-        // + worst case null_joined (as vector capacity * element size)
-        // + Range size
-        // + size of this estimation
-        let join_arrays_mem: usize = join_arrays
-            .iter()
-            .map(|arr| arr.get_array_memory_size())
-            .sum();
-
-        let size_estimation = batch.get_array_memory_size()
-            + join_arrays_mem
-            + batch.num_rows().next_power_of_two() * size_of::<usize>()
-            + size_of::<Range<usize>>()
-            + size_of::<usize>();
+        let (size_estimation, join_arrays_mem) = Self::memory_sizes(&batch, &join_arrays);
 
         let num_rows = batch.num_rows();
         Ok(BufferedBatch {
@@ -415,6 +403,21 @@ impl BufferedBatch {
             join_filter_status: vec![FilterState::Unvisited; num_rows],
             num_rows,
         })
+    }
+
+    fn memory_sizes(batch: &RecordBatch, join_arrays: &[ArrayRef]) -> (usize, usize) {
+        // Only the keys remain resident while the batch is spilled.
+        let mut counter = RecordBatchMemoryCounter::new();
+        let join_arrays_mem = join_arrays
+            .iter()
+            .map(|key| counter.count_array(key.as_ref()))
+            .sum::<usize>();
+        let size_estimation = join_arrays_mem
+            + counter.count_batch(batch)
+            + batch.num_rows().next_power_of_two() * size_of::<usize>()
+            + size_of::<Range<usize>>()
+            + size_of::<usize>();
+        (size_estimation, join_arrays_mem)
     }
 }
 
@@ -1299,13 +1302,26 @@ impl MaterializingSortMergeJoinStream {
 
                 match spill_stream.next().await.transpose()? {
                     Some(batch) => {
-                        // Transition the batch back to InMemory
+                        // Computed keys have already been evaluated for this batch.
+                        // Column keys can share the restored batch's allocations again.
+                        for (key, expr) in
+                            bb.join_arrays.iter_mut().zip(&self.on_buffered)
+                        {
+                            if let Some(column) = expr.downcast_ref::<Column>() {
+                                *key = Arc::clone(batch.column(column.index()));
+                            }
+                        }
+                        // Arrow's comparator closures retain their input buffers.
+                        self.streamed_buffered_cmp = None;
+                        self.buffered_equality_cmp = None;
+                        (bb.size_estimation, bb.join_arrays_mem) =
+                            BufferedBatch::memory_sizes(&batch, &bb.join_arrays);
                         bb.batch = BufferedBatchState::InMemory(batch);
                         self.spilled_batch_count -= 1;
-                        // The batch is back in memory, so we must account for its size.
-                        let newly_allocated =
-                            bb.size_estimation.saturating_sub(bb.reserved_amount);
-                        self.reservation.grow(newly_allocated);
+                        self.reservation.resize(
+                            self.reservation.size() - bb.reserved_amount
+                                + bb.size_estimation,
+                        );
                         bb.reserved_amount = bb.size_estimation;
 
                         self.join_metrics
@@ -2363,36 +2379,6 @@ fn produce_buffered_null_batch(
         left_columns,
         buffered_indices.len(),
     )?))
-}
-
-/// Checks if a `UInt64Array` contains a contiguous ascending range (e.g. \[3,4,5,6\]).
-/// Returns `Some(start..start+len)` if so, `None` otherwise.
-/// This allows replacing an O(n) `take` with an O(1) `slice`.
-#[inline]
-fn is_contiguous_range(indices: &UInt64Array) -> Option<Range<usize>> {
-    if !spans_range(indices) {
-        return None;
-    }
-    let values = indices.values();
-    let start = values[0];
-    let len = values.len() as u64;
-    // Verify every element is sequential (handles duplicates and gaps)
-    for i in 1..values.len() {
-        if values[i] != start + i as u64 {
-            return None;
-        }
-    }
-    Some(start as usize..(start + len) as usize)
-}
-
-/// Whether `indices` may form a range, judging by their ends only. A freeze uses
-/// it to choose its path, and the path checks the range before it slices.
-fn spans_range(indices: &UInt64Array) -> bool {
-    let values = indices.values();
-    !values.is_empty()
-        && indices.null_count() == 0
-        && values[values.len() - 1].checked_sub(values[0])
-            == Some(values.len() as u64 - 1)
 }
 
 /// One side's emitted `columns` for the pairs that passed the filter. The

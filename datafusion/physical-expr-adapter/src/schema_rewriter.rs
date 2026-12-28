@@ -26,6 +26,7 @@ use datafusion_physical_expr::projection::{ProjectionExprs, Projector};
 use datafusion_physical_expr::{
     ScalarFunctionExpr,
     expressions::{CastExpr, Column},
+    utils::reassign_expr_columns,
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use itertools::Itertools;
@@ -309,27 +310,8 @@ impl PhysicalExprAdapter for DefaultPhysicalExprAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
         if self.schemas_match {
             // No casts or missing columns, but a `Column` may still carry its
-            // index in the table schema (for example after partition columns),
-            // so remap it by name. The positional check keeps the common case
-            // O(1) per column. An unchanged tree keeps its `Arc`.
-            let fields = self.physical_file_schema.fields();
-            return expr
-                .transform(|e| {
-                    let Some(column) = e.downcast_ref::<Column>() else {
-                        return Ok(Transformed::no(e));
-                    };
-                    if fields
-                        .get(column.index())
-                        .is_some_and(|f| f.name() == column.name())
-                    {
-                        return Ok(Transformed::no(e));
-                    }
-                    let index = self.physical_file_schema.index_of(column.name())?;
-                    Ok(Transformed::yes(
-                        Arc::new(Column::new(column.name(), index)) as _,
-                    ))
-                })
-                .data();
+            // index in the table schema (for example after partition columns).
+            return reassign_expr_columns(expr, &self.physical_file_schema);
         }
         let mut rewriter = DefaultPhysicalExprAdapterRewriter {
             logical_file_schema: Arc::clone(&self.logical_file_schema),

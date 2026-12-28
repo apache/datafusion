@@ -132,6 +132,15 @@ impl WindowUDF {
         self.inner.name()
     }
 
+    /// See [`WindowUDFImpl::try_encode_state`].
+    #[cfg(feature = "proto")]
+    pub fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
+    }
+
     /// Returns the aliases for this function.
     pub fn aliases(&self) -> &[String] {
         self.inner.aliases()
@@ -302,6 +311,26 @@ where
 pub trait WindowUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
+
+    /// Serializes per-instance state for protobuf transmission.
+    ///
+    /// `Ok(None)` (the default) means the function carries no instance state
+    /// and the decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// causes the decoding session to rebuild the instance from `state.payload`
+    /// with the decoder registered under `state.type_name` (see
+    /// [`WindowUdfFromProto`]).
+    ///
+    /// Aliases added through [`WindowUDF::with_aliases`] are not preserved
+    /// across physical plan serialization.
+    ///
+    /// [`WindowUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.WindowUdfFromProto.html
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        _ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        Ok(None)
+    }
 
     /// Returns any aliases (alternate names) for this function.
     ///
@@ -505,6 +534,14 @@ impl AliasedWindowUDFImpl {
 impl WindowUDFImpl for AliasedWindowUDFImpl {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
     }
 
     fn signature(&self) -> &Signature {

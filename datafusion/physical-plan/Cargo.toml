@@ -37,6 +37,8 @@ tokio_coop_fallback = []
 proto = [
     "dep:datafusion-proto-models",
     "dep:datafusion-proto-common",
+    "datafusion-execution/proto",
+    "datafusion-expr/proto",
     "datafusion-physical-expr/proto",
     "datafusion-physical-expr-common/proto",
 ]
@@ -46,6 +48,7 @@ name = "datafusion_physical_plan"
 
 [dependencies]
 arrow = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 # Spill IPC writes require lz4 and zstd codec support. Keep these features in
 # sync with the SpillCompression variants in datafusion-common so codec
@@ -189,6 +192,10 @@ name = "window_filter"
 [[bench]]
 harness = false
 name = "range_repartition"
+
+[[bench]]
+harness = false
+name = "hash_repartition"
 
 [[bench]]
 harness = false
