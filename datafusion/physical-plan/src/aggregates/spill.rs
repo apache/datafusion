@@ -24,9 +24,10 @@ use crate::SendableRecordBatchStream;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
-use crate::spill::gc_nested_arrays;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
+use crate::spill::spilled_row_sizes::SpilledRowSizes;
+use crate::spill::{gc_columns, gc_nested_arrays};
 use crate::stream::RecordBatchStreamAdapter;
 
 /// Target size in bytes of the batches that spilling writes and replay
@@ -321,13 +322,17 @@ impl AggregateSpill {
         Ok(())
     }
 
-    /// Appends `state_batch` (sorted by `spill_expr`) into a single in-progress
-    /// spill file for the current replay pass.
+    /// Appends `state_batch` (already sorted by `spill_expr`) into a single
+    /// in-progress spill file for the current replay pass, splitting it into
+    /// chunks bounded by `batch_size` and `spill_batch_target_bytes` without
+    /// re-sorting or allocating a sort-index buffer.
     ///
-    /// Replay consumes a globally sorted stream and flushes its table before
-    /// spilling any later incoming batch, so appending to one file preserves
-    /// global `spill_expr` order and lets the next replay pass stream directly
-    /// from a single run without reserving multi-run merge memory.
+    /// Replay consumes a globally sorted stream under [`GroupClusteringMode::Full`]
+    /// and flushes its table before spilling any later incoming batch, so both
+    /// table states and incoming batches are already ordered by `spill_expr`.
+    /// Appending to one file preserves global order and lets the next replay
+    /// pass stream directly from a single run without reserving multi-run merge
+    /// memory.
     pub(super) fn append_sorted_spill(
         &mut self,
         state_batch: Option<RecordBatch>,
@@ -340,13 +345,7 @@ impl AggregateSpill {
             return Ok(());
         }
 
-        let sorted_iter = IncrementalSortIterator::new(
-            state_batch,
-            self.spill_expr.clone(),
-            self.batch_size,
-        )
-        .with_max_batch_bytes(self.spill_batch_target_bytes);
-
+        let row_sizes = SpilledRowSizes::new(&state_batch);
         let active = match self.active_sorted_spill.as_mut() {
             Some(active) => active,
             None => {
@@ -359,15 +358,41 @@ impl AggregateSpill {
             }
         };
 
-        for batch in sorted_iter {
-            let batch = batch?;
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let gc_sliced_size = active.file.append_batch(&batch)?;
+        let mut cursor = 0;
+        while cursor < rows {
+            let max_rows = self.batch_size.max(1).min(rows - cursor);
+            let chunk_rows = if let Some(row_bytes) = row_sizes.fixed() {
+                (self.spill_batch_target_bytes / row_bytes.max(1))
+                    .max(1)
+                    .min(max_rows)
+            } else if row_sizes.max_row().saturating_mul(max_rows)
+                <= self.spill_batch_target_bytes
+            {
+                max_rows
+            } else {
+                let mut bytes = 0usize;
+                let mut count = 0;
+                for offset in 0..max_rows {
+                    bytes = bytes.saturating_add(row_sizes.row(cursor + offset));
+                    if offset > 0 && bytes > self.spill_batch_target_bytes {
+                        break;
+                    }
+                    count += 1;
+                }
+                count
+            };
+
+            let slice = state_batch.slice(cursor, chunk_rows);
+            let chunk = if !row_sizes.compacted_columns().is_empty() {
+                gc_columns(&slice, row_sizes.compacted_columns())?
+            } else {
+                slice
+            };
+            let gc_sliced_size = active.file.append_batch(&chunk)?;
             active.max_record_batch_memory =
                 active.max_record_batch_memory.max(gc_sliced_size);
-            active.max_batch_rows = active.max_batch_rows.max(batch.num_rows());
+            active.max_batch_rows = active.max_batch_rows.max(chunk_rows);
+            cursor += chunk_rows;
         }
 
         self.spilled_rows = self.spilled_rows.saturating_add(rows);

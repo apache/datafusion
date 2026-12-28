@@ -402,10 +402,15 @@ impl ClusteredFinalAggregateStream {
 }
 
 impl Aggregating {
-    /// Reserve the table footprint and, when spillable, one sort index per group.
+    /// Reserve the table footprint and, when spilling requires sorting,
+    /// one sort index per group.
+    ///
+    /// Replay streams receive already-sorted runs under [`GroupClusteringMode::Full`]
+    /// and append sorted slices without sorting, so they do not reserve sort-index
+    /// headroom.
     fn reservation_size(&self) -> usize {
         let table_size = self.table.memory_size();
-        if self.spill_context.is_some() {
+        if self.spill_context.is_some() && self.replay_progress.is_none() {
             // See `ClusteredFinalAggregateStream` for the spill memory estimate.
             table_size
                 .saturating_add(self.table.num_groups().saturating_mul(size_of::<u32>()))
