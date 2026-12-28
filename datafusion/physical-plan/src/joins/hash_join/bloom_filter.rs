@@ -39,7 +39,8 @@ use crate::joins::key_range_bitmap::KeyRangeBitmap;
 /// Sizing options of a [`BloomFilterExpr`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BloomFilterOptions {
-    /// Target false positive probability.
+    /// Target false positive probability. Outside of the range `(0, 1)` no
+    /// filter is built.
     pub(crate) fpp: f64,
     /// Largest filter, in bytes. A build side that needs a larger filter at
     /// `fpp` gets no bloom filter.
@@ -51,8 +52,12 @@ pub(crate) struct BloomFilterOptions {
 
 impl BloomFilterOptions {
     /// Bytes that [`Sbbf::new_with_num_of_bytes`] allocates for `num_distinct`
-    /// keys at `fpp`, or `None` when that is more than `max_bytes`.
+    /// keys at `fpp`, or `None` when that is more than `max_bytes` or `fpp` is
+    /// not a probability that a filter can have.
     fn bytes(&self, num_distinct: usize) -> Option<usize> {
+        if !(self.fpp > 0.0 && self.fpp < 1.0) {
+            return None;
+        }
         let bits = -8.0 * num_distinct as f64 / (1.0 - self.fpp.powf(1.0 / 8.0)).ln();
         let bytes = ((bits / 8.0) as usize)
             .max(32)
@@ -768,6 +773,14 @@ mod tests {
         assert_eq!(results.len(), 1);
         let filter = results.into_iter().next().unwrap().unwrap().unwrap();
         assert_eq!(bitset(&filter.filter), bitset(&expected));
+    }
+
+    #[test]
+    fn invalid_fpp_builds_no_filter() {
+        for fpp in [f64::NAN, f64::NEG_INFINITY, -0.1, 0.0, 1.0, 2.0] {
+            let options = BloomFilterOptions { fpp, ..OPTIONS };
+            assert_eq!(options.bytes(1000), None, "fpp {fpp}");
+        }
     }
 
     #[test]
