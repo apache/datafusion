@@ -33,6 +33,11 @@ pub(crate) fn uses_argument_fields(expr: &Expr) -> bool {
     matches!(expr, Expr::ScalarFunction(function) if function.func.uses_argument_fields())
 }
 
+pub(crate) fn has_field_sensitive_call(expr: &Expr) -> bool {
+    expr.exists(|node| Ok(uses_argument_fields(node)))
+        .expect("expression traversal is infallible")
+}
+
 /// Whether an expression is free of volatile functions and subqueries.
 /// Subqueries are conservative barriers because their plans may contain
 /// volatile expressions that [`Expr::is_volatile`] does not visit.

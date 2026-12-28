@@ -67,7 +67,8 @@ use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
-    is_column_from_schema, is_restrict_null_predicate, schema_columns,
+    has_field_sensitive_call, is_column_from_schema, is_restrict_null_predicate,
+    schema_columns,
 };
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::ExpressionPlacement;
@@ -878,10 +879,22 @@ impl OptimizerRule for PushDownFilter {
             return Ok(Transformed::no(plan));
         };
 
-        let predicate = split_conjunction_owned(filter.predicate.clone());
-        let old_predicate_len = predicate.len();
-        let new_predicates =
-            with_debug_timing("simplify_predicates", || simplify_predicates(predicate))?;
+        let mut push_predicates = split_conjunction_owned(filter.predicate.clone());
+        let keep_predicates: Vec<_> = push_predicates
+            .extract_if(.., |p| has_field_sensitive_call(p))
+            .collect();
+        if !keep_predicates.is_empty() {
+            let Some(predicate) = conjunction(push_predicates) else {
+                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+            };
+            let input = LogicalPlan::Filter(Filter::new(predicate, filter.input));
+            return Ok(Transformed::yes(with_filters(keep_predicates, input)));
+        }
+
+        let old_predicate_len = push_predicates.len();
+        let new_predicates = with_debug_timing("simplify_predicates", || {
+            simplify_predicates(push_predicates)
+        })?;
 
         if log_enabled!(Level::Debug) {
             debug!(
