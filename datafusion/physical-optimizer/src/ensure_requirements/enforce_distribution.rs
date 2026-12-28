@@ -44,7 +44,7 @@ use datafusion_physical_plan::execution_plan::{
     EmissionType, replace_children_if_necessary,
 };
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, PartitionMode, SortMergeJoinExec,
+    HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
 };
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -175,13 +175,10 @@ pub fn adjust_input_keys_ordering(
                 requirements.data.clear();
             }
         }
-    } else if let Some(CrossJoinExec { left, .. }) = plan.downcast_ref::<CrossJoinExec>()
-    {
-        let left_columns_len = left.schema().fields().len();
-        // Push down requirements to the right side
+    } else if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+        // Like a `CollectLeft` hash join, its output keeps the right input's partitioning
         requirements.children[1].data =
-            shift_right_required(&requirements.data, left_columns_len)
-                .unwrap_or_default();
+            nested_loop_join_right_required(join, &requirements.data).unwrap_or_default();
     } else if let Some(origin_exec) = plan.downcast_ref::<SortMergeJoinExec>() {
         let SortMergeJoinExec {
             left,
@@ -416,6 +413,49 @@ fn shift_right_required(
 
     // if the parent required are all coming from the right side, the requirements can be pushdown
     (new_right_required.len() == parent_required.len()).then_some(new_right_required)
+}
+
+/// The parent's key requirements on `join`'s output as requirements on its right input,
+/// whose partitioning the output keeps, or `None` when they do not all come from that
+/// input.
+fn nested_loop_join_right_required(
+    join: &NestedLoopJoinExec,
+    parent_required: &[Arc<dyn PhysicalExpr>],
+) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
+    // The requirements refer to the join's output: map them back through its projection.
+    let unprojected = match join.projection() {
+        Some(projection) => parent_required
+            .iter()
+            .map(|required| {
+                let column = (required.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                let index = *projection.get(column.index())?;
+                Some(Arc::new(Column::new(column.name(), index)) as _)
+            })
+            .collect::<Option<Vec<_>>>()?,
+        None => parent_required.to_vec(),
+    };
+    match join.join_type() {
+        JoinType::Inner | JoinType::Right => {
+            shift_right_required(&unprojected, join.left().schema().fields().len())
+        }
+        // The output starts with the right input's columns; a mark column is not one.
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+            let right_columns_len = join.right().schema().fields().len();
+            unprojected
+                .iter()
+                .all(|required| {
+                    (required.as_ref() as &dyn Any)
+                        .downcast_ref::<Column>()
+                        .is_some_and(|column| column.index() < right_columns_len)
+                })
+                .then_some(unprojected)
+        }
+        JoinType::Left
+        | JoinType::LeftSemi
+        | JoinType::LeftAnti
+        | JoinType::Full
+        | JoinType::LeftMark => None,
+    }
 }
 
 /// When the physical planner creates the Joins, the ordering of join keys is from the original query.

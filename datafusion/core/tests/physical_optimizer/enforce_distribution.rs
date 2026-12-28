@@ -76,8 +76,11 @@ use datafusion_physical_plan::expressions::col;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::SortMergeJoinExec;
 use datafusion_physical_plan::joins::utils::JoinOn;
-use datafusion_physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+use datafusion_physical_plan::joins::{
+    HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
@@ -3367,6 +3370,75 @@ fn hash_join_key_ordering() -> Result<()> {
     let plan_sort = test_config.to_plan(join, &SORT_DISTRIB_DISTRIB);
     assert_plan!(plan_distrib, plan_sort);
 
+    Ok(())
+}
+
+/// A nested loop join keeps its right input's partitioning, so a parent join's key
+/// order is pushed through it to that input: the aggregate below it groups by the
+/// parent's keys in the parent's order, and its output needs no repartition.
+#[test]
+fn hash_join_key_ordering_through_nested_loop_join() -> Result<()> {
+    // group by (a as a1, b as b1)
+    let grouped = aggregate_exec_with_alias(
+        parquet_exec(),
+        vec![
+            ("a".to_string(), "a1".to_string()),
+            ("b".to_string(), "b1".to_string()),
+        ],
+    );
+    // A cross join of one row and the groups: its output is the groups' columns last.
+    let one_row = Arc::new(PlaceholderRowExec::new(Arc::new(Schema::new(vec![
+        Field::new("one", DataType::Int64, true),
+    ]))));
+    let left = Arc::new(NestedLoopJoinExec::try_new(
+        one_row,
+        grouped,
+        None,
+        &JoinType::Inner,
+        None,
+    )?) as Arc<dyn ExecutionPlan>;
+    // group by (b, a)
+    let right = aggregate_exec_with_alias(
+        parquet_exec(),
+        vec![
+            ("b".to_string(), "b".to_string()),
+            ("a".to_string(), "a".to_string()),
+        ],
+    );
+    // Join on (b1 == b && a1 == a)
+    let join_on = vec![
+        (
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b", &right.schema())?) as _,
+        ),
+        (
+            Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("a", &right.schema())?) as _,
+        ),
+    ];
+    let join = hash_join_exec(left, right, &join_on, &JoinType::Inner);
+
+    let test_config = TestConfig::default();
+    let plan_distrib = test_config.to_plan(join, &DISTRIB_DISTRIB_SORT);
+    assert_plan!(
+        plan_distrib,
+        @r"
+    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(b1@2, b@0), (a1@1, a@1)]
+      NestedLoopJoinExec: join_type=Inner
+        PlaceholderRowExec
+        ProjectionExec: expr=[a1@1 as a1, b1@0 as b1]
+          AggregateExec: mode=FinalPartitioned, gby=[b1@0 as b1, a1@1 as a1], aggr=[]
+            RepartitionExec: partitioning=Hash([b1@0, a1@1], 10), input_partitions=10
+              AggregateExec: mode=Partial, gby=[b@1 as b1, a@0 as a1], aggr=[]
+                RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+                  DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+      AggregateExec: mode=FinalPartitioned, gby=[b@0 as b, a@1 as a], aggr=[]
+        RepartitionExec: partitioning=Hash([b@0, a@1], 10), input_partitions=10
+          AggregateExec: mode=Partial, gby=[b@1 as b, a@0 as a], aggr=[]
+            RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+              DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+    "
+    );
     Ok(())
 }
 
