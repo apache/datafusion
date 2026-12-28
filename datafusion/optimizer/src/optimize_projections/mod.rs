@@ -34,8 +34,10 @@ use datafusion_expr::{
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
-use crate::utils::NamePreserver;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeContainer};
+use crate::utils::{NamePreserver, uses_argument_fields};
+use datafusion_common::tree_node::{
+    Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
+};
 
 /// Optimizer rule to prune unnecessary columns from intermediate schemas
 /// inside the [`LogicalPlan`]. This rule:
@@ -620,8 +622,20 @@ fn merge_consecutive_projections_one_level(
 
     // Count usages (referrals) of each projection expression in its input fields:
     let mut column_referral_map = HashMap::<&Column, usize>::new();
-    for expr in &expr {
-        expr.add_column_ref_counts(&mut column_referral_map);
+    for e in &expr {
+        let recursion = e.apply(|node| {
+            if let Expr::Column(col) = node {
+                *column_referral_map.entry(col).or_default() += 1;
+            } else if uses_argument_fields(node) {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if recursion == TreeNodeRecursion::Stop {
+            drop(column_referral_map);
+            return Projection::try_new_with_schema(expr, input, schema)
+                .map(Transformed::no);
+        }
     }
 
     // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge

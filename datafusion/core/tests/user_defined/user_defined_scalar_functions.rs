@@ -1563,6 +1563,77 @@ async fn plan_and_collect(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordB
     ctx.sql(sql).await?.collect().await
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ArgumentFieldName {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for ArgumentFieldName {
+    fn name(&self) -> &str {
+        "argument_field_name"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn uses_argument_fields(&self) -> bool {
+        true
+    }
+
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+            args.arg_fields[0].name().clone(),
+        ))))
+    }
+}
+
+#[async_trait::async_trait]
+impl datafusion_expr::async_udf::AsyncScalarUDFImpl for ArgumentFieldName {
+    async fn invoke_async_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> Result<ColumnarValue> {
+        self.invoke_with_args(args)
+    }
+}
+
+#[tokio::test]
+async fn field_sensitive_udf_preserves_names() -> Result<()> {
+    let udf = || ArgumentFieldName {
+        signature: Signature::any(1, Volatility::Immutable),
+    };
+    for udf in [
+        ScalarUDF::from(udf()).with_aliases(["field_name_alias"]),
+        datafusion_expr::async_udf::AsyncScalarUDF::new(Arc::new(udf()))
+            .into_scalar_udf(),
+    ] {
+        let ctx = SessionContext::new();
+        ctx.register_udf(udf);
+        let batches = plan_and_collect(
+            &ctx,
+            "SELECT argument_field_name(y) AS column_name
+             FROM (SELECT upper(x) AS y FROM (VALUES ('ab')) AS t(x))",
+        )
+        .await?;
+        assert_batches_eq!(
+            [
+                "+-------------+",
+                "| column_name |",
+                "+-------------+",
+                "| y           |",
+                "+-------------+",
+            ],
+            &batches
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct MetadataBasedUdf {
     name: String,

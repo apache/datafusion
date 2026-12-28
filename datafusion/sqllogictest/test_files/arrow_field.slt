@@ -158,6 +158,14 @@ WHERE s['value'] < 250;
 value 2
 value 3
 
+# Merging projections must preserve the fields of the replaced column references.
+query TI rowsort
+SELECT arrow_field(y)['name'], id + 1 FROM (SELECT upper(x) AS y, id FROM arrow_field_merge);
+----
+y 2
+y 3
+y 4
+
 statement ok
 SET datafusion.explain.logical_plan_only = true;
 
