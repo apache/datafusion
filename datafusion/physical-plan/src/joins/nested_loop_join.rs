@@ -59,7 +59,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     DataFusionError, JoinSide, NullEquality, Result, ScalarValue, SharedResult,
     Statistics, arrow_err, assert_eq_or_internal_err, internal_datafusion_err,
-    internal_err, project_schema, unwrap_or_internal_err,
+    internal_err, not_impl_err, project_schema, unwrap_or_internal_err,
 };
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_execution::{SpillFile, TaskContext};
@@ -289,6 +289,12 @@ impl NestedLoopJoinExecBuilder {
             filter,
             projection,
         } = self;
+
+        if matches!(join_type, JoinType::LeftSingle | JoinType::RightSingle) {
+            return not_impl_err!(
+                "NestedLoopJoinExec does not support {join_type} joins"
+            );
+        }
 
         let left_schema = left.schema();
         let right_schema = right.schema();
