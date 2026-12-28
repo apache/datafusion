@@ -363,7 +363,7 @@ fn build_join(
     // HAVING, whose NULL defaults need no CASE; an output whose own default
     // is NULL (the subquery projects `max`, say) keeps filtering in the ON as
     // before, which is correct there because an unmatched row is NULL either
-    // way. Rather than guess, reject the query.
+    // way. Rather than guess, we keep the subquery correlated.
     let output_name = subquery_plan.schema().field(0).name();
     let output_needs_compensation = match collected_count_expr_map
         .as_ref()
@@ -382,9 +382,7 @@ fn build_join(
         return Ok(None);
     }
     if output_needs_compensation && !pull_up.having_like_join_filters.is_empty() {
-        return plan_err!(
-            "Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns, and this rewrite cannot evaluate it against both the group and the empty input without risking wrong results. Move the condition outside the subquery"
-        );
+        return Ok(None);
     }
 
     let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)

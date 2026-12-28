@@ -500,7 +500,7 @@ DROP TABLE t2;
 # 1 1 1
 # 2 1 NULL
 # 1 9 NULL
-query error Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
+query error Physical plan does not support logical expression ScalarSubquery
 SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d) ORDER BY x.d, x.a;
 
 # https://github.com/apache/datafusion/issues/26505
