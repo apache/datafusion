@@ -2234,8 +2234,8 @@ mod tests {
 
         // Counts must be non-increasing, which is what the documented ordering
         // promises.
-        for pair in top.windows(2) {
-            assert!(pair[0].1 >= pair[1].1, "counts are not descending: {top:?}");
+        for [prev, next] in top.array_windows() {
+            assert!(prev.1 >= next.1, "counts are not descending: {top:?}");
         }
     }
 

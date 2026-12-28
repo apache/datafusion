@@ -6,10 +6,9 @@ use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow::array::Array;
 use arrow::datatypes::{DataType, Field};
 use arrow::error::ArrowError;
-use arrow::ffi::{FFI_ArrowSchema, from_ffi, to_ffi};
+use arrow::ffi::FFI_ArrowSchema;
 use arrow_schema::FieldRef;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
@@ -58,11 +57,11 @@ pub struct FFI_ScalarUDF {
         args: FFI_ReturnFieldArgs,
     ) -> FFI_Result<WrappedSchema>,
 
-    /// Execute the underlying [`ScalarUDF`] and return the result as a `FFI_ArrowArray`
-    /// within an AbiStable wrapper.
+    /// Execute the underlying [`ScalarUDF`]. Scalar arguments cross as
+    /// [`FFI_ColumnarValue::Scalar`], not expanded to `num_rows`.
     pub invoke_with_args: unsafe extern "C" fn(
         udf: &Self,
-        args: SVec<WrappedArray>,
+        args: SVec<FFI_ColumnarValue>,
         arg_fields: SVec<WrappedSchema>,
         num_rows: usize,
         return_field: WrappedSchema,
@@ -270,50 +269,45 @@ unsafe extern "C" fn with_updated_config_fn_wrapper(
 
 unsafe extern "C" fn invoke_with_args_fn_wrapper(
     udf: &FFI_ScalarUDF,
-    args: SVec<WrappedArray>,
+    args: SVec<FFI_ColumnarValue>,
     arg_fields: SVec<WrappedSchema>,
     number_rows: usize,
     return_field: WrappedSchema,
     config_options: FFI_ConfigOptions,
 ) -> FFI_Result<FFI_ColumnarValue> {
-    unsafe {
-        let args = args
-            .into_iter()
-            .map(|arr| {
-                from_ffi(arr.array, &arr.schema.0)
-                    .map(|v| ColumnarValue::Array(arrow::array::make_array(v)))
-            })
-            .collect::<std::result::Result<_, _>>();
+    let args = args
+        .into_iter()
+        .map(ColumnarValue::try_from)
+        .collect::<Result<_>>();
 
-        let args = sresult_return!(args);
-        let return_field = sresult_return!(Field::try_from(&return_field.0)).into();
+    let args = sresult_return!(args);
+    let return_field = sresult_return!(Field::try_from(&return_field.0)).into();
 
-        let arg_fields = arg_fields
-            .into_iter()
-            .map(|wrapped_field| {
-                Field::try_from(&wrapped_field.0)
-                    .map(Arc::new)
-                    .map_err(DataFusionError::from)
-            })
-            .collect::<Result<Vec<FieldRef>>>();
-        let arg_fields = sresult_return!(arg_fields);
-        let config_options = sresult_return!(ConfigOptions::try_from(config_options));
-        let config_options = Arc::new(config_options);
+    let arg_fields = arg_fields
+        .into_iter()
+        .map(|wrapped_field| {
+            Field::try_from(&wrapped_field.0)
+                .map(Arc::new)
+                .map_err(DataFusionError::from)
+        })
+        .collect::<Result<Vec<FieldRef>>>();
+    let arg_fields = sresult_return!(arg_fields);
+    let config_options = sresult_return!(ConfigOptions::try_from(config_options));
+    let config_options = Arc::new(config_options);
 
-        let args = ScalarFunctionArgs {
-            args,
-            arg_fields,
-            number_rows,
-            return_field,
-            config_options,
-        };
+    let args = ScalarFunctionArgs {
+        args,
+        arg_fields,
+        number_rows,
+        return_field,
+        config_options,
+    };
 
-        sresult!(
-            udf.inner()
-                .invoke_with_args(args)
-                .and_then(FFI_ColumnarValue::try_from)
-        )
-    }
+    sresult!(
+        udf.inner()
+            .invoke_with_args(args)
+            .and_then(FFI_ColumnarValue::try_from)
+    )
 }
 
 unsafe extern "C" fn release_fn_wrapper(udf: &mut FFI_ScalarUDF) {
@@ -502,18 +496,8 @@ impl ScalarUDFImpl for ForeignScalarUDF {
 
         let args = args
             .into_iter()
-            .map(|v| v.to_array(number_rows))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(|v| {
-                to_ffi(&v.to_data()).map(|(ffi_array, ffi_schema)| WrappedArray {
-                    array: ffi_array,
-                    schema: WrappedSchema(ffi_schema),
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, ArrowError>>()?
-            .into_iter()
-            .collect();
+            .map(FFI_ColumnarValue::try_from)
+            .collect::<Result<SVec<_>>>()?;
 
         let arg_fields_wrapped = arg_fields
             .iter()
@@ -764,6 +748,71 @@ mod tests {
         let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
         assert!(foreign_udf.is::<ForeignScalarUDF>());
 
+        Ok(())
+    }
+
+    /// Returns which arguments it received as arrays and which as scalars.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ArgKindsUDF {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for ArgKindsUDF {
+        fn name(&self) -> &str {
+            "arg_kinds"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let kinds = args
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    ColumnarValue::Array(_) => "array",
+                    ColumnarValue::Scalar(_) => "scalar",
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(kinds))))
+        }
+    }
+
+    #[test]
+    fn test_ffi_udf_preserves_scalar_args() -> Result<()> {
+        use datafusion_expr::Volatility;
+
+        let udf = ScalarUDF::from(ArgKindsUDF {
+            signature: Signature::any(2, Volatility::Immutable),
+        });
+        let mut ffi_udf = FFI_ScalarUDF::from(Arc::new(udf));
+        ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_udf: Arc<dyn ScalarUDFImpl> = (&ffi_udf).into();
+
+        let int_field = Arc::new(Field::new("a", DataType::Int32, true));
+        let result = foreign_udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(Arc::new(arrow::array::Int32Array::from(vec![
+                    1, 2, 3,
+                ]))),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(7))),
+            ],
+            arg_fields: vec![Arc::clone(&int_field), int_field],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("r", DataType::Utf8, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(kinds))) = result else {
+            return internal_err!("unexpected result {result:?}");
+        };
+        assert_eq!(kinds, "array,scalar");
         Ok(())
     }
 

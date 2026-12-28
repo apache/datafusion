@@ -100,4 +100,5 @@ pub(crate) extern "C" fn mock_foreign_marker_id() -> usize {
 }
 
 #[cfg(doctest)]
-doc_comment::doctest!("../README.md", readme_example_test);
+#[doc = include_str!("../README.md")]
+mod readme_example_test {}

@@ -1062,7 +1062,7 @@ EXPLAIN SELECT
 FROM test;
 ----
 logical_plan
-01)Projection: substr_index(test.column1_utf8view, Utf8View("a"), Int64(1)) AS c, substr_index(test.column1_utf8view, Utf8View("a"), Int64(2)) AS c2
+01)Projection: substr_index(test.column1_utf8view, Utf8("a"), Int64(1)) AS c, substr_index(test.column1_utf8view, Utf8("a"), Int64(2)) AS c2
 02)--TableScan: test projection=[column1_utf8view]
 
 ## Verify Utf8View input produces Utf8View output for SUBSTR_INDEX

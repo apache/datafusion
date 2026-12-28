@@ -20,6 +20,7 @@ pub mod decoder;
 pub mod display;
 pub mod file;
 pub mod file_compression_type;
+pub mod file_extension;
 pub mod file_format;
 pub mod file_groups;
 pub mod file_scan_config;
@@ -54,18 +55,14 @@ use datafusion_common::{ScalarValue, Statistics};
 use datafusion_physical_expr::LexOrdering;
 use futures::Stream;
 use object_store::{ObjectMeta, path::Path};
+#[doc(hidden)]
+pub use statistics::MinMaxStatistics;
 pub use statistics::compute_all_files_statistics;
-use std::any::Any;
 use std::pin::Pin;
 use std::sync::Arc;
 pub use table_schema::{TableSchema, TableSchemaBuilder};
 
-/// User-defined per-file extension data, keyed by concrete Rust type.
-///
-/// Re-exported from [`datafusion_common::extensions::Extensions`]; the same
-/// type backs `SessionConfig::extensions`, `ExtendedStatistics::extensions`,
-/// and other extension fields throughout DataFusion.
-pub type FileExtensions = datafusion_common::extensions::Extensions;
+pub use file_extension::{FileExtension, FileExtensions};
 
 /// Stream of files get listed from object store
 #[deprecated(
@@ -134,6 +131,9 @@ pub struct PartitionedFile {
     ///
     /// DataFusion relies on these statistics for planning (in particular to sort file groups),
     /// so if they are incorrect, incorrect answers may result.
+    ///
+    /// If an extension such as a `ParquetAccessPlan` selects only some of the rows,
+    /// exact statistics must describe the selected rows.
     ///
     /// These statistics cover the full table schema: file columns plus partition columns.
     /// When set via [`Self::with_statistics`], partition column statistics are automatically
@@ -301,13 +301,13 @@ impl PartitionedFile {
     ///
     /// This can be used to pass reader-specific information (e.g. a
     /// `ParquetAccessPlan`, or a custom index entry).
-    pub fn with_extension<T: Any + Send + Sync>(mut self, value: T) -> Self {
+    pub fn with_extension<T: FileExtension>(mut self, value: T) -> Self {
         self.extensions.insert(value);
         self
     }
 
     /// Borrow the extension of type `T`, if one is attached.
-    pub fn extension<T: Any + Send + Sync>(&self) -> Option<&T> {
+    pub fn extension<T: FileExtension>(&self) -> Option<&T> {
         self.extensions.get::<T>()
     }
 
@@ -319,8 +319,7 @@ impl PartitionedFile {
         since = "54.0.0",
         note = "use `with_extension`; the extension is keyed by its concrete type"
     )]
-    pub fn with_extensions(mut self, extensions: Arc<dyn Any + Send + Sync>) -> Self {
-        #[expect(deprecated)]
+    pub fn with_extensions(mut self, extensions: Arc<dyn FileExtension>) -> Self {
         self.extensions.insert_dyn(extensions);
         self
     }
