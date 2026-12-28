@@ -1762,7 +1762,7 @@ async fn single_join() -> Result<()> {
     ");
     assert_snapshot!(
         left_single.collect().await.unwrap_err().strip_backtrace(),
-        @"This feature is not implemented: HashJoinExec does not support LeftSingle joins, swap the inputs and use RightSingle"
+        @"Execution error: Scalar subquery returned more than one row"
     );
 
     let right_single = join(JoinType::RightSingle)?;

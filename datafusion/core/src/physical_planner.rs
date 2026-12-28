@@ -1847,6 +1847,11 @@ impl DefaultPhysicalPlanner {
                     && session.config().repartition_joins()
                     && !prefer_hash_join
                     && !*null_aware
+                    // Sort-merge joins don't check for a second match.
+                    && !matches!(
+                        join_type,
+                        JoinType::LeftSingle | JoinType::RightSingle
+                    )
                 // Null-aware joins (e.g. `NOT IN` with a nullable subquery) that do not
                 // satisfy the conditions above must use the CollectLeft HashJoin below.
                 // SortMergeJoinExec currently supports null-aware semantics only for
@@ -1877,20 +1882,24 @@ impl DefaultPhysicalPlanner {
                         PartitionMode::CollectLeft
                     };
 
-                    Arc::new(
-                        HashJoinExecBuilder::new(
-                            physical_left,
-                            physical_right,
-                            join_on,
-                            *join_type,
-                        )
-                        .with_filter(join_filter)
-                        .with_partition_mode(partition_mode)
-                        .with_null_equality(*null_equality)
-                        .with_null_aware(*null_aware)
-                        .with_null_aware_value_keys(*null_aware_value_keys)
-                        .build()?,
+                    let join = HashJoinExecBuilder::new(
+                        physical_left,
+                        physical_right,
+                        join_on,
+                        *join_type,
                     )
+                    .with_filter(join_filter)
+                    .with_partition_mode(partition_mode)
+                    .with_null_equality(*null_equality)
+                    .with_null_aware(*null_aware)
+                    .with_null_aware_value_keys(*null_aware_value_keys)
+                    .build()?;
+                    if *join_type == JoinType::LeftSingle {
+                        // The outer side of a single join must be the probe side.
+                        join.swap_inputs(partition_mode)?
+                    } else {
+                        Arc::new(join)
+                    }
                 };
 
                 // If plan was mutated previously then need to create the ExecutionPlan

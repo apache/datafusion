@@ -819,7 +819,7 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
 ///
 /// Single joins are the exception. Their outer side must be the probe side, where
 /// one lookup finds every match for a row, so only [`JoinType::RightSingle`] can
-/// run.
+/// run. The planner swaps the inputs of a [`JoinType::LeftSingle`] join.
 ///
 /// ```text
 ///          ┌───────────┐
