@@ -2767,7 +2767,7 @@ SELECT * FROM (VALUES ((SELECT max(v) FROM sq_values), 5), (7, (SELECT min(v) FR
 3 5
 7 1
 
-query I
+query I rowsort
 VALUES ((SELECT min(v) FROM sq_values)), (20), (30), (40);
 ----
 1
