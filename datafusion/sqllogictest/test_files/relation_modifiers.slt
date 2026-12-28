@@ -33,6 +33,15 @@ statement error This feature is not implemented: WITH ORDINALITY on lateral tabl
 SELECT * FROM sample_input, LATERAL generate_series(1, 2) WITH ORDINALITY;
 
 statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+statement error This feature is not implemented: Table inheritance is not supported
+SELECT * FROM ONLY sample_input;
+
+statement error This feature is not implemented: Table inheritance is not supported
+SELECT * FROM sample_input *;
+
+statement ok
 SET datafusion.sql_parser.dialect = 'Databricks';
 
 statement error This feature is not implemented: Table version qualifiers are not supported
