@@ -1973,6 +1973,57 @@ async fn test_fallible_projection_not_pushed_below_filter() -> Result<()> {
     Ok(())
 }
 
+/// Repeated column names must not let the pushed projection pick the wrong input column.
+#[tokio::test]
+async fn test_filter_embedded_projection_with_duplicate_names() -> Result<()> {
+    let schema = Arc::new(Schema::new(
+        ["k", "v", "k", "v"]
+            .map(|name| Field::new(name, DataType::Int32, true))
+            .to_vec(),
+    ));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        (1..=4)
+            .map(|v| Arc::new(Int32Array::from(vec![v])) as _)
+            .collect(),
+    )?;
+    let source = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("v", 1)),
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+    ));
+    // Filter output [2, 1, 3] is the right side's k, then both v columns.
+    let filter = Arc::new(
+        FilterExecBuilder::new(predicate, source)
+            .apply_projection(Some(vec![2, 1, 3]))?
+            .build()?,
+    );
+    let projection = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(Arc::new(Column::new("k", 0)), "k"),
+            ProjectionExpr::new(Arc::new(Column::new("v", 1)), "v"),
+        ],
+        filter,
+    )?);
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+    let batches = collect(after_optimize, Arc::new(TaskContext::default())).await?;
+    assert_snapshot!(
+        pretty_format_batches(&batches)?,
+        @r"
+    +---+---+
+    | k | v |
+    +---+---+
+    | 3 | 2 |
+    +---+---+
+    "
+    );
+
+    Ok(())
+}
+
 #[test]
 fn test_sort_merge_join_interleaved_projection_embeds() -> Result<()> {
     // SELECT t1.c, t2.c, t1.a FROM t1 JOIN t2 ON t1.b = t2.c

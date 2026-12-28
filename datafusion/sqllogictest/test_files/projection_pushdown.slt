@@ -3077,15 +3077,37 @@ statement ok
 RESET datafusion.execution.parquet.pushdown_filters;
 
 #####################
-# A projection swapped below a FilterExec that has its own projection must
-# reference the filter's input columns, not its output columns.
+# A computed projection stays above a FilterExec: it could fail on rows
+# the filter removes.
 #####################
+
+# One partition, so that no RepartitionExec separates the projection and filter
+statement ok
+SET datafusion.execution.target_partitions = 1;
 
 statement ok
 CREATE TABLE swap_a(x INT, y INT) AS VALUES (3, 4);
 
 statement ok
 CREATE TABLE swap_b(y INT, f INT) AS VALUES (NULL, 3);
+
+query TT
+EXPLAIN SELECT swap_a.x + swap_b.f, swap_a.y
+FROM swap_a LEFT JOIN swap_b ON swap_a.x = swap_b.f
+WHERE swap_b.y IS NULL;
+----
+logical_plan
+01)Projection: swap_a.x + swap_b.f, swap_a.y
+02)--Filter: swap_b.y IS NULL
+03)----Left Join: swap_a.x = swap_b.f
+04)------TableScan: swap_a projection=[x, y]
+05)------TableScan: swap_b projection=[y, f]
+physical_plan
+01)ProjectionExec: expr=[x@0 + f@1 as swap_a.x + swap_b.f, y@2 as y]
+02)--FilterExec: y@2 IS NULL, projection=[x@0, f@3, y@1]
+03)----HashJoinExec: mode=CollectLeft, join_type=Left, on=[(x@0, f@1)]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query II
 SELECT swap_a.x + swap_b.f, swap_a.y
@@ -3095,7 +3117,21 @@ WHERE swap_b.y IS NULL;
 6 4
 
 statement ok
+CREATE TABLE swap_t(a INT, b INT, c INT) AS VALUES (100, 20, 0), (1, 0, 1);
+
+query II
+SELECT a / b + c, b FROM swap_t WHERE b <> 0;
+----
+5 20
+
+statement ok
 DROP TABLE swap_a;
 
 statement ok
 DROP TABLE swap_b;
+
+statement ok
+DROP TABLE swap_t;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
