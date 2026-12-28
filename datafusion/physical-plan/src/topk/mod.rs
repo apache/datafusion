@@ -32,20 +32,22 @@ use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
 use arrow::array::ArrayData;
 use arrow::array::{
-    ArrayRef, GenericByteViewArray, RecordBatch, RecordBatchOptions, UInt32Array,
-    UInt64Array,
+    ArrayRef, GenericByteViewArray, RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow::buffer::Buffer;
 use arrow::datatypes::{
     BinaryViewType, ByteViewType, DataType, FieldRef, Schema, SchemaRef, StringViewType,
 };
 use arrow::error::ArrowError;
+use arrow_data::{ByteView, MAX_INLINE_VIEW_LEN};
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
     HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
-    memory_pool::{MemoryConsumer, MemoryReservation, proxy::VecAllocExt},
+    memory_pool::{
+        MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, proxy::VecAllocExt,
+    },
     runtime_env::RuntimeEnv,
 };
 use datafusion_physical_expr::{
@@ -127,6 +129,13 @@ pub struct TopK {
     row_converter: RowConverter,
     /// scratch space for converting rows
     scratch_rows: Rows,
+    /// Rows of the sparse batch being inserted that entered the heap, in the
+    /// order they were visited. Reused across `insert_batch` calls. Row
+    /// numbers are `u64`, so that no batch is too long for them.
+    admitted_rows: Vec<u64>,
+    /// The pool of [`Self::reservation`]: compaction is put off only while
+    /// it has room, see [`Self::pool_is_tight`].
+    memory_pool: Arc<dyn MemoryPool>,
     /// stores the top k values and their sort key values, in order
     heap: TopKHeap,
     /// row converter, for common keys between the sort keys and the input ordering
@@ -410,6 +419,8 @@ impl TopK {
             expr,
             row_converter,
             scratch_rows,
+            admitted_rows: Vec::new(),
+            memory_pool: Arc::clone(&runtime.memory_pool),
             heap: TopKHeap::new(k),
             common_sort_prefix_converter: common_prefix_row_converter,
             common_sort_prefix: Arc::from(common_sort_prefix),
@@ -479,24 +490,69 @@ impl TopK {
 
         let mut batch_entry = self.heap.register_batch(batch);
 
+        // A batch is sparse when fewer than one in `STORE_COMPACTION_RATIO` of
+        // its rows pass the filter: stored whole, most of it would be dead
+        // weight in the store. Only the rows that enter the heap are kept of
+        // it, as in `PartitionedTopK`. A stored batch is freed when its last
+        // row leaves the heap, so a whole batch would be kept for a few rows.
+        // A batch of fewer than `MIN_GATHERED_BATCH_ROWS` is stored whole:
+        // there is little to drop, and gathered batches are merged at one per
+        // `STORE_ROWS_PER_GATHERED_BATCH` heap rows, which would come sooner
+        // than the row count of such batches triggers a compaction.
+        self.admitted_rows.clear();
+        let gather = num_rows >= MIN_GATHERED_BATCH_ROWS
+            && selected_rows.as_ref().is_some_and(|selected| {
+                selected.true_count() * STORE_COMPACTION_RATIO < num_rows
+            });
         let replacements = match selected_rows {
-            Some(filter) => {
-                self.find_new_topk_items(filter.values().set_indices(), &mut batch_entry)
+            Some(filter) => self.find_new_topk_items(
+                filter.values().set_indices(),
+                &mut batch_entry,
+                gather,
+            ),
+            None => {
+                self.find_new_topk_items(0..sort_keys[0].len(), &mut batch_entry, gather)
             }
-            None => self.find_new_topk_items(0..sort_keys[0].len(), &mut batch_entry),
         };
 
         if replacements > 0 {
             self.metrics.row_replacements.add(replacements);
+            // Only gathered batches put compaction off
+            let pool_is_tight =
+                (gather || self.heap.left_out_rows > 0) && self.pool_is_tight();
 
             // The heap takes ownership of the batch (and compaction may drop
             // it), so encode its last row's prefix while it is still at hand.
             let last_row_prefix = self.last_row_common_prefix(&batch_entry.batch)?;
 
-            self.heap.insert_batch_entry(batch_entry);
+            // If the store has grown enough for a copy, the buffers in which
+            // the rows of this batch share values are left out of it
+            let shared = if gather {
+                // The heap rows point at positions in `admitted_rows`, which
+                // the gather keeps
+                let rows = if pool_is_tight {
+                    // Held between batches only while the pool has room
+                    UInt64Array::from(std::mem::take(&mut self.admitted_rows))
+                } else {
+                    UInt64Array::from_iter_values(self.admitted_rows.iter().copied())
+                };
+                let gathered = take_record_batch(&batch_entry.batch, &rows)?;
+                let batch = std::mem::replace(&mut batch_entry.batch, gathered);
+                self.heap.insert_gathered_batch_entry(batch_entry, num_rows);
+                self.heap.has_grown().then(|| shared_view_buffers(&batch))
+            } else {
+                let id = batch_entry.id;
+                self.heap.insert_batch_entry(batch_entry);
+                let batch = (self.heap.has_grown().then(|| self.heap.store.get(id)))
+                    .flatten()
+                    .map(|entry| &entry.batch);
+                batch.map(shared_view_buffers)
+            };
+            let shared = shared.unwrap_or_default();
 
             // conserve memory
-            self.heap.maybe_compact(&self.reservation)?;
+            self.heap
+                .maybe_compact(&self.reservation, pool_is_tight, &shared)?;
 
             // update memory reservation
             self.reservation.try_resize(self.size())?;
@@ -517,20 +573,40 @@ impl TopK {
         Ok(())
     }
 
+    /// Whether the memory pool reports a limit and more than half of it is
+    /// reserved. Putting compaction off lets the store hold up to about twice
+    /// what it holds compacted (see [`TopKHeap::maybe_compact`]), so it is
+    /// done only while the pool has room for that. In a tight pool the heap
+    /// also compacts when it would if it stored whole batches.
+    fn pool_is_tight(&self) -> bool {
+        match self.memory_pool.memory_limit() {
+            MemoryLimit::Finite(limit) => self.memory_pool.reserved() > limit / 2,
+            _ => false,
+        }
+    }
+
+    /// Adds the rows `items` of the batch that enter the heap. With `gather`,
+    /// the heap rows point at their positions in [`Self::admitted_rows`], for
+    /// a batch that will hold only those rows, not at their rows in the batch.
     fn find_new_topk_items(
         &mut self,
         items: impl Iterator<Item = usize>,
         batch_entry: &mut RecordBatchEntry,
+        gather: bool,
     ) -> usize {
         let mut replacements = 0;
         let rows = &mut self.scratch_rows;
-        for (index, row) in items.zip(rows.iter()) {
+        for (mut index, row) in items.zip(rows.iter()) {
             match self.heap.max() {
                 // heap has k items, and the new row is greater than the
                 // current max in the heap ==> it is not a new topk
                 Some(max_row) if row.as_ref() >= max_row.row() => {}
                 // don't yet have k items or new item is lower than the currently k low values
                 None | Some(_) => {
+                    if gather {
+                        self.admitted_rows.push(index as u64);
+                        index = self.admitted_rows.len() - 1;
+                    }
                     self.heap.add(batch_entry, row, index);
                     replacements += 1;
                 }
@@ -860,6 +936,8 @@ impl TopK {
             expr: _,
             row_converter: _,
             scratch_rows: _,
+            admitted_rows: _,
+            memory_pool: _,
             mut heap,
             common_sort_prefix_converter: _,
             common_sort_prefix: _,
@@ -904,6 +982,7 @@ impl TopK {
                 .as_ref()
                 .map_or(0, RowConverter::size)
             + self.scratch_rows.size()
+            + self.admitted_rows.capacity() * size_of::<u64>()
             + self.heap.size()
     }
 }
@@ -940,6 +1019,30 @@ impl TopKMetrics {
 /// savings would be marginal.
 const STORE_COMPACTION_RATIO: usize = 2;
 
+/// [`TopKHeap::maybe_compact`] copies the values of view columns once the
+/// store holds more than this multiple of the bytes it held when the first
+/// batch since the last copy was stored.
+const STORE_GROWTH_RATIO: usize = 2;
+
+/// [`TopKHeap::maybe_compact`] merges the stored batches once more than one
+/// gathered batch per this many heap rows has been stored since the last
+/// compaction.
+///
+/// A batch gathered from a sparse input batch can hold a single row, and its
+/// array objects and allocations then weigh about 30 times that row (some
+/// 250 bytes per `Int64` column). The store counts buffers only, so neither
+/// its rows nor its bytes show that. With this bound the gathered batches
+/// weigh about half as much as the heap rows at most. 64 is the smallest of
+/// 32, 48, 64, 96 and 128 at which a query that admits one row per batch of
+/// 40 `Int64` columns peaks no higher in memory than with whole batches.
+const STORE_ROWS_PER_GATHERED_BATCH: usize = 64;
+
+/// [`TopK::insert_batch`] gathers the admitted rows of a sparse batch only
+/// if it has at least this many rows. Merging gathered batches at one per
+/// [`STORE_ROWS_PER_GATHERED_BATCH`] heap rows then never comes before whole
+/// batches would have exceeded [`STORE_COMPACTION_RATIO`] times the heap.
+const MIN_GATHERED_BATCH_ROWS: usize = 2 * STORE_ROWS_PER_GATHERED_BATCH;
+
 /// This structure keeps at most the *smallest* k items, using the
 /// [arrow::row] format for sort keys. While it is called "topK" for
 /// values like `1, 2, 3, 4, 5` the "top 3" really means the
@@ -957,6 +1060,30 @@ struct TopKHeap {
     store: RecordBatchStore,
     /// The size of all owned data held by this heap
     owned_bytes: usize,
+    /// When [`Self::maybe_compact`] copies the values of view columns next.
+    view_copy: ViewCopy,
+    /// The stored batches that were gathered from sparse batches, each with
+    /// the number of rows of its input batch that were left out of it.
+    left_out: HashMap<u32, usize>,
+    /// The sum of those numbers: with [`RecordBatchStore::total_rows`], the
+    /// rows the store would hold if those batches were stored whole.
+    left_out_rows: usize,
+}
+
+/// When [`TopKHeap::maybe_compact`] copies the values of view columns out of
+/// sparsely used data buffers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViewCopy {
+    /// No compaction and no rows gathered from a sparse batch yet: whichever
+    /// comes first records the size of the store.
+    NotCompacted,
+    /// Values were copied by the last compaction. The size of the store is
+    /// recorded when the next batch is stored, so that it includes the
+    /// buffers that batch shares with the batches after it.
+    Copied,
+    /// The bytes the store held then. Values are copied once it holds more
+    /// than [`STORE_GROWTH_RATIO`] times as much.
+    Grows(usize),
 }
 
 impl TopKHeap {
@@ -967,6 +1094,9 @@ impl TopKHeap {
             inner: BinaryHeap::new(),
             store: RecordBatchStore::new(),
             owned_bytes: 0,
+            view_copy: ViewCopy::NotCompacted,
+            left_out: HashMap::new(),
+            left_out_rows: 0,
         }
     }
 
@@ -979,7 +1109,43 @@ impl TopKHeap {
     /// Insert a [`RecordBatchEntry`] created by a previous call to
     /// [`Self::register_batch`] into storage.
     pub fn insert_batch_entry(&mut self, entry: RecordBatchEntry) {
-        self.store.insert(entry)
+        self.store.insert(entry);
+        if self.view_copy == ViewCopy::Copied {
+            self.view_copy = ViewCopy::Grows(self.store.batches_size);
+        }
+    }
+
+    /// [`Self::insert_batch_entry`] for an entry that holds the rows gathered
+    /// from a sparse batch. In a view column they keep the data buffers of the
+    /// whole batch, which the row count does not show, so from the first such
+    /// entry on [`Self::maybe_compact`] also goes by the bytes of the store
+    /// while it holds such entries, and by their number. `input_rows` is the
+    /// number of rows of the sparse batch.
+    fn insert_gathered_batch_entry(
+        &mut self,
+        entry: RecordBatchEntry,
+        input_rows: usize,
+    ) {
+        if entry.uses > 0 {
+            let left_out = input_rows - entry.batch.num_rows();
+            self.left_out.insert(entry.id, left_out);
+            self.left_out_rows += left_out;
+        }
+        self.insert_batch_entry(entry);
+        if self.view_copy == ViewCopy::NotCompacted {
+            self.view_copy = ViewCopy::Grows(self.store.batches_size);
+        }
+    }
+
+    /// Whether the store holds enough more than the size recorded for
+    /// [`Self::maybe_compact`] to copy the values of view columns.
+    fn has_grown(&self) -> bool {
+        match self.view_copy {
+            ViewCopy::Grows(size) => {
+                self.store.batches_size > STORE_GROWTH_RATIO.saturating_mul(size)
+            }
+            ViewCopy::NotCompacted | ViewCopy::Copied => false,
+        }
     }
 
     /// Returns the largest value stored by the heap if there are k
@@ -1016,7 +1182,13 @@ impl TopKHeap {
             if prev_min.batch_id == batch_entry.id {
                 batch_entry.uses -= 1;
             } else {
+                let stored = self.store.len();
                 self.store.unuse(prev_min.batch_id);
+                if self.store.len() < stored {
+                    // The batch is freed, and with it the rows left out of it
+                    let left_out = self.left_out.remove(&prev_min.batch_id);
+                    self.left_out_rows -= left_out.unwrap_or(0);
+                }
             }
 
             // update memory accounting
@@ -1072,7 +1244,36 @@ impl TopKHeap {
     /// input batch. `reservation` is grown for the values and views
     /// [`compact_view_buffers`] allocates; the caller resizes it to
     /// [`Self::size`] afterwards.
-    pub fn maybe_compact(&mut self, reservation: &MemoryReservation) -> Result<()> {
+    ///
+    /// The rows do not bound what a view column holds: `interleave` keeps every
+    /// data buffer a kept row points into. The values of sparsely used buffers
+    /// are copied out, but only once the store has grown (see [`ViewCopy`]),
+    /// not at every compaction. Batches can share a buffer, as those of a
+    /// Parquet row group share its dictionary, and rows copied earlier no
+    /// longer point into it, so it would look sparse every time and be copied
+    /// out a few rows at a time. Growth is measured from the first batch
+    /// stored after a copy, which brings such a buffer back. And a copy scans
+    /// and rewrites the views of every kept row, which is only worth it for
+    /// the bytes it frees.
+    ///
+    /// Gathering puts compaction off: where whole batches would exceed the
+    /// row count at once, gathered rows let the store grow to twice its
+    /// compacted size before it is rewritten. With `pool_is_tight` that is
+    /// not done: the store is also compacted when the row count of whole
+    /// batches would have triggered it, so that the gather does not make it
+    /// hold more when memory is short.
+    ///
+    /// `shared` are the buffers in which the rows of the batch stored last
+    /// share values ([`shared_view_buffers`]), such as the dictionary of the
+    /// row group being read. The batches after it are likely to bring them
+    /// back, so their values are not copied, or the copies would stay next
+    /// to the buffer.
+    pub fn maybe_compact(
+        &mut self,
+        reservation: &MemoryReservation,
+        pool_is_tight: bool,
+        shared: &[NonNull<u8>],
+    ) -> Result<()> {
         // Don't compact if there's only one batch (compacting into itself is pointless)
         if self.store.len() <= 1 {
             return Ok(());
@@ -1083,8 +1284,26 @@ impl TopKHeap {
 
         // Compact when the store holds more than STORE_COMPACTION_RATIO x what
         // the compacted result would need. The multiplier avoids compacting when the
-        // savings would be marginal.
-        if total_rows <= num_rows * STORE_COMPACTION_RATIO {
+        // savings would be marginal. Rows gathered from sparse batches keep the
+        // row count low while their data buffers add up, so while gathered
+        // batches are stored the bytes trigger a compaction too. Whole
+        // batches compact when their rows say so, and `grown` then only
+        // decides whether that compaction copies values.
+        let grown = self.has_grown();
+        let gathered_batches = self.left_out.len();
+        let grown_triggers = grown && gathered_batches > 0;
+        // The gathered batches themselves cost memory that neither count
+        // shows, so many of them are merged as well. Such a compaction
+        // follows `num_rows / STORE_ROWS_PER_GATHERED_BATCH` gathered batches,
+        // which keeps its cost per batch constant.
+        let many_batches = gathered_batches * STORE_ROWS_PER_GATHERED_BATCH > num_rows;
+        let as_whole_batches = pool_is_tight
+            && total_rows + self.left_out_rows > num_rows * STORE_COMPACTION_RATIO;
+        if total_rows <= num_rows * STORE_COMPACTION_RATIO
+            && !grown_triggers
+            && !many_batches
+            && !as_whole_batches
+        {
             return Ok(());
         }
 
@@ -1097,13 +1316,29 @@ impl TopKHeap {
         let Some(mut new_batch) = new_batch else {
             return Ok(());
         };
-        if let Some(compacted) = compact_view_buffers(&new_batch, reservation)? {
-            new_batch = compacted;
+        // The first compaction records the size of the store
+        let mut record_size = self.view_copy == ViewCopy::NotCompacted;
+        let mut copied = false;
+        if grown {
+            match compact_view_buffers(&new_batch, reservation, shared)? {
+                ViewCompaction::Copied(compacted) => {
+                    new_batch = compacted;
+                    copied = true;
+                }
+                // Nothing to copy: the store has to outgrow the size it has now
+                ViewCompaction::Unchanged => record_size = true,
+                // Keep the baseline so the next compaction can retry the copy
+                ViewCompaction::Refused => {}
+            }
         }
 
         // clear all old entries in store (this invalidates all
         // store_ids in `inner`)
         self.store.clear();
+        // Many gathered batches may have grown the map
+        self.store.batches.shrink_to_fit();
+        self.left_out = HashMap::new();
+        self.left_out_rows = 0;
 
         let mut batch_entry = self.register_batch(new_batch);
         batch_entry.uses = num_rows;
@@ -1119,6 +1354,12 @@ impl TopKHeap {
         // restore the heap
         self.inner = BinaryHeap::from(topk_rows);
 
+        if copied {
+            self.view_copy = ViewCopy::Copied;
+        } else if record_size {
+            self.view_copy = ViewCopy::Grows(self.store.batches_size);
+        }
+
         Ok(())
     }
 
@@ -1127,6 +1368,7 @@ impl TopKHeap {
         size_of::<Self>()
             + (self.inner.capacity() * size_of::<TopKRow>())
             + self.store.size()
+            + self.left_out.capacity() * (size_of::<u32>() + size_of::<usize>())
             + self.owned_bytes
     }
 }
@@ -1144,9 +1386,19 @@ const VIEW_BUFFER_SPARSE_RATIO: usize = 2;
 /// the column, so that they do not accumulate.
 const VIEW_BUFFER_SMALL_BYTES: usize = 4096;
 
+/// What [`compact_view_buffers`] did.
+enum ViewCompaction {
+    /// Nothing to copy and no buffer to drop.
+    Unchanged,
+    /// The pool refused the copies, so the batch is left as it is.
+    Refused,
+    /// The batch with the copies.
+    Copied(RecordBatch),
+}
+
 /// Copies the values that the top-level `Utf8View` / `BinaryView` columns of
 /// `batch` reference in sparsely used data buffers into one new buffer per
-/// column, or returns `None` if nothing changes.
+/// column.
 ///
 /// `batch` interleaves the stored batches, and `interleave_record_batch` keeps
 /// every data buffer a kept row points into, so a few rows from each input
@@ -1166,14 +1418,16 @@ const VIEW_BUFFER_SMALL_BYTES: usize = 4096;
 ///   kept bytes exceed their capacity, so values many views share are not
 ///   expanded.
 /// - Reserved: the copies and the new views are reserved before they are made.
-///   If the pool refuses, nothing is copied and only the buffers no valid view
-///   references are dropped; if that is refused too, the batch is left as is.
+///   If the pool refuses, the batch is left as it is.
+/// - Left alone: the allocations in `shared`, which the caller expects to
+///   come back with the next batch.
 /// - Not handled: view arrays nested in other types, and columns whose copy
 ///   would exceed `i32::MAX` bytes, the limit of one buffer (not copied).
 fn compact_view_buffers(
     batch: &RecordBatch,
     reservation: &MemoryReservation,
-) -> Result<Option<RecordBatch>> {
+    shared: &[NonNull<u8>],
+) -> Result<ViewCompaction> {
     let mut columns: Vec<(usize, ReferencedViews)> = Vec::new();
     for (c, column) in batch.columns().iter().enumerate() {
         if let Some(referenced) = ReferencedViews::of(column) {
@@ -1181,7 +1435,7 @@ fn compact_view_buffers(
         }
     }
     if columns.is_empty() {
-        return Ok(None);
+        return Ok(ViewCompaction::Unchanged);
     }
 
     // The capacity of each allocation and the bytes referenced in it
@@ -1192,20 +1446,24 @@ fn compact_view_buffers(
         {
             let allocation = allocations.entry(buffer.data_ptr()).or_insert((0, 0));
             allocation.0 = allocation.0.max(buffer.capacity());
-            allocation.1 += used;
+            // Shared bytes count once per view, so the sums saturate
+            allocation.1 = allocation.1.saturating_add(*used);
         }
     }
     let sparse = |buffer: &Buffer| {
         let (capacity, used) = allocations[&buffer.data_ptr()];
-        capacity > VIEW_BUFFER_SPARSE_RATIO * used
+        capacity > VIEW_BUFFER_SPARSE_RATIO.saturating_mul(used)
+            && !shared.contains(&buffer.data_ptr())
     };
     let is_small = |buffer: &Buffer| {
         let (capacity, used) = allocations[&buffer.data_ptr()];
-        capacity < VIEW_BUFFER_SMALL_BYTES && used <= capacity
+        capacity < VIEW_BUFFER_SMALL_BYTES
+            && used <= capacity
+            && !shared.contains(&buffer.data_ptr())
     };
 
-    let mut copy_bytes = 0;
-    let mut copies: Vec<Vec<bool>> = columns
+    let mut copy_bytes = 0usize;
+    let copies: Vec<Vec<bool>> = columns
         .iter()
         .map(|(_, referenced)| {
             let kept = referenced.kept();
@@ -1223,29 +1481,24 @@ fn compact_view_buffers(
             if i32::try_from(bytes).is_err() {
                 return vec![];
             }
-            copy_bytes += bytes;
+            copy_bytes = copy_bytes.saturating_add(bytes);
             copy
         })
         .collect();
     // A rewritten column also allocates new views while `batch` still holds
     // the old ones
-    let views = batch.num_rows() * size_of::<u128>();
+    let views = batch.num_rows().saturating_mul(size_of::<u128>());
     let rewritten = (columns.iter().zip(&copies))
         .filter(|((_, r), copy)| copy.contains(&true) || !r.is_unchanged())
         .count();
     if rewritten == 0 {
-        return Ok(None);
+        return Ok(ViewCompaction::Unchanged);
     }
     if reservation
-        .try_grow(copy_bytes + rewritten * views)
+        .try_grow(copy_bytes.saturating_add(rewritten.saturating_mul(views)))
         .is_err()
     {
-        // Without the copies, only drop the buffers only null views reference
-        copies.iter_mut().for_each(Vec::clear);
-        let rewritten = columns.iter().filter(|(_, r)| !r.is_unchanged()).count();
-        if rewritten == 0 || reservation.try_grow(rewritten * views).is_err() {
-            return Ok(None);
-        }
+        return Ok(ViewCompaction::Refused);
     }
 
     let mut new_columns = batch.columns().to_vec();
@@ -1254,10 +1507,97 @@ fn compact_view_buffers(
             new_columns[c] = referenced.apply_copying(&copy);
         }
     }
-    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    let compacted =
-        RecordBatch::try_new_with_options(batch.schema(), new_columns, &options)?;
-    Ok(Some(compacted))
+    let compacted = RecordBatch::try_new(batch.schema(), new_columns)?;
+    Ok(ViewCompaction::Copied(compacted))
+}
+
+/// [`shared_view_buffers`] reads one view in this many.
+const SHARED_VIEW_SAMPLE_STEP: usize = 16;
+
+/// The data buffers of the top-level view columns of `batch` in which its
+/// rows share values, as in the dictionary of a Parquet row group: the views
+/// reference more than twice the bytes the allocation holds.
+///
+/// This runs for the batch that makes the store grow enough for a copy, so
+/// it is an estimate from one view in [`SHARED_VIEW_SAMPLE_STEP`]. A buffer
+/// it misses has the values of its kept rows copied and comes back with the
+/// next batch, next to that copy. One it takes by mistake is left out of
+/// this copy only: the next one judges it by the batch stored last then.
+fn shared_view_buffers(batch: &RecordBatch) -> Vec<NonNull<u8>> {
+    shared_view_buffers_sampled(batch, SHARED_VIEW_SAMPLE_STEP)
+}
+
+/// [`shared_view_buffers`] reading one view in `step`.
+fn shared_view_buffers_sampled(batch: &RecordBatch, step: usize) -> Vec<NonNull<u8>> {
+    fn scan<T: ByteViewType>(
+        array: &GenericByteViewArray<T>,
+        step: usize,
+        shared: &mut Vec<NonNull<u8>>,
+    ) {
+        let views = array.views();
+        let sampled = views.len().div_ceil(step);
+        // The capacity of each allocation and the bytes the sampled views
+        // reference in it. Several entries can be slices of one allocation
+        let mut allocations: HashMap<NonNull<u8>, (usize, usize)> = HashMap::new();
+        let buffers = array.data_buffers();
+        for buffer in buffers.iter() {
+            let allocation = allocations.entry(buffer.data_ptr()).or_insert((0, 0));
+            allocation.0 = allocation.0.max(buffer.capacity());
+        }
+        for i in 0..sampled {
+            let index = sampled_view(i, step).min(views.len() - 1);
+            let view = ByteView::from(views[index]);
+            // The view of a null row may hold anything
+            if view.length > MAX_INLINE_VIEW_LEN
+                && array.is_valid(index)
+                && let Some(buffer) = buffers.get(view.buffer_index as usize)
+            {
+                let allocation = allocations.get_mut(&buffer.data_ptr());
+                let bytes = &mut allocation.expect("listed above").1;
+                *bytes = bytes.saturating_add(view.length as usize);
+            }
+        }
+        shared.extend(
+            allocations
+                .into_iter()
+                .filter_map(|(ptr, (capacity, bytes))| {
+                    sample_shares_values(bytes, sampled, views.len(), capacity)
+                        .then_some(ptr)
+                }),
+        );
+    }
+    let mut shared = Vec::new();
+    for column in batch.columns() {
+        match column.data_type() {
+            DataType::Utf8View => scan(column.as_string_view(), step, &mut shared),
+            DataType::BinaryView => scan(column.as_binary_view(), step, &mut shared),
+            _ => {}
+        }
+    }
+    shared
+}
+
+/// The index of the `i`-th view [`shared_view_buffers`] reads: one in each
+/// run of `step` views, at a place that varies from run to run, so that a
+/// layout that repeats every few rows is not read at the same place each
+/// time.
+fn sampled_view(i: usize, step: usize) -> usize {
+    let place = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    i * step + place as usize % step
+}
+
+/// Whether `views` views reference more than twice `capacity` bytes, if
+/// `sampled` of them reference `sampled_bytes`.
+fn sample_shares_values(
+    sampled_bytes: usize,
+    sampled: usize,
+    views: usize,
+    capacity: usize,
+) -> bool {
+    // In `u128`, as the products can exceed `u64`: a > 2 * b as a - b > b
+    let referenced = sampled_bytes as u128 * views as u128;
+    let held = capacity as u128 * sampled as u128;
+    referenced > held && referenced - held > held
 }
 
 /// [`ReferencedBuffers`] of a `Utf8View` or `BinaryView` column.
@@ -1272,7 +1612,8 @@ impl<'a> ReferencedViews<'a> {
         fn scan<T: ByteViewType>(
             array: &GenericByteViewArray<T>,
         ) -> Option<ReferencedBuffers<'_, T>> {
-            (!array.data_buffers().is_empty()).then(|| ReferencedBuffers::of(array))
+            (!array.data_buffers().is_empty())
+                .then(|| ReferencedBuffers::with_referenced_bytes(array))
         }
         if let Some(array) = column.as_string_view_opt() {
             scan(array).map(Self::Utf8)
@@ -9919,6 +10260,16 @@ mod tests {
 
     /// A `TopK` keeping the `k` smallest values of column `key`.
     fn view_topk(schema: &SchemaRef, key: &str, k: usize) -> Result<TopK> {
+        view_topk_in(schema, key, k, Arc::new(UnboundedMemoryPool::default()))
+    }
+
+    /// [`view_topk`] with a reservation of `pool`.
+    fn view_topk_in(
+        schema: &SchemaRef,
+        key: &str,
+        k: usize,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<TopK> {
         let sort_expr = PhysicalSortExpr {
             expr: col(key, schema.as_ref())?,
             options: SortOptions::default(),
@@ -9930,7 +10281,9 @@ mod tests {
             LexOrdering::from([sort_expr]),
             k,
             8192,
-            RuntimeEnvBuilder::new().build_arc()?,
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()?,
             &ExecutionPlanMetricsSet::new(),
             make_topk_filter(),
         )
@@ -9974,6 +10327,7 @@ mod tests {
             _ => Some(format!("{a:064}")),
         };
         // The top `2 * BATCHES` keys are rows 0 and 1 of every batch
+        let mut peak = 0;
         for b in 0..BATCHES {
             let a: Vec<i32> = (0..1000).map(|i| i * BATCHES + b).collect();
             topk.insert_batch(RecordBatch::try_new(
@@ -9984,15 +10338,16 @@ mod tests {
                     Arc::new(view_strings(128 * 1024, a.iter().map(|&a| value(a)))),
                 ],
             )?)?;
+            peak = peak.max(topk.heap.store.batches_size);
         }
 
-        // At most twice 36 + 64 bytes for each kept row (a copy is kept while
-        // the rows use at least half of it), not 50 buffers of 128 KB.
-        assert_eq!(topk.heap.store.len(), 1);
-        let batch = &topk.heap.store.batches.values().next().unwrap().batch;
-        let bytes = data_buffer_bytes(batch, 0) + data_buffer_bytes(batch, 2);
-        let bound = VIEW_BUFFER_SPARSE_RATIO * 100 * k;
-        assert!(bytes <= bound, "kept rows pin {bytes} bytes");
+        // Each batch brings two buffers of 128 KB. The size of the store is
+        // recorded when it holds those of one batch (two at the start), and
+        // the values are copied once it holds more than twice that, so it
+        // never holds the buffers of more than four batches, not of all 50.
+        let batch_buffers = 2 * 128 * 1024;
+        assert!(peak > batch_buffers, "the batches have no data buffers");
+        assert!(peak < 5 * batch_buffers, "the store held {peak} bytes");
 
         let results: Vec<_> = topk.emit()?.try_collect().await?;
         let results = arrow::compute::concat_batches(&schema, &results)?;
@@ -10002,6 +10357,963 @@ mod tests {
         assert_eq!(results.column(1).as_primitive::<Int32Type>(), &expected);
         let expected: StringViewArray = (0..k as i32).map(value).collect();
         assert_eq!(results.column(2).as_string_view(), &expected);
+        Ok(())
+    }
+
+    /// Of a batch of which few rows pass the filter, only the rows that enter
+    /// the heap are kept, also one that a later row of the batch evicts.
+    #[tokio::test]
+    async fn test_topk_keeps_admitted_rows_of_sparse_batch() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        let value = |key: &i64| Some(format!("the value of key {key}"));
+        let batch = |keys: Vec<i64>| {
+            let s: StringViewArray = keys.iter().map(value).collect();
+            let columns: Vec<ArrayRef> =
+                vec![Arc::new(Int64Array::from(keys)), Arc::new(s)];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        let mut topk = view_topk(&schema, "key", 100)?;
+        // Fills the heap: every row passes the filter, so the batch is kept whole
+        topk.insert_batch(batch((1000..1100).collect())?)?;
+        assert_eq!(topk.heap.store.total_rows, 100);
+
+        // 3 of 1000 rows enter the heap
+        let mut keys = vec![5000; 1000];
+        (keys[5], keys[500], keys[999]) = (2, 0, 1);
+        topk.insert_batch(batch(keys)?)?;
+        let store = &topk.heap.store;
+        assert_eq!((store.len(), store.total_rows), (2, 103));
+        // The first gathered batch records the size of the store
+        assert!(matches!(topk.heap.view_copy, ViewCopy::Grows(_)));
+
+        // Row 10 enters the heap, then rows 20 to 119 evict it and every other row
+        let mut keys = vec![5000; 1000];
+        keys[10] = 500;
+        for (i, key) in keys[20..120].iter_mut().enumerate() {
+            *key = -1 - i as i64;
+        }
+        topk.insert_batch(batch(keys)?)?;
+        let store = &topk.heap.store;
+        assert_eq!((store.len(), store.total_rows), (1, 101));
+
+        // Half of the rows pass the filter: the batch is kept whole
+        topk.insert_batch(batch(vec![-200, -201, 5000, 5000])?)?;
+        let store = &topk.heap.store;
+        assert_eq!((store.len(), store.total_rows), (2, 105));
+
+        let results: Vec<_> = topk.emit()?.try_collect().await?;
+        let results = arrow::compute::concat_batches(&schema, &results)?;
+        let expected: Vec<i64> = [-201, -200].into_iter().chain(-100..-2).collect();
+        let expected_s: StringViewArray = expected.iter().map(value).collect();
+        let expected = Int64Array::from(expected);
+        assert_eq!(results.column(0).as_primitive::<Int64Type>(), &expected);
+        assert_eq!(results.column(1).as_string_view(), &expected_s);
+        Ok(())
+    }
+
+    /// Batches can share one buffer, as those of a Parquet row group share its
+    /// dictionary. Its values must not be copied out a few rows at a time: rows
+    /// copied by earlier compactions no longer point into the buffer, so it would
+    /// look sparse every time, and the copies would outgrow it.
+    #[tokio::test]
+    async fn test_topk_compaction_keeps_buffer_shared_by_batches() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        // 100 values of 1000 bytes
+        let dictionary = || Buffer::from(vec![b'x'; 100_000]);
+        let values: Vec<_> = (0..1000).map(|i| (i % 100 * 1000, 1000)).collect();
+        let batch = |keys: Vec<i64>, dictionary: &Buffer| {
+            let keys = Arc::new(Int64Array::from(keys));
+            let columns: Vec<ArrayRef> = vec![keys, views_into(dictionary, &values)];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        let mut topk = view_topk(&schema, "key", 400)?;
+        // The first row group fills the heap, then each batch of the second one
+        // brings 10 rows into it
+        let (first, second) = (dictionary(), dictionary());
+        topk.insert_batch(batch((0..1000).collect(), &first)?)?;
+        for b in 1..=30i64 {
+            let key = |i| if i < 10 { -10 * b + i } else { 1000 };
+            topk.insert_batch(batch((0..1000).map(key).collect(), &second)?)?;
+        }
+
+        // Two dictionaries, plus the keys and views of the kept rows
+        let bytes = topk.heap.store.batches_size;
+        assert!(bytes < 250_000, "the store holds {bytes} bytes");
+        Ok(())
+    }
+
+    /// The size the store must outgrow is recorded when the first batch after
+    /// a copy is stored, not by the copy. A buffer that batches share has left
+    /// the store by then if its values were copied, and would count as growth
+    /// every time the next batch brings it back. Here no batch shares values
+    /// between its own rows, as when the batches are slices of a larger one.
+    #[tokio::test]
+    async fn test_topk_compaction_keeps_shared_buffer_that_returns() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        // 1000 values of 100 bytes fill a buffer
+        let values: Vec<_> = (0..1000).map(|i| (i * 100, 100)).collect();
+        // Rows 0 and 1 of each batch enter the heap, except in the first one
+        let mut next_key = 0;
+        let mut batch = |buffer: &Buffer| {
+            let mut keys: Vec<i64> = (0..1000).collect();
+            if next_key < 0 {
+                keys.fill(1000);
+                (keys[0], keys[1]) = (next_key, next_key - 1);
+            }
+            next_key -= 2;
+            let keys = Arc::new(Int64Array::from(keys));
+            let columns: Vec<ArrayRef> = vec![keys, views_into(buffer, &values)];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        // Whether the store holds a buffer of 100 KB, which each batch has
+        let holds = |topk: &TopK, buffer: Option<&Buffer>| {
+            let entries = topk.heap.store.batches.values();
+            let mut buffers =
+                entries.flat_map(|entry| view_buffers(entry.batch.column(1)));
+            buffers.any(|held| match buffer {
+                Some(buffer) => held.data_ptr() == buffer.data_ptr(),
+                None => held.capacity() == 100_000,
+            })
+        };
+        let mut topk = view_topk(&schema, "key", 20)?;
+        let dictionary = Buffer::from(vec![b'x'; 100_000]);
+        topk.insert_batch(batch(&dictionary)?)?;
+        assert!(holds(&topk, Some(&dictionary)));
+        // Batches with their own buffers, until the store has grown enough
+        // for the values to be copied, those in the dictionary too: the store
+        // then holds none of the buffers of the batches
+        let mut own_buffers = 0;
+        while holds(&topk, None) {
+            own_buffers += 1;
+            assert!(own_buffers <= 8, "no copy after {own_buffers} batches");
+            topk.insert_batch(batch(&Buffer::from(vec![b'y'; 100_000]))?)?;
+        }
+        assert!(topk.heap.store.batches_size < 100_000);
+
+        // More batches of the dictionary: it stays in the store, and their
+        // rows in it
+        for b in 0..30 {
+            topk.insert_batch(batch(&dictionary)?)?;
+            assert!(holds(&topk, Some(&dictionary)), "copied out at batch {b}");
+        }
+        Ok(())
+    }
+
+    /// When the store has grown, the values of a buffer in which the rows of
+    /// the batch stored last share values are not copied: it is the
+    /// dictionary of the row group being read, the next batch brings it back,
+    /// and the copy would stay next to it.
+    #[tokio::test]
+    async fn test_topk_compaction_keeps_dictionary_of_latest_batch() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        let holds = |topk: &TopK, buffer: &Buffer| {
+            let entries = topk.heap.store.batches.values();
+            let mut buffers =
+                entries.flat_map(|entry| view_buffers(entry.batch.column(1)));
+            buffers.any(|held| held.data_ptr() == buffer.data_ptr())
+        };
+        // 1000 values of 100 bytes fill a buffer; a dictionary of 300 values
+        // of 1000 bytes, which the rows of a batch share
+        let plain: Vec<_> = (0..1000).map(|i| (i * 100, 100)).collect();
+        let shared: Vec<_> = (0..1000).map(|i| (i % 300 * 1000, 1000)).collect();
+        // The first batch of the dictionary is gathered (2 rows of 1000 pass
+        // the filter) or stored whole (600 do)
+        for passing in [2, 600] {
+            // Rows 0 and 1 of each batch enter the heap, except in the first
+            // one, which leaves the keys 0 to 19 in it. Of the others,
+            // `passing - 2` pass the filter but do not enter the heap: 16 is
+            // less than the largest key before the batch, 17, and not after
+            // its first two rows
+            let mut next_key = 0;
+            let mut batch = |buffer: &Buffer, values: &[(usize, usize)], passing| {
+                let mut keys: Vec<i64> = (0..1000).collect();
+                if next_key < 0 {
+                    keys.fill(1000);
+                    keys[..passing].fill(16);
+                    (keys[0], keys[1]) = (next_key, next_key - 1);
+                }
+                next_key -= 2;
+                let keys = Arc::new(Int64Array::from(keys));
+                let columns: Vec<ArrayRef> = vec![keys, views_into(buffer, values)];
+                RecordBatch::try_new(Arc::clone(&schema), columns)
+            };
+            let (first, second) = (
+                Buffer::from(vec![b'x'; 100_000]),
+                Buffer::from(vec![b'y'; 100_000]),
+            );
+            let mut topk = view_topk(&schema, "key", 20)?;
+            topk.insert_batch(batch(&first, &plain, 2)?)?;
+            topk.insert_batch(batch(&second, &plain, 2)?)?;
+            assert!(holds(&topk, &first) && holds(&topk, &second));
+
+            // The first batch of the dictionary more than doubles the store:
+            // the values in the other buffers are copied, its own are not
+            let dictionary = Buffer::from(vec![b'z'; 300_000]);
+            topk.insert_batch(batch(&dictionary, &shared, passing)?)?;
+            assert_eq!(topk.heap.store.len(), 1);
+            assert!(!holds(&topk, &first) && !holds(&topk, &second));
+            assert!(holds(&topk, &dictionary), "{passing} rows pass");
+            let bytes = topk.heap.store.batches_size;
+
+            // The batches after it add their keys and views, no values
+            for _ in 0..5 {
+                topk.insert_batch(batch(&dictionary, &shared, 2)?)?;
+            }
+            assert!(holds(&topk, &dictionary));
+            assert!(topk.heap.store.batches_size < bytes + 1024);
+        }
+        Ok(())
+    }
+
+    /// Rows gathered from sparse batches keep whole data buffers while the
+    /// row count stays low, so the bytes of the store trigger the compaction
+    /// that copies their values. If the pool refuses the copy, the next
+    /// compaction tries again.
+    #[test]
+    fn test_topk_heap_compacts_gathered_rows_by_bytes() -> Result<()> {
+        // Each batch has a buffer of 64 KiB, of which its rows use 64 bytes each
+        let insert = |heap: &mut TopKHeap, rows: usize| {
+            let mut entry = heap.register_batch(batch_of(vec![sparse_views(1024, rows)]));
+            for index in 0..rows {
+                heap.add(&mut entry, [index as u8], index);
+            }
+            heap.insert_gathered_batch_entry(entry, 8192);
+        };
+        let mut heap = TopKHeap::new(200);
+        insert(&mut heap, 100);
+        insert(&mut heap, 1);
+        insert(&mut heap, 1);
+        // 102 rows for a heap of 200 in three batches, which is neither too
+        // many rows nor too many batches, but three buffers where the first
+        // batch had one
+        assert_eq!((heap.store.len(), heap.store.total_rows), (3, 102));
+        let reservation =
+            |pool: Arc<dyn MemoryPool>| MemoryConsumer::new("test").register(&pool);
+        heap.maybe_compact(&reservation(Arc::new(GreedyMemoryPool::new(0))), false, &[])?;
+        assert_eq!(heap.store.len(), 1);
+        assert!(heap.store.batches_size > 3 * 64 * 1024);
+
+        insert(&mut heap, 1);
+        let copied = reservation(Arc::new(UnboundedMemoryPool::default()));
+        heap.maybe_compact(&copied, false, &[])?;
+        // The 103 values and their views
+        assert_eq!(copied.size(), 103 * (64 + size_of::<u128>()));
+        assert_eq!(heap.store.len(), 1);
+        assert!(heap.store.batches_size < 16 * 1024);
+        Ok(())
+    }
+
+    /// A compaction that only the row count triggers copies no values: the
+    /// store has not grown, so it holds the buffers it held before, such as
+    /// a dictionary that the batches share.
+    #[test]
+    fn test_topk_heap_keeps_values_when_only_rows_trigger() -> Result<()> {
+        // Two batches of 5 rows over one buffer of 64 KiB, for a heap of 2
+        let shared = batch_of(vec![sparse_views(1024, 5)]);
+        let mut heap = TopKHeap::new(2);
+        for keys in [&[50u8, 40, 30, 20, 10][..], &[9]] {
+            let mut entry = heap.register_batch(shared.clone());
+            for (index, key) in keys.iter().enumerate() {
+                heap.add(&mut entry, [*key], index);
+            }
+            heap.insert_gathered_batch_entry(entry, 8192);
+        }
+        assert_eq!((heap.store.len(), heap.store.total_rows), (2, 10));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        heap.maybe_compact(&MemoryConsumer::new("test").register(&pool), false, &[])?;
+        assert_eq!((heap.store.len(), heap.store.total_rows), (1, 2));
+        assert!(matches!(heap.view_copy, ViewCopy::Grows(_)));
+        assert!(heap.store.batches_size > 64 * 1024);
+        Ok(())
+    }
+
+    /// A store that has grown with nothing to copy records its new size, so
+    /// that the batches after it do not each trigger a compaction.
+    #[test]
+    fn test_topk_heap_records_size_when_nothing_to_copy() -> Result<()> {
+        // Each batch uses all of its buffer of 4 KiB, and its rows stay in the heap
+        let values: Vec<_> = (0..64).map(|i| (i * 64, 64)).collect();
+        let insert = |heap: &mut TopKHeap| {
+            let buffer = Buffer::from(vec![b'x'; 4096]);
+            let mut entry =
+                heap.register_batch(batch_of(vec![views_into(&buffer, &values)]));
+            for index in 0..64 {
+                heap.add(&mut entry, [index as u8], index);
+            }
+            heap.insert_gathered_batch_entry(entry, 8192);
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut heap = TopKHeap::new(1000);
+        for _ in 0..3 {
+            insert(&mut heap);
+            heap.maybe_compact(&reservation, false, &[])?;
+        }
+        // Three times the first batch: compacted by bytes, nothing copied
+        assert_eq!(heap.store.len(), 1);
+        assert!(matches!(heap.view_copy, ViewCopy::Grows(_)));
+        assert_eq!(reservation.size(), 0);
+
+        insert(&mut heap);
+        heap.maybe_compact(&reservation, false, &[])?;
+        assert_eq!(heap.store.len(), 2);
+        Ok(())
+    }
+
+    /// Without gathered rows the first compaction records the size of the
+    /// store, so the values that whole batches keep are copied once it grows.
+    #[test]
+    fn test_topk_heap_copies_values_kept_by_whole_batches() -> Result<()> {
+        // Each batch has 8 rows over a buffer of 64 KiB, and one of them
+        // enters a heap of 10
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut heap = TopKHeap::new(10);
+        for key in (0..10u8).rev() {
+            let mut entry = heap.register_batch(batch_of(vec![sparse_views(1024, 8)]));
+            heap.add(&mut entry, [key], 0);
+            heap.insert_batch_entry(entry);
+            heap.maybe_compact(&reservation, false, &[])?;
+        }
+        // The copies were reserved, and the store holds the buffers of the
+        // last batches only
+        assert!(reservation.size() > 0);
+        assert!(heap.store.batches_size < 3 * 64 * 1024);
+        Ok(())
+    }
+
+    /// A batch gathered from a sparse batch can hold a single row, whose
+    /// arrays weigh much more than the row, and neither the rows nor the
+    /// bytes of the store show it. Such batches are merged before there are
+    /// more than one per 64 heap rows, and not more often than that.
+    #[tokio::test]
+    async fn test_topk_merges_gathered_batches_of_few_rows() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+        ]));
+        let batch = |keys: Vec<i64>| {
+            let a = Arc::new(Int64Array::from_iter_values(keys.iter().map(|k| k * 2)));
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys)), a];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        let mut topk = view_topk(&schema, "key", 1000)?;
+        // Fills the heap, then one row of each batch of 200 enters it
+        topk.insert_batch(batch((0..1000).collect())?)?;
+        let (mut most_batches, mut compactions) = (0, 0);
+        for b in 1..=1000 {
+            let mut keys = vec![5000; 200];
+            keys[50] = -b;
+            topk.insert_batch(batch(keys)?)?;
+            let store = &topk.heap.store;
+            // The rows do not trigger a compaction
+            assert!(store.total_rows <= 2000);
+            most_batches = most_batches.max(store.len());
+            compactions += usize::from(store.len() == 1);
+        }
+        // The 16th gathered batch triggers a compaction: 16 * 64 > 1000
+        assert_eq!(most_batches, 16);
+        assert_eq!(compactions, 1000 / 16);
+
+        let results: Vec<_> = topk.emit()?.try_collect().await?;
+        let results = arrow::compute::concat_batches(&schema, &results)?;
+        let expected = Int64Array::from_iter_values(-1000..0);
+        assert_eq!(results.column(0).as_primitive::<Int64Type>(), &expected);
+        let expected = Int64Array::from_iter_values((-1000..0).map(|k| k * 2));
+        assert_eq!(results.column(1).as_primitive::<Int64Type>(), &expected);
+        Ok(())
+    }
+
+    /// In a tight pool the heap compacts when the rows of whole batches would
+    /// have triggered it, and gives back what the map of batches had grown to.
+    #[test]
+    fn test_topk_heap_compacts_as_whole_batches_in_tight_pool() -> Result<()> {
+        let ints =
+            |rows: i64| -> ArrayRef { Arc::new(Int64Array::from_iter_values(0..rows)) };
+        // A batch of 1000 rows fills the heap, then each batch brings one row
+        // of `input_rows`
+        let mut heap = TopKHeap::new(1000);
+        let mut entry = heap.register_batch(batch_of(vec![ints(1000)]));
+        for index in 0..1000 {
+            heap.add(&mut entry, (index as u32).to_be_bytes(), index);
+        }
+        heap.insert_batch_entry(entry);
+        let insert = |heap: &mut TopKHeap, input_rows: usize, tight: bool| {
+            let mut entry = heap.register_batch(batch_of(vec![ints(1)]));
+            heap.add(&mut entry, 0u32.to_be_bytes(), 0);
+            heap.insert_gathered_batch_entry(entry, input_rows);
+            let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+            heap.maybe_compact(&MemoryConsumer::new("test").register(&pool), tight, &[])
+        };
+        // With room in the pool the batches add up
+        for _ in 0..15 {
+            insert(&mut heap, 8192, false)?;
+        }
+        assert_eq!(heap.store.len(), 16);
+        assert!(heap.store.batches.capacity() >= 16);
+
+        // 1000 + 15 * 8192 rows as whole batches are more than twice the heap
+        insert(&mut heap, 8192, true)?;
+        assert_eq!((heap.store.len(), heap.store.total_rows), (1, 1000));
+        assert!(heap.store.batches.capacity() < 8);
+        // 1000 + 500 are not, 1000 + 500 + 600 are
+        insert(&mut heap, 500, true)?;
+        assert_eq!(heap.store.len(), 2);
+        insert(&mut heap, 600, true)?;
+        assert_eq!(heap.store.len(), 1);
+        Ok(())
+    }
+
+    /// Compaction is put off only while the pool has room: once more than
+    /// half of a limited pool is reserved, `TopK` compacts as it would if it
+    /// stored whole batches.
+    #[tokio::test]
+    async fn test_topk_compacts_as_whole_batches_in_tight_pool() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+        let batch = |keys: Vec<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(keys))],
+            )
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
+        let other = MemoryConsumer::new("other").register(&pool);
+        let mut topk = view_topk_in(&schema, "key", 1000, Arc::clone(&pool))?;
+        // Fills the heap, then one row of each batch of 200 enters it
+        topk.insert_batch(batch((0..1000).collect())?)?;
+        let mut next_key = 0;
+        let mut insert = |topk: &mut TopK| -> Result<()> {
+            let mut keys = vec![5000; 200];
+            next_key -= 1;
+            keys[50] = next_key;
+            topk.insert_batch(batch(keys)?)
+        };
+        let mut most_batches = |topk: &mut TopK| -> Result<usize> {
+            let mut most = 0;
+            for _ in 0..100 {
+                insert(topk)?;
+                most = most.max(topk.heap.store.len());
+            }
+            Ok(most)
+        };
+        // With room in the pool the 16th gathered batch triggers a compaction
+        assert_eq!(most_batches(&mut topk)?, 16);
+        // The row numbers of the gather are held between batches and reserved
+        let held = topk.admitted_rows.capacity() * size_of::<u64>();
+        assert!(held > 0);
+        let size = topk.size();
+        topk.admitted_rows = Vec::new();
+        assert_eq!(topk.size(), size - held);
+        // 1000 + 6 * 200 rows as whole batches are more than twice the heap,
+        // and the row numbers are not held between batches
+        other.try_grow(60 << 20)?;
+        assert_eq!(most_batches(&mut topk)?, 6);
+        assert_eq!(topk.admitted_rows.capacity(), 0);
+        // A batch stored whole counts too while gathered batches are stored:
+        // 1005 rows and 995 left out are not more than twice the heap, with
+        // the 10 rows of a dense batch they are
+        for extra in 0.. {
+            if topk.heap.left_out.len() == 5 {
+                break;
+            }
+            assert!(extra < 12, "never 5 gathered batches");
+            let mut keys = vec![5000; 200];
+            keys[50] = -1000 - extra;
+            topk.insert_batch(batch(keys)?)?;
+        }
+        assert_eq!(topk.heap.store.len(), 6);
+        topk.insert_batch(batch((-2010..-2000).collect())?)?;
+        assert_eq!(topk.heap.store.len(), 1);
+        other.shrink(20 << 20);
+        assert_eq!(most_batches(&mut topk)?, 16);
+
+        let results: Vec<_> = topk.emit()?.try_collect().await?;
+        let results = arrow::compute::concat_batches(&schema, &results)?;
+        let keys = results.column(0).as_primitive::<Int64Type>().values();
+        assert_eq!((keys.len(), keys[0]), (1000, -2010));
+        assert!(keys.is_sorted());
+        Ok(())
+    }
+
+    /// Gathered batches that have been freed do not count for the merge: a
+    /// batch whose one row replaces the row of the batch before it leaves two
+    /// batches in the store, which are never compacted, in a tight pool
+    /// either.
+    #[tokio::test]
+    async fn test_topk_does_not_merge_gathered_batches_that_were_freed() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+        let batch = |keys: Vec<i64>| {
+            let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+            RecordBatch::try_new(Arc::clone(&schema), vec![keys])
+        };
+        for tight in [false, true] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
+            let other = MemoryConsumer::new("other").register(&pool);
+            if tight {
+                other.try_grow(60 << 20)?;
+            }
+            let mut topk = view_topk_in(&schema, "key", 1000, Arc::clone(&pool))?;
+            // The keys 0 to 998 stay in the heap, the last row is replaced by
+            // one row of each batch of 200
+            let mut keys: Vec<i64> = (0..1000).collect();
+            keys[999] = 100_000;
+            topk.insert_batch(batch(keys)?)?;
+            for b in 1..=1000 {
+                let mut keys = vec![200_000; 200];
+                keys[100] = 100_000 - b;
+                topk.insert_batch(batch(keys)?)?;
+                let store = &topk.heap.store;
+                assert_eq!((store.len(), store.total_rows), (2, 1001), "{tight}");
+            }
+            // The first batch was never rewritten
+            assert_eq!(
+                topk.heap.store.get(0).map(|e| e.batch.num_rows()),
+                Some(1000)
+            );
+        }
+        Ok(())
+    }
+
+    /// A batch is gathered only if fewer than half of its rows pass the
+    /// filter and it has at least 128 rows. Other batches are stored whole.
+    #[tokio::test]
+    async fn test_topk_stores_dense_and_small_batches_whole() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+        let batch = |keys: Vec<i64>| {
+            let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+            RecordBatch::try_new(Arc::clone(&schema), vec![keys])
+        };
+        let mut topk = view_topk(&schema, "key", 1000)?;
+        topk.insert_batch(batch((0..1000).collect())?)?;
+        // 100 of 200 rows pass the filter (less than 999), and two of them
+        // enter the heap (998 is not less than 997)
+        let mut keys = vec![5000; 200];
+        keys[..100].fill(998);
+        (keys[0], keys[1]) = (-1, -2);
+        topk.insert_batch(batch(keys)?)?;
+        let store = &topk.heap.store;
+        assert_eq!((store.len(), store.total_rows), (2, 1200));
+        // One row of 127 passes
+        let mut keys = vec![5000; 127];
+        keys[0] = -3;
+        topk.insert_batch(batch(keys)?)?;
+        let store = &topk.heap.store;
+        assert_eq!((store.len(), store.total_rows), (3, 1327));
+        // One row of 128 passes: only that row is stored
+        let mut keys = vec![5000; 128];
+        keys[0] = -4;
+        topk.insert_batch(batch(keys)?)?;
+        let store = &topk.heap.store;
+        assert_eq!((store.len(), store.total_rows), (4, 1328));
+        Ok(())
+    }
+
+    /// The bytes of the store trigger a compaction only while gathered
+    /// batches are stored. Whole batches whose buffers are larger than their
+    /// rows need, as a hash aggregate emits them, are compacted when their
+    /// rows say so, not sooner.
+    #[test]
+    fn test_topk_heap_compacts_whole_batches_by_rows_only() -> Result<()> {
+        // `rows` rows in a buffer with room for 8 times as many
+        let ints = |rows: usize| -> ArrayRef {
+            let mut values = Vec::with_capacity(8 * rows);
+            values.extend(0..rows as i64);
+            Arc::new(Int64Array::new(values.into(), None))
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut next_key = u32::MAX;
+        // The first `admitted` rows of a batch of `rows` enter the heap
+        let mut insert = |heap: &mut TopKHeap, rows: usize, admitted: usize| {
+            let mut entry = heap.register_batch(batch_of(vec![ints(rows)]));
+            for index in 0..admitted {
+                next_key -= 1;
+                heap.add(&mut entry, next_key.to_be_bytes(), index);
+            }
+            heap.insert_batch_entry(entry);
+            heap.maybe_compact(&reservation, false, &[])
+        };
+        // 1000 rows fill the heap, and 10 rows of each batch of 100 replace
+        // 10 of them: the 11th batch makes 2100 rows for a heap of 1000
+        let mut heap = TopKHeap::new(1000);
+        insert(&mut heap, 1000, 1000)?;
+        for stored in 2..=12 {
+            assert_eq!(heap.store.len(), stored - 1);
+            insert(&mut heap, 100, 10)?;
+        }
+        assert_eq!((heap.store.len(), heap.store.total_rows), (1, 1000));
+        // The size is recorded now, and each batch brings 6400 bytes for its
+        // 800: the store doubles with the second, and is left alone
+        assert!(matches!(heap.view_copy, ViewCopy::Grows(_)));
+        for stored in 2..=12 {
+            assert_eq!(heap.store.len(), stored - 1);
+            assert_eq!(heap.has_grown(), stored > 3);
+            insert(&mut heap, 100, 10)?;
+        }
+        assert_eq!((heap.store.len(), heap.store.total_rows), (1, 1000));
+        Ok(())
+    }
+
+    /// In a tight pool the heap follows the rows that whole batches would
+    /// hold now: the rows of a batch that was freed do not count, neither
+    /// its own nor those left out of it by the gather.
+    #[test]
+    fn test_topk_heap_tight_pool_counts_rows_of_stored_batches_only() -> Result<()> {
+        let ints =
+            |rows: i64| -> ArrayRef { Arc::new(Int64Array::from_iter_values(0..rows)) };
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        // `rows` rows with keys from `first_key` up, gathered from a batch of
+        // `input_rows` if given
+        let insert = |heap: &mut TopKHeap, first_key: u32, rows: usize, input_rows| {
+            let mut entry = heap.register_batch(batch_of(vec![ints(rows as i64)]));
+            for index in 0..rows {
+                heap.add(&mut entry, (first_key + index as u32).to_be_bytes(), index);
+            }
+            match input_rows {
+                Some(input_rows) => heap.insert_gathered_batch_entry(entry, input_rows),
+                None => heap.insert_batch_entry(entry),
+            }
+            heap.maybe_compact(&reservation, true, &[])
+        };
+        // 1000 rows, 1000 better rows that replace them all, and one better
+        // row: 1001 rows are stored, not 2001
+        let mut heap = TopKHeap::new(1000);
+        insert(&mut heap, 5000, 1000, None)?;
+        insert(&mut heap, 3000, 1000, None)?;
+        assert_eq!((heap.store.len(), heap.store.total_rows), (1, 1000));
+        insert(&mut heap, 0, 1, None)?;
+        assert_eq!((heap.store.len(), heap.store.total_rows), (2, 1001));
+
+        // The same with batches gathered from 1500 rows: 500 rows are left
+        // out of the one batch that is stored, and 399 of the last
+        let mut heap = TopKHeap::new(1000);
+        insert(&mut heap, 5000, 1000, Some(1500))?;
+        insert(&mut heap, 3000, 1000, Some(1500))?;
+        assert_eq!((heap.store.len(), heap.left_out_rows), (1, 500));
+        insert(&mut heap, 0, 1, Some(400))?;
+        assert_eq!((heap.store.len(), heap.left_out_rows), (2, 899));
+        // 1002 rows stored and 999 left out are more than twice the heap
+        insert(&mut heap, 1, 1, Some(101))?;
+        assert_eq!((heap.store.len(), heap.left_out_rows), (1, 0));
+        assert!(heap.left_out.is_empty());
+        Ok(())
+    }
+
+    /// A view array over `buffers` with one view per `(buffer, offset, len)`,
+    /// `None` for a null row whose view still points at a value.
+    fn views_of<T: ByteViewType>(
+        buffers: &[Buffer],
+        values: &[Option<(usize, usize, usize)>],
+        null_view: (usize, usize, usize),
+    ) -> ArrayRef {
+        let views = values.iter().map(|value| {
+            let (buffer, offset, len) = value.unwrap_or(null_view);
+            let data = &buffers[buffer][offset..offset + len];
+            make_view(data, buffer as u32, offset as u32)
+        });
+        let nulls = NullBuffer::from_iter(values.iter().map(Option::is_some));
+        let nulls = (nulls.null_count() > 0).then_some(nulls);
+        let array =
+            GenericByteViewArray::<T>::try_new(views.collect(), buffers.to_vec(), nulls);
+        Arc::new(array.unwrap())
+    }
+
+    /// Whether [`shared_view_buffers_sampled`] names `buffer` for `column`.
+    fn is_shared(column: &ArrayRef, buffer: &Buffer, step: usize) -> bool {
+        let batch = batch_of(vec![Arc::clone(column)]);
+        shared_view_buffers_sampled(&batch, step).contains(&buffer.data_ptr())
+    }
+
+    /// Read in full, a buffer is shared when its valid, long views reference
+    /// more than twice its bytes, whatever the column type and however the
+    /// column lists it.
+    #[test]
+    fn test_shared_view_buffers_counts_valid_long_views_per_allocation() {
+        let buffer = Buffer::from(vec![b'x'; 1000]);
+        let long = |n: usize| vec![Some((0, 0, 100)); n];
+        let utf8 = |values: &[Option<(usize, usize, usize)>]| {
+            views_of::<StringViewType>(std::slice::from_ref(&buffer), values, (0, 0, 100))
+        };
+        // 20 views of 100 bytes are twice the buffer, 21 are more
+        assert!(!is_shared(&utf8(&long(20)), &buffer, 1));
+        assert!(is_shared(&utf8(&long(21)), &buffer, 1));
+        let binary = views_of::<BinaryViewType>(
+            std::slice::from_ref(&buffer),
+            &long(21),
+            (0, 0, 100),
+        );
+        assert!(is_shared(&binary, &buffer, 1));
+
+        // Inline values and null rows do not count: 15 long views, 200
+        // inline ones of 4 bytes and 10 null rows that point at 100 bytes
+        let mut values = long(15);
+        values.extend(vec![Some((0, 0, 4)); 200]);
+        values.extend(vec![None; 10]);
+        assert!(!is_shared(&utf8(&values), &buffer, 1));
+
+        // Two entries for one allocation count together, also as slices
+        let twice = [buffer.clone(), buffer.slice(500)];
+        let mut values = vec![Some((0, 0, 100)); 11];
+        values.extend(vec![Some((1, 0, 100)); 11]);
+        let column = views_of::<StringViewType>(&twice, &values, (0, 0, 100));
+        assert!(is_shared(&column, &buffer, 1));
+        // And a slice of an array counts its own rows only
+        let column = utf8(&long(40));
+        assert!(is_shared(&column, &buffer, 1));
+        assert!(!is_shared(&column.slice(10, 20), &buffer, 1));
+    }
+
+    /// One view in 16 is read, at a place that varies from run to run.
+    #[test]
+    fn test_shared_view_buffers_reads_one_view_in_step() {
+        let rows = 1600;
+        // A plain buffer in which every 16th value is long: 100 values of
+        // 1000 bytes and 1500 of 20, each stored once
+        let mut values = Vec::with_capacity(rows);
+        let mut offset = 0;
+        for i in 0..rows {
+            let len = if i % 16 == 0 { 1000 } else { 20 };
+            values.push(Some((0, offset, len)));
+            offset += len;
+        }
+        let buffer = Buffer::from(vec![b'x'; offset]);
+        let column = views_of::<StringViewType>(
+            std::slice::from_ref(&buffer),
+            &values,
+            (0, 0, 20),
+        );
+        assert!(!is_shared(&column, &buffer, SHARED_VIEW_SAMPLE_STEP));
+
+        // A dictionary of 100 values of 1000 bytes in which every 16th row
+        // is null and every 16th is inline
+        let buffer = Buffer::from(vec![b'x'; 100_000]);
+        let values: Vec<_> = (0..rows)
+            .map(|i| match i % 16 {
+                0 => None,
+                1 => Some((0, 0, 4)),
+                _ => Some((0, i % 100 * 1000, 1000)),
+            })
+            .collect();
+        let column = views_of::<StringViewType>(
+            std::slice::from_ref(&buffer),
+            &values,
+            (0, 0, 20),
+        );
+        assert!(is_shared(&column, &buffer, SHARED_VIEW_SAMPLE_STEP));
+    }
+
+    /// A buffer that the sample takes for shared by mistake (long values at
+    /// the places that are read, inline ones elsewhere) is left out of one
+    /// copy at most: the next copy judges it by the batch stored last then.
+    #[tokio::test]
+    async fn test_topk_compaction_releases_buffer_taken_for_shared() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        // Rows 0 and 1 of each batch enter the heap, except in the first one
+        let mut next_key = 0;
+        let mut batch = |column: ArrayRef| {
+            let mut keys: Vec<i64> = (0..1600).collect();
+            if next_key < 0 {
+                keys.fill(5000);
+                (keys[0], keys[1]) = (next_key, next_key - 1);
+            }
+            next_key -= 2;
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys)), column];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        // 1600 values of 100 bytes fill a buffer of their own
+        let plain_values: Vec<_> = (0..1600).map(|i| Some((0, i * 100, 100))).collect();
+        let plain = || {
+            let buffer = [Buffer::from(vec![b'x'; 160_000])];
+            views_of::<StringViewType>(&buffer, &plain_values, (0, 0, 100))
+        };
+        // 1000 bytes at rows 0 and 1 and at the 100 places that are read
+        let odd = Buffer::from(vec![b'y'; 300_000]);
+        let mut values = vec![Some((0, 0, 4)); 1600];
+        for i in 0..100 {
+            values[sampled_view(i, SHARED_VIEW_SAMPLE_STEP)] = Some((0, i * 1000, 1000));
+        }
+        (values[0], values[1]) = (Some((0, 0, 1000)), Some((0, 1000, 1000)));
+        let odd_column =
+            views_of::<StringViewType>(std::slice::from_ref(&odd), &values, (0, 0, 20));
+
+        let mut topk = view_topk(&schema, "key", 20)?;
+        topk.insert_batch(batch(plain())?)?;
+        topk.insert_batch(batch(plain())?)?;
+        topk.insert_batch(batch(odd_column)?)?;
+        let mut most = 0;
+        for _ in 0..20 {
+            topk.insert_batch(batch(plain())?)?;
+            most = most.max(topk.heap.store.batches_size);
+        }
+        let entries = topk.heap.store.batches.values();
+        let mut buffers = entries.flat_map(|entry| view_buffers(entry.batch.column(1)));
+        assert!(buffers.all(|held| held.data_ptr() != odd.data_ptr()));
+        // It is in the size recorded when the batch after that copy is stored,
+        // and the next copy comes at twice that size
+        assert!(
+            most < 3 * (300_000 + 160_000),
+            "the store held {most} bytes"
+        );
+        Ok(())
+    }
+
+    /// The scaled sample is compared without overflow.
+    #[test]
+    fn test_sample_shares_values_does_not_overflow() {
+        // 2^20 sampled views of 1 MiB out of 2^24, in a buffer of 1 MiB
+        #[cfg(target_pointer_width = "64")]
+        assert!(sample_shares_values(1 << 40, 1 << 20, 1 << 24, 1 << 20));
+        // 2^10 sampled views of 1 MiB out of 2^20: the product exceeds `u32`
+        assert!(sample_shares_values(1 << 30, 1 << 10, 1 << 20, 1 << 20));
+        assert!(!sample_shares_values(1 << 20, 1 << 10, 1 << 20, 1 << 30));
+        // Exactly twice the capacity is not more than twice
+        assert!(!sample_shares_values(2000, 10, 160, 16_000));
+        assert!(sample_shares_values(2001, 10, 160, 16_000));
+        assert!(!sample_shares_values(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX
+        ));
+        assert!(sample_shares_values(
+            usize::MAX,
+            1,
+            usize::MAX,
+            usize::MAX / 4
+        ));
+        assert!(!sample_shares_values(0, 0, 0, 0));
+    }
+
+    /// The size the store must outgrow is recorded when the first batch after
+    /// a copy is stored, whatever that batch holds: a large one raises the
+    /// size at which the next copy comes to twice the store with it, and is
+    /// itself copied out then.
+    #[tokio::test]
+    async fn test_topk_compaction_after_large_first_batch() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        // Rows 0 and 1 of a batch have the keys `key` and `key - 1`, the
+        // others do not pass the filter. Each batch has a buffer of `bytes`
+        // of its own, which its 1000 values of 100 bytes are spread over
+        let batch = |key: i64, bytes: usize| {
+            let mut keys = vec![5000; 1000];
+            (keys[0], keys[1]) = (key, key - 1);
+            let values: Vec<_> = (0..1000).map(|i| (i * (bytes / 1000), 100)).collect();
+            let column = views_into(&Buffer::from(vec![b'x'; bytes]), &values);
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys)), column];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        let large = |topk: &TopK| {
+            let entries = topk.heap.store.batches.values();
+            let mut buffers =
+                entries.flat_map(|entry| view_buffers(entry.batch.column(1)));
+            buffers.any(|held| held.capacity() == 1_000_000)
+        };
+        let mut topk = view_topk(&schema, "key", 20)?;
+        // Batches of 100 KB until the values are copied
+        let mut key = 0;
+        topk.insert_batch(batch(key, 100_000)?)?;
+        while topk.heap.store.batches_size >= 100_000 {
+            key -= 2;
+            assert!(key > -40, "no copy after 20 batches");
+            topk.insert_batch(batch(key, 100_000)?)?;
+        }
+        // The first batch after the copy has 1 MB, and its rows stay in the
+        // heap. It is recorded with the store, so the next copy comes when
+        // batches of 250 KB have added more than 1 MB
+        topk.insert_batch(batch(-1_000_000, 1_000_000)?)?;
+        assert!(large(&topk));
+        let (mut most, mut batches) = (0, 0);
+        while large(&topk) {
+            batches += 1;
+            assert!(batches <= 8, "the large buffer is kept");
+            key -= 2;
+            topk.insert_batch(batch(key, 250_000)?)?;
+            most = most.max(topk.heap.store.batches_size);
+        }
+        assert_eq!(batches, 5);
+        assert!(
+            most < 2 * 1_000_000 + 300_000,
+            "the store held {most} bytes"
+        );
+        assert!(topk.heap.store.batches_size < 100_000);
+        Ok(())
+    }
+
+    /// A dictionary that the sample does not take for shared (its rows
+    /// reference 1.5 times its bytes) has the values of its kept rows copied
+    /// once and comes back: the store then holds the dictionary and those
+    /// values, and does not copy again.
+    #[tokio::test]
+    async fn test_topk_compaction_bounds_missed_dictionary() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        // Rows 0 and 1 of each batch enter the heap, except in the first one
+        let mut next_key = 0;
+        let mut batch = |buffer: &Buffer, values: &[(usize, usize)]| {
+            let mut keys: Vec<i64> = (0..1000).collect();
+            if next_key < 0 {
+                keys.fill(1000);
+                (keys[0], keys[1]) = (next_key, next_key - 1);
+            }
+            next_key -= 2;
+            let keys = Arc::new(Int64Array::from(keys));
+            let columns: Vec<ArrayRef> = vec![keys, views_into(buffer, values)];
+            RecordBatch::try_new(Arc::clone(&schema), columns)
+        };
+        let plain: Vec<_> = (0..1000).map(|i| (i * 100, 100)).collect();
+        // 450 rows reference the 300 values of 1000 bytes, 550 are inline
+        let shared: Vec<_> = (0..1000)
+            .map(|i| {
+                if i < 450 {
+                    (i % 300 * 1000, 1000)
+                } else {
+                    (0, 4)
+                }
+            })
+            .collect();
+        let (first, second) = (
+            Buffer::from(vec![b'x'; 100_000]),
+            Buffer::from(vec![b'y'; 100_000]),
+        );
+        let dictionary = Buffer::from(vec![b'z'; 300_000]);
+        let mut topk = view_topk(&schema, "key", 20)?;
+        topk.insert_batch(batch(&first, &plain)?)?;
+        topk.insert_batch(batch(&second, &plain)?)?;
+        let mut most = 0;
+        for _ in 0..20 {
+            topk.insert_batch(batch(&dictionary, &shared)?)?;
+            most = most.max(topk.heap.store.batches_size);
+        }
+        // The dictionary, the values of the 20 kept rows, and their keys and
+        // views in a few batches
+        assert!(
+            most < 300_000 + 20 * 1000 + 8192,
+            "the store held {most} bytes"
+        );
         Ok(())
     }
 
@@ -10027,9 +11339,11 @@ mod tests {
     /// compacted or not, and whether it changed.
     fn compact_in(batch: &RecordBatch, pool: Arc<dyn MemoryPool>) -> (RecordBatch, bool) {
         let reservation = MemoryConsumer::new("test").register(&pool);
-        let compacted = compact_view_buffers(batch, &reservation).unwrap();
-        let changed = compacted.is_some();
-        let compacted = compacted.unwrap_or_else(|| batch.clone());
+        let compacted = compact_view_buffers(batch, &reservation, &[]).unwrap();
+        let (compacted, changed) = match compacted {
+            ViewCompaction::Copied(compacted) => (compacted, true),
+            ViewCompaction::Unchanged | ViewCompaction::Refused => (batch.clone(), false),
+        };
         let mut new_bytes = 0;
         for c in 0..batch.num_columns() {
             assert_eq!(compacted.column(c).as_ref(), batch.column(c).as_ref());
@@ -10161,10 +11475,61 @@ mod tests {
         );
     }
 
-    /// A buffer that only null views reference is dropped, also when the
-    /// pool refuses the copy, which then keeps the sparse buffers.
+    /// Buffers the caller names as shared are neither copied nor merged.
     #[test]
-    fn test_compact_view_buffers_drops_null_buffers_when_pool_refuses() {
+    fn test_compact_view_buffers_leaves_shared_buffers() -> Result<()> {
+        let (sparse, small, other) = (
+            sparse_views(1024, 10),
+            sparse_views(16, 16),
+            sparse_views(32, 32),
+        );
+        let column =
+            arrow::compute::concat(&[sparse.as_ref(), small.as_ref(), other.as_ref()])
+                .unwrap();
+        let batch = batch_of(vec![column]);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let ptr = |array: &ArrayRef| view_buffers(array)[0].data_ptr();
+
+        // All three buffers go into one copy
+        let ViewCompaction::Copied(compacted) =
+            compact_view_buffers(&batch, &reservation, &[])?
+        else {
+            panic!("nothing was copied")
+        };
+        assert_eq!(view_buffers(compacted.column(0)).len(), 1);
+
+        // The sparse one is kept, the small ones are merged
+        let shared = [ptr(&sparse)];
+        let ViewCompaction::Copied(compacted) =
+            compact_view_buffers(&batch, &reservation, &shared)?
+        else {
+            panic!("nothing was copied")
+        };
+        assert!(keeps(&compacted, 0, &sparse) && !keeps(&compacted, 0, &small));
+        assert_eq!(view_buffers(compacted.column(0)).len(), 2);
+
+        // A small one is kept, the other is copied with the sparse one
+        let shared = [ptr(&small)];
+        let ViewCompaction::Copied(compacted) =
+            compact_view_buffers(&batch, &reservation, &shared)?
+        else {
+            panic!("nothing was copied")
+        };
+        assert!(keeps(&compacted, 0, &small) && !keeps(&compacted, 0, &sparse));
+        assert_eq!(view_buffers(compacted.column(0)).len(), 2);
+
+        // Nothing to copy
+        let shared = [ptr(&sparse), ptr(&small), ptr(&other)];
+        let unchanged = compact_view_buffers(&batch, &reservation, &shared)?;
+        assert!(matches!(unchanged, ViewCompaction::Unchanged));
+        Ok(())
+    }
+
+    /// A buffer that only null views reference is dropped. If the pool refuses
+    /// the copy, the batch is left as it is.
+    #[test]
+    fn test_compact_view_buffers_leaves_batch_when_pool_refuses() {
         let sparse = sparse_views(1024, 10);
         let other = sparse_views(1024, 10);
         let column = arrow::compute::concat(&[sparse.as_ref(), other.as_ref()]).unwrap();
@@ -10182,17 +11547,30 @@ mod tests {
             changed && !keeps(&compacted, 0, &sparse) && !keeps(&compacted, 0, &other)
         );
 
-        // Room for the new views (320 bytes), not for the copy (640 more)
-        let refusing = Arc::new(GreedyMemoryPool::new(400));
+        // One byte short of the copy (640 bytes) and the new views (320 bytes)
+        let refusing = Arc::new(GreedyMemoryPool::new(959));
         let (compacted, changed) = compact_in(&batch, refusing);
         assert!(
-            changed && keeps(&compacted, 0, &sparse) && !keeps(&compacted, 0, &other)
+            !changed && keeps(&compacted, 0, &sparse) && keeps(&compacted, 0, &other)
         );
-        assert_eq!(view_buffers(compacted.column(0)).len(), 1);
+    }
 
-        // No room for the new views either: the batch is left as it is
-        let refusing = Arc::new(GreedyMemoryPool::new(300));
-        let (compacted, changed) = compact_in(&batch, refusing);
-        assert!(!changed && keeps(&compacted, 0, &other));
+    /// A dense buffer is kept, not copied again, when a sparse buffer of the
+    /// same column is copied out, and a column with only dense buffers is not
+    /// rewritten.
+    #[test]
+    fn test_compact_view_buffers_keeps_dense_buffers() {
+        let dense = sparse_views(1024, 1024);
+        let sparse = sparse_views(1024, 10);
+        let mixed = arrow::compute::concat(&[dense.as_ref(), sparse.as_ref()]).unwrap();
+        let only_dense = sparse_views(1034, 1034);
+        let batch = batch_of(vec![mixed, Arc::clone(&only_dense)]);
+
+        let (compacted, changed) = compact(&batch);
+        assert!(
+            changed && keeps(&compacted, 0, &dense) && !keeps(&compacted, 0, &sparse)
+        );
+        assert_eq!(view_buffers(compacted.column(0)).len(), 2);
+        assert!(Arc::ptr_eq(compacted.column(1), batch.column(1)));
     }
 }

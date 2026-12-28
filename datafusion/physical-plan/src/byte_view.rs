@@ -30,12 +30,29 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     /// Scans the views of `array`; reads no values.
     pub(crate) fn of(array: &'a GenericByteViewArray<T>) -> Self {
         let mut kept = KeptBuffers::default();
+        let remap = kept.remap(array, |_, _| {});
+        Self {
+            array,
+            remap,
+            kept: kept.buffers,
+            referenced_bytes: Vec::new(),
+        }
+    }
+
+    /// [`Self::of`] that also counts [`Self::referenced_bytes`], which
+    /// [`Self::copy_bytes`] and [`Self::apply_copying`] go by.
+    pub(crate) fn with_referenced_bytes(array: &'a GenericByteViewArray<T>) -> Self {
+        let mut kept = KeptBuffers::default();
         let mut referenced_bytes: Vec<usize> = Vec::new();
         let remap = kept.remap(array, |new_index, len| {
+            // `kept` starts empty and numbers its buffers in order
+            debug_assert!(new_index <= referenced_bytes.len());
             if new_index == referenced_bytes.len() {
                 referenced_bytes.push(0);
             }
-            referenced_bytes[new_index] += len;
+            // Shared bytes count once per view, so the sum saturates
+            let bytes = &mut referenced_bytes[new_index];
+            *bytes = bytes.saturating_add(len);
         });
         Self {
             array,
@@ -51,7 +68,8 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     }
 
     /// The bytes the views reference in each kept buffer. Bytes that several
-    /// views reference are counted once per view.
+    /// views reference are counted once per view. Empty unless made by
+    /// [`Self::with_referenced_bytes`].
     pub(crate) fn referenced_bytes(&self) -> &[usize] {
         &self.referenced_bytes
     }
@@ -97,8 +115,8 @@ impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     /// if this is more than `i32::MAX`).
     pub(crate) fn copy_bytes(&self, copy: &[bool]) -> usize {
         (copy.iter().zip(&self.referenced_bytes))
-            .filter_map(|(copy, bytes)| copy.then_some(bytes))
-            .sum()
+            .filter_map(|(copy, bytes)| copy.then_some(*bytes))
+            .fold(0, usize::saturating_add)
     }
 
     /// Like [`Self::apply`], but the values in the kept buffers for which
@@ -607,7 +625,7 @@ mod tests {
         );
         assert_eq!(all.data_buffers().len(), 3);
 
-        let referenced = ReferencedBuffers::of(&all);
+        let referenced = ReferencedBuffers::with_referenced_bytes(&all);
         assert_eq!(referenced.kept().len(), 2);
         let n = long(0).len();
         assert_eq!(referenced.referenced_bytes(), &[2 * n, 2 * n]);
@@ -624,7 +642,8 @@ mod tests {
 
         // A slice that starts inside `a`, with the masked null last
         let sliced = all.slice(2, 6);
-        let copied = ReferencedBuffers::of(&sliced).apply_copying(&[false, true]);
+        let copied = ReferencedBuffers::with_referenced_bytes(&sliced)
+            .apply_copying(&[false, true]);
         assert_eq!(
             copied.iter().collect::<Vec<_>>(),
             sliced.iter().collect::<Vec<_>>()
