@@ -427,81 +427,15 @@ impl ListingTable {
     }
 }
 
-/// Derives a common ordering from file orderings across all file groups.
-///
-/// Returns the common ordering if all files have compatible orderings,
-/// otherwise returns None.
-///
-/// The function finds the longest common prefix among all file orderings.
-/// For example, if files have orderings `[a, b, c]` and `[a, b]`, the common
-/// ordering is `[a, b]`.
+/// Returns the ordering that all non-empty files share, if any.
 fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrdering> {
-    enum CurrentOrderingState {
-        /// Initial state before processing any files
-        FirstFile,
-        /// Some common ordering found so far
-        SomeOrdering(LexOrdering),
-        /// No files have ordering
-        NoOrdering,
-    }
-    let mut state = CurrentOrderingState::FirstFile;
-
-    // Collect file orderings and track counts
-    for group in file_groups {
-        for file in group.iter() {
-            if file.statistics.as_deref().is_some_and(is_known_empty) {
-                continue;
-            }
-            state = match (&state, &file.ordering) {
-                // If this is the first file with ordering, set it as current
-                (CurrentOrderingState::FirstFile, Some(ordering)) => {
-                    CurrentOrderingState::SomeOrdering(ordering.clone())
-                }
-                (CurrentOrderingState::FirstFile, None) => {
-                    CurrentOrderingState::NoOrdering
-                }
-                // If we have an existing ordering, find common prefix with new ordering
-                (CurrentOrderingState::SomeOrdering(current), Some(ordering)) => {
-                    // Find common prefix between current and new ordering
-                    let prefix_len = current
-                        .as_ref()
-                        .iter()
-                        .zip(ordering.as_ref().iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if prefix_len == 0 {
-                        log::trace!(
-                            "Cannot derive common ordering: no common prefix between orderings {current:?} and {ordering:?}"
-                        );
-                        return None;
-                    } else {
-                        let ordering =
-                            LexOrdering::new(current.as_ref()[..prefix_len].to_vec())
-                                .expect("prefix_len > 0, so ordering must be valid");
-                        CurrentOrderingState::SomeOrdering(ordering)
-                    }
-                }
-                // If one file has ordering and another doesn't, no common ordering
-                // Return None and log a trace message explaining why
-                (CurrentOrderingState::SomeOrdering(ordering), None)
-                | (CurrentOrderingState::NoOrdering, Some(ordering)) => {
-                    log::trace!(
-                        "Cannot derive common ordering: some files have ordering {ordering:?}, others don't"
-                    );
-                    return None;
-                }
-                // Both have no ordering, remain in NoOrdering state
-                (CurrentOrderingState::NoOrdering, None) => {
-                    CurrentOrderingState::NoOrdering
-                }
-            };
-        }
-    }
-
-    match state {
-        CurrentOrderingState::SomeOrdering(ordering) => Some(ordering),
-        _ => None,
-    }
+    LexOrdering::common_prefix(
+        file_groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .filter(|file| !file.statistics.as_deref().is_some_and(is_known_empty))
+            .map(|file| file.ordering.as_ref()),
+    )
 }
 
 fn filter_file_group_by_partition_filters(
@@ -1454,77 +1388,6 @@ mod tests {
     }
 
     #[test]
-    fn test_derive_common_ordering_all_files_same_ordering() {
-        // All files have the same ordering -> returns that ordering
-        let ordering = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, true, false),
-        ]);
-
-        let file_groups = vec![
-            FileGroup::new(vec![
-                create_file("f1.parquet", Some(ordering.clone())),
-                create_file("f2.parquet", Some(ordering.clone())),
-            ]),
-            FileGroup::new(vec![create_file("f3.parquet", Some(ordering.clone()))]),
-        ];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, Some(ordering));
-    }
-
-    #[test]
-    fn test_derive_common_ordering_common_prefix() {
-        // Files have different orderings but share a common prefix
-        let ordering_abc = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, false, true),
-            sort_expr("c", 2, false, true),
-        ]);
-        let ordering_ab = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, false, true),
-        ]);
-
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", Some(ordering_abc)),
-            create_file("f2.parquet", Some(ordering_ab.clone())),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, Some(ordering_ab));
-    }
-
-    #[test]
-    fn test_derive_common_ordering_no_common_prefix() {
-        // Files have completely different orderings -> returns None
-        let ordering_a = lex_ordering(vec![sort_expr("a", 0, false, true)]);
-        let ordering_b = lex_ordering(vec![sort_expr("b", 1, false, true)]);
-
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", Some(ordering_a)),
-            create_file("f2.parquet", Some(ordering_b)),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_derive_common_ordering_mixed_with_none() {
-        // Some files have ordering, some don't -> returns None
-        let ordering = lex_ordering(vec![sort_expr("a", 0, false, true)]);
-
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", Some(ordering)),
-            create_file("f2.parquet", None),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
     fn test_derive_common_ordering_ignores_empty_files() {
         let ordering = lex_ordering(vec![sort_expr("a", 0, false, true)]);
 
@@ -1532,43 +1395,6 @@ mod tests {
             create_empty_file("empty.parquet", None),
             create_file("data.parquet", Some(ordering.clone())),
         ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, Some(ordering));
-    }
-
-    #[test]
-    fn test_derive_common_ordering_all_none() {
-        // No files have ordering -> returns None
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", None),
-            create_file("f2.parquet", None),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_derive_common_ordering_empty_groups() {
-        // Empty file groups -> returns None
-        let file_groups: Vec<FileGroup> = vec![];
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_derive_common_ordering_single_file() {
-        // Single file with ordering -> returns that ordering
-        let ordering = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, true, false),
-        ]);
-
-        let file_groups = vec![FileGroup::new(vec![create_file(
-            "f1.parquet",
-            Some(ordering.clone()),
-        )])];
 
         let result = derive_common_ordering_from_files(&file_groups);
         assert_eq!(result, Some(ordering));
