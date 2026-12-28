@@ -754,6 +754,14 @@ See [#28408] for details.
 
 [#28408]: https://github.com/apache/datafusion/pull/28408
 
+### `FFI_ExecutionPlan` forwards limit methods
+
+`FFI_ExecutionPlan` has new fields for `fetch`, `with_fetch`, `limit_behavior`
+and `cardinality_effect`, so its layout changed. Both sides of the FFI boundary
+must be rebuilt against 57.0.0. See [#22329] for details.
+
+[#22329]: https://github.com/apache/datafusion/issues/22329
+
 ### `SessionStateBuilder::new_from_existing` keeps the existing function registries
 
 `SessionStateBuilder::new_from_existing` now keeps every function registered under the

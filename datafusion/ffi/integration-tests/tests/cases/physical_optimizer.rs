@@ -12,7 +12,7 @@ mod tests {
     use datafusion_ffi::physical_optimizer::ForeignPhysicalOptimizerRule;
     use datafusion_ffi::tests::utils::get_module;
     use datafusion_physical_optimizer::{ConfigOnlyContext, PhysicalOptimizerRule};
-    use datafusion_physical_plan::ExecutionPlan;
+    use datafusion_physical_plan::{ExecutionPlan, LimitBehavior};
 
     fn create_test_plan() -> Arc<dyn ExecutionPlan> {
         let schema =
@@ -49,6 +49,16 @@ mod tests {
         assert_eq!(optimized.name(), "GlobalLimitExec");
         assert_eq!(optimized.children().len(), 1);
         assert_eq!(optimized.children()[0].name(), "empty-exec");
+
+        // The limit is visible on this side of the boundary
+        assert_eq!(optimized.fetch(), Some(10));
+        assert_eq!(
+            optimized.limit_behavior(),
+            LimitBehavior::Limit {
+                skip: 0,
+                fetch: Some(10)
+            }
+        );
 
         Ok(())
     }
