@@ -220,4 +220,27 @@ WHERE arrow_field(y)['name'] = 'y';
 3
 
 statement ok
+CREATE TABLE arrow_field_keys(j INT) AS VALUES (1), (2);
+
+# Join inference must not copy a predicate on id to the differently named key j.
+query II rowsort
+SELECT a.id, b.j FROM arrow_field_merge a LEFT JOIN arrow_field_keys b
+ON a.id = b.j AND arrow_field(a.id)['name'] = 'id';
+----
+1 1
+2 2
+3 NULL
+
+query I rowsort
+SELECT a.id FROM arrow_field_merge a WHERE EXISTS (
+    SELECT 1 FROM arrow_field_keys b WHERE b.j = a.id AND arrow_field(a.id)['name'] = 'id'
+);
+----
+1
+2
+
+statement ok
+DROP TABLE arrow_field_keys;
+
+statement ok
 DROP TABLE arrow_field_merge;
