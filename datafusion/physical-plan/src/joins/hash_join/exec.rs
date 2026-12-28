@@ -1414,6 +1414,85 @@ impl HashJoinExec {
         }
     }
 
+    /// Partition `column_indices` into `(left_mapping, right_mapping)`,
+    /// mapping join output positions to each child's input column index.
+    fn split_output_column_mappings(
+        column_indices: &[ColumnIndex],
+    ) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+        let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
+        for (output_idx, ci) in column_indices.iter().enumerate() {
+            match ci.side {
+                JoinSide::Left => {
+                    left_mapping.insert(output_idx, ci.index);
+                }
+                JoinSide::Right => {
+                    right_mapping.insert(output_idx, ci.index);
+                }
+                // Mark columns cannot be pushed to either side.
+                JoinSide::None => {}
+            }
+        }
+        (left_mapping, right_mapping)
+    }
+
+    /// Return the probe (`right`) key expression equivalent to `left_expr`
+    /// under `self.on` and `self.left` equivalence properties, if any.
+    fn equivalent_right_key(
+        &self,
+        left_expr: &PhysicalExprRef,
+    ) -> Option<&PhysicalExprRef> {
+        let left_type = left_expr.data_type(&self.left.schema()).ok()?;
+        let left_eq_group = self.left.equivalence_properties().eq_group();
+        self.on.iter().find_map(|(left_key, right_key)| {
+            (left_eq_group.exprs_equal(left_expr, left_key)
+                && right_key.data_type(&self.right.schema()).ok().as_ref()
+                    == Some(&left_type))
+            .then_some(right_key)
+        })
+    }
+
+    /// Remap an output sort expression to `self.right.schema()`.
+    ///
+    /// Probe columns map directly, while on [`JoinType::Inner`] any build-side
+    /// expression equivalent to a left join key in `self.on` rewrites to the
+    /// matching probe-side key expression.
+    fn remap_sort_expr_to_probe(
+        &self,
+        expr: &PhysicalExprRef,
+        left_remapper: Option<&FilterRemapper>,
+        right_remapper: &FilterRemapper,
+    ) -> Result<Option<PhysicalExprRef>> {
+        let Some(left_remapper) = left_remapper else {
+            return right_remapper.try_remap(expr);
+        };
+
+        let mut valid = true;
+        let transformed = Arc::clone(expr).transform_down(|node| {
+            let is_col = node.downcast_ref::<Column>().is_some();
+            if is_col && let Some(remapped) = right_remapper.try_remap(&node)? {
+                return Ok(Transformed::new(remapped, true, TreeNodeRecursion::Jump));
+            }
+
+            if let Some(left_expr) = left_remapper.try_remap(&node)?
+                && let Some(right_key) = self.equivalent_right_key(&left_expr)
+            {
+                return Ok(Transformed::new(
+                    Arc::clone(right_key),
+                    true,
+                    TreeNodeRecursion::Jump,
+                ));
+            }
+
+            if is_col {
+                valid = false;
+                return Ok(Transformed::new(node, false, TreeNodeRecursion::Stop));
+            }
+
+            Ok(Transformed::no(node))
+        })?;
+        Ok(valid.then_some(transformed.data))
+    }
+
     /// Return new instance of [HashJoinExec] with the given projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
         let projection = projection.map(Into::into);
@@ -2173,19 +2252,8 @@ impl ExecutionPlan for HashJoinExec {
         // join's projection.
         let column_indices = self.output_column_indices();
 
-        let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
-        for (output_idx, ci) in column_indices.iter().enumerate() {
-            match ci.side {
-                JoinSide::Left => {
-                    left_mapping.insert(output_idx, ci.index);
-                }
-                JoinSide::Right => {
-                    right_mapping.insert(output_idx, ci.index);
-                }
-                // Mark columns cannot be pushed to either side.
-                JoinSide::None => {}
-            }
-        }
+        let (left_mapping, right_mapping) =
+            Self::split_output_column_mappings(&column_indices);
 
         // Transfer filters across the equi-join keys: a parent filter over one
         // side's join-key columns holds for every matching row of the other
@@ -2305,7 +2373,8 @@ impl ExecutionPlan for HashJoinExec {
 
     /// Pushes `order` into the probe (right) side when the join preserves probe
     /// order (`CollectLeft` mode and a probe-preserving join type) and every
-    /// sort expression references only probe-side output columns.
+    /// sort expression references probe-side columns or, for [`JoinType::Inner`],
+    /// build-side join keys equivalent to a probe-side key in `self.on`.
     fn try_pushdown_sort(
         &self,
         order: &[PhysicalSortExpr],
@@ -2318,20 +2387,24 @@ impl ExecutionPlan for HashJoinExec {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
 
-        let right_mapping: HashMap<usize, usize> = self
-            .output_column_indices()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(output_idx, ci)| {
-                (ci.side == JoinSide::Right).then_some((output_idx, ci.index))
-            })
-            .collect();
-        let remapper =
+        let column_indices = self.output_column_indices();
+        let (left_mapping, right_mapping) =
+            Self::split_output_column_mappings(&column_indices);
+        let right_remapper =
             FilterRemapper::with_column_mapping(self.right.schema(), right_mapping);
+        let left_remapper = (self.join_type == JoinType::Inner
+            && !left_mapping.is_empty()
+            && !self.on.is_empty())
+        .then(|| FilterRemapper::with_column_mapping(self.left.schema(), left_mapping));
 
         let mut right_order = Vec::with_capacity(order.len());
         for sort_expr in order {
-            let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
+            let Some(expr) = self.remap_sort_expr_to_probe(
+                &sort_expr.expr,
+                left_remapper.as_ref(),
+                &right_remapper,
+            )?
+            else {
                 return Ok(SortOrderPushdownResult::Unsupported);
             };
             right_order.push(PhysicalSortExpr {
