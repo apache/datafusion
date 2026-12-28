@@ -37,7 +37,10 @@
 //!    subtree below it, the push-down gives each row that column as its
 //!    binding instead of joining with $D$ (substitution). If no part of the
 //!    result reads $D$ then, join the left input with it directly, NULL equal
-//!    to nothing, and build no $D$.
+//!    to nothing, and build no $D$. A right input that ends in an aggregate
+//!    without `GROUP BY` reads $D$ for the row of a binding without input
+//!    rows; [`join_through_groupless_aggregate`] joins it directly instead if
+//!    substitution removes every other read.
 //!
 //! The rest of this module serves those steps:
 //!
@@ -133,7 +136,8 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{BinaryExpr, Case};
 use datafusion_expr::logical_plan::{
-    Distinct, EmptyRelation, FetchType, Projection, SkipType, Sort, SubqueryAlias,
+    Aggregate, Distinct, EmptyRelation, FetchType, Projection, SkipType, Sort,
+    SubqueryAlias,
 };
 use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, split_conjunction};
@@ -150,7 +154,7 @@ use crate::decorrelate_predicate_subquery::{
 
 use super::node::{DependentJoin, DependentJoinKind};
 use super::pull_up::{PulledUp, pull_up};
-use super::push_down::Domain;
+use super::push_down::{Domain, value_on_empty_input};
 use super::{Names, Removal, free_outer_references};
 
 /// Replaces a dependent join with ordinary joins.
@@ -283,6 +287,9 @@ pub(super) fn remove_dependent_join(
         registry,
         equivalences: vec![],
     };
+    if let Some(plan) = join_through_groupless_aggregate(join, &domain, names)? {
+        return Ok(Removal::Removed(plan));
+    }
     let right = match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&join.right)))? {
         Removal::Removed(right) => right,
         declined @ Removal::Declined(_) => return Ok(declined),
@@ -345,6 +352,221 @@ pub(super) fn remove_dependent_join(
 
     let plan = domain_cte.build(joined)?.into();
     Ok(Removal::Removed(left.wrap(plan)?))
+}
+
+/// Replaces `join`, whose right input ends in an aggregate without `GROUP BY`
+/// below projections, aliases and filters, with a left join of its left input
+/// and that aggregate grouped by the bindings, if substitution removes every
+/// read of $D$ from the aggregate's input. Returns `None` otherwise, and for a
+/// `join` with a condition.
+///
+/// The aggregate returns a row for a binding without input rows, which the
+/// grouped aggregate doesn't. The left join gives such a binding NULL in each
+/// column of the grouped aggregate, and `CASE WHEN marker IS NULL THEN value
+/// END` gives it the aggregate's value on empty input instead, as in
+/// `ScalarSubqueryToJoin`. The projections, aliases and filters above the
+/// aggregate handle each row on their own, so they are evaluated on the
+/// joined row instead: a projection's expressions read those of the operator
+/// below it, and the filters become one condition, which decides whether the
+/// right input returns its row.
+fn join_through_groupless_aggregate(
+    join: &DependentJoin,
+    domain: &Domain,
+    names: &Names,
+) -> Result<Option<LogicalPlan>> {
+    if join.condition.is_some() {
+        return Ok(None);
+    }
+
+    // Find the aggregate below the operators that handle each row on their
+    // own. Their expressions are evaluated once for each place that reads
+    // them, so a volatile one stops the rewrite, as does one that reads an
+    // outer column.
+    let mut above = vec![];
+    let mut plan = join.right.as_ref();
+    let aggregate = loop {
+        let input = match plan {
+            LogicalPlan::Projection(Projection { input, .. })
+            | LogicalPlan::Filter(Filter { input, .. })
+            | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => input,
+            LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty() => {
+                break aggregate;
+            }
+            _ => return Ok(None),
+        };
+        let mut evaluable = true;
+        plan.apply_expressions(|expr| {
+            evaluable &= !expr.is_volatile() && !expr.contains_outer();
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !evaluable {
+            return Ok(None);
+        }
+        above.push(plan);
+        plan = input;
+    };
+
+    // Group the aggregate by the bindings, which substitution gives its input.
+    let input =
+        match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&aggregate.input)))? {
+            Removal::Removed(input) => input,
+            Removal::Declined(_) => return Ok(None),
+        };
+    if reads_cte(&input, domain.cte)? {
+        return Ok(None);
+    }
+    let mut empty_values = Vec::with_capacity(aggregate.aggr_expr.len());
+    for (expr, (_, field)) in aggregate.aggr_expr.iter().zip(aggregate.schema.iter()) {
+        let Some(value) = value_on_empty_input(expr, field.data_type())? else {
+            return Ok(None);
+        };
+        empty_values.push(value);
+    }
+    let aggr_expr = aggregate
+        .aggr_expr
+        .iter()
+        .cloned()
+        .map(|expr| domain.replace_outer_references(expr))
+        .collect::<Result<Vec<_>>>()?;
+    let group_expr = domain
+        .bindings
+        .iter()
+        .map(|(_, name)| Expr::Column(Column::new_unqualified(name)))
+        .collect::<Vec<_>>();
+    let grouped = LogicalPlan::Aggregate(Aggregate::try_new(
+        Arc::new(input),
+        group_expr,
+        aggr_expr,
+    )?);
+    let marker = names.next("present");
+    let grouped = LogicalPlanBuilder::from(grouped.clone())
+        .project(
+            grouped
+                .schema()
+                .columns()
+                .into_iter()
+                .map(Expr::Column)
+                .chain([lit(true).alias(&marker)]),
+        )?
+        .build()?;
+    let right = AliasedRight::new(grouped, &join.right_alias)?;
+
+    // The aggregate's columns in the joined row, then the columns of each
+    // operator above it, in terms of the columns of the join.
+    let has_no_group =
+        Expr::Column(right.column(&Column::new_unqualified(&marker))?).is_null();
+    let unaliased = Arc::clone(&right.unaliased);
+    let mut outputs = empty_values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let position = domain.bindings.len() + index;
+            let column = Expr::Column(
+                right.column(&Column::from(unaliased.qualified_field(position)))?,
+            );
+            Ok(if value.is_null() {
+                column
+            } else {
+                when(has_no_group.clone(), lit(value)).otherwise(column)?
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut schema = Arc::clone(&aggregate.schema);
+    let mut conditions = vec![];
+    for node in above.into_iter().rev() {
+        let inline = |expr: Expr| -> Result<Expr> {
+            expr.unalias_nested()
+                .data
+                .transform_up(|expr| match expr {
+                    Expr::Column(column) => Ok(Transformed::yes(
+                        outputs[schema.index_of_column(&column)?].clone(),
+                    )),
+                    other => Ok(Transformed::no(other)),
+                })
+                .data()
+        };
+        match node {
+            LogicalPlan::Projection(projection) => {
+                outputs = projection
+                    .expr
+                    .iter()
+                    .cloned()
+                    .map(inline)
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            LogicalPlan::Filter(filter) => {
+                conditions.push(inline(filter.predicate.clone())?)
+            }
+            _ => {}
+        }
+        schema = Arc::clone(node.schema());
+    }
+
+    // Join each row of the left input with the group of its bindings.
+    let mut condition = domain
+        .bindings
+        .iter()
+        .map(|(column, name)| {
+            Ok(Expr::Column(column.clone())
+                .eq(Expr::Column(right.column(&Column::new_unqualified(name))?)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Without D, nothing else restricts the right input to the rows for which
+    // the guard is true.
+    if let Some(guard) = &join.guard {
+        condition.insert(0, guard.clone());
+    }
+    let joined = LogicalPlanBuilder::from(Arc::unwrap_or_clone(Arc::clone(&join.left)))
+        .join_detailed(
+            right.plan.clone(),
+            JoinType::Left,
+            (Vec::<Column>::new(), Vec::<Column>::new()),
+            // A dependent join without bindings or guard matches every row.
+            Some(conjunction(condition).unwrap_or_else(|| lit(true))),
+            NullEquality::NullEqualsNothing,
+        )?
+        .build()?;
+
+    // Whether the right input returns its row, and its columns.
+    let filter = conjunction(conditions);
+    let returns_row = match &filter {
+        Some(filter) => filter.clone().is_true(),
+        None => lit(true),
+    };
+    let right_columns = |filtered: bool| {
+        outputs
+            .iter()
+            .cloned()
+            .zip(join.right.schema().iter())
+            .map(|(expr, (qualifier, field))| {
+                let expr = match &filter {
+                    Some(filter) if filtered => {
+                        when(filter.clone().is_true(), expr).end()?
+                    }
+                    _ => expr,
+                };
+                Ok(expr.alias_qualified(qualifier.cloned(), field.name()))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let left_columns = join.left.schema().columns().into_iter().map(Expr::Column);
+    let builder = LogicalPlanBuilder::from(joined);
+    let plan = match &join.kind {
+        DependentJoinKind::Semi => builder.filter(returns_row)?.project(left_columns)?,
+        DependentJoinKind::Anti => builder
+            .filter(returns_row.is_false())?
+            .project(left_columns)?,
+        DependentJoinKind::Mark { column, .. } => {
+            builder.project(left_columns.chain([returns_row.alias(column)]))?
+        }
+        DependentJoinKind::Inner => builder
+            .filter(returns_row)?
+            .project(left_columns.chain(right_columns(false)?))?,
+        DependentJoinKind::Left | DependentJoinKind::Single => {
+            builder.project(left_columns.chain(right_columns(true)?))?
+        }
+    };
+    Ok(Some(plan.build()?))
 }
 
 /// Returns true if `plan` scans the materialized CTE that `cte` builds.

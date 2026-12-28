@@ -271,15 +271,27 @@ SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND EXISTS 
 1 10
 1 11
 
-# DecorrelateDependentJoins pushes a dependent join through an aggregate by
-# grouping by the columns of the binding domain as well. Without `GROUP BY`, a
-# binding without input rows still gets the aggregate's row, with the value on
-# empty input. Expected rows from DuckDB.
+# Without `GROUP BY`, an aggregate returns a row also for a binding without
+# input rows, with the value on empty input. Substitution gives the rows of
+# `t2` the binding `t2.a`, so the rule groups by it and joins with a left join,
+# as `PullUpCorrelatedExpr` does, which gives a binding without a group the
+# value on empty input. The rule evaluates the `HAVING` on the joined row.
+# Expected rows from DuckDB.
 query II rowsort
 SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) = 0);
 ----
 2 20
 3 30
+NULL 40
+
+# An inequality gives no column to substitute, so the rule pushes the dependent
+# join through the aggregate instead, by grouping by the columns of the binding domain as
+# well. A left join of D with the groups gives a binding without input rows
+# the value on empty input.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a > t1.a HAVING count(*) = 0);
+----
+4 NULL
 NULL 40
 
 query II rowsort
@@ -533,6 +545,160 @@ DROP TABLE go;
 
 statement ok
 DROP TABLE gi;
+
+# An aggregate without `GROUP BY` returns a row also for a binding without
+# input rows. When substitution removes D from the aggregate's input, the rule
+# groups by the bindings and joins with a left join, as `PullUpCorrelatedExpr`
+# does, and gives a binding without a group the values on empty input.
+# Expected rows from DuckDB.
+statement ok
+CREATE TABLE co(id INT, k INT) AS VALUES (1, 1), (2, 2), (3, 3), (4, NULL);
+
+statement ok
+CREATE TABLE ci(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 30), (NULL, 40);
+
+query II
+SELECT id, (SELECT count(*) + 2 FROM ci WHERE ci.k = co.k) FROM co ORDER BY id;
+----
+1 4
+2 3
+3 2
+4 2
+
+# The outer projection returns the count under the name `k` of the column that
+# the equality substitutes.
+query II
+SELECT id, (SELECT CAST(count(*) AS INT) AS k FROM (SELECT ci.v / 10 AS k FROM ci) WHERE k = co.k) FROM co ORDER BY id;
+----
+1 1
+2 1
+3 1
+4 0
+
+# The operators above the aggregate are evaluated on the joined row, where a
+# binding without input rows has the values on empty input. A `HAVING` that is
+# false for them gives such a binding no row, as a group that it removes.
+query II
+SELECT id, (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) > 1) FROM co ORDER BY id;
+----
+1 2
+2 NULL
+3 NULL
+4 NULL
+
+# A `HAVING` that is true for them gives such a binding a row, and a group that
+# it removes gets NULL.
+query II
+SELECT id, (SELECT count(*) + 2 FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co ORDER BY id;
+----
+1 NULL
+2 3
+3 2
+4 2
+
+query TT
+EXPLAIN SELECT id, (SELECT count(*) + 2 FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co;
+----
+logical_plan
+01)Projection: co.id, CASE WHEN __common_expr_1 < Int64(2) IS TRUE THEN __common_expr_1 + Int64(2) END AS count(*) + Int64(2)
+02)--Projection: CASE WHEN __dj_right_1.__dj_present_5 IS NULL THEN Int64(0) ELSE __dj_right_1.count(Int64(1)) END AS __common_expr_1, co.id
+03)----Left Join: co.k = __dj_right_1.__dj_binding_3
+04)------TableScan: co projection=[id, k]
+05)------SubqueryAlias: __dj_right_1
+06)--------Projection: __dj_binding_3, count(Int64(1)), Boolean(true) AS __dj_present_5
+07)----------Aggregate: groupBy=[[__dj_binding_3]], aggr=[[count(Int64(1))]]
+08)------------Projection: ci.k AS __dj_binding_3
+09)--------------Filter: ci.k IS NOT NULL
+10)----------------TableScan: ci projection=[k]
+
+query II
+SELECT id, (SELECT max(v) FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co ORDER BY id;
+----
+1 NULL
+2 30
+3 NULL
+4 NULL
+
+# The `HAVING` and the outer filter become one condition.
+query II
+SELECT id, (SELECT c FROM (SELECT count(*) AS c FROM ci WHERE ci.k = co.k HAVING count(*) < 2) WHERE c > 0) FROM co ORDER BY id;
+----
+1 NULL
+2 1
+3 NULL
+4 NULL
+
+# A volatile `HAVING` would be evaluated in more than one place, so the
+# subquery gets D.
+query II
+SELECT id, (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) < random() * 0 + 1) FROM co ORDER BY id;
+----
+1 NULL
+2 NULL
+3 0
+4 0
+
+query II
+SELECT id, (SELECT count(*) FROM ci WHERE ci.k = co.k AND ci.v = co.id * 10) FROM co ORDER BY id;
+----
+1 1
+2 0
+3 0
+4 0
+
+# The guard restricts the join, and the `CASE` reads the subquery's value only
+# where the guard is true.
+query II
+SELECT id, CASE WHEN co.id > 1 THEN (SELECT count(*) FROM ci WHERE ci.k = co.k) END FROM co ORDER BY id;
+----
+1 NULL
+2 1
+3 0
+4 0
+
+# A lateral join returns the row of a binding without input rows. One whose
+# `HAVING` removes a group returns no row for it.
+query II
+SELECT co.id, s.c FROM co, LATERAL (SELECT count(*) AS c FROM ci WHERE ci.k = co.k) s ORDER BY co.id;
+----
+1 2
+2 1
+3 0
+4 0
+
+query II
+SELECT co.id, s.c FROM co, LATERAL (SELECT count(*) AS c FROM ci WHERE ci.k = co.k HAVING count(*) < 2) s ORDER BY co.id;
+----
+2 1
+3 0
+4 0
+
+query II
+SELECT co.id, s.c FROM co LEFT JOIN LATERAL (SELECT count(*) AS c FROM ci WHERE ci.k = co.k HAVING count(*) < 2) s ON true ORDER BY co.id;
+----
+1 NULL
+2 1
+3 0
+4 0
+
+query I
+SELECT id FROM co WHERE NOT EXISTS (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) < 2) ORDER BY id;
+----
+1
+
+query IB
+SELECT id, EXISTS (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co ORDER BY id;
+----
+1 false
+2 true
+3 true
+4 true
+
+statement ok
+DROP TABLE co;
+
+statement ok
+DROP TABLE ci;
 
 # A scalar subquery without an aggregate returns at most one row per outer row
 # when its filter fixes every column of a unique key, or when it reads a
@@ -2115,6 +2281,34 @@ logical_plan
 07)--------SubqueryAlias: __dj_right_1
 08)----------TableScan: nl projection=[ok, ext]
 
+# With an aggregate without `GROUP BY` in the outer subquery, substitution
+# through the inner dependent join's left input removes D from the aggregate's
+# input, so the rule joins with the grouped aggregate.
+query I
+SELECT ck FROM nc WHERE bal < (SELECT sum(price) FROM no WHERE no.ck = nc.ck AND price < (SELECT sum(ext) FROM nl WHERE nl.ok = no.ok)) ORDER BY ck;
+----
+1
+
+query TT
+EXPLAIN SELECT ck FROM nc WHERE bal < (SELECT sum(price) FROM no WHERE no.ck = nc.ck AND price < (SELECT sum(ext) FROM nl WHERE nl.ok = no.ok));
+----
+logical_plan
+01)Projection: nc.ck
+02)--LeftSemi Join: nc.ck = __dj_right_3.__dj_binding_5 Filter: CAST(nc.bal AS Int64) < __dj_right_3.sum(no.price)
+03)----TableScan: nc projection=[ck, bal]
+04)----SubqueryAlias: __dj_right_3
+05)------Aggregate: groupBy=[[__dj_binding_5]], aggr=[[sum(CAST(no.price AS Int64))]]
+06)--------Projection: no.price, __dj_binding_5
+07)----------LeftSemi Join: no.ok = __dj_right_1.__dj_binding_7 Filter: CAST(no.price AS Int64) < __dj_right_1.sum(nl.ext)
+08)------------Projection: no.ok, no.price, no.ck AS __dj_binding_5
+09)--------------Filter: no.ck IS NOT NULL
+10)----------------TableScan: no projection=[ok, ck, price]
+11)------------SubqueryAlias: __dj_right_1
+12)--------------Aggregate: groupBy=[[__dj_binding_7]], aggr=[[sum(CAST(nl.ext AS Int64))]]
+13)----------------Projection: nl.ext, nl.ok AS __dj_binding_7
+14)------------------Filter: nl.ok IS NOT NULL
+15)--------------------TableScan: nl projection=[ok, ext]
+
 # The inner subquery reads `nc.bal` of the outer query, so the outer subquery
 # gets D.
 query I
@@ -2425,6 +2619,16 @@ SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 1
 0 false
 1 true
 2 true
+
+# The same for an aggregate without `GROUP BY`: the predicate compares with an
+# expression of `gt.a`, which gives no column to substitute, and D holds only
+# the bindings of the rows that take the branch.
+query II
+SELECT a, CASE WHEN a <> 0 THEN (SELECT count(*) FROM gu WHERE gu.k = 20 / gt.a / 10) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 1
+2 1
 
 # A subquery in a later `WHEN` condition. The guard evaluates `10 / a` only
 # for the rows for which `a = 0` isn't true, as the `CASE` does.
@@ -2858,8 +3062,9 @@ SELECT id, (
 3 NULL
 4 NULL
 
-# Below an aggregate without GROUP BY, which still reads D for a binding
-# without input rows.
+# Below an aggregate without GROUP BY: the rule joins with the aggregate grouped
+# by the substituted column, and gives a binding without input rows the count
+# of no rows, 0.
 query II
 SELECT id, (SELECT count(*) FROM (SELECT v FROM si WHERE si.k = so.k ORDER BY v LIMIT 1)) AS c FROM so ORDER BY id;
 ----
@@ -2902,8 +3107,7 @@ SELECT id, (
 
 # With `PARTITION BY si.k`, the window keeps the rows of each value of `si.k`
 # together, so the equality's column passes the window. Below it, each row of
-# `si` gets `si.k` as its binding instead of joining with D. The aggregate
-# without GROUP BY above still reads D for a binding without input rows.
+# `si` gets `si.k` as its binding, and the subquery needs no D.
 query II
 SELECT id, (
   SELECT max(r) FROM (
@@ -2926,29 +3130,18 @@ EXPLAIN SELECT id, (
 ) AS m FROM so;
 ----
 logical_plan
-01)Projection: so.id, __dj_scalar_2 AS m
-02)--MaterializedCte: name=__dj_domain_4
-03)----Aggregate: groupBy=[[__dj_binding_3]], aggr=[[]]
-04)------Projection: so.k AS __dj_binding_3
-05)--------TableScan: so projection=[k]
-06)----Projection: so.id, __dj_right_1.__dj_scalar_2 AS __dj_scalar_2
-07)------Left Join: so.k = __dj_right_1.__dj_binding_3
-08)--------TableScan: so projection=[id, k]
-09)--------SubqueryAlias: __dj_right_1
-10)----------Projection: CASE WHEN __dj_grouped_6.__dj_present_7 IS NULL THEN UInt64(NULL) ELSE __dj_grouped_6.max(s.r) END AS __dj_scalar_2, __dj_domain_scan_5.__dj_binding_3 AS __dj_binding_3
-11)------------Left Join: __dj_domain_scan_5.__dj_binding_3 = __dj_grouped_6.__dj_binding_3
-12)--------------SubqueryAlias: __dj_domain_scan_5
-13)----------------MaterializedCteScan: name=__dj_domain_4
-14)--------------SubqueryAlias: __dj_grouped_6
-15)----------------Projection: __dj_binding_3, max(s.r) AS max(s.r), Boolean(true) AS __dj_present_7
-16)------------------Aggregate: groupBy=[[__dj_binding_3]], aggr=[[max(s.r)]]
-17)--------------------Projection: s.r, s.__dj_binding_3 AS __dj_binding_3
-18)----------------------SubqueryAlias: s
-19)------------------------Projection: row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS r, __dj_binding_3
-20)--------------------------WindowAggr: windowExpr=[[row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-21)----------------------------Projection: si.k, si.v, si.k AS __dj_binding_3
-22)------------------------------Filter: si.v > si.k AND si.k IS NOT NULL
-23)--------------------------------TableScan: si projection=[k, v]
+01)Projection: so.id, __dj_right_1.max(s.r) AS m
+02)--Left Join: so.k = __dj_right_1.__dj_binding_3
+03)----TableScan: so projection=[id, k]
+04)----SubqueryAlias: __dj_right_1
+05)------Aggregate: groupBy=[[__dj_binding_3]], aggr=[[max(s.r)]]
+06)--------Projection: s.r, s.__dj_binding_3 AS __dj_binding_3
+07)----------SubqueryAlias: s
+08)------------Projection: row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS r, __dj_binding_3
+09)--------------WindowAggr: windowExpr=[[row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+10)----------------Projection: si.k, si.v, si.k AS __dj_binding_3
+11)------------------Filter: si.v > si.k AND si.k IS NOT NULL
+12)--------------------TableScan: si projection=[k, v]
 
 statement ok
 DROP TABLE so;

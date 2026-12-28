@@ -1335,7 +1335,7 @@ impl<'a> Domain<'a> {
 
     /// Replaces each outer reference to a binding in `expr` with the column of
     /// $D$ for that binding.
-    fn replace_outer_references(&self, expr: Expr) -> Result<Expr> {
+    pub(super) fn replace_outer_references(&self, expr: Expr) -> Result<Expr> {
         expr.transform_up(|expr| match &expr {
             Expr::OuterReferenceColumn(_, column) => match self.name_of(column) {
                 Some(name) => Ok(Transformed::yes(Expr::Column(
@@ -1429,7 +1429,7 @@ struct OutputColumn {
 
 /// Returns the value of the aggregate expression `expr` on empty input, or
 /// `None` if `expr` is not an aggregate function.
-fn value_on_empty_input(
+pub(super) fn value_on_empty_input(
     expr: &Expr,
     data_type: &DataType,
 ) -> Result<Option<datafusion_common::ScalarValue>> {
