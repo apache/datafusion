@@ -9,7 +9,7 @@
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::TrackingAllocator;
+use datafusion_common::memory_tracking::TrackAlloc;
 
 use crate::aggregates::aggregate_hash_table::SingleMarker;
 use crate::aggregates::{AggregateExec, AggregateMode, group_values::AccumulatorPhase};
@@ -32,7 +32,7 @@ impl ClusteredAggregateTable<SingleMarker> {
         partition: usize,
         output_schema: SchemaRef,
         state_schema: SchemaRef,
-        allocator: Option<TrackingAllocator>,
+        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         debug_assert!(matches!(
             agg.mode,

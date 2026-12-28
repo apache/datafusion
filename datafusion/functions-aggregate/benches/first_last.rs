@@ -13,7 +13,7 @@ use arrow::util::bench_util::{
     create_boolean_array, create_primitive_array, create_string_array_with_len,
 };
 use datafusion_common::instant::Instant;
-use datafusion_common::memory_tracking::{MemoryAccount, TrackingAllocator};
+use datafusion_common::memory_tracking::{MemoryAccount, TrackAlloc};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 fn prepare_typed_groups_accumulator(
     is_first: bool,
     value_type: DataType,
-    allocator: TrackingAllocator,
+    allocator: TrackAlloc,
 ) -> Box<dyn GroupsAccumulator> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("value", value_type.clone(), true),
@@ -102,7 +102,7 @@ fn prepare_typed_groups_accumulator(
 fn build_fallback_adapter(
     is_first: bool,
     value_type: DataType,
-    allocator: TrackingAllocator,
+    allocator: TrackAlloc,
 ) -> Box<dyn GroupsAccumulator> {
     Box::new(GroupsAccumulatorAdapter::new(
         move || {

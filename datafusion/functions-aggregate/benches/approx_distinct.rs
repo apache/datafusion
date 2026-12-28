@@ -14,7 +14,7 @@ use arrow::datatypes::{
     DataType, Field, IntervalDayTime, IntervalMonthDayNano, IntervalUnit, Schema, i256,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
-use datafusion_common::memory_tracking::{MemoryAccount, TrackingAllocator};
+use datafusion_common::memory_tracking::{MemoryAccount, TrackAlloc};
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator,
@@ -414,7 +414,7 @@ fn approx_distinct_benchmark(c: &mut Criterion) {
 /// the per-group `Accumulator` in a `GroupsAccumulatorAdapter`.
 fn prepare_groups_accumulator(
     data_type: DataType,
-    allocator: TrackingAllocator,
+    allocator: TrackAlloc,
 ) -> Box<dyn GroupsAccumulator> {
     let schema = Arc::new(Schema::new(vec![Field::new("f", data_type, true)]));
     let expr = col("f", &schema).unwrap();

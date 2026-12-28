@@ -33,7 +33,7 @@ fn slots() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-fn account(id: TrackingAllocator) -> Option<Arc<Account>> {
+fn account(id: TrackAlloc) -> Option<Arc<Account>> {
     let registry = slots().lock().unwrap_or_else(|error| error.into_inner());
     match registry.slots.get(id.0) {
         Some(Slot::Live(account)) => account.upgrade(),
@@ -131,8 +131,8 @@ impl MemoryAccount {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    pub fn allocator(&self) -> TrackingAllocator {
-        TrackingAllocator(self.account.id)
+    pub fn allocator(&self) -> TrackAlloc {
+        TrackAlloc(self.account.id)
     }
 
     fn publish(&self) {
@@ -186,7 +186,7 @@ impl MemoryAccount {
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub struct TrackingAllocator(usize);
+pub struct TrackAlloc(usize);
 
 /// Vector whose allocation capacity is charged to a [`MemoryAccount`].
 ///
@@ -196,13 +196,13 @@ pub struct TrackingAllocator(usize);
 ///
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-pub type TrackedVec<T> = AllocVec<T, TrackingAllocator>;
+pub type TrackVec<T> = AllocVec<T, TrackAlloc>;
 
 thread_local! {
     static LOCAL: UnsafeCell<Vec<isize>> = const { UnsafeCell::new(Vec::new()) };
 }
 
-impl TrackingAllocator {
+impl TrackAlloc {
     #[inline(always)]
     fn charge(self, bytes: usize) {
         self.record(bytes as isize);
@@ -267,7 +267,7 @@ impl TrackingAllocator {
 // SAFETY: every request is forwarded to `Global`, so a block is only reported
 // as allocated when `Global` allocated it, and the pointer and layout passed
 // back to each method are the ones `Global` produced.
-unsafe impl Allocator for TrackingAllocator {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate(layout)?;
         self.charge(layout.size());
@@ -306,7 +306,7 @@ unsafe impl Allocator for TrackingAllocator {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryAccount, TrackedVec};
+    use super::{MemoryAccount, TrackVec};
 
     #[test]
     fn dropping_account_publishes_allocation_before_live_writer_exits() {
@@ -315,8 +315,7 @@ mod tests {
         let (values_tx, values_rx) = std::sync::mpsc::channel();
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let values =
-                TrackedVec::<u8>::with_capacity_in(64, writer_account.allocator());
+            let values = TrackVec::<u8>::with_capacity_in(64, writer_account.allocator());
             drop(writer_account);
             values_tx.send(values).unwrap();
             let _ = exit_rx.recv();

@@ -13,7 +13,7 @@ use arrow::compute::prep_null_mask_filter;
 use arrow::datatypes::SchemaRef;
 use arrow::downcast_dictionary_array;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::TrackingAllocator;
+use datafusion_common::memory_tracking::TrackAlloc;
 use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -56,7 +56,7 @@ pub(in crate::aggregates) struct FinalMarker;
 pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
-    allocator: Option<TrackingAllocator>,
+    allocator: Option<TrackAlloc>,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator_with_metrics(metrics)
@@ -150,7 +150,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         state_schema: SchemaRef,
         batch_size: usize,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
-        allocator: Option<TrackingAllocator>,
+        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         if batch_size == 0 {
             return internal_err!("AggregateHashTable requires config batch_size >= 1");
@@ -560,7 +560,7 @@ pub(super) struct HashAggregateAccumulator {
     /// Optional internal metrics owned by this aggregate expression.
     submetrics: Arc<dyn AggregateMetrics>,
 
-    allocator: Option<TrackingAllocator>,
+    allocator: Option<TrackAlloc>,
 }
 
 pub(super) type AggregateAccumulator = HashAggregateAccumulator;
@@ -774,7 +774,7 @@ impl HashAggregateAccumulator {
         filter: Option<Arc<dyn PhysicalExpr>>,
         accumulator: Box<dyn GroupsAccumulator>,
         submetrics: Arc<dyn AggregateMetrics>,
-        allocator: Option<TrackingAllocator>,
+        allocator: Option<TrackAlloc>,
     ) -> Self {
         let filter = filter.map(|predicate| AggregateFilter::new(predicate, &arguments));
         Self {
@@ -1053,7 +1053,7 @@ mod tests {
     fn distinct_adapter(
         aggregate_expr: Arc<AggregateFunctionExpr>,
         metrics: Arc<dyn AggregateMetrics>,
-        allocator: TrackingAllocator,
+        allocator: TrackAlloc,
     ) -> GroupsAccumulatorAdapter {
         let mut adapter = GroupsAccumulatorAdapter::new(
             move || aggregate_expr.create_accumulator(),

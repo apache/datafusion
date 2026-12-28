@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::TrackingAllocator;
+use datafusion_common::memory_tracking::TrackAlloc;
 
 use crate::aggregates::aggregate_hash_table::FinalMarker;
 use crate::aggregates::order::GroupClusteringMode;
@@ -36,7 +36,7 @@ impl ClusteredAggregateTable<FinalMarker> {
         output_schema: SchemaRef,
         group_clustering_mode: &GroupClusteringMode,
         metrics: ClusteredAggregateTableMetrics,
-        allocator: Option<TrackingAllocator>,
+        allocator: Option<TrackAlloc>,
     ) -> Result<Self> {
         Self::new_for_mode(
             agg,
