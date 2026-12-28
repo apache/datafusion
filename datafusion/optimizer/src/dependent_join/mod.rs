@@ -26,6 +26,7 @@ use datafusion_expr::{Expr, LogicalPlan, MaterializedCtePlan};
 use log::debug;
 
 use crate::optimizer::ApplyOrder;
+use crate::push_down_filter::lr_is_preserved;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use from_subqueries::{ScalarSubqueries, create_dependent_joins};
@@ -209,6 +210,44 @@ pub(super) fn collect_outer_references(
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(())
+}
+
+/// Returns, for each input of `plan` in the order of [`LogicalPlan::inputs`],
+/// whether a filter on columns of that input gives the same rows above `plan`
+/// as below it. That holds for an input whose rows `plan` handles each on its
+/// own, returning the row, rows made from it alone, or nothing:
+/// - filters, projections and aliases;
+/// - unnests, for a filter that reads no column the unnest replaces with its
+///   elements;
+/// - the inputs of a join that the join preserves (see [`lr_is_preserved`]),
+///   which it returns with their columns unchanged or not at all;
+/// - the left input of an ASOF join, which it matches with at most one row of
+///   its right input;
+/// - the left input of a dependent join, which it matches with the rows its
+///   right input returns for that row alone;
+/// - the continuation of a materialized CTE, whose rows the CTE returns.
+///
+/// The pull-up relies on this: it moves a filter up through such inputs.
+///
+/// Every other operator, such as an aggregate, a window or a limit, sees all
+/// the rows of its input at once.
+pub(super) fn filter_passes_into(plan: &LogicalPlan) -> Vec<bool> {
+    match plan {
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Projection(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Unnest(_) => vec![true],
+        LogicalPlan::Join(join) if !join.null_aware => {
+            let (left, right) = lr_is_preserved(join.join_type);
+            vec![left, right]
+        }
+        LogicalPlan::AsOfJoin(_) => vec![true, false],
+        LogicalPlan::Extension(_) if DependentJoin::from_plan(plan).is_some() => {
+            vec![true, false]
+        }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_)) => vec![false, true],
+        _ => vec![false; plan.inputs().len()],
+    }
 }
 
 /// The result of trying to remove one dependent join.

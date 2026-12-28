@@ -17,8 +17,7 @@ use datafusion_expr::{
     Projection, SubqueryAlias, Unnest, binary_expr,
 };
 
-use crate::push_down_filter::lr_is_preserved;
-
+use super::filter_passes_into;
 use super::node::DependentJoin;
 
 /// The right input of a dependent join without the predicates that read
@@ -35,25 +34,14 @@ pub(super) struct PulledUp {
 /// Removes the conjuncts that read a binding from the filters of `plan` and
 /// from the conditions of its inner joins.
 ///
-/// Each removed conjunct reaches the top of `plan` only through operators
-/// above which it gives the same rows:
-/// - filters, projections and aliases, which evaluate each row on its own;
-/// - unnests, which turn each row into rows of its own, for a conjunct that
-///   reads no column the unnest replaces with its elements;
-/// - the inputs of a join that the join preserves, which it returns with their
-///   columns unchanged or not at all, and the condition of an inner join;
-/// - the left input of an ASOF join, which keeps each row of its left input
-///   once and matches it on its own;
-/// - the left input of a nested dependent join whose right input, condition
-///   and guard read no binding, which matches each row of its left input on
-///   its own and returns it with its columns unchanged or not at all;
-/// - the continuation of a materialized CTE, whose rows the CTE returns.
-///
-/// So a join with the removed conjuncts as condition matches the same rows as
-/// the dependent join.
+/// Each removed conjunct reaches the top of `plan` only through the inputs
+/// that a filter can move out of ([`filter_passes_into`]), and through the
+/// condition of an inner join, so it gives the same rows at the top. So a join
+/// with the removed conjuncts as condition matches the same rows as the
+/// dependent join.
 ///
 /// Returns `None` if a binding is read anywhere else: by any other expression
-/// of these operators, or by or below any other operator. Bindings read in
+/// of these operators, or by or below any other input. Bindings read in
 /// subqueries of `plan` are not considered: the caller declines a dependent
 /// join whose right input has such a subquery.
 pub(super) fn pull_up(
@@ -65,6 +53,13 @@ pub(super) fn pull_up(
             plan,
             predicates: vec![],
         }));
+    }
+
+    let inputs = plan.inputs().into_iter().zip(filter_passes_into(&plan));
+    for (input, passes) in inputs {
+        if !passes && reads_binding(input, bindings)? {
+            return Ok(None);
+        }
     }
 
     match plan {
@@ -262,15 +257,11 @@ fn pull_up_through_unnest(
 }
 
 /// Pulls the predicates up out of the continuation of a materialized CTE, whose
-/// output is the output of the CTE. The body is computed once for all its
-/// scans, so it must not read a binding.
+/// output is the output of the CTE.
 fn pull_up_from_materialized_cte(
     cte: MaterializedCte,
     bindings: &[Column],
 ) -> Result<Option<PulledUp>> {
-    if reads_binding(cte.body(), bindings)? {
-        return Ok(None);
-    }
     let continuation = LogicalPlan::clone(cte.continuation());
     let Some(PulledUp {
         plan: continuation,
@@ -288,12 +279,7 @@ fn pull_up_from_materialized_cte(
     }))
 }
 
-/// Pulls the predicates up out of the inputs of a join that the join
-/// preserves (see `lr_is_preserved`): both inputs of an inner join, and for
-/// example the left input of a left join. A predicate on such an input reads
-/// only its columns, which the join returns unchanged, so it gives the same
-/// rows above the join. A binding read by an input that the join doesn't
-/// preserve stops the pull-up.
+/// Pulls the predicates up out of the inputs of a join.
 ///
 /// Removes the conjuncts that read a binding from the condition of an inner
 /// join. An equality of the join's keys becomes `=`, or `IS NOT DISTINCT FROM`
@@ -301,12 +287,6 @@ fn pull_up_from_materialized_cte(
 /// conjunct decides which rows match and which are filled with NULL, so a
 /// binding read there stops the pull-up.
 fn pull_up_through_join(join: Join, bindings: &[Column]) -> Result<Option<PulledUp>> {
-    let (left_preserved, right_preserved) = lr_is_preserved(join.join_type);
-    if (!left_preserved && reads_binding(&join.left, bindings)?)
-        || (!right_preserved && reads_binding(&join.right, bindings)?)
-    {
-        return Ok(None);
-    }
     if join.join_type != JoinType::Inner {
         let condition = join
             .on
@@ -383,18 +363,12 @@ fn pull_up_through_join(join: Join, bindings: &[Column]) -> Result<Option<Pulled
 }
 
 /// Pulls the predicates up out of the left input of a nested dependent join,
-/// which the rule removes later, in its walk from the top down. The nested
-/// join evaluates its right input for each row of its left input on its own,
-/// and returns that row with its columns unchanged or not at all, so a
-/// predicate on the left input gives the same rows above it. A binding read
-/// by its right input, its condition or its guard stops the pull-up.
+/// which the rule removes later, in its walk from the top down. A binding read
+/// by its condition or its guard stops the pull-up.
 fn pull_up_through_dependent_join(
     join: &DependentJoin,
     bindings: &[Column],
 ) -> Result<Option<PulledUp>> {
-    if reads_binding(&join.right, bindings)? {
-        return Ok(None);
-    }
     for expr in join.condition.iter().chain(&join.guard) {
         if contains_binding(expr, bindings)? {
             return Ok(None);
@@ -422,18 +396,12 @@ fn pull_up_through_dependent_join(
     }))
 }
 
-/// Pulls the predicates up out of the left input of an ASOF join, which keeps
-/// each row of its left input once and matches it with at most one row of
-/// its right input, on its own. The predicates read only columns of the left
-/// input, so they give the same rows above the join. A binding read by the
-/// right input or by the condition stops the pull-up.
+/// Pulls the predicates up out of the left input of an ASOF join. A binding
+/// read by the condition stops the pull-up.
 fn pull_up_through_asof_join(
     join: AsOfJoin,
     bindings: &[Column],
 ) -> Result<Option<PulledUp>> {
-    if reads_binding(&join.right, bindings)? {
-        return Ok(None);
-    }
     let condition = join
         .on
         .iter()
