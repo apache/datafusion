@@ -409,6 +409,72 @@ SELECT go.b, (SELECT sum(gi.b) FROM gi WHERE gi.a = go.b - 1 GROUP BY gi.a) AS v
 4 NULL
 NULL NULL
 
+# A predicate that reads only columns the aggregate groups by keeps or drops
+# whole groups, so it moves above the aggregate, also when it is an
+# inequality, and the subquery needs no D.
+query I
+SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.a >= go.a GROUP BY gi.a HAVING count(*) > 1) ORDER BY go.a;
+----
+1
+
+query TT
+EXPLAIN SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.a >= go.a GROUP BY gi.a HAVING count(*) > 1);
+----
+logical_plan
+01)LeftSemi Join:  Filter: __dj_right_1.a >= go.a
+02)--TableScan: go projection=[a]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: gi.a
+05)------Filter: count(Int64(1)) > Int64(1)
+06)--------Aggregate: groupBy=[[gi.a]], aggr=[[count(Int64(1))]]
+07)----------TableScan: gi projection=[a]
+
+# An inequality on a column the aggregate doesn't group by stops the pull-up,
+# so the subquery gets D.
+query I
+SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.b > go.b * 10 GROUP BY gi.a HAVING count(*) > 1) ORDER BY go.a;
+----
+
+# `GROUP BY` puts `-0.0` and `0.0` in one group, but `1 / fi.k > fo.x` tells
+# them apart, so a predicate on a float column doesn't move above the
+# aggregate. Only the row with `0.0` passes the filter, which leaves a group of
+# one row. DuckDB stores `-0.0` as `0.0`, so the expected rows are derived by
+# hand.
+statement ok
+CREATE TABLE fo(id INT, x DOUBLE) AS VALUES (1, 0.0);
+
+statement ok
+CREATE TABLE fi(k DOUBLE) AS VALUES (-0.0), (0.0);
+
+query I
+SELECT fo.id FROM fo WHERE EXISTS (SELECT 1 FROM fi WHERE 1 / fi.k > fo.x GROUP BY fi.k HAVING count(*) = 2);
+----
+
+statement ok
+DROP TABLE fo;
+
+statement ok
+DROP TABLE fi;
+
+# An aggregate without `GROUP BY` returns a row also when `go.a > 1` drops
+# every row of its input, so that predicate doesn't move above it.
+query II
+SELECT go.a, (SELECT count(*) FROM gi WHERE go.a > 1) AS c FROM go ORDER BY go.a;
+----
+1 0
+2 4
+3 4
+NULL 0
+
+# The same holds for the empty grouping set.
+query II
+SELECT go.a, (SELECT count(*) FROM (SELECT gi.a FROM gi WHERE go.a > 1 GROUP BY GROUPING SETS ((gi.a), ())) s) AS c FROM go ORDER BY go.a;
+----
+1 1
+2 4
+3 4
+NULL 1
+
 # Grouped by a column that the correlation compares with `<`, the subquery can
 # return several rows per outer row, so the rule declines it. DuckDB: "More
 # than one row returned by a subquery used as an expression".
@@ -1231,6 +1297,29 @@ SELECT o.id, (SELECT sum(c) FROM (SELECT count(*) OVER () AS c FROM li i WHERE i
 2 1
 3 NULL
 4 NULL
+
+# A predicate that reads only a column the window partitions by keeps or drops
+# whole partitions, so it moves above the window, also when it is an
+# inequality, and the subquery needs no D.
+query III
+SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (PARTITION BY i.k ORDER BY i.id) AS rn FROM li i WHERE i.k > o.k) AS s ORDER BY o.id, s.id;
+----
+1 4 1
+
+query TT
+EXPLAIN SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (PARTITION BY i.k ORDER BY i.id) AS rn FROM li i WHERE i.k > o.k) AS s;
+----
+logical_plan
+01)Projection: o.id, __dj_right_1.id AS id, __dj_right_1.rn AS rn
+02)--Inner Join:  Filter: __dj_right_1.k > o.k
+03)----SubqueryAlias: o
+04)------TableScan: lo projection=[id, k]
+05)----SubqueryAlias: __dj_right_1
+06)------SubqueryAlias: s
+07)--------Projection: i.id, row_number() PARTITION BY [i.k] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, i.k
+08)----------WindowAggr: windowExpr=[[row_number() PARTITION BY [i.k] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+09)------------SubqueryAlias: i
+10)--------------TableScan: li projection=[id, k]
 
 statement ok
 DROP TABLE lo;

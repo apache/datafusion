@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::DependentJoinDecorrelation;
+use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, internal_err};
 use datafusion_expr::{Expr, LogicalPlan, MaterializedCtePlan};
@@ -219,6 +220,8 @@ pub(super) fn collect_outer_references(
 /// - filters, projections and aliases;
 /// - unnests, for a filter that reads no column the unnest replaces with its
 ///   elements;
+/// - windows and aggregates with [`key_columns`], for a filter that reads only
+///   those, which keeps or drops whole partitions or groups;
 /// - the inputs of a join that the join preserves (see [`lr_is_preserved`]),
 ///   which it returns with their columns unchanged or not at all;
 /// - the left input of an ASOF join, which it matches with at most one row of
@@ -229,14 +232,16 @@ pub(super) fn collect_outer_references(
 ///
 /// The pull-up relies on this: it moves a filter up through such inputs.
 ///
-/// Every other operator, such as an aggregate, a window or a limit, sees all
-/// the rows of its input at once.
+/// Every other operator, such as a limit, sees all the rows of its input at
+/// once.
 pub(super) fn filter_passes_into(plan: &LogicalPlan) -> Vec<bool> {
     match plan {
         LogicalPlan::Filter(_)
         | LogicalPlan::Projection(_)
         | LogicalPlan::SubqueryAlias(_)
-        | LogicalPlan::Unnest(_) => vec![true],
+        | LogicalPlan::Unnest(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Aggregate(_) => vec![true],
         LogicalPlan::Join(join) if !join.null_aware => {
             let (left, right) = lr_is_preserved(join.join_type);
             vec![left, right]
@@ -247,6 +252,64 @@ pub(super) fn filter_passes_into(plan: &LogicalPlan) -> Vec<bool> {
         }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_)) => vec![false, true],
         _ => vec![false; plan.inputs().len()],
+    }
+}
+
+/// Returns the columns of the input of a window or an aggregate that have one
+/// value in each partition or group: the columns that every window function
+/// partitions by, or the columns that the aggregate groups by. Returns none
+/// for an aggregate with grouping sets, whose groups don't all have the
+/// columns, and for any other operator.
+///
+/// Leaves out float columns: `GROUP BY` puts `-0.0` and `0.0` in one group,
+/// and a filter such as `1 / c > 0` tells them apart.
+pub(super) fn key_columns(plan: &LogicalPlan) -> Vec<Column> {
+    let keys: Vec<&Expr> = match plan {
+        LogicalPlan::Window(window) => {
+            let Some(partition_bys) = window
+                .window_expr
+                .iter()
+                .map(partition_by)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return vec![];
+            };
+            let Some((first, rest)) = partition_bys.split_first() else {
+                return vec![];
+            };
+            first
+                .iter()
+                .filter(|key| rest.iter().all(|other| other.contains(key)))
+                .collect()
+        }
+        LogicalPlan::Aggregate(aggregate)
+            if !aggregate
+                .group_expr
+                .iter()
+                .any(|expr| matches!(expr, Expr::GroupingSet(_))) =>
+        {
+            aggregate.group_expr.iter().collect()
+        }
+        _ => return vec![],
+    };
+    let input_schema = plan.inputs()[0].schema();
+    keys.into_iter()
+        .filter_map(|key| match key {
+            Expr::Column(column) => input_schema
+                .qualified_field_from_column(column)
+                .is_ok_and(|(_, field)| !has_float_leaf(field.data_type()))
+                .then(|| column.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns the `PARTITION BY` of `expr`, a window function under any aliases.
+fn partition_by(expr: &Expr) -> Option<&[Expr]> {
+    match expr {
+        Expr::Alias(alias) => partition_by(&alias.expr),
+        Expr::WindowFunction(function) => Some(&function.params.partition_by),
+        _ => None,
     }
 }
 

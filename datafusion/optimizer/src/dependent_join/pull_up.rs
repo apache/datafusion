@@ -17,8 +17,8 @@ use datafusion_expr::{
     Projection, SubqueryAlias, Unnest, binary_expr,
 };
 
-use super::filter_passes_into;
 use super::node::DependentJoin;
+use super::{filter_passes_into, key_columns};
 
 /// The right input of a dependent join without the predicates that read
 /// bindings.
@@ -71,6 +71,9 @@ pub(super) fn pull_up(
             pull_up_through_subquery_alias(alias, bindings)
         }
         LogicalPlan::Unnest(unnest) => pull_up_through_unnest(unnest, bindings),
+        LogicalPlan::Window(_) | LogicalPlan::Aggregate(_) => {
+            pull_up_through_partitions(&plan, bindings)
+        }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
             pull_up_from_materialized_cte(cte, bindings)
         }
@@ -254,6 +257,49 @@ fn pull_up_through_unnest(
         plan: LogicalPlan::Unnest(unnest),
         predicates,
     }))
+}
+
+/// Pulls the predicates up through a window or an aggregate that reads no
+/// binding itself, if each predicate reads only its [`key_columns`]. Such a
+/// predicate keeps or drops whole partitions or groups, and the window or
+/// aggregate returns those columns unchanged. A volatile predicate stops the
+/// pull-up: above the aggregate it would be evaluated once for each group
+/// instead of once for each row.
+///
+/// Without key columns, the pull-up stops as well. An aggregate without
+/// `GROUP BY` or with an empty grouping set returns a row also when a
+/// predicate that reads only bindings drops every row of its input.
+fn pull_up_through_partitions(
+    plan: &LogicalPlan,
+    bindings: &[Column],
+) -> Result<Option<PulledUp>> {
+    if node_reads_binding(plan, bindings)? {
+        return Ok(None);
+    }
+    let keys = key_columns(plan);
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let expressions = plan.expressions();
+    let input = LogicalPlan::clone(plan.inputs()[0]);
+    let Some(PulledUp {
+        plan: input,
+        predicates,
+    }) = pull_up(input, bindings)?
+    else {
+        return Ok(None);
+    };
+    for predicate in &predicates {
+        let reads_only_keys = predicate
+            .column_refs()
+            .into_iter()
+            .all(|column| keys.contains(column));
+        if !reads_only_keys || predicate.is_volatile() {
+            return Ok(None);
+        }
+    }
+    let plan = plan.with_new_exprs(expressions, vec![input])?;
+    Ok(Some(PulledUp { plan, predicates }))
 }
 
 /// Pulls the predicates up out of the continuation of a materialized CTE, whose
