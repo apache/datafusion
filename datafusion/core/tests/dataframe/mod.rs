@@ -7911,17 +7911,32 @@ fn test_with_array_column_ambiguous_name() -> Result<()> {
     let joined = left.join(right, JoinType::Inner, &["id"], &["id"], None)?;
     let a: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
     let err = joined.with_array_column("id", a).unwrap_err();
-    assert_contains!(err.to_string(), "ambiguous");
+    assert_contains!(
+        err.to_string(),
+        "Column 'id' is ambiguous: 2 input columns have that name"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn test_with_array_column_length_mismatch() -> Result<()> {
-    let df = dataframe!("id" => [1, 2, 3])?;
+    // Array too short: the DataFrame has 3 rows, the array has 2.
     let too_short: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-    let df = df.with_array_column("extra", too_short)?;
+    let df = dataframe!("id" => [1, 2, 3])?.with_array_column("extra", too_short)?;
     let err = df.collect().await.unwrap_err();
-    assert!(err.to_string().contains("rows"));
+    assert_contains!(
+        err.to_string(),
+        "Added columns have 2 rows, dataframe produced at least 3"
+    );
+
+    // Array too long: the DataFrame has 3 rows, the array has 4.
+    let too_long: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
+    let df = dataframe!("id" => [1, 2, 3])?.with_array_column("extra", too_long)?;
+    let err = df.collect().await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Added columns have 4 rows, dataframe produced 3"
+    );
     Ok(())
 }
 
