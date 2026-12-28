@@ -61,6 +61,10 @@ impl BloomFilterOptions {
     }
 }
 
+/// The filters that tasks fill at the same time use at most this many times
+/// [`BloomFilterOptions::max_bytes`] together.
+const MAX_FILL_MEMORY_FACTOR: usize = 4;
+
 fn parquet_err(e: parquet::errors::ParquetError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
@@ -109,11 +113,13 @@ pub(crate) type BuildKeys =
 /// tasks that each call [`Self::fill`].
 ///
 /// Each task fills its own filter, and the tasks OR their filters. A task takes
-/// partitions until none is left, so the number of filters is at most the number
-/// of worker threads, and a task that the runtime polls late delays nobody.
+/// partitions until none is left, so a task that the runtime polls late delays
+/// nobody. The number of filters is at most the number of worker threads, and
+/// their memory is limited by [`MAX_FILL_MEMORY_FACTOR`].
 pub(crate) struct BloomFilterBuilder {
     state: Mutex<BuilderState>,
     bytes: usize,
+    max_filters: usize,
     options: BloomFilterOptions,
     pool: Arc<dyn MemoryPool>,
 }
@@ -124,6 +130,8 @@ struct BuilderState {
     /// Filters that no task is filling. One is here or with a task until the
     /// last task takes the result.
     filters: Vec<Filter>,
+    /// Filters that exist or that a task is allocating
+    num_filters: usize,
     /// Tasks that are filling or merging a filter
     tasks: usize,
     /// The keys of some partition are missing
@@ -149,10 +157,12 @@ impl BloomFilterBuilder {
             state: Mutex::new(BuilderState {
                 partitions,
                 filters: vec![filter],
+                num_filters: 1,
                 tasks: 0,
                 error: None,
             }),
             bytes,
+            max_filters: options.max_bytes.saturating_mul(MAX_FILL_MEMORY_FACTOR) / bytes,
             options,
             pool,
         })
@@ -165,17 +175,26 @@ impl BloomFilterBuilder {
         let (mut partition, spare) = {
             let mut state = self.state.lock();
             let partition = state.partitions.pop()?;
+            let spare = state.filters.pop();
+            if spare.is_none() {
+                if state.num_filters >= self.max_filters {
+                    // The other tasks hold all filters. They look for another
+                    // partition before they leave.
+                    state.partitions.push(partition);
+                    return None;
+                }
+                state.num_filters += 1;
+            }
             state.tasks += 1;
-            (partition, state.filters.pop())
+            (partition, spare)
         };
         let mut filter = match spare.or_else(|| Filter::try_new(self.bytes, &self.pool)) {
             Some(filter) => filter,
             None => {
                 let mut state = self.state.lock();
+                state.num_filters -= 1;
                 match state.filters.pop() {
                     Some(filter) => filter,
-                    // The other tasks hold all filters. They look for another
-                    // partition before they leave.
                     None => {
                         state.partitions.push(partition);
                         state.tasks -= 1;
@@ -205,6 +224,7 @@ impl BloomFilterBuilder {
                     let result = filter.filter.union(&other.filter);
                     drop(other);
                     state = self.state.lock();
+                    state.num_filters -= 1;
                     if let Err(e) = result {
                         state.error = Some(parquet_err(e));
                     }
@@ -681,6 +701,67 @@ mod tests {
                 assert_eq!(pool.reserved(), 0);
             }
         }
+    }
+
+    /// Tasks beyond the memory limit of the fill leave their partition to the
+    /// others, also when the pool has room for more filters.
+    #[test]
+    fn fill_memory_is_limited() {
+        let num_distinct = 64 * 1000;
+        let bytes = OPTIONS.bytes(num_distinct).unwrap();
+        let options = BloomFilterOptions {
+            max_bytes: bytes,
+            ..OPTIONS
+        };
+        let all = int_keys((0..num_distinct as i64).collect());
+        let mut expected = filter_of(&all, num_distinct);
+        expected.fold_to_target_fpp(OPTIONS.fpp);
+
+        let pool = unbounded();
+        // The first partitions block until every task has a filter or has left
+        let running = Arc::new(std::sync::Barrier::new(MAX_FILL_MEMORY_FACTOR + 1));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let partitions = (0..64)
+            .map(|p| {
+                let keys = build_keys(int_keys((p * 1000..(p + 1) * 1000).collect()));
+                let (running, started) = (Arc::clone(&running), Arc::clone(&started));
+                Arc::new(move |add: &mut dyn FnMut(&[u64])| {
+                    let order = started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if order < MAX_FILL_MEMORY_FACTOR {
+                        running.wait();
+                    }
+                    keys(add)
+                }) as BuildKeys
+            })
+            .collect();
+        let builder = BloomFilterBuilder::try_new(
+            partitions,
+            num_distinct,
+            options,
+            Arc::clone(&pool),
+        )
+        .unwrap();
+        let results: Vec<_> = std::thread::scope(|s| {
+            let tasks: Vec<_> = (0..MAX_FILL_MEMORY_FACTOR)
+                .map(|_| s.spawn(|| builder.fill()))
+                .collect();
+            while started.load(std::sync::atomic::Ordering::SeqCst)
+                < MAX_FILL_MEMORY_FACTOR
+            {
+                std::thread::yield_now();
+            }
+            assert_eq!(pool.reserved(), MAX_FILL_MEMORY_FACTOR * bytes);
+            assert!(builder.fill().is_none());
+            assert_eq!(pool.reserved(), MAX_FILL_MEMORY_FACTOR * bytes);
+            running.wait();
+            tasks
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect()
+        });
+        assert_eq!(results.len(), 1);
+        let filter = results.into_iter().next().unwrap().unwrap().unwrap();
+        assert_eq!(bitset(&filter.filter), bitset(&expected));
     }
 
     /// A build side that is too large reads no key and reserves no memory.
