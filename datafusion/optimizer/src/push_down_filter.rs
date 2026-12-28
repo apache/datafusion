@@ -1554,6 +1554,11 @@ fn weaken_bloated_predicates(
                 .partition(|branch| {
                     !computed_columns_in_order(branch, pushable_map).is_empty()
                 });
+        // Plain branches are copied whole into the weaker filter, so a volatile
+        // one would run there and again in the original.
+        if plain_branches.iter().any(|branch| branch.is_volatile()) {
+            continue;
+        }
         let Some(computed_part) = disjunction(computed_branches.into_iter().cloned())
         else {
             continue;
@@ -1561,12 +1566,10 @@ fn weaken_bloated_predicates(
 
         let mut per_column = vec![];
         for computed in computed_columns_in_order(&computed_part, pushable_map) {
-            let allowed = HashSet::from([
-                ColumnReference::new(computed.relation.as_ref(), computed.name()),
-                ColumnReference::new_unqualified(computed.name()),
-            ]);
-            if let Some(weak) = extract_or_clause(&computed_part, &allowed) {
-                per_column.push(collapse_or_equalities(weak));
+            if let Some(values) = implied_literals(&computed_part, &computed) {
+                per_column.push(collapse_or_equalities(
+                    Expr::Column(computed).in_list(values, false),
+                ));
             }
         }
         // Comparisons of plain columns with literals copy no expression, and
@@ -1611,6 +1614,49 @@ fn weaken_bloated_predicates(
         pushable_map,
         &mut rejected,
     ))
+}
+
+/// Returns literals such that `expr` implies `column IN (literals)`, or `None`
+/// if a branch does not restrict `column` to literals.
+///
+/// Only `=` and `IN` with literals count. The weaker filter runs without the
+/// other conditions of its branch, so an expression that can fail (such as
+/// `100 / column = 7`, guarded by another condition) or that is volatile must
+/// not be part of it. Ranges such as `column > 1 AND column < 5` are left out
+/// too: unlike equalities, they cannot be merged into one `IN` list, so with
+/// many branches they would copy `column` over the bloat limit anyway.
+fn implied_literals(expr: &Expr, column: &Column) -> Option<Vec<Expr>> {
+    let is_column = |e: &Expr| matches!(e, Expr::Column(c) if c == column);
+    let is_literal = |e: &Expr| matches!(e, Expr::Literal(..));
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::Or => {
+                let mut values = implied_literals(left, column)?;
+                for value in implied_literals(right, column)? {
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+                Some(values)
+            }
+            Operator::And => {
+                implied_literals(left, column).or_else(|| implied_literals(right, column))
+            }
+            Operator::Eq if is_column(left) && is_literal(right) => {
+                Some(vec![right.as_ref().clone()])
+            }
+            Operator::Eq if is_column(right) && is_literal(left) => {
+                Some(vec![left.as_ref().clone()])
+            }
+            _ => None,
+        },
+        Expr::InList(InList {
+            expr,
+            list,
+            negated: false,
+        }) if is_column(expr) && list.iter().all(is_literal) => Some(list.clone()),
+        _ => None,
+    }
 }
 
 /// Returns the computed (non-column, non-literal) projected columns referenced
@@ -5953,6 +5999,55 @@ mod tests {
             assert!(
                 passes.last().is_some_and(|p| p.is_empty()),
                 "expected a fixed point with {distinct} distinct values, passes: {passes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A volatile expression must not be copied into the weaker filter: it would
+    /// run there and again in the original filter, with different results.
+    #[test]
+    fn weakened_filter_skips_volatile_expressions() -> Result<()> {
+        let volatile = || {
+            let fun = ScalarUDF::new_from_impl(TestScalarUDF {
+                signature: Signature::exact(vec![], Volatility::Volatile),
+            });
+            Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]))
+        };
+        let u = |i: u32| col("u").eq(lit(i));
+        let v = |i: u32| col("v").eq(lit(i));
+        // 15 nodes each: 5 branches are over the limit, but a weaker filter on
+        // one column is not.
+        let sum = |c: &str| {
+            (2..6u32)
+                .map(|k| col(c) * lit(k))
+                .reduce(|acc, e| acc + e)
+                .unwrap()
+        };
+        let branches =
+            |branch: &dyn Fn(u32) -> Expr| balanced_or((0..5u32).map(branch).collect());
+        // A different comparison in each branch, so it is not factored out of
+        // the `OR`.
+        let random = |i: u32| volatile().gt(lit(i as i32));
+        let cases = [
+            (branches(&|i| random(i).and(u(i)).and(v(i))), 5),
+            (branches(&|i| u(i).and(random(i)).and(v(i))), 5),
+            (branches(&|i| u(i).and(v(i)).and(random(i))), 5),
+            (random(0).or(branches(&|i| u(i).and(v(i)))), 1),
+        ];
+
+        for (predicate, volatile_calls) in cases {
+            let plan = LogicalPlanBuilder::from(test_table_scan()?)
+                .project(vec![sum("a").alias("u"), sum("b").alias("v")])?
+                .filter(predicate)?
+                .build()?;
+            let optimized = optimize_push_down_filter(plan)?
+                .display_indent()
+                .to_string();
+            assert_eq!(
+                optimized.matches("TestScalarUDF()").count(),
+                volatile_calls,
+                "{optimized}"
             );
         }
         Ok(())

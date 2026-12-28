@@ -1210,3 +1210,24 @@ WHERE c > 5 AND u % 2 = 0 AND u % 3 = 0 AND u % 5 = 0 AND u % 7 = 0;
 
 statement ok
 drop table bloat_t;
+
+# The weaker filter pushed below the projection must not include an expression
+# that can fail without the rest of its branch. Here `x = 1` guards `100 / u`,
+# so `u = 0` never reaches the division.
+
+statement ok
+CREATE TABLE guarded_t AS SELECT value % 6 AS x FROM generate_series(0, 59999);
+
+query I
+SELECT count(*) FROM (SELECT x*2+x*3+x*4+x*5 AS u, x*3+x*4+x*5+x*6 AS v, x FROM guarded_t)
+WHERE (x = 0 AND v = 0 AND u = 0)
+   OR (x = 1 AND v = 18 AND 100 / u = 7)
+   OR (x = 2 AND v = 36 AND 100 / u = 3)
+   OR (x = 3 AND v = 54 AND 100 / u = 2)
+   OR (x = 4 AND v = 72 AND 100 / u = 1)
+   OR (x = 5 AND v = 90 AND 100 / u = 1);
+----
+60000
+
+statement ok
+drop table guarded_t;
