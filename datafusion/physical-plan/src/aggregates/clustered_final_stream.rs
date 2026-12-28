@@ -57,11 +57,41 @@ enum ExecutionStage {
     MergingSpills(SendableRecordBatchStream),
 }
 
+/// Maximum consecutive zero-progress replay passes allowed when other consumers
+/// hold memory in the pool, preventing infinite re-spill loops if a peer stalls.
+const MAX_STALLED_REPLAY_PASSES: usize = 8;
+
+/// Monotonic progress tracker for spill-replay passes.
+///
+/// A replay pass makes forward progress whenever it strictly reduces the
+/// lexicographic pair `(spilled_rows, max_record_batch_memory)` — either by
+/// emitting/merging groups (`spilled_rows < input_rows`) or by splitting
+/// multi-row batches smaller (`max_record_batch_memory < prev_max_batch_memory`).
+pub(super) struct ReplayProgress {
+    prev_max_batch_memory: usize,
+    stalled_passes: usize,
+    input_rows: usize,
+    last_oom: Option<DataFusionError>,
+}
+
+impl ReplayProgress {
+    pub(super) fn new(prev_max_batch_memory: usize, stalled_passes: usize) -> Self {
+        Self {
+            prev_max_batch_memory,
+            stalled_passes,
+            input_rows: 0,
+            last_oom: None,
+        }
+    }
+}
+
 struct Aggregating {
     input: SendableRecordBatchStream,
     table: ClusteredAggregateTable<FinalMarker>,
-    /// None when temporary files are disabled or group clustering is full.
+    /// None when temporary files are disabled or for non-replay full clustering.
     spill_context: Option<Box<AggregateSpill>>,
+    /// Present only when this stream is replaying runs from [`AggregateSpill`].
+    replay_progress: Option<ReplayProgress>,
 }
 
 struct Outputting {
@@ -150,7 +180,6 @@ impl ClusteredFinalAggregateStream {
         ));
         debug_assert_ne!(*group_clustering_mode, GroupClusteringMode::None);
 
-        let schema = Arc::clone(&agg.schema);
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
 
@@ -176,6 +205,75 @@ impl ClusteredFinalAggregateStream {
             None
         };
 
+        Self::build(
+            agg,
+            context,
+            input,
+            group_clustering_mode,
+            baseline_metrics,
+            metrics,
+            spill_context,
+            None,
+            reservation,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps replay context and progress state explicit"
+    )]
+    /// Builds a replay stream over merged spill runs with a spill context so
+    /// refused incoming state batches can spill instead of failing under memory
+    /// contention from sibling partitions.
+    pub(in crate::aggregates) fn new_for_replay(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        _partition: usize,
+        input: SendableRecordBatchStream,
+        baseline_metrics: BaselineMetrics,
+        metrics: ClusteredAggregateTableMetrics,
+        spill_context: Option<Box<AggregateSpill>>,
+        replay_progress: ReplayProgress,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        Self::build(
+            agg,
+            context,
+            input,
+            &GroupClusteringMode::Full,
+            baseline_metrics,
+            metrics,
+            spill_context,
+            Some(replay_progress),
+            reservation,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared constructor for direct and replay streams"
+    )]
+    fn build(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        input: SendableRecordBatchStream,
+        group_clustering_mode: &GroupClusteringMode,
+        baseline_metrics: BaselineMetrics,
+        metrics: ClusteredAggregateTableMetrics,
+        spill_context: Option<Box<AggregateSpill>>,
+        replay_progress: Option<ReplayProgress>,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        debug_assert!(matches!(
+            agg.mode,
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        ));
+        debug_assert_ne!(*group_clustering_mode, GroupClusteringMode::None);
+
+        let schema = Arc::clone(&agg.schema);
+        let input_schema = input.schema();
+        let batch_size = context.session_config().batch_size();
+
         let table = ClusteredAggregateTable::<FinalMarker>::new_with_group_clustering(
             agg,
             &input_schema,
@@ -198,6 +296,7 @@ impl ClusteredFinalAggregateStream {
                 input,
                 table,
                 spill_context,
+                replay_progress,
             }),
         })
     }
@@ -315,6 +414,18 @@ impl Aggregating {
         }
     }
 
+    fn spill_batch(
+        spill_context: &mut AggregateSpill,
+        is_replay: bool,
+        batch: Option<RecordBatch>,
+    ) -> Result<()> {
+        if is_replay {
+            spill_context.append_sorted_spill(batch)
+        } else {
+            spill_context.sort_and_spill(batch)
+        }
+    }
+
     /// Merges partial states until final results are ready or spill replay begins.
     async fn handle_stage(
         mut self,
@@ -325,6 +436,9 @@ impl Aggregating {
 
         while let Some(batch) = self.input.next().await.transpose()? {
             let timer = elapsed_compute.timer();
+            if let Some(replay) = self.replay_progress.as_mut() {
+                replay.input_rows = replay.input_rows.saturating_add(batch.num_rows());
+            }
             let batch_memory = incoming_state_batch_reservation_bytes(&batch);
             let admission = if batch_memory > 0 {
                 reservation.try_grow(batch_memory)
@@ -337,15 +451,30 @@ impl Aggregating {
                     let Some(spill_context) = self.spill_context.as_mut() else {
                         return Err(e);
                     };
+                    let is_replay = self.replay_progress.is_some();
+                    if let Some(replay) = self.replay_progress.as_mut() {
+                        replay.last_oom = Some(e);
+                    }
                     if !self.table.is_empty() {
-                        spill_context.sort_and_spill(self.table.take_state_batch()?)?;
+                        Self::spill_batch(
+                            spill_context,
+                            is_replay,
+                            self.table.take_state_batch()?,
+                        )?;
                         reservation.try_resize(self.table.memory_size())?;
                     }
-                    if reservation.try_grow(batch_memory).is_err() {
+                    if let Err(retry_err) = reservation.try_grow(batch_memory) {
                         // The batch itself cannot fit into the pool even with an empty table.
                         // Spill the incoming state batch directly so execution can proceed via
-                        // spill replay.
-                        spill_context.sort_and_spill(Some(batch))?;
+                        // spill replay. During replay, shrink the target batch bytes for
+                        // multi-row batches so the next pass can split them smaller.
+                        if let Some(replay) = self.replay_progress.as_mut() {
+                            if batch.num_rows() > 1 {
+                                spill_context.shrink_batch_target_bytes(batch_memory);
+                            }
+                            replay.last_oom = Some(retry_err);
+                        }
+                        Self::spill_batch(spill_context, is_replay, Some(batch))?;
                         continue;
                     }
                 }
@@ -361,12 +490,27 @@ impl Aggregating {
                 Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
                     match self.spill_context.as_mut() {
                         None => Some(oom),
+                        // In replay (full group clustering) before any re-spill, prefer
+                        // emitting completed groups over spilling them back to disk.
+                        Some(spill_context)
+                            if self.replay_progress.is_some()
+                                && !spill_context.has_spills() =>
+                        {
+                            Some(oom)
+                        }
                         Some(spill_context) => {
                             if self.table.is_empty() {
                                 return Err(oom);
                             }
-                            spill_context
-                                .sort_and_spill(self.table.take_state_batch()?)?;
+                            let is_replay = self.replay_progress.is_some();
+                            if let Some(replay) = self.replay_progress.as_mut() {
+                                replay.last_oom = Some(oom);
+                            }
+                            Self::spill_batch(
+                                spill_context,
+                                is_replay,
+                                self.table.take_state_batch()?,
+                            )?;
                             reservation.try_resize(self.table.memory_size()).map_err(
                                 |e| {
                                     e.context(
@@ -388,7 +532,27 @@ impl Aggregating {
             }
             let Some(batch) = self.table.take_completed_result_batch()? else {
                 match oom {
-                    Some(oom) => return Err(oom),
+                    Some(oom) => {
+                        if let Some(spill_context) = self.spill_context.as_mut()
+                            && self.replay_progress.is_some()
+                            && !self.table.is_empty()
+                        {
+                            if let Some(replay) = self.replay_progress.as_mut() {
+                                replay.last_oom = Some(oom);
+                            }
+                            spill_context
+                                .append_sorted_spill(self.table.take_state_batch()?)?;
+                            reservation.try_resize(self.table.memory_size()).map_err(
+                                |e| {
+                                    e.context(
+                                        "Decreasing allocation after spilling should succeed",
+                                    )
+                                },
+                            )?;
+                            continue;
+                        }
+                        return Err(oom);
+                    }
                     None => continue,
                 }
             };
@@ -396,6 +560,29 @@ impl Aggregating {
                 // Release the capacity the table grew for this batch so that
                 // reserving the remaining groups can succeed.
                 self.table.shrink_to_fit();
+                if self.replay_progress.is_some()
+                    && let Err(table_oom) =
+                        reservation.try_resize(self.reservation_size())
+                {
+                    if let Some(spill_context) = self.spill_context.as_mut()
+                        && !self.table.is_empty()
+                    {
+                        if let Some(replay) = self.replay_progress.as_mut() {
+                            replay.last_oom = Some(table_oom);
+                        }
+                        spill_context
+                            .append_sorted_spill(self.table.take_state_batch()?)?;
+                        reservation.try_resize(self.table.memory_size()).map_err(
+                            |e| {
+                                e.context(
+                                    "Decreasing allocation after spilling should succeed",
+                                )
+                            },
+                        )?;
+                    } else {
+                        return Err(table_oom);
+                    }
+                }
             }
             timer.done();
             return Ok(Some(ExecutionStage::Outputting(Outputting {
@@ -406,17 +593,48 @@ impl Aggregating {
 
         // Release upstream resources before materializing output or replaying spills.
         drop(self.input);
-        let timer = elapsed_compute.timer();
+        let mut timer = elapsed_compute.timer();
         if let Some(mut spill_context) = self.spill_context.filter(|s| s.has_spills()) {
-            spill_context.sort_and_spill(self.table.take_state_batch()?)?;
+            let is_replay = self.replay_progress.is_some();
+            Self::spill_batch(
+                &mut spill_context,
+                is_replay,
+                self.table.take_state_batch()?,
+            )?;
+            spill_context.finish_sorted_spill()?;
             let metrics = self.table.metrics();
             drop(self.table);
             reservation.try_resize(0)?;
+            let next_stalled_passes = if let Some(replay) = self.replay_progress {
+                let made_progress = spill_context.spilled_rows() < replay.input_rows
+                    || spill_context.max_record_batch_memory()
+                        < replay.prev_max_batch_memory;
+                if made_progress {
+                    0
+                } else {
+                    let next_stalled = replay.stalled_passes + 1;
+                    if next_stalled > MAX_STALLED_REPLAY_PASSES {
+                        return Err(replay.last_oom.unwrap_or_else(|| {
+                            DataFusionError::ResourcesExhausted(
+                                "Aggregate spill replay could not make progress under memory limit"
+                                    .to_string(),
+                            )
+                        }));
+                    }
+                    timer.done();
+                    tokio::task::yield_now().await;
+                    timer = elapsed_compute.timer();
+                    next_stalled
+                }
+            } else {
+                0
+            };
             // The outer ObservedStream counts output; replay only shares compute time.
-            let stream = (*spill_context).into_replay_stream(
+            let stream = (*spill_context).into_replay_stream_with_state(
                 &context.baseline_metrics.intermediate(),
                 metrics,
                 reservation.new_empty(),
+                next_stalled_passes,
             )?;
             timer.done();
             return Ok(Some(ExecutionStage::MergingSpills(stream)));
@@ -1008,6 +1226,402 @@ mod tests {
             .unwrap_or(0);
         }
         assert_eq!(total, 64);
+        Ok(())
+    }
+
+    fn string_sum_final_plan() -> Result<(AggregateExec, SchemaRef)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".into())]);
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum")
+                .build()?,
+        );
+        let empty = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let state = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            empty,
+            Arc::clone(&schema),
+        )?
+        .schema();
+        let plan = AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![aggregate],
+            vec![None],
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&state), None)?,
+            Arc::clone(&schema),
+        )?;
+        Ok((plan, state))
+    }
+
+    fn padded_state_batch(
+        state: &SchemaRef,
+        prefix: &str,
+        start: usize,
+        count: usize,
+        pad_len: usize,
+        val: i64,
+    ) -> RecordBatch {
+        let pad = "x".repeat(pad_len);
+        let keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (start..start + count).map(|i| {
+                if pad_len == 0 {
+                    format!("{prefix}_{i:04}")
+                } else {
+                    format!("{prefix}_{i:04}_{pad}")
+                }
+            }),
+        ));
+        let vals: ArrayRef = Arc::new(Int64Array::from(vec![val; count]));
+        RecordBatch::try_new(Arc::clone(state), vec![keys, vals]).unwrap()
+    }
+
+    fn collect_string_sums(batches: &[RecordBatch]) -> BTreeMap<String, i64> {
+        let mut sums = BTreeMap::new();
+        for batch in batches {
+            let keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let vals = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let prev = sums.insert(keys.value(row).to_string(), vals.value(row));
+                assert!(prev.is_none(), "duplicate output group {}", keys.value(row));
+            }
+        }
+        sums
+    }
+
+    /// Reproduces #28122: during spill replay, a peer temporarily holds most of the
+    /// `GreedyMemoryPool`, causing the replay stream's incoming-state charge to fail.
+    /// Instead of aborting, replay must spill its state/batch, release its merge
+    /// buffers, and succeed once memory is available.
+    #[tokio::test]
+    async fn spill_replay_spills_when_incoming_state_charge_is_refused() -> Result<()> {
+        let (plan, state) = string_sum_final_plan()?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2400 * 1024));
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(32))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool))
+                        .build_arc()?,
+                ),
+        );
+
+        let spill_metrics = SpillMetrics::new(&plan.metrics, 0);
+        let mut spill = AggregateSpill::try_new(
+            "TestReplaySpill",
+            &plan,
+            &context,
+            0,
+            32,
+            &GroupClusteringMode::None,
+            &state,
+            spill_metrics,
+        )?;
+        // Leading small keys initialize StreamingMerge while the pool has headroom;
+        // a single unsplittable 512 KiB row then forces replay to spill, drop merge
+        // buffers, and resume once the sibling reservation releases.
+        spill.sort_and_spill(Some(padded_state_batch(&state, "a", 0, 32, 0, 1)))?;
+        spill.sort_and_spill(Some(padded_state_batch(
+            &state,
+            "z",
+            0,
+            8,
+            32 * 1024,
+            1,
+        )))?;
+        spill.sort_and_spill(Some(padded_state_batch(
+            &state,
+            "zz",
+            0,
+            1,
+            512 * 1024,
+            1,
+        )))?;
+
+        let initial_spills = plan.metrics.clone_inner().spill_count().unwrap_or(0);
+        assert_eq!(initial_spills, 3);
+
+        let reservation = MemoryConsumer::new("FinalHashAggregateStream[0]")
+            .with_can_spill(true)
+            .register(&pool);
+        let baseline = BaselineMetrics::new(&plan.metrics, 0);
+        let table_metrics = ClusteredAggregateTableMetrics::new(&plan, 0);
+        let mut stream =
+            spill.into_replay_stream(&baseline, table_metrics, reservation)?;
+
+        // Poll batch 0: StreamingMerge is initialized and has emitted "a_0000".."a_0030".
+        let first = stream.next().await.expect("first replay batch")?;
+        assert!(first.num_rows() > 0);
+        let mut output = vec![first];
+
+        // Sibling grabs memory leaving only 200 KiB free (< 512 KiB incoming row).
+        let peer = MemoryConsumer::new("peer").register(&pool);
+        let hold = (2400_usize * 1024).saturating_sub(pool.reserved() + 200 * 1024);
+        peer.try_grow(hold)?;
+
+        // Release peer only after replay has both written a new spill file and
+        // released its merge/table reservations (`pool.reserved() <= hold`).
+        let pool_watch = Arc::clone(&pool);
+        let metrics_watch = plan.metrics.clone();
+        let release_handle = datafusion_common_runtime::SpawnedTask::spawn(async move {
+            let deadline = datafusion_common::instant::Instant::now()
+                + std::time::Duration::from_secs(5);
+            let mut observed_respill = false;
+            while datafusion_common::instant::Instant::now() < deadline {
+                let spilled = metrics_watch.clone_inner().spill_count().unwrap_or(0)
+                    > initial_spills;
+                if spilled && pool_watch.reserved() <= hold {
+                    observed_respill = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(peer);
+            observed_respill
+        });
+
+        while let Some(batch) = stream.next().await.transpose()? {
+            output.push(batch);
+        }
+        let observed_respill = release_handle.join().await.unwrap();
+        assert!(
+            observed_respill,
+            "expected replay to re-spill and release merge buffers before peer drop"
+        );
+        assert!(
+            plan.metrics.clone_inner().spill_count().unwrap_or(0) > initial_spills,
+            "expected replay to create a new spill file"
+        );
+        let sums = collect_string_sums(&output);
+        assert_eq!(sums.len(), 41);
+        assert!(sums.values().all(|&v| v == 1));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Even if a peer stays resident throughout replay (leaving less memory than a
+    /// multi-run merge needs), coalescing re-spills into one sorted file with a
+    /// halved batch target lets replay split multi-row batches, merge active
+    /// boundary groups without duplicates, and finish cleanly.
+    #[tokio::test]
+    async fn spill_replay_shrinks_multi_row_batch_when_pool_stays_tight() -> Result<()> {
+        let (plan, state) = string_sum_final_plan()?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2400 * 1024));
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(32))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool))
+                        .build_arc()?,
+                ),
+        );
+
+        let spill_metrics = SpillMetrics::new(&plan.metrics, 0);
+        let mut spill = AggregateSpill::try_new(
+            "TestReplayShrinkSpill",
+            &plan,
+            &context,
+            0,
+            32,
+            &GroupClusteringMode::None,
+            &state,
+            spill_metrics,
+        )?;
+        // Include key "a_0031" (active in the table after batch 0 emits a_0000..a_0030)
+        // in the second run too so replay must flush the active table group and merge
+        // it with the refused batch across the re-spill boundary.
+        spill.sort_and_spill(Some(padded_state_batch(&state, "a", 0, 32, 0, 1)))?;
+        spill.sort_and_spill(Some(padded_state_batch(&state, "a", 31, 1, 0, 10)))?;
+        spill.sort_and_spill(Some(padded_state_batch(
+            &state,
+            "z",
+            0,
+            16,
+            32 * 1024,
+            1,
+        )))?;
+        spill.sort_and_spill(Some(padded_state_batch(
+            &state,
+            "z",
+            0,
+            16,
+            32 * 1024,
+            2,
+        )))?;
+
+        let initial_spills = plan.metrics.clone_inner().spill_count().unwrap_or(0);
+        assert_eq!(initial_spills, 4);
+
+        let reservation = MemoryConsumer::new("FinalHashAggregateStream[0]")
+            .with_can_spill(true)
+            .register(&pool);
+        let baseline = BaselineMetrics::new(&plan.metrics, 0);
+        let table_metrics = ClusteredAggregateTableMetrics::new(&plan, 0);
+        let mut stream =
+            spill.into_replay_stream(&baseline, table_metrics, reservation)?;
+
+        let first = stream.next().await.expect("first replay batch")?;
+        let mut output = vec![first];
+
+        // Peer stays parked leaving 250 KiB free: ~1024 KiB merged batch cannot fit,
+        // so replay must coalesce into a single sorted spill with a halved batch target
+        // and finish without waiting for the peer or needing multi-run merge buffers.
+        let peer = MemoryConsumer::new("peer").register(&pool);
+        let hold = (2400_usize * 1024).saturating_sub(pool.reserved() + 250 * 1024);
+        peer.try_grow(hold)?;
+
+        while let Some(batch) = stream.next().await.transpose()? {
+            output.push(batch);
+        }
+        drop(peer);
+        assert!(
+            plan.metrics.clone_inner().spill_count().unwrap_or(0) > initial_spills,
+            "expected replay to re-spill with a smaller batch target"
+        );
+        let sums = collect_string_sums(&output);
+        assert_eq!(sums.len(), 48);
+        assert_eq!(sums.get("a_0000"), Some(&1));
+        assert_eq!(sums.get("a_0031"), Some(&11));
+        let wide_pad = "x".repeat(32 * 1024);
+        assert_eq!(sums.get(&format!("z_0000_{wide_pad}")), Some(&3));
+        assert_eq!(sums.get(&format!("z_0015_{wide_pad}")), Some(&3));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Replay must not loop forever when a single unsplittable row exceeds the pool
+    /// (both with no peer and with a permanently parked peer).
+    #[tokio::test]
+    async fn spill_replay_terminates_when_unsplittable_batch_cannot_fit() -> Result<()> {
+        use crate::aggregates::hash_stream::FinalHashAggregateStream;
+
+        let (plan, state) = string_sum_final_plan()?;
+        let batch = padded_state_batch(&state, "z", 0, 1, 512 * 1024, 1);
+
+        for peer_bytes in [0_usize, 400 * 1024] {
+            let pool_size = if peer_bytes == 0 {
+                256 * 1024
+            } else {
+                600 * 1024
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
+            let context = Arc::new(
+                TaskContext::default().with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool))
+                        .build_arc()?,
+                ),
+            );
+            let peer = MemoryConsumer::new("peer").register(&pool);
+            if peer_bytes > 0 {
+                peer.try_grow(peer_bytes)?;
+            }
+            let (tx, rx) = mpsc::unbounded();
+            let input = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&state), rx));
+            let stream =
+                FinalHashAggregateStream::new_with_input(&plan, &context, 0, input)?
+                    .into_stream();
+            tx.unbounded_send(Ok(batch.clone())).unwrap();
+            tx.close_channel();
+
+            let err = collect(stream).await.unwrap_err();
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err}"
+            );
+            drop(peer);
+            assert_eq!(pool.reserved(), 0);
+        }
+        Ok(())
+    }
+
+    /// Two single-row runs without any peer can still exceed the pool during a
+    /// 2-way merge (~512 KiB merge buffers in a 600 KiB pool), causing incoming
+    /// 128 KiB rows to be refused. Coalescing into one sorted spill file drops
+    /// the merge buffers (`pool.reserved() == 0`), so the next pass must proceed
+    /// instead of aborting early on zero pool usage.
+    #[tokio::test]
+    async fn spill_replay_recovers_after_releasing_merge_buffers_without_peer()
+    -> Result<()> {
+        let (plan, state) = string_sum_final_plan()?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(600 * 1024));
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool))
+                        .build_arc()?,
+                ),
+        );
+
+        let spill_metrics = SpillMetrics::new(&plan.metrics, 0);
+        let mut spill = AggregateSpill::try_new(
+            "TestReplayMergeBufferRelease",
+            &plan,
+            &context,
+            0,
+            1,
+            &GroupClusteringMode::None,
+            &state,
+            spill_metrics,
+        )?;
+        spill.sort_and_spill(Some(padded_state_batch(
+            &state,
+            "a",
+            0,
+            1,
+            128 * 1024,
+            2,
+        )))?;
+        spill.sort_and_spill(Some(padded_state_batch(
+            &state,
+            "b",
+            0,
+            1,
+            128 * 1024,
+            3,
+        )))?;
+        let initial_spills = plan.metrics.clone_inner().spill_count().unwrap_or(0);
+        assert_eq!(initial_spills, 2);
+
+        let reservation = MemoryConsumer::new("FinalHashAggregateStream[0]")
+            .with_can_spill(true)
+            .register(&pool);
+        let baseline = BaselineMetrics::new(&plan.metrics, 0);
+        let table_metrics = ClusteredAggregateTableMetrics::new(&plan, 0);
+        let stream = spill.into_replay_stream(&baseline, table_metrics, reservation)?;
+
+        let output = collect(stream).await?;
+        let sums = collect_string_sums(&output);
+        let pad = "x".repeat(128 * 1024);
+        assert_eq!(sums.len(), 2);
+        assert_eq!(sums.get(&format!("a_0000_{pad}")), Some(&2));
+        assert_eq!(sums.get(&format!("b_0000_{pad}")), Some(&3));
+        assert!(
+            plan.metrics.clone_inner().spill_count().unwrap_or(0) > initial_spills,
+            "expected replay to coalesce into a sorted spill before succeeding"
+        );
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }
