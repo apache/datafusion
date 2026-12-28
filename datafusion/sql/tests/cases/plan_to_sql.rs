@@ -1312,7 +1312,7 @@ fn test_aggregation_without_projection() -> Result<()> {
     let statement = unparser.plan_to_sql(&plan)?;
     assert_snapshot!(
         statement,
-        @r#"SELECT sum(users.age), users."name" FROM users GROUP BY users."name""#
+        @r#"SELECT users."name", sum(users.age) FROM users GROUP BY users."name""#
     );
 
     Ok(())
@@ -3504,7 +3504,7 @@ fn test_unparse_window_over_aggregate_without_projection() -> Result<()> {
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT sum(gas."value") AS sum_n, gas."time", row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time""#
+        @r#"SELECT gas."time", sum(gas."value") AS sum_n, row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time""#
     );
 
     Ok(())
@@ -3538,7 +3538,7 @@ fn test_unparse_filter_on_window_over_aggregate_without_projection() -> Result<(
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT sum(gas."value") AS sum_n, gas."time", row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) = 0)"#
+        @r#"SELECT gas."time", sum(gas."value") AS sum_n, row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) = 0)"#
     );
 
     Ok(())
@@ -3573,7 +3573,7 @@ fn test_unparse_filter_on_aggregate_output_above_window_without_projection() -> 
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT sum(gas."value") AS sum_n, gas."time", row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (sum(gas."value") = 0.0)"#
+        @r#"SELECT gas."time", sum(gas."value") AS sum_n, row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (sum(gas."value") = 0.0)"#
     );
 
     Ok(())
@@ -3787,7 +3787,39 @@ fn test_unparse_window_over_derived_aggregate_without_projection() -> Result<()>
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT *, row_number() OVER (ORDER BY agg.sum_n ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM (SELECT sum(gas."value") AS sum_n, gas."time" FROM gas GROUP BY gas."time") AS agg"#
+        @r#"SELECT *, row_number() OVER (ORDER BY agg.sum_n ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM (SELECT gas."time", sum(gas."value") AS sum_n FROM gas GROUP BY gas."time") AS agg"#
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_unparse_window_over_aggregate_preserves_group_then_aggr_order() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]);
+    let window_expr = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        params: WindowFunctionParams {
+            args: vec![col("sum(t2.b)")],
+            partition_by: vec![],
+            order_by: vec![col("a").sort(true, true)],
+            window_frame: WindowFrame::new(Some(false)),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }));
+    let plan = table_scan(Some("t2"), &schema, None)?
+        .aggregate(vec![col("a")], vec![sum(col("b"))])?
+        .window(vec![window_expr])?
+        .build()?;
+
+    let sql = Unparser::default().plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @"SELECT t2.a, sum(t2.b), sum(sum(t2.b)) OVER (ORDER BY t2.a ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t2 GROUP BY t2.a"
     );
 
     Ok(())
