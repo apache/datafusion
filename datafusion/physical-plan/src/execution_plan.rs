@@ -974,6 +974,12 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// matched back to the corresponding input parent filter by position.
     /// Unsupported filters should therefore be marked unsupported in place,
     /// rather than removed or appended after supported filters.
+    ///
+    /// In [`FilterPushdownPhase::Post`], `parent_filters` may include
+    /// rewrite-only filters (for example, [`FilterExec`](crate::filter::FilterExec)
+    /// conjuncts exposed for downstream rewriting) that are stripped before
+    /// [`ExecutionPlan::handle_child_pushdown_result`]; see
+    /// [`ChildPushdownResult::parent_filters`](crate::filter_pushdown::ChildPushdownResult::parent_filters).
     fn gather_filters_for_pushdown(
         &self,
         _phase: FilterPushdownPhase,

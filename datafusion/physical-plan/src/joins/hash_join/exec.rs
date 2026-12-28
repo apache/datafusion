@@ -2259,9 +2259,7 @@ impl ExecutionPlan for HashJoinExec {
                 // Add actual dynamic filter to right side (probe side)
                 let dynamic_filter = Self::create_dynamic_filter(&self.on);
                 right_child = right_child.with_self_filter(dynamic_filter);
-            } else if self.allow_right_mark_dynamic_filter_pushdown(config)
-                && column_indices.iter().any(|ci| ci.side == JoinSide::None)
-            {
+            } else if self.allow_right_mark_dynamic_filter_pushdown(config) {
                 let remapper = FilterRemapper::with_column_mapping(
                     Arc::clone(&self.right.schema()),
                     right_mapping,
@@ -2300,21 +2298,12 @@ impl ExecutionPlan for HashJoinExec {
         let mut result = FilterPushdownPropagation::if_any(child_pushdown_result.clone());
         assert_eq!(child_pushdown_result.self_filters.len(), 2); // Should always be 2, we have 2 children
         let right_child_self_filters = &child_pushdown_result.self_filters[1]; // We only push down filters to the right child
-        // Locate the DynamicFilterPhysicalExpr newly minted by this join (if any).
-        // For Inner/Semi/Left joins (and bare `mark` filters) it is the sole
-        // bare self-filter; for composite RightMark predicates it is embedded
-        // inside the rewritten parent filter(s) and must be distinguished from
-        // dynamic filters already carried in `parent_filters` from outer joins.
+        // Locate the DynamicFilterPhysicalExpr newly minted by this join (if any),
+        // skipping dynamic filters already carried in `parent_filters` from outer
+        // joins.
         let minted_dynamic_filter: Option<Arc<DynamicFilterPhysicalExpr>> =
             if right_child_self_filters.is_empty() {
                 None
-            } else if right_child_self_filters.len() == 1
-                && right_child_self_filters[0]
-                    .predicate
-                    .is::<DynamicFilterPhysicalExpr>()
-            {
-                let predicate = Arc::clone(&right_child_self_filters[0].predicate);
-                Arc::downcast::<DynamicFilterPhysicalExpr>(predicate).ok()
             } else {
                 let mut parent_df_ids = HashSet::new();
                 for parent_filter in &child_pushdown_result.parent_filters {

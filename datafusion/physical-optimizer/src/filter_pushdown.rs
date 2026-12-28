@@ -22,8 +22,11 @@ use std::sync::Arc;
 
 use crate::PhysicalOptimizerRule;
 
-use datafusion_common::{Result, assert_eq_or_internal_err, config::ConfigOptions};
+use datafusion_common::{
+    Result, assert_eq_or_internal_err, config::ConfigOptions, tree_node::TreeNode,
+};
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::execution_plan::replace_children_if_necessary;
@@ -405,11 +408,8 @@ enum PredicateDelivery {
     /// Normal filter: passed to both `gather_filters_for_pushdown` and
     /// `handle_child_pushdown_result`.
     Normal,
-    /// Rewrite-only filter (e.g. from `FilterExec` in `Post` phase): passed to
-    /// `gather_filters_for_pushdown` so intermediate operators can remap or
-    /// rewrite it into a normal `self_filter`, but stripped before
-    /// `handle_child_pushdown_result` on every node so unrewritten copies are
-    /// never absorbed or duplicated.
+    /// Rewrite-only filter; see
+    /// [`ChildFilterDescription::with_rewrite_only_self_filters`](datafusion_physical_plan::filter_pushdown::ChildFilterDescription::with_rewrite_only_self_filters).
     RewriteOnly,
 }
 
@@ -504,7 +504,7 @@ fn push_down_filters(
         // Filter out self_filters that contain volatile expressions and track indices
         let self_filtered = FilteredVec::new(&self_filters, allow_pushdown_for_expr);
         let rewrite_only_self_filtered =
-            FilteredVec::new(&rewrite_only_self_filters, allow_pushdown_for_expr);
+            FilteredVec::new(&rewrite_only_self_filters, allow_rewrite_only_pushdown);
 
         let num_self_filters = self_filtered.len();
         let num_rewrite_only_self_filters = rewrite_only_self_filtered.len();
@@ -609,9 +609,8 @@ fn push_down_filters(
     // Re-create this node with new children
     let updated_node = replace_children_if_necessary(Arc::clone(node), new_children)?;
 
-    // Strip rewrite-only parent predicates before calling
-    // `handle_child_pushdown_result` so neither leaf scans nor intermediate
-    // operators can absorb or duplicate unrewritten copies.
+    // Strip rewrite-only predicates; see
+    // `ChildFilterDescription::with_rewrite_only_self_filters`.
     let normal_parents = FilteredVec::new(parent_predicates, |p| {
         p.delivery == PredicateDelivery::Normal
     });
@@ -756,6 +755,17 @@ impl<T: Clone> FilteredVec<T> {
 
 fn allow_pushdown_for_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
     !is_volatile(expr)
+}
+
+/// Rewrite-only predicates are stripped before `handle_child_pushdown_result`, so
+/// a pre-existing `DynamicFilterPhysicalExpr` inside one would be absent from
+/// `parent_filters` and could be misidentified by a rewriting join as its own
+/// newly minted dynamic filter.
+fn allow_rewrite_only_pushdown(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    allow_pushdown_for_expr(expr)
+        && !expr
+            .exists(|e| Ok(e.is::<DynamicFilterPhysicalExpr>()))
+            .unwrap_or(true)
 }
 
 #[cfg(test)]

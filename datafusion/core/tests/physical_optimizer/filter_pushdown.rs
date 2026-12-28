@@ -38,7 +38,7 @@ use datafusion_functions_aggregate::{
 };
 use datafusion_physical_expr::{
     LexOrdering, PhysicalSortExpr,
-    expressions::{DynamicFilterPhysicalExpr, IsNullExpr, cast, col},
+    expressions::{DynamicFilterPhysicalExpr, IsNullExpr, cast, col, lit},
     utils::conjunction,
 };
 use datafusion_physical_expr::{
@@ -5148,6 +5148,7 @@ enum RightMarkCase {
     NullEqualsNull,
     SortAboveJoin,
     Chained,
+    FilterHoldsDynamicFilter,
 }
 
 #[rstest::rstest]
@@ -5157,6 +5158,7 @@ enum RightMarkCase {
 #[case::null_equals_null(RightMarkCase::NullEqualsNull, 4)]
 #[case::sort_above_join(RightMarkCase::SortAboveJoin, 3)]
 #[case::chained(RightMarkCase::Chained, 4)]
+#[case::filter_holds_dynamic_filter(RightMarkCase::FilterHoldsDynamicFilter, 6)]
 #[tokio::test]
 async fn test_right_mark_dynamic_filter_pushdown(
     #[case] case: RightMarkCase,
@@ -5283,11 +5285,22 @@ async fn test_right_mark_dynamic_filter_pushdown(
                 )
                 .unwrap(),
             );
+            // The outer join's mark comes first, so the inner join meets the
+            // outer join's dynamic filter before its own.
             pred = Arc::new(BinaryExpr::new(
-                pred,
-                Operator::Or,
                 Arc::new(Column::new("mark", 5)),
+                Operator::Or,
+                pred,
             ));
+        }
+        if case == RightMarkCase::FilterHoldsDynamicFilter {
+            let o_id = col("o_id", &probe_schema).unwrap();
+            let filter =
+                DynamicFilterPhysicalExpr::new(vec![Arc::clone(&o_id)], lit(true));
+            filter
+                .update(Arc::new(BinaryExpr::new(o_id, Operator::Eq, lit(20))))
+                .unwrap();
+            pred = Arc::new(BinaryExpr::new(Arc::new(filter), Operator::Or, pred));
         }
         if case == RightMarkCase::SortAboveJoin {
             input = Arc::new(SortExec::new(
@@ -5343,10 +5356,12 @@ async fn test_right_mark_dynamic_filter_pushdown(
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
-    assert_eq!(
-        joins_with_df,
-        if case == RightMarkCase::Chained { 2 } else { 1 }
-    );
+    let expected_joins_with_df = match case {
+        RightMarkCase::Chained => 2,
+        RightMarkCase::FilterHoldsDynamicFilter => 0,
+        _ => 1,
+    };
+    assert_eq!(joins_with_df, expected_joins_with_df);
     assert_eq!(filter_count, 1);
     assert_eq!(probe_rows, Some(expected_probe_scan_rows));
 }

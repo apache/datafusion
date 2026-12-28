@@ -860,11 +860,8 @@ impl ExecutionPlan for FilterExec {
         } else if phase == FilterPushdownPhase::Post
             && config.optimizer.enable_join_dynamic_filter_pushdown
         {
-            // In Post phase, expose conjuncts as rewrite-only filters so a
-            // descendant (such as a `RightMark` `HashJoinExec`) can substitute
-            // its mark column with a probe-side dynamic filter while keeping
-            // this `FilterExec` intact for exact evaluation. Any conjunct that
-            // is not rewritten is stripped before `handle_child_pushdown_result`.
+            // Expose conjuncts for downstream rewriting (e.g. `RightMark`
+            // joins); see `ChildFilterDescription::with_rewrite_only_self_filters`.
             child = child.map(|child| {
                 child.with_rewrite_only_self_filters(
                     split_conjunction(&self.predicate)

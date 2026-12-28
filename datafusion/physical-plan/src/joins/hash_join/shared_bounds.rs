@@ -180,7 +180,7 @@ fn create_membership_predicate(
                 pruning_bitmap,
             )?) as Arc<dyn PhysicalExpr>))
         }
-        // Empty partition - should not create a filter for this
+        // Empty partition contributes no membership predicate
         PushdownStrategy::Empty => Ok(None),
     }
 }
@@ -277,8 +277,7 @@ fn create_bounds_predicate(
 
 /// Combines a membership predicate and a bounds predicate with logical AND.
 ///
-/// Returns `None` when neither is available; callers decide the fallback (e.g.
-/// `lit(false)` for an empty build vs. leaving the filter permissive).
+/// Returns `None` when neither is available (an empty build).
 fn combine_membership_and_bounds(
     membership_expr: Option<Arc<dyn PhysicalExpr>>,
     bounds_expr: Option<Arc<dyn PhysicalExpr>>,
@@ -370,7 +369,8 @@ pub(crate) enum PushdownStrategy {
     /// Use map lookup for large build sides. If `Some` the second field
     /// represents the build side's keys using a bucket bitmap.
     Map(Arc<dyn JoinMembership>, Option<Arc<KeyRangeBitmap>>),
-    /// There was no data in this partition, do not build a dynamic filter for it
+    /// There was no data in this partition (contributes no keys; an all-empty
+    /// build publishes `false`)
     Empty,
 }
 
@@ -738,7 +738,6 @@ impl SharedBuildAccumulator {
                 pushdown,
                 keys_have_null,
             }) => {
-                let is_empty = matches!(pushdown, PushdownStrategy::Empty);
                 let membership_expr = create_membership_predicate(
                     &self.on_right,
                     pushdown,
@@ -747,16 +746,11 @@ impl SharedBuildAccumulator {
                 )?;
                 let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
 
+                // Only an empty build has no membership predicate, and no probe
+                // row can match it.
                 let filter_expr =
-                    match combine_membership_and_bounds(membership_expr, bounds_expr) {
-                        Some(expr) => expr,
-                        // An empty build side cannot match any probe row, so update the
-                        // filter to `false` (matching `build_partitioned_filter`). If a
-                        // non-empty build produced neither membership nor bounds, leave
-                        // the permissive initial filter unchanged.
-                        None if is_empty => lit(false),
-                        None => return Ok(()),
-                    };
+                    combine_membership_and_bounds(membership_expr, bounds_expr)
+                        .unwrap_or_else(|| lit(false));
                 self.dynamic_filter
                     .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)?;
                 Ok(())
