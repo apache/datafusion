@@ -8,7 +8,7 @@ use std::{fmt::Display, hash::Hash, sync::Arc};
 use tokio::sync::watch;
 
 use crate::PhysicalExpr;
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 #[cfg(feature = "proto")]
 use datafusion_common::internal_datafusion_err;
 use datafusion_common::{
@@ -117,6 +117,7 @@ struct Inner {
     /// reset must not publish, see [`DynamicFilterPhysicalExpr::update_for_run`].
     run: u64,
     expr: Arc<dyn PhysicalExpr>,
+    producer_schema: Option<SchemaRef>,
     /// Flag for quick synchronous check if filter is complete.
     /// This is redundant with the watch channel state, but allows us to return immediately
     /// from `wait_complete()` without subscribing if already complete.
@@ -132,6 +133,7 @@ impl Inner {
             generation: 1,
             run: 0,
             expr,
+            producer_schema: None,
             is_complete: false,
         }
     }
@@ -322,7 +324,23 @@ impl DynamicFilterPhysicalExpr {
     /// - When we've computed the probe side's hash table in a HashJoinExec
     /// - After every batch is processed if we update the TopK heap in a SortExec using a TopK approach.
     pub fn update(&self, new_expr: Arc<dyn PhysicalExpr>) -> Result<()> {
-        self.update_inner(None, new_expr)
+        self.update_inner(None, new_expr, None)
+    }
+
+    /// Publish an update with the input schema of the original, unremapped expression.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn update_with_producer_schema(
+        &self,
+        new_expr: Arc<dyn PhysicalExpr>,
+        producer_schema: SchemaRef,
+    ) -> Result<()> {
+        self.update_inner(None, new_expr, Some(producer_schema))
     }
 
     /// The current run. [`Self::reset`] starts a new one.
@@ -353,13 +371,14 @@ impl DynamicFilterPhysicalExpr {
         run: u64,
         new_expr: Arc<dyn PhysicalExpr>,
     ) -> Result<()> {
-        self.update_inner(Some(run), new_expr)
+        self.update_inner(Some(run), new_expr, None)
     }
 
     fn update_inner(
         &self,
         run: Option<u64>,
         new_expr: Arc<dyn PhysicalExpr>,
+        producer_schema: Option<SchemaRef>,
     ) -> Result<()> {
         // Remap the children of the new expression to match the original children
         // We still do this again in `current()` but doing it preventively here
@@ -377,6 +396,9 @@ impl DynamicFilterPhysicalExpr {
         }
         current.generation += 1;
         current.expr = new_expr;
+        if let Some(schema) = producer_schema {
+            current.producer_schema = Some(schema);
+        }
 
         // Publish while holding the lock so concurrent updates and completion
         // cannot reorder notifications. Retain the state for future subscribers.
@@ -413,6 +435,9 @@ impl DynamicFilterPhysicalExpr {
 
         current.generation += 1;
         current.expr = source_state.expr;
+        if current.producer_schema.is_none() {
+            current.producer_schema = source_state.producer_schema;
+        }
         current.is_complete = source_state.is_complete;
         self.state_watch.send_replace(current.state());
         Ok(())
@@ -694,6 +719,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
         &self,
         ctx: &datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalExprNode>> {
+        use crate::expressions::InListExpr;
         use datafusion_proto_models::protobuf;
         use datafusion_proto_models::protobuf::physical_expr_node::ExprType;
 
@@ -725,8 +751,16 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             generation,
             run: _,
             expr,
+            producer_schema,
             is_complete,
         } = inner.read().clone();
+        // Schema-less callers can still supply an IN list validated against
+        // the original input schema.
+        let producer_schema = producer_schema
+            .as_deref()
+            .or_else(|| expr.downcast_ref::<InListExpr>()?.input_schema.as_deref())
+            .map(datafusion_proto_models::datafusion_common::Schema::try_from)
+            .transpose()?;
         let inner_expr = Box::new(ctx.encode_child(&expr)?);
 
         Ok(Some(protobuf::PhysicalExprNode {
@@ -738,6 +772,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
                     generation,
                     inner_expr: Some(inner_expr),
                     is_complete,
+                    producer_schema,
                 },
             ))),
         }))
@@ -771,31 +806,25 @@ impl DynamicFilterPhysicalExpr {
             generation,
             inner_expr,
             is_complete,
+            producer_schema,
         } = df.as_ref();
 
-        // Decode original children
-        let children = children
-            .iter()
-            .map(|c| ctx.decode(c))
-            .collect::<Result<Vec<_>>>()?;
-
-        // Decode remapped children (empty vec means None)
+        let producer_schema =
+            producer_schema.as_ref().map(Schema::try_from).transpose()?;
+        let producer_ctx =
+            ctx.with_schema(producer_schema.as_ref().unwrap_or_else(|| ctx.schema()));
+        let children = producer_ctx.decode_children_expressions(children)?;
         let remapped_children = if remapped_children.is_empty() {
             None
         } else {
-            Some(
-                remapped_children
-                    .iter()
-                    .map(|c| ctx.decode(c))
-                    .collect::<Result<Vec<_>>>()?,
-            )
+            Some(ctx.decode_children_expressions(remapped_children)?)
         };
 
         // Decode the inner expression
         let inner_expr_proto = inner_expr.as_ref().ok_or_else(|| {
             internal_datafusion_err!("Missing inner_expr in PhysicalDynamicFilterNode")
         })?;
-        let inner_expr = ctx.decode(inner_expr_proto)?;
+        let inner_expr = producer_ctx.decode(inner_expr_proto)?;
 
         // Restore the expression_id from the outer PhysicalExprNode
         let expression_id = expr_id.ok_or_else(|| {
@@ -809,6 +838,7 @@ impl DynamicFilterPhysicalExpr {
             generation: *generation,
             run: 0,
             expr: inner_expr,
+            producer_schema: producer_schema.map(Arc::new),
             is_complete: *is_complete,
         };
 

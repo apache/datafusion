@@ -710,6 +710,21 @@ pub mod proto_decode {
             self.schema
         }
 
+        /// Use a different input schema with the same recursive decoder.
+        ///
+        /// # Public Only for Internal Use:
+        ///
+        /// This is not a public API and is for internal use only; see [API policy] for details.
+        ///
+        /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+        #[doc(hidden)]
+        pub fn with_schema<'b>(
+            &'b self,
+            schema: &'b Schema,
+        ) -> PhysicalExprDecodeCtx<'b> {
+            PhysicalExprDecodeCtx::new(schema, self.decoder)
+        }
+
         /// The session this decode runs under, if the decoder supplied one
         /// and it is a `T`.
         ///

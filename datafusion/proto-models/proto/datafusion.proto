@@ -1102,6 +1102,8 @@ message PhysicalDynamicFilterNode {
   uint64 generation = 3;
   PhysicalExprNode inner_expr = 4;
   bool is_complete = 5;
+  // Input schema for children and inner_expr, before consumer remapping.
+  datafusion_common.Schema producer_schema = 9;
 }
 
 message PhysicalSqlSimilarToPatternNode {

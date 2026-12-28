@@ -749,8 +749,9 @@ impl SharedBuildAccumulator {
                 if let Some(filter_expr) =
                     combine_membership_and_bounds(membership_expr, bounds_expr)
                 {
-                    self.dynamic_filter.update(
+                    self.dynamic_filter.update_with_producer_schema(
                         self.preserve_probe_nulls(filter_expr, keys_have_null)?,
+                        Arc::clone(&self.probe_schema),
                     )?;
                 }
                 Ok(())
@@ -820,8 +821,10 @@ impl SharedBuildAccumulator {
                 self.merged_membership_filter(&members, merged_bounds, num_partitions)?
             }
         };
-        self.dynamic_filter
-            .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)
+        self.dynamic_filter.update_with_producer_schema(
+            self.preserve_probe_nulls(filter_expr, keys_have_null)?,
+            Arc::clone(&self.probe_schema),
+        )
     }
 
     /// `members` holds each non-empty partition's id, strategy (an IN list, a
