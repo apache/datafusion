@@ -31,7 +31,9 @@ use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequiremen
 use crate::common::spawn_buffered;
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{ColumnIndex, JoinOn, OnceAsync, build_join_schema};
-use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use crate::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
+};
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
 use crate::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
 use crate::{
@@ -42,7 +44,7 @@ use crate::{
 
 use super::asof_processor::AsOfProcessor;
 use super::input::{BroadcastRightInput, EvaluatedBatchStream, evaluate_stream};
-use super::stream::{AsOfJoinMetrics, AsOfJoinStream};
+use super::stream::AsOfJoinStream;
 
 /// Physical ordered comparison for an ASOF join.
 #[derive(Debug, Clone)]
@@ -369,7 +371,7 @@ impl AsOfJoinExec {
         &self,
         partition: usize,
         context: &Arc<TaskContext>,
-        metrics: &AsOfJoinMetrics,
+        elapsed_compute: &Time,
     ) -> Result<EvaluatedBatchStream> {
         let evaluate = |input| {
             evaluate_stream(
@@ -377,7 +379,7 @@ impl AsOfJoinExec {
                 JoinSide::Right,
                 self.on.iter().map(|(_, right)| right),
                 &self.match_condition.right,
-                metrics.baseline.elapsed_compute(),
+                elapsed_compute,
             )
         };
         let right_partitions = self.right.output_partitioning().partition_count();
@@ -405,10 +407,12 @@ impl AsOfJoinExec {
                     let right = self.right.execute(0, Arc::clone(context))?;
                     let reservation = MemoryConsumer::new("AsOfJoinInput")
                         .register(context.memory_pool());
+                    let build_mem_used = MetricBuilder::new(&self.metrics)
+                        .peak_memory_usage("build_mem_used", partition);
                     Ok(BroadcastRightInput::collect(
                         evaluate(right),
                         reservation,
-                        metrics.build_mem_used.clone(),
+                        build_mem_used,
                     ))
                 })?;
                 Ok(BroadcastRightInput::replay(input))
@@ -605,15 +609,16 @@ impl ExecutionPlan for AsOfJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
+        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let elapsed_compute = metrics.elapsed_compute();
         let left = evaluate_stream(
             self.left.execute(partition, Arc::clone(&context))?,
             JoinSide::Left,
             self.on.iter().map(|(left, _)| left),
             &self.match_condition.left,
-            metrics.baseline.elapsed_compute(),
+            elapsed_compute,
         );
-        let right = self.execute_right(partition, &context, &metrics)?;
+        let right = self.execute_right(partition, &context, elapsed_compute)?;
         let schema = self.schema();
         let column_indices = match self.projection.as_ref() {
             Some(projection) => projection
