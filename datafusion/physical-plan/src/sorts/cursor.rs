@@ -51,6 +51,12 @@ pub trait CursorValues: Debug + Sync + Send {
     fn set_offset(&mut self, offset: usize) {
         let _ = offset;
     }
+
+    /// Bytes these values hold that the array they were made from does not,
+    /// such as a copy made by [`CursorArray::values`]
+    fn copied_size(&self) -> usize {
+        0
+    }
 }
 
 /// A comparable cursor, used by sort operations
@@ -572,6 +578,21 @@ impl CursorValues for StringViewArray {
     fn eq_to_single_row_value(l: &Self, l_idx: usize, r: &Box<[u8]>) -> bool {
         l.value(l_idx).as_bytes() == r.as_ref()
     }
+
+    /// [`CursorArray::values`] compacts the array with `gc`, which copies the
+    /// views and the bytes of values longer than 12 bytes, and shares the nulls.
+    /// Without such values, `gc` shares the views too and returns no data buffer.
+    fn copied_size(&self) -> usize {
+        if self.data_buffers().is_empty() {
+            return 0;
+        }
+        self.views().inner().capacity()
+            + self
+                .data_buffers()
+                .iter()
+                .map(|b| b.capacity())
+                .sum::<usize>()
+    }
 }
 
 /// A collection of sorted, nullable [`CursorValues`]
@@ -685,6 +706,10 @@ impl<T: CursorValues> CursorValues for ArrayValues<T> {
     fn set_offset(&mut self, offset: usize) {
         // Forward to the wrapped values (e.g. caching `PrimitiveValues`).
         self.values.set_offset(offset);
+    }
+
+    fn copied_size(&self) -> usize {
+        self.values.copied_size()
     }
 
     #[inline(always)]
