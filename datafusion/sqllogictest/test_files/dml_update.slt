@@ -423,10 +423,9 @@ SELECT * FROM test_update_false;
 statement ok
 DROP TABLE test_update_false;
 
-# Repeated expressions in the assignments and in the WHERE clause: common
-# subexpression elimination computes them once in a projection below, and the
-# table provider must still receive expressions over the table's own columns
-# (the INT column is cast to BIGINT twice to match the literal)
+# UPDATE with repeated expressions in SET assignments and WHERE (previously failed
+# with "Schema error: No field named __common_expr_*" when CSE rewrote the plan).
+# Verifies affected row counts, updated values, and unchanged rows.
 statement ok
 CREATE TABLE test_update_cse(c0 INT, c1 VARCHAR, c2 BIGINT);
 

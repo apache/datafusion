@@ -299,9 +299,9 @@ SELECT * FROM test_delete_false;
 statement ok
 DROP TABLE test_delete_false;
 
-# Repeated expressions in the WHERE clause: common subexpression elimination
-# computes them once in a projection below the filter, and the table provider
-# must still receive a predicate over the table's own columns
+# DELETE with repeated expressions in WHERE (previously failed with
+# "Schema error: No field named __common_expr_*" when CSE rewrote the filter).
+# Verifies the matching rows are deleted and non-matching / NULL rows remain.
 statement ok
 CREATE TABLE test_delete_cse(c0 INT, c1 VARCHAR);
 
