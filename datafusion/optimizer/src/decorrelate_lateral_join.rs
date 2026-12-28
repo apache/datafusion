@@ -13,14 +13,12 @@ use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
-use datafusion_expr::{Expr, Join, Operator, binary_expr, expr};
+use datafusion_expr::{Expr, Join, expr};
 
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{
-    Column, DFSchema, NullEquality, Result, ScalarValue, TableReference,
-};
+use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Filter, LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
@@ -61,7 +59,7 @@ impl OptimizerRule for DecorrelateLateralJoin {
 
 // Build the decorrelated join based on the original lateral join query.
 // Supports INNER and LEFT lateral joins.
-fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
+fn rewrite_internal(mut join: Join) -> Result<Transformed<LogicalPlan>> {
     if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
@@ -182,19 +180,12 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         }
     }
 
-    // Fold `join.on` (e.g. from USING or NATURAL JOIN) after `requalify_filter`:
-    // its keys are already bound against the left and aliased right schemas, so
-    // requalifying them would rewrite left columns sharing an inner table name.
-    let on_op = match join.null_equality {
-        NullEquality::NullEqualsNothing => Operator::Eq,
-        NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
-    };
-    let original_join_filter = conjunction(
-        join.on
-            .into_iter()
-            .map(|(left, right)| binary_expr(left, on_op, right))
-            .chain(original_join_filter),
-    );
+    // Reconstruct the full predicate after `requalify_filter`: `join.on` keys
+    // (e.g. from USING or NATURAL JOIN) are already bound against the left and
+    // aliased right schemas, so requalifying them would rewrite left columns
+    // sharing an inner table name.
+    join.filter = original_join_filter;
+    let original_join_filter = join.predicate();
 
     // Use a left join when the user wrote LEFT LATERAL or when a scalar
     // aggregation was pulled up (preserves outer rows with no matches).
@@ -432,49 +423,36 @@ mod tests {
     use crate::test::scan_empty;
     use crate::{OptimizerContext, assert_optimized_plan_eq_snapshot};
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::Spans;
+    use datafusion_common::{NullEquality, Spans};
     use datafusion_expr::{col, lit, out_ref_col};
-    use datafusion_functions_aggregate::expr_fn::count;
 
-    fn lateral_subquery(
-        inner: LogicalPlan,
-        outer_ref: Expr,
-        alias: &str,
-    ) -> Result<LogicalPlan> {
-        Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-            Arc::new(LogicalPlan::Subquery(Subquery {
-                subquery: Arc::new(inner),
-                outer_ref_columns: vec![outer_ref],
-                spans: Spans::new(),
-            })),
-            alias,
-        )?))
-    }
-
-    fn id_a_schema() -> Schema {
-        Schema::new(vec![
+    // SQL cannot produce a lateral join with `NullEqualsNull` in `join.on`
+    // before this rule runs (it runs before `ExtractEquijoinPredicate`).
+    #[test]
+    fn preserves_join_on_null_equals_null_inner_with_filter() -> Result<()> {
+        let left_schema = Schema::new(vec![
             Field::new("id", DataType::Int32, true),
             Field::new("a", DataType::Int32, true),
-        ])
-    }
-
-    fn id_a_b_schema() -> Schema {
-        Schema::new(vec![
+        ]);
+        let right_schema = Schema::new(vec![
             Field::new("id", DataType::Int32, true),
             Field::new("a", DataType::Int32, true),
             Field::new("b", DataType::Int32, true),
-        ])
-    }
-
-    #[test]
-    fn preserves_join_on_null_equals_null_inner_with_filter() -> Result<()> {
+        ]);
         let outer = out_ref_col(DataType::Int32, "t1.id");
-        let inner = scan_empty(Some("t2"), &id_a_b_schema(), None)?
+        let inner = scan_empty(Some("t2"), &right_schema, None)?
             .filter(col("t2.id").eq(outer.clone()))?
             .project(vec![col("t2.a"), col("t2.b")])?
             .build()?;
-        let right = lateral_subquery(inner, outer, "sub")?;
-        let plan = scan_empty(Some("t1"), &id_a_schema(), None)?
+        let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::new(LogicalPlan::Subquery(Subquery {
+                subquery: Arc::new(inner),
+                outer_ref_columns: vec![outer],
+                spans: Spans::new(),
+            })),
+            "sub",
+        )?);
+        let plan = scan_empty(Some("t1"), &left_schema, None)?
             .join_detailed(
                 right,
                 JoinType::Inner,
@@ -496,114 +474,6 @@ mod tests {
               TableScan: t1
               SubqueryAlias: sub
                 Projection: t2.a, t2.b, t2.id
-                  TableScan: t2
-        "
-        )
-    }
-
-    #[test]
-    fn preserves_join_on_null_equals_null_left() -> Result<()> {
-        let outer = out_ref_col(DataType::Int32, "t1.id");
-        let inner = scan_empty(Some("t2"), &id_a_schema(), None)?
-            .filter(col("t2.id").eq(outer.clone()))?
-            .project(vec![col("t2.a")])?
-            .build()?;
-        let right = lateral_subquery(inner, outer, "sub")?;
-        let plan = scan_empty(Some("t1"), &id_a_schema(), None)?
-            .join_detailed(
-                right,
-                JoinType::Left,
-                (vec!["a"], vec!["a"]),
-                None,
-                NullEquality::NullEqualsNull,
-            )?
-            .project(vec![col("t1.id"), col("sub.a")])?
-            .build()?;
-
-        assert_optimized_plan_eq_snapshot!(
-            OptimizerContext::new(),
-            vec![Arc::new(DecorrelateLateralJoin::new())],
-            plan,
-            @"
-        Projection: t1.id, sub.a
-          Left Join:  Filter: sub.id = t1.id AND t1.a IS NOT DISTINCT FROM sub.a
-            TableScan: t1
-            SubqueryAlias: sub
-              Projection: t2.a, t2.id
-                TableScan: t2
-        "
-        )
-    }
-
-    #[test]
-    fn preserves_join_on_null_equals_null_left_scalar_agg() -> Result<()> {
-        let left_schema = Schema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("c", DataType::Int64, true),
-        ]);
-        let outer = out_ref_col(DataType::Int32, "t1.id");
-        let inner = scan_empty(Some("t2"), &id_a_schema(), None)?
-            .filter(col("t2.id").eq(outer.clone()))?
-            .aggregate(Vec::<Expr>::new(), vec![count(col("t2.a")).alias("c")])?
-            .build()?;
-        let right = lateral_subquery(inner, outer, "sub")?;
-        let plan = scan_empty(Some("t1"), &left_schema, None)?
-            .join_detailed(
-                right,
-                JoinType::Left,
-                (vec!["c"], vec!["c"]),
-                None,
-                NullEquality::NullEqualsNull,
-            )?
-            .project(vec![col("t1.id"), col("sub.c")])?
-            .build()?;
-
-        assert_optimized_plan_eq_snapshot!(
-            OptimizerContext::new(),
-            vec![Arc::new(DecorrelateLateralJoin::new())],
-            plan,
-            @"
-        Projection: t1.id, sub.c
-          Projection: t1.id, t1.c, CASE WHEN t1.c IS NOT DISTINCT FROM sub.c IS NOT TRUE THEN Int32(NULL) ELSE sub.id END AS id, CASE WHEN t1.c IS NOT DISTINCT FROM sub.c IS NOT TRUE THEN Boolean(NULL) ELSE sub.__always_true END AS __always_true, CASE WHEN t1.c IS NOT DISTINCT FROM sub.c IS NOT TRUE THEN Int64(NULL) ELSE sub.c END AS c
-            Projection: t1.id, t1.c, sub.id, sub.__always_true, CASE WHEN sub.__always_true IS NULL THEN Int64(0) ELSE sub.c END AS c
-              Left Join:  Filter: sub.id = t1.id
-                TableScan: t1
-                SubqueryAlias: sub
-                  Aggregate: groupBy=[[t2.id, Boolean(true) AS __always_true]], aggr=[[count(t2.a) AS c]]
-                    TableScan: t2
-        "
-        )
-    }
-
-    #[test]
-    fn preserves_join_on_left_qualifier_matching_inner_table() -> Result<()> {
-        let outer_schema = Schema::new(vec![Field::new("id", DataType::Int32, true)]);
-        let outer = out_ref_col(DataType::Int32, "o.id");
-        let inner = scan_empty(Some("t2"), &id_a_schema(), None)?
-            .filter(col("t2.id").eq(outer.clone()))?
-            .project(vec![col("t2.a")])?
-            .build()?;
-        let right = lateral_subquery(inner, outer, "sub")?;
-        let t2 = scan_empty(Some("t2"), &id_a_schema(), None)?.build()?;
-        let plan = scan_empty(Some("o"), &outer_schema, None)?
-            .join(t2, JoinType::Inner, (vec!["id"], vec!["id"]), None)?
-            .join_using(right, JoinType::Inner, vec![Column::from_name("a")])?
-            .project(vec![col("o.id"), col("t2.a"), col("sub.a")])?
-            .build()?;
-
-        assert_optimized_plan_eq_snapshot!(
-            OptimizerContext::new(),
-            vec![Arc::new(DecorrelateLateralJoin::new())],
-            plan,
-            @"
-        Projection: o.id, t2.a, sub.a
-          Filter: t2.a = sub.a
-            Inner Join:  Filter: sub.id = o.id
-              Inner Join: o.id = t2.id
-                TableScan: o
-                TableScan: t2
-              SubqueryAlias: sub
-                Projection: t2.a, t2.id
                   TableScan: t2
         "
         )

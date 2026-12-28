@@ -29,7 +29,7 @@ use crate::logical_plan::materialized_cte::{MaterializedCte, MaterializedCtePlan
 use crate::logical_plan::{DmlStatement, Statement, WriteOp};
 use crate::type_coercion::other::coerce_union_type;
 use crate::utils::{
-    check_aggregate_and_window_nesting, check_no_window_functions,
+    check_aggregate_and_window_nesting, check_no_window_functions, conjunction,
     enumerate_grouping_sets, expr_to_columns, exprlist_to_fields,
     find_out_reference_exprs, get_unnested_list_field, grouping_set_expr_count,
     grouping_set_to_exprlist, merge_schema, passthrough_field_index, split_conjunction,
@@ -37,8 +37,8 @@ use crate::utils::{
 use crate::{
     BinaryExpr, CreateMemoryTable, CreateView, Execute, Expr, ExprSchemable, GroupingSet,
     LogicalPlanBuilder, Operator, Prepare, TableProviderFilterPushDown, TableSource,
-    WindowFunctionDefinition, build_asof_join_schema, build_join_schema, expr_vec_fmt,
-    requalify_sides_if_needed,
+    WindowFunctionDefinition, binary_expr, build_asof_join_schema, build_join_schema,
+    expr_vec_fmt, requalify_sides_if_needed,
 };
 
 use crate::logical_plan::information_schema::ColumnsDetail;
@@ -4923,6 +4923,37 @@ impl Join {
         self
     }
 
+    /// Returns the comparison [`Operator`] for [`Self::on`] pairs implied by
+    /// [`Self::null_equality`].
+    ///
+    /// Returns [`Operator::Eq`] for [`NullEquality::NullEqualsNothing`] and
+    /// [`Operator::IsNotDistinctFrom`] for [`NullEquality::NullEqualsNull`].
+    pub fn on_operator(&self) -> Operator {
+        match self.null_equality {
+            NullEquality::NullEqualsNothing => Operator::Eq,
+            NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
+        }
+    }
+
+    /// Returns the complete join predicate combining [`Self::on`] and
+    /// [`Self::filter`] with `AND`, or `None` if both are empty.
+    ///
+    /// Each `(left, right)` pair in [`Self::on`] is compared using
+    /// [`Self::on_operator`], followed by [`Self::filter`].
+    ///
+    /// This does not encode [`Self::null_aware`] or
+    /// [`Self::null_aware_value_keys`]. Callers rewriting a null-aware join
+    /// must preserve those fields separately.
+    pub fn predicate(&self) -> Option<Expr> {
+        let op = self.on_operator();
+        conjunction(
+            self.on
+                .iter()
+                .map(|(left, right)| binary_expr(left.clone(), op, right.clone()))
+                .chain(self.filter.clone()),
+        )
+    }
+
     /// Create Join with input which wrapped with projection, this method is used in physical planning only to help
     /// create the physical join.
     pub fn try_new_with_project_input(
@@ -7608,6 +7639,72 @@ mod tests {
 
             assert_eq!(join.null_equality, NullEquality::NullEqualsNull);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_join_predicate() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let left = Arc::new(table_scan(Some("t1"), &schema, None)?.build()?);
+        let right = Arc::new(table_scan(Some("t2"), &schema, None)?.build()?);
+        let make_join =
+            |on: Vec<(Expr, Expr)>, filter: Option<Expr>, null_equality: NullEquality| {
+                Join::try_new(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    on,
+                    filter,
+                    JoinType::Inner,
+                    JoinConstraint::On,
+                    null_equality,
+                    false,
+                )
+            };
+
+        let empty = make_join(vec![], None, NullEquality::NullEqualsNothing)?;
+        assert_eq!(empty.on_operator(), Operator::Eq);
+        assert_eq!(empty.predicate(), None);
+
+        let filter = col("t1.b").gt(lit(0_i32));
+        let filter_only = make_join(
+            vec![],
+            Some(filter.clone()),
+            NullEquality::NullEqualsNothing,
+        )?;
+        assert_eq!(filter_only.predicate(), Some(filter.clone()));
+
+        let eq_join = make_join(
+            vec![(col("t1.a"), col("t2.a")), (col("t1.b"), col("t2.b"))],
+            Some(filter.clone()),
+            NullEquality::NullEqualsNothing,
+        )?;
+        assert_eq!(
+            eq_join.predicate(),
+            Some(
+                col("t1.a")
+                    .eq(col("t2.a"))
+                    .and(col("t1.b").eq(col("t2.b")))
+                    .and(filter.clone())
+            )
+        );
+
+        let null_eq_join = make_join(
+            vec![(col("t1.a"), col("t2.a"))],
+            Some(filter.clone()),
+            NullEquality::NullEqualsNull,
+        )?;
+        assert_eq!(null_eq_join.on_operator(), Operator::IsNotDistinctFrom);
+        assert_eq!(
+            null_eq_join.predicate(),
+            Some(
+                binary_expr(col("t1.a"), Operator::IsNotDistinctFrom, col("t2.a"))
+                    .and(filter)
+            )
+        );
 
         Ok(())
     }
