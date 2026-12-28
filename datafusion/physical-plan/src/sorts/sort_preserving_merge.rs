@@ -4,7 +4,9 @@
 
 //! [`SortPreservingMergeExec`] merges multiple sorted streams into one sorted stream.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use crate::common::spawn_buffered;
 use crate::execution_plan::LimitBehavior;
@@ -15,10 +17,12 @@ use crate::sorts::streaming_merge::StreamingMergeBuilder;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
-    ExecutionPlanProperties, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream, Statistics, validate_child_count,
+    ExecutionPlanProperties, Partitioning, PlanProperties, RecordBatchStream,
+    ReplaceChildrenOptions, SendableRecordBatchStream, Statistics, validate_child_count,
 };
 
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
 use datafusion_execution::TaskContext;
@@ -27,6 +31,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
+use futures::{Stream, StreamExt};
 use log::{debug, trace};
 
 /// Sort preserving merge execution plan
@@ -327,10 +332,6 @@ impl ExecutionPlan for SortPreservingMergeExec {
         );
         let schema = self.schema();
 
-        let reservation =
-            MemoryConsumer::new(format!("SortPreservingMergeExec[{partition}]"))
-                .register(&context.runtime_env().memory_pool);
-
         match input_partitions {
             0 => internal_err!(
                 "SortPreservingMergeExec requires at least one input partition"
@@ -356,36 +357,18 @@ impl ExecutionPlan for SortPreservingMergeExec {
                     stream
                 }
             },
-            _ => {
-                let receivers = (0..input_partitions)
-                    .map(|partition| {
-                        let stream =
-                            self.input.execute(partition, Arc::clone(&context))?;
-                        Ok(spawn_buffered(stream, 1))
-                    })
-                    .collect::<Result<_>>()?;
-
-                debug!(
-                    "Done setting up sender-receiver for SortPreservingMergeExec::execute"
-                );
-
-                let result = StreamingMergeBuilder::new()
-                    .with_streams(receivers)
-                    .with_schema(schema)
-                    .with_expressions(&self.expr)
-                    .with_metrics(BaselineMetrics::new(&self.metrics, partition))
-                    .with_batch_size(context.session_config().batch_size())
-                    .with_fetch(self.fetch)
-                    .with_reservation(reservation)
-                    .with_round_robin_tie_breaker(self.enable_round_robin_repartition)
-                    .build()?;
-
-                debug!(
-                    "Got stream result from SortPreservingMergeStream::new_from_receivers"
-                );
-
-                Ok(result)
-            }
+            _ => Ok(Box::pin(LazySortPreservingMergeStream {
+                schema,
+                state: LazyMergeState::Pending(Box::new(PendingMerge {
+                    input: Arc::clone(&self.input),
+                    expr: self.expr.clone(),
+                    metrics: self.metrics.clone(),
+                    partition,
+                    context,
+                    fetch: self.fetch,
+                    enable_round_robin_repartition: self.enable_round_robin_repartition,
+                })),
+            })),
         }
     }
 
@@ -568,6 +551,106 @@ impl SortPreservingMergeExec {
         Ok(Arc::new(
             SortPreservingMergeExec::new(ordering, input).with_fetch(fetch),
         ))
+    }
+}
+
+/// Defers executing input partitions and spawning buffered tasks until the
+/// first [`Stream::poll_next`] call so unused streams allocate no resources.
+struct LazySortPreservingMergeStream {
+    schema: SchemaRef,
+    state: LazyMergeState,
+}
+
+enum LazyMergeState {
+    Pending(Box<PendingMerge>),
+    Running(SendableRecordBatchStream),
+    Done,
+}
+
+struct PendingMerge {
+    input: Arc<dyn ExecutionPlan>,
+    expr: LexOrdering,
+    metrics: ExecutionPlanMetricsSet,
+    partition: usize,
+    context: Arc<TaskContext>,
+    fetch: Option<usize>,
+    enable_round_robin_repartition: bool,
+}
+
+impl PendingMerge {
+    fn start(self, schema: SchemaRef) -> Result<SendableRecordBatchStream> {
+        let input_partitions = self.input.output_partitioning().partition_count();
+
+        // Open all input streams before spawning buffered tasks so an error in
+        // a later partition does not spawn tasks for earlier ones.
+        let streams = (0..input_partitions)
+            .map(|partition| self.input.execute(partition, Arc::clone(&self.context)))
+            .collect::<Result<Vec<_>>>()?;
+
+        let receivers = streams
+            .into_iter()
+            .map(|stream| spawn_buffered(stream, 1))
+            .collect();
+
+        debug!("Done setting up sender-receiver for SortPreservingMergeExec::execute");
+
+        let reservation =
+            MemoryConsumer::new(format!("SortPreservingMergeExec[{}]", self.partition))
+                .register(&self.context.runtime_env().memory_pool);
+
+        let result = StreamingMergeBuilder::new()
+            .with_streams(receivers)
+            .with_schema(schema)
+            .with_expressions(&self.expr)
+            .with_metrics(BaselineMetrics::new(&self.metrics, self.partition))
+            .with_batch_size(self.context.session_config().batch_size())
+            .with_fetch(self.fetch)
+            .with_reservation(reservation)
+            .with_round_robin_tie_breaker(self.enable_round_robin_repartition)
+            .build()?;
+
+        debug!("Got stream result from SortPreservingMergeStream::new_from_receivers");
+
+        Ok(result)
+    }
+}
+
+impl RecordBatchStream for LazySortPreservingMergeStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+impl Stream for LazySortPreservingMergeStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        loop {
+            match &mut self.state {
+                LazyMergeState::Running(stream) => {
+                    let item = ready!(stream.poll_next_unpin(cx));
+                    if matches!(item, None | Some(Err(_))) {
+                        self.state = LazyMergeState::Done;
+                    }
+                    return Poll::Ready(item);
+                }
+                LazyMergeState::Done => return Poll::Ready(None),
+                LazyMergeState::Pending(_) => {
+                    let LazyMergeState::Pending(pending) =
+                        std::mem::replace(&mut self.state, LazyMergeState::Done)
+                    else {
+                        unreachable!();
+                    };
+                    match pending.start(Arc::clone(&self.schema)) {
+                        Ok(stream) => self.state = LazyMergeState::Running(stream),
+                        Err(e) => return Poll::Ready(Some(Err(e))),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -845,9 +928,9 @@ mod proto_tests {
 mod tests {
     use std::collections::HashSet;
     use std::fmt::Formatter;
-    use std::pin::Pin;
     use std::sync::Mutex;
-    use std::task::{Context, Poll, Waker, ready};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Waker;
     use std::time::Duration;
 
     use super::*;
@@ -867,16 +950,14 @@ mod tests {
     use crate::{collect, common};
 
     use arrow::array::{
-        ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray,
-        TimestampNanosecondArray,
+        ArrayRef, Int32Array, Int64Array, StringArray, TimestampNanosecondArray,
     };
     use arrow::compute::SortOptions;
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::stats::Precision;
     use datafusion_common::test_util::batches_to_string;
     use datafusion_common::{ColumnStatistics, assert_batches_eq, exec_err};
     use datafusion_common_runtime::SpawnedTask;
-    use datafusion_execution::RecordBatchStream;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::EquivalenceProperties;
@@ -884,7 +965,7 @@ mod tests {
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
-    use futures::{FutureExt, Stream, StreamExt};
+    use futures::FutureExt;
     use insta::assert_snapshot;
     use tokio::time::timeout;
 
@@ -2092,6 +2173,254 @@ mod tests {
             "merge stream yielded data after returning an error"
         );
 
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct TrackingExec {
+        inner: Arc<dyn ExecutionPlan>,
+        execute_count: Arc<AtomicUsize>,
+        poll_count: Arc<AtomicUsize>,
+        fail_partition: Option<usize>,
+    }
+
+    impl DisplayAs for TrackingExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+            write!(f, "TrackingExec")
+        }
+    }
+
+    impl ExecutionPlan for TrackingExec {
+        fn name(&self) -> &'static str {
+            "TrackingExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.inner.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.inner]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn replace_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+            _: ReplaceChildrenOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.execute_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_partition == Some(partition) {
+                return exec_err!("input execute error on partition {partition}");
+            }
+            Ok(Box::pin(TrackingStream {
+                inner: self.inner.execute(partition, context)?,
+                poll_count: Arc::clone(&self.poll_count),
+            }))
+        }
+    }
+
+    struct TrackingStream {
+        inner: SendableRecordBatchStream,
+        poll_count: Arc<AtomicUsize>,
+    }
+
+    impl Stream for TrackingStream {
+        type Item = Result<RecordBatch>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            self.poll_count.fetch_add(1, Ordering::SeqCst);
+            self.inner.poll_next_unpin(cx)
+        }
+    }
+
+    impl RecordBatchStream for TrackingStream {
+        fn schema(&self) -> SchemaRef {
+            self.inner.schema()
+        }
+    }
+
+    fn tracked_merge(
+        input: Arc<dyn ExecutionPlan>,
+        fetch: Option<usize>,
+        fail_partition: Option<usize>,
+    ) -> Result<(SortPreservingMergeExec, Arc<AtomicUsize>, Arc<AtomicUsize>)> {
+        let schema = input.schema();
+        let sort: LexOrdering =
+            [PhysicalSortExpr::new_default(col("a", &schema)?)].into();
+        let execute_count = Arc::new(AtomicUsize::new(0));
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let tracking = Arc::new(TrackingExec {
+            inner: input,
+            execute_count: Arc::clone(&execute_count),
+            poll_count: Arc::clone(&poll_count),
+            fail_partition,
+        });
+        Ok((
+            SortPreservingMergeExec::new(sort, tracking).with_fetch(fetch),
+            execute_count,
+            poll_count,
+        ))
+    }
+
+    fn sorted_i32_input(partitions: &[&[i32]]) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batches: Vec<Vec<RecordBatch>> = partitions
+            .iter()
+            .map(|values| {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from(values.to_vec())) as ArrayRef],
+                )?;
+                Ok(vec![batch])
+            })
+            .collect::<Result<_>>()?;
+        Ok(TestMemoryExec::try_new_exec(&batches, schema, None)?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_defer_task_spawning_until_first_poll() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let input = sorted_i32_input(&[&[1, 3], &[2, 4]])?;
+        let schema = input.schema();
+        let (merge, execute_count, poll_count) = tracked_merge(input, None, None)?;
+
+        let stream = merge.execute(0, task_ctx)?;
+
+        // Give the multi-threaded runtime a chance to run any eagerly spawned tasks.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(stream.schema(), schema);
+        assert_eq!(execute_count.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 0);
+        assert_eq!(merge.metrics().unwrap().iter().count(), 0);
+
+        let batches = common::collect(stream).await?;
+        assert_eq!(execute_count.load(Ordering::SeqCst), 2);
+        assert!(poll_count.load(Ordering::SeqCst) > 0);
+        assert_eq!(merge.metrics().unwrap().output_rows(), Some(4));
+        assert_batches_eq!(
+            [
+                "+---+", "| a |", "+---+", "| 1 |", "| 2 |", "| 3 |", "| 4 |", "+---+",
+            ],
+            &batches
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_drop_without_polling_spawns_nothing() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let blocking_exec = Arc::new(BlockingExec::new(schema, 2));
+        let refs = blocking_exec.refs();
+        let (merge, execute_count, poll_count) =
+            tracked_merge(blocking_exec, None, None)?;
+
+        let stream = merge.execute(0, task_ctx)?;
+        drop(merge);
+
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(stream);
+
+        assert_eq!(execute_count.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 0);
+        assert_strong_count_converges_to_zero(refs).await;
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_deferred_input_execute_error_propagation() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let input = sorted_i32_input(&[&[1, 4], &[2, 5], &[3, 6]])?;
+        let (merge, execute_count, poll_count) = tracked_merge(input, None, Some(1))?;
+
+        let mut stream = merge.execute(0, task_ctx)?;
+        assert_eq!(execute_count.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 0);
+
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("input execute error on partition 1"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(execute_count.load(Ordering::SeqCst), 2);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 0);
+
+        assert!(stream.next().await.is_none());
+        assert_eq!(execute_count.load(Ordering::SeqCst), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_deferred_multi_partition_with_fetch() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let input = sorted_i32_input(&[&[1, 4, 7], &[2, 3, 8]])?;
+        let (merge, execute_count, poll_count) = tracked_merge(input, Some(3), None)?;
+
+        let stream = merge.execute(0, task_ctx)?;
+        assert_eq!(execute_count.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 0);
+
+        let batches = common::collect(stream).await?;
+        assert_eq!(execute_count.load(Ordering::SeqCst), 2);
+        assert_eq!(merge.metrics().unwrap().output_rows(), Some(3));
+        assert_batches_eq!(
+            [
+                "+---+", "| a |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+",
+            ],
+            &batches
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_zero_partition_errors_immediately() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let (merge, _, _) = tracked_merge(sorted_i32_input(&[])?, None, None)?;
+        let err = merge
+            .execute(0, task_ctx)
+            .err()
+            .expect("0-partition execute should fail immediately");
+        assert!(
+            err.to_string()
+                .contains("requires at least one input partition"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }
