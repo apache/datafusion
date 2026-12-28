@@ -397,6 +397,17 @@ fn optimize_projections(
                 left_req_indices.with_plan_exprs(&plan, join.left.schema())?;
             let mut right_indices =
                 right_req_indices.with_plan_exprs(&plan, join.right.schema())?;
+            // The subquery of a lateral join reads columns of the left input
+            // through outer references, which the join's own expressions
+            // don't include.
+            let lateral = match join.right.as_ref() {
+                LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+                right => right,
+            };
+            if let LogicalPlan::Subquery(subquery) = lateral {
+                left_indices = left_indices
+                    .with_exprs(join.left.schema(), &subquery.outer_ref_columns);
+            }
             // Ensure an empty mark join still has a column to qualify mark
             match join.join_type {
                 JoinType::LeftMark if right_indices.indices().is_empty() => {
