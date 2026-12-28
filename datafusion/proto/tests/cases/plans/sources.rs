@@ -546,7 +546,7 @@ async fn roundtrip_compressed_json_array_scan_executes() -> Result<()> {
 #[cfg(not(feature = "avro"))]
 #[test]
 fn avro_scan_decode_returns_error() {
-    let proto = protobuf::PhysicalPlanNode {
+    let proto = PhysicalPlanNode {
         physical_plan_type: Some(
             protobuf::physical_plan_node::PhysicalPlanType::AvroScan(Default::default()),
         ),
