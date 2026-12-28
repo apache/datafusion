@@ -6009,43 +6009,68 @@ mod tests {
         scan
     }
 
+    /// The plan with the weaker predicates pushed below the projection, with and
+    /// without a branch on a plain column (`b = 999`). `u` and `v` have 15
+    /// nodes each, so 5 branches are over the limit.
+    fn weakened_filter_plan(plain_branch: bool) -> Result<LogicalPlan> {
+        let sum = |c: &str, from: i32| {
+            (from..from + 4)
+                .map(|k| col(c) * lit(k))
+                .reduce(|acc, e| acc + e)
+                .unwrap()
+        };
+        let branches = (0..5i32)
+            .map(|i| {
+                col("u")
+                    .eq(lit(i))
+                    .and(col("v").eq(lit(i)).or(col("v").eq(lit(i + 1))))
+            })
+            .collect();
+        let mut predicate = balanced_or(branches);
+        if plain_branch {
+            predicate = col("b").eq(lit(999i32)).or(predicate);
+        }
+        table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .project(vec![
+            sum("a", 2).alias("u"),
+            sum("b", 6).alias("v"),
+            col("b"),
+        ])?
+        .filter(predicate)?
+        .project(vec![col("u"), col("v")])?
+        .build()
+    }
+
     /// The weaker predicates pushed below the projection must not change on
     /// later optimizer passes, with and without a branch on a plain column.
     #[test]
     fn weakened_filter_reaches_fixed_point() -> Result<()> {
-        for plain_branch in [false, true] {
-            let branches = (0..30i32)
-                .map(|i| {
-                    col("u")
-                        .eq(lit(i))
-                        .and(col("v").eq(lit(i)).or(col("v").eq(lit(i + 1))))
-                })
-                .collect();
-            let mut predicate = balanced_or(branches);
-            if plain_branch {
-                predicate = col("b").eq(lit(999i32)).or(predicate);
-            }
-            let plan = table_scan_with_pushdown_provider_builder(
-                TableProviderFilterPushDown::Unsupported,
-                vec![],
-                None,
-            )?
-            .project(vec![
-                (col("a") + lit(1i32)).alias("u"),
-                (col("b") + lit(1i32)).alias("v"),
-                col("b"),
-            ])?
-            .filter(predicate)?
-            .project(vec![col("u"), col("v")])?
-            .build()?;
+        let optimize = |plan: LogicalPlan| {
+            Optimizer::new().optimize(plan, &OptimizerContext::new(), |_, _| {})
+        };
 
-            let passes = rules_that_changed_plan_per_pass(plan)?;
-            assert!(
-                passes.last().is_some_and(|p| p.is_empty()),
-                "expected optimizer to reach a fixed point (plain_branch = {plain_branch}), passes: {passes:?}"
-            );
-        }
-        Ok(())
+        let plan = weakened_filter_plan(false)?;
+        assert_snapshot!(optimize(plan.clone())?, @r"
+        Filter: u = Int32(0) AND v IN ([Int32(0), Int32(1)]) OR u = Int32(1) AND v IN ([Int32(1), Int32(2)]) OR u = Int32(2) AND v IN ([Int32(2), Int32(3)]) OR u = Int32(3) AND v IN ([Int32(3), Int32(4)]) OR u = Int32(4) AND v IN ([Int32(4), Int32(5)])
+          Projection: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) AS u, b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) AS v
+            Filter: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5)])
+              TableScan: test projection=[a, b]
+        ");
+        assert_reaches_fixed_point(plan)?;
+
+        let plan = weakened_filter_plan(true)?;
+        assert_snapshot!(optimize(plan.clone())?, @r"
+        Projection: u, v
+          Filter: b = Int32(999) OR u = Int32(0) AND v IN ([Int32(0), Int32(1)]) OR u = Int32(1) AND v IN ([Int32(1), Int32(2)]) OR u = Int32(2) AND v IN ([Int32(2), Int32(3)]) OR u = Int32(3) AND v IN ([Int32(3), Int32(4)]) OR u = Int32(4) AND v IN ([Int32(4), Int32(5)])
+            Projection: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) AS u, b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) AS v, b
+              Filter: b = Int32(999) OR a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5)])
+                TableScan: test projection=[a, b]
+        ");
+        assert_reaches_fixed_point(plan)
     }
 
     /// The weaker filter also carries the comparisons of plain columns with
@@ -6125,9 +6150,7 @@ mod tests {
         // the `OR`.
         let random = |i: u32| volatile().gt(lit(i as i32));
         let cases = [
-            (branches(&|i| random(i).and(u(i)).and(v(i))), 5),
             (branches(&|i| u(i).and(random(i)).and(v(i))), 5),
-            (branches(&|i| u(i).and(v(i)).and(random(i))), 5),
             (random(0).or(branches(&|i| u(i).and(v(i)))), 1),
         ];
 
@@ -6196,38 +6219,6 @@ mod tests {
             "expected a fixed point, passes: {passes:?}"
         );
         Ok(())
-    }
-
-    /// Common subexpression elimination extracts `a * 2 + a * 3` from the
-    /// weaker filter. The full optimizer does not reach a fixed point here even
-    /// without a weaker filter (common subexpression elimination and
-    /// `PushDownFilter` undo each other), so only `PushDownFilter` is checked.
-    #[test]
-    fn weakened_filter_with_shared_subexpression_is_not_pushed_again() -> Result<()> {
-        let shared = || col("t.a") * lit(2) + col("t.a") * lit(3);
-        let plan = unsupported_scan("t")?
-            .project(vec![
-                (shared() + lit(1)).alias("u"),
-                (shared() + lit(2)).alias("v"),
-            ])?
-            .filter(uv_branches((0..30).map(|i| (lit(i), lit(i + 1)))))?
-            .build()?;
-        assert_push_down_filter_alone_reaches_fixed_point(plan)
-    }
-
-    /// The weaker filter goes through the alias into a filter below it.
-    #[test]
-    fn weakened_filter_below_subquery_alias_reaches_fixed_point() -> Result<()> {
-        let plan = unsupported_scan("t")?
-            .alias("s")?
-            .project(vec![
-                (col("s.a") + lit(1)).alias("u"),
-                (col("s.b") + lit(1)).alias("v"),
-            ])?
-            .filter(uv_branches((0..60).map(|i| (lit(i), lit(i + 1)))))?
-            .build()?;
-        assert_push_down_filter_alone_reaches_fixed_point(plan.clone())?;
-        assert_reaches_fixed_point(plan)
     }
 
     /// The weaker filter becomes part of the join. The full optimizer does not

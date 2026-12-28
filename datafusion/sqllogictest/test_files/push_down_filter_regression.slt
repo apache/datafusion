@@ -1299,3 +1299,105 @@ svc-9 topic-10
 
 statement ok
 drop table tags_t;
+
+# The weaker filter must keep every row that the original filter keeps:
+# `c = 0` only uses a plain column, so it is kept whole in the weaker filter,
+# and `c NOT IN (..)` must not be merged into the `IN` list of the other
+# branches. Rows (0, 0) and (2, 0) match only `c = 0`, and row (3, 3) matches
+# only the `NOT IN` branch. `u` and `v` share no subexpression, so the
+# projection stays in one piece.
+
+statement ok
+CREATE TABLE weak_t(x BIGINT, c INT) AS VALUES
+  (0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (1, 7), (3, 1), (2, 0);
+
+query TT
+EXPLAIN SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE c = 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+logical_plan
+01)Projection: weak_t.x, weak_t.c
+02)--Filter: weak_t.c = Int32(0) OR weak_t.c = Int32(1) AND u = Int64(14) AND v = Int64(30) OR weak_t.c = Int32(2) AND u = Int64(28) AND v = Int64(60) OR weak_t.c NOT IN ([Int32(1), Int32(2), Int32(4), Int32(5)]) AND u = Int64(42) AND v = Int64(90) OR weak_t.c = Int32(4) AND u = Int64(56) AND v = Int64(120) OR weak_t.c = Int32(5) AND u = Int64(70) AND v = Int64(150)
+03)----Projection: weak_t.x * Int64(2) + weak_t.x * Int64(3) + weak_t.x * Int64(4) + weak_t.x * Int64(5) AS u, weak_t.x * Int64(6) + weak_t.x * Int64(7) + weak_t.x * Int64(8) + weak_t.x * Int64(9) AS v, weak_t.x, weak_t.c
+04)------Filter: weak_t.c = Int32(0) OR (weak_t.c NOT IN ([Int32(1), Int32(2), Int32(4), Int32(5)]) OR weak_t.c IN ([Int32(1), Int32(2), Int32(4), Int32(5)])) AND weak_t.x * Int64(2) + weak_t.x * Int64(3) + weak_t.x * Int64(4) + weak_t.x * Int64(5) IN ([Int64(14), Int64(28), Int64(42), Int64(56), Int64(70)]) AND weak_t.x * Int64(6) + weak_t.x * Int64(7) + weak_t.x * Int64(8) + weak_t.x * Int64(9) IN ([Int64(30), Int64(60), Int64(90), Int64(120), Int64(150)])
+05)--------TableScan: weak_t projection=[x, c]
+physical_plan
+01)FilterExec: c@3 = 0 OR c@3 = 1 AND u@0 = 14 AND v@1 = 30 OR c@3 = 2 AND u@0 = 28 AND v@1 = 60 OR c@3 NOT IN (SET) ([1, 2, 4, 5]) AND u@0 = 42 AND v@1 = 90 OR c@3 = 4 AND u@0 = 56 AND v@1 = 120 OR c@3 = 5 AND u@0 = 70 AND v@1 = 150, projection=[x@2, c@3]
+02)--ProjectionExec: expr=[x@0 * 2 + x@0 * 3 + x@0 * 4 + x@0 * 5 as u, x@0 * 6 + x@0 * 7 + x@0 * 8 + x@0 * 9 as v, x@0 as x, c@1 as c]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+04)------FilterExec: c@1 = 0 OR (c@1 NOT IN (SET) ([1, 2, 4, 5]) OR c@1 IN (SET) ([1, 2, 4, 5])) AND x@0 * 2 + x@0 * 3 + x@0 * 4 + x@0 * 5 IN (SET) ([14, 28, 42, 56, 70]) AND x@0 * 6 + x@0 * 7 + x@0 * 8 + x@0 * 9 IN (SET) ([30, 60, 90, 120, 150])
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE c = 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+0 0
+1 1
+2 0
+2 2
+3 3
+4 4
+5 5
+
+# A volatile branch would run twice if it were copied into the weaker filter,
+# so no weaker filter is pushed.
+
+query TT
+EXPLAIN SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE random() >= 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+logical_plan
+01)Projection: weak_t.x, weak_t.c
+02)--Filter: random() >= Float64(0) OR weak_t.c = Int32(1) AND u = Int64(14) AND v = Int64(30) OR weak_t.c = Int32(2) AND u = Int64(28) AND v = Int64(60) OR weak_t.c NOT IN ([Int32(1), Int32(2), Int32(4), Int32(5)]) AND u = Int64(42) AND v = Int64(90) OR weak_t.c = Int32(4) AND u = Int64(56) AND v = Int64(120) OR weak_t.c = Int32(5) AND u = Int64(70) AND v = Int64(150)
+03)----Projection: weak_t.x * Int64(2) + weak_t.x * Int64(3) + weak_t.x * Int64(4) + weak_t.x * Int64(5) AS u, weak_t.x * Int64(6) + weak_t.x * Int64(7) + weak_t.x * Int64(8) + weak_t.x * Int64(9) AS v, weak_t.x, weak_t.c
+04)------TableScan: weak_t projection=[x, c]
+physical_plan
+01)FilterExec: random() >= 0 OR c@3 = 1 AND u@0 = 14 AND v@1 = 30 OR c@3 = 2 AND u@0 = 28 AND v@1 = 60 OR c@3 NOT IN (SET) ([1, 2, 4, 5]) AND u@0 = 42 AND v@1 = 90 OR c@3 = 4 AND u@0 = 56 AND v@1 = 120 OR c@3 = 5 AND u@0 = 70 AND v@1 = 150, projection=[x@2, c@3]
+02)--ProjectionExec: expr=[x@0 * 2 + x@0 * 3 + x@0 * 4 + x@0 * 5 as u, x@0 * 6 + x@0 * 7 + x@0 * 8 + x@0 * 9 as v, x@0 as x, c@1 as c]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE random() >= 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+0 0
+1 1
+1 7
+2 0
+2 2
+3 1
+3 3
+4 4
+5 5
+
+statement ok
+drop table weak_t;
