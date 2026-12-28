@@ -28,6 +28,8 @@ pub mod groups_accumulator;
 pub mod interval_arithmetic;
 pub mod operator;
 pub mod placement;
+#[doc(hidden)]
+pub mod projection_inlining;
 pub mod signature;
 pub mod sort_properties;
 pub mod statistics;

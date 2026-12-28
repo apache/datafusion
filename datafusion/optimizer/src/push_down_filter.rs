@@ -62,6 +62,8 @@ use datafusion_expr::{
     TableProviderFilterPushDown, and, or,
 };
 
+use datafusion_expr_common::projection_inlining::exceeds_projection_inlining_bloat;
+
 use crate::extract_leaf_expressions::is_pure_extraction_projection;
 use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
@@ -1448,11 +1450,6 @@ impl OptimizerRule for PushDownFilter {
     }
 }
 
-/// Maximum number of additional [`Expr`] AST nodes introduced by duplicating
-/// projected expressions when pushing a filter past a projection (matching
-/// Apache Calcite's default bloat limit).
-const MAX_PROJECTION_INLINING_BLOAT: usize = 100;
-
 /// Counts the number of [`Expr`] AST nodes in `expr`.
 fn expr_node_count(expr: &Expr) -> usize {
     let mut count = 0;
@@ -1460,143 +1457,60 @@ fn expr_node_count(expr: &Expr) -> usize {
         count += 1;
         Ok(TreeNodeRecursion::Continue)
     })
-    .unwrap();
+    .expect("closure never fails");
     count
 }
 
-/// Partitions `predicates` into those that can be inlined without exceeding
-/// [`MAX_PROJECTION_INLINING_BLOAT`] and those that stay above the projection
-/// (appended to `keep_predicates`).
-///
-/// For each projected column `c` with AST size `s_c`, referencing `c` `k` times
-/// introduces `(k - 1) * (s_c - 1)` extra AST nodes beyond a single evaluation:
-/// plain columns and literals (`s_c == 1`) and single references (`k == 1`)
-/// contribute zero bloat. If `c` is already referenced by `keep_predicates`,
-/// the projection must evaluate `c` once above, so inlining `c` `k` times below
-/// introduces `k * (s_c - 1)` extra AST nodes.
+/// Counts how often `predicate` uses each column of `pushable_map`.
+fn pushable_column_uses<'a>(
+    predicate: &Expr,
+    pushable_map: &'a HashMap<Column, &Expr>,
+) -> HashMap<&'a Column, usize> {
+    let mut uses = HashMap::new();
+    predicate
+        .apply(|e| {
+            if let Expr::Column(c) = e
+                && let Some((column, _)) = pushable_map.get_key_value(c)
+            {
+                *uses.entry(column).or_default() += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("closure never fails");
+    uses
+}
+
+/// Partitions `predicates` into those that can be inlined below the projection
+/// and those that stay above it (appended to `keep_predicates`), using the same
+/// rule as the physical `ProjectionExec::gather_filters_for_pushdown`: see
+/// [`exceeds_projection_inlining_bloat`].
 fn partition_bloated_predicates(
     predicates: Vec<Expr>,
     pushable_map: &HashMap<Column, &Expr>,
     keep_predicates: &mut Vec<Expr>,
 ) -> Vec<Expr> {
-    if predicates.is_empty() {
-        return predicates;
-    }
-
-    let mut expr_sizes: HashMap<&Column, usize> = HashMap::new();
-    let mut size_of = |col: &Column| -> usize {
-        if let Some(&size) = expr_sizes.get(col) {
-            return size;
-        }
-        let Some((key, expr)) = pushable_map.get_key_value(col) else {
-            return 1;
-        };
-        let size = expr_node_count(expr);
-        expr_sizes.insert(key, size);
-        size
-    };
-
-    let mut kept_cols: HashSet<&Column> = HashSet::new();
-    for expr in keep_predicates.iter() {
-        expr.apply(|e| {
-            if let Expr::Column(c) = e
-                && let Some((key, _)) = pushable_map.get_key_value(c)
-            {
-                kept_cols.insert(key);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
-    }
-
-    let col_bloat = |col: &Column,
-                     cnt: usize,
-                     kept_cols: &HashSet<&Column>,
-                     size_of: &mut dyn FnMut(&Column) -> usize|
-     -> usize {
-        let extra_nodes = size_of(col).saturating_sub(1);
-        let effective_cnt = cnt.saturating_add(usize::from(kept_cols.contains(col)));
-        effective_cnt.saturating_sub(1).saturating_mul(extra_nodes)
-    };
-
-    let sum_bloat = |counts: &HashMap<&Column, usize>,
-                     kept_cols: &HashSet<&Column>,
-                     size_of: &mut dyn FnMut(&Column) -> usize|
-     -> usize {
-        counts.iter().fold(0usize, |acc, (&col, &cnt)| {
-            acc.saturating_add(col_bloat(col, cnt, kept_cols, size_of))
-        })
-    };
-
-    // Pass 1: count references per conjunct and reject any single conjunct
-    // whose inlining bloat exceeds the limit.
-    let mut remaining: Vec<(Expr, HashMap<&Column, usize>)> =
-        Vec::with_capacity(predicates.len());
-    let mut total_ref_counts: HashMap<&Column, usize> = HashMap::new();
-
-    for expr in predicates {
-        let mut ref_counts: HashMap<&Column, usize> = HashMap::new();
-        expr.apply(|e| {
-            if let Expr::Column(c) = e
-                && let Some((key, _)) = pushable_map.get_key_value(c)
-            {
-                *ref_counts.entry(key).or_insert(0) += 1;
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
-
-        let conjunct_bloat = sum_bloat(&ref_counts, &kept_cols, &mut size_of);
-
-        if conjunct_bloat > MAX_PROJECTION_INLINING_BLOAT {
-            kept_cols.extend(ref_counts.keys().copied());
-            keep_predicates.push(expr);
-        } else {
-            for (&col, &cnt) in &ref_counts {
-                *total_ref_counts.entry(col).or_insert(0) += cnt;
-            }
-            remaining.push((expr, ref_counts));
-        }
-    }
-
-    // Pass 2: check combined bloat across the remaining conjuncts so many
-    // separate AND conjuncts referencing the same projected expression cannot
-    // bypass the limit or oscillate across optimizer passes.
-    let mut total_bloat = sum_bloat(&total_ref_counts, &kept_cols, &mut size_of);
-
-    if total_bloat <= MAX_PROJECTION_INLINING_BLOAT {
-        return remaining.into_iter().map(|(expr, _)| expr).collect();
-    }
-
-    // Greedily reject the highest-bloat columns until the remaining bloat is
-    // within budget so unrelated low-bloat predicates can still push down.
-    let mut col_bloats: Vec<(&Column, usize)> = total_ref_counts
+    let references = predicates
         .iter()
-        .filter_map(|(&col, &cnt)| {
-            let bloat = col_bloat(col, cnt, &kept_cols, &mut size_of);
-            (bloat > 0).then_some((col, bloat))
-        })
-        .collect();
-    col_bloats.sort_unstable_by(|(c1, b1), (c2, b2)| b2.cmp(b1).then_with(|| c1.cmp(c2)));
+        .map(|predicate| pushable_column_uses(predicate, pushable_map))
+        .collect::<Vec<_>>();
+    let kept_columns = keep_predicates
+        .iter()
+        .flat_map(|predicate| pushable_column_uses(predicate, pushable_map))
+        .map(|(column, _)| column)
+        .collect::<HashSet<_>>();
+    let exceeds_bloat =
+        exceeds_projection_inlining_bloat(&references, &kept_columns, |column| {
+            expr_node_count(pushable_map[column])
+        });
 
-    let mut bloated_cols: HashSet<&Column> = HashSet::new();
-    for (col, bloat) in col_bloats {
-        if total_bloat <= MAX_PROJECTION_INLINING_BLOAT {
-            break;
-        }
-        bloated_cols.insert(col);
-        total_bloat = total_bloat.saturating_sub(bloat);
-    }
-
-    let mut push_predicates = Vec::with_capacity(remaining.len());
-    for (expr, ref_counts) in remaining {
-        if ref_counts.keys().any(|col| bloated_cols.contains(col)) {
-            keep_predicates.push(expr);
+    let mut push_predicates = Vec::with_capacity(predicates.len());
+    for (predicate, exceeds_bloat) in predicates.into_iter().zip(exceeds_bloat) {
+        if exceeds_bloat {
+            keep_predicates.push(predicate);
         } else {
-            push_predicates.push(expr);
+            push_predicates.push(predicate);
         }
     }
-
     push_predicates
 }
 
@@ -2002,6 +1916,7 @@ fn expr_columns(exprs: &[Expr]) -> HashSet<Column> {
 
 #[cfg(test)]
 mod tests {
+    use datafusion_expr_common::projection_inlining::MAX_PROJECTION_INLINING_BLOAT;
     use std::cmp::Ordering;
     use std::fmt::{Debug, Formatter};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
