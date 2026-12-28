@@ -232,8 +232,15 @@ impl PartitionBounds {
 #[derive(Debug, Clone)]
 pub(crate) struct GlobalFilterOptions {
     /// Use an InList when all partitions together have at most this many
-    /// distinct keys (`hash_join_dynamic_filter_inlist_max_distinct_values`).
+    /// distinct keys (`hash_join_inlist_pushdown_max_distinct_values`).
     pub(crate) inlist_max_distinct_values: usize,
+    /// Use an InList when the merged list of all partitions has at most this many
+    /// bytes (`hash_join_inlist_pushdown_max_size`).
+    pub(crate) inlist_max_size: usize,
+    /// Scans prune containers with the min/max of an InList only up to this many
+    /// values (`max_in_list_size` of parquet). Longer InLists carry a
+    /// [`KeyRangeBitmap`] for that.
+    pub(crate) inlist_max_prunable_values: usize,
     pub(crate) bloom_filter: BloomFilterOptions,
     /// Pool that the bloom filter memory is charged to. `None` (tests only)
     /// does not track the memory.
@@ -245,11 +252,12 @@ impl GlobalFilterOptions {
         let optimizer = &config.optimizer;
         Self {
             inlist_max_distinct_values: optimizer
-                .hash_join_dynamic_filter_inlist_max_distinct_values,
+                .hash_join_inlist_pushdown_max_distinct_values,
+            inlist_max_size: optimizer.hash_join_inlist_pushdown_max_size,
+            inlist_max_prunable_values: config.execution.parquet.max_in_list_size,
             bloom_filter: BloomFilterOptions {
                 fpp: optimizer.hash_join_bloom_filter_fpp,
                 max_bytes: optimizer.hash_join_bloom_filter_max_bytes,
-                max_fpp: optimizer.hash_join_bloom_filter_max_fpp,
             },
             memory_pool: None,
         }
@@ -979,10 +987,10 @@ impl SharedBuildAccumulator {
     /// ```
     ///
     /// `min` and `max` are the global bounds. `membership` is an InList of the
-    /// keys of all partitions when they have at most
-    /// `hash_join_dynamic_filter_inlist_max_distinct_values` distinct keys together,
-    /// and a [`BloomFilterExpr`] otherwise. The filter is true for every build
-    /// key, whatever the partitioning of the build and probe sides, so it is
+    /// keys of all partitions when they fit the limits of one InList together
+    /// (`hash_join_inlist_pushdown_max_distinct_values` and
+    /// `hash_join_inlist_pushdown_max_size`), and a [`BloomFilterExpr`] otherwise.
+    /// The filter is true for every build key, whatever the partitioning of the build and probe sides, so it is
     /// correct for hash, range and collect-left joins.
     fn build_global_filter(
         &self,
@@ -1008,14 +1016,19 @@ impl SharedBuildAccumulator {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
+        let options = &self.global_filter_options;
         // The partitions hold disjoint keys, so the sum of their distinct counts
         // is the number of distinct keys of the build side.
         let in_list_values = match &in_lists {
-            Some(in_lists)
-                if num_distinct
-                    <= self.global_filter_options.inlist_max_distinct_values =>
-            {
+            Some(in_lists) if num_distinct <= options.inlist_max_distinct_values => {
+                // Check the size of the merged list: the arrays of the partitions
+                // can have a large capacity for few keys.
                 concat_in_lists(in_lists)?
+                    .map(|values| distinct_values(&values))
+                    .transpose()?
+                    .filter(|values| {
+                        values.get_array_memory_size() <= options.inlist_max_size
+                    })
             }
             _ => None,
         };
@@ -1027,10 +1040,22 @@ impl SharedBuildAccumulator {
         if let Some(values) = in_list_values {
             let in_list = create_in_list_predicate(
                 &self.on_right,
-                &distinct_values(&values)?,
+                &values,
                 self.probe_schema.as_ref(),
             )?;
-            self.update_filter(&rest, Some(in_list))?;
+            let bitmap = (num_distinct > options.inlist_max_prunable_values)
+                .then(|| self.merge_pruning_bitmaps(&non_empty, rest.bounds.as_ref()))
+                .flatten();
+            let membership = match bitmap {
+                Some(bitmap) => {
+                    let pruning =
+                        BloomFilterExpr::new(self.on_right.clone(), None, Some(bitmap));
+                    Arc::new(BinaryExpr::new(in_list, Operator::And, Arc::new(pruning)))
+                        as Arc<dyn PhysicalExpr>
+                }
+                None => in_list,
+            };
+            self.update_filter(&rest, Some(membership))?;
             return Ok(None);
         }
         if self.bounds_are_exact(rest.bounds.as_ref(), num_distinct) {
@@ -1042,8 +1067,8 @@ impl SharedBuildAccumulator {
         let bloom_filter = BloomFilterBuilder::try_new(
             non_empty.into_iter().map(|p| p.keys).collect(),
             num_distinct,
-            self.global_filter_options.bloom_filter,
-            self.global_filter_options.pool(),
+            options.bloom_filter,
+            options.pool(),
         );
         match bloom_filter {
             Some(bloom_filter) => Ok(Some(PendingFilter { bloom_filter, rest })),
@@ -1571,7 +1596,7 @@ mod tests {
     #[test]
     fn dictionaries_that_overflow_together_use_the_bloom_filter() {
         // Above the limit of the global InList, and below it
-        for limit in [20, 1000] {
+        for limit in [150, 1000] {
             let mut acc = make_partitioned_expr_accumulator_for_test(2);
             acc.global_filter_options.inlist_max_distinct_values = limit;
             acc.build_filter_for_test(FinalizeInput::Partitioned(
@@ -1735,21 +1760,22 @@ mod tests {
         assert_eq!(Arc::strong_count(&values), 1);
     }
 
+    fn in_list_partition(keys: Vec<i32>) -> PartitionStatus {
+        PartitionStatus::Reported(PartitionData {
+            pushdown: in_list(&keys),
+            bounds: bounds(*keys.iter().min().unwrap(), *keys.iter().max().unwrap()),
+            keys_have_null: false,
+            num_distinct: keys.len(),
+            keys: array_keys(Arc::new(Int32Array::from(keys))),
+        })
+    }
+
     /// Partitions that each fit an InList but together exceed the InList limit get
     /// a bloom filter of all their keys.
     #[test]
     fn partitioned_inlists_over_global_limit_use_bloom_filter() {
         let mut acc = make_partitioned_expr_accumulator_for_test(2);
         acc.global_filter_options.inlist_max_distinct_values = 3;
-        let in_list_partition = |keys: Vec<i32>| {
-            PartitionStatus::Reported(PartitionData {
-                pushdown: in_list(&keys),
-                bounds: bounds(*keys.iter().min().unwrap(), *keys.iter().max().unwrap()),
-                keys_have_null: false,
-                num_distinct: keys.len(),
-                keys: array_keys(Arc::new(Int32Array::from(keys))),
-            })
-        };
         acc.build_filter_for_test(FinalizeInput::Partitioned(vec![
             in_list_partition(vec![1, 3]),
             in_list_partition(vec![5, 7]),
@@ -1774,6 +1800,67 @@ mod tests {
         let expr = current_expr(&acc);
         let and = binary_expr(&expr);
         assert_in_list_column_values(and.right(), "probe_key", 0, &[1, 3, 5, 7]);
+    }
+
+    /// The merged InList of the partitions exceeds the size limit of an InList.
+    #[test]
+    fn partitioned_inlists_over_global_size_limit_use_bloom_filter() {
+        let partitions = || {
+            FinalizeInput::Partitioned(
+                [vec![1, 3], vec![5, 7]]
+                    .into_iter()
+                    .map(in_list_partition)
+                    .collect(),
+            )
+        };
+        let merged = concat_in_lists(&[
+            Arc::new(Int32Array::from(vec![1, 3])),
+            Arc::new(Int32Array::from(vec![5, 7])),
+        ]);
+        let size = distinct_values(&merged.unwrap().unwrap())
+            .unwrap()
+            .get_array_memory_size();
+        for (max_size, membership) in [(size, "IN (SET)"), (size - 1, "bloom_filter")] {
+            let mut acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.global_filter_options.inlist_max_size = max_size;
+            acc.build_filter_for_test(partitions()).unwrap();
+            let expr = current_expr(&acc).to_string();
+            assert!(expr.contains(membership), "{max_size}: {expr}");
+        }
+    }
+
+    /// Scans prune containers with an InList only up to a number of values. A
+    /// longer InList carries a bitmap of the key ranges instead.
+    #[test]
+    fn long_inlist_carries_pruning_bitmap() {
+        // 21 keys in all, with a gap between the partitions
+        let partitions = || {
+            FinalizeInput::Partitioned(vec![
+                in_list_partition((0..10).map(|k| k * 2).collect()),
+                in_list_partition((0..11).map(|k| 10_000 + k * 2).collect()),
+            ])
+        };
+        for (max_prunable, has_bitmap) in [(20, true), (21, false)] {
+            let mut acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.global_filter_options.inlist_max_prunable_values = max_prunable;
+            acc.build_filter_for_test(partitions()).unwrap();
+            let expr = current_expr(&acc);
+            let membership = Arc::clone(binary_expr(&expr).right());
+            if has_bitmap {
+                let and = binary_expr(&membership);
+                assert_eq!(in_list_expr(and.left()).list().len(), 21);
+                let pruning = and.right().downcast_ref::<BloomFilterExpr>().unwrap();
+                assert!(!pruning.has_filter());
+                let bitmap = pruning.pruning_bitmap().unwrap();
+                assert!(bitmap.may_contain_range(0, 18));
+                assert!(!bitmap.may_contain_range(4000, 6000));
+            } else {
+                assert_eq!(in_list_expr(&membership).list().len(), 21);
+            }
+            let keys = (0..10_100).collect();
+            let kept = eval_bool(&expr, keys).into_iter().filter(|v| *v).count();
+            assert_eq!(kept, 21);
+        }
     }
 
     /// A partition InList holds every build row; the global InList holds each

@@ -45,9 +45,6 @@ pub(crate) struct BloomFilterOptions {
     /// Largest filter, in bytes. A build side that needs a larger filter at
     /// `fpp` gets no bloom filter.
     pub(crate) max_bytes: usize,
-    /// Do not use the filter when its estimated false positive probability is
-    /// above this value.
-    pub(crate) max_fpp: f64,
 }
 
 impl BloomFilterOptions {
@@ -69,6 +66,10 @@ impl BloomFilterOptions {
 /// The filters that tasks fill at the same time use at most this many times
 /// [`BloomFilterOptions::max_bytes`] together.
 const MAX_FILL_MEMORY_FACTOR: usize = 4;
+
+/// A filter whose estimated false positive probability is above this value is
+/// saturated. It costs CPU time for each probe row and removes few rows.
+const MAX_FPP: f64 = 0.15;
 
 fn parquet_err(e: parquet::errors::ParquetError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
@@ -270,8 +271,7 @@ impl Filter {
     /// Folds the filter. `None` when it is saturated.
     fn finish(mut self, options: BloomFilterOptions) -> Option<Self> {
         self.filter.fold_to_target_fpp(options.fpp);
-        // A saturated filter costs CPU time and removes almost no rows
-        if self.filter.estimated_fpp() > options.max_fpp {
+        if self.filter.estimated_fpp() > MAX_FPP {
             return None;
         }
         self.reservation.resize(self.filter.num_blocks() * 32);
@@ -477,7 +477,6 @@ mod tests {
     const OPTIONS: BloomFilterOptions = BloomFilterOptions {
         fpp: 0.01,
         max_bytes: 8 * 1024 * 1024,
-        max_fpp: 0.15,
     };
 
     fn unbounded() -> Arc<dyn MemoryPool> {

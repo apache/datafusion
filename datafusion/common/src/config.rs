@@ -1879,70 +1879,54 @@ config_namespace! {
         pub hash_join_single_partition_threshold_rows: usize, default = 1024 * 128
 
         /// Maximum size in bytes for the build side of a hash join to be pushed down as an InList expression for dynamic filtering.
-        /// Build sides larger than this will use hash table lookups instead.
-        /// Set to 0 to always use hash table lookups.
+        /// Build sides larger than this will use a bloom filter instead.
+        /// Set to 0 to always use a bloom filter.
         ///
         /// InList pushdown can be more efficient for small build sides because it can result in better
         /// statistics pruning as well as use any bloom filters present on the scan side.
         /// InList expressions are also more transparent and easier to serialize over the network in distributed uses of DataFusion.
         /// On the other hand InList pushdown requires making a copy of the data and thus adds some overhead to the build side and uses more memory.
         ///
-        /// This setting is per-partition, so we may end up using `hash_join_inlist_pushdown_max_size` * `target_partitions` memory.
+        /// This limit applies to each partition, and to the InList of the keys of all partitions.
+        /// While the partitions report their keys, a join may use `hash_join_inlist_pushdown_max_size` * `target_partitions` memory.
         ///
-        /// The default is 128kB per partition.
+        /// The default is 128kB.
         /// This should allow point lookup joins (e.g. joining on a unique primary key) to use InList pushdown in most cases
         /// but avoids excessive memory usage or overhead for larger joins.
         pub hash_join_inlist_pushdown_max_size: usize, default = 128 * 1024
 
         /// Maximum number of distinct values (rows) in the build side of a hash join to be pushed down as an InList expression for dynamic filtering.
-        /// Build sides with more rows than this will use hash table lookups instead.
-        /// Set to 0 to always use hash table lookups.
+        /// Build sides with more rows than this will use a bloom filter instead.
+        /// Set to 0 to always use a bloom filter.
         ///
         /// This provides an additional limit beyond `hash_join_inlist_pushdown_max_size` to prevent
-        /// very large IN lists that might not provide much benefit over hash table lookups.
+        /// very large IN lists that might not provide much benefit over a bloom filter.
         ///
         /// This uses the deduplicated row count once the build side has been evaluated.
+        /// It applies to each partition, and to the InList of the keys of all partitions.
         ///
-        /// The default is 150 values per partition.
+        /// The default is 150 values.
         /// This is inspired by Trino's `max-filter-keys-per-column` setting.
         /// See: <https://trino.io/docs/current/admin/dynamic-filtering.html#dynamic-filter-collection-thresholds>
         pub hash_join_inlist_pushdown_max_distinct_values: usize, default = 150
 
-        /// Maximum number of distinct build side keys, over all partitions of a hash join,
-        /// for the global dynamic filter to test membership with one InList of all keys.
-        /// Above this limit the dynamic filter uses a bloom filter
-        /// (see `hash_join_bloom_filter_fpp`).
+        /// Target false positive probability of each bloom filter in the dynamic
+        /// filter of a hash join. No bloom filter is built for a value outside
+        /// of the range (0, 1).
         ///
-        /// Every partition must also use an InList by itself
-        /// (`hash_join_inlist_pushdown_max_distinct_values` and `hash_join_inlist_pushdown_max_size`).
-        /// For larger sets, a bloom filter is cheaper per probe row than an InList.
-        pub hash_join_dynamic_filter_inlist_max_distinct_values: usize, default = 20
-
-        /// Target false positive probability of the bloom filter in the dynamic
-        /// filter of a hash join.
-        ///
-        /// When the build side of a hash join has more distinct keys than
-        /// `hash_join_dynamic_filter_inlist_max_distinct_values` (over all partitions),
-        /// the dynamic filter tests probe rows against one bloom filter of all
-        /// build side keys. After every build partition reports its number of
-        /// distinct keys, the join sizes the filter for their sum at this
-        /// probability, and the build tasks fill it together.
+        /// A dynamic filter tests probe rows against a bloom filter when the build
+        /// side has too many keys for an InList (see
+        /// `hash_join_inlist_pushdown_max_distinct_values` and
+        /// `hash_join_inlist_pushdown_max_size`). The join sizes the filter for the
+        /// number of distinct keys that it holds.
         pub hash_join_bloom_filter_fpp: f64, default = 0.01
 
-        /// Maximum size, in bytes, of the bloom filter in the dynamic filter of a
-        /// hash join. A build side that needs a larger
-        /// filter at `hash_join_bloom_filter_fpp` gets no bloom filter: such a
-        /// large build side is rarely selective, so the filter is too big to be
-        /// useful. The dynamic filter then tests only the min/max bounds (and
+        /// Maximum size, in bytes, of each bloom filter in the dynamic filter of a
+        /// hash join. No bloom filter is built when the keys need a larger filter
+        /// at `hash_join_bloom_filter_fpp`: a build side with so many keys is rarely
+        /// selective. The dynamic filter then tests only the min/max bounds (and
         /// keeps key range pruning).
         pub hash_join_bloom_filter_max_bytes: usize, default = 8 * 1024 * 1024
-
-        /// The bloom filter of a hash join dynamic filter is not used when its
-        /// estimated false positive probability is above this value (the filter
-        /// is saturated, a safety net). Then the dynamic filter tests only the
-        /// min/max bounds of the build keys, because a saturated filter removes few rows and costs
-        /// CPU time for each probe row.
-        pub hash_join_bloom_filter_max_fpp: f64, default = 0.15
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are
