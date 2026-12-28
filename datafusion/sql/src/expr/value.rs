@@ -78,6 +78,23 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             &signed_number
         };
 
+        // PostgreSQL keeps the radix prefix in the numeric token.
+        let radix = match unsigned_number.as_bytes() {
+            [b'0', b'x' | b'X', ..] => Some(16),
+            [b'0', b'o' | b'O', ..] => Some(8),
+            [b'0', b'b' | b'B', ..] => Some(2),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            let value =
+                u128::from_str_radix(&unsigned_number[2..], radix).map_err(|_| {
+                    DataFusionError::from(ParserError(format!(
+                        "Cannot parse {signed_number} as a base-{radix} integer"
+                    )))
+                })?;
+            return self.parse_sql_number(&value.to_string(), negative);
+        }
+
         // Try to parse as i64 first, then u64 if negative is false, then decimal or f64
 
         if let Ok(n) = signed_number.parse::<i64>() {
