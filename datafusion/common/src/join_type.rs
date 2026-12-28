@@ -132,6 +132,24 @@ impl JoinType {
     /// It is only correct to push these filters below a join for preserved
     /// inputs.
     ///
+    /// # Difference from [`Self::on_lr_is_preserved`]
+    ///
+    /// That method is for filters in the `ON` clause. The same filter can be safe
+    /// to push down from a `WHERE` but not from an `ON`:
+    ///
+    /// ```sql
+    /// -- Only returns EU customers, so customers can be filtered before the join
+    /// SELECT * FROM customers c LEFT JOIN orders o ON o.cid = c.id
+    /// WHERE c.region = 'EU'
+    ///
+    /// -- Returns every customer, with NULLs for the ones outside the EU, so
+    /// -- customers cannot be filtered before the join
+    /// SELECT * FROM customers c LEFT JOIN orders o ON o.cid = c.id AND c.region = 'EU'
+    /// ```
+    ///
+    /// So for a left join this method returns `(true, false)`, and
+    /// [`Self::on_lr_is_preserved`] returns `(false, true)`.
+    ///
     /// # "Preserved" input definition
     ///
     /// A join side is preserved if the join returns all or a subset of the rows
