@@ -133,6 +133,9 @@ pub struct FFI_ScalarUDF {
     /// literal argument is passed as a single row array.
     pub should_evaluate_const:
         unsafe extern "C" fn(udf: &Self, args: SVec<WrappedArray>) -> FFI_Result<bool>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::uses_argument_fields`].
+    pub uses_argument_fields: bool,
 }
 
 unsafe impl Send for FFI_ScalarUDF {}
@@ -344,6 +347,7 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
         let aliases = udf.aliases().iter().map(|a| a.to_owned().into()).collect();
         let volatility = udf.signature().volatility.into();
         let short_circuits = udf.short_circuits();
+        let uses_argument_fields = udf.uses_argument_fields();
 
         let private_data = Box::new(ScalarUDFPrivateData { udf });
 
@@ -365,6 +369,7 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
             output_ordering: output_ordering_fn_wrapper,
             strictly_order_preserving: strictly_order_preserving_fn_wrapper,
             should_evaluate_const: should_evaluate_const_fn_wrapper,
+            uses_argument_fields,
         }
     }
 }
@@ -534,6 +539,10 @@ impl ScalarUDFImpl for ForeignScalarUDF {
 
     fn short_circuits(&self) -> bool {
         self.udf.short_circuits
+    }
+
+    fn uses_argument_fields(&self) -> bool {
+        self.udf.uses_argument_fields
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
