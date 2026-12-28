@@ -56,7 +56,9 @@ impl<'a> PhysicalExprSimplifier<'a> {
                 let rewritten = not::simplify_not_expr(node, schema)?
                     .transform_data(|node| unwrap_cast_in_comparison(node, schema))?
                     .transform_data(|node| {
-                        const_evaluator::simplify_const_expr_immediate(node, batch)
+                        const_evaluator::simplify_const_expr_immediate(
+                            node, batch, schema,
+                        )
                     })?;
 
                 #[cfg(debug_assertions)]
@@ -763,6 +765,111 @@ mod tests {
         assert_eq!(
             literal.value(),
             &ScalarValue::Utf8(Some("hello world".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_simplify_const_preserves_extension_metadata() {
+        let schema = Schema::empty();
+        let simplifier = PhysicalExprSimplifier::new(&schema);
+        let ext_metadata: std::collections::HashMap<String, String> = [(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )]
+        .into();
+
+        // Null and non-null scalar results preserve target field metadata.
+        for value in [None, Some(vec![1_u8, 2, 3])] {
+            let target = Arc::new(
+                Field::new("geometry", DataType::Binary, true)
+                    .with_metadata(ext_metadata.clone()),
+            );
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
+                Arc::new(Literal::new(ScalarValue::Binary(value.clone()))),
+                target,
+                None,
+            ));
+
+            let result = simplifier.simplify(expr).unwrap();
+            let literal = as_literal(&result);
+            assert_eq!(literal.value(), &ScalarValue::Binary(value));
+            assert_eq!(
+                result.return_field(&schema).unwrap().metadata(),
+                &ext_metadata
+            );
+        }
+
+        // Single-element array result also preserves output field metadata.
+        use arrow::record_batch::RecordBatch;
+        use std::fmt;
+
+        #[derive(Debug, Eq)]
+        struct SingleArrayWithMeta {
+            child: Arc<dyn PhysicalExpr>,
+            field: Arc<Field>,
+        }
+        impl PartialEq for SingleArrayWithMeta {
+            fn eq(&self, other: &Self) -> bool {
+                self.child.eq(&other.child) && self.field == other.field
+            }
+        }
+        impl std::hash::Hash for SingleArrayWithMeta {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.child.hash(state);
+                self.field.hash(state);
+            }
+        }
+        impl fmt::Display for SingleArrayWithMeta {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "SingleArrayWithMeta({})", self.child)
+            }
+        }
+        impl PhysicalExpr for SingleArrayWithMeta {
+            fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+                Ok(self.field.data_type().clone())
+            }
+            fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+                Ok(self.field.is_nullable())
+            }
+            fn return_field(&self, _input_schema: &Schema) -> Result<Arc<Field>> {
+                Ok(Arc::clone(&self.field))
+            }
+            fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
+                let arr: arrow::array::ArrayRef = Arc::new(
+                    arrow::array::BinaryArray::from(vec![Some(b"wkb".as_slice())]),
+                );
+                Ok(ColumnarValue::Array(arr))
+            }
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                vec![&self.child]
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Result<Arc<dyn PhysicalExpr>> {
+                Ok(Arc::new(Self {
+                    child: Arc::clone(&children[0]),
+                    field: Arc::clone(&self.field),
+                }))
+            }
+            fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{self}")
+            }
+        }
+
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(SingleArrayWithMeta {
+            child: Arc::new(Literal::new(ScalarValue::Binary(None))),
+            field: Arc::new(
+                Field::new("geometry", DataType::Binary, true)
+                    .with_metadata(ext_metadata.clone()),
+            ),
+        });
+        let result = simplifier.simplify(expr).unwrap();
+        let literal = as_literal(&result);
+        assert_eq!(literal.value(), &ScalarValue::Binary(Some(b"wkb".to_vec())));
+        assert_eq!(
+            result.return_field(&schema).unwrap().metadata(),
+            &ext_metadata
         );
     }
 }
