@@ -977,7 +977,12 @@ async fn query_single_parquet_file_without_column_index() {
     let metadata = writer.close().unwrap();
     let column = metadata.row_group(0).column(0);
     assert_eq!(column.column_index_range(), None);
-    assert!(column.offset_index_range().is_some());
+    // The file ends with the OffsetIndex, the footer metadata, and an 8 byte tail.
+    let offset_index = column.offset_index_range().unwrap();
+    let (data_start, data_len) = column.byte_range();
+    let data_end = data_start + data_len;
+    let file_size = buffer.len();
+    let tail_start = file_size - 8;
 
     let test = Test::new()
         // Read only the footer length first, so that each metadata read is a
@@ -987,36 +992,42 @@ async fn query_single_parquet_file_without_column_index() {
         .await
         .register_parquet("parquet_table", "/parquet_table.parquet")
         .await;
-    // The last request reads the OffsetIndex.
-    assert_snapshot!(
-        test.requests(),
-        @r"
-    RequestCountingObjectStore()
-    Total Requests: 4
-    - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=1382-1390
-    - GET  (ranges) path=parquet_table.parquet ranges=1055-1382
-    - GET  (ranges) path=parquet_table.parquet ranges=1043-1055
-    "
+    let requests = || {
+        test.object_store
+            .recorded_requests()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let head = "GET  (opts) path=parquet_table.parquet head=true".to_string();
+    let get = |start, end| {
+        format!("GET  (ranges) path=parquet_table.parquet ranges={start}-{end}")
+    };
+    assert_eq!(
+        requests(),
+        [
+            head.clone(),
+            get(tail_start as u64, file_size as u64),
+            get(offset_index.end as u64, tail_start as u64),
+            get(offset_index.start as u64, offset_index.end as u64),
+        ]
     );
 
     // The query reuses the cached OffsetIndex, and reads only the data.
-    assert_snapshot!(
-        test.query("select count(distinct a) from parquet_table").await,
-        @r"
-    ------- Query Output (1 rows) -------
-    +---------------------------------+
-    | count(DISTINCT parquet_table.a) |
-    +---------------------------------+
-    | 200                             |
-    +---------------------------------+
-    ------- Object Store Request Summary -------
-    RequestCountingObjectStore()
-    Total Requests: 2
-    - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=4-1043
-    "
+    test.object_store.clear_requests();
+    let batches = test
+        .session_context
+        .sql("select count(distinct a) as n from parquet_table")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_batches_eq!(
+        ["+-----+", "| n   |", "+-----+", "| 200 |", "+-----+"],
+        &batches
     );
+    assert_eq!(requests(), [head, get(data_start, data_end)]);
 }
 
 #[tokio::test]
