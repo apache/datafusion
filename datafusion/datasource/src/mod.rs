@@ -52,7 +52,6 @@ use chrono::TimeZone;
 use datafusion_common::stats::{Precision, is_known_empty};
 use datafusion_common::{ColumnStatistics, Result};
 use datafusion_common::{ScalarValue, Statistics};
-use datafusion_physical_expr::LexOrdering;
 use futures::Stream;
 use object_store::{ObjectMeta, path::Path};
 #[doc(hidden)]
@@ -139,16 +138,6 @@ pub struct PartitionedFile {
     /// When set via [`Self::with_statistics`], partition column statistics are automatically
     /// computed from [`Self::partition_values`] with exact min/max/null_count/distinct_count.
     pub statistics: Option<Arc<Statistics>>,
-    /// The known lexicographical ordering of the rows in this file, if any.
-    ///
-    /// This describes how the data within the file is sorted with respect to one or more
-    /// columns, and is used by the optimizer for planning operations that depend on input
-    /// ordering (e.g. merges, sorts, and certain aggregations).
-    ///
-    /// When available, this is typically inferred from file-level metadata exposed by the
-    /// underlying format (for example, Parquet `sorting_columns`), but it may also be set
-    /// explicitly via [`Self::with_ordering`].
-    pub ordering: Option<LexOrdering>,
     /// User-defined per-file metadata, keyed by Rust type. Multiple
     /// independent components can each attach their own data here without
     /// conflict — see [`FileExtensions`].
@@ -182,7 +171,6 @@ impl PartitionedFile {
             partition_values: vec![],
             range: None,
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
         }
@@ -196,7 +184,6 @@ impl PartitionedFile {
             partition_values: vec![],
             range: None,
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
         }
@@ -216,7 +203,6 @@ impl PartitionedFile {
             partition_values: vec![],
             range: Some(FileRange { start, end }),
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
         }
@@ -375,15 +361,6 @@ impl PartitionedFile {
             false
         }
     }
-
-    /// Set the known ordering of data in this file.
-    ///
-    /// The ordering represents the lexicographical sort order of the data,
-    /// typically inferred from file metadata (e.g., Parquet sorting_columns).
-    pub fn with_ordering(mut self, ordering: Option<LexOrdering>) -> Self {
-        self.ordering = ordering;
-        self
-    }
 }
 
 impl From<ObjectMeta> for PartitionedFile {
@@ -394,7 +371,6 @@ impl From<ObjectMeta> for PartitionedFile {
             partition_values: vec![],
             range: None,
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
         }
@@ -484,7 +460,6 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
                     byte_size: Precision::Absent,
                 }],
             })),
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
         };

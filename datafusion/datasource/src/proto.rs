@@ -93,8 +93,6 @@ fn encode_without_extensions(
         statistics,
         // The caller encodes these.
         extensions: _,
-        // Not carried in `protobuf::PartitionedFile`.
-        ordering: _,
         metadata_size_hint,
         arrow_schema,
     } = file;
@@ -188,7 +186,6 @@ fn decode_without_extensions(
             .as_ref()
             .map(|proto_stats| proto_stats.try_into().map(Arc::new))
             .transpose()?,
-        ordering: None,
         extensions: FileExtensions::new(),
         metadata_size_hint: metadata_size_hint
             .map(|hint| {
