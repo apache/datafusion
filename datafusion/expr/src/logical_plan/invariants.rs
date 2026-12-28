@@ -174,7 +174,7 @@ pub fn check_subquery_expr(
             );
         }
         // Correlated scalar subquery must be aggregated to return at most one row
-        if !subquery.outer_ref_columns.is_empty() {
+        if subquery.is_correlated() {
             match strip_inner_query(inner_plan) {
                 LogicalPlan::Aggregate(agg) => {
                     check_aggregation_in_scalar_subquery(inner_plan, agg)

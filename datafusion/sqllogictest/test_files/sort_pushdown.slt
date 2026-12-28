@@ -3368,6 +3368,74 @@ DROP TABLE tp_low;
 statement ok
 DROP TABLE tp_multifile;
 
+# Test Q: Opposite id and value ranges expose use of the wrong column's statistics.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+query I
+COPY (SELECT * FROM (VALUES (7, 30), (8, 20), (9, 10)) t(id, value) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/tq_newest_first/a_high.parquet';
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (4, 60), (5, 50), (6, 40)) t(id, value) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/tq_newest_first/b_mid.parquet';
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (1, 90), (2, 80), (3, 70)) t(id, value) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/tq_newest_first/c_low.parquet';
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE tq_newest_first(id BIGINT, value BIGINT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown/tq_newest_first/'
+WITH ORDER (id ASC);
+
+# Test Q.1: `id` keeps its statistics next to a computed column, a_high first
+query TT
+EXPLAIN SELECT value + 1 AS v, id FROM tq_newest_first ORDER BY id DESC LIMIT 2;
+----
+logical_plan
+01)Sort: tq_newest_first.id DESC NULLS FIRST, fetch=2
+02)--Projection: tq_newest_first.value + Int64(1) AS v, tq_newest_first.id
+03)----TableScan: tq_newest_first projection=[id, value]
+physical_plan
+01)SortExec: TopK(fetch=2), expr=[id@1 DESC], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/tq_newest_first/a_high.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/tq_newest_first/b_mid.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/tq_newest_first/c_low.parquet]]}, projection=[value@1 + 1 as v, id], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[id@1 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible
+
+query II
+SELECT value + 1 AS v, id FROM tq_newest_first ORDER BY id DESC LIMIT 2;
+----
+11 9
+21 8
+
+# Test Q.2: the sort key itself is computed, so no file statistics describe it
+# and the reversed listing is kept, c_low first
+query TT
+EXPLAIN SELECT -id AS id FROM tq_newest_first ORDER BY id DESC LIMIT 2;
+----
+logical_plan
+01)Sort: id DESC NULLS FIRST, fetch=2
+02)--Projection: (- tq_newest_first.id) AS id
+03)----TableScan: tq_newest_first projection=[id]
+physical_plan
+01)SortExec: TopK(fetch=2), expr=[id@0 DESC], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/tq_newest_first/c_low.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/tq_newest_first/b_mid.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/tq_newest_first/a_high.parquet]]}, projection=[(- id@0) as id], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible
+
+query I
+SELECT -id AS id FROM tq_newest_first ORDER BY id DESC LIMIT 2;
+----
+-1
+-2
+
+statement ok
+DROP TABLE tq_newest_first;
+
 # Restore settings
 statement ok
 SET datafusion.execution.target_partitions = 4;
