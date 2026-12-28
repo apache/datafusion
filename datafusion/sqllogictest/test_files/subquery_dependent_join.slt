@@ -141,17 +141,18 @@ SELECT a FROM t1 WHERE a > 1 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNIO
 4
 
 # A left input with a volatile expression could return different rows each
-# time it is evaluated, so it is materialized.
+# time it is evaluated, so it is materialized. The second input of the union
+# reads the binding in an inequality, so the rule builds D and reads the left
+# input twice.
 query II rowsort
-SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
+SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < s.a);
 ----
 1 10
 1 11
-3 30
 4 NULL
 
 query TT
-EXPLAIN SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = s.a);
+EXPLAIN SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < s.a);
 ----
 logical_plan
 01)MaterializedCte: name=__dj_left_2
@@ -168,14 +169,13 @@ logical_plan
 12)------MaterializedCteScan: name=__dj_left_2
 13)------SubqueryAlias: __dj_right_1
 14)--------Union
-15)----------Projection: __dj_binding_3
-16)------------Inner Join: t2.a = __dj_binding_3
+15)----------Projection: t2.a AS __dj_binding_3
+16)------------Filter: t2.a IS NOT NULL
 17)--------------TableScan: t2 projection=[a]
-18)--------------MaterializedCteScan: name=__dj_domain_4
-19)----------Projection: __dj_binding_3
-20)------------Inner Join: t3.a = __dj_binding_3
-21)--------------TableScan: t3 projection=[a]
-22)--------------MaterializedCteScan: name=__dj_domain_4
+18)----------Projection: __dj_binding_3
+19)------------Inner Join:  Filter: t3.a < __dj_binding_3
+20)--------------TableScan: t3 projection=[a]
+21)--------------MaterializedCteScan: name=__dj_domain_4
 
 # The other conjuncts of the filter go below the dependent join. The left input
 # is then the comma join with its join condition, which push_down_filter turns
@@ -409,6 +409,31 @@ SELECT go.b, (SELECT sum(gi.b) FROM gi WHERE gi.a = go.b - 1 GROUP BY gi.a) AS v
 4 NULL
 NULL NULL
 
+# The equality `gi.a = go.a` makes the binding equal to `gi.a` below the
+# aggregate, so the aggregate groups by `gi.a` under the binding's name,
+# without D.
+query IB
+SELECT go.a, go.b IN (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.b) AS r FROM go ORDER BY go.a;
+----
+1 true
+2 false
+3 false
+NULL false
+
+query TT
+EXPLAIN SELECT go.a, go.b IN (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.b) AS r FROM go;
+----
+logical_plan
+01)Projection: go.a, __dj_right_1.mark AS r
+02)--LeftMark Join: CAST(go.b AS Int64) = __dj_right_1.count(*), go.a = __dj_right_1.__dj_binding_3 null_aware
+03)----TableScan: go projection=[a, b]
+04)----SubqueryAlias: __dj_right_1
+05)------Projection: count(Int64(1)) AS count(*), __dj_binding_3
+06)--------Aggregate: groupBy=[[gi.b, __dj_binding_3]], aggr=[[count(Int64(1))]]
+07)----------Projection: gi.b, gi.a AS __dj_binding_3
+08)------------Filter: gi.a IS NOT NULL
+09)--------------TableScan: gi projection=[a, b]
+
 # A predicate that reads only columns the aggregate groups by keeps or drops
 # whole groups, so it moves above the aggregate, also when it is an
 # inequality, and the subquery needs no D.
@@ -429,8 +454,8 @@ logical_plan
 06)--------Aggregate: groupBy=[[gi.a]], aggr=[[count(Int64(1))]]
 07)----------TableScan: gi projection=[a]
 
-# An inequality on a column the aggregate doesn't group by stops the pull-up,
-# so the subquery gets D.
+# An inequality on a column the aggregate doesn't group by gives no column to
+# substitute, so the subquery gets D.
 query I
 SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.b > go.b * 10 GROUP BY gi.a HAVING count(*) > 1) ORDER BY go.a;
 ----
@@ -474,6 +499,16 @@ SELECT go.a, (SELECT count(*) FROM (SELECT gi.a FROM gi WHERE go.a > 1 GROUP BY 
 2 4
 3 4
 NULL 1
+
+# The empty grouping set of a `ROLLUP` returns a row also for an outer row
+# without inner rows, so grouping sets get D as well.
+query I
+SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.a = go.a GROUP BY ROLLUP(gi.b)) ORDER BY go.a;
+----
+1
+2
+3
+NULL
 
 # Grouped by a column that the correlation compares with `<`, the subquery can
 # return several rows per outer row, so the rule declines it. DuckDB: "More
@@ -1298,6 +1333,35 @@ SELECT o.id, (SELECT sum(c) FROM (SELECT count(*) OVER () AS c FROM li i WHERE i
 3 NULL
 4 NULL
 
+# The equality `i.k = o.k` makes the binding equal to `i.k` below the window,
+# so the window partitions by `i.k` under the binding's name, without D. The
+# window function keeps its name.
+query III
+SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.v DESC) AS rn FROM li i WHERE i.k = o.k) AS s ORDER BY o.id, s.id;
+----
+1 1 3
+1 2 1
+1 3 2
+2 4 1
+
+query TT
+EXPLAIN SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.v DESC) AS rn FROM li i WHERE i.k = o.k) AS s;
+----
+logical_plan
+01)Projection: o.id, __dj_right_1.id AS id, __dj_right_1.rn AS rn
+02)--Inner Join: o.k = __dj_right_1.__dj_binding_2
+03)----SubqueryAlias: o
+04)------TableScan: lo projection=[id, k]
+05)----SubqueryAlias: __dj_right_1
+06)------Projection: s.id, s.rn, s.__dj_binding_2 AS __dj_binding_2
+07)--------SubqueryAlias: s
+08)----------Projection: i.id, row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, __dj_binding_2
+09)------------WindowAggr: windowExpr=[[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+10)--------------Projection: i.id, i.v, i.k AS __dj_binding_2
+11)----------------SubqueryAlias: i
+12)------------------Filter: li.k IS NOT NULL
+13)--------------------TableScan: li projection=[id, k, v]
+
 # A predicate that reads only a column the window partitions by keeps or drops
 # whole partitions, so it moves above the window, also when it is an
 # inequality, and the subquery needs no D.
@@ -1320,6 +1384,39 @@ logical_plan
 08)----------WindowAggr: windowExpr=[[row_number() PARTITION BY [i.k] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 09)------------SubqueryAlias: i
 10)--------------TableScan: li projection=[id, k]
+
+# `-0.0 = 0.0` holds, but a partition keeps the two apart, so an equality on
+# a float column gives no column to substitute either. Expected rows from
+# DuckDB.
+statement ok
+CREATE TABLE fo(id INT, k DOUBLE) AS VALUES (1, 0.0);
+
+statement ok
+CREATE TABLE fi(id INT, k DOUBLE) AS VALUES (1, -0.0), (2, 0.0);
+
+query III
+SELECT o.id, s.id, s.rn FROM fo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.id) AS rn FROM fi i WHERE i.k = o.k) AS s ORDER BY s.id;
+----
+1 1 1
+1 2 2
+
+statement ok
+DROP TABLE fo;
+
+statement ok
+DROP TABLE fi;
+
+# A predicate on a column the window doesn't partition by gets D as well: the
+# window numbers the rows of each binding.
+query III
+SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.v > o.t) AS s WHERE s.rn <= 2 ORDER BY o.id, s.id;
+----
+1 2 1
+1 3 2
+3 1 1
+3 2 2
+4 1 1
+4 2 2
 
 statement ok
 DROP TABLE lo;
@@ -2685,6 +2782,182 @@ DROP TABLE ut;
 
 statement ok
 DROP TABLE uu;
+
+# Substitution: where an equality above a subtree that reads no binding makes
+# the binding equal to a column of that subtree, through operators that handle
+# each row on their own or keep the rows with one value of the column
+# together, the rule gives each row that column as its binding instead of
+# joining with D. Both inputs have NULL keys, which the equality rejects.
+# Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE so(id INT, k INT) AS VALUES (1, 1), (2, 2), (3, NULL), (4, 4);
+
+statement ok
+CREATE TABLE si(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 30), (NULL, 40), (5, 50);
+
+statement ok
+CREATE TABLE si2(k INT, v INT) AS VALUES (2, 5), (NULL, 6), (4, 7);
+
+# Below a limit, which the pull-up can't pass.
+query II
+SELECT id, (SELECT v FROM si WHERE si.k = so.k ORDER BY v DESC LIMIT 1) AS v FROM so ORDER BY id;
+----
+1 20
+2 30
+3 NULL
+4 NULL
+
+# In each input of a union.
+query I
+SELECT id FROM so WHERE EXISTS (
+  SELECT 1 FROM si WHERE si.k = so.k
+  UNION ALL
+  SELECT 1 FROM si2 WHERE si2.k = so.k
+) ORDER BY id;
+----
+1
+2
+4
+
+# In one input of a union; the other reads the binding in an inequality and
+# joins with D, whose final join matches NULL with NULL.
+query IB
+SELECT id, EXISTS (
+  SELECT 1 FROM si WHERE si.k = so.k
+  UNION ALL
+  SELECT 1 FROM si2 WHERE si2.k > so.k
+) AS e FROM so ORDER BY id;
+----
+1 true
+2 true
+3 false
+4 false
+
+# Through a projection that renames the column, whose input reads the binding.
+query II
+SELECT id, (
+  SELECT max(s.v) FROM (SELECT si.k AS kk, si.v FROM si WHERE si.v > so.k * 15) s
+  WHERE s.kk = so.k
+) AS m FROM so ORDER BY id;
+----
+1 20
+2 NULL
+3 NULL
+4 NULL
+
+# Through an inner join whose condition reads the binding.
+query II
+SELECT id, (
+  SELECT max(si.v) FROM si JOIN si2 ON si2.k = si.k AND si2.v < so.k * 3
+  WHERE si.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 NULL
+2 30
+3 NULL
+4 NULL
+
+# Below an aggregate without GROUP BY, which still reads D for a binding
+# without input rows.
+query II
+SELECT id, (SELECT count(*) FROM (SELECT v FROM si WHERE si.k = so.k ORDER BY v LIMIT 1)) AS c FROM so ORDER BY id;
+----
+1 1
+2 1
+3 0
+4 0
+
+# The equality is above a window whose input reads a binding. Substituting
+# `so.k` with `s.k` below the window would partition `row_number` by `s.k` and
+# number each key on its own.
+query II
+SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.id * 10
+  ) s WHERE s.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 4
+2 3
+3 NULL
+4 NULL
+
+# The same with a window input that reads only `so.k`. The window doesn't
+# partition by `s.k`, so the equality gives no column to substitute below the
+# window, and the subquery gets D.
+query II
+SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.k
+  ) s WHERE s.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 5
+2 3
+3 NULL
+4 NULL
+
+# With `PARTITION BY si.k`, the window keeps the rows of each value of `si.k`
+# together, so the equality's column passes the window. Below it, each row of
+# `si` gets `si.k` as its binding instead of joining with D. The aggregate
+# without GROUP BY above still reads D for a binding without input rows.
+query II
+SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (PARTITION BY si.k ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.k
+  ) s WHERE s.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 2
+2 1
+3 NULL
+4 NULL
+
+query TT
+EXPLAIN SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (PARTITION BY si.k ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.k
+  ) s WHERE s.k = so.k
+) AS m FROM so;
+----
+logical_plan
+01)Projection: so.id, __dj_scalar_2 AS m
+02)--MaterializedCte: name=__dj_domain_4
+03)----Aggregate: groupBy=[[__dj_binding_3]], aggr=[[]]
+04)------Projection: so.k AS __dj_binding_3
+05)--------TableScan: so projection=[k]
+06)----Projection: so.id, __dj_right_1.__dj_scalar_2 AS __dj_scalar_2
+07)------Left Join: so.k = __dj_right_1.__dj_binding_3
+08)--------TableScan: so projection=[id, k]
+09)--------SubqueryAlias: __dj_right_1
+10)----------Projection: CASE WHEN __dj_grouped_6.__dj_present_7 IS NULL THEN UInt64(NULL) ELSE __dj_grouped_6.max(s.r) END AS __dj_scalar_2, __dj_domain_scan_5.__dj_binding_3 AS __dj_binding_3
+11)------------Left Join: __dj_domain_scan_5.__dj_binding_3 = __dj_grouped_6.__dj_binding_3
+12)--------------SubqueryAlias: __dj_domain_scan_5
+13)----------------MaterializedCteScan: name=__dj_domain_4
+14)--------------SubqueryAlias: __dj_grouped_6
+15)----------------Projection: __dj_binding_3, max(s.r) AS max(s.r), Boolean(true) AS __dj_present_7
+16)------------------Aggregate: groupBy=[[__dj_binding_3]], aggr=[[max(s.r)]]
+17)--------------------Projection: s.r, s.__dj_binding_3 AS __dj_binding_3
+18)----------------------SubqueryAlias: s
+19)------------------------Projection: row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS r, __dj_binding_3
+20)--------------------------WindowAggr: windowExpr=[[row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+21)----------------------------Projection: si.k, si.v, si.k AS __dj_binding_3
+22)------------------------------Filter: si.v > si.k AND si.k IS NOT NULL
+23)--------------------------------TableScan: si projection=[k, v]
+
+statement ok
+DROP TABLE so;
+
+statement ok
+DROP TABLE si;
+
+statement ok
+DROP TABLE si2;
 
 statement ok
 RESET datafusion.optimizer.dependent_join_decorrelation;

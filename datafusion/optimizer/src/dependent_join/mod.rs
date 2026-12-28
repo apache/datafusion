@@ -230,7 +230,9 @@ pub(super) fn collect_outer_references(
 ///   right input returns for that row alone;
 /// - the continuation of a materialized CTE, whose rows the CTE returns.
 ///
-/// The pull-up relies on this: it moves a filter up through such inputs.
+/// Both the pull-up and substitution rely on this: the pull-up moves a filter
+/// up through such inputs, and substitution uses an equality filter below
+/// them as if it sat directly above the subtree it substitutes.
 ///
 /// Every other operator, such as a limit, sees all the rows of its input at
 /// once.

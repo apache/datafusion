@@ -93,7 +93,7 @@
 //! runs right after this one, so this plan follows the code. For
 //!
 //! ```sql
-//! SELECT t1.a, CASE WHEN t1.a > 1 THEN (SELECT max(t2.v) FROM t2 WHERE t2.k = t1.k) END FROM t1
+//! SELECT t1.a, CASE WHEN t1.a > 1 THEN (SELECT max(t2.v) FROM t2 WHERE t2.k > t1.k) END FROM t1
 //! ```
 //!
 //! [`create_for_projection`] extracts the scalar subquery. It sits in the
@@ -106,7 +106,7 @@
 //!     Projection: max(t2.v) AS __dj_scalar_2
 //!       Projection: max(t2.v)
 //!         Aggregate: groupBy=[[]], aggr=[[max(t2.v)]]
-//!           Filter: t2.k = outer_ref(t1.k)
+//!           Filter: t2.k > outer_ref(t1.k)
 //!             TableScan: t2
 //! ```
 //!

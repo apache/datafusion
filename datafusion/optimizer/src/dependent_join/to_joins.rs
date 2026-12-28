@@ -33,7 +33,11 @@
 //!    distinct bindings of the left input for which the guard is true, push
 //!    the dependent join down the right input with [`Domain::push_down`],
 //!    and join the left input with the result on the bindings, NULL equal to
-//!    NULL.
+//!    NULL. Where an equality makes every binding equal to a column of the
+//!    subtree below it, the push-down gives each row that column as its
+//!    binding instead of joining with $D$ (substitution). If no part of the
+//!    result reads $D$ then, join the left input with it directly, NULL equal
+//!    to nothing, and build no $D$.
 //!
 //! The rest of this module serves those steps:
 //!
@@ -51,8 +55,9 @@
 //! [`Domain::push_down`] returns $D \bowtie^{dep} R$ without dependent join:
 //! for each row of $D$, the rows of $R$ for that binding, with the columns of
 //! $D$ added. It has one function for each operator it can push through. A
-//! subtree that reads no binding becomes a cross join with $D$, and at any
-//! other operator that reads a binding, the push-down refuses.
+//! subtree that reads no binding becomes a cross join with $D$, unless
+//! equalities above it substitute the bindings, and at any other operator
+//! that reads a binding, the push-down refuses.
 //!
 //! When the push-down meets the dependent join of a nested subquery, it pushes
 //! $D$ into that join's left input and calls [`remove_dependent_join`] on it
@@ -82,7 +87,8 @@
 //! ```
 //!
 //! The general path, continuing the example of [`super::from_subqueries`]:
-//! [`pull_up`] can't pass the aggregate, so the rule builds $D$
+//! the inequality `t2.k > t1.k` fixes no column, so neither [`pull_up`] nor
+//! substitution removes the binding, and the rule builds $D$
 //! (`__dj_domain_4`) from the rows that take the `THEN`. The left input is a
 //! plain scan, so [`SharedLeft`] reads it twice. The push-down cross joins the
 //! scan of `t2` with $D$, replaces the outer reference with `__dj_binding_3`,
@@ -110,7 +116,7 @@
 //!                   SubqueryAlias: __dj_grouped_6
 //!                     Projection: __dj_binding_3, max(t2.v) AS max(t2.v), Boolean(true) AS __dj_present_7
 //!                       Aggregate: groupBy=[[__dj_binding_3]], aggr=[[max(t2.v)]]
-//!                         Filter: t2.k = __dj_binding_3
+//!                         Filter: t2.k > __dj_binding_3
 //!                           Cross Join:
 //!                             TableScan: t2
 //!                             MaterializedCteScan: name=__dj_domain_4
@@ -133,7 +139,7 @@ use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
     Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Operator, binary_expr, lit, when,
+    MaterializedCteBuilder, MaterializedCtePlan, Operator, binary_expr, lit, when,
 };
 
 use crate::decorrelate::is_partitionable_equality;
@@ -275,11 +281,41 @@ pub(super) fn remove_dependent_join(
         bindings: &bindings,
         names,
         registry,
+        equivalences: vec![],
     };
     let right = match domain.push_down(Arc::unwrap_or_clone(Arc::clone(&join.right)))? {
         Removal::Removed(right) => right,
         declined @ Removal::Declined(_) => return Ok(declined),
     };
+
+    // If substitution replaced every read of D, the right input gives each
+    // row its binding values itself: join the left input with it directly, on
+    // `binding = outer column`, NULL equal to nothing. Each substituted
+    // equality rejected NULL in the original subquery. Without D, nothing
+    // else restricts the right input to the rows for which the guard is true.
+    if !reads_cte(&right, &domain_cte)? {
+        let predicates = bindings
+            .iter()
+            .map(|(column, name)| {
+                let (_, field) =
+                    join.left.schema().qualified_field_from_column(column)?;
+                Ok(Expr::Column(Column::new_unqualified(name)).eq(
+                    Expr::OuterReferenceColumn(Arc::clone(field), column.clone()),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let right = AliasedRight::new(right, &join.right_alias)?;
+        return join_inputs(
+            Arc::unwrap_or_clone(Arc::clone(&join.left)),
+            &right,
+            join,
+            join_type,
+            vec![],
+            predicates,
+            join.guard.as_ref(),
+            names,
+        );
+    }
 
     // Match each row of the left input with the results for its bindings.
     let right = AliasedRight::new(right, &join.right_alias)?;
@@ -309,6 +345,17 @@ pub(super) fn remove_dependent_join(
 
     let plan = domain_cte.build(joined)?.into();
     Ok(Removal::Removed(left.wrap(plan)?))
+}
+
+/// Returns true if `plan` scans the materialized CTE that `cte` builds.
+fn reads_cte(plan: &LogicalPlan, cte: &MaterializedCteBuilder) -> Result<bool> {
+    let id = cte.scan().id();
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) if scan.id() == id
+        ))
+    })
 }
 
 /// Joins the left input of `join` with the right input from which [`pull_up()`]

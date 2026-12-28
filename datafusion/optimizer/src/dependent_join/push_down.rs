@@ -13,12 +13,12 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, JoinType, NullEquality, Result, TableReference, internal_err,
 };
-use datafusion_expr::expr::{GroupingSet, Sort as SortExpr, WindowFunction};
+use datafusion_expr::expr::{BinaryExpr, GroupingSet, Sort as SortExpr, WindowFunction};
 use datafusion_expr::logical_plan::{
     AsOfJoin, AsOfMatch, FetchType, Join, Limit, SkipType, Sort, Window,
 };
 use datafusion_expr::registry::FunctionRegistry;
-use datafusion_expr::utils::{conjunction, powerset};
+use datafusion_expr::utils::{conjunction, powerset, split_conjunction};
 use datafusion_expr::{
     Aggregate, Expr, ExprFunctionExt, Filter, LogicalPlan, LogicalPlanBuilder,
     MaterializedCte, MaterializedCteBuilder, MaterializedCtePlan, Operator, Projection,
@@ -27,9 +27,14 @@ use datafusion_expr::{
 
 use datafusion_expr::UserDefinedLogicalNodeCore;
 
+use crate::decorrelate::is_partitionable_equality;
+
 use super::node::DependentJoin;
 use super::to_joins::remove_dependent_join;
-use super::{Names, Removal, collect_outer_references, free_outer_references};
+use super::{
+    Names, Removal, collect_outer_references, filter_passes_into, free_outer_references,
+    key_columns,
+};
 
 /// The binding domain $D$ of a dependent join: the distinct values of the
 /// columns of the left input that the right input reads.
@@ -44,41 +49,66 @@ pub(super) struct Domain<'a> {
     /// The session's functions, in which the push-down looks up the window
     /// function `row_number`.
     pub(super) registry: Option<&'a dyn FunctionRegistry>,
+    /// Columns of the plan being pushed into that equal a binding on every
+    /// row that reaches the filter that made them equal, as the position of
+    /// the binding in `bindings` and the column. Only operators through which
+    /// that filter could be pushed down keep them for their input; see
+    /// [`Self::for_inputs_of`].
+    pub(super) equivalences: Vec<(usize, Column)>,
 }
 
-impl Domain<'_> {
+impl<'a> Domain<'a> {
+    /// This push-down, for an input that gets `equivalences`.
+    fn with_equivalences(&self, equivalences: Vec<(usize, Column)>) -> Domain<'a> {
+        Domain {
+            cte: self.cte,
+            bindings: self.bindings,
+            names: self.names,
+            registry: self.registry,
+            equivalences,
+        }
+    }
+
     /// Returns the plan of $D \bowtie^{dep}$ `plan`: for each row of $D$, the
     /// rows of `plan` for that binding. Its columns are those of `plan`,
     /// followed by those of $D$.
     pub(super) fn push_down(&self, plan: LogicalPlan) -> Result<Removal> {
         // A dependent join with a right input that reads no binding is a
-        // cross join.
+        // cross join, unless every binding equals a column of that input.
         if !self.is_read_by(&plan)? {
+            if let Some(substituted) = self.substitute(&plan)? {
+                return Ok(Removal::Removed(substituted));
+            }
             let plan = LogicalPlanBuilder::from(plan)
                 .cross_join(self.cte.scan().into())?
                 .build()?;
             return Ok(Removal::Removed(plan));
         }
 
+        let inputs = self.for_inputs_of(&plan);
         if let Some(nested) = DependentJoin::from_plan(&plan) {
-            return self.push_through_dependent_join(nested.clone());
+            return self.push_through_dependent_join(nested.clone(), &inputs);
         }
         match plan {
-            LogicalPlan::Filter(filter) => self.push_through_filter(filter),
+            LogicalPlan::Filter(filter) => self.push_through_filter(filter, &inputs),
             LogicalPlan::Projection(projection) => {
-                self.push_through_projection(projection)
+                self.push_through_projection(projection, &inputs)
             }
-            LogicalPlan::Union(union) => self.push_through_union(union),
-            LogicalPlan::Aggregate(aggregate) => self.push_through_aggregate(aggregate),
-            LogicalPlan::Limit(limit) => self.push_through_limit(limit),
-            LogicalPlan::Sort(sort) => self.push_through_sort(sort),
-            LogicalPlan::Window(window) => self.push_through_window(window),
-            LogicalPlan::Join(join) => self.push_through_join(join),
-            LogicalPlan::AsOfJoin(join) => self.push_through_asof_join(join),
-            LogicalPlan::SubqueryAlias(alias) => self.push_through_subquery_alias(alias),
-            LogicalPlan::Unnest(unnest) => self.push_through_unnest(unnest),
+            LogicalPlan::Union(union) => self.push_through_union(union, &inputs),
+            LogicalPlan::Aggregate(aggregate) => {
+                self.push_through_aggregate(aggregate, &inputs)
+            }
+            LogicalPlan::Limit(limit) => self.push_through_limit(limit, &inputs),
+            LogicalPlan::Sort(sort) => self.push_through_sort(sort, &inputs),
+            LogicalPlan::Window(window) => self.push_through_window(window, &inputs),
+            LogicalPlan::Join(join) => self.push_through_join(join, &inputs),
+            LogicalPlan::AsOfJoin(join) => self.push_through_asof_join(join, &inputs),
+            LogicalPlan::SubqueryAlias(alias) => {
+                self.push_through_subquery_alias(alias, &inputs)
+            }
+            LogicalPlan::Unnest(unnest) => self.push_through_unnest(unnest, &inputs),
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                self.push_through_materialized_cte(cte)
+                self.push_through_materialized_cte(cte, &inputs)
             }
             other => Ok(Removal::Declined(format!(
                 "the dependent join can't be pushed through `{}`",
@@ -87,11 +117,107 @@ impl Domain<'_> {
         }
     }
 
-    fn push_through_filter(&self, filter: Filter) -> Result<Removal> {
+    /// Returns this push-down for each input of `plan`, in the order of
+    /// [`LogicalPlan::inputs`]. An input that a filter above `plan` can move
+    /// into ([`filter_passes_into`]) keeps the equivalences of the columns
+    /// that `plan` returns from it, as columns of the input. Every other input
+    /// gets none.
+    fn for_inputs_of(&self, plan: &LogicalPlan) -> Vec<Domain<'a>> {
+        let inputs = plan.inputs();
+        filter_passes_into(plan)
+            .into_iter()
+            .enumerate()
+            .map(|(index, passes)| {
+                let equivalences = self
+                    .equivalences
+                    .iter()
+                    .filter(|_| passes)
+                    .filter_map(|(binding, column)| {
+                        Some((*binding, input_column(plan, &inputs, index, column)?))
+                    })
+                    .collect();
+                self.with_equivalences(equivalences)
+            })
+            .collect()
+    }
+
+    /// Returns $D \bowtie^{dep}$ `plan` without reading $D$, for a `plan` that
+    /// reads no binding, if each binding has an equivalence with a column of
+    /// `plan` (Neumann 2025, §3.3; Neumann 2024, Lemma 4.2 and §5): `plan`
+    /// with that column added under the binding's name in $D$.
+    ///
+    /// The filter that made the column equal to the binding is above `plan`,
+    /// with only operators between them that handle each row on their own. Of
+    /// the rows of $D \times$ `plan`, that filter keeps only those whose
+    /// binding equals the column, so giving each row of `plan` that binding
+    /// gives the filter the same rows, and the filter itself stays. Bindings
+    /// that $D$ doesn't hold get rows too, which the final join drops.
+    fn substitute(&self, plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+        let schema = plan.schema();
+        let mut representatives = Vec::with_capacity(self.bindings.len());
+        for index in 0..self.bindings.len() {
+            let Some((_, column)) = self
+                .equivalences
+                .iter()
+                .find(|(binding, column)| *binding == index && schema.has_column(column))
+            else {
+                return Ok(None);
+            };
+            representatives.push(column);
+        }
+        let expr = schema
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .chain(
+                representatives
+                    .into_iter()
+                    .zip(self.bindings)
+                    .map(|(column, (_, name))| Expr::Column(column.clone()).alias(name)),
+            )
+            .collect::<Vec<_>>();
+        let projection = Projection::try_new(expr, Arc::new(plan.clone()))?;
+        Ok(Some(LogicalPlan::Projection(projection)))
+    }
+
+    fn push_through_filter(
+        &self,
+        filter: Filter,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let Filter {
             predicate, input, ..
         } = filter;
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        // A conjunct `c = b` makes the column `c` equal to the binding `b` on
+        // every row the filter keeps. It counts only if equal values of `c`
+        // are the same value ([`is_partitionable_equality`]): no float column
+        // (`-0.0 = 0.0`) and no lossy cast.
+        let schema = Arc::clone(input.schema());
+        let mut equivalences = inputs[0].equivalences.clone();
+        for conjunct in split_conjunction(&predicate) {
+            let Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Eq,
+                right,
+            }) = conjunct
+            else {
+                continue;
+            };
+            let ((Expr::Column(column), Expr::OuterReferenceColumn(_, outer))
+            | (Expr::OuterReferenceColumn(_, outer), Expr::Column(column))) =
+                (left.as_ref(), right.as_ref())
+            else {
+                continue;
+            };
+            if let Some(index) = self.position_of(outer)
+                && schema.has_column(column)
+                && is_partitionable_equality(conjunct, &schema)
+            {
+                equivalences.push((index, column.clone()));
+            }
+        }
+        let below = inputs[0].with_equivalences(equivalences);
+        let input = match below.push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -100,14 +226,18 @@ impl Domain<'_> {
         Ok(Removal::Removed(LogicalPlan::Filter(filter)))
     }
 
-    fn push_through_projection(&self, projection: Projection) -> Result<Removal> {
+    fn push_through_projection(
+        &self,
+        projection: Projection,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let Projection {
             expr,
             input,
             schema,
             ..
         } = projection;
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match inputs[0].push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -141,7 +271,11 @@ impl Domain<'_> {
     /// of the column of $D$. The nested dependent join binds the references of
     /// its right input to the copies, and its condition and guard read the
     /// copies as columns of its left input.
-    fn push_through_dependent_join(&self, nested: DependentJoin) -> Result<Removal> {
+    fn push_through_dependent_join(
+        &self,
+        nested: DependentJoin,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let original_schema = Arc::clone(UserDefinedLogicalNodeCore::schema(&nested));
         let DependentJoin {
             left,
@@ -155,7 +289,7 @@ impl Domain<'_> {
         } = nested;
         let left_schema = Arc::clone(left.schema());
         let left_width = left_schema.fields().len();
-        let pushed_left = match self.push_down(Arc::unwrap_or_clone(left))? {
+        let pushed_left = match inputs[0].push_down(Arc::unwrap_or_clone(left))? {
             Removal::Removed(left) => left,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -261,9 +395,13 @@ impl Domain<'_> {
     /// Pushes the dependent join below the alias. The alias qualifies the
     /// columns of $D$ too, so a projection returns them under their own names,
     /// as every rewrite does.
-    fn push_through_subquery_alias(&self, alias: SubqueryAlias) -> Result<Removal> {
+    fn push_through_subquery_alias(
+        &self,
+        alias: SubqueryAlias,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let SubqueryAlias { input, alias, .. } = alias;
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match inputs[0].push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -287,23 +425,23 @@ impl Domain<'_> {
         Ok(Removal::Removed(LogicalPlan::Projection(projection)))
     }
 
-    fn push_through_union(&self, union: Union) -> Result<Removal> {
-        let mut inputs = Vec::with_capacity(union.inputs.len());
-        for input in union.inputs {
-            match self.push_down(Arc::unwrap_or_clone(input))? {
-                Removal::Removed(input) => inputs.push(Arc::new(input)),
+    fn push_through_union(&self, union: Union, inputs: &[Domain<'a>]) -> Result<Removal> {
+        let mut pushed = Vec::with_capacity(union.inputs.len());
+        for (input, domain) in union.inputs.into_iter().zip(inputs) {
+            match domain.push_down(Arc::unwrap_or_clone(input))? {
+                Removal::Removed(input) => pushed.push(Arc::new(input)),
                 declined @ Removal::Declined(_) => return Ok(declined),
             }
         }
         Ok(Removal::Removed(LogicalPlan::Union(Union::try_new(
-            inputs,
+            pushed,
         )?)))
     }
 
     /// Keeps the first rows for each binding rather than the first rows of all
     /// bindings together. A limit directly above a sort keeps the first rows
     /// in the sort's order.
-    fn push_through_limit(&self, limit: Limit) -> Result<Removal> {
+    fn push_through_limit(&self, limit: Limit, inputs: &[Domain<'a>]) -> Result<Removal> {
         let (SkipType::Literal(skip), FetchType::Literal(fetch)) =
             (limit.get_skip_type()?, limit.get_fetch_type()?)
         else {
@@ -336,18 +474,18 @@ impl Domain<'_> {
             }
             input => (Arc::new(input), vec![]),
         };
-        self.keep_first_rows(input, order_by, skip, fetch)
+        self.keep_first_rows(input, &inputs[0], order_by, skip, fetch)
     }
 
     /// A sort with a fetch keeps the first rows for each binding. A sort
     /// without one sorts the rows of all bindings together, as it would
     /// for one binding.
-    fn push_through_sort(&self, sort: Sort) -> Result<Removal> {
+    fn push_through_sort(&self, sort: Sort, inputs: &[Domain<'a>]) -> Result<Removal> {
         let Sort { expr, input, fetch } = sort;
         if fetch.is_some() {
-            return self.keep_first_rows(input, expr, 0, fetch);
+            return self.keep_first_rows(input, &inputs[0], expr, 0, fetch);
         }
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match inputs[0].push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -361,15 +499,17 @@ impl Domain<'_> {
 
     /// Returns the rows of `input` after the first `skip`, and at most `fetch`
     /// of them, for each binding, in the order of `order_by`. The rows are
-    /// numbered for each binding, as Neumann 2025, §4.4 describes.
+    /// numbered for each binding, as Neumann 2025, §4.4 describes. `below` is
+    /// the push-down into `input`.
     fn keep_first_rows(
         &self,
         input: Arc<LogicalPlan>,
+        below: &Domain<'a>,
         order_by: Vec<SortExpr>,
         skip: usize,
         fetch: Option<usize>,
     ) -> Result<Removal> {
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match below.push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -412,14 +552,18 @@ impl Domain<'_> {
     /// An unnest turns each input row into rows of its own, so it can run
     /// above the dependent join. It passes the columns of $D$ through,
     /// after the columns of its input.
-    fn push_through_unnest(&self, unnest: Unnest) -> Result<Removal> {
+    fn push_through_unnest(
+        &self,
+        unnest: Unnest,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let Unnest {
             input,
             exec_columns,
             options,
             ..
         } = unnest;
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match inputs[0].push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -430,7 +574,11 @@ impl Domain<'_> {
     /// The body of a materialized CTE is computed once for all its scans, so
     /// the dependent join can only go into the continuation, and only if the
     /// body reads no binding.
-    fn push_through_materialized_cte(&self, cte: MaterializedCte) -> Result<Removal> {
+    fn push_through_materialized_cte(
+        &self,
+        cte: MaterializedCte,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         if self.is_read_by(cte.body())? {
             return Ok(Removal::Declined(format!(
                 "the body of the materialized CTE {} reads a binding",
@@ -438,7 +586,7 @@ impl Domain<'_> {
             )));
         }
         let continuation = LogicalPlan::clone(cte.continuation());
-        let continuation = match self.push_down(continuation)? {
+        let continuation = match inputs[1].push_down(continuation)? {
             Removal::Removed(continuation) => continuation,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -450,14 +598,18 @@ impl Domain<'_> {
 
     /// Partitions each window by the columns of $D$ as well, so that it
     /// computes its partitions for each binding separately.
-    fn push_through_window(&self, window: Window) -> Result<Removal> {
+    fn push_through_window(
+        &self,
+        window: Window,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let Window {
             input,
             window_expr,
             schema,
         } = window;
         let input_width = input.schema().fields().len();
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match inputs[0].push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -502,7 +654,7 @@ impl Domain<'_> {
     /// each input whose rows the join keeps without a match, so that those
     /// rows are kept for each binding. When both inputs get $D$, the join
     /// also matches their columns of $D$, with NULL equal to NULL.
-    fn push_through_join(&self, join: Join) -> Result<Removal> {
+    fn push_through_join(&self, join: Join, inputs: &[Domain<'a>]) -> Result<Removal> {
         let Join {
             left,
             right,
@@ -554,7 +706,7 @@ impl Domain<'_> {
         let left_width = left.schema().fields().len();
         let right_width = right.schema().fields().len();
         let left = if left_gets {
-            match self.push_down(Arc::unwrap_or_clone(left))? {
+            match inputs[0].push_down(Arc::unwrap_or_clone(left))? {
                 Removal::Removed(left) => left,
                 declined @ Removal::Declined(_) => return Ok(declined),
             }
@@ -563,7 +715,7 @@ impl Domain<'_> {
         };
         let mut right_domain_names = vec![];
         let right = if right_gets {
-            let right = match self.push_down(Arc::unwrap_or_clone(right))? {
+            let right = match inputs[1].push_down(Arc::unwrap_or_clone(right))? {
                 Removal::Removed(right) => right,
                 declined @ Removal::Declined(_) => return Ok(declined),
             };
@@ -698,7 +850,11 @@ impl Domain<'_> {
     /// there. A binding read on the right side would have to restrict the
     /// rows each left row can match to those of its binding, which the
     /// condition can't express, so the push-down declines.
-    fn push_through_asof_join(&self, join: AsOfJoin) -> Result<Removal> {
+    fn push_through_asof_join(
+        &self,
+        join: AsOfJoin,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let AsOfJoin {
             left,
             right,
@@ -728,7 +884,7 @@ impl Domain<'_> {
         }
 
         let left_width = left.schema().fields().len();
-        let left = match self.push_down(Arc::unwrap_or_clone(left))? {
+        let left = match inputs[0].push_down(Arc::unwrap_or_clone(left))? {
             Removal::Removed(left) => left,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -776,7 +932,11 @@ impl Domain<'_> {
 
     /// Groups by the columns of $D$ as well, so that the aggregate computes its
     /// groups for each binding separately.
-    fn push_through_aggregate(&self, aggregate: Aggregate) -> Result<Removal> {
+    fn push_through_aggregate(
+        &self,
+        aggregate: Aggregate,
+        inputs: &[Domain<'a>],
+    ) -> Result<Removal> {
         let Aggregate {
             input,
             group_expr,
@@ -794,7 +954,7 @@ impl Domain<'_> {
                 )));
             }
         }
-        let input = match self.push_down(Arc::unwrap_or_clone(input))? {
+        let input = match inputs[0].push_down(Arc::unwrap_or_clone(input))? {
             Removal::Removed(input) => input,
             declined @ Removal::Declined(_) => return Ok(declined),
         };
@@ -1227,6 +1387,12 @@ impl Domain<'_> {
         })
     }
 
+    fn position_of(&self, column: &Column) -> Option<usize> {
+        self.bindings
+            .iter()
+            .position(|(binding, _)| binding == column)
+    }
+
     fn name_of(&self, column: &Column) -> Option<&str> {
         self.bindings
             .iter()
@@ -1273,5 +1439,47 @@ fn value_on_empty_input(
             Ok(Some(aggregate.func.default_value(data_type)?))
         }
         _ => Ok(None),
+    }
+}
+
+/// Returns the column of input `index` of `plan`, whose inputs are `inputs`,
+/// that `plan` returns as `column`, or `None` if `plan` computes `column` or
+/// takes it from another input.
+fn input_column(
+    plan: &LogicalPlan,
+    inputs: &[&LogicalPlan],
+    index: usize,
+    column: &Column,
+) -> Option<Column> {
+    let input = inputs[index];
+    match plan {
+        // An output column that is a column of the input, renamed or not.
+        LogicalPlan::Projection(projection) => {
+            let position = projection.schema.index_of_column(column).ok()?;
+            match projection.expr[position].clone().unalias_nested().data {
+                Expr::Column(input_column) => Some(input_column),
+                _ => None,
+            }
+        }
+        // The alias may rename a column whose name an earlier column already
+        // has, so the columns are matched by position.
+        LogicalPlan::SubqueryAlias(alias) => {
+            let position = alias.schema.index_of_column(column).ok()?;
+            Some(Column::from(input.schema().qualified_field(position)))
+        }
+        LogicalPlan::Unnest(unnest) if unnest.exec_columns.contains(column) => None,
+        // Only a column with one value in each partition or group keeps the
+        // equivalence below the window or aggregate.
+        LogicalPlan::Window(_) | LogicalPlan::Aggregate(_) => {
+            key_columns(plan).contains(column).then(|| column.clone())
+        }
+        _ => {
+            let from_input = input.schema().has_column(column);
+            let from_other = inputs
+                .iter()
+                .enumerate()
+                .any(|(other, plan)| other != index && plan.schema().has_column(column));
+            (from_input && !from_other).then(|| column.clone())
+        }
     }
 }
