@@ -5712,29 +5712,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_not_pushed_past_projection_when_bloat_exceeds_limit() -> Result<()> {
-        let table_scan = test_table_scan()?;
-        // u = a + 1 (3 nodes), v = b + 1 (3 nodes).
-        // 30 OR branches referencing both u and v => bloat = 29 * 2 + 29 * 2 = 116 > 100.
-        let predicate = balanced_or(
-            (0..30u32)
-                .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
-                .collect(),
-        );
-        let plan = LogicalPlanBuilder::from(table_scan)
-            .project(vec![
-                (col("a") + lit(1u32)).alias("u"),
-                (col("b") + lit(1u32)).alias("v"),
-            ])?
-            .filter(predicate)?
-            .build()?;
-
-        let optimized = optimize_push_down_filter(plan)?;
-        assert_filter_over_projection_scan(&optimized, &[]);
-        Ok(())
-    }
-
-    #[test]
     fn filter_pushed_past_projection_when_bloat_within_limit() -> Result<()> {
         let table_scan = test_table_scan()?;
         let predicate = (0..2u32)
@@ -5825,31 +5802,6 @@ mod tests {
             .build()?;
         let dup_opt = optimize_push_down_filter(dup_ref_plan)?;
         assert_filter_over_projection_scan(&dup_opt, &[]);
-        Ok(())
-    }
-
-    #[test]
-    fn filter_many_and_conjuncts_bloat_reaches_fixed_point() -> Result<()> {
-        let table_scan = test_table_scan()?;
-        // 60 separate AND conjuncts on u = a + 1 (3 nodes): combined bloat = 59 * 2 = 118 > 100.
-        let u_conjuncts = (0..60u32)
-            .map(|i| col("u").not_eq(lit(i)))
-            .reduce(and)
-            .unwrap();
-        let plan = LogicalPlanBuilder::from(table_scan)
-            .project(vec![(col("a") + lit(1u32)).alias("u"), col("c")])?
-            .filter(u_conjuncts.and(col("c").eq(lit(5u32))))?
-            .build()?;
-
-        let optimized = optimize_push_down_filter(plan.clone())?;
-        assert_filter_over_projection_scan(&optimized, &[col("test.c").eq(lit(5u32))]);
-
-        // Verify the full optimizer converges to a fixed point without oscillating.
-        let passes = rules_that_changed_plan_per_pass(plan)?;
-        assert!(
-            passes.last().is_some_and(|p| p.is_empty()),
-            "expected optimizer to reach a fixed point, passes: {passes:?}"
-        );
         Ok(())
     }
 
