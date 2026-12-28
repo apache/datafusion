@@ -26,8 +26,8 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    Constraint, Constraints, Result, ScalarValue, SplitPoint, Statistics,
-    internal_datafusion_err, internal_err,
+    ColumnStatistics, Constraint, Constraints, Result, ScalarValue, SplitPoint,
+    Statistics, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
     SendableRecordBatchStream, TaskContext, object_store::ObjectStoreUrl,
@@ -198,15 +198,16 @@ pub struct FileScanConfig {
     /// Expression adapter used to adapt filters and projections that are pushed down into the scan
     /// from the logical schema to the physical schema of the file.
     pub expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
-    /// Statistics for the entire table (file schema + partition columns).
+    /// Statistics for the entire table (file schema + partition columns), before
+    /// projection or filtering.
     /// See [`FileScanConfigBuilder::with_statistics`] for more details.
     ///
     /// The effective statistics are computed on-demand via
     /// [`ProjectionExprs::project_statistics`].
     ///
-    /// Note that this field is pub(crate) because accessing it directly from outside
-    /// would be incorrect if there are filters being applied, thus this should be accessed
-    /// via [`FileScanConfig::statistics`].
+    /// Retained for serialization and conservative bounds used by ordering inference.
+    /// Use [`FileScanConfig::statistics`] for filter-adjusted statistics; these raw
+    /// values may no longer be exact for the scan output.
     pub(crate) statistics: Statistics,
     /// Declared physical output partitioning for this scan.
     ///
@@ -934,6 +935,34 @@ impl DataSource for FileScanConfig {
             self.validated_output_ordering(),
         )
         .with_constraints(self.constraints.clone());
+        // Filters only remove rows. A custom adapter can change their values.
+        if self
+            .expr_adapter_factory
+            .as_ref()
+            .is_none_or(|factory| factory.is_equivalent_to_default())
+        {
+            let col_stats = &self.statistics.column_statistics;
+            let projected_stats = self
+                .file_source
+                .exact_filter()
+                .is_none()
+                .then(|| self.file_source.projection())
+                .flatten()
+                .map(|p| p.column_indices())
+                .filter(|indices| indices.len() < col_stats.len())
+                .map(|indices| {
+                    let mut stats =
+                        vec![ColumnStatistics::new_unknown(); col_stats.len()];
+                    for idx in indices {
+                        if let Some(stat) = col_stats.get(idx) {
+                            stats[idx] = stat.clone();
+                        }
+                    }
+                    stats
+                });
+            eq_properties = eq_properties
+                .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
+        }
 
         // Only a filter that the source applies exactly gives valid equivalences.
         // A filter that is used only for pruning lets non-matching rows through.
@@ -2442,6 +2471,74 @@ mod tests {
     }
 
     #[test]
+    fn ordering_inference_respects_expression_adapters() -> Result<()> {
+        use datafusion_physical_expr::expressions::lit;
+        use datafusion_physical_expr_adapter::{
+            DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        };
+
+        #[derive(Debug)]
+        struct CustomAdapterFactory;
+
+        impl PhysicalExprAdapterFactory for CustomAdapterFactory {
+            fn create(
+                &self,
+                logical_file_schema: SchemaRef,
+                physical_file_schema: SchemaRef,
+            ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+                DefaultPhysicalExprAdapterFactory
+                    .create(logical_file_schema, physical_file_schema)
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let a = col("a", &schema)?;
+        let ordering = [PhysicalSortExpr::new_default(Arc::clone(&a))];
+        let required = [PhysicalSortExpr::new_default(Arc::new(BinaryExpr::new(
+            a,
+            Operator::Plus,
+            lit(1_i64),
+        )))];
+        let statistics = Statistics {
+            column_statistics: vec![
+                ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(ScalarValue::from(1_i64)))
+                    .with_max_value(Precision::Exact(ScalarValue::from(3_i64))),
+            ],
+            ..Statistics::new_unknown(&schema)
+        };
+        let default_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(DefaultPhysicalExprAdapterFactory);
+        let custom_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(CustomAdapterFactory);
+        for (factory, expected) in [
+            (None, true),
+            (Some(default_factory), true),
+            (Some(custom_factory), false),
+        ] {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(MockSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "test.parquet".to_owned(),
+                1024,
+            )])])
+            .with_output_ordering(vec![ordering.clone().into()])
+            .with_statistics(statistics.clone())
+            .with_expr_adapter(factory)
+            .build();
+            assert_eq!(
+                config.eq_properties().ordering_satisfy(required.clone())?,
+                expected,
+                "adapter: {:?}",
+                config.expr_adapter_factory,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn equivalence_properties_after_schema_change() {
         let file_schema = aggr_test_schema();
         let object_store_url = ObjectStoreUrl::parse("test:///").unwrap();
@@ -3342,15 +3439,19 @@ mod tests {
         Ok(())
     }
 
-    fn make_file_with_stats(name: &str, min: f64, max: f64) -> PartitionedFile {
+    fn make_file_with_stats<T: Into<ScalarValue>>(
+        name: &str,
+        min: T,
+        max: T,
+    ) -> PartitionedFile {
         PartitionedFile::new(name.to_string(), 1024).with_statistics(Arc::new(
             Statistics {
                 num_rows: Precision::Exact(100),
                 total_byte_size: Precision::Exact(1024),
                 column_statistics: vec![ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
-                    max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
+                    min_value: Precision::Exact(min.into()),
+                    max_value: Precision::Exact(max.into()),
                     ..Default::default()
                 }],
             },
@@ -4140,48 +4241,149 @@ mod tests {
     }
 
     #[test]
-    fn sort_pushdown_reverse_preserves_file_order_with_stats() -> Result<()> {
-        // Reverse scan should reverse file order but NOT apply statistics-based
-        // sorting (which would undo the reversal). The result is Inexact.
+    fn sort_pushdown_reverse_sorts_files_by_stats() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(InexactSortPushdownSource::new(table_schema));
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
-
-        // Files with stats, in ASC order. Output ordering is [a ASC].
-        let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
-            make_file_with_stats("file3", 20.0, 30.0),
-        ])];
-
-        let config =
+        let builder =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
-                .with_file_groups(file_groups)
                 .with_output_ordering(vec![
                     LexOrdering::new(vec![sort_expr.clone()]).unwrap(),
-                ])
+                ]);
+
+        // DESC should read the highest values first regardless of the file listing.
+        let low = make_file_with_stats("file1", 0, 9);
+        let mid = make_file_with_stats("file2", 10, 19);
+        let high = make_file_with_stats("file3", 20, 30);
+        for files in [
+            [&low, &mid, &high],
+            [&high, &mid, &low],
+            [&mid, &high, &low],
+        ] {
+            let group = files.into_iter().cloned().collect();
+            let config = builder.clone().with_file_group(group).build();
+            let result = config.try_pushdown_sort(&[sort_expr.reverse()])?;
+            let SortOrderPushdownResult::Inexact { inner } = result else {
+                panic!("Expected Inexact for reverse scan, got {result:?}");
+            };
+            let pushed_config = inner
+                .downcast_ref::<FileScanConfig>()
+                .expect("Expected FileScanConfig");
+            assert!(pushed_config.output_ordering.is_empty());
+
+            let names = pushed_config.file_groups[0]
+                .iter()
+                .map(|file| file.object_meta.location.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["file3", "file2", "file1"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sort_pushdown_reverse_keeps_listing_order_for_ties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let source = Arc::new(InexactSortPushdownSource::new(TableSchema::from(schema)));
+        let sort_expr =
+            PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))).nulls_last();
+        // Files 00 through 46 tie on NULL for DESC NULLS FIRST. Use enough
+        // files to expose the reordering of ties by an unstable sort.
+        let files = (0..48)
+            .map(|i| {
+                let mut file =
+                    make_file_with_stats(&format!("{i:02}"), i * 10, i * 10 + 9);
+                if i < 47 {
+                    let stats = Arc::make_mut(file.statistics.as_mut().unwrap());
+                    stats.column_statistics[0].null_count = Precision::Exact(1);
+                }
+                file
+            })
+            .collect();
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file_group(FileGroup::new(files))
+                .with_output_ordering(vec![LexOrdering::from([sort_expr.clone()])])
                 .build();
 
-        // Request DESC → reverse path
         let result = config.try_pushdown_sort(&[sort_expr.reverse()])?;
         let SortOrderPushdownResult::Inexact { inner } = result else {
             panic!("Expected Inexact for reverse scan, got {result:?}");
         };
-        let pushed_config = inner
-            .downcast_ref::<FileScanConfig>()
-            .expect("Expected FileScanConfig");
+        let scan = inner.downcast_ref::<FileScanConfig>().unwrap();
+        let names = scan.file_groups[0]
+            .iter()
+            .map(|file| file.object_meta.location.as_ref())
+            .collect::<Vec<_>>();
+        let expected = (0..47)
+            .rev()
+            .chain([47])
+            .map(|i| format!("{i:02}"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
+        Ok(())
+    }
 
-        // Files should be reversed (not re-sorted by stats)
-        let files = pushed_config.file_groups[0].files();
-        assert_eq!(files[0].object_meta.location.as_ref(), "file3");
-        assert_eq!(files[1].object_meta.location.as_ref(), "file2");
-        assert_eq!(files[2].object_meta.location.as_ref(), "file1");
-
-        // output_ordering cleared (Inexact)
-        assert!(pushed_config.output_ordering.is_empty());
+    #[test]
+    fn sort_pushdown_reverse_with_multiple_keys() -> Result<()> {
+        let tenant = PhysicalSortExpr::new_default(Arc::new(Column::new("tenant", 0)))
+            .nulls_last();
+        let ts = PhysicalSortExpr::new_default(Arc::new(Column::new("ts", 1)));
+        let column_stats = |value: ScalarValue, nulls| ColumnStatistics {
+            min_value: Precision::Exact(value.clone()),
+            max_value: Precision::Exact(value),
+            null_count: Precision::Exact(nulls),
+            ..Default::default()
+        };
+        // A NULL in the last key is safe. A NULL in the prefix or a float
+        // anywhere in the ordering should keep the reversed listing.
+        for (ts_type, tenant_nulls, expected) in [
+            (DataType::Int32, 0, ["high", "low"]),
+            (DataType::Int32, 1, ["low", "high"]),
+            (DataType::Float64, 0, ["low", "high"]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("tenant", DataType::Int32, true),
+                Field::new("ts", ts_type.clone(), true),
+            ]));
+            let source =
+                Arc::new(InexactSortPushdownSource::new(TableSchema::from(schema)));
+            let file = |name: &str, value: i32, nulls| -> Result<_> {
+                let timestamp = ScalarValue::from(value).cast_to(&ts_type)?;
+                let stats = Statistics {
+                    num_rows: Precision::Exact(10),
+                    column_statistics: vec![
+                        column_stats(1.into(), nulls),
+                        column_stats(timestamp, 1),
+                    ],
+                    ..Default::default()
+                };
+                Ok(PartitionedFile::new(name, 1024).with_statistics(Arc::new(stats)))
+            };
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(vec![
+                        file("high", 2, tenant_nulls)?,
+                        file("low", 1, 0)?,
+                    ]))
+                    .with_output_ordering(vec![LexOrdering::from([
+                        tenant.clone(),
+                        ts.clone(),
+                    ])])
+                    .build();
+            let result = config.try_pushdown_sort(&[tenant.reverse(), ts.reverse()])?;
+            let SortOrderPushdownResult::Inexact { inner } = result else {
+                panic!("Expected Inexact for reverse scan, got {result:?}");
+            };
+            let scan = inner.downcast_ref::<FileScanConfig>().unwrap();
+            let names = scan.file_groups[0]
+                .iter()
+                .map(|file| file.object_meta.location.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected, "{ts_type:?}, tenant_nulls={tenant_nulls}");
+        }
         Ok(())
     }
 

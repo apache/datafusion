@@ -67,7 +67,7 @@ use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
-    is_restrict_null_predicate, schema_columns,
+    is_column_from_schema, is_restrict_null_predicate, schema_columns,
 };
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::ExpressionPlacement;
@@ -352,7 +352,8 @@ fn extract_or_clauses_for_join<'a>(
 
 /// extract qual from OR sub-clause.
 ///
-/// A qual is extracted if it only contains set of column references in schema_columns.
+/// A predicate is extracted if it is not volatile and only references columns in
+/// `schema_columns`.
 ///
 /// For AND clause, we extract from both sub-clauses, then make new AND clause by extracted
 /// clauses if both extracted; Otherwise, use the extracted clause from any sub-clauses or None.
@@ -404,7 +405,17 @@ fn extract_or_clause(
             }
         }
         _ => {
-            if has_all_column_refs(expr, schema_columns) {
+            // A volatile predicate is not extracted: the original OR stays in the join
+            // and evaluates it again.
+            let volatile_or_other_columns = expr
+                .exists(|e| {
+                    Ok(match e {
+                        Expr::Column(c) => !is_column_from_schema(c, schema_columns),
+                        _ => e.is_volatile_node(),
+                    })
+                })
+                .expect("exists closure is infallible");
+            if !volatile_or_other_columns {
                 predicate = Some(expr.clone());
             }
         }
@@ -793,7 +804,9 @@ fn infer_join_predicates_impl<
                 }
             }
         }
-        if join_cols_to_replace.is_empty() {
+        // Inference adds a copy of the predicate for the other input and keeps the
+        // original, so a volatile predicate would run on both inputs
+        if join_cols_to_replace.is_empty() || predicate.is_volatile() {
             continue;
         }
 

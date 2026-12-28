@@ -132,7 +132,11 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// Independent concurrent executions of the same physical plan are currently
 /// unsupported. Cloning the plan's [`Arc`] shares its mutable state. For
 /// example, a scan could discard matching rows if another execution updates
-/// its dynamic filter. [#19351] tracks support for independent execution.
+/// its dynamic filter. [#19351] and [#28003] track support for independent
+/// execution.
+///
+/// Until then, [`DeduplicatingProtoConverter`] can be used to make a runnable
+/// deep copy of a plan.
 ///
 /// # Examples
 ///
@@ -150,6 +154,8 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// [dynamic filters]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/
 /// [limitations]: reset_plan_states#limitations
 /// [#19351]: https://github.com/apache/datafusion/issues/19351
+/// [#28003]: https://github.com/apache/datafusion/issues/28003
+/// [`DeduplicatingProtoConverter`]: https://docs.rs/datafusion-proto/latest/datafusion_proto/physical_plan/struct.DeduplicatingProtoConverter.html
 /// [`datafusion-examples`]: https://github.com/apache/datafusion/tree/main/datafusion-examples
 /// [`memory_pool_execution_plan.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/execution_monitoring/memory_pool_execution_plan.rs
 pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
@@ -892,6 +898,37 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// Gets the effect on cardinality, if known
     fn cardinality_effect(&self) -> CardinalityEffect {
         CardinalityEffect::Unknown
+    }
+
+    /// Returns `true` if this node exists to change how its input is
+    /// distributed: the number of partitions, or the partition each row is
+    /// in. [`RepartitionExec`], [`CoalescePartitionsExec`] and
+    /// [`SortPreservingMergeExec`] are such nodes.
+    ///
+    /// An optimizer rule that enforces distribution, such as
+    /// `EnsureRequirements`, can remove a node like this when it has no
+    /// [`fetch`](Self::fetch), and then add the nodes that the plan needs.
+    /// The nodes it adds are the three above, so a node that returns `true`
+    /// here:
+    ///
+    /// - must have exactly one child,
+    /// - must be safe to remove: without a fetch, it returns the rows of its
+    ///   input, and anything else it provides is added again when the plan
+    ///   requires it, and
+    /// - must not merge sorted partitions into one ordered partition, unless it
+    ///   is a [`SortPreservingMergeExec`]. A limit can depend on that order
+    ///   without declaring it, and `EnsureRequirements` does not recognize
+    ///   other merges there.
+    ///
+    /// The default follows [`Self::downcast_delegate`], and is `false` for a
+    /// node without one.
+    ///
+    /// [`RepartitionExec`]: crate::repartition::RepartitionExec
+    /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec
+    /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
+    fn only_changes_distribution(&self) -> bool {
+        self.downcast_delegate()
+            .is_some_and(|delegate| delegate.only_changes_distribution())
     }
 
     /// Attempts to push down the given projection into the input of this `ExecutionPlan`.
@@ -3281,6 +3318,24 @@ mod tests {
             assert!(!plan.is::<RenamedEmptyExec>());
             assert!(plan.downcast_ref::<RenamedEmptyExec>().is_none());
         }
+    }
+
+    #[test]
+    fn test_only_changes_distribution_follows_downcast_delegate() {
+        let schema = Arc::new(Schema::empty());
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(crate::empty::EmptyExec::new(schema));
+        let coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&empty)));
+        assert!(!empty.only_changes_distribution());
+        assert!(coalesce.only_changes_distribution());
+
+        let wrapped_empty: Arc<dyn ExecutionPlan> =
+            Arc::new(DowncastDelegatingExec(empty));
+        let wrapped_coalesce: Arc<dyn ExecutionPlan> =
+            Arc::new(DowncastDelegatingExec(coalesce));
+        assert!(!wrapped_empty.only_changes_distribution());
+        assert!(wrapped_coalesce.only_changes_distribution());
     }
 
     /// A compilation test to ensure that the `ExecutionPlan::name()` method can

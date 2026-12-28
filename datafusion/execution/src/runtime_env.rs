@@ -425,9 +425,18 @@ impl RuntimeEnvBuilder {
         )))
     }
 
+    /// [`Self::from_runtime_env`] keeps the disk manager but no builder for it,
+    /// so start from its settings to keep the ones a disk setter does not change
+    fn take_disk_manager_builder(&mut self) -> DiskManagerBuilder {
+        self.disk_manager_builder
+            .take()
+            .or_else(|| self.disk_manager.as_deref().map(DiskManager::to_builder))
+            .unwrap_or_default()
+    }
+
     /// Use the specified path to create any needed temporary files
     pub fn with_temp_file_path(mut self, path: impl Into<PathBuf>) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(
             builder.with_mode(DiskManagerMode::Directories(vec![path.into()])),
         )
@@ -435,7 +444,7 @@ impl RuntimeEnvBuilder {
 
     /// Specify a limit on the size of the temporary file directory in bytes
     pub fn with_max_temp_directory_size(mut self, size: u64) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_max_temp_directory_size(size))
     }
 
@@ -443,8 +452,32 @@ impl RuntimeEnvBuilder {
     ///
     /// A value of 0 means unlimited.
     pub fn with_max_spill_merge_fan_in(mut self, fan_in: usize) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_max_spill_merge_fan_in(fan_in))
+    }
+
+    /// Spill to a temporary directory chosen by the OS, keeping the maximum
+    /// temporary directory size and spill merge fan-in of the disk manager
+    ///
+    /// ```
+    /// # use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    /// let runtime = RuntimeEnvBuilder::new()
+    ///     .with_temp_file_path("/tmp/spill")
+    ///     .with_max_temp_directory_size(1024)
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let runtime = RuntimeEnvBuilder::from_runtime_env(&runtime)
+    ///     .with_max_spill_merge_fan_in(16)
+    ///     .with_os_temp_directory()
+    ///     .build()
+    ///     .unwrap();
+    /// assert_eq!(runtime.disk_manager.max_temp_directory_size(), 1024);
+    /// assert_eq!(runtime.disk_manager.max_spill_merge_fan_in(), 16);
+    /// ```
+    pub fn with_os_temp_directory(mut self) -> Self {
+        let builder = self.take_disk_manager_builder();
+        self.with_disk_manager_builder(builder.with_mode(DiskManagerMode::OsTmpDirectory))
     }
 
     /// Specify the limit of the file-embedded metadata cache, in bytes.

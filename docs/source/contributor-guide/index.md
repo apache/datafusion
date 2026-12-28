@@ -170,12 +170,15 @@ benchmarks:
 - [System level SQL Benchmarks](https://github.com/apache/datafusion/tree/main/benchmarks)
 - Microbenchmarks such as those in [functions/benches](https://github.com/apache/datafusion/tree/main/datafusion/functions/benches)
 
+For guidance on profiling benchmark runs, see the [Profiling Cookbook].
+
 If there is no suitable existing benchmark, you can create a new one. It helps
 to isolate the effects of your change by creating a separate PR with the
 benchmark, and then a PR with the code change that improves the benchmark.
 
 [system level sql benchmarks]: https://github.com/apache/datafusion/tree/main/benchmarks
 [functions/benches]: https://github.com/apache/datafusion/tree/main/datafusion/functions/benches
+[profiling cookbook]: ../library-user-guide/profiling.md
 
 ## "Major" and "Minor" PRs
 
@@ -270,8 +273,8 @@ duplicate work on ASF's shared runners.
 
 A pull request from a fork to `main` runs the Rust workflow on your fork, with
 your own GitHub Actions runners. The main repository runs only the fast lint jobs for
-such a pull request and adds a `Rust (fork)` check that links to the run on
-your fork. The merge queue runs the full workflow on the merged result before
+such a pull request. The `Rust (fork)` status in the pull request summary
+links to the run on your fork. The merge queue runs the full workflow on the merged result before
 a pull request merges, so a green fork run does not replace it.
 
 macOS tests skip fork runs to avoid runner timeouts. They remain required in the

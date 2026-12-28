@@ -344,6 +344,17 @@ impl AsyncFuncExec {
             .zip(async_expr_names.iter())
             .map(|(expr, name)| {
                 let physical_expr = ctx.decode_expr(expr, input_schema.as_ref())?;
+                if let Some(scalar_fn) =
+                    physical_expr.downcast_ref::<ScalarFunctionExpr>()
+                    && scalar_fn.fun().as_async().is_none()
+                {
+                    return datafusion_common::plan_err!(
+                        "AsyncFuncExec expects an AsyncScalarUDF for '{}', but the \
+                         decoded function is synchronous. Wrap the decoded function \
+                         with `AsyncScalarUDF::new(...).into_scalar_udf()`",
+                        scalar_fn.name()
+                    );
+                }
                 Ok(Arc::new(AsyncFuncExpr::try_new(
                     name.clone(),
                     physical_expr,

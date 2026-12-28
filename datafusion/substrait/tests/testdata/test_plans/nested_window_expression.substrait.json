@@ -1,25 +1,25 @@
 {
-  "extensionUris": [
+  "extensionUrns": [
     {
-      "extensionUriAnchor": 1,
-      "uri": "/functions_arithmetic.yaml"
+      "extensionUrnAnchor": 1,
+      "urn": "extension:io.substrait:functions_arithmetic"
     },
     {
-      "extensionUriAnchor": 2,
-      "uri": "/functions_aggregate_generic.yaml"
+      "extensionUrnAnchor": 2,
+      "urn": "extension:io.substrait:functions_aggregate_generic"
     }
   ],
   "extensions": [
     {
       "extensionFunction": {
-        "extensionUriReference": 1,
+        "extensionUrnReference": 1,
         "functionAnchor": 0,
         "name": "add:i64_i64"
       }
     },
     {
       "extensionFunction": {
-        "extensionUriReference": 2,
+        "extensionUrnReference": 2,
         "functionAnchor": 1,
         "name": "count:any"
       }

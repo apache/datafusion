@@ -3,24 +3,34 @@
     "minorNumber": 85,
     "producer": "datafusion"
   },
+  "extensionUrns": [
+    {
+      "extensionUrnAnchor": 1,
+      "urn": "extension:io.substrait:functions_comparison"
+    },
+    {
+      "extensionUrnAnchor": 2,
+      "urn": "extension:io.substrait:functions_list"
+    }
+  ],
   "extensions": [
     {
       "extensionFunction": {
-        "extensionUrnReference": 4294967295,
+        "extensionUrnReference": 1,
         "functionAnchor": 1,
         "name": "equal"
       }
     },
     {
       "extensionFunction": {
-        "extensionUrnReference": 4294967295,
+        "extensionUrnReference": 2,
         "functionAnchor": 2,
         "name": "array_any_match"
       }
     },
     {
       "extensionFunction": {
-        "extensionUrnReference": 4294967295,
+        "extensionUrnReference": 2,
         "name": "array_transform"
       }
     }

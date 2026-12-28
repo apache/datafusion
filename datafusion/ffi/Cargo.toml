@@ -56,7 +56,6 @@ futures = { workspace = true }
 libloading = "0.9"
 log = { workspace = true }
 prost = { workspace = true }
-semver = "1.0.28"
 stabby = "72.1.2"
 tokio = { workspace = true }
 
@@ -66,7 +65,6 @@ datafusion-functions = { workspace = true }
 datafusion-functions-aggregate = { workspace = true }
 datafusion-functions-aggregate-common = { workspace = true }
 datafusion-functions-window = { workspace = true }
-doc-comment = { workspace = true }
 
 [features]
 default = ["parquet"]

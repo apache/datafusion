@@ -741,6 +741,8 @@ async fn run_simple_benchmark(
     config: &SqlRunConfig,
     run: &mut BenchmarkRun,
 ) -> Result<()> {
+    // Before the setup, so that a setup error reports `failed` in lockstep mode.
+    let mut sampler = config.common.sampler();
     prepare_benchmark(ctx, benchmark, config).await?;
 
     let case_name = benchmark_case_name(benchmark);
@@ -750,7 +752,6 @@ async fn run_simple_benchmark(
     run.set_memory_pool(&ctx.runtime_env().memory_pool);
     run.start_new_case(&case_name);
 
-    let mut sampler = config.common.sampler();
     while let Some(iteration) = sampler.next_iteration() {
         let start = Instant::now();
         let row_count = benchmark.run(ctx, false).await?;

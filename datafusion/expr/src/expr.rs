@@ -1664,10 +1664,8 @@ impl Expr {
         }
     }
 
-    /// Returns placement information for this expression.
-    ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`].
     pub fn placement(&self) -> ExpressionPlacement {
         match self {
             Expr::Column(_) => ExpressionPlacement::Column,
