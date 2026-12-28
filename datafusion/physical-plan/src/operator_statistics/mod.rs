@@ -591,33 +591,44 @@ fn rescale_byte_size(stats: &mut Statistics, new_num_rows: Precision<usize>) {
     };
 }
 
-/// Rescale column null counts to `new_num_rows`, keeping each null fraction
-/// from the original estimate. A count stays exact only when the row count
-/// does not change, or when it is zero, and never exceeds the new row count.
-fn rescale_null_counts(stats: &mut Statistics, new_num_rows: Precision<usize>) {
+/// Rescale column statistics to `new_num_rows`, keeping each null fraction and
+/// average value size from the original estimate. A null count stays exact only
+/// when the row count does not change, or when it is zero. Null and distinct
+/// counts never exceed the new row count.
+fn rescale_column_statistics(stats: &mut Statistics, new_num_rows: Precision<usize>) {
     let old_rows = stats.num_rows;
     if old_rows == new_num_rows {
         return;
     }
+    let rescale = |value: Precision<usize>| match (
+        old_rows.get_value(),
+        new_num_rows.get_value(),
+    ) {
+        (Some(&old), Some(&new)) if old > 0 => value
+            .map(|value| (value as f64 * new as f64 / old as f64).round() as usize)
+            .to_inexact(),
+        _ => value.to_inexact(),
+    };
     for column_stats in &mut stats.column_statistics {
-        column_stats.null_count = match (
-            column_stats.null_count,
-            old_rows.get_value(),
-            new_num_rows.get_value(),
-        ) {
-            (Precision::Exact(0), _, _) => Precision::Exact(0),
-            (null_count, Some(&old), Some(&new)) if old > 0 => null_count
-                .map(|nulls| (nulls as f64 * new as f64 / old as f64).round() as usize)
-                .to_inexact()
-                .min(&new_num_rows),
-            (null_count, _, _) => null_count.to_inexact(),
+        column_stats.null_count = match column_stats.null_count {
+            Precision::Exact(0) => Precision::Exact(0),
+            null_count if new_num_rows == Precision::Absent => null_count.to_inexact(),
+            null_count => rescale(null_count).min(&new_num_rows.to_inexact()),
         };
+        column_stats.byte_size = rescale(column_stats.byte_size);
+        column_stats.distinct_count = column_stats.distinct_count.to_inexact();
+        if let Some(&rows) = new_num_rows.get_value() {
+            let nulls = column_stats.null_count.get_value().copied().unwrap_or(0);
+            column_stats.distinct_count = column_stats
+                .distinct_count
+                .min(&Precision::Inexact(rows.saturating_sub(nulls)));
+        }
     }
 }
 
 /// Overrides the operator's built-in output statistics (computed from the
 /// pre-resolved `child_stats`) with `num_rows`, rescaling `total_byte_size`
-/// and null counts proportionally. Used by providers that refine only the row
+/// and the column statistics to match. Used by providers that refine only the row
 /// count.
 fn computed_with_row_count(
     plan: &dyn ExecutionPlan,
@@ -631,7 +642,7 @@ fn computed_with_row_count(
     let mut base = Arc::unwrap_or_clone(
         plan.statistics_from_inputs(&child_base, &StatisticsArgs::new())?,
     );
-    rescale_null_counts(&mut base, num_rows);
+    rescale_column_statistics(&mut base, num_rows);
     rescale_byte_size(&mut base, num_rows);
     Ok(StatisticsResult::Computed(ExtendedStatistics::new(base)))
 }
@@ -2622,7 +2633,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rescale_null_counts() {
+    fn test_rescale_column_statistics() {
         let null_counts = |stats: &Statistics| -> Vec<_> {
             stats
                 .column_statistics
@@ -2643,17 +2654,19 @@ mod tests {
             .into_iter()
             .map(|null_count| ColumnStatistics {
                 null_count,
+                distinct_count: Precision::Exact(990),
+                byte_size: Precision::Exact(20000),
                 ..ColumnStatistics::new_unknown()
             })
             .collect(),
         };
-        let unchanged = null_counts(&stats);
-        rescale_null_counts(&mut stats, Precision::Inexact(5000));
-        assert_eq!(null_counts(&stats), unchanged);
+        let unchanged = stats.clone();
+        rescale_column_statistics(&mut stats, Precision::Inexact(5000));
+        assert_eq!(stats, unchanged);
 
         // A provider that lowers the row count keeps each null fraction, and
         // an inconsistent count cannot exceed the new row count.
-        rescale_null_counts(&mut stats, Precision::Inexact(1000));
+        rescale_column_statistics(&mut stats, Precision::Inexact(1000));
         assert_eq!(
             null_counts(&stats),
             vec![
@@ -2664,6 +2677,19 @@ mod tests {
                 Precision::Absent,
             ]
         );
+        // The non-null rows cap the distinct counts.
+        let distinct_counts: Vec<_> = stats
+            .column_statistics
+            .iter()
+            .map(|column_stats| column_stats.distinct_count)
+            .collect();
+        assert_eq!(
+            distinct_counts,
+            [990, 980, 200, 0, 990].map(Precision::Inexact)
+        );
+        for column_stats in &stats.column_statistics {
+            assert_eq!(column_stats.byte_size, Precision::Inexact(4000));
+        }
     }
 
     #[test]
