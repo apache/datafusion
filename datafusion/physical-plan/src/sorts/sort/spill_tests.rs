@@ -654,8 +654,7 @@ async fn test_sort_merge_fits_in_returned_workspace() -> Result<()> {
     check_sort_preparation_workspace(true).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
+async fn check_sort_preparation_keeps_output_reserved() -> Result<()> {
     let parent = RecordBatch::try_from_iter([(
         "key",
         Arc::new(Int64Array::from_iter_values((0..8 * 4096).rev())) as ArrayRef,
@@ -694,13 +693,19 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     }
     sorter.merge_reservation.free();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
+    // Every run is sorted and has dropped its input, whose memory the merge's
+    // cursors can now take
+    for batch in &batches {
+        assert_eq!(Arc::strong_count(batch.column(0)), 1);
+    }
+    // The sorted runs hand their shared input over to the merge
     assert_eq!(
         runtime.memory_pool.reserved(),
-        sorted_bytes + merge_workspace
+        get_record_batch_memory_size(&parent) + sorted_bytes + merge_workspace
     );
 
-    // Another consumer can take the released sort scratch space, while prepared
-    // batches and merge workspace remain reserved for this sort.
+    // Another consumer takes all free memory, while prepared batches, their
+    // input and merge workspace remain reserved for this sort.
     let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
     other.try_grow(capacity - runtime.memory_pool.reserved())?;
     let output: Vec<RecordBatch> = stream.try_collect().await?;
@@ -716,13 +721,22 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
+    check_sort_preparation_keeps_output_reserved().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_preparation_keeps_output_reserved_multithreaded() -> Result<()> {
+    check_sort_preparation_keeps_output_reserved().await
+}
+
 /// Runs that output several batches hand each batch, and room for the merge's
 /// cursors, over to the merge, so the merge completes while another consumer
 /// takes all free memory and every byte the sort releases. The cursors hold
 /// memory of their own: two keys merge in the row format, and a computed key
 /// is evaluated for each batch.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
+async fn check_sort_merge_keeps_run_batches_reserved() -> Result<()> {
     let rows: i64 = 4096;
     let a_b: LexOrdering = [
         PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
@@ -765,6 +779,18 @@ async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
         ])
     })
     .await?;
+    // Zero-copy slices of one batch, as an aggregate emits, share their input,
+    // and each run reserves only its sorted copy. The input goes to the merge
+    // once all runs are sorted.
+    let a: ArrayRef = Arc::new(Int64Array::from_iter_values(
+        (0..4 * rows).map(|i| (i * 7919) % (4 * rows)),
+    ));
+    let b: ArrayRef = Arc::new(Int64Array::from_iter_values((0..4 * rows).rev()));
+    check_merge_keeps_run_batches_reserved(&a_b, |run| {
+        let (start, len) = ((run * rows) as usize, rows as usize);
+        Ok(vec![("a", a.slice(start, len)), ("b", b.slice(start, len))])
+    })
+    .await?;
     // The merge reserves the computed key of each run's current batch, and the
     // runs hand over room for it only with their first batch
     let cast_a = Arc::new(CastExpr::new(
@@ -781,6 +807,70 @@ async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
         },
     )
     .await
+}
+
+#[tokio::test]
+async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
+    check_sort_merge_keeps_run_batches_reserved().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sort_merge_keeps_run_batches_reserved_multithreaded() -> Result<()> {
+    check_sort_merge_keeps_run_batches_reserved().await
+}
+
+/// Outside a multithreaded runtime, a run sorts when the merge polls it, so one
+/// whose sorted batches each count all of its view data can borrow what earlier
+/// runs handed over.
+#[tokio::test]
+async fn test_large_run_borrows_what_earlier_runs_hand_over() -> Result<()> {
+    let batch = |start: i64, rows: i64| -> Result<RecordBatch> {
+        let keys = Int64Array::from_iter_values((start..start + rows).rev());
+        let views =
+            StringViewArray::from_iter_values((0..rows).map(|i| format!("{i:064}")));
+        Ok(RecordBatch::try_from_iter([
+            ("k", Arc::new(keys) as ArrayRef),
+            ("v", Arc::new(views) as ArrayRef),
+        ])?)
+    };
+    let mut batches = (0..8)
+        .map(|run| batch(run * 128, 128))
+        .collect::<Result<Vec<_>>>()?;
+    batches.push(batch(1024, 512)?);
+    let buffered = batches
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .sum::<Result<usize>>()?;
+    // Enough only if the large run can borrow what earlier runs handed over
+    let pool = AdjustablePool::new(buffered + 70_000);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))].into();
+    let mut sorter = ExternalSorter::new(
+        0,
+        batches[0].schema(),
+        ordering.clone(),
+        128,
+        0,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    let output: Vec<RecordBatch> = sorter.sort().await?.try_collect().await?;
+    let input = concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        concat_batches(&input.schema(), &output)?,
+        sort_batch(&input, &ordering, None)?
+    );
+    drop(sorter);
+    assert_released(&pool, &runtime).await;
+    Ok(())
 }
 
 /// Sorts 4 runs of 4 batches each of `columns(run)` on the unique keys
