@@ -42,7 +42,7 @@ struct ActivePartitionsState {
     emitting_held: usize,
 }
 
-/// Tracks active and emitting partitions of a [`SortExec`](crate::sorts::SortExec)
+/// Tracks active and emitting partitions of a [`SortExec`](crate::sorts::sort::SortExec)
 /// sharing an execution pool.
 #[derive(Debug)]
 pub(crate) struct ActivePartitions {
