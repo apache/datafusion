@@ -5,9 +5,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::utils::{
-    add_sort_above_with_distribution, is_expr_constant, is_union, is_window,
-};
+use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -229,7 +227,7 @@ fn minimal_sort_keys(sort: &SortExec) -> LexOrdering {
     let mut normalized: Vec<Arc<dyn PhysicalExpr>> = vec![];
     for key in sort.expr() {
         if matches!(
-            is_expr_constant(eq_properties, &key.expr),
+            eq_properties.is_expr_constant(&key.expr),
             Some(AcrossPartitions::Uniform(_))
         ) {
             continue;

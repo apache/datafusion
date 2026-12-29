@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use datafusion_common::Result;
 use datafusion_physical_expr::{
-    AcrossPartitions, Distribution, EquivalenceProperties, LexOrdering, LexRequirement,
-    PhysicalExpr,
+    AcrossPartitions, Distribution, LexOrdering, LexRequirement,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
@@ -18,27 +17,6 @@ use datafusion_physical_plan::tree_node::PlanContext;
 use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-
-/// Returns whether `expr` is constant in `eq_properties`.
-///
-/// Checks `expr` directly first, then falls back to its normalized form so that
-/// keys constant through an equal expression (for example `k` with `k = 6 + 1`)
-/// are detected without losing constant detection when `expr` itself is a
-/// non-literal constant that normalizes to a non-literal expression.
-pub(crate) fn is_expr_constant(
-    eq_properties: &EquivalenceProperties,
-    expr: &Arc<dyn PhysicalExpr>,
-) -> Option<AcrossPartitions> {
-    let direct = eq_properties.is_expr_constant(expr);
-    if matches!(direct, Some(AcrossPartitions::Uniform(_))) {
-        return direct;
-    }
-    let normal = eq_properties.eq_group().normalize_expr(Arc::clone(expr));
-    if normal.eq(expr) {
-        return direct;
-    }
-    eq_properties.is_expr_constant(&normal).or(direct)
-}
 
 /// Builds the ordering of a sort placed above `plan` from `sort_requirements`,
 /// leaving out the requirements whose expression is constant in `plan`'s
@@ -59,7 +37,7 @@ fn ordering_without_constants(
     let eq_properties = plan.equivalence_properties();
     let sort_exprs = sort_requirements
         .into_iter()
-        .filter(|req| match is_expr_constant(eq_properties, &req.expr) {
+        .filter(|req| match eq_properties.is_expr_constant(&req.expr) {
             None => true,
             Some(AcrossPartitions::Heterogeneous) => keep_heterogeneous,
             Some(AcrossPartitions::Uniform(_)) => false,
