@@ -27,15 +27,19 @@ benchmarks that compare performance with other engines. For example:
 
 The easiest way to run benchmarks is the [bench.sh](bench.sh) script. It
 creates or downloads the data, runs the benchmarks and compares results
-between branches.
+between branches.  For guidance on profiling benchmark runs, see the
+[profiling cookbook].
 
 Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
 `bench.sh` runs with the `benchmark_runner` binary. See
 [sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
-and how to write a suite.
+and how to write a suite. 
 
 `cancellation` is a Criterion benchmark. `ITERATIONS`, `MAX_TIME`,
 `BENCH_SUBGROUP` and the lockstep variables have no effect on it.
+
+[profiling cookbook]: ../docs/source/library-user-guide/profiling.md
+
 
 ## `bench.sh`
 
@@ -288,6 +292,20 @@ To run the suite from [bench.sh](bench.sh):
 # Benchmarks
 
 The sections below describe each benchmark. Run `./bench.sh` to see the name to pass to `bench.sh` for each one.
+
+## Wide structs
+
+The [wide_struct suite](sql_benchmarks/wide_struct/README.md) reads two fields
+from synthetic Parquet structs. Its three cases cover narrow evolving schemas,
+wide evolving schemas, and wide matching schemas. The suite fixes the metadata
+cache at 100 MiB before registration and checks the query results.
+
+```shell
+./benchmarks/bench.sh data wide_struct
+./benchmarks/bench.sh run wide_struct
+```
+
+The suite README also gives a reproducer using only Python 3 and `datafusion-cli`.
 
 ## ClickBench
 

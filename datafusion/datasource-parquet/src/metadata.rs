@@ -389,10 +389,11 @@ impl<'a> DFParquetMetadata<'a> {
                 .downcast_ref::<CachedParquetMetaData>()
         {
             let cached_metadata = Arc::clone(cached_parquet.parquet_metadata());
-            // Reuse the cache when it already has page index, or when the caller
-            // asked to skip page index I/O (footer-only metadata is sufficient).
-            if Self::metadata_has_page_index(cached_metadata.as_ref())
-                || page_index_policy == PageIndexPolicy::Skip
+            // Reuse the cache when the caller asked to skip page index I/O
+            // (footer-only metadata is sufficient), or when it already has every
+            // page index in the file.
+            if page_index_policy == PageIndexPolicy::Skip
+                || Self::has_all_page_indexes(cached_metadata.as_ref())
             {
                 return Ok(cached_metadata);
             }
@@ -428,14 +429,41 @@ impl<'a> DFParquetMetadata<'a> {
         })
     }
 
-    /// Check whether `metadata` already has both the column index and the
-    /// offset index populated (see [`ParquetMetaData::page_index`]).
+    /// Check whether `metadata` already has every page index structure that the
+    /// file contains (see [`ParquetMetaData::page_index`]).
     ///
     /// Used to decide whether page index I/O can be skipped.
-    fn metadata_has_page_index(metadata: &ParquetMetaData) -> bool {
+    fn has_all_page_indexes(metadata: &ParquetMetaData) -> bool {
+        let page_index = metadata.page_index();
+        // This runs on every cache hit, and the scan below is slow for wide
+        // files. `is_complete` does not detect an index that is loaded for only
+        // some column chunks.
+        if page_index.is_some_and(|index| index.is_complete()) {
+            return true;
+        }
+        // Writers can omit either index, for example the column index when
+        // statistics are disabled. An index that the footer does not reference
+        // is not missing.
         metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.is_complete())
+            .row_groups()
+            .iter()
+            .enumerate()
+            .all(|(rg_idx, row_group)| {
+                row_group
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .all(|(col_idx, column)| {
+                        (column.column_index_range().is_none()
+                            || page_index.is_some_and(|index| {
+                                index.column_index(rg_idx, col_idx).is_some()
+                            }))
+                            && (column.offset_index_range().is_none()
+                                || page_index.is_some_and(|index| {
+                                    index.offset_index(rg_idx, col_idx).is_some()
+                                }))
+                    })
+            })
     }
 
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
@@ -1504,6 +1532,8 @@ mod tests {
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ColumnChunkMask;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     #[test]
     fn test_lex_ordering_to_sorting_columns_uses_writer_schema() -> Result<()> {
@@ -2663,6 +2693,79 @@ mod tests {
                 "memory://bucket-b/t/x.parquet"
             ]
         );
+        Ok(())
+    }
+
+    /// A cached footer without page indexes does not satisfy a request for the
+    /// page indexes that the file contains.
+    #[tokio::test]
+    async fn test_page_index_is_loaded_for_cached_footer() -> Result<()> {
+        let store = InMemory::new();
+        let path = Path::from("x.parquet");
+        put_single_value_file(&store, &path, 1).await;
+        let object_meta = store.head(&path).await?;
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+        let url = ObjectStoreUrl::parse("memory://bucket")?;
+        let df_metadata = DFParquetMetadata::new(&store, &object_meta)
+            .with_file_metadata_cache(Some((cache, url)))
+            .with_page_index_policy(Some(PageIndexPolicy::Skip));
+        assert!(df_metadata.fetch_metadata().await?.page_index().is_none());
+
+        let metadata = df_metadata
+            .with_page_index_policy(Some(PageIndexPolicy::Optional))
+            .fetch_metadata()
+            .await?;
+        assert!(
+            metadata
+                .page_index()
+                .is_some_and(|index| index.is_complete())
+        );
+        Ok(())
+    }
+
+    /// A custom reader can cache an OffsetIndex for only some row groups. That
+    /// entry does not satisfy a request for the whole OffsetIndex.
+    #[tokio::test]
+    async fn test_partial_cached_offset_index_is_reloaded() -> Result<()> {
+        let store = InMemory::new();
+        let path = Path::from("x.parquet");
+        let batch = RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(Int32Array::from(vec![1, 2])) as _,
+        )])?;
+        // Without statistics, the writer adds an OffsetIndex but no ColumnIndex.
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut data = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut data, batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let data = bytes::Bytes::from(data);
+        store.put(&path, data.clone().into()).await?;
+        let object_meta = store.head(&path).await?;
+
+        let partial = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .with_offset_index_mask(ColumnChunkMask::row_groups([0]))
+            .parse_and_finish(&data)?;
+        let loaded_offsets = |metadata: &ParquetMetaData| {
+            let index = metadata.page_index().unwrap();
+            [0, 1].map(|row_group| index.offset_index(row_group, 0).is_some())
+        };
+        assert_eq!(loaded_offsets(&partial), [true, false]);
+
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+        let url = ObjectStoreUrl::parse("memory://bucket")?;
+        let df_metadata = DFParquetMetadata::new(&store, &object_meta)
+            .with_file_metadata_cache(Some((cache, url)));
+        df_metadata.cache_metadata(Arc::new(partial))?;
+
+        let metadata = df_metadata.fetch_metadata().await?;
+        assert_eq!(loaded_offsets(&metadata), [true, true]);
+        // The complete entry replaces the partial entry.
+        assert!(Arc::ptr_eq(&metadata, &df_metadata.fetch_metadata().await?));
         Ok(())
     }
 }

@@ -1,0 +1,34 @@
+name q${QUERY_ID}_${CASE}
+group wide_struct
+subgroup ${CASE}
+
+load sql_benchmarks/wide_struct/load.sql
+
+assert II
+SELECT count(*), count(DISTINCT id) FROM events;
+----
+1024|1024
+
+assert I
+SELECT regexp_count(arrow_typeof(attributes), 'key_') FROM events LIMIT 1;
+----
+${WIDTH}
+
+assert II
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.execution.target_partitions', 'datafusion.runtime.memory_limit', 'datafusion.runtime.metadata_cache_limit') ORDER BY name;
+----
+datafusion.execution.target_partitions|1
+datafusion.runtime.memory_limit|512M
+datafusion.runtime.metadata_cache_limit|100M
+
+assert III
+SELECT count(*), count(attributes['key_0001']), sum(CAST(attributes['key_0001'] AS BIGINT)) FROM events WHERE attributes['key_0000'] = 'v1';
+----
+304|${PRESENT}|${TOTAL}
+
+run sql_benchmarks/wide_struct/query.sql
+
+result sql_benchmarks/wide_struct/results/${RESULT}.csv
+
+cleanup
+DROP TABLE events;

@@ -14,7 +14,7 @@ use datafusion_expr::logical_plan::{
     Filter, Join, JoinConstraint, JoinType, LogicalPlan, Projection,
 };
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair};
-use datafusion_expr::{ExprSchemable, Operator, and, binary_expr, build_join_schema};
+use datafusion_expr::{ExprSchemable, Operator, and, build_join_schema};
 
 /// Optimizer rule that uses filter predicates to replace cross joins with
 /// inner joins when join keys can be found.
@@ -257,23 +257,12 @@ fn flatten_join_inputs(
 ) {
     match plan {
         LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
-            if let Some(filter) = join.filter {
-                all_filters.push(filter);
-            }
             // Preserve the full predicate until a rebuilt join enforces it.
-            let (join_keys, op) = match join.null_equality {
-                NullEquality::NullEqualsNothing => {
-                    (&mut *possible_join_keys, Operator::Eq)
-                }
-                NullEquality::NullEqualsNull => {
-                    (&mut *null_equal_join_keys, Operator::IsNotDistinctFrom)
-                }
+            all_filters.extend(join.predicate());
+            let join_keys = match join.null_equality {
+                NullEquality::NullEqualsNothing => &mut *possible_join_keys,
+                NullEquality::NullEqualsNull => &mut *null_equal_join_keys,
             };
-            all_filters.extend(
-                join.on
-                    .iter()
-                    .map(|(left, right)| binary_expr(left.clone(), op, right.clone())),
-            );
             join_keys.insert_all_owned(join.on);
             flatten_join_inputs(
                 Arc::unwrap_or_clone(join.left),

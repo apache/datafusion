@@ -20,6 +20,7 @@ use crate::statistics::MinMaxStatistics;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::Result;
 use datafusion_common::stats::{Precision, is_known_empty};
+use datafusion_common::types::NativeType;
 use datafusion_physical_expr::equivalence::project_orderings;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionExprs;
@@ -111,15 +112,20 @@ impl FileScanConfig {
             return Ok(new_config);
         }
 
-        // Sort files within groups by statistics when not reversing
-        let all_non_overlapping = if !reverse_file_groups {
+        if reverse_file_groups {
+            new_config.reorder_files_for_reverse_scan(order)?;
+            // Reordering files alone cannot reverse the rows within each file.
+            new_config.output_ordering.clear();
+            return Ok(new_config);
+        }
+
+        let projection_indices = new_config
+            .file_source
+            .projection()
+            .and_then(ordered_column_indices_from_projection);
+        let all_non_overlapping =
             if let Some(sort_order) = LexOrdering::new(order.iter().cloned()) {
                 let projected_schema = new_config.projected_schema()?;
-                let projection_indices = new_config
-                    .file_source
-                    .projection()
-                    .as_ref()
-                    .and_then(|p| ordered_column_indices_from_projection(p));
                 let result = sort_files_within_groups_by_statistics(
                     &new_config.file_groups,
                     &sort_order,
@@ -130,14 +136,7 @@ impl FileScanConfig {
                 result.all_non_overlapping
             } else {
                 false
-            }
-        } else {
-            // When reversing, files are already reversed above. We skip
-            // statistics-based sorting here because it would undo the reversal.
-            // The exact reverse path returned above, so this is `Inexact`
-            // and `all_non_overlapping` is not used.
-            false
-        };
+            };
 
         // Decide whether to keep `output_ordering` (i.e. let the outer
         // pushdown report `Exact` and drop `SortExec`).
@@ -195,11 +194,6 @@ impl FileScanConfig {
             // in the concatenated stream — breaking the ordering.
             (true, false) => {
                 let projected_schema = new_config.projected_schema()?;
-                let projection_indices = new_config
-                    .file_source
-                    .projection()
-                    .as_ref()
-                    .and_then(|p| ordered_column_indices_from_projection(p));
                 if any_file_has_nulls_in_sort_columns(
                     &new_config.file_groups,
                     order,
@@ -219,6 +213,49 @@ impl FileScanConfig {
         }
 
         Ok(new_config)
+    }
+
+    /// Use the table's column statistics to prioritize files for an inexact
+    /// reverse scan. Keep the reversed listing if the keys cannot guide TopK.
+    fn reorder_files_for_reverse_scan(
+        &mut self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<()> {
+        let schema = self.file_source.table_schema().table_schema();
+        let projection = self.file_source.projection();
+        let mut keys = order.to_vec();
+        for key in &mut keys {
+            if let Some(projection) = projection {
+                key.expr = projection.unproject_expr(&key.expr)?;
+            }
+            if !key.expr.is::<Column>() {
+                return Ok(());
+            }
+            // Parquet min/max can exclude NaNs, so reordering can cause TopK
+            // to prune a file containing the largest value (#15812).
+            if NativeType::from(key.expr.data_type(schema)?).is_float() {
+                return Ok(());
+            }
+        }
+        let Some(order) = LexOrdering::new(keys) else {
+            return Ok(());
+        };
+        // A NULL threshold in a preceding key can prevent TopK from pruning
+        // subsequent files when it compares the next key.
+        let prefix = &order[..order.len() - 1];
+        if !prefix.is_empty()
+            && any_file_has_nulls_in_sort_columns(&self.file_groups, prefix, schema, None)
+        {
+            return Ok(());
+        }
+        self.file_groups = sort_files_within_groups_by_statistics(
+            &self.file_groups,
+            &order,
+            schema,
+            None,
+        )
+        .file_groups;
+        Ok(())
     }
 
     /// Finishes a pushdown whose source result is `Inexact`, or an `Exact`

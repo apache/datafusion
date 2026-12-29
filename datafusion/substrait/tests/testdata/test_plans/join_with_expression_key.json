@@ -1,41 +1,41 @@
 {
-  "extensionUris": [{
-    "extensionUriAnchor": 3,
-    "uri": "/functions_arithmetic.yaml"
+  "extensionUrns": [{
+    "extensionUrnAnchor": 3,
+    "urn": "extension:io.substrait:functions_arithmetic"
   }, {
-    "extensionUriAnchor": 2,
-    "uri": "/functions_string.yaml"
+    "extensionUrnAnchor": 2,
+    "urn": "extension:io.substrait:functions_string"
   }, {
-    "extensionUriAnchor": 1,
-    "uri": "/functions_comparison.yaml"
+    "extensionUrnAnchor": 1,
+    "urn": "extension:io.substrait:functions_comparison"
   }],
   "extensions": [{
     "extensionFunction": {
-      "extensionUriReference": 1,
+      "extensionUrnReference": 1,
       "functionAnchor": 0,
       "name": "equal:any_any"
     }
   }, {
     "extensionFunction": {
-      "extensionUriReference": 2,
+      "extensionUrnReference": 2,
       "functionAnchor": 1,
       "name": "upper:str"
     }
   }, {
     "extensionFunction": {
-      "extensionUriReference": 3,
+      "extensionUrnReference": 3,
       "functionAnchor": 2,
       "name": "max:i64"
     }
   }, {
     "extensionFunction": {
-      "extensionUriReference": 3,
+      "extensionUrnReference": 3,
       "functionAnchor": 3,
       "name": "multiply:fp64_fp64"
     }
   }, {
     "extensionFunction": {
-      "extensionUriReference": 3,
+      "extensionUrnReference": 3,
       "functionAnchor": 4,
       "name": "divide:fp64_fp64"
     }

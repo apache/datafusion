@@ -5,8 +5,7 @@ expect_plan AsOfJoinExec
 
 run
 -- Left and right: 500K rows each; no equality key; ascending source timestamps.
--- Matches the earliest right row at or after each left timestamp (l.ts <= r.ts),
--- so the measured query includes the required descending ordering.
+-- Matches the earliest right row at or after each left timestamp (l.ts <= r.ts).
 WITH left_input AS (
     SELECT value AS ts, value AS payload FROM range(500000)
 ),

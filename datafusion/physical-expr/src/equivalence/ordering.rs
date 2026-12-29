@@ -331,8 +331,8 @@ mod tests {
     use crate::expressions::{BinaryExpr, CastExpr, Column, col};
     use crate::utils::tests::TestScalarUDF;
     use crate::{
-        AcrossPartitions, ConstExpr, PhysicalExpr, PhysicalExprRef, PhysicalSortExpr,
-        ScalarFunctionExpr,
+        AcrossPartitions, ConstExpr, LexOrdering, PhysicalExpr, PhysicalExprRef,
+        PhysicalSortExpr, ScalarFunctionExpr,
     };
 
     use arrow::compute::SortOptions;
@@ -340,6 +340,39 @@ mod tests {
     use datafusion_common::Result;
     use datafusion_common::config::ConfigOptions;
     use datafusion_expr::{Operator, ScalarUDF};
+
+    #[test]
+    fn test_lex_ordering_common_prefix() -> Result<()> {
+        let schema = create_test_schema()?;
+        let asc = |name| col(name, &schema).map(PhysicalSortExpr::new_default);
+        let (a, b, c) = (asc("a")?, asc("b")?, asc("c")?);
+        let abc = LexOrdering::from([a.clone(), b.clone(), c.clone()]);
+        let ab = LexOrdering::from([a.clone(), b.clone()]);
+        let ab_desc = LexOrdering::from([a.clone(), b.clone().desc()]);
+        let only_a = LexOrdering::from([a]);
+        let only_b = LexOrdering::from([b]);
+
+        let cases: Vec<(Vec<Option<&LexOrdering>>, Option<&LexOrdering>)> = vec![
+            (vec![], None),
+            (vec![None, None], None),
+            (vec![Some(&abc)], Some(&abc)),
+            (vec![Some(&abc), Some(&abc)], Some(&abc)),
+            (vec![Some(&abc), Some(&ab)], Some(&ab)),
+            (vec![Some(&ab), Some(&abc)], Some(&ab)),
+            (vec![Some(&abc), Some(&ab), Some(&ab_desc)], Some(&only_a)),
+            (vec![Some(&only_a), Some(&only_b)], None),
+            (vec![Some(&abc), None], None),
+            (vec![None, Some(&abc)], None),
+        ];
+        for (orderings, expected) in cases {
+            assert_eq!(
+                LexOrdering::common_prefix(orderings.iter().copied()).as_ref(),
+                expected,
+                "{orderings:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_ordering_satisfy() -> Result<()> {

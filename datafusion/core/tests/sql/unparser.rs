@@ -23,7 +23,6 @@
 //! [`Unparser`]: datafusion_sql::unparser::Unparser
 
 use std::fs::ReadDir;
-use std::future::Future;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -1133,13 +1132,12 @@ async fn collect_results(ctx: &SessionContext, original: &str) -> TestCaseResult
 /// # Panics
 ///
 /// Panics if any query fails the roundtrip test, displaying all failures.
-async fn run_roundtrip_tests<F, Fut>(
+async fn run_roundtrip_tests<F>(
     suite_name: &str,
     queries: Vec<TestQuery>,
     create_context: F,
 ) where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<SessionContext>>,
+    F: AsyncFn() -> Result<SessionContext>,
 {
     let mut errors: Vec<String> = vec![];
     for sql in queries {
