@@ -480,6 +480,44 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <p><strong>Note:</strong> DataFusion <code class="docutils literal notranslate"><span class="pre">57.0.0</span></code> has not been released yet. The information provided
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.</p>
+<section id="partitionedfile-no-longer-has-ordering-or-table-reference">
+<span id="partitionedfile-no-longer-has-ordering-or-table_reference"></span><h3><code class="docutils literal notranslate"><span class="pre">PartitionedFile</span></code> no longer has <code class="docutils literal notranslate"><span class="pre">ordering</span></code> or <code class="docutils literal notranslate"><span class="pre">table_reference</span></code><a class="headerlink" href="#partitionedfile-no-longer-has-ordering-or-table-reference" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">PartitionedFile</span></code> now holds only what a scan reads (<a class="reference external" href="https://github.com/apache/datafusion/pull/28859">#28859</a>). <code class="docutils literal notranslate"><span class="pre">ListingTable</span></code>
+used these two fields only while it listed files. Plans do not change.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>If your code</p></th>
+<th class="head"><p>Change it to</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Sets <code class="docutils literal notranslate"><span class="pre">PartitionedFile::ordering</span></code> to compute the ordering of a scan</p></td>
+<td><p>Keep the orderings next to your files, and call <code class="docutils literal notranslate"><span class="pre">LexOrdering::common_prefix</span></code> to get the ordering that they share</p></td>
+</tr>
+<tr class="row-odd"><td><p>Reads the orderings of the files that <code class="docutils literal notranslate"><span class="pre">ListingTable::list_files_for_scan</span></code> lists</p></td>
+<td><p>Use <code class="docutils literal notranslate"><span class="pre">ListFilesResult::common_ordering</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>Calls <code class="docutils literal notranslate"><span class="pre">ListingTable::try_create_output_ordering(props,</span> <span class="pre">&amp;file_groups)</span></code></p></td>
+<td><p>Drop the second argument. The result is now only the declared <code class="docutils literal notranslate"><span class="pre">file_sort_order</span></code>, so use <code class="docutils literal notranslate"><span class="pre">common_ordering</span></code> if that is empty</p></td>
+</tr>
+<tr class="row-odd"><td><p>Sets or reads <code class="docutils literal notranslate"><span class="pre">PartitionedFile::table_reference</span></code></p></td>
+<td><p>Use <code class="docutils literal notranslate"><span class="pre">ListingTableUrl::get_table_ref</span></code> on the table path that you listed</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">ListFilesResult</span></code> has the new public field <code class="docutils literal notranslate"><span class="pre">common_ordering</span></code>. Code that builds
+it with a struct literal, or destructures it without <code class="docutils literal notranslate"><span class="pre">..</span></code>, must add the field.</p>
+<p>For example, to build a scan from files with known orderings:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">files</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">files</span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="p">(</span><span class="n">file</span><span class="p">,</span><span class="w"> </span><span class="n">ordering</span><span class="p">)</span><span class="o">|</span><span class="w"> </span><span class="n">file</span><span class="p">.</span><span class="n">with_ordering</span><span class="p">(</span><span class="n">ordering</span><span class="p">));</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">ordering</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">my_common_ordering</span><span class="p">(</span><span class="o">&amp;</span><span class="n">files</span><span class="p">);</span>
+
+<span class="c1">// After</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">ordering</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">LexOrdering</span><span class="p">::</span><span class="n">common_prefix</span><span class="p">(</span><span class="n">files</span><span class="p">.</span><span class="n">iter</span><span class="p">().</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="p">(</span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">ordering</span><span class="p">)</span><span class="o">|</span><span class="w"> </span><span class="n">ordering</span><span class="p">.</span><span class="n">as_ref</span><span class="p">()));</span>
+</pre></div>
+</div>
+</section>
 <section id="stateful-function-serialization-moved-to-decoder-registries">
 <h3>Stateful function serialization moved to decoder registries<a class="headerlink" href="#stateful-function-serialization-moved-to-decoder-registries" title="Link to this heading">#</a></h3>
 <p>A scalar, aggregate, window, or higher-order function with per-instance state
@@ -1212,6 +1250,7 @@ without the extension, for example because it is a cache.</p></li>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-57-0-0">DataFusion 57.0.0</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitionedfile-no-longer-has-ordering-or-table-reference"><code class="docutils literal notranslate"><span class="pre">PartitionedFile</span></code> no longer has <code class="docutils literal notranslate"><span class="pre">ordering</span></code> or <code class="docutils literal notranslate"><span class="pre">table_reference</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#stateful-function-serialization-moved-to-decoder-registries">Stateful function serialization moved to decoder registries</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#outputrequirementexec-stays-in-the-plan-until-the-physical-planner-s-final-check"><code class="docutils literal notranslate"><span class="pre">OutputRequirementExec</span></code> stays in the plan until the physical planner’s final check</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option">Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option</a></li>
