@@ -482,7 +482,7 @@ mod tests {
 
         assert_eq!(
             out_properties.to_string(),
-            "order: [[a@0 ASC, c@2 ASC, b@1 ASC, d@3 ASC], [a@0 ASC, b@1 ASC, c@2 ASC, d@3 ASC]]"
+            "order: [a@0 ASC NULLS FIRST, c@2 ASC NULLS FIRST, b@1 ASC NULLS FIRST, d@3 ASC NULLS FIRST] | [a@0 ASC NULLS FIRST, b@1 ASC NULLS FIRST, c@2 ASC NULLS FIRST, d@3 ASC NULLS FIRST]"
         );
 
         Ok(())
@@ -1804,6 +1804,75 @@ mod tests {
         // Each probe is examined by both steps.
         assert!(arrays.len() >= 6, "{}", arrays.len());
         assert!(arrays.iter().all(|a| Arc::ptr_eq(a, &arrays[0])));
+        Ok(())
+    }
+
+    #[test]
+    fn project_shares_ranges_with_trusted_integer_bounds() -> Result<()> {
+        use datafusion_common::stats::Precision;
+        use datafusion_common::{ColumnStatistics, ScalarValue};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "x",
+                    DataType::Int64,
+                    true,
+                )])),
+                true,
+            ),
+        ]));
+        let bounds =
+            Interval::try_new(ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(3)))?;
+        let input = EquivalenceProperties::new_with_orderings(
+            Arc::clone(&schema),
+            ["a", "s"].map(|name| {
+                vec![PhysicalSortExpr::new_default(col(name, &schema).unwrap())]
+            }),
+        )
+        .with_column_statistics(&[
+            ColumnStatistics {
+                min_value: Precision::Exact(bounds.lower().clone()),
+                max_value: Precision::Exact(bounds.upper().clone()),
+                ..ColumnStatistics::new_unknown()
+            },
+            ColumnStatistics::new_unknown(),
+        ]);
+        let (mapping, seen) = probe_mapping(
+            vec![
+                (col("a", &schema)?, 0, false),
+                (col("a", &schema)?, 1, false),
+                (col("s", &schema)?, 2, false),
+                (col("s", &schema)?, 3, false),
+            ],
+            &schema,
+        )?;
+        let projected = input.project(&mapping, output_schema(&mapping, &schema)?);
+        assert_eq!(
+            sorted_orderings(&projected),
+            vec!["p0@0 ASC", "p1@1 ASC", "p2@2 ASC", "p3@3 ASC"]
+        );
+        for probe in &seen[..2] {
+            let ranges = probe.lock().unwrap();
+            assert!(ranges.len() >= 2);
+            assert!(ranges.iter().all(|range| range == &bounds));
+        }
+        // Ordering substitution and ordering derivation reuse the same unbounded
+        // struct range, even with trusted integer bounds.
+        let mut arrays = vec![];
+        for probe in &seen[2..] {
+            let ranges = probe.lock().unwrap();
+            assert!(ranges.len() >= 2);
+            for range in ranges.iter() {
+                let ScalarValue::Struct(array) = range.lower() else {
+                    panic!("{range:?}");
+                };
+                arrays.push(Arc::clone(array));
+            }
+        }
+        assert!(arrays.iter().all(|array| Arc::ptr_eq(array, &arrays[0])));
         Ok(())
     }
 

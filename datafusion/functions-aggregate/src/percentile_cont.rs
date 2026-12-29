@@ -55,7 +55,7 @@ use datafusion_macros::user_doc;
 
 use crate::utils::PercentileParam;
 
-/// Precision multiplier for linear interpolation calculations.
+/// Precision multiplier for decimal linear interpolation.
 ///
 /// This value of 1,000,000 was chosen to balance precision with overflow safety:
 /// - Provides 6 decimal places of precision for the fractional component
@@ -63,11 +63,14 @@ use crate::utils::PercentileParam;
 /// - Sufficient precision for most statistical applications
 ///
 /// The interpolation formula: `lower + (upper - lower) * fraction`
-/// is computed as: `lower + ((upper - lower) * (fraction * PRECISION)) / PRECISION`
-/// to avoid floating-point operations on integer types while maintaining precision.
+/// is computed as: `lower + ((upper - lower) * round(fraction * PRECISION)) / PRECISION`
+/// in exact integer arithmetic, and the result is truncated toward zero once at the
+/// input's scale. Rounding the fraction recovers weights such as 0.2 from their f64
+/// approximation (0.19999999999999996).
 ///
-/// The interpolation arithmetic for floats is performed in f64 and then cast back to the
-/// native type to avoid overflowing Float16 intermediates.
+/// Only decimal interpolation is quantized this way. Float interpolation uses the
+/// unquantized fraction in f64 and casts back to the native type, which avoids
+/// overflowing Float16 intermediates.
 const INTERPOLATION_PRECISION: usize = 1_000_000;
 
 create_func!(PercentileCont, percentile_cont_udaf);
@@ -1060,18 +1063,19 @@ where
         upper: T::Native,
         fraction: f64,
     ) -> Result<T::Native> {
-        // Linear interpolation.
-        // We compute a quantized interpolation weight using `FLOAT_INTERPOLATION_PRECISION` because:
-        // 1. Both values come from the input data, so (upper - lower) is bounded by the value range
-        // 2. fraction is between 0 and 1; quantizing it provides stable, predictable results
-        // 3. The result is guaranteed to be between lower_value and upper_value (modulo cast rounding)
-        // 4. Arithmetic is performed in f64 and cast back to avoid overflowing Float16 intermediates
-        let scaled = (fraction * (INTERPOLATION_PRECISION as f64)) as usize;
-        let weight = scaled as f64 / (INTERPOLATION_PRECISION as f64);
-
+        // Linear interpolation with the unquantized fraction. The arithmetic is done in f64
+        // and cast back to avoid overflowing Float16 intermediates.
         let lower_f: f64 = lower.as_();
         let upper_f: f64 = upper.as_();
-        let interpolated_f = lower_f + (upper_f - lower_f) * weight;
+        let delta = upper_f - lower_f;
+        let interpolated_f =
+            if lower_f.is_finite() && upper_f.is_finite() && !delta.is_finite() {
+                // Finite values of opposite sign near the f64 limits can have an
+                // infinite difference, so weight each endpoint separately instead.
+                lower_f * (1.0 - fraction) + upper_f * fraction
+            } else {
+                lower_f + delta * fraction
+            };
         Ok(interpolated_f.as_())
     }
 }
@@ -1079,11 +1083,15 @@ where
 #[derive(Debug)]
 struct DecimalInterpolator;
 
-/// Compute a scaled value for interpolation using a formula `trunc(x * num / den)`
-/// where den is a precisely chosen interpolation precision.
-/// The numerical method is separating `q * num + trunc(r * num / den)`
-/// where `q = x / den` and `r = x % den`
-fn scale_by_num<T>(x: T::Native, num: i64) -> Result<T::Native>
+fn overflow_err(e: impl std::fmt::Display) -> datafusion_common::DataFusionError {
+    exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
+}
+
+/// Splits `x * num / den`, where `den` is [`INTERPOLATION_PRECISION`], into an
+/// integer part and the numerator of a remainder over `den` without overflowing:
+/// with `x = q * den + r`, returns `(q * num, r * num)`, so that
+/// `x * num / den == q * num + (r * num) / den` exactly.
+fn split_scaled<T>(x: T::Native, num: i64) -> Result<(T::Native, i64)>
 where
     T: DecimalType,
     T::Native: DecimalCast,
@@ -1097,22 +1105,42 @@ where
     let num_native = T::Native::usize_as(num as usize);
     let den_native = T::Native::usize_as(den as usize);
 
-    // q and r fit `den` and thus i32 (smallest Decimal32's native type)
+    // `|r| < den`, so it fits i32 (smallest Decimal32's native type) and i64
     let q = x.div_wrapping(den_native);
     let r = x.mod_wrapping(den_native);
     let r_wide = ArrowNativeType::to_i64(r)
         .ok_or_else(|| exec_datafusion_err!("Arithmetic overflow in percentile_cont"))?;
 
-    // `a = q * num` cannot exceed `x` and thus i32
-    let a = q.mul_checked(num_native)?;
+    // `|q * num|` cannot exceed `|x|`
+    let int = q.mul_checked(num_native).map_err(overflow_err)?;
+    // `|r * num| < den^2`, which fits i64
+    let rem = r_wide.mul_checked(num)?;
+    Ok((int, rem))
+}
 
-    // `r * num` cannot exceed `den^2`, and `r * num / den` cannot exceed `den`, fits i32
-    let b_wide = r_wide.mul_checked(num)?.div_wrapping(den);
-    let b = T::Native::from_decimal(b_wide)
+/// Returns `int + rem / den` truncated toward zero, where `den` is
+/// [`INTERPOLATION_PRECISION`] and `|rem|` is less than `2 * den^2`.
+fn truncate_toward_zero<T>(int: T::Native, rem: i64) -> Result<T::Native>
+where
+    T: DecimalType,
+    T::Native: DecimalCast,
+{
+    let den = INTERPOLATION_PRECISION as i64;
+
+    // Normalize to `floor + rem / den` with `0 <= rem < den`, so `floor` is the floor
+    // of the exact value. The carry is less than `2 * den` in magnitude.
+    let carry = T::Native::from_decimal(rem.div_euclid(den))
         .ok_or_else(|| exec_datafusion_err!("Arithmetic overflow in percentile_cont"))?;
+    let rem = rem.rem_euclid(den);
+    let floor = int.add_checked(carry).map_err(overflow_err)?;
 
-    a.add_checked(b)
-        .map_err(|e| exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}"))
+    if floor < T::Native::ZERO && rem != 0 {
+        // A negative value with a fractional part: its ceiling is closer to zero, and
+        // it does not exceed `upper` (an integer that is at least the exact value).
+        floor.add_checked(T::Native::ONE).map_err(overflow_err)
+    } else {
+        Ok(floor)
+    }
 }
 
 impl<T> PercentileInterpolator<T> for DecimalInterpolator
@@ -1128,33 +1156,31 @@ where
         debug_assert!((0.0..=1.0).contains(&fraction));
         debug_assert!(lower <= upper);
 
-        let num = (fraction * INTERPOLATION_PRECISION as f64) as i64;
         let den = INTERPOLATION_PRECISION as i64;
+        // `fraction` comes from `p * (n - 1)` in f64 and carries representation
+        // error, e.g. `0.3 * 4 - 1 = 0.19999999999999996`. Round it to the
+        // interpolation precision rather than truncating it, which would give
+        // 0.199999 instead of 0.2.
+        let num = ((fraction * den as f64).round() as i64).clamp(0, den);
 
-        // Happy path: `upper - lower` does not overflow
-        // (could be a case for Decimal128 with max precision)
-        if let Ok(delta) = upper.sub_checked(lower) {
-            // Calculate the interpolation weight with the formula, where den is the precision:
-            // `lower + (upper - lower) * num / den`
-            let scaled: T::Native = scale_by_num::<T>(delta, num)?;
-            lower.add_checked(scaled).map_err(|e| {
-                exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
-            })
+        // The exact interpolated value is `int + rem / den`; it is truncated toward
+        // zero once at the end, the same way in both branches.
+        let (int, rem) = if let Ok(delta) = upper.sub_checked(lower) {
+            // Happy path: `upper - lower` does not overflow
+            // `lower + (upper - lower) * num / den`, where `lower + q * num <= upper`
+            let (q, rem) = split_scaled::<T>(delta, num)?;
+            (lower.add_checked(q).map_err(overflow_err)?, rem)
         } else {
-            // Avoid overflow with the subtraction - split to two additive parts
-            // `a = lower * (precision-num) / precision`
-            // `b = upper * num / precision`
-            // The weights sum to 1, so the result is bounded by max(|lower|, |upper|)
-            // and never overflows, at the cost of a second truncation (2 ULP not 1).
-            let num_a = den.sub_wrapping(num);
-            let a: T::Native = scale_by_num::<T>(lower, num_a)?;
+            // `upper - lower` overflows (could be a case for Decimal128 with max
+            // precision), so `lower < 0 < upper`. Split into two additive parts:
+            // `lower * (den - num) / den + upper * num / den`.
+            // The integer parts have opposite signs and add up without overflow.
+            let (qa, ra) = split_scaled::<T>(lower, den - num)?;
+            let (qb, rb) = split_scaled::<T>(upper, num)?;
+            (qa.add_checked(qb).map_err(overflow_err)?, ra + rb)
+        };
 
-            let b: T::Native = scale_by_num::<T>(upper, num)?;
-
-            a.add_checked(b).map_err(|e| {
-                exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
-            })
-        }
+        truncate_toward_zero::<T>(int, rem)
     }
 }
 
@@ -1242,6 +1268,95 @@ mod tests {
             },
             DataType::Float64,
         )
+    }
+
+    fn interpolate_f64(lower: f64, upper: f64, fraction: f64) -> f64 {
+        <FloatInterpolator as PercentileInterpolator<Float64Type>>::interpolate(
+            lower, upper, fraction,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn float_interpolation_keeps_small_fractions() {
+        // https://github.com/apache/datafusion/issues/25266
+        assert_eq!(interpolate_f64(0.0, 1.0, 5e-7), 5e-7);
+        assert_eq!(interpolate_f64(0.0, 1.0, 0.0), 0.0);
+        assert_eq!(interpolate_f64(0.0, 1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn float_interpolation_does_not_overflow_for_finite_inputs() {
+        // https://github.com/apache/datafusion/issues/25267
+        assert_eq!(interpolate_f64(-f64::MAX, f64::MAX, 0.5), 0.0);
+        let p = 2.0_f64.powi(1023);
+        assert_eq!(interpolate_f64(-p, p, 0.25), -p / 2.0);
+        assert_eq!(interpolate_f64(-p, p, 0.75), p / 2.0);
+    }
+
+    fn interpolate_decimal128(lower: i128, upper: i128, fraction: f64) -> i128 {
+        <DecimalInterpolator as PercentileInterpolator<Decimal128Type>>::interpolate(
+            lower, upper, fraction,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn decimal_interpolation_rounds_the_weight() {
+        // For p = 0.3 and 5 values the index is 1.2, but the f64 fraction is just
+        // below 0.2; truncating it to 0.199999 gave 2199 (21.99 at scale 2).
+        let fraction = 0.3 * 4.0 - 1.0;
+        assert!(fraction < 0.2);
+        assert_eq!(interpolate_decimal128(2000, 3000, fraction), 2200);
+        assert_eq!(interpolate_decimal128(-4000, -3000, fraction), -3800);
+        assert_eq!(interpolate_decimal128(20, 30, fraction), 22);
+    }
+
+    #[test]
+    fn decimal_interpolation_truncates_toward_zero() {
+        assert_eq!(interpolate_decimal128(101, 102, 0.5), 101);
+        assert_eq!(interpolate_decimal128(-102, -101, 0.5), -101);
+        assert_eq!(interpolate_decimal128(-1, 0, 0.25), 0);
+        assert_eq!(interpolate_decimal128(-3, 2, 0.5), 0);
+        assert_eq!(interpolate_decimal128(-3, 2, 0.1), -2);
+    }
+
+    #[test]
+    fn decimal_interpolation_matches_exact_value() {
+        // Both branches (`upper - lower` fits i128 or not) compute the exact
+        // `(lower * (den - num) + upper * num) / den`, truncated toward zero.
+        use arrow::datatypes::i256;
+        let den = INTERPOLATION_PRECISION as i64;
+        let expected = |lower: i128, upper: i128, num: i64| -> i128 {
+            let value = i256::from_i128(lower) * i256::from_i128((den - num) as i128)
+                + i256::from_i128(upper) * i256::from_i128(num as i128);
+            (value / i256::from_i128(den as i128)).as_i128()
+        };
+
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let magnitudes = [10_i128, 1_000_000, i64::MAX as i128, i128::MAX];
+        for _ in 0..10_000 {
+            let bound = magnitudes[(next() % 4) as usize];
+            let draw = |r: u64| -> i128 {
+                let v = (((r as i128) << 64) | r as i128).rem_euclid(bound);
+                if r.is_multiple_of(2) { v } else { -v }
+            };
+            let (a, b) = (draw(next()), draw(next()));
+            let (lower, upper) = (a.min(b), a.max(b));
+            let num = (next() % (den as u64 + 1)) as i64;
+            let fraction = num as f64 / den as f64;
+            assert_eq!(
+                interpolate_decimal128(lower, upper, fraction),
+                expected(lower, upper, num),
+                "lower={lower} upper={upper} num={num}"
+            );
+        }
     }
 
     #[test]

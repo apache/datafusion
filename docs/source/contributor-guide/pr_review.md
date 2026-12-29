@@ -78,6 +78,14 @@ Check that the description:
 
 [pr template]: https://github.com/apache/datafusion/blob/main/.github/pull_request_template.md
 
+## Review the Change as a Whole
+
+As the reviewer, you should understand how the change affects the subsystem it
+modifies, and evaluate whether the change is a good and useful one for the
+project. If you do not understand the affected code well enough to make that
+judgment, say so in your review and request review from another reviewer who
+has worked on that subsystem.
+
 ## Review the Code Comments
 
 The goal of code comments is to help future readers of the code understand what
@@ -95,9 +103,10 @@ Some practical guidelines for reviewing comments:
    code, e.g. "// changed to use a HashMap" or "// this handles the case
    mentioned above"). Such comments become irrelevant as soon as the PR merges.
 3. When comments refer to other structs, functions, or modules, they should use
-   [rustdoc intra-doc links] (e.g. `` [`SessionContext`] ``) rather than plain
+   [rustdoc intra-doc links] (e.g. ``[`LogicalPlan`]``) rather than plain
    text names, so that `cargo doc` link checking ensures the references stay
-   valid as the code evolves.
+   valid as the code evolves. For an item in a crate that depends on the
+   current one, link to its docs.rs URL instead.
 4. New public APIs have doc comments, including examples where appropriate
    (doc examples are also tested by CI, so they double as test coverage).
 5. When documenting modules, functions, or fields, start with simple examples
@@ -143,6 +152,87 @@ Guidelines for evaluating tests:
 
 [`cargo llvm-cov`]: https://github.com/taiki-e/cargo-llvm-cov
 
+### Reporting Gaps Found by Mutation Testing
+
+Mutation testing makes a small change to the implementation and reruns the
+tests. If they still pass, the _mutant_ survives, which may indicate a gap
+in test coverage.
+
+- Mutation testing in PR reviews is still experimental. If you choose to
+  report a gap, please use the template below to make your report easy to
+  understand and verify.
+- Suggest an end-to-end `.slt` test that makes sense on its own. Skip mutants
+  that require complex setup or direct tests of low-level helpers.
+- Extra coverage is optional and should not block the PR. If you think the
+  test is worth adding, please open a follow-up PR.
+
+#### Review Comment Template
+
+- Name the `.slt` file where the test belongs. Prefer an existing file that
+  covers similar behavior.
+- Show only the mutation in the inline diff and attach it as a `.patch` file.
+- Include the exact command that shows the existing tests still pass.
+
+````markdown
+**Suggested test**
+
+Add this case to `<file>.slt`.
+
+```sql
+<Test case and expected output>
+```
+
+**Patch** — `mutant.patch` (attached)
+
+```diff
+<Paste the contents of mutant.patch here>
+```
+
+**Reproduction**
+
+```shell
+git apply mutant.patch
+# Paste the test command here
+```
+````
+
+#### Example Using the Template
+
+Suppose a PR introduces `generate_series` with a single test. The mutant
+changes the stop condition from `val > end` to `val >= end`.
+
+> **Suggested test**
+>
+> Add this case to the `generate_series` section of `table_functions.slt`.
+>
+> ```sql
+> query I
+> SELECT * FROM generate_series(1, 5, 2)
+> ----
+> 1
+> 3
+> 5
+> ```
+>
+> **Patch** — `endpoint.patch` (attached)
+>
+> ```diff
+> --- a/datafusion/functions-table/src/generate_series.rs
+> +++ b/datafusion/functions-table/src/generate_series.rs
+> @@ -639,3 +639,3 @@
+>      if step > 0 {
+> -        if include_end { val > end } else { val >= end }
+> +        if include_end { val >= end } else { val >= end }
+>      } else if include_end {
+> ```
+>
+> **Reproduction**
+>
+> ```shell
+> git apply endpoint.patch
+> cargo ci-step test workspace
+> ```
+
 ## Review the Code
 
 Check that:
@@ -153,14 +243,19 @@ Check that:
    and new tests should be placed in the same module as the code they test.
    SLT tests should be placed in an existing .slt file with related functionality,
    unless the new tests are large enough to justify their own file.
-3. New APIs are consistent with existing public APIs and patterns; where a
+3. For each new helper or algorithm, including private helpers, search DataFusion
+   and its dependencies for existing code that could be reused or extended.
+   If you find a good fit, link to it and explain how it could be used.
+4. New APIs are consistent with existing public APIs and patterns; where a
    similar mechanism already exists, the PR should extend it rather than
    introduce a parallel one.
-4. Any changes to the public API follow the [API health policy].
-5. The change is appropriately scoped: unrelated refactoring, formatting
+5. Any changes to the public API follow the [API health policy], and new or
+   revised upgrade guide entries follow its
+   [guidance on writing them](api-health.md#upgrade-guides).
+6. The change is appropriately scoped: unrelated refactoring, formatting
    churn, or drive-by changes make review longer and are better as separate
    PRs.
-6. New errors are actionable, mention the offending item, and use
+7. New errors are actionable, mention the offending item, and use
    the right error variant (e.g. `plan_err!` for user-triggerable errors vs
    `internal_err!` for invariant violations).
 
@@ -177,7 +272,7 @@ When reviewing:
 
 1. Find any relevant existing benchmarks and run them against `main`:
    the [system-level SQL benchmarks] are run with `bench.sh` (see the
-   [benchmarks README]), and microbenchmarks (e.g. in
+   [benchmarks README] and [profiling cookbook]), and microbenchmarks (e.g. in
    `datafusion/functions/benches`) are run with `cargo bench`.
 2. Be aware that benchmarking on a machine where other
    work is being done will make results hard to reproduce. Prefer a quiet,
@@ -185,9 +280,19 @@ When reviewing:
 3. If the PR claims a performance improvement, check that the reported
    results are reproducible and that the benchmark exercises the changed
    code path.
+4. Check which part of the change produces the gain, for example by removing
+   it and rerunning. A benchmark can improve for reasons other than the
+   change's core idea, such as inputs that happen to defeat the branch
+   predictor or a shift in code layout, so check that the benchmark covers
+   both well-predicted input (constant lengths, all valid) and poorly
+   predicted input (random).
+5. Ask which inputs get slower and whether real workloads are likely to hit
+   them, and whether the generated code holds up on another architecture
+   and under the build settings downstream projects use.
 
 [system-level sql benchmarks]: https://github.com/apache/datafusion/tree/main/benchmarks
 [benchmarks readme]: https://github.com/apache/datafusion/blob/main/benchmarks/README.md
+[profiling cookbook]: ../library-user-guide/profiling.md
 
 ## Best Practices for Reviewers
 
@@ -214,6 +319,12 @@ without scope creep.
 Similarly, when a PR mixes refactoring with behavior changes or fixes a narrow
 problem with a broad mechanism, ask for it to be split or scoped down rather
 than reviewing it as-is.
+
+### Back Each Claim with Evidence
+
+Support a claim about how code behaves with what you checked: a permalink to
+the code, a test or command and its output, generated code, or benchmark
+results. A claim without evidence leaves the author to redo the investigation.
 
 ### Narrate What You Verified When Approving
 

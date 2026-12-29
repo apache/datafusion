@@ -17,7 +17,7 @@ use datafusion_expr::builder::project;
 use datafusion_expr::expr::AggregateFunctionParams;
 use datafusion_expr::expr_schema::ExprSchemable;
 use datafusion_expr::{
-    AggregateUDF, Expr, cast, col,
+    AggregateUDF, DistinctHandling, Expr, cast, col,
     expr::AggregateFunction,
     lit,
     logical_plan::{Aggregate, LogicalPlan},
@@ -68,6 +68,9 @@ use datafusion_expr::{
 /// `sum` of no rows is NULL.
 ///
 /// See `rewrite_pays_for_count` for when the `count` is allowed.
+/// With `single_distinct_prefer_native` enabled and one target partition, grouped
+/// all-DISTINCT aggregates stay native if every function explicitly supports a
+/// specialized `GroupsAccumulator` for its argument types.
 #[derive(Default, Debug)]
 pub struct SingleDistinctToGroupBy {}
 
@@ -112,6 +115,7 @@ fn is_single_distinct_agg(
     aggr_expr: &[Expr],
     input_schema: &DFSchema,
     count_rollup: Option<&CountRollup>,
+    use_native_grouped_distinct: bool,
 ) -> Result<bool> {
     let mut fields_set = HashSet::new();
     let mut aggregate_count = 0;
@@ -154,10 +158,53 @@ fn is_single_distinct_agg(
     if aggregate_count != aggr_expr.len() || fields_set.len() != 1 {
         return Ok(false);
     }
+    // Aggregates with DistinctHandling::Unsupported (e.g. stddev, approx_median) cannot
+    // run natively with DISTINCT; they must always be rewritten.
+    if distinct_aggs
+        .iter()
+        .any(|(func, _)| func.distinct_handling() == DistinctHandling::Unsupported)
+    {
+        return Ok(true);
+    }
+    // With one target partition, a native GroupsAccumulator avoids building an
+    // extra aggregate with a row per (group, distinct value) pair. With multiple
+    // partitions, the rewrite also distributes deduplication by both keys;
+    // keeping DISTINCT instead repartitions lists of values by group and merges
+    // them in the final accumulator. That can concentrate work on a few groups.
+    // Even one target partition can have multiple input partitions (e.g. UNION
+    // ALL or an existing partitioned table), requiring Partial/Final state merging.
+    // This is opt-in: the rule cannot see memory limits or cost the input, and
+    // native DISTINCT must fit each group's distinct values in memory.
+    if use_native_grouped_distinct
+        && distinct_aggs.len() == aggregate_count
+        // An unknown answer must preserve the existing rewrite.
+        && distinct_groups_support(&distinct_aggs, input_schema)?
+            .iter()
+            .all(|support| *support == Some(true))
+    {
+        return Ok(false);
+    }
     if has_count_rollup && !rewrite_pays_for_count(&distinct_aggs, input_schema)? {
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Each distinct aggregate's specialized GroupsAccumulator support for its types.
+fn distinct_groups_support(
+    distinct_aggs: &[(&Arc<AggregateUDF>, &[Expr])],
+    input_schema: &DFSchema,
+) -> Result<Vec<Option<bool>>> {
+    distinct_aggs
+        .iter()
+        .map(|(func, args)| {
+            let arg_types = args
+                .iter()
+                .map(|arg| arg.get_type(input_schema))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(func.groups_accumulator_supported_for_types(&arg_types, true))
+        })
+        .collect()
 }
 
 /// Whether the rewrite is worth extending to a plan that only qualifies because
@@ -185,16 +232,7 @@ fn rewrite_pays_for_count(
     distinct_aggs: &[(&Arc<AggregateUDF>, &[Expr])],
     input_schema: &DFSchema,
 ) -> Result<bool> {
-    for (func, args) in distinct_aggs {
-        let arg_types = args
-            .iter()
-            .map(|arg| arg.get_type(input_schema))
-            .collect::<Result<Vec<_>>>()?;
-        if func.groups_accumulator_supported_for_types(&arg_types, true) == Some(false) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(distinct_groups_support(distinct_aggs, input_schema)?.contains(&Some(false)))
 }
 
 /// Check if the first expr is [Expr::GroupingSet].
@@ -231,6 +269,9 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 &aggr_expr,
                 input.schema(),
                 count_rollup.as_ref(),
+                !group_expr.is_empty()
+                    && config.options().execution.target_partitions == 1
+                    && config.options().optimizer.single_distinct_prefer_native,
             )? && !contains_grouping_set(&group_expr) =>
             {
                 let group_size = group_expr.len();
@@ -434,13 +475,9 @@ mod tests {
     use crate::test::*;
     use crate::{Optimizer, OptimizerContext};
     use arrow::datatypes::{DataType, Field, Schema};
-    use chrono::{DateTime, Utc};
-    use datafusion_common::alias::AliasGenerator;
-    use datafusion_common::config::ConfigOptions;
     use datafusion_expr::ExprFunctionExt;
     use datafusion_expr::expr::GroupingSet;
     use datafusion_expr::function::AccumulatorArgs;
-    use datafusion_expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
     use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
     use datafusion_expr::{
         lit,
@@ -558,43 +595,14 @@ mod tests {
         table_scan(Some("test"), &schema, None)?.build()
     }
 
-    /// An [`OptimizerConfig`] that resolves functions the way a session does.
-    /// The rule needs `count` and `sum` from the registry to rewrite a
-    /// non-distinct `count`.
-    #[derive(Debug)]
-    struct RegistryOptimizerContext {
-        inner: OptimizerContext,
-        registry: MemoryFunctionRegistry,
-    }
-
-    impl RegistryOptimizerContext {
-        fn new() -> Self {
-            let mut registry = MemoryFunctionRegistry::new();
-            registry.register_udaf(count_udaf()).unwrap();
-            registry.register_udaf(sum_udaf()).unwrap();
-            Self {
-                inner: OptimizerContext::new(),
-                registry,
-            }
-        }
-    }
-
-    impl OptimizerConfig for RegistryOptimizerContext {
-        fn query_execution_start_time(&self) -> Option<DateTime<Utc>> {
-            self.inner.query_execution_start_time()
-        }
-
-        fn alias_generator(&self) -> &Arc<AliasGenerator> {
-            self.inner.alias_generator()
-        }
-
-        fn options(&self) -> Arc<ConfigOptions> {
-            self.inner.options()
-        }
-
-        fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
-            Some(&self.registry)
-        }
+    /// A context that resolves functions the way a session does. The rule
+    /// needs `count` and `sum` from the registry to rewrite a non-distinct
+    /// `count`.
+    fn registry_context() -> RegistryOptimizerContext {
+        let mut options = (*OptimizerContext::new().options()).clone();
+        // Keep logical-plan snapshots independent of the available CPUs.
+        options.execution.target_partitions = 4;
+        RegistryOptimizerContext::new(options, [count_udaf(), sum_udaf()])
     }
 
     macro_rules! assert_optimized_plan_equal {
@@ -606,7 +614,7 @@ mod tests {
                 Arc::new(SingleDistinctToGroupBy::new());
             let optimizer = Optimizer::with_rules(vec![rule]);
             let optimized_plan = optimizer
-                .optimize($plan, &RegistryOptimizerContext::new(), |_, _| {})
+                .optimize($plan, &registry_context(), |_, _| {})
                 .expect("failed to optimize plan");
             insta::assert_snapshot!(optimized_plan.display_indent_schema(), @ $expected);
 
@@ -746,7 +754,7 @@ mod tests {
             .aggregate(vec![col("a")], vec![count_distinct(col("b"))])?
             .build()?;
 
-        // Should work
+        // Multiple target partitions keep deduplication distributed by both keys.
         assert_optimized_plan_equal!(
             plan,
             @r"
@@ -1324,10 +1332,41 @@ mod tests {
             Arc::new(SingleDistinctToGroupBy::new());
         let optimizer = Optimizer::with_rules(vec![rule]);
         let optimized_plan = optimizer
-            .optimize(plan.clone(), &RegistryOptimizerContext::new(), |_, _| {})
+            .optimize(plan.clone(), &registry_context(), |_, _| {})
             .expect("failed to optimize plan");
 
         assert_eq!(plan.schema().as_ref(), optimized_plan.schema().as_ref());
         Ok(())
+    }
+
+    #[test]
+    fn unsupported_distinct_handling_is_rewritten() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let udf = udfs::DistinctHandlingTestUDAF::new(
+            "unsupported",
+            DistinctHandling::Unsupported,
+        );
+        let func = Arc::new(AggregateUDF::from(udf));
+        let distinct_expr = Expr::AggregateFunction(AggregateFunction::new_udf(
+            func,
+            vec![col("b")],
+            true,
+            None,
+            vec![],
+            None,
+        ));
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .aggregate(vec![col("a")], vec![count_star(), distinct_expr])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(Int64(1)), unsupported(alias1) AS unsupported(DISTINCT test.b) [a:UInt32, count(Int64(1)):Int64, unsupported(DISTINCT test.b):UInt32;N]
+          Aggregate: groupBy=[[test.a]], aggr=[[sum(alias2), unsupported(alias1)]] [a:UInt32, sum(alias2):Int64;N, unsupported(alias1):UInt32;N]
+            Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2]] [a:UInt32, alias1:UInt32, alias2:Int64]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
     }
 }

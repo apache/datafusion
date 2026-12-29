@@ -16,10 +16,26 @@ use datafusion_common::cast::{
     as_generic_string_array, as_int64_array, as_string_view_array,
 };
 use datafusion_common::exec_err;
-use datafusion_expr::ColumnarValue;
+use datafusion_common::types::{logical_int64, logical_string};
+use datafusion_expr::{
+    Coercion, ColumnarValue, Signature, TypeSignature, TypeSignatureClass, Volatility,
+};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
+
+pub(super) fn string_count_signature(string_args: usize) -> Signature {
+    // Preserve the previous signatures' implicit casting of text arguments.
+    let text =
+        Coercion::new_implicit_native(logical_string(), vec![TypeSignatureClass::Any]);
+    let mut args = vec![text; string_args];
+    // Match substr: accept integer counts and let DataFusion cast them to Int64.
+    args.push(Coercion::new_implicit_native(
+        logical_int64(),
+        vec![TypeSignatureClass::Integer],
+    ));
+    Signature::new(TypeSignature::Coercible(args), Volatility::Immutable)
+}
 
 /// If `cv` is a non-null scalar string, return its value.
 pub(crate) fn try_as_scalar_str(cv: &ColumnarValue) -> Option<&str> {
@@ -44,7 +60,13 @@ pub(crate) fn pad_data_capacity(length_array: &Int64Array) -> usize {
     length_array
         .iter()
         .flatten()
-        .fold(0, |acc, len| acc.saturating_add(len as usize))
+        // Negative lengths produce "" and lengths above i32::MAX are an error,
+        // so neither adds bytes
+        .filter(|len| (0..=i32::MAX as i64).contains(len))
+        .fold(0usize, |acc, len| acc.saturating_add(len as usize))
+        // Many in-range lengths can still add up to more than one buffer
+        // should reserve up front
+        .min(i32::MAX as usize)
 }
 
 /// A trait for `left` and `right` byte slicing operations
@@ -227,5 +249,29 @@ fn general_left_right_view<F: LeftRightSlicer>(
     unsafe {
         let array = StringViewArray::new_unchecked(views, data_buffers, new_nulls);
         Ok(Arc::new(array) as ArrayRef)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::Int64Array;
+
+    use super::pad_data_capacity;
+
+    #[test]
+    fn test_pad_data_capacity() {
+        let capacity =
+            |lengths: Vec<Option<i64>>| pad_data_capacity(&Int64Array::from(lengths));
+        assert_eq!(capacity(vec![]), 0);
+        // Negative lengths produce "" and lengths above i32::MAX are an error
+        assert_eq!(capacity(vec![Some(3), None, Some(-1), Some(i64::MIN)]), 3);
+        assert_eq!(
+            capacity(vec![Some(3), Some(i32::MAX as i64 + 1), Some(i64::MAX)]),
+            3
+        );
+        assert_eq!(
+            capacity(vec![Some(i32::MAX as i64), Some(1)]),
+            i32::MAX as usize
+        );
     }
 }

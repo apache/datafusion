@@ -93,8 +93,24 @@ fn assert_unique_field_names(plan: &LogicalPlan) -> Result<()> {
 /// Returns an error if the plan is not semantically valid.
 fn assert_valid_semantic_plan(plan: &LogicalPlan) -> Result<()> {
     assert_subqueries_are_valid(plan)?;
+    assert_materialized_cte_scans_are_valid(plan)?;
 
     Ok(())
+}
+
+/// Returns an error if a scan of a materialized CTE does not have the names
+/// and types of the columns that it reads from the body of the CTE.
+///
+/// A scan whose CTE is not in `plan` is not checked, because `plan` can be a
+/// part of a larger plan.
+fn assert_materialized_cte_scans_are_valid(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node {
+            cte.check_scans()?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map(|_| ())
 }
 
 /// Returns an error if the plan does not have the expected schema.
@@ -158,7 +174,7 @@ pub fn check_subquery_expr(
             );
         }
         // Correlated scalar subquery must be aggregated to return at most one row
-        if !subquery.outer_ref_columns.is_empty() {
+        if subquery.is_correlated() {
             match strip_inner_query(inner_plan) {
                 LogicalPlan::Aggregate(agg) => {
                     check_aggregation_in_scalar_subquery(inner_plan, agg)

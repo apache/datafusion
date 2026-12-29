@@ -181,7 +181,7 @@ fn hash_null_with_hasher<S: BuildHasher>(
     let null_hash = hash_builder.hash_one(1);
     if multi_col {
         for hash in hashes_buffer {
-            *hash = combine_hashes(null_hash, *hash);
+            *hash = combine_hashes(*hash, null_hash);
         }
     } else {
         hashes_buffer.fill(null_hash);
@@ -207,7 +207,7 @@ fn hash_array_primitive_with_hasher<T, S>(
     if array.null_count() == 0 {
         if rehash {
             for (hash, &value) in hashes_buffer.iter_mut().zip(array.values().iter()) {
-                *hash = combine_hashes(value.hash_one_with_hasher(hash_builder), *hash);
+                *hash = combine_hashes(*hash, value.hash_one_with_hasher(hash_builder));
             }
         } else {
             for (hash, &value) in hashes_buffer.iter_mut().zip(array.values().iter()) {
@@ -218,8 +218,8 @@ fn hash_array_primitive_with_hasher<T, S>(
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] = combine_hashes(
-                value.hash_one_with_hasher(hash_builder),
                 hashes_buffer[i],
+                value.hash_one_with_hasher(hash_builder),
             );
         }
     } else {
@@ -251,7 +251,7 @@ fn hash_array_with_hasher<T, S>(
         if rehash {
             for (i, hash) in hashes_buffer.iter_mut().enumerate() {
                 let value = unsafe { array.value_unchecked(i) };
-                *hash = combine_hashes(value.hash_one_with_hasher(hash_builder), *hash);
+                *hash = combine_hashes(*hash, value.hash_one_with_hasher(hash_builder));
             }
         } else {
             for (i, hash) in hashes_buffer.iter_mut().enumerate() {
@@ -263,8 +263,8 @@ fn hash_array_with_hasher<T, S>(
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
             hashes_buffer[i] = combine_hashes(
-                value.hash_one_with_hasher(hash_builder),
                 hashes_buffer[i],
+                value.hash_one_with_hasher(hash_builder),
             );
         }
     } else {
@@ -312,7 +312,7 @@ fn hash_string_view_array_inner_with_hasher<
         let view_len = v as u32;
         if !HAS_BUFFERS || view_len <= 12 {
             if REHASH {
-                *hash = combine_hashes(v.hash_one_with_hasher(hash_builder), *hash);
+                *hash = combine_hashes(*hash, v.hash_one_with_hasher(hash_builder));
             } else {
                 *hash = v.hash_one_with_hasher(hash_builder);
             }
@@ -320,7 +320,7 @@ fn hash_string_view_array_inner_with_hasher<
         }
         let value = view_bytes(view_len, v);
         if REHASH {
-            *hash = combine_hashes(value.hash_one_with_hasher(hash_builder), *hash);
+            *hash = combine_hashes(*hash, value.hash_one_with_hasher(hash_builder));
         } else {
             *hash = value.hash_one_with_hasher(hash_builder);
         }
@@ -346,7 +346,7 @@ fn hash_generic_byte_view_array_with_hasher<T: ByteViewType, S: BuildHasher>(
         }
         (false, false, true) => {
             for (hash, &view) in hashes_buffer.iter_mut().zip(array.views().iter()) {
-                *hash = combine_hashes(view.hash_one_with_hasher(hash_builder), *hash);
+                *hash = combine_hashes(*hash, view.hash_one_with_hasher(hash_builder));
             }
         }
         (false, true, false) => {

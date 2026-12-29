@@ -457,10 +457,28 @@ pub trait PhysicalExpr: Any + Send + Sync + Display + Debug + DynEq + DynHash {
         false
     }
 
-    /// Returns placement information for this expression.
+    /// Returns true if this expression may skip evaluating some of its children
+    /// for some rows, so that an error in a skipped child (such as a failed cast
+    /// or a division by zero) is not raised.
     ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
+    /// For example, `CASE WHEN a > 0 THEN 1 / a END` evaluates `1 / a` only for
+    /// the rows where `a > 0`. An optimizer must not move a child of such an
+    /// expression to a place where it is evaluated for every row.
+    ///
+    /// Like [`Self::is_volatile_node`], this only describes the expression node
+    /// itself, not its children. It is the physical counterpart of
+    /// [`Expr::short_circuits`].
+    ///
+    /// The default is `false`. Expressions that evaluate a child conditionally
+    /// should implement this method and return `true`.
+    ///
+    /// [`Expr::short_circuits`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.Expr.html#method.short_circuits
+    fn short_circuits(&self) -> bool {
+        false
+    }
+
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`].
     ///
     /// The default implementation returns [`ExpressionPlacement::KeepInPlace`].
     fn placement(&self) -> ExpressionPlacement {
@@ -868,31 +886,18 @@ where
     T::Item: Display,
     T::IntoIter: Clone,
 {
-    struct DisplayWrapper<I>(I)
-    where
-        I: Iterator + Clone,
-        I::Item: Display;
-
-    impl<I> Display for DisplayWrapper<I>
-    where
-        I: Iterator + Clone,
-        I::Item: Display,
-    {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            let mut iter = self.0.clone();
-            write!(f, "[")?;
-            if let Some(expr) = iter.next() {
-                write!(f, "{expr}")?;
-            }
-            for expr in iter {
-                write!(f, ", {expr}")?;
-            }
-            write!(f, "]")?;
-            Ok(())
+    let exprs = exprs.into_iter();
+    fmt::from_fn(move |f| {
+        let mut iter = exprs.clone();
+        write!(f, "[")?;
+        if let Some(expr) = iter.next() {
+            write!(f, "{expr}")?;
         }
-    }
-
-    DisplayWrapper(exprs.into_iter())
+        for expr in iter {
+            write!(f, ", {expr}")?;
+        }
+        write!(f, "]")
+    })
 }
 
 /// Prints a [`PhysicalExpr`] in a SQL-like format
@@ -931,18 +936,7 @@ where
 /// );
 /// ```
 pub fn fmt_sql(expr: &dyn PhysicalExpr) -> impl Display + '_ {
-    struct Wrapper<'a> {
-        expr: &'a dyn PhysicalExpr,
-    }
-
-    impl Display for Wrapper<'_> {
-        fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-            self.expr.fmt_sql(f)?;
-            Ok(())
-        }
-    }
-
-    Wrapper { expr }
+    fmt::from_fn(move |f| expr.fmt_sql(f))
 }
 
 /// Take a snapshot of the given `PhysicalExpr` if it is dynamic.

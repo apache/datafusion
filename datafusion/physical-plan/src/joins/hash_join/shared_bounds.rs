@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
 use crate::Partitioning;
+use crate::byte_view::merge_view_buffers;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::ReservedMap;
@@ -18,12 +19,13 @@ use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
-    HashExpr, HashTableLookupExpr, PartitionRouter, SeededRandomState,
+    HashTableLookupExpr, JoinMembership, PartitionRouter, SeededRandomState,
 };
 use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
 use crate::repartition::RangeExpr;
-use arrow::array::{ArrayRef, AsArray};
+use crate::spill::gc_array;
+use arrow::array::{Array, ArrayRef, AsArray, StructArray};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::{ConfigOptions, OptimizerOptions};
@@ -35,7 +37,7 @@ use datafusion_common::{
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
+    BinaryExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
 };
 use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
@@ -125,6 +127,14 @@ fn create_membership_predicate(
     match pushdown {
         // Use InList expression for small build sides
         PushdownStrategy::InList(in_list_array) => {
+            // Every entry below is a one-row slice that keeps the list's data
+            // buffers, and file pruning concatenates the entries again for each
+            // file. Compact only here, after the partitions' lists are merged:
+            // until then they can share one dictionary, and separate copies of
+            // it can overflow its key type when concatenated.
+            let (in_list_array, _) = gc_array(&in_list_array, true)?;
+            let in_list_array = coalesce_multi_buffer_views(&in_list_array)?;
+
             // Build the expression to compare against
             let expr = if on_right.len() == 1 {
                 // Single column: col IN (val1, val2, ...)
@@ -175,6 +185,52 @@ fn create_membership_predicate(
     }
 }
 
+/// Ensures every view column inside an `IN` list array holds at most one data
+/// buffer, coalescing multi-buffer shared-byte views that `gc_array` intentionally
+/// leaves unmerged for spilling.
+fn coalesce_multi_buffer_views(array: &ArrayRef) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Utf8View => Ok(match merge_view_buffers(array.as_string_view()) {
+            Some(merged) => Arc::new(merged) as ArrayRef,
+            None => Arc::clone(array),
+        }),
+        DataType::BinaryView => Ok(match merge_view_buffers(array.as_binary_view()) {
+            Some(merged) => Arc::new(merged) as ArrayRef,
+            None => Arc::clone(array),
+        }),
+        DataType::Dictionary(_, _) => {
+            let dictionary = array.as_any_dictionary();
+            let values = coalesce_multi_buffer_views(dictionary.values())?;
+            if Arc::ptr_eq(&values, dictionary.values()) {
+                return Ok(Arc::clone(array));
+            }
+            // `gc_array(&in_list_array, true)` already pruned unused dictionary
+            // values above, so `values.len() <= dictionary.len()`.
+            #[expect(clippy::disallowed_methods)]
+            Ok(dictionary.with_values(values))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            let mut mutated = false;
+            let mut columns = Vec::with_capacity(struct_array.num_columns());
+            for col in struct_array.columns() {
+                let coalesced = coalesce_multi_buffer_views(col)?;
+                mutated |= !Arc::ptr_eq(&coalesced, col);
+                columns.push(coalesced);
+            }
+            if !mutated {
+                return Ok(Arc::clone(array));
+            }
+            Ok(Arc::new(StructArray::try_new(
+                struct_array.fields().clone(),
+                columns,
+                struct_array.nulls().cloned(),
+            )?))
+        }
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
 /// Creates a bounds predicate from partition bounds.
 ///
 /// Returns `None` if no column bounds are available.
@@ -222,7 +278,7 @@ fn create_bounds_predicate(
 /// Combines a membership predicate and a bounds predicate with logical AND.
 ///
 /// Returns `None` when neither is available; callers decide the fallback (e.g.
-/// skip updating the filter vs. emit a `lit(true)` branch inside a CASE).
+/// skip updating the filter or use `lit(true)`).
 fn combine_membership_and_bounds(
     membership_expr: Option<Arc<dyn PhysicalExpr>>,
     bounds_expr: Option<Arc<dyn PhysicalExpr>>,
@@ -313,7 +369,7 @@ pub(crate) enum PushdownStrategy {
     InList(ArrayRef),
     /// Use map lookup for large build sides. If `Some` the second field
     /// represents the build side's keys using a bucket bitmap.
-    Map(Arc<ReservedMap>, Option<Arc<KeyRangeBitmap>>),
+    Map(Arc<dyn JoinMembership>, Option<Arc<KeyRangeBitmap>>),
     /// There was no data in this partition, do not build a dynamic filter for it
     Empty,
 }
@@ -371,6 +427,17 @@ struct AccumulatorState {
 enum PartitionStatus {
     Pending,
     Reported(PartitionData),
+    /// A parent operator dropped this partition's stream before the stream
+    /// reported its build side. The build keys of this partition are unknown.
+    ///
+    /// The filter does not wait for this partition. Without this status, the
+    /// other partitions wait forever for a report that never comes.
+    ///
+    /// The filter may keep or reject the probe rows routed to this partition.
+    /// Both choices are correct, because the dropped stream never joins those
+    /// rows and never produces output.
+    ///
+    /// `BuildReportHandle` explains when a parent operator drops a stream.
     CanceledUnknown,
 }
 
@@ -484,7 +551,7 @@ impl SharedBuildAccumulator {
     /// This unified method handles both CollectLeft and Partitioned modes. When all partitions
     /// have reported (barrier wait), the leader builds the appropriate filter expression:
     /// - CollectLeft: Simple conjunction of bounds and membership check
-    /// - Partitioned: CASE expression routing to per-partition filters
+    /// - Partitioned: one lookup that routes each probe row to its partition's keys
     ///
     /// # Arguments
     /// * `data` - Build data including hash map, pushdown strategy, and bounds
@@ -505,6 +572,11 @@ impl SharedBuildAccumulator {
         self.wait_for_completion().await
     }
 
+    /// Tells the filter that `partition_id` never reports its build side, so the
+    /// other partitions stop waiting for it. See
+    /// [`PartitionStatus::CanceledUnknown`].
+    ///
+    /// The call does nothing if the partition has already reported.
     pub(crate) fn report_canceled_partition(&self, partition_id: usize) {
         let finalize_input = {
             let mut guard = self.inner.lock();
@@ -692,181 +764,68 @@ impl SharedBuildAccumulator {
         }
     }
 
-    /// Builds one routed probe-side filter from finalized partitioned build data.
-    /// Empty partitions reject their routed rows, while canceled partitions stay
-    /// permissive because their build contents are unknown.
+    /// Builds one probe-side filter from finalized partitioned build data.
+    /// Empty and canceled partitions contribute no key.
     fn build_partitioned_filter(&self, partitions: Vec<PartitionStatus>) -> Result<()> {
-        let mut partition_filters = Vec::with_capacity(partitions.len());
-        let mut real_partition_ids = Vec::new();
-        let mut empty_partition_ids = Vec::new();
-        let mut has_canceled_unknown = false;
-        let mut keys_have_null = false;
-        // Every non-empty partition's membership strategy and bounds, merged into
-        // one membership filter below; `None` once a partition cannot be merged.
-        let mut members = Some(Vec::with_capacity(partitions.len()));
+        let num_partitions = partitions.len();
+        let mut members = Vec::with_capacity(num_partitions);
         let mut merged_bounds: Option<PartitionBounds> = None;
+        let mut keys_have_null = false;
 
         for (partition_id, partition) in partitions.into_iter().enumerate() {
             match partition {
-                PartitionStatus::Reported(PartitionData {
+                // A canceled partition's stream never probes, so no key of its
+                // build side can matter.
+                PartitionStatus::CanceledUnknown
+                | PartitionStatus::Reported(PartitionData {
                     pushdown: PushdownStrategy::Empty,
                     ..
-                }) => {
-                    empty_partition_ids.push(partition_id);
-                    partition_filters.push(lit(false));
-                }
+                }) => {}
                 PartitionStatus::Reported(PartitionData {
                     bounds,
                     pushdown,
                     keys_have_null: partition_keys_have_null,
                 }) => {
-                    real_partition_ids.push(partition_id);
                     keys_have_null |= partition_keys_have_null;
-                    let mergeable = match &pushdown {
-                        PushdownStrategy::Map(map, _) => {
-                            let map: &Map = map;
-                            matches!(map, Map::HashMap(_))
-                        }
-                        PushdownStrategy::InList(_) => true,
-                        PushdownStrategy::Empty => false,
-                    };
-                    members = members.filter(|_| mergeable).map(|mut members| {
-                        members.push((partition_id, pushdown.clone(), bounds.clone()));
-                        members
-                    });
                     merged_bounds = Some(match merged_bounds {
                         None => bounds.clone(),
                         Some(merged) => merged.union(&bounds),
                     });
-
-                    let membership_expr = create_membership_predicate(
-                        &self.on_right,
-                        pushdown,
-                        &HASH_JOIN_SEED,
-                        self.probe_schema.as_ref(),
-                    )?;
-                    let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
-                    let then_expr =
-                        combine_membership_and_bounds(membership_expr, bounds_expr)
-                            .unwrap_or_else(|| lit(true));
-                    partition_filters.push(then_expr);
-                }
-                PartitionStatus::CanceledUnknown => {
-                    has_canceled_unknown = true;
-                    partition_filters.push(lit(true));
-                    // Rows routed here must pass, which a merged filter cannot express.
-                    members = None;
-                    // A canceled partition's build content is unknown, so it
-                    // may hold a NULL key.
-                    keys_have_null = true;
+                    members.push((partition_id, pushdown, bounds));
                 }
                 PartitionStatus::Pending => {
-                    return datafusion_common::internal_err!(
+                    return internal_err!(
                         "attempted to finalize dynamic filter with pending partition"
                     );
                 }
             }
         }
 
-        let all_partitions_canceled = has_canceled_unknown
-            && real_partition_ids.is_empty()
-            && empty_partition_ids.is_empty();
-        let all_partitions_empty = !has_canceled_unknown && real_partition_ids.is_empty();
-        let one_non_empty_partition =
-            !has_canceled_unknown && real_partition_ids.len() == 1;
-
-        let filter_expr = if all_partitions_canceled {
-            // No build data is known, so filtering any probe row could discard a match.
-            lit(true)
-        } else if all_partitions_empty {
+        let filter_expr = match members.as_slice() {
             // No build row exists, so no probe row can match.
-            lit(false)
-        } else if one_non_empty_partition {
-            // Only one build partition contains rows, so its filter covers every
-            // possible probe match without routing.
-            Arc::clone(&partition_filters[real_partition_ids[0]])
-        } else if let Some(members) = members {
-            self.merged_membership_filter(
-                &members,
-                merged_bounds,
-                partition_filters.len(),
-            )?
-        } else {
-            // Builds the shared sparse `CASE` for partition filter routing.
-            // Without cancellation, omitted branches are known empty and safely fall
-            // through to `ELSE false`. With cancellation, omitted canceled partitions
-            // have unknown contents and must fall through to `ELSE true`, so known-empty
-            // partitions are emitted explicitly as false branches.
-            let mut branches = if has_canceled_unknown {
-                empty_partition_ids
-                    .iter()
-                    .map(|&partition_id| (lit(partition_id as u64), lit(false)))
-                    .collect::<Vec<_>>()
-            } else {
-                vec![]
-            };
-            branches.extend(real_partition_ids.iter().map(|&partition_id| {
-                (
-                    lit(partition_id as u64),
-                    Arc::clone(&partition_filters[partition_id]),
-                )
-            }));
-
-            let routing_expr = if let Some(range_partitioning) =
-                &self.probe_range_partitioning
-            {
-                // Routes probe rows with the partition id selected by [`RangeExpr`].
-                // CASE range_partition(keys)
-                //   WHEN empty_partition_id THEN false  -- only when cancellation exists
-                //   WHEN real_partition_id THEN F(real_partition_id)
-                //   ...
-                //   ELSE has_canceled_unknown
-                // END
-                assert_or_internal_err!(
-                    partition_filters.len() == range_partitioning.partition_count(),
-                    "Dynamic filter partition count {} does not match Range partition count {}",
-                    partition_filters.len(),
-                    range_partitioning.partition_count()
-                );
-                Arc::new(RangeExpr::try_new_with_schema(
-                    self.on_right.clone(),
-                    range_partitioning,
-                    &self.probe_schema,
-                )?) as Arc<dyn PhysicalExpr>
-            } else {
-                // Routes probe rows with the same `hash(keys) % partition_count` expression used
-                // by Hash repartitioning.
-                // CASE hash(keys) % partition_count
-                //   WHEN empty_partition_id THEN false  -- only when cancellation exists
-                //   WHEN real_partition_id THEN F(real_partition_id)
-                //   ...
-                //   ELSE has_canceled_unknown
-                // END
-                let routing_hash_expr = Arc::new(HashExpr::new(
-                    self.on_right.clone(),
-                    self.repartition_random_state.clone(),
-                    "hash_repartition".to_string(),
-                )) as Arc<dyn PhysicalExpr>;
-                Arc::new(BinaryExpr::new(
-                    routing_hash_expr,
-                    Operator::Modulo,
-                    lit(partition_filters.len() as u64),
-                )) as Arc<dyn PhysicalExpr>
-            };
-
-            Arc::new(CaseExpr::try_new(
-                Some(routing_expr),
-                branches,
-                Some(lit(has_canceled_unknown)),
-            )?)
+            [] => lit(false),
+            // Only one build partition holds rows, so its own filter covers every
+            // probe match without routing, and an IN list keeps its pruning.
+            [(_, pushdown, bounds)] => combine_membership_and_bounds(
+                create_membership_predicate(
+                    &self.on_right,
+                    pushdown.clone(),
+                    &HASH_JOIN_SEED,
+                    self.probe_schema.as_ref(),
+                )?,
+                create_bounds_predicate(&self.on_right, bounds),
+            )
+            .expect("membership predicate is always present"),
+            _ => {
+                self.merged_membership_filter(&members, merged_bounds, num_partitions)?
+            }
         };
-
         self.dynamic_filter
             .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)
     }
 
-    /// `members` holds each non-empty partition's id, strategy (an IN list or a
-    /// hash table) and bounds, out of `num_partitions` partitions.
+    /// `members` holds each non-empty partition's id, strategy (an IN list, a
+    /// hash table or an array map) and bounds, out of `num_partitions` partitions.
     fn merged_membership_filter(
         &self,
         members: &[(usize, PushdownStrategy, PartitionBounds)],
@@ -958,7 +917,7 @@ impl SharedBuildAccumulator {
     ///
     /// The table is not reserved, same as the IN list it is built from. Its
     /// size follows that list, which `hash_join_inlist_pushdown_max_size` caps.
-    fn in_list_hash_map(&self, values: &ArrayRef) -> Result<Arc<ReservedMap>> {
+    fn in_list_hash_map(&self, values: &ArrayRef) -> Result<Arc<dyn JoinMembership>> {
         let columns = match values.as_struct_opt() {
             Some(columns) if self.on_right.len() > 1 => columns.columns(),
             _ => std::slice::from_ref(values),
@@ -973,8 +932,7 @@ impl SharedBuildAccumulator {
 
     /// Container pruning reads one bitmap, so merge the partitions' key ranges:
     /// a hash table's bitmap, an IN list's keys, or else a partition's whole
-    /// bounds. `None` when no partition narrows its bounds, as the bounds
-    /// predicate already prunes that much.
+    /// bounds. `None` when nothing can be excluded.
     fn merged_pruning_bitmap(
         &self,
         members: &[(usize, PushdownStrategy, PartitionBounds)],
@@ -999,12 +957,6 @@ impl SharedBuildAccumulator {
                     }),
             })
             .collect::<Option<Vec<_>>>()?;
-        if parts
-            .iter()
-            .all(|part| matches!(part, KeyRangePart::Range { .. }))
-        {
-            return None;
-        }
         KeyRangeBitmap::union(&merged.min, &merged.max, &parts).map(Arc::new)
     }
 
@@ -1128,13 +1080,12 @@ mod tests {
     use crate::joins::hash_join::not_in::{NotInOutput, NotInScope};
 
     use crate::joins::join_hash_map::JoinHashMapU32;
-    use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array};
-    use arrow::compute::SortOptions;
-    use arrow::record_batch::RecordBatch;
-    use datafusion_common::SplitPoint;
-    use datafusion_physical_expr::{
-        PhysicalSortExpr,
-        expressions::{Column, Literal},
+    use arrow::array::{ArrayRef, Int32Array};
+    use datafusion_physical_expr::expressions::{Column, Literal};
+    #[cfg(not(feature = "force_hash_collisions"))]
+    use {
+        arrow::array::BooleanArray, arrow::record_batch::RecordBatch,
+        datafusion_common::SplitPoint, datafusion_physical_expr::PhysicalSortExpr,
     };
 
     fn test_on_right() -> Vec<PhysicalExprRef> {
@@ -1270,11 +1221,6 @@ mod tests {
             .expect("expected BinaryExpr dynamic filter")
     }
 
-    fn case_expr(expr: &PhysicalExprRef) -> &CaseExpr {
-        expr.downcast_ref::<CaseExpr>()
-            .expect("expected CaseExpr dynamic filter")
-    }
-
     fn assert_literal_bool(expr: &PhysicalExprRef, expected: bool) {
         let literal = expr
             .downcast_ref::<Literal>()
@@ -1352,7 +1298,7 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_hash_map_partitions_route_without_case() {
+    fn partitioned_hash_map_partitions_merge_into_one_lookup() {
         let acc = make_partitioned_expr_accumulator_for_test(3);
 
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1363,7 +1309,6 @@ mod tests {
         .unwrap();
 
         let expr = current_expr(&acc);
-        assert!(expr.downcast_ref::<CaseExpr>().is_none());
         assert_eq!(
             expr.to_string(),
             "probe_key@0 >= 1 AND probe_key@0 <= 10 AND hash_lookup"
@@ -1419,7 +1364,7 @@ mod tests {
     }
 
     /// Partitions that chose an IN list and partitions that chose a hash table
-    /// merge into one lookup without a `CASE`: a probe row passes exactly when
+    /// merge into one lookup: a probe row passes exactly when
     /// the partition its key routes to holds the key.
     #[test]
     #[cfg(not(feature = "force_hash_collisions"))]
@@ -1441,11 +1386,6 @@ mod tests {
         )))
         .unwrap();
 
-        assert!(
-            current_expr(&acc).downcast_ref::<CaseExpr>().is_none(),
-            "expected a merged lookup, got: {}",
-            current_expr(&acc)
-        );
         let probe: Vec<i32> = (0..40).collect();
         let expected: Vec<bool> = probe.iter().map(|key| key % 2 == 0).collect();
         assert_matches(&acc, &probe, &expected);
@@ -1471,8 +1411,7 @@ mod tests {
 
         let expr = current_expr(&acc);
         assert!(
-            expr.downcast_ref::<CaseExpr>().is_none()
-                && expr.downcast_ref::<InListExpr>().is_none(),
+            expr.downcast_ref::<InListExpr>().is_none(),
             "expected a hash lookup, got: {expr}"
         );
         let probe: Vec<i32> = (0..20).collect();
@@ -1496,8 +1435,100 @@ mod tests {
         assert_eq!(matched.as_boolean(), &BooleanArray::from(expected.to_vec()));
     }
 
+    /// An array map holding `keys`, as a dense build side gets.
+    fn array_map_of(keys: &[i32]) -> PushdownStrategy {
+        use crate::joins::array_map::ArrayMap;
+
+        let bound = |key: Option<&i32>| {
+            ArrayMap::key_to_u64(&ScalarValue::Int32(key.copied())).unwrap()
+        };
+        let min = bound(keys.iter().min());
+        let max = bound(keys.iter().max());
+        let keys: ArrayRef = Arc::new(Int32Array::from(keys.to_vec()));
+        let map = ArrayMap::try_new(&keys, min, max).unwrap();
+        let map = Arc::new(Map::ArrayMap(map));
+        PushdownStrategy::Map(Arc::new(ReservedMap::unreserved(map)), None)
+    }
+
+    /// Array map partitions merge into one lookup with hash table partitions.
     #[test]
-    fn partitioned_one_real_partition_with_rest_empty_skips_case() {
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn partitioned_array_map_and_hash_map_partitions_merge() {
+        let acc = make_partitioned_expr_accumulator_for_test(4);
+        let build: Vec<i32> = (0..40).step_by(2).collect();
+
+        acc.build_filter(FinalizeInput::Partitioned(routed_partitions(
+            &acc,
+            4,
+            &build,
+            |partition, keys| {
+                if partition % 2 == 0 {
+                    array_map_of(keys)
+                } else {
+                    hash_map_of(keys)
+                }
+            },
+        )))
+        .unwrap();
+
+        let probe: Vec<i32> = (0..40).collect();
+        let expected: Vec<bool> = probe.iter().map(|key| key % 2 == 0).collect();
+        assert_matches(&acc, &probe, &expected);
+    }
+
+    /// Array map partitions merge under Range routing too.
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn partitioned_range_array_map_partitions_merge() -> Result<()> {
+        let mut acc = make_partitioned_expr_accumulator_for_test(4);
+        acc.probe_range_partitioning = Some(RangePartitioning::try_new(
+            [PhysicalSortExpr::new(
+                Arc::clone(&acc.on_right[0]),
+                Default::default(),
+            )]
+            .into(),
+            vec![
+                SplitPoint::new(vec![ScalarValue::Int32(Some(10))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(20))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(30))]),
+            ],
+        )?);
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(array_map_of(&[7, 8, 9]), bounds(7, 9)),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            reported(array_map_of(&[27, 28, 29]), bounds(27, 29)),
+            reported(array_map_of(&[37, 38, 39]), bounds(37, 39)),
+        ]))?;
+
+        let probe: Vec<i32> = (0..50).collect();
+        let expected: Vec<bool> = probe
+            .iter()
+            .map(|key| matches!(key, 7..=9 | 27..=29 | 37..=39))
+            .collect();
+        assert_matches(&acc, &probe, &expected);
+        Ok(())
+    }
+
+    /// Partitions without a bitmap still leave the gaps between them prunable.
+    #[test]
+    fn disjoint_array_map_partitions_keep_gap_pruning() {
+        let acc = make_partitioned_expr_accumulator_for_test(2);
+        let members = [
+            (0, array_map_of(&[7, 8, 9]), bounds(7, 9)),
+            (1, array_map_of(&[37, 38, 39]), bounds(37, 39)),
+        ];
+
+        let bitmap = acc
+            .merged_pruning_bitmap(&members, Some(&bounds(7, 39)))
+            .expect("the gap between the partitions can be pruned");
+
+        assert!(bitmap.may_contain_range(7, 9));
+        assert!(!bitmap.may_contain_range(10, 36));
+    }
+
+    #[test]
+    fn partitioned_one_real_partition_with_rest_empty_keeps_its_in_list() {
         let acc = make_partitioned_expr_accumulator_for_test(3);
 
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1509,11 +1540,62 @@ mod tests {
 
         let expr = current_expr(&acc);
         in_list_expr(&expr);
-        assert!(expr.downcast_ref::<CaseExpr>().is_none());
+    }
+
+    /// One non-empty partition keeps its own filter: no routing, and an IN list
+    /// stays an IN list even when its duplicate rows exceed the merged list limit.
+    #[test]
+    fn partitioned_one_non_empty_partition_keeps_its_own_filter() {
+        let empty = || reported(PushdownStrategy::Empty, no_bounds());
+        let mut acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.in_list_max_values = 150;
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            empty(),
+            reported(in_list(&[2; 1000]), no_bounds()),
+            PartitionStatus::CanceledUnknown,
+        ]))
+        .unwrap();
+        in_list_expr(&current_expr(&acc));
+
+        let acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            empty(),
+            reported(hash_map(), bounds(1, 7)),
+            PartitionStatus::CanceledUnknown,
+        ]))
+        .unwrap();
+        let expr = format!("{:?}", current_expr(&acc));
+        assert!(!expr.contains("routed by"), "{expr}");
+    }
+
+    /// A canceled partition rejects the rows routed to it, and only those: the
+    /// live partitions keep their matches.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[test]
+    fn partitioned_canceled_partition_rejects_only_its_routed_rows() {
+        let acc = make_partitioned_expr_accumulator_for_test(4);
+        let keys: Vec<i32> = (0..40).collect();
+        let mut partitions =
+            routed_partitions(&acc, 4, &keys, |_, held| hash_map_of(held));
+        partitions[0] = PartitionStatus::CanceledUnknown;
+        acc.build_filter(FinalizeInput::Partitioned(partitions))
+            .unwrap();
+
+        let array: ArrayRef = Arc::new(Int32Array::from(keys.clone()));
+        let mut hashes = vec![0; keys.len()];
+        create_hashes(
+            [&array],
+            acc.repartition_random_state.random_state(),
+            &mut hashes,
+        )
+        .unwrap();
+        let expected: Vec<bool> = hashes.iter().map(|hash| *hash % 4 != 0).collect();
+        assert!(expected.contains(&true) && expected.contains(&false));
+        assert_matches(&acc, &keys, &expected);
     }
 
     #[test]
-    fn partitioned_canceled_unknown_partitions_keep_unknown_routes_permissive() {
+    fn partitioned_canceled_and_empty_partitions_reject_every_row() {
         let acc = make_partitioned_expr_accumulator_for_test(2);
 
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1522,16 +1604,12 @@ mod tests {
         ]))
         .unwrap();
 
-        let expr = current_expr(&acc);
-        let case = case_expr(&expr);
-        assert_eq!(case.when_then_expr().len(), 1);
-        assert_literal_bool(&case.when_then_expr()[0].1, false);
-        assert_literal_bool(
-            case.else_expr().expect("expected permissive fallback"),
-            true,
-        );
+        assert_literal_bool(&current_expr(&acc), false);
     }
 
+    // The routed hash lookup matches on the hash alone, so forced collisions make
+    // every key match its partition's table.
+    #[cfg(not(feature = "force_hash_collisions"))]
     #[test]
     fn partitioned_range_dynamic_filter_routes_with_range_expr() -> Result<()> {
         let mut acc = make_partitioned_expr_accumulator_for_test(4);
@@ -1548,26 +1626,20 @@ mod tests {
             ],
         )?);
 
+        // No combined IN list, so each probe row is routed to its partition.
+        acc.in_list_max_values = 0;
+
         acc.build_filter(FinalizeInput::Partitioned(vec![
             reported(PushdownStrategy::Empty, no_bounds()),
-            PartitionStatus::CanceledUnknown,
+            reported(in_list(&[10, 19]), no_bounds()),
             reported(in_list(&[20, 29]), no_bounds()),
             reported(in_list(&[30]), no_bounds()),
         ]))?;
 
         let expr = current_expr(&acc);
-        let case = case_expr(&expr);
         assert!(
-            case.expr()
-                .and_then(|expr| expr.downcast_ref::<RangeExpr>())
-                .is_some(),
-            "Range routing must use RangeExpr"
-        );
-        assert_eq!(case.when_then_expr().len(), 3);
-        assert_literal_bool(&case.when_then_expr()[0].1, false);
-        assert_literal_bool(
-            case.else_expr().expect("expected permissive fallback"),
-            true,
+            format!("{expr:?}").contains("routed by range over 4 partitions"),
+            "{expr:?}"
         );
 
         let batch = RecordBatch::try_new(
@@ -1585,150 +1657,6 @@ mod tests {
             result,
             &BooleanArray::from(vec![false, true, true, true, false, true, true, false,])
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn partitioned_range_dynamic_filter_routes_compound_nullable_keys() -> Result<()> {
-        let probe_schema = Arc::new(Schema::new(vec![
-            Field::new("probe_key", DataType::Int32, true),
-            Field::new("probe_tie", DataType::Int32, true),
-        ]));
-        let on_right: Vec<PhysicalExprRef> = vec![
-            Arc::new(Column::new("probe_key", 0)),
-            Arc::new(Column::new("probe_tie", 1)),
-        ];
-        let mut acc = make_accumulator_for_test(
-            AccumulatedBuildData::Partitioned {
-                partitions: vec![PartitionStatus::Pending; 4],
-                completed_partitions: 0,
-            },
-            on_right,
-        );
-        acc.probe_schema = Arc::clone(&probe_schema);
-        acc.probe_range_partitioning = Some(RangePartitioning::try_new(
-            [
-                PhysicalSortExpr::new(
-                    Arc::clone(&acc.on_right[0]),
-                    SortOptions::new(false, true),
-                ),
-                PhysicalSortExpr::new(
-                    Arc::clone(&acc.on_right[1]),
-                    SortOptions::new(false, false),
-                ),
-            ]
-            .into(),
-            vec![
-                SplitPoint::new(vec![
-                    ScalarValue::Int32(None),
-                    ScalarValue::Int32(Some(10)),
-                ]),
-                SplitPoint::new(vec![ScalarValue::Int32(None), ScalarValue::Int32(None)]),
-                SplitPoint::new(vec![
-                    ScalarValue::Int32(Some(10)),
-                    ScalarValue::Int32(None),
-                ]),
-            ],
-        )?);
-
-        acc.build_filter(FinalizeInput::Partitioned(vec![
-            reported(PushdownStrategy::Empty, no_bounds()),
-            PartitionStatus::CanceledUnknown,
-            reported(PushdownStrategy::Empty, no_bounds()),
-            PartitionStatus::CanceledUnknown,
-        ]))?;
-
-        let expr = current_expr(&acc);
-        let case = case_expr(&expr);
-        assert!(case.expr().is_some());
-        assert_eq!(case.when_then_expr().len(), 2);
-        assert_literal_bool(
-            case.else_expr().expect("expected permissive fallback"),
-            true,
-        );
-
-        let batch = RecordBatch::try_new(
-            probe_schema,
-            vec![
-                Arc::new(Int32Array::from(vec![
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(9),
-                    Some(10),
-                    Some(10),
-                    Some(11),
-                ])),
-                Arc::new(Int32Array::from(vec![
-                    Some(9),
-                    Some(10),
-                    Some(11),
-                    None,
-                    None,
-                    Some(9),
-                    None,
-                    None,
-                ])),
-            ],
-        )?;
-        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
-        let result = result
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .expect("dynamic filter should evaluate to BooleanArray");
-        assert_eq!(
-            result,
-            &BooleanArray::from(
-                vec![false, true, true, false, false, false, true, true,]
-            )
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn partitioned_range_dynamic_filter_preserves_signed_zero_routing() -> Result<()> {
-        let probe_schema = Arc::new(Schema::new(vec![Field::new(
-            "probe_key",
-            DataType::Float64,
-            false,
-        )]));
-        let on_right: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("probe_key", 0))];
-        let mut acc = make_accumulator_for_test(
-            AccumulatedBuildData::Partitioned {
-                partitions: vec![PartitionStatus::Pending; 2],
-                completed_partitions: 0,
-            },
-            on_right,
-        );
-        acc.probe_schema = Arc::clone(&probe_schema);
-        acc.probe_range_partitioning = Some(RangePartitioning::try_new(
-            [PhysicalSortExpr::new(
-                Arc::clone(&acc.on_right[0]),
-                SortOptions::default(),
-            )]
-            .into(),
-            vec![SplitPoint::new(vec![ScalarValue::Float64(Some(0.0))])],
-        )?);
-
-        acc.build_filter(FinalizeInput::Partitioned(vec![
-            PartitionStatus::CanceledUnknown,
-            reported(PushdownStrategy::Empty, no_bounds()),
-        ]))?;
-
-        let expr = current_expr(&acc);
-        let batch = RecordBatch::try_new(
-            probe_schema,
-            vec![Arc::new(Float64Array::from(vec![-0.0, 0.0]))],
-        )?;
-        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
-        let result = result
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .expect("dynamic filter should evaluate to BooleanArray");
-        assert_eq!(result, &BooleanArray::from(vec![true, false]));
 
         Ok(())
     }
@@ -1893,10 +1821,10 @@ mod tests {
         );
     }
 
-    /// A canceled partition's build content is unknown, so it may hold a NULL key:
-    /// the aggregated flag must be permissive even when no partition reported one.
+    /// A canceled partition holds no key, so it cannot add a NULL key that
+    /// would make a null-equal join keep probe-side NULL rows.
     #[test]
-    fn partitioned_canceled_partition_widens_routed_filter() {
+    fn partitioned_canceled_partition_does_not_widen_filter() {
         let acc = null_equal_partitioned_accumulator(2);
 
         acc.build_filter(FinalizeInput::Partitioned(vec![
@@ -1906,13 +1834,7 @@ mod tests {
         .unwrap();
 
         let expr = current_expr(&acc);
-        assert_top_binary_op(&expr, Operator::Or);
-        assert!(
-            binary_expr(&expr)
-                .left()
-                .downcast_ref::<IsNullExpr>()
-                .is_some()
-        );
+        assert_eq!(format!("{expr}").matches("IS NULL").count(), 0, "{expr}");
     }
 
     #[test]
@@ -2063,6 +1985,341 @@ mod tests {
                 (0..value_keys).collect::<Vec<_>>(),
                 "escape must target every NOT IN value key and nothing else"
             );
+        }
+    }
+
+    #[test]
+    fn partitioned_multi_column_utf8view_inlist_compacts_merged_buffers() {
+        use arrow::array::StructArray;
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]));
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let acc = SharedBuildAccumulator {
+            inner: Mutex::new(AccumulatorState {
+                data: AccumulatedBuildData::Partitioned {
+                    partitions: vec![PartitionStatus::Pending; 2],
+                    completed_partitions: 0,
+                },
+                completion: CompletionState::Pending,
+            }),
+            completion_notify: Notify::new(),
+            dynamic_filter: test_dynamic_filter(&on_right),
+            on_right,
+            repartition_random_state: SeededRandomState::with_seed(1),
+            probe_schema,
+            probe_range_partitioning: None,
+            null_equality: NullEquality::NullEqualsNull,
+            not_in: None,
+            in_list_max_size: 128 * 1024,
+            in_list_max_values: 150,
+        };
+
+        let make_part = |s: &str, h: i32| -> PushdownStrategy {
+            let str_arr = Arc::new(arrow::array::StringArray::from(vec![s])) as ArrayRef;
+            let view_arr = arrow::compute::cast(&str_arr, &DataType::Utf8View).unwrap();
+            let int_arr = Arc::new(Int32Array::from(vec![h])) as ArrayRef;
+            let pairs: Vec<(FieldRef, ArrayRef)> =
+                fields.iter().cloned().zip([view_arr, int_arr]).collect();
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs)))
+        };
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(make_part("partition-zero-long-key", 1), no_bounds()),
+            reported(make_part("partition-one-long-key!", 2), no_bounds()),
+        ]))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected combined InListExpr");
+        for entry in in_list_expr.list() {
+            let lit = entry
+                .downcast_ref::<Literal>()
+                .expect("expected Literal entry in InListExpr");
+            let ScalarValue::Struct(struct_arr) = lit.value() else {
+                panic!("expected ScalarValue::Struct entry, got {:?}", lit.value());
+            };
+            let view_col = struct_arr.column(0).as_string_view();
+            assert_eq!(
+                view_col.data_buffers().len(),
+                1,
+                "each Struct entry must not retain uncompacted per-partition buffers"
+            );
+        }
+    }
+
+    fn concat_cast_utf8_views(batches: &[Vec<&str>]) -> ArrayRef {
+        let arrays: Vec<ArrayRef> = batches
+            .iter()
+            .map(|batch| {
+                let s =
+                    Arc::new(arrow::array::StringArray::from(batch.clone())) as ArrayRef;
+                arrow::compute::cast(&s, &DataType::Utf8View).unwrap()
+            })
+            .collect();
+        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        concat(&refs).unwrap()
+    }
+
+    #[test]
+    fn single_struct_utf8view_key_compacts_to_one_buffer_per_entry() {
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let struct_type = DataType::Struct(fields.clone());
+        let schema = Schema::new(vec![Field::new("s", struct_type, true)]);
+        let on_right: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("s", 0))];
+
+        let owned: Vec<Vec<String>> = (0..5)
+            .map(|i| vec![format!("single-struct-key-{i:04}")])
+            .collect();
+        let slices: Vec<Vec<&str>> = owned
+            .iter()
+            .map(|v| v.iter().map(String::as_str).collect())
+            .collect();
+        let view_arr = concat_cast_utf8_views(&slices);
+        assert_eq!(view_arr.as_string_view().data_buffers().len(), 5);
+        let int_arr = Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef;
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([view_arr, int_arr]).collect();
+        let struct_arr = Arc::new(StructArray::from(pairs)) as ArrayRef;
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(struct_arr),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected InListExpr for single Struct key");
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().expect("expected Literal");
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            assert!(
+                s.column(0).as_string_view().data_buffers().len() <= 1,
+                "expected at most 1 data buffer per single-Struct entry"
+            );
+        }
+    }
+
+    #[test]
+    fn repeating_long_utf8view_across_batches_coalesces_to_one_buffer() {
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+
+        // Each batch repeats one >12-byte string many times so `total_buffer_bytes_used`
+        // exceeds `kept_size`; concatenating two batches yields 2 shared-byte buffers.
+        let b1_single = concat_cast_utf8_views(&[vec!["repeated-long-key-batch-zero"]]);
+        let b1 = arrow::compute::take(&b1_single, &Int32Array::from(vec![0; 10]), None)
+            .unwrap();
+        let b2_single = concat_cast_utf8_views(&[vec!["repeated-long-key-batch-one!"]]);
+        let b2 = arrow::compute::take(&b2_single, &Int32Array::from(vec![0; 10]), None)
+            .unwrap();
+        let combined_view = concat(&[b1.as_ref(), b2.as_ref()]).unwrap();
+        assert_eq!(combined_view.as_string_view().data_buffers().len(), 2);
+
+        let int_arr = Arc::new(Int32Array::from_iter_values(0..20)) as ArrayRef;
+        let pairs: Vec<(FieldRef, ArrayRef)> = fields
+            .iter()
+            .cloned()
+            .zip([combined_view, int_arr])
+            .collect();
+        let struct_arr = Arc::new(StructArray::from(pairs)) as ArrayRef;
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(struct_arr),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected InListExpr");
+        assert_eq!(in_list_expr.list().len(), 20);
+        for (i, entry) in in_list_expr.list().iter().enumerate() {
+            let lit = entry.downcast_ref::<Literal>().expect("expected Literal");
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            let view_col = s.column(0).as_string_view();
+            assert_eq!(view_col.data_buffers().len(), 1);
+            let expected = if i < 10 {
+                "repeated-long-key-batch-zero"
+            } else {
+                "repeated-long-key-batch-one!"
+            };
+            assert_eq!(view_col.value(0), expected);
+        }
+    }
+
+    #[test]
+    fn shared_byte_binary_view_and_dictionary_values_coalesce_to_one_buffer() {
+        use arrow::array::{DictionaryArray, Int32Array as Keys};
+        use arrow::datatypes::{FieldRef, Int32Type};
+
+        // Two batches that each repeat one long key share bytes, so `gc_array`
+        // keeps both buffers and only the merge leaves one.
+        let repeated = |s: &str| {
+            let one = concat_cast_utf8_views(&[vec![s]]);
+            arrow::compute::take(&one, &Int32Array::from(vec![0; 10]), None).unwrap()
+        };
+        let a = repeated("repeated-long-key-batch-zero");
+        let b = repeated("repeated-long-key-batch-one!");
+        let views = concat(&[a.as_ref(), b.as_ref()]).unwrap();
+        let binary = arrow::compute::cast(&views, &DataType::BinaryView).unwrap();
+        let dictionary = Arc::new(DictionaryArray::<Int32Type>::new(
+            Keys::from_iter_values(0..20),
+            Arc::clone(&views),
+        )) as ArrayRef;
+
+        let types = [binary.data_type().clone(), dictionary.data_type().clone()];
+        let fields = build_struct_fields(&types).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("b", types[0].clone(), true),
+            Field::new("d", types[1].clone(), true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("b", 0)), Arc::new(Column::new("d", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([binary, dictionary]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            assert_eq!(s.column(0).as_binary_view().data_buffers().len(), 1);
+            let values = s.column(1).as_any_dictionary().values();
+            assert_eq!(values.as_string_view().data_buffers().len(), 1);
+        }
+    }
+
+    #[test]
+    fn sliced_utf8view_inlist_entries_drop_unreferenced_bytes() {
+        use arrow::datatypes::FieldRef;
+
+        // Two rows of a 1000-row array, as a filtered build side holds: no
+        // entry may keep the 36 KB data buffer they were sliced from.
+        let owned: Vec<String> = (0..1000)
+            .map(|i| format!("long-unreferenced-build-key-{i:08}"))
+            .collect();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let views = concat_cast_utf8_views(&[keys]).slice(10, 2);
+        let ints = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([views, ints]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            let bytes: usize = s
+                .column(0)
+                .as_string_view()
+                .data_buffers()
+                .iter()
+                .map(|b| b.len())
+                .sum();
+            assert!(bytes < 1024, "entry keeps {bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn null_build_key_with_shared_bytes_keeps_valid_views() {
+        use arrow::datatypes::FieldRef;
+
+        // `take` with a null index copies a real view into the null slot, and
+        // `concat` points the second batch's null slot at buffer 1. After the
+        // merge only buffer 0 exists, so that view must not survive.
+        let repeated = |s: &str| {
+            let one = concat_cast_utf8_views(&[vec![s]]);
+            let mut indices = vec![Some(0); 10];
+            indices.push(None);
+            arrow::compute::take(&one, &Int32Array::from(indices), None).unwrap()
+        };
+        let a = repeated("repeated-long-key-batch-zero");
+        let b = repeated("repeated-long-key-batch-one!");
+        let views = concat(&[a.as_ref(), b.as_ref()]).unwrap();
+        assert_eq!(views.as_string_view().data_buffers().len(), 2);
+        assert_eq!(views.null_count(), 2);
+        let ints = Arc::new(Int32Array::from_iter_values(0..22)) as ArrayRef;
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]);
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let pairs: Vec<(FieldRef, ArrayRef)> =
+            fields.iter().cloned().zip([views, ints]).collect();
+
+        let expr = create_membership_predicate(
+            &on_right,
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs))),
+            &SeededRandomState::with_seed(1),
+            &schema,
+        )
+        .unwrap()
+        .expect("expected InListExpr");
+
+        let in_list_expr = expr.downcast_ref::<InListExpr>().unwrap();
+        for entry in in_list_expr.list() {
+            let lit = entry.downcast_ref::<Literal>().unwrap();
+            let ScalarValue::Struct(s) = lit.value() else {
+                panic!("expected ScalarValue::Struct, got {:?}", lit.value());
+            };
+            s.to_data().validate_full().unwrap();
         }
     }
 

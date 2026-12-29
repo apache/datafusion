@@ -277,18 +277,25 @@
 //! possible, significant effort is spent planning and
 //! optimizing, in the following manner:
 //!
-//! 1. The [`LogicalPlan`] is checked and rewritten to enforce
-//!    semantic rules, such as type coercion, by [`AnalyzerRule`]s
+//! 1. The [`LogicalPlan`] is checked and rewritten by the [`Analyzer`], using
+//!    [`AnalyzerRule`]s, to enforce semantic rules such as type coercion.
 //!
-//! 2. The [`LogicalPlan`] is rewritten by [`OptimizerRule`]s, such as
-//!    projection and filter pushdown, to improve its efficiency.
+//! 2. The [`LogicalPlan`] is rewritten by the [`Optimizer`], using
+//!    [`OptimizerRule`]s such as projection and filter pushdown, to improve
+//!    its efficiency.
 //!
 //! 3. The [`LogicalPlan`] is converted to an [`ExecutionPlan`] by a
-//!    [`PhysicalPlanner`]
+//!    [`PhysicalPlanner`].
 //!
-//! 4. The [`ExecutionPlan`] is rewritten by
-//!    [`PhysicalOptimizerRule`]s, such as sort and join selection, to
-//!    improve its efficiency.
+//! 4. The [`ExecutionPlan`] is rewritten by the [`PhysicalOptimizer`], using
+//!    [`PhysicalOptimizerRule`]s such as join algorithm selection, to further
+//!    improve efficiency.
+//!
+//! There is not yet a physical counterpart to the [`Analyzer`]. The rules that
+//! make an [`ExecutionPlan`] executable, by enforcing its distribution and
+//! ordering requirements, currently run at the start of the
+//! [`PhysicalOptimizer`]. Moving them into a separate physical analyzer phase
+//! is tracked in <https://github.com/apache/datafusion/issues/26481>.
 //!
 //! ## Data Sources
 //!
@@ -416,7 +423,8 @@
 //! [`ArrayRef`]: arrow::array::ArrayRef
 //! [`Stream`]: futures::stream::Stream
 //!
-//! See the [implementors of `ExecutionPlan`] for a list of physical operators available.
+//! See [`ExecutionPlan`] for details on plan execution and reuse, and the [implementors
+//! of `ExecutionPlan`] for a list of physical operators available in DataFusion.
 //!
 //! [`RepartitionExec`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/repartition/struct.RepartitionExec.html
 //! [Volcano style]: https://doi.org/10.1145/93605.98720
@@ -739,6 +747,9 @@
 //! [`Expr`]: datafusion_expr::Expr
 //! [`LogicalPlan`]: datafusion_expr::LogicalPlan
 //! [`AnalyzerRule`]: datafusion_optimizer::analyzer::AnalyzerRule
+//! [`Analyzer`]: datafusion_optimizer::Analyzer
+//! [`Optimizer`]: datafusion_optimizer::Optimizer
+//! [`PhysicalOptimizer`]: datafusion_physical_optimizer::optimizer::PhysicalOptimizer
 //! [`OptimizerRule`]: optimizer::optimizer::OptimizerRule
 //! [`ExecutionPlan`]: physical_plan::ExecutionPlan
 //! [`PhysicalPlanner`]: physical_planner::PhysicalPlanner
@@ -748,7 +759,6 @@
 //! [`RecordBatch`]: arrow::array::RecordBatch
 //! [`RecordBatchReader`]: arrow::record_batch::RecordBatchReader
 //! [`Array`]: arrow::array::Array
-#![cfg_attr(doc, doc = include_str!("optimizer_rule_reference.md"))]
 
 extern crate core;
 #[cfg(feature = "sql")]
@@ -773,9 +783,6 @@ pub use parquet;
 
 #[cfg(feature = "avro")]
 pub use datafusion_datasource_avro::arrow_avro;
-
-#[cfg(test)]
-mod optimizer_rule_reference;
 
 // re-export DataFusion sub-crates at the top level. Use `pub use *`
 // so that the contents of the subcrates appears in rustdocs
@@ -913,7 +920,8 @@ mod schema_equivalence;
 pub mod test_util;
 
 #[cfg(doctest)]
-doc_comment::doctest!("../../../README.md", readme_example_test);
+#[doc = include_str!("../../../README.md")]
+mod readme_example_test {}
 
 // Instructions for Documentation Examples
 //
@@ -943,310 +951,177 @@ doc_comment::doctest!("../../../README.md", readme_example_test);
 // go to `docs/source/user-guide/expressions.md` to find the relevant problem.
 //
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/arrow-introduction.md",
-    user_guide_arrow_introduction
-);
+#[doc = include_str!("../../../docs/source/user-guide/arrow-introduction.md")]
+mod user_guide_arrow_introduction {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/concepts-readings-events.md",
-    user_guide_concepts_readings_events
-);
+#[doc = include_str!("../../../docs/source/user-guide/concepts-readings-events.md")]
+mod user_guide_concepts_readings_events {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/configs.md",
-    user_guide_configs
-);
+#[doc = include_str!("../../../docs/source/user-guide/configs.md")]
+mod user_guide_configs {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/crate-configuration.md",
-    user_guide_crate_configuration
-);
+#[doc = include_str!("../../../docs/source/user-guide/crate-configuration.md")]
+mod user_guide_crate_configuration {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/dataframe.md",
-    user_guide_dataframe
-);
+#[doc = include_str!("../../../docs/source/user-guide/dataframe.md")]
+mod user_guide_dataframe {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/example-usage.md",
-    user_guide_example_usage
-);
+#[doc = include_str!("../../../docs/source/user-guide/example-usage.md")]
+mod user_guide_example_usage {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/explain-usage.md",
-    user_guide_explain_usage
-);
+#[doc = include_str!("../../../docs/source/user-guide/explain-usage.md")]
+mod user_guide_explain_usage {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/expressions.md",
-    user_guide_expressions
-);
+#[doc = include_str!("../../../docs/source/user-guide/expressions.md")]
+mod user_guide_expressions {}
 
 #[cfg(doctest)]
-doc_comment::doctest!("../../../docs/source/user-guide/faq.md", user_guide_faq);
+#[doc = include_str!("../../../docs/source/user-guide/faq.md")]
+mod user_guide_faq {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/introduction.md",
-    user_guide_introduction
-);
+#[doc = include_str!("../../../docs/source/user-guide/introduction.md")]
+mod user_guide_introduction {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/cli/datasources.md",
-    user_guide_cli_datasource
-);
+#[doc = include_str!("../../../docs/source/user-guide/cli/datasources.md")]
+mod user_guide_cli_datasource {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/cli/installation.md",
-    user_guide_cli_installation
-);
+#[doc = include_str!("../../../docs/source/user-guide/cli/installation.md")]
+mod user_guide_cli_installation {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/cli/overview.md",
-    user_guide_cli_overview
-);
+#[doc = include_str!("../../../docs/source/user-guide/cli/overview.md")]
+mod user_guide_cli_overview {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/cli/usage.md",
-    user_guide_cli_usage
-);
+#[doc = include_str!("../../../docs/source/user-guide/cli/usage.md")]
+mod user_guide_cli_usage {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/features.md",
-    user_guide_features
-);
+#[doc = include_str!("../../../docs/source/user-guide/features.md")]
+mod user_guide_features {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/aggregate_functions.md",
-    user_guide_sql_aggregate_functions
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/aggregate_functions.md")]
+mod user_guide_sql_aggregate_functions {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/data_types.md",
-    user_guide_sql_data_types
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/data_types.md")]
+mod user_guide_sql_data_types {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/ddl.md",
-    user_guide_sql_ddl
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/ddl.md")]
+mod user_guide_sql_ddl {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/dml.md",
-    user_guide_sql_dml
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/dml.md")]
+mod user_guide_sql_dml {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/explain.md",
-    user_guide_sql_exmplain
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/explain.md")]
+mod user_guide_sql_exmplain {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/information_schema.md",
-    user_guide_sql_information_schema
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/information_schema.md")]
+mod user_guide_sql_information_schema {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/operators.md",
-    user_guide_sql_operators
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/operators.md")]
+mod user_guide_sql_operators {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/prepared_statements.md",
-    user_guide_prepared_statements
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/prepared_statements.md")]
+mod user_guide_prepared_statements {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/scalar_functions.md",
-    user_guide_sql_scalar_functions
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/scalar_functions.md")]
+mod user_guide_sql_scalar_functions {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/select.md",
-    user_guide_sql_select
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/select.md")]
+mod user_guide_sql_select {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/special_functions.md",
-    user_guide_sql_special_functions
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/special_functions.md")]
+mod user_guide_sql_special_functions {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/subqueries.md",
-    user_guide_sql_subqueries
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/subqueries.md")]
+mod user_guide_sql_subqueries {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/window_functions.md",
-    user_guide_sql_window_functions
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/window_functions.md")]
+mod user_guide_sql_window_functions {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/user-guide/sql/format_options.md",
-    user_guide_sql_format_options
-);
+#[doc = include_str!("../../../docs/source/user-guide/sql/format_options.md")]
+mod user_guide_sql_format_options {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/functions/adding-udfs.md",
-    library_user_guide_functions_adding_udfs
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/functions/adding-udfs.md")]
+mod library_user_guide_functions_adding_udfs {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/functions/spark.md",
-    library_user_guide_functions_spark
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/functions/spark.md")]
+mod library_user_guide_functions_spark {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/building-logical-plans.md",
-    library_user_guide_building_logical_plans
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/building-logical-plans.md")]
+mod library_user_guide_building_logical_plans {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/catalogs.md",
-    library_user_guide_catalogs
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/catalogs.md")]
+mod library_user_guide_catalogs {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/custom-table-providers.md",
-    library_user_guide_custom_table_providers
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/custom-table-providers.md")]
+mod library_user_guide_custom_table_providers {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/extending-operators.md",
-    library_user_guide_extending_operators
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/extending-operators.md")]
+mod library_user_guide_extending_operators {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/extensions.md",
-    library_user_guide_extensions
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/extensions.md")]
+mod library_user_guide_extensions {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/index.md",
-    library_user_guide_index
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/index.md")]
+mod library_user_guide_index {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/profiling.md",
-    library_user_guide_profiling
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/profiling.md")]
+mod library_user_guide_profiling {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/query-optimizer.md",
-    library_user_guide_query_optimizer
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/query-optimizer.md")]
+mod library_user_guide_query_optimizer {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/using-the-dataframe-api.md",
-    library_user_guide_dataframe_api
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/using-the-dataframe-api.md")]
+mod library_user_guide_dataframe_api {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/using-the-sql-api.md",
-    library_user_guide_sql_api
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/using-the-sql-api.md")]
+mod library_user_guide_sql_api {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/working-with-exprs.md",
-    library_user_guide_working_with_exprs
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/working-with-exprs.md")]
+mod library_user_guide_working_with_exprs {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/46.0.0.md",
-    library_user_guide_upgrading_46_0_0
-);
+#[doc = include_str!("../../../docs/source/library-user-guide/upgrading/index.md")]
+mod library_user_guide_upgrading {}
 
 #[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/47.0.0.md",
-    library_user_guide_upgrading_47_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/48.0.0.md",
-    library_user_guide_upgrading_48_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/48.0.1.md",
-    library_user_guide_upgrading_48_0_1
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/49.0.0.md",
-    library_user_guide_upgrading_49_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/50.0.0.md",
-    library_user_guide_upgrading_50_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/51.0.0.md",
-    library_user_guide_upgrading_51_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/52.0.0.md",
-    library_user_guide_upgrading_52_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading/53.0.0.md",
-    library_user_guide_upgrading_53_0_0
-);
-
-#[cfg(doctest)]
-doc_comment::doctest!(
-    "../../../docs/source/contributor-guide/api-health.md",
-    contributor_guide_api_health
-);
+#[doc = include_str!("../../../docs/source/contributor-guide/api-health.md")]
+mod contributor_guide_api_health {}

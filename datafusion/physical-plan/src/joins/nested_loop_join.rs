@@ -84,6 +84,8 @@ use crate::spill::spill_manager::SpillManager;
 /// NestedLoopJoinExec is a build-probe join operator designed for joins that
 /// do not have equijoin keys in their `ON` clause.
 ///
+/// See the [join output schema](JoinType#output-schema) before projection.
+///
 /// # Execution Flow
 ///
 /// ```text
@@ -299,6 +301,7 @@ impl NestedLoopJoinExecBuilder {
             &right,
             &join_schema,
             join_type,
+            filter.is_none(),
             projection.as_deref(),
         )?;
         let left_chunk_barrier = Arc::new(LeftChunkBarrier::new(
@@ -377,6 +380,7 @@ impl NestedLoopJoinExec {
         right: &Arc<dyn ExecutionPlan>,
         schema: &SchemaRef,
         join_type: JoinType,
+        no_filter: bool,
         projection: Option<&[usize]>,
     ) -> Result<PlanProperties> {
         // Calculate equivalence properties:
@@ -394,32 +398,6 @@ impl NestedLoopJoinExec {
         let mut output_partitioning =
             asymmetric_join_output_partitioning(left, right, &join_type)?;
 
-        let emission_type =
-            // LeftSemi does not emit rows during probing. It records matching build-side
-            // rows in a bitmap and can only emit them after the probe side is exhausted.
-            if left.boundedness().is_unbounded() || join_type == JoinType::LeftSemi {
-                EmissionType::Final
-            } else if right.pipeline_behavior() == EmissionType::Incremental {
-                match join_type {
-                    // If we only need to generate matched rows from the probe side,
-                    // we can emit rows incrementally.
-                    JoinType::Inner
-                    | JoinType::LeftSemi
-                    | JoinType::RightSemi
-                    | JoinType::Right
-                    | JoinType::RightAnti
-                    | JoinType::RightMark => EmissionType::Incremental,
-                    // If we need to generate unmatched rows from the *build side*,
-                    // we need to emit them at the end.
-                    JoinType::Left
-                    | JoinType::LeftAnti
-                    | JoinType::LeftMark
-                    | JoinType::Full => EmissionType::Both,
-                }
-            } else {
-                right.pipeline_behavior()
-            };
-
         if let Some(projection) = projection {
             // construct a map from the input expressions to the output expression of the Projection
             let projection_mapping = ProjectionMapping::from_indices(projection, schema)?;
@@ -432,9 +410,39 @@ impl NestedLoopJoinExec {
         Ok(PlanProperties::new(
             eq_properties,
             output_partitioning,
-            emission_type,
+            Self::compute_emission_type(left, right, join_type, no_filter),
             boundedness_from_children([left, right]),
         ))
+    }
+
+    /// An unbounded build prevents probing, and a left semi join emits matches
+    /// only after probing ends. These cases report [`EmissionType::Final`].
+    /// Cross joins also report `Final` for an unbounded probe so the plan
+    /// sanity check rejects them as it did for [`super::CrossJoinExec`].
+    ///
+    /// Otherwise the join inherits the probe's emission type. With an
+    /// incremental probe, it reports [`EmissionType::Both`] if it also emits
+    /// build rows in a final pass.
+    fn compute_emission_type(
+        left: &Arc<dyn ExecutionPlan>,
+        right: &Arc<dyn ExecutionPlan>,
+        join_type: JoinType,
+        no_filter: bool,
+    ) -> EmissionType {
+        let is_cross_join = join_type == JoinType::Inner && no_filter;
+        if left.boundedness().is_unbounded()
+            || join_type == JoinType::LeftSemi
+            || (is_cross_join && right.boundedness().is_unbounded())
+        {
+            return EmissionType::Final;
+        }
+
+        match right.pipeline_behavior() {
+            EmissionType::Incremental if need_produce_result_in_final(join_type) => {
+                EmissionType::Both
+            }
+            emission => emission,
+        }
     }
 
     /// This join implementation does not preserve the input order of either side.
@@ -495,8 +503,7 @@ impl NestedLoopJoinExec {
         ))
         .build()?;
 
-        // For Semi/Anti joins, swap result will produce same output schema,
-        // no need to wrap them into additional projection
+        // Semi, anti, and mark joins keep their column order after a swap.
         let plan: Arc<dyn ExecutionPlan> = if matches!(
             self.join_type(),
             JoinType::LeftSemi
@@ -811,6 +818,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
             NullEquality::NullEqualsNothing,
             &self.join_type,
             &self.join_schema,
+            self.filter.as_ref(),
         )?;
 
         Ok(Arc::new(stats.project(self.projection.as_ref())))
@@ -2166,6 +2174,8 @@ pub(crate) struct NestedLoopJoinStream {
     in_memory_probe_completion: Option<Arc<ProbeCompletion>>,
     /// Index into the left buffered batch. Used in `ProbeRight` state
     left_probe_idx: usize,
+    /// Exclusive end of the short range last observed to be unmatched.
+    left_unmatched_end: usize,
     /// Index into the left buffered batch. Used in `EmitLeftUnmatched` state
     left_emit_idx: usize,
     /// Should we go back to `BufferingLeft` state again after `EmitLeftUnmatched`
@@ -2533,6 +2543,7 @@ impl NestedLoopJoinStream {
             right_existence_probe: None,
             state: NLJState::BufferingLeft,
             left_probe_idx: 0,
+            left_unmatched_end: 0,
             left_emit_idx: 0,
             left_exhausted: false,
             handled_empty_output: false,
@@ -2540,6 +2551,14 @@ impl NestedLoopJoinStream {
             spill_state,
             is_unmatched_left_emitter: false,
         }
+    }
+
+    /// Left semi/anti/mark joins only need to know whether each left row matched.
+    fn is_left_existence_join(&self) -> bool {
+        matches!(
+            self.join_type,
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
+        )
     }
 
     /// Returns true if this stream is operating in memory-limited mode
@@ -2648,7 +2667,15 @@ impl NestedLoopJoinStream {
                             Some(Arc::clone(probe_completion));
                         self.buffered_left_data = Some(Arc::clone(left_data));
                         self.left_exhausted = true;
-                        self.state = NLJState::FetchingRight;
+                        // An empty left side joins no right row, so the right side is
+                        // read only by join types that output right rows on their own.
+                        self.state = if left_data.batch().num_rows() == 0
+                            && !need_produce_right_in_final(self.join_type)
+                        {
+                            NLJState::ProbeEnd
+                        } else {
+                            NLJState::FetchingRight
+                        };
                         ControlFlow::Continue(())
                     }
                     LeftLoad::Spilled(left_spill) => {
@@ -2790,6 +2817,7 @@ impl NestedLoopJoinStream {
         active.left_chunk_barrier.finish_chunk();
 
         self.left_probe_idx = 0;
+        self.left_unmatched_end = 0;
         if self.left_exhausted {
             self.enter_state_after_last_left_chunk();
         } else {
@@ -2818,6 +2846,25 @@ impl NestedLoopJoinStream {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> ControlFlow<Poll<Option<Result<RecordBatch>>>> {
+        // Left existence joins need no more probe input once every build row
+        // has a match. Spill passes must still consume the right input so it is
+        // available for replay against subsequent left chunks.
+        if !self.is_memory_limited()
+            && self.is_left_existence_join()
+            && let Some(left_data) = &self.buffered_left_data
+        {
+            let bitmap = left_data.bitmap().lock();
+            let full_bytes = bitmap.len() / 8;
+            let all_matched = bitmap.as_slice()[..full_bytes]
+                .iter()
+                .all(|&byte| byte == u8::MAX)
+                && (full_bytes * 8..bitmap.len()).all(|i| bitmap.get_bit(i));
+            if all_matched {
+                self.state = NLJState::ProbeEnd;
+                return ControlFlow::Continue(());
+            }
+        }
+
         let result = match self
             .right_data
             .as_mut()
@@ -2858,6 +2905,7 @@ impl NestedLoopJoinStream {
                 }
 
                 self.left_probe_idx = 0;
+                self.left_unmatched_end = 0;
                 self.state = NLJState::ProbeRight;
                 ControlFlow::Continue(())
             }
@@ -2899,6 +2947,7 @@ impl NestedLoopJoinStream {
             Ok(false) => {
                 // Left exhausted, transition to FetchingRight
                 self.left_probe_idx = 0;
+                self.left_unmatched_end = 0;
 
                 // Selectivity Metric: Update total possibilities for the batch (left_rows * right_rows)
                 // If memory-limited execution is implemented, this logic must be updated accordingly.
@@ -3284,6 +3333,7 @@ impl NestedLoopJoinStream {
     /// next state (ProbeRight)
     fn process_probe_batch(&mut self) -> Result<bool> {
         let left_data = Arc::clone(self.get_left_data()?);
+        let left_rows = left_data.batch().num_rows();
         if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
             if self.right_existence_probe.is_none() {
                 let right = self.current_right_batch.as_ref().ok_or_else(|| {
@@ -3293,8 +3343,7 @@ impl NestedLoopJoinStream {
                     Some(RightExistenceProbe::new(right, self.join_filter.as_ref())?);
             }
             let probe = self.right_existence_probe.as_mut().unwrap();
-            if probe.remaining == 0 || self.left_probe_idx >= left_data.batch().num_rows()
-            {
+            if probe.remaining == 0 || self.left_probe_idx >= left_rows {
                 let mut probe = self.right_existence_probe.take().unwrap();
                 self.current_right_batch_matched =
                     Some(BooleanArray::new(probe.matched.finish(), None));
@@ -3312,8 +3361,23 @@ impl NestedLoopJoinStream {
             .ok_or_else(|| internal_datafusion_err!("Right batch should be available"))?
             .clone();
 
+        if self.is_left_existence_join() && self.left_probe_idx >= self.left_unmatched_end
+        {
+            let bitmap = left_data.bitmap().lock();
+            let start = (self.left_probe_idx..left_rows)
+                .find(|&idx| !bitmap.get_bit(idx))
+                .unwrap_or(left_rows);
+            self.left_probe_idx = start;
+            // Amortize the lock over a short consecutive unmatched range. Other
+            // partitions may match these rows meanwhile; probing them again is
+            // harmless. Bound the lookahead so we check shared matches regularly.
+            let end = left_rows.min(start.saturating_add(64));
+            self.left_unmatched_end =
+                (start..end).find(|&idx| bitmap.get_bit(idx)).unwrap_or(end);
+        }
+
         // stop probing, the caller will go to the next state
-        if self.left_probe_idx >= left_data.batch().num_rows() {
+        if self.left_probe_idx >= left_rows {
             return Ok(false);
         }
 
@@ -3340,10 +3404,10 @@ impl NestedLoopJoinStream {
             // Calculate max left rows to handle at once. This operator tries to handle
             // up to `datafusion.execution.batch_size` rows at once in the intermediate
             // batch.
-            let l_row_count = std::cmp::min(
-                l_row_cnt_ratio,
-                left_data.batch().num_rows() - self.left_probe_idx,
-            );
+            // Keep full ranges even if some rows already matched. Splitting
+            // around those rows can turn vectorized probes into single-row work.
+            let l_row_count =
+                std::cmp::min(l_row_cnt_ratio, left_rows - self.left_probe_idx);
 
             debug_assert!(
                 l_row_count != 0,
@@ -4817,10 +4881,9 @@ pub(crate) mod tests {
         ))
     }
 
-    async fn check_child_poll_time_excluded<F, Fut>(mut run: F) -> Result<()>
+    async fn check_child_poll_time_excluded<F>(mut run: F) -> Result<()>
     where
-        F: FnMut(Duration) -> Fut,
-        Fut: Future<Output = Result<(Duration, Duration)>>,
+        F: AsyncFnMut(Duration) -> Result<(Duration, Duration)>,
     {
         // Escalating the delay filters out fixed-size scheduler preemption without
         // masking the bug: an incorrectly scoped timer grows with every delay.

@@ -928,6 +928,7 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             pushdown_filters: value.pushdown_filters,
             reorder_filters: value.reorder_filters,
             force_filter_selections: value.force_filter_selections,
+            enable_exact_reverse_scan: value.enable_exact_reverse_scan,
             data_pagesize_limit: value.data_pagesize_limit as u64,
             write_batch_size: value.write_batch_size as u64,
             writer_version: value.writer_version.to_string(),
@@ -949,7 +950,7 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             bloom_filter_ndv_opt: value.bloom_filter_ndv.map(protobuf::parquet_options::BloomFilterNdvOpt::BloomFilterNdv),
             allow_single_file_parallelism: value.allow_single_file_parallelism,
             maximum_parallel_row_group_writers: value.maximum_parallel_row_group_writers as u64,
-            maximum_buffered_record_batches_per_stream: value.maximum_buffered_record_batches_per_stream as u64,
+            maximum_buffered_record_batches_per_stream: value.maximum_buffered_record_batches_per_stream.get() as u64,
             schema_force_view_types: value.schema_force_view_types,
             binary_as_string: value.binary_as_string,
             skip_arrow_metadata: value.skip_arrow_metadata,
@@ -960,6 +961,9 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             max_row_group_bytes_opt: value.max_row_group_bytes.map(|v| protobuf::parquet_options::MaxRowGroupBytesOpt::MaxRowGroupBytes(v.get() as u64)),
             content_defined_chunking: Some((&value.content_defined_chunking).into()),
             enable_rle_to_dictionary: value.enable_rle_to_dictionary,
+            dictionary_read_max_distinct_values: value
+                .dictionary_read_max_distinct_values
+                .map(|max_distinct_values| max_distinct_values as u64),
         })
     }
 }
@@ -1075,6 +1079,9 @@ impl TryFrom<&CsvOptions> for protobuf::CsvOptions {
                 .map_or_else(Vec::new, |h| vec![h as u8]),
             ignore_trailing_whitespace: opts
                 .ignore_trailing_whitespace
+                .map_or_else(Vec::new, |h| vec![h as u8]),
+            match_columns_by_header: opts
+                .match_columns_by_header
                 .map_or_else(Vec::new, |h| vec![h as u8]),
         })
     }

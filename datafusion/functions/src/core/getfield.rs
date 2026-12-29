@@ -108,6 +108,8 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
                     )
                 })?;
             let field_col = apply_parent_nulls(field_col, values_struct.nulls())?;
+            #[expect(clippy::disallowed_methods)]
+            // picks a child column, no per-value work
             Ok(ColumnarValue::Array(dict.with_values(field_col)))
         }
         (DataType::Map(_, _), key, _) => {
@@ -521,6 +523,12 @@ impl ScalarUDFImpl for GetFieldFunc {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    /// A NULL struct, map or dictionary gives a NULL field, and a NULL map key
+    /// matches no entry. A NULL struct field name fails at planning time.
+    fn is_strict(&self) -> bool {
+        true
     }
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {

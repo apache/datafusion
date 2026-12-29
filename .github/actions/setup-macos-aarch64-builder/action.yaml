@@ -4,11 +4,6 @@
 
 name: Prepare Rust Builder for MacOS
 description: 'Prepare Rust Build Environment for MacOS'
-inputs:
-  rust-version:
-    description: 'version of rust to install (e.g. stable)'
-    required: true
-    default: 'stable'
 runs:
   using: "composite"
   steps:
@@ -17,19 +12,15 @@ runs:
       run: |
         mkdir -p $HOME/d/protoc
         cd $HOME/d/protoc
-        export PROTO_ZIP="protoc-29.1-osx-aarch_64.zip"
-        curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v29.1/$PROTO_ZIP
+        export PROTO_ZIP="protoc-36.2-osx-aarch_64.zip"
+        curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v36.2/$PROTO_ZIP
         unzip $PROTO_ZIP
         echo "$HOME/d/protoc/bin" >> $GITHUB_PATH
         export PATH=$PATH:$HOME/d/protoc/bin
         protoc --version
     - name: Setup Rust toolchain
       shell: bash
-      run: |
-        rustup update stable
-        rustup toolchain install stable
-        rustup default stable
-        rustup component add rustfmt
+      run: rustup toolchain install
     - name: Setup rust cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       with:

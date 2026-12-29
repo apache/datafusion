@@ -269,6 +269,11 @@ impl ListingTableConfig {
         }
     }
 
+    /// Returns the [`PhysicalExprAdapterFactory`] used by this configuration, if set.
+    pub fn expr_adapter_factory(&self) -> Option<&Arc<dyn PhysicalExprAdapterFactory>> {
+        self.expr_adapter_factory.as_ref()
+    }
+
     /// Set the [`PhysicalExprAdapterFactory`] for the [`crate::ListingTable`]
     ///
     /// The expression adapter factory is used to create physical expression adapters that can
@@ -287,12 +292,14 @@ impl ListingTableConfig {
     /// Deprecated: Set the [`SchemaAdapterFactory`] for the [`crate::ListingTable`]
     ///
     /// `SchemaAdapterFactory` has been removed. Use [`Self::with_expr_adapter_factory`]
-    /// and `PhysicalExprAdapterFactory` instead. See `upgrading.md` for more details.
+    /// and `PhysicalExprAdapterFactory` instead. See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     ///
     /// This method is a no-op and returns `self` unchanged.
     #[deprecated(
         since = "52.0.0",
-        note = "SchemaAdapterFactory has been removed. Use with_expr_adapter_factory and PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use with_expr_adapter_factory and PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     pub fn with_schema_adapter_factory(

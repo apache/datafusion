@@ -33,7 +33,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_catalog::Session;
 use datafusion_catalog::streaming::StreamingTable;
 use datafusion_common::test_util::batches_to_sort_string;
-use datafusion_common::{Result, assert_contains};
+use datafusion_common::{DataFusionError, Result, assert_contains};
 use datafusion_execution::TaskContext;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::memory_pool::{
@@ -212,33 +212,21 @@ mod count_distinct_spill {
     }
 }
 
-/// `GROUP BY` on a single nested key under a memory limit, on both the legacy
-/// `GroupedHashAggregateStream` and the migrated streams. The legacy stream used
-/// to emit duplicate groups after spilling.
+/// `GROUP BY` on a single nested key must not emit duplicate groups after spilling.
 #[tokio::test]
 async fn nested_key_spill_keeps_groups_unique() {
     const NESTED_KEY_ROWS: usize = 200_000;
     const NESTED_KEY_GROUPS: i64 = 16;
     const NESTED_KEY_BATCH_ROWS: usize = 8_192;
 
-    /// Small enough that the final stage must spill its `count(distinct)` state
-    /// under the plan shape each stream implementation runs with, see
-    /// `nested_key_session_config` for why they differ.
-    const LEGACY_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
-    const MIGRATED_MEMORY_LIMIT: usize = 2 * 1024 * 1024;
+    /// Small enough that the final stage must spill its `count(distinct)` state.
+    const MEMORY_LIMIT: usize = 2 * 1024 * 1024;
 
     /// A `FairSpillPool` splits the limit evenly between the spillable consumers
     /// registered at the time of each allocation, so what a stream may hold
-    /// depends on which other streams are still alive. Each implementation gets
-    /// a plan shape under which that does not matter.
+    /// depends on which other streams are still alive.
     ///
-    /// The legacy bug needs several new groups per merged batch: 64 row batches
-    /// over 4 hash partitioned final streams reproduce it, and the legacy replay
-    /// of the merged spill holds at most ~340 KiB, within the ~680 KiB share it
-    /// gets even while all 12 consumers (partials, repartitions and finals) are
-    /// registered.
-    ///
-    /// The migrated final stream replays the merged spill through an ordered
+    /// The final stream replays the merged spill through an ordered
     /// table that accounts for every group of a merged batch before emitting
     /// the completed ones, and one group's `count(distinct)` state here is
     /// ~675 KiB. With 64 row batches over 4 partitions that reached ~2.7 MiB,
@@ -247,19 +235,11 @@ async fn nested_key_spill_keeps_groups_unique() {
     /// single final stream (no hash repartition), which is the only spillable
     /// consumer left once the partials are done, with 8 row batches so a
     /// merged batch holds one or two groups.
-    fn nested_key_session_config(legacy: bool) -> SessionConfig {
-        let config = SessionConfig::new()
+    fn nested_key_session_config() -> SessionConfig {
+        SessionConfig::new()
             .with_target_partitions(4)
-            .set_bool("datafusion.execution.enable_migration_aggregate", !legacy);
-        if legacy {
-            // small batches: the merged spill stream arrives in many batches and
-            // groups span batch boundaries
-            config.with_batch_size(64)
-        } else {
-            config
-                .with_batch_size(8)
-                .set_bool("datafusion.optimizer.repartition_aggregations", false)
-        }
+            .with_batch_size(8)
+            .set_bool("datafusion.optimizer.repartition_aggregations", false)
     }
 
     fn nested_key_struct_fields() -> Fields {
@@ -315,14 +295,14 @@ async fn nested_key_spill_keeps_groups_unique() {
         MemTable::try_new(schema, vec![batches]).unwrap()
     }
 
-    async fn run_nested_key_query(memory_limit: Option<usize>, legacy: bool) -> String {
+    async fn run_nested_key_query(memory_limit: Option<usize>) -> String {
         let mut runtime = RuntimeEnvBuilder::new()
             .with_disk_manager_builder(DiskManagerBuilder::default());
         if let Some(limit) = memory_limit {
             runtime = runtime.with_memory_pool(Arc::new(FairSpillPool::new(limit)));
         }
         let ctx = SessionContext::new_with_config_rt(
-            nested_key_session_config(legacy),
+            nested_key_session_config(),
             runtime.build_arc().unwrap(),
         );
         ctx.register_table("t", Arc::new(nested_key_table()))
@@ -351,22 +331,12 @@ async fn nested_key_spill_keeps_groups_unique() {
         batches_to_sort_string(&batches)
     }
 
-    let expected = run_nested_key_query(None, false).await;
+    let expected = run_nested_key_query(None).await;
     assert_eq!(
-        run_nested_key_query(None, true).await,
+        run_nested_key_query(Some(MEMORY_LIMIT)).await,
         expected,
-        "unbounded, legacy=true"
+        "spilling"
     );
-
-    for (legacy, memory_limit) in
-        [(true, LEGACY_MEMORY_LIMIT), (false, MIGRATED_MEMORY_LIMIT)]
-    {
-        assert_eq!(
-            run_nested_key_query(Some(memory_limit), legacy).await,
-            expected,
-            "spilling, legacy={legacy}"
-        );
-    }
 }
 
 /// A grouped `COUNT(DISTINCT <string>)` gets one accumulator per group, and
@@ -505,6 +475,169 @@ async fn sort_after_group_by_reserves_shared_output_once() {
     }
 }
 
+async fn run_window_with_memory_limit(
+    table: impl TableProvider + 'static,
+    sql: &str,
+    memory_limit: usize,
+) -> Result<usize> {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(memory_limit, 1.0)
+        .build_arc()?;
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        // Keep the scan from splitting input batches.
+        .with_batch_size(100_000);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    ctx.register_table("t", Arc::new(table))?;
+
+    let batches = ctx.sql(sql).await?.collect().await?;
+    Ok(batches.iter().map(|b| b.num_rows()).sum())
+}
+
+#[tokio::test]
+async fn oom_window_agg_exec() {
+    TestCase::new()
+        .with_query("select sum(request_bytes) over () from t")
+        .with_expected_errors(vec![
+            "Resources exhausted: Additional allocation failed",
+            "WindowAggStream",
+        ])
+        .with_memory_limit(20_000)
+        .run()
+        .await
+}
+
+/// The slices and their concatenation share one dictionary, which makes up
+/// nearly all of the input. Reserving it again for the concatenation needs 2x
+/// the input, and reserving it per slice needs 1,000x.
+#[tokio::test]
+async fn window_agg_exec_reserves_shared_input_buffers_once() -> Result<()> {
+    let num_rows = 1_000;
+    let dict = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from_iter_values(0..num_rows as i32),
+        Arc::new(StringArray::from_iter_values(
+            (0..num_rows).map(|i| format!("{i:0>1000}")),
+        )),
+    )?;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict)])?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let slices = (0..num_rows).map(|i| batch.slice(i, 1)).collect();
+    let table = MemTable::try_new(schema, vec![slices])?;
+
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT d, count(*) OVER () FROM t",
+        input_bytes * 3 / 2,
+    )
+    .await?;
+    assert_eq!(rows, num_rows);
+    Ok(())
+}
+
+/// The concatenation and the `lag` result share the string data of the input,
+/// so only their views are reserved on top of it.
+#[tokio::test]
+async fn window_agg_exec_reserves_shared_result_buffers_once() -> Result<()> {
+    let rows_per_batch = 10_000;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "v",
+        DataType::Utf8View,
+        false,
+    )]));
+    let batches = (0..2)
+        .map(|i| {
+            let rows = i * rows_per_batch..(i + 1) * rows_per_batch;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringViewArray::from_iter_values(
+                    rows.map(|row| format!("{row:0>100}")),
+                ))],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let table = MemTable::try_new(schema, vec![batches])?;
+
+    let rows = run_window_with_memory_limit(
+        table,
+        "SELECT v, lag(v, 1) OVER (), count(*) OVER () FROM t",
+        input_bytes * 3 / 2,
+    )
+    .await?;
+    assert_eq!(rows, rows_per_batch * 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_agg_exec_reserves_input_concatenation() -> Result<()> {
+    // The wide column keeps the count(*) result small (~0.07x), so that only the
+    // concatenation exceeds 1.5x the input.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let rows_per_batch = 5_000;
+    let batches = (0..2)
+        .map(|i| {
+            let start = i * rows_per_batch;
+            let end = (i + 1) * rows_per_batch;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(start as i64..end as i64)),
+                    Arc::new(StringArray::from_iter_values(
+                        (start..end).map(|row| format!("{row:0>100}")),
+                    )),
+                ],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let table = MemTable::try_new(schema, vec![batches])?;
+
+    let err = run_window_with_memory_limit(
+        table,
+        "SELECT k, v, count(*) OVER () FROM t",
+        input_bytes * 3 / 2,
+    )
+    .await
+    .unwrap_err();
+    assert_contains!(err.to_string(), "Resources exhausted");
+    assert_contains!(err.to_string(), "WindowAggStream");
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_agg_exec_reserves_window_result_columns() -> Result<()> {
+    let num_rows = 100_000;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..num_rows as i64))],
+    )?;
+    let input_bytes = get_record_batch_memory_size(&batch);
+    let make_table = || MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]);
+    let sql = "SELECT k, sum(k) OVER (), min(k) OVER (), max(k) OVER () FROM t";
+
+    // The concatenation of a single batch shares its buffers, so the query needs 4x:
+    // the input and three results. 3.5x is only exceeded if the input stays
+    // reserved while the results are.
+    let err = run_window_with_memory_limit(make_table()?, sql, input_bytes * 7 / 2)
+        .await
+        .unwrap_err();
+    assert_contains!(err.to_string(), "Resources exhausted");
+    assert_contains!(err.to_string(), "WindowAggStream");
+
+    let rows = run_window_with_memory_limit(make_table()?, sql, input_bytes * 5).await?;
+    assert_eq!(rows, num_rows);
+    Ok(())
+}
+
 #[tokio::test]
 async fn join_by_key_multiple_partitions() {
     let config = SessionConfig::new().with_target_partitions(2);
@@ -553,7 +686,7 @@ async fn cross_join() {
         .with_query("select t1.*, t2.* from t t1 CROSS JOIN t t2")
         .with_expected_errors(vec![
             "Resources exhausted: Additional allocation failed",
-            "with top memory consumers (across reservations) as:\n  CrossJoinExec",
+            "with top memory consumers (across reservations) as:\n  NestedLoopJoinLoad[0]",
         ])
         .with_memory_limit(1_000)
         .run()
@@ -1050,7 +1183,8 @@ async fn test_disk_spill_limit_reached() -> Result<()> {
         .await
         .unwrap();
 
-    let error_message = df.collect().await.unwrap_err().to_string();
+    let error = df.collect().await.unwrap_err();
+    let error_message = error.to_string();
     for expected in [
         "The used disk space during the spilling process has exceeded the allowable limit",
         "datafusion.runtime.max_temp_directory_size",
@@ -1060,6 +1194,10 @@ async fn test_disk_spill_limit_reached() -> Result<()> {
             "'{expected}' is not contained by '{error_message}'"
         );
     }
+    assert!(
+        matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "Expected ResourcesExhausted, got {error:?}"
+    );
 
     Ok(())
 }

@@ -4,13 +4,19 @@
 
 # Each test command below is implemented with `cargo xtask` so developers can
 # run the same suite locally. Append `--explain` to print the underlying
-# `cargo test` invocation without running it. Job setup, the clean working tree
+# test command without running it. Job setup, the clean working tree
 # check, and `cargo clean` remain in this workflow.
 #
 # See `xtask/README.md` for details about DataFusion's `xtask` tooling.
 # Track progress at https://github.com/apache/datafusion/issues/24487.
 
 name: Datafusion extended tests
+
+env:
+  # Use ASF 16 CPU cores if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 32 CPU cores if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_32_CPU: &ASF_RUNNER_32_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=32,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
 
 concurrency:
   group: ${{ github.repository }}-${{ github.head_ref || github.sha }}-${{ github.workflow }}
@@ -44,35 +50,44 @@ jobs:
     name: cargo test 'extended_tests' (amd64)
     # Long-running job: run in the merge queue, on release pushes, or manually.
     if: github.event_name != 'pull_request'
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=32,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_32_CPU
+    timeout-minutes: 90
     # note: do not use amd/rust container to preserve disk space
     steps:
-      - uses: runs-on/action@284bff869d4a825f778ac7c38e50f1e31ef198fd  # v2.6.0
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event.inputs.pr_head_sha }} # otherwise use the event's commit, including the merge group
-          submodules: true
           fetch-depth: 1
+      - uses: ./.github/actions/checkout-test-data
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6  # v2.0.0
       - parallel:
           - name: Install Rust
             run: |
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
               source $HOME/.cargo/env
               rustup toolchain install
           - name: Install Protobuf Compiler
             run: |
               sudo apt-get update
               sudo apt-get install -y protobuf-compiler
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e  # v2.91.9
+        with:
+          tool: nextest
       # For debugging, test binaries can be large.
       - name: Show available disk space
         run: |
           df -h
-      - name: Run tests (excluding doctests)
+      - name: Run extended tests
         run: cargo xtask ci step test extended
-      - name: Run fuzzers with more iterations
+      - name: Run fuzz tests
         run: cargo xtask ci step test fuzz
+      # Migrate it to the above unified fuzz runner over time
+      # Tracker: https://github.com/apache/datafusion/issues/27082
+      - name: Run unmigrated fuzzers with more iterations
+        run: cargo xtask ci step test fuzz-legacy
       - parallel:
           - name: Verify Working Directory Clean
             run: git diff --exit-code
@@ -84,20 +99,19 @@ jobs:
     name: cargo test hash collisions (amd64)
     # Long-running job: run in the merge queue, on release pushes, or manually.
     if: github.event_name != 'pull_request'
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
+    timeout-minutes: 60
     container:
       image: amd64/rust
     steps:
-      - uses: runs-on/action@284bff869d4a825f778ac7c38e50f1e31ef198fd  # v2.6.0
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event.inputs.pr_head_sha }} # otherwise use the event's commit, including the merge group
-          submodules: true
           fetch-depth: 1
+      - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
-        with:
-          rust-version: stable
       - name: Run tests
         run: |
           cargo xtask ci step test hash-collisions
@@ -108,11 +122,12 @@ jobs:
     name: "Run sqllogictests with the sqlite test suite"
     # Long-running job: run in the merge queue, on release pushes, or manually.
     if: github.event_name != 'pull_request'
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=32,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_32_CPU
+    timeout-minutes: 90
     container:
       image: amd64/rust
     steps:
-      - uses: runs-on/action@284bff869d4a825f778ac7c38e50f1e31ef198fd  # v2.6.0
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - parallel:
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
             with:

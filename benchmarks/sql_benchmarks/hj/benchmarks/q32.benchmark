@@ -1,0 +1,24 @@
+name Q32
+group hj
+
+init sql_benchmarks/hj/init/set_config_no_stats.sql
+
+init
+CREATE TABLE hj_large_string_build AS
+SELECT repeat('x', 120) || lpad(CAST((value % 30000) * 2 AS VARCHAR), 8, '0') AS k
+FROM range(3000000);
+
+expect_plan HashJoinExec: mode=Partitioned
+
+run
+-- Q32: expensive build, cheap probe.
+-- Build: 3M rows, 30K distinct keys (100 rows per key), 128-byte string keys.
+-- Probe: 10K rows, 1% hit rate.
+SELECT count(*) AS match_count
+FROM hj_large_string_build b
+JOIN (
+  SELECT repeat('x', 120) || lpad(CAST(
+    CASE WHEN value % 100 = 0 THEN value * 2 ELSE value * 2 + 1 END
+    AS VARCHAR), 8, '0') AS k
+  FROM range(10000)
+) p ON b.k = p.k;

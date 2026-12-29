@@ -5,16 +5,14 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::utils::{
-    add_sort_above_with_distribution, is_sort, is_sort_preserving_merge, is_union,
-    is_window,
-};
+use crate::utils::{add_sort_above_with_distribution, is_sort, is_union, is_window};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{HashSet, JoinSide, Result, internal_err};
 use datafusion_expr::JoinType;
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::projection::ProjectionMapping;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
     Distribution, EquivalenceProperties, add_offset_to_physical_sort_exprs,
@@ -524,60 +522,16 @@ fn pushdown_requirement_to_children(
         } else {
             Ok(None)
         }
-    } else if plan.is::<SortPreservingMergeExec>() && plan.fetch().is_some() {
-        // Push down through a fetched merge when:
-        // - requirement is aligned with output ordering
-        // - it preserves ordering during execution
-        // Refining a fetched merge must preserve the ordering that selected its rows.
-        let Some(ordering) = plan.output_ordering() else {
-            return Ok(None);
-        };
-        Ok(plan
-            .equivalence_properties()
-            .requirements_compatible(
-                parent_required.first().clone(),
-                ordering.clone().into(),
-            )
-            .then(|| vec![Some(parent_required)]))
+    } else if plan.is::<SortPreservingMergeExec>() {
+        // A merge orders rows across partitions only by its own keys, and this
+        // function doesn't rewrite them. Keep the finer parent sort above it.
+        Ok(None)
     } else if is_union(plan) {
         // `UnionExec` does not have real sort requirements for its input, we
         // just propagate the sort requirements down:
         Ok(Some(vec![Some(parent_required); plan.children().len()]))
     } else if let Some(smj) = plan.downcast_ref::<SortMergeJoinExec>() {
-        let left_columns_len = smj.left().schema().fields().len();
-        let parent_ordering: Vec<PhysicalSortExpr> = parent_required
-            .first()
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect();
-        let eqp = smj.properties().equivalence_properties();
-        match expr_source_side(eqp, parent_ordering, smj.join_type(), left_columns_len) {
-            Some((JoinSide::Left, ordering)) => try_pushdown_requirements_to_join(
-                smj,
-                parent_required.into_single(),
-                ordering,
-                JoinSide::Left,
-            ),
-            Some((JoinSide::Right, ordering)) => {
-                let right_offset =
-                    smj.schema().fields.len() - smj.right().schema().fields.len();
-                let ordering = add_offset_to_physical_sort_exprs(
-                    ordering,
-                    -(right_offset as isize),
-                )?;
-                try_pushdown_requirements_to_join(
-                    smj,
-                    parent_required.into_single(),
-                    ordering,
-                    JoinSide::Right,
-                )
-            }
-            _ => {
-                // Can not decide the expr side for SortMergeJoinExec, can not push down
-                Ok(None)
-            }
-        }
+        handle_sort_merge_join(smj, parent_required.into_single())
     } else if let Some(aggregate_exec) = plan.downcast_ref::<AggregateExec>() {
         handle_aggregate_pushdown(aggregate_exec, parent_required)
     } else if let Some(projection_exec) = plan.downcast_ref::<ProjectionExec>() {
@@ -593,21 +547,6 @@ fn pushdown_requirement_to_children(
         // Keep sorts above RepartitionExec even when a single input partition
         // lets it preserve order; pushing the sort below it provides no benefit.
         Ok(None)
-    } else if is_sort_preserving_merge(plan) {
-        let new_ordering = LexOrdering::from(parent_required.first().clone());
-        let mut spm_eqs = plan.equivalence_properties().clone();
-        let old_ordering = spm_eqs.output_ordering().unwrap();
-        // Sort preserving merge will have new ordering, one requirement above is pushed down to its below.
-        let change = spm_eqs.reorder(new_ordering)?;
-        if !change || spm_eqs.ordering_satisfy(old_ordering)? {
-            // Can push-down through SortPreservingMergeExec, because parent requirement is finer
-            // than SortPreservingMergeExec output ordering.
-            Ok(Some(vec![Some(parent_required)]))
-        } else {
-            // Do not push-down through SortPreservingMergeExec when
-            // ordering requirement invalidates requirement of sort preserving merge exec.
-            Ok(None)
-        }
     } else if let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() {
         handle_hash_join(hash_join, parent_required)
     } else {
@@ -799,8 +738,71 @@ fn determine_children_requirement(
     }
 }
 
+fn handle_sort_merge_join(
+    smj: &SortMergeJoinExec,
+    parent_required: LexRequirement,
+) -> Result<Option<Vec<Option<OrderingRequirements>>>> {
+    // `parent_required` names columns of the join's output, which an embedded
+    // projection reorders and narrows. Only the join's own schema tells which
+    // side a column comes from.
+    let projection = smj.projection.as_deref();
+    let mut ordering = Vec::with_capacity(parent_required.len());
+    for req in parent_required.iter() {
+        let Some(col) = req.expr.downcast_ref::<Column>() else {
+            return Ok(None);
+        };
+        let index = match projection {
+            Some(projection) => projection[col.index()],
+            None => col.index(),
+        };
+        ordering.push(PhysicalSortExpr::from(PhysicalSortRequirement::new(
+            Arc::new(Column::new(col.name(), index)),
+            req.options,
+        )));
+    }
+
+    let unprojected;
+    let join = if projection.is_some() {
+        unprojected = smj.with_projection(None)?;
+        &unprojected
+    } else {
+        smj
+    };
+    let join_eqs = join.properties().equivalence_properties();
+    match expr_source_side(join, ordering) {
+        Some((JoinSide::Left, ordering)) => try_pushdown_requirements_to_join(
+            smj,
+            join_eqs,
+            parent_required,
+            ordering,
+            JoinSide::Left,
+        ),
+        Some((JoinSide::Right, ordering)) => {
+            let right_offset = match join.join_type() {
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => 0,
+                _ => join.left().schema().fields().len(),
+            };
+            let ordering =
+                add_offset_to_physical_sort_exprs(ordering, -(right_offset as isize))?;
+            try_pushdown_requirements_to_join(
+                smj,
+                join_eqs,
+                parent_required,
+                ordering,
+                JoinSide::Right,
+            )
+        }
+        _ => {
+            // Can not decide the expr side for SortMergeJoinExec, can not push down
+            Ok(None)
+        }
+    }
+}
+
+/// `join_eqs` are the equivalences of `smj` before its embedded projection.
 fn try_pushdown_requirements_to_join(
     smj: &SortMergeJoinExec,
+    join_eqs: &EquivalenceProperties,
     parent_required: LexRequirement,
     sort_exprs: Vec<PhysicalSortExpr>,
     push_side: JoinSide,
@@ -808,10 +810,15 @@ fn try_pushdown_requirements_to_join(
     let mut smj_required_orderings = smj.required_input_ordering();
 
     let ordering = LexOrdering::new(sort_exprs.clone());
+    // If the input already satisfies `sort_exprs`, for example `[a, b]` when it is
+    // sorted on its primary key `a`, no sort is added there. The join's output
+    // ordering would not change, so keep the sort above the join.
     let (new_left_ordering, new_right_ordering) = match push_side {
         JoinSide::Left => {
             let mut left_eq_properties = smj.left().equivalence_properties().clone();
-            left_eq_properties.reorder(sort_exprs)?;
+            if !left_eq_properties.reorder(sort_exprs)? {
+                return Ok(None);
+            }
             let Some(left_requirement) = smj_required_orderings.swap_remove(0) else {
                 return Ok(None);
             };
@@ -825,7 +832,9 @@ fn try_pushdown_requirements_to_join(
         }
         JoinSide::Right => {
             let mut right_eq_properties = smj.right().equivalence_properties().clone();
-            right_eq_properties.reorder(sort_exprs)?;
+            if !right_eq_properties.reorder(sort_exprs)? {
+                return Ok(None);
+            }
             let Some(right_requirement) = smj_required_orderings.swap_remove(1) else {
                 return Ok(None);
             };
@@ -849,12 +858,16 @@ fn try_pushdown_requirements_to_join(
         &smj.maintains_input_order(),
         Some(probe_side),
     )?;
-    let mut smj_eqs = smj.properties().equivalence_properties().clone();
+    let mut join_eqs = join_eqs.clone();
     if let Some(new_output_ordering) = new_output_ordering {
         // smj will have this ordering when its input changes.
-        smj_eqs.reorder(new_output_ordering)?;
+        join_eqs.reorder(new_output_ordering)?;
     }
-    let should_pushdown = smj_eqs.ordering_satisfy_requirement(parent_required)?;
+    if let Some(projection) = smj.projection.as_deref() {
+        let mapping = ProjectionMapping::from_indices(projection, join_eqs.schema())?;
+        join_eqs = join_eqs.project(&mapping, smj.schema());
+    }
+    let should_pushdown = join_eqs.ordering_satisfy_requirement(parent_required)?;
     Ok(should_pushdown.then(|| {
         let mut required_input_ordering = smj.required_input_ordering();
         let new_req = ordering.map(Into::into);
@@ -871,22 +884,25 @@ fn try_pushdown_requirements_to_join(
     }))
 }
 
+/// `ordering` is in terms of the schema of `join`, which has no projection.
 fn expr_source_side(
-    eqp: &EquivalenceProperties,
+    join: &SortMergeJoinExec,
     mut ordering: Vec<PhysicalSortExpr>,
-    join_type: JoinType,
-    left_columns_len: usize,
 ) -> Option<(JoinSide, Vec<PhysicalSortExpr>)> {
     // TODO: Handle the case where a prefix of the ordering comes from the left
     //       and a suffix from the right.
-    match join_type {
-        JoinType::Inner
-        | JoinType::Left
-        | JoinType::Right
-        | JoinType::Full
-        | JoinType::LeftMark
-        | JoinType::RightMark => {
-            let eq_group = eqp.eq_group();
+    let left_columns_len = join.left().schema().fields().len();
+    // The mark column comes from neither input.
+    let all_from_input = |ordering: &[PhysicalSortExpr], input_columns_len: usize| {
+        ordering.iter().all(|e| {
+            e.expr
+                .downcast_ref::<Column>()
+                .is_some_and(|c| c.index() < input_columns_len)
+        })
+    };
+    match join.join_type() {
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+            let eq_group = join.properties().equivalence_properties().eq_group();
             let mut right_ordering = ordering.clone();
             let (mut valid_left, mut valid_right) = (true, true);
             for (left, right) in ordering.iter_mut().zip(right_ordering.iter_mut()) {
@@ -934,14 +950,14 @@ fn expr_source_side(
                 None
             }
         }
-        JoinType::LeftSemi | JoinType::LeftAnti => ordering
-            .iter()
-            .all(|e| e.expr.is::<Column>())
-            .then_some((JoinSide::Left, ordering)),
-        JoinType::RightSemi | JoinType::RightAnti => ordering
-            .iter()
-            .all(|e| e.expr.is::<Column>())
-            .then_some((JoinSide::Right, ordering)),
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+            all_from_input(&ordering, left_columns_len)
+                .then_some((JoinSide::Left, ordering))
+        }
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+            all_from_input(&ordering, join.right().schema().fields().len())
+                .then_some((JoinSide::Right, ordering))
+        }
     }
 }
 
@@ -1318,10 +1334,34 @@ fn handle_projection_pushdown(
     // (expressed in the projection's output schema) must be remapped into the
     // child schema before being pushed down. Forwarding `score@1` unchanged
     // could refer to a different input column and sort on the wrong key.
-    Ok(
+    let Some(requirements) =
         remap_requirement_through_projection(projection_exec, parent_required)
-            .map(|requirements| vec![Some(requirements)]),
-    )
+    else {
+        return Ok(None);
+    };
+    // If the input already has this ordering, no sort will be added below the
+    // projection. The parent still needs the projection to prove it, which it
+    // may not be able to do: the proof can depend on a column that it drops,
+    // such as a leading per-partition constant. Keep the sort above the
+    // projection in that case. Alternatives that cannot be remapped are not
+    // pushed down, so compare against the first one that can.
+    let pushed = parent_required.iter().find_map(|required| {
+        remap_lex_requirement_through_projection(projection_exec.expr(), required)
+            .map(|remapped| (required, remapped))
+    });
+    if let Some((required, remapped)) = pushed
+        && projection_exec
+            .input()
+            .equivalence_properties()
+            .ordering_satisfy_requirement(remapped)?
+        && !projection_exec
+            .properties()
+            .equivalence_properties()
+            .ordering_satisfy_requirement(required.clone())?
+    {
+        return Ok(None);
+    }
+    Ok(Some(vec![Some(requirements)]))
 }
 
 #[cfg(test)]
@@ -1335,7 +1375,7 @@ mod tests {
         ScalarSubqueryResults, SubqueryIndex,
     };
     use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions::{BinaryExpr, col};
+    use datafusion_physical_expr::expressions::{BinaryExpr, col, lit};
     use datafusion_physical_plan::empty::EmptyExec;
     use datafusion_physical_plan::limit::GlobalLimitExec;
     use datafusion_physical_plan::scalar_subquery::{
@@ -1517,6 +1557,58 @@ mod tests {
         assert_eq!(remapped, expected);
         // Hardness/softness is preserved through the remap.
         assert!(matches!(remapped, OrderingRequirements::Soft(_)));
+    }
+
+    /// The guard keeps a sort above a projection when the input already has
+    /// the ordering that would be pushed down, but the projection cannot show
+    /// that ordering to its parent. When the parent accepts several
+    /// orderings, the guard must check the one that is pushed down, not the
+    /// first one.
+    ///
+    /// * Input: sorted by `[c DESC]`; the projection outputs `c` as `score`
+    /// * Parent requires: `[score % 2 ASC]` or `[score DESC]`
+    /// * Expected: `[c DESC]` is pushed down
+    ///
+    /// `score % 2` is not a column, so `[score % 2 ASC]` cannot be rewritten
+    /// in terms of the input and is dropped; `[score DESC]` becomes
+    /// `[c DESC]`. The projection does provide `[score DESC]`, so the guard
+    /// does not apply. Checking the first alternative, `[score % 2 ASC]`,
+    /// which the projection does not provide, would keep an unneeded sort
+    /// above the projection.
+    #[test]
+    fn projection_guard_compares_the_pushed_alternative() -> Result<()> {
+        let child = child_schema();
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&child)));
+        let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
+            [PhysicalSortExpr::new(col("c", &child)?, DESC)].into(),
+            empty,
+        ));
+        let projection = ProjectionExec::try_new(
+            vec![
+                (col("a", &child)?, "a".to_string()),
+                (col("c", &child)?, "score".to_string()),
+                (col("b", &child)?, "value".to_string()),
+            ],
+            sorted,
+        )?;
+        let out = projection.schema();
+
+        let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("score", &out)?,
+            Operator::Modulo,
+            lit(2),
+        ));
+        let mut required =
+            OrderingRequirements::new(lex([PhysicalSortRequirement::new(
+                computed,
+                Some(ASC),
+            )]));
+        required.add_alternative(lex([req("score", &out, DESC)]));
+
+        let pushed = handle_projection_pushdown(&projection, &required)?;
+        let expected = OrderingRequirements::new(lex([req("c", &child, DESC)]));
+        assert_eq!(pushed, Some(vec![Some(expected)]));
+        Ok(())
     }
 
     #[test]

@@ -830,7 +830,7 @@ async fn create_single_parquet_file_default() {
     RequestCountingObjectStore()
     Total Requests: 2
     - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=0-2994
+    - GET  (ranges) path=parquet_table.parquet ranges=0-2990
     "
     );
 }
@@ -849,7 +849,7 @@ async fn create_single_parquet_file_prefetch() {
     RequestCountingObjectStore()
     Total Requests: 2
     - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=1994-2994
+    - GET  (ranges) path=parquet_table.parquet ranges=1990-2990
     "
     );
 }
@@ -878,8 +878,8 @@ async fn create_single_parquet_file_too_small_prefetch() {
     RequestCountingObjectStore()
     Total Requests: 4
     - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=2494-2994
-    - GET  (ranges) path=parquet_table.parquet ranges=2264-2986
+    - GET  (ranges) path=parquet_table.parquet ranges=2490-2990
+    - GET  (ranges) path=parquet_table.parquet ranges=2264-2982
     - GET  (ranges) path=parquet_table.parquet ranges=2124-2264
     "
     );
@@ -910,7 +910,7 @@ async fn create_single_parquet_file_small_prefetch() {
     RequestCountingObjectStore()
     Total Requests: 3
     - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=2254-2994
+    - GET  (ranges) path=parquet_table.parquet ranges=2250-2990
     - GET  (ranges) path=parquet_table.parquet ranges=2124-2264
     "
     );
@@ -934,7 +934,7 @@ async fn create_single_parquet_file_no_prefetch() {
     RequestCountingObjectStore()
     Total Requests: 2
     - GET  (opts) path=parquet_table.parquet head=true
-    - GET  (ranges) path=parquet_table.parquet ranges=0-2994
+    - GET  (ranges) path=parquet_table.parquet ranges=0-2990
     "
     );
 }
@@ -959,6 +959,75 @@ async fn query_single_parquet_file() {
     - GET  (ranges) path=parquet_table.parquet ranges=1064-1594,1594-2124
     "
     );
+}
+
+#[tokio::test]
+async fn query_single_parquet_file_without_column_index() {
+    // Without statistics, the writer adds an OffsetIndex but no ColumnIndex.
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .build();
+    let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..200));
+    let batch = RecordBatch::try_from_iter([("a", a)]).unwrap();
+    let mut buffer = vec![];
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    let metadata = writer.close().unwrap();
+    let column = metadata.row_group(0).column(0);
+    assert_eq!(column.column_index_range(), None);
+    // The file ends with the OffsetIndex, the footer metadata, and an 8 byte tail.
+    let offset_index = column.offset_index_range().unwrap();
+    let (data_start, data_len) = column.byte_range();
+    let data_end = data_start + data_len;
+    let file_size = buffer.len();
+    let tail_start = file_size - 8;
+
+    let test = Test::new()
+        // Read only the footer length first, so that each metadata read is a
+        // separate request.
+        .with_parquet_metadata_size_hint(Some(8))
+        .with_bytes("/parquet_table.parquet", buffer)
+        .await
+        .register_parquet("parquet_table", "/parquet_table.parquet")
+        .await;
+    let requests = || {
+        test.object_store
+            .recorded_requests()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let head = "GET  (opts) path=parquet_table.parquet head=true".to_string();
+    let get = |start, end| {
+        format!("GET  (ranges) path=parquet_table.parquet ranges={start}-{end}")
+    };
+    assert_eq!(
+        requests(),
+        [
+            head.clone(),
+            get(tail_start as u64, file_size as u64),
+            get(offset_index.end as u64, tail_start as u64),
+            get(offset_index.start as u64, offset_index.end as u64),
+        ]
+    );
+
+    // The query reuses the cached OffsetIndex, and reads only the data.
+    test.object_store.clear_requests();
+    let batches = test
+        .session_context
+        .sql("select count(distinct a) as n from parquet_table")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_batches_eq!(
+        ["+-----+", "| n   |", "+-----+", "| 200 |", "+-----+"],
+        &batches
+    );
+    assert_eq!(requests(), [head, get(data_start, data_end)]);
 }
 
 #[tokio::test]
@@ -1438,13 +1507,7 @@ enum RequestDetails {
 }
 
 fn display_range(range: &Range<u64>) -> impl Display + '_ {
-    struct Wrapper<'a>(&'a Range<u64>);
-    impl Display for Wrapper<'_> {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            write!(f, "{}-{}", self.0.start, self.0.end)
-        }
-    }
-    Wrapper(range)
+    fmt::from_fn(move |f| write!(f, "{}-{}", range.start, range.end))
 }
 impl Display for RequestDetails {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -1641,4 +1704,51 @@ impl ObjectStore for RequestCountingObjectStore {
     ) -> object_store::Result<()> {
         unimplemented!()
     }
+}
+
+#[tokio::test]
+async fn listing_statistics_pruning_adds_no_object_store_requests() {
+    let unfiltered = Test::new().with_single_file_parquet().await;
+    unfiltered
+        .session_context
+        .sql("SET datafusion.execution.collect_statistics = true")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    unfiltered.object_store.clear_requests();
+    unfiltered
+        .session_context
+        .sql("select * from parquet_table")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let baseline = unfiltered.requests();
+    let filtered = Test::new().with_single_file_parquet().await;
+    filtered
+        .session_context
+        .sql("SET datafusion.execution.collect_statistics = true")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    filtered.object_store.clear_requests();
+    let plan = filtered
+        .session_context
+        .sql("select * from parquet_table where a > 1000")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let display = datafusion_physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(display.contains("EmptyExec"), "{display}");
+    assert!(!display.contains("DataSourceExec"), "{display}");
+    assert_eq!(filtered.requests(), baseline);
 }

@@ -15,9 +15,8 @@ use arrow::compute::take;
 use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, DataType};
 use arrow::downcast_dictionary_array;
 use datafusion_common::cast::as_int64_array;
-use datafusion_common::types::{
-    NativeType, logical_int32, logical_int64, logical_string,
-};
+use datafusion_common::types::{NativeType, logical_int64, logical_string};
+use datafusion_common::utils::map_dictionary_values;
 use datafusion_common::{Result, exec_err};
 use datafusion_expr::{
     Coercion, ColumnarValue, Documentation, EncodingPreservation, ScalarFunctionArgs,
@@ -72,9 +71,10 @@ impl SubstrFunc {
     pub fn new() -> Self {
         let string = Coercion::new_exact(TypeSignatureClass::Native(logical_string()))
             .with_encoding_preservation(EncodingPreservation::dictionary());
+        // Accept all integer types but cast them to i64
         let int64 = Coercion::new_implicit(
             TypeSignatureClass::Native(logical_int64()),
-            vec![TypeSignatureClass::Native(logical_int32())],
+            vec![TypeSignatureClass::Integer],
             NativeType::Int64,
         );
         Self {
@@ -137,17 +137,13 @@ impl ScalarUDFImpl for SubstrFunc {
                 .all(|v| matches!(v, ColumnarValue::Scalar(_)))
         {
             // Fast path: substr the N_distinct values, reuse the keys.
-            let dict = array.as_any_dictionary();
-            let values = Arc::clone(dict.values());
-            let mut inner = Vec::with_capacity(args.args.len());
-            inner.push(ColumnarValue::Array(values));
-            inner.extend_from_slice(&args.args[1..]);
-            // Values that no valid row references can still fail (e.g. a
-            // negative length), so fall back to the row-wise path on error.
-            if let Ok(new_values) = make_scalar_function(substr, vec![])(&inner) {
-                let new_values = new_values.into_array(dict.values().len())?;
-                return Ok(ColumnarValue::Array(dict.with_values(new_values)));
-            }
+            let result = map_dictionary_values(array, |values| {
+                let mut inner = Vec::with_capacity(args.args.len());
+                inner.push(ColumnarValue::Array(Arc::clone(values)));
+                inner.extend_from_slice(&args.args[1..]);
+                make_scalar_function(substr, vec![])(&inner)?.into_array(values.len())
+            })?;
+            return Ok(ColumnarValue::Array(result));
         }
 
         make_scalar_function(substr, vec![])(&args.args)

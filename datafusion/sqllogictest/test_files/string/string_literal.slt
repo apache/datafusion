@@ -51,6 +51,43 @@ SELECT substr('alphabet', 3, 20)
 ----
 phabet
 
+# start_pos and length accept any integer type, e.g. UInt64 from cardinality
+# https://github.com/apache/datafusion/issues/28327
+query T
+SELECT substr(NULL, cardinality(NULL))
+----
+NULL
+
+query TTTTTTTT
+SELECT
+    substr('alphabet', arrow_cast(3, 'UInt64')),
+    substr('alphabet', 3, arrow_cast(2, 'UInt64')),
+    substr('alphabet', arrow_cast(3, 'UInt32')),
+    substr('alphabet', arrow_cast(3, 'UInt16')),
+    substr('alphabet', arrow_cast(3, 'UInt8')),
+    substr('alphabet', arrow_cast(3, 'Int16')),
+    substr('alphabet', arrow_cast(3, 'Int8')),
+    substr('alphabet', cardinality([1, 2, 3]))
+----
+phabet ph phabet phabet phabet phabet phabet phabet
+
+# non-constant UInt64, negative narrow signed start, typed unsigned NULL
+query TTT
+SELECT
+    substr('alphabet', cardinality(arr)),
+    substr('alphabet', arrow_cast(-1, 'Int8'), 4),
+    substr('alphabet', arrow_cast(NULL, 'UInt64'))
+FROM (VALUES ([1, 2, 3])) AS t(arr)
+----
+phabet al NULL
+
+# a UInt64 start beyond Int64 range is a cast error, not a silent wrap
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
+
+query error Function 'substr' requires Int64, but received Float64
+SELECT substr('alphabet', 1.5)
+
 query TT
 select
     substr(arrow_cast('alphabet', 'LargeUtf8'), 3, 20),
@@ -397,11 +434,52 @@ true true true
 query error lpad requested length 2147483648 too large
 SELECT lpad('hi', column1) FROM (VALUES (2147483648), (1)) AS t(column1);
 
+# a negative length column is treated as 0 on the array path
+query T
+SELECT lpad('hi', column1, 'x') FROM (VALUES (-1), (3)) AS t(column1);
+----
+(empty)
+xhi
+
+# a length column far above i32::MAX is an error on the array path
+query error lpad requested length 9223372036854775807 too large
+SELECT lpad('hi', column1) FROM (VALUES (9223372036854775807), (1)) AS t(column1);
+
 # a large scalar target length skips the scalar fast path
 query I
 SELECT character_length(lpad('x', 16385, 'a'));
 ----
 16385
+
+# a length above i32::MAX is an error only on a row whose string and fill are
+# non-NULL, whether the length is a literal or a column
+query T
+SELECT lpad(s, 2147483648) FROM (VALUES (NULL::text)) AS t(s);
+----
+NULL
+
+query T
+SELECT lpad(s, n) FROM (VALUES (NULL::text, 2147483648)) AS t(s, n);
+----
+NULL
+
+query T
+SELECT lpad(s, 2147483648, f) FROM (VALUES ('a', NULL::text)) AS t(s, f);
+----
+NULL
+
+query T
+SELECT lpad(s, n, f) FROM (VALUES ('a', 2147483648, NULL::text)) AS t(s, n, f);
+----
+NULL
+
+query TT
+SELECT lpad(NULL, 2147483648), lpad('a', 2147483648, NULL);
+----
+NULL NULL
+
+query error lpad requested length 2147483648 too large
+SELECT lpad(s, 2147483648) FROM (VALUES (NULL::text), ('a')) AS t(s);
 
 # invalid argument count/type and excessive target length
 query error 'lpad' does not support zero arguments
@@ -472,6 +550,12 @@ foofoofoo
 query error DataFusion error: Execution error: string size overflow on repeat, max size is 2147483647, but got \d+
 SELECT repeat(x, 9223372036854775807)
 FROM (VALUES ('abc')) AS t(x);
+
+query error
+SELECT repeat('a', 1048576) AS s FROM generate_series(1, 2048);
+----
+DataFusion error: Arrow error: Offset overflow error: 2147483648
+
 
 query T
 SELECT arrow_typeof(repeat('foo', 3))
@@ -817,11 +901,52 @@ true true true
 query error rpad requested length 2147483648 too large
 SELECT rpad('hi', column1) FROM (VALUES (2147483648), (1)) AS t(column1);
 
+# a negative length column is treated as 0 on the array path
+query T
+SELECT rpad('hi', column1, 'x') FROM (VALUES (-1), (3)) AS t(column1);
+----
+(empty)
+hix
+
+# a length column far above i32::MAX is an error on the array path
+query error rpad requested length 9223372036854775807 too large
+SELECT rpad('hi', column1) FROM (VALUES (9223372036854775807), (1)) AS t(column1);
+
 # a large scalar target length skips the scalar fast path
 query I
 SELECT character_length(rpad('x', 16385, 'a'));
 ----
 16385
+
+# a length above i32::MAX is an error only on a row whose string and fill are
+# non-NULL, whether the length is a literal or a column
+query T
+SELECT rpad(s, 2147483648) FROM (VALUES (NULL::text)) AS t(s);
+----
+NULL
+
+query T
+SELECT rpad(s, n) FROM (VALUES (NULL::text, 2147483648)) AS t(s, n);
+----
+NULL
+
+query T
+SELECT rpad(s, 2147483648, f) FROM (VALUES ('a', NULL::text)) AS t(s, f);
+----
+NULL
+
+query T
+SELECT rpad(s, n, f) FROM (VALUES ('a', 2147483648, NULL::text)) AS t(s, n, f);
+----
+NULL
+
+query TT
+SELECT rpad(NULL, 2147483648), rpad('a', 2147483648, NULL);
+----
+NULL NULL
+
+query error rpad requested length 2147483648 too large
+SELECT rpad(s, 2147483648) FROM (VALUES (NULL::text), ('a')) AS t(s);
 
 # invalid argument count/type and excessive target length
 query error 'rpad' does not support zero arguments
