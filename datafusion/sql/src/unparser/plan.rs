@@ -126,17 +126,37 @@ impl<'a> UnparserAggScope<'a> {
     }
 
     /// Normalize an expression that is already in aggregate form (group / aggr
-    /// exprs, or an unprojected sort expr): strip the qualifiers that fall out
-    /// of scope once the input is a derived projection. No-op otherwise.
+    /// exprs, or an unprojected sort expr) to reference columns exposed by the
+    /// derived projection. Strip qualifiers for unique column names and
+    /// disambiguate qualified references when column names are duplicated.
     fn normalize(&self, expr: Expr) -> Result<Expr> {
-        if self.input_is_derived_projection {
-            Unparser::strip_column_qualifiers_for_schema(
-                expr,
-                self.agg.input.schema().as_ref(),
-            )
-        } else {
-            Ok(expr)
+        if !self.input_is_derived_projection {
+            return Ok(expr);
         }
+
+        let schema = self.agg.input.schema();
+        let names = derived_column_names(schema.as_ref());
+        let has_duplicates = has_duplicate_column_names(schema.as_ref());
+
+        if !has_duplicates {
+            return Unparser::strip_column_qualifiers_for_schema(expr, schema.as_ref());
+        }
+
+        expr.transform(|node| {
+            if let Expr::Column(column) = node {
+                if column.relation.is_some()
+                    && let Ok(index) = schema.index_of_column(&column)
+                {
+                    return Ok(Transformed::yes(Expr::Column(
+                        Column::new_unqualified(names[index].clone()),
+                    )));
+                }
+                Ok(Transformed::no(Expr::Column(column)))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })
+        .map(|transformed| transformed.data)
     }
 
     /// Unproject a sort expression onto this aggregate, then normalize it so
@@ -150,6 +170,57 @@ impl<'a> UnparserAggScope<'a> {
         sort_expr.expr = self.normalize(sort_expr.expr)?;
         Ok(sort_expr)
     }
+}
+
+fn has_duplicate_column_names(schema: &DFSchema) -> bool {
+    let mut names = HashSet::new();
+
+    schema
+        .fields()
+        .iter()
+        .any(|field| !names.insert(field.name()))
+}
+
+fn derived_column_names(schema: &DFSchema) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+
+    for field in schema.fields() {
+        let name = field.name();
+        if !seen.insert(name.clone()) {
+            duplicates.insert(name.clone());
+        }
+    }
+
+    let mut used: HashSet<String> = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let name = field.name();
+
+            if !duplicates.contains(name) {
+                return name.clone();
+            }
+
+            let mut candidate = format!("__datafusion_col_{index}");
+            let mut suffix = 0;
+
+            while used.contains(&candidate) {
+                suffix += 1;
+                candidate = format!("__datafusion_col_{index}_{suffix}");
+            }
+
+            used.insert(candidate.clone());
+            candidate
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -598,10 +669,9 @@ impl Unparser<'_> {
         let mut derived_builder = DerivedRelationBuilder::default();
         if preserve_names {
             derived_builder.projection_names(
-                plan.schema()
-                    .fields()
+                derived_column_names(plan.schema())
                     .iter()
-                    .map(|field| self.column_alias_to_sql(field.name()))
+                    .map(|name| self.column_alias_to_sql(name))
                     .collect::<Result<Vec<_>>>()?,
             );
         }
