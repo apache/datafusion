@@ -5956,6 +5956,41 @@ fn test_using_join_wildcard_schema_semi_anti() {
     assert_eq!(plan.schema().field_names(), t_columns);
 }
 
+#[rstest]
+#[case("i.j1_id", vec![], vec!["i.j1_id"])]
+#[case("i.j1_id + o.j1_id", vec!["o.j1_id"], vec!["i.j1_id", "o.j1_id"])]
+fn nested_lateral_outer_references(
+    #[case] key: &str,
+    #[case] exists_refs: Vec<&str>,
+    #[case] lateral_refs: Vec<&str>,
+) -> Result<()> {
+    use datafusion_common::tree_node::TreeNodeRecursion;
+
+    let plan = logical_plan(&format!(
+        "SELECT * FROM j1 o WHERE EXISTS (
+            SELECT 1 FROM j1 i CROSS JOIN LATERAL (
+                SELECT 1 FROM j2 WHERE j2_id = {key}
+            ) x
+        )"
+    ))?;
+    let mut references = vec![];
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Subquery(subquery) = node {
+            let mut columns = vec![];
+            for expr in &subquery.outer_ref_columns {
+                let Expr::OuterReferenceColumn(_, column) = expr else {
+                    panic!("Expected outer reference, got {expr}");
+                };
+                columns.push(column.flat_name());
+            }
+            references.push(columns);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(references, [exists_refs, lateral_refs]);
+    Ok(())
+}
+
 #[test]
 fn test_2_nested_lateral_join_with_the_deepest_join_referencing_the_outer_most_relation()
 {

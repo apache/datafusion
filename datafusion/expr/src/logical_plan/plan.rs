@@ -491,33 +491,47 @@ impl LogicalPlan {
     /// in this plan and its descendants by recursively following
     /// [`LogicalPlan::inputs`].
     ///
-    /// This method is NOT an exact test for correlation:
-    /// * References inside subqueries embedded in [`Expr`]s are excluded.
-    /// * References inside nested `LATERAL` subqueries are included, even
-    ///   when they refer to relations within this plan.
+    /// A join supplies columns from its left input to its right input.
+    /// For example, in `FROM t CROSS JOIN LATERAL (SELECT t.id) s`, the
+    /// subquery references `t.id`, but the join has no outer references.
+    ///
+    /// References inside subqueries embedded in [`Expr`]s are excluded,
+    /// so this method is not an exact test for correlation.
     ///
     /// [Issue #28879](https://github.com/apache/datafusion/issues/28879)
     /// tracks changes to how DataFusion records outer references.
     pub fn all_out_ref_exprs(self: &LogicalPlan) -> Vec<Expr> {
         let mut exprs = vec![];
-        self.apply_expressions(|e| {
-            for e in find_out_reference_exprs(e) {
-                if !exprs.contains(&e) {
-                    exprs.push(e)
-                }
+        let mut add = |expr| {
+            if !exprs.contains(&expr) {
+                exprs.push(expr);
             }
+        };
+        self.apply_expressions(|e| {
+            find_out_reference_exprs(e).into_iter().for_each(&mut add);
             Ok(TreeNodeRecursion::Continue)
         })
         // closure always returns OK
         .unwrap();
-        self.inputs()
-            .into_iter()
-            .flat_map(|child| child.all_out_ref_exprs())
-            .for_each(|e| {
-                if !exprs.contains(&e) {
-                    exprs.push(e)
+        match self {
+            LogicalPlan::Join(Join { left, right, .. })
+            | LogicalPlan::AsOfJoin(AsOfJoin { left, right, .. }) => {
+                left.all_out_ref_exprs().into_iter().for_each(&mut add);
+                for expr in right.all_out_ref_exprs() {
+                    if let Expr::OuterReferenceColumn(_, column) = &expr
+                        && left.schema().has_column(column)
+                    {
+                        continue;
+                    }
+                    add(expr);
                 }
-            });
+            }
+            _ => self
+                .inputs()
+                .into_iter()
+                .flat_map(Self::all_out_ref_exprs)
+                .for_each(add),
+        }
         exprs
     }
 
