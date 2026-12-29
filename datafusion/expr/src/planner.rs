@@ -87,8 +87,16 @@ pub trait ContextProvider {
 
     /// Return [`TypePlanner`] extensions for planning data types
     #[cfg(feature = "sql")]
+    #[deprecated(since = "57.0.0", note = "Use get_type_planners()")]
     fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
         None
+    }
+
+    /// Return [`TypePlanner`] extensions for planning data types, in the
+    /// order they are asked
+    #[cfg(feature = "sql")]
+    fn get_type_planners(&self) -> &[Arc<dyn TypePlanner>] {
+        &[]
     }
 
     /// Return the scalar function with a given name, if any
@@ -478,6 +486,13 @@ pub trait RelationPlannerContext {
 
 /// Customize planning SQL types to DataFusion (Arrow) types.
 #[cfg(feature = "sql")]
+///
+/// A session can hold several type planners. The SQL planner asks them in
+/// reverse registration order and uses the first `Some`. A planner should
+/// return `Ok(None)` for any type it does not handle, so that other planners
+/// and the built-in mapping still apply, and return `Err` only for a type it
+/// handles but that is malformed.
+///
 /// For more background, please also see the [Extending SQL in DataFusion: from ->> to TABLESAMPLE blog]
 ///
 /// [Extending SQL in DataFusion: from ->> to TABLESAMPLE blog]: https://datafusion.apache.org/blog/2026/01/12/extending-sql
