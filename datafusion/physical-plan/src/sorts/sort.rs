@@ -9,7 +9,6 @@
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
@@ -31,6 +30,7 @@ use crate::metrics::{
 };
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::sorts::IncrementalSortIterator;
+use crate::sorts::multi_level_merge::{ActivePartitionGuard, ActivePartitions};
 use crate::sorts::streaming_merge::{
     SortedSpillFile, StreamingMergeBuilder, merges_in_row_format,
 };
@@ -313,35 +313,13 @@ struct ExternalSorter {
     sort_spill_reservation_bytes: usize,
     /// Active partitions of the owning `SortExec`, this one included, that
     /// have not finished streaming or been dropped.
-    active_partitions: Arc<AtomicUsize>,
-    /// Decrements `active_partitions` when this partition finishes or drops.
-    /// Transferred into the output stream returned by `Self::sort`.
+    active_partitions: Arc<ActivePartitions>,
+    /// Tracks this partition in `active_partitions` until it finishes, errors,
+    /// or drops. Transferred into the output stream returned by `Self::sort`.
     active_partition: Option<ActivePartitionGuard>,
     /// Shared by the owning SortExec's partitions. Initialized on the runtime
     /// that polls the sort, which may differ from the one calling `execute`.
     sort_concurrency: Arc<OnceLock<SortConcurrency>>,
-}
-
-struct ActivePartitionGuard {
-    active_partitions: Arc<AtomicUsize>,
-}
-
-impl ActivePartitionGuard {
-    fn new(active_partitions: Arc<AtomicUsize>) -> Self {
-        Self { active_partitions }
-    }
-}
-
-impl Drop for ActivePartitionGuard {
-    fn drop(&mut self) {
-        // Executing partitions again without `reset_state` finds the count
-        // already at zero and keeps it there.
-        self.active_partitions
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                Some(active.saturating_sub(1))
-            })
-            .ok();
-    }
 }
 
 impl ExternalSorter {
@@ -386,7 +364,7 @@ impl ExternalSorter {
             .any(|field| sorted_copy_keeps_buffers(field.data_type())))
         .then(RecordBatchMemoryCounter::new);
 
-        let active_partitions = Arc::new(AtomicUsize::new(1));
+        let active_partitions = Arc::new(ActivePartitions::new(1));
         Ok(Self {
             schema,
             in_mem_batches: vec![],
@@ -411,9 +389,9 @@ impl ExternalSorter {
         })
     }
 
-    /// Share the count of active partitions with the other partitions of this
+    /// Share the active-partition tracker with the other partitions of this
     /// sort. It must include this partition.
-    fn with_active_partitions(mut self, active: Arc<AtomicUsize>) -> Self {
+    fn with_active_partitions(mut self, active: Arc<ActivePartitions>) -> Self {
         self.active_partition = Some(ActivePartitionGuard::new(Arc::clone(&active)));
         self.active_partitions = active;
         self
@@ -464,7 +442,7 @@ impl ExternalSorter {
             // compete for pool memory. `take()` moves the bytes atomically
             // without releasing them back to the pool, so other partitions
             // cannot race to consume the freed memory.
-            let stream = StreamingMergeBuilder::new()
+            StreamingMergeBuilder::new()
                 .with_sorted_spill_files(std::mem::take(&mut self.finished_spill_files))
                 .with_spill_manager(self.spill_manager.clone())
                 .with_schema(Arc::clone(&self.schema))
@@ -476,23 +454,21 @@ impl ExternalSorter {
                 .with_merge_pool(Arc::clone(&self.merge_pool))
                 // Other active partitions of this sort share the pool with
                 // this merge, and may hold nothing yet or still be waiting to
-                // start their own merge. Keep per-partition buffer caps and
-                // fan-in headroom while sibling partitions remain active, and
-                // fan-in headroom alone while an unrelated consumer holds
-                // memory in the pool. A sole remaining partition with the pool
-                // to itself seats every run that fits.
+                // start their own merge. Keep per-partition buffer caps (plus
+                // unused share from siblings already emitting) and fan-in
+                // headroom while sibling partitions remain active, and fan-in
+                // headroom alone while an unrelated consumer holds memory in
+                // the pool. A sole remaining partition with the pool to itself
+                // seats every run that fits: the operator consuming its output
+                // reserves nothing before its first batch, and headroom for it
+                // would cost an extra merge pass whether or not it ever needs
+                // the memory.
                 .with_fan_in_headroom(
                     Arc::clone(&self.runtime.memory_pool),
                     Arc::clone(&self.active_partitions),
+                    self.active_partition.take(),
                 )
-                .build()?;
-            let guard = self.active_partition.take();
-            Ok(Box::pin(RecordBatchStreamAdapter::new(
-                Arc::clone(&self.schema),
-                stream.inspect(move |_| {
-                    let _ = &guard;
-                }),
-            )))
+                .build()
         } else {
             // Final output needs no reserve for future spills. Return unused
             // workspace so another sorter can start while this stream is alive.
@@ -502,8 +478,12 @@ impl ExternalSorter {
             // What it releases covers what it reserves next, and the rest goes
             // back to the execution pool as each batch leaves the sorter.
             let hold = self.merge_pool.hold_releases();
+            let held = self.reservation.size();
             let stream = self.in_mem_sort_stream(true, true).await?;
-            let guard = self.active_partition.take();
+            let mut guard = self.active_partition.take();
+            if let Some(guard) = guard.as_mut() {
+                guard.mark_emitting(held);
+            }
             Ok(Box::pin(RecordBatchStreamAdapter::new(
                 Arc::clone(&self.schema),
                 stream.inspect(move |_| {
@@ -1466,7 +1446,7 @@ pub struct SortExec {
     /// Active partitions (not yet finished or dropped), shared with their
     /// sorters. Set on the first `execute`, once the input can no longer
     /// change. `reset_state` returns a new plan with a fresh count.
-    active_partitions: Arc<OnceLock<Arc<AtomicUsize>>>,
+    active_partitions: Arc<OnceLock<Arc<ActivePartitions>>>,
 }
 
 impl SortExec {
@@ -1896,8 +1876,8 @@ impl ExecutionPlan for SortExec {
             .downcast_ref::<SortExec>()
             .expect("rebuilt SortExec with new children")
             .clone();
-        // Our dynamic filter, execution metrics, sort concurrency and count of
-        // partitions reading input are the state we need to reset.
+        // Our dynamic filter, execution metrics, sort concurrency and active
+        // partitions are the state we need to reset.
         // The dynamic filter is reset in place rather than replaced, since
         // scans keep the filter they were given during pushdown. See
         // "Concurrent execution and plan reuse" in the `ExecutionPlan` docs.
@@ -1991,8 +1971,9 @@ impl ExecutionPlan for SortExec {
                     context.runtime_env(),
                 )?
                 .with_active_partitions(Arc::clone(
-                    self.active_partitions
-                        .get_or_init(|| Arc::new(AtomicUsize::new(total_partitions))),
+                    self.active_partitions.get_or_init(|| {
+                        Arc::new(ActivePartitions::new(total_partitions))
+                    }),
                 ));
                 sorter.sort_concurrency = Arc::clone(&self.sort_concurrency);
                 Ok(Box::pin(RecordBatchStreamAdapter::new(

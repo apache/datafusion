@@ -6,7 +6,9 @@
 //! This is an order-preserving merge.
 
 use crate::metrics::BaselineMetrics;
-use crate::sorts::multi_level_merge::{FanInHeadroom, MultiLevelMergeBuilder};
+use crate::sorts::multi_level_merge::{
+    ActivePartitionGuard, ActivePartitions, FanInHeadroom, MultiLevelMergeBuilder,
+};
 use crate::sorts::{
     merge::SortPreservingMergeStream,
     stream::{FieldCursorStream, RowCursorStream},
@@ -22,7 +24,6 @@ use datafusion_execution::memory_pool::{
 };
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 macro_rules! primitive_merge_helper {
     ($t:ty, $($v:ident),+) => {
@@ -90,6 +91,7 @@ pub struct StreamingMergeBuilder<'a> {
     /// Leave memory for others sharing the execution pool when seating more
     /// than the minimum two runs.
     fan_in_headroom: Option<FanInHeadroom>,
+    active_partition: Option<ActivePartitionGuard>,
     min_spill_batch_rows: Option<usize>,
     enable_round_robin_tie_breaker: bool,
 }
@@ -174,22 +176,26 @@ impl<'a> StreamingMergeBuilder<'a> {
     /// only if the pool can admit their buffers plus as much again as they
     /// exceed the retained workspace. While sibling partitions remain active,
     /// also limit extra read buffers and runs beyond the minimum to this
-    /// partition's share of a finite pool or its retained workspace, whichever
-    /// is larger. Release the headroom before merging.
+    /// partition's share of a finite pool (plus any unused part of the shares
+    /// belonging to siblings already emitting) or its retained workspace,
+    /// whichever is larger. Release the headroom before merging.
     ///
     /// `pool` is the execution pool: the parent of the merge pool when one is
-    /// set, not the merge pool itself. `active_partitions` counts partitions
-    /// of the owning sort that have not finished or been dropped, including
-    /// this one.
+    /// set, not the merge pool itself. `active_partitions` tracks active and
+    /// emitting partitions of the owning sort, including this one.
+    /// `active_partition` removes this partition once its final stream
+    /// finishes, errors, or drops.
     pub(crate) fn with_fan_in_headroom(
         mut self,
         pool: Arc<dyn MemoryPool>,
-        active_partitions: Arc<AtomicUsize>,
+        active_partitions: Arc<ActivePartitions>,
+        active_partition: Option<ActivePartitionGuard>,
     ) -> Self {
         self.fan_in_headroom = Some(FanInHeadroom {
             pool,
             active_partitions,
         });
+        self.active_partition = active_partition;
         self
     }
 
@@ -242,6 +248,7 @@ impl<'a> StreamingMergeBuilder<'a> {
             merge_pool,
             reserve_replay_headroom,
             fan_in_headroom,
+            active_partition,
             min_spill_batch_rows,
             fetch,
             expressions,
@@ -286,6 +293,7 @@ impl<'a> StreamingMergeBuilder<'a> {
             .with_merge_pool(merge_pool)
             .with_replay_headroom(reserve_replay_headroom)
             .with_fan_in_headroom(fan_in_headroom)
+            .with_active_partition(active_partition)
             .with_intermediate_merge_sizing(min_spill_batch_rows)
             .with_max_batch_bytes(max_batch_bytes)
             .create_spillable_merge_stream());
