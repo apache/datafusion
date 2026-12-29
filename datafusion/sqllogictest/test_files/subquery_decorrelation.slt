@@ -1186,6 +1186,8 @@ CREATE TABLE t1(c INT) AS VALUES (4);
 statement ok
 CREATE TABLE t2(b INT, c INT) AS VALUES (2, 1), (2, 2);
 
+# Expected (DuckDB and PostgreSQL)
+# 4 2
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT t1.c, s.x
 FROM t1 CROSS JOIN LATERAL (
@@ -1193,6 +1195,8 @@ FROM t1 CROSS JOIN LATERAL (
     FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
 ) s;
 
+# Expected (DuckDB and PostgreSQL)
+# 2 4
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT s.x, t1.c
 FROM t1 CROSS JOIN LATERAL (
@@ -1200,6 +1204,8 @@ FROM t1 CROSS JOIN LATERAL (
     FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
 ) s;
 
+# Expected (DuckDB and PostgreSQL)
+# 4 2
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT t1.c, s.x
 FROM t1 LEFT JOIN LATERAL (
@@ -1207,6 +1213,8 @@ FROM t1 LEFT JOIN LATERAL (
     FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
 ) s ON TRUE;
 
+# Expected (DuckDB and PostgreSQL)
+# 2 4
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT s.x, t1.c
 FROM t1 LEFT JOIN LATERAL (
@@ -1214,6 +1222,8 @@ FROM t1 LEFT JOIN LATERAL (
     FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
 ) s ON TRUE;
 
+# Expected (DuckDB and PostgreSQL)
+# 4 2
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT t1.c, s.x
 FROM t1 CROSS JOIN LATERAL (
@@ -1222,6 +1232,8 @@ FROM t1 CROSS JOIN LATERAL (
     GROUP BY t2.b
 ) s;
 
+# Expected (DuckDB and PostgreSQL)
+# 2 4
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT s.x, t1.c
 FROM t1 CROSS JOIN LATERAL (
@@ -1230,6 +1242,8 @@ FROM t1 CROSS JOIN LATERAL (
     GROUP BY t2.b
 ) s;
 
+# Expected (DuckDB and PostgreSQL)
+# 4 2
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT t1.c, s.x
 FROM t1 LEFT JOIN LATERAL (
@@ -1238,6 +1252,8 @@ FROM t1 LEFT JOIN LATERAL (
     GROUP BY t2.b
 ) s ON TRUE;
 
+# Expected (DuckDB and PostgreSQL)
+# 2 4
 query error Schema contains qualified field name t2\.c and unqualified field name c
 SELECT s.x, t1.c
 FROM t1 LEFT JOIN LATERAL (
