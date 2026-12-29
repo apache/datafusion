@@ -3157,9 +3157,9 @@ logical_plan
 02)--Filter: swap_leaf.column1 > Int64(1)
 03)----TableScan: swap_leaf projection=[column1, column2, column3], partial_filters=[swap_leaf.column1 > Int64(1)]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_filter_leaf_0@3 + column2@1 + column3@2 as file_row_index() + swap_leaf.column2 + swap_leaf.column3, column1@0 as column1]
+01)ProjectionExec: expr=[__datafusion_leaf_0@3 + column2@1 + column3@2 as file_row_index() + swap_leaf.column2 + swap_leaf.column3, column1@0 as column1]
 02)--FilterExec: column1@0 > 1
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_leaf.parquet]]}, projection=[column1, column2, column3, CAST(__datafusion_file_row_index@3 AS Int64;N) as __datafusion_filter_leaf_0], file_type=parquet, predicate=column1@0 > 1, pruning_predicate=column1_null_count@1 != row_count@2 AND column1_max@0 > 1, required_guarantees=[]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_leaf.parquet]]}, projection=[column1, column2, column3, CAST(__datafusion_file_row_index@3 AS Int64;N) as __datafusion_leaf_0], file_type=parquet, predicate=column1@0 > 1, pruning_predicate=column1_null_count@1 != row_count@2 AND column1_max@0 > 1, required_guarantees=[]
 
 query III
 SELECT file_row_index() + column2 + column3, column1, file_row_index() FROM swap_leaf WHERE column1 > 1;
@@ -3195,11 +3195,10 @@ logical_plan
 02)--Filter: swap_leaf.column1 > Int64(1)
 03)----TableScan: swap_leaf projection=[column1, column2, column3], partial_filters=[swap_leaf.column1 > Int64(1)]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_filter_leaf_0@3 + column2@1 + column3@2 as file_row_index() + swap_leaf.column2 + swap_leaf.column3, column1@0 as column1]
+01)ProjectionExec: expr=[__datafusion_leaf_0@3 + column2@1 + column3@2 as file_row_index() + swap_leaf.column2 + swap_leaf.column3, column1@0 as column1]
 02)--FilterExec: column1@0 > 1
-03)----ProjectionExec: expr=[column1@0 as column1, column2@1 as column2, column3@2 as column3, __datafusion_leaf_0@3 as __datafusion_filter_leaf_0]
-04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_leaf.parquet]]}, projection=[column1, column2, column3, CAST(__datafusion_file_row_index@3 AS Int64;N) as __datafusion_leaf_0], file_type=parquet, predicate=column1@0 > 1, pruning_predicate=column1_null_count@1 != row_count@2 AND column1_max@0 > 1, required_guarantees=[]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_leaf.parquet]]}, projection=[column1, column2, column3, CAST(__datafusion_file_row_index@3 AS Int64;N) as __datafusion_leaf_0], file_type=parquet, predicate=column1@0 > 1, pruning_predicate=column1_null_count@1 != row_count@2 AND column1_max@0 > 1, required_guarantees=[]
 
 query III
 SELECT file_row_index() + column2 + column3, column1, file_row_index() FROM swap_leaf WHERE column1 > 1 ORDER BY column1;

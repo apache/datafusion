@@ -24,10 +24,11 @@ use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
+use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion_physical_plan::projection::{
-    ProjectionExec, remove_unnecessary_projections,
+    ProjectionExec, all_columns, remove_unnecessary_projections, try_embed_projection,
 };
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::{
@@ -70,8 +71,8 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
             .map(|t| t.data)?;
 
         // Push what can already descend, then split the projections that are
-        // stuck above a `RepartitionExec`. The split needs no cleanup pass of
-        // its own: the outer projection it leaves either keeps every expression
+        // stuck above a `RepartitionExec` or a `FilterExec`. The split needs no
+        // cleanup pass above it: the outer projection either keeps every expression
         // a plain column, and is then no narrower than the widened child, or it
         // narrows and holds a computed one. `RepartitionExec` declines both, it
         // is not removable because it renames, and nothing else moved.
@@ -545,7 +546,11 @@ fn split_projections(
 /// stay in place, moving the leaves into a projection the source absorbs.
 ///
 /// Only applies to a `ProjectionExec` directly above a round robin
-/// `RepartitionExec` (see example below).
+/// `RepartitionExec` (see example below) or a [`FilterExec`].
+///
+/// A computed expression cannot move below a filter, because it could fail on rows
+/// that the filter removes. So above a filter, a projection without leaves is also
+/// split if that lets the input of the filter produce fewer columns.
 ///
 /// `benefits_from_input_partitioning` is true as soon as any expression is
 /// `KeepInPlace`, which both inserts a `RepartitionExec` below the projection
@@ -623,34 +628,68 @@ fn try_split_leaf_projection(
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(None);
     };
-    let Some(repartition) = projection.input().downcast_ref::<RepartitionExec>() else {
+    let input = projection.input();
+    let (child, exprs) = if let Some(filter) = input.downcast_ref::<FilterExec>() {
+        // The filter itself absorbs a projection that computes nothing.
+        if all_columns(projection.expr()) {
+            return Ok(None);
+        }
+        (filter.input(), exprs_over_filter_input(projection, filter)?)
+    } else if let Some(repartition) = input.downcast_ref::<RepartitionExec>()
+        // Hash and Range partitioning reference columns by index, which would have
+        // to be remapped against the rewritten child schema. Round robin carries no
+        // column references, and is what `EnsureRequirements` inserts here.
+        && matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+    {
+        (repartition.input(), projection.expr().to_vec())
+    } else {
         return Ok(None);
     };
-    // Hash and Range partitioning reference columns by index, which would have
-    // to be remapped against the rewritten child schema. Round robin carries no
-    // column references, and is what `EnsureRequirements` inserts here.
-    if !matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_)) {
+
+    let leaves = collect_leaf_exprs(&exprs)?;
+    if leaves.is_empty() && !input.is::<FilterExec>() {
         return Ok(None);
     }
 
-    let leaves = collect_leaf_exprs(projection.expr())?;
-    if leaves.is_empty() {
+    let output =
+        choose_passthrough(plan, projection, &exprs, child, &leaves, order_matters)?;
+    if leaves.is_empty() && output.is_empty() {
         return Ok(None);
     }
-
-    let child = repartition.input();
-    let passthrough_indices =
-        choose_passthrough(plan, projection, child, &leaves, order_matters)?;
-    let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
-
-    // Only commit the split if the child really absorbs the leaf projection.
+    let passthrough = with_predicate_columns(input, &output);
+    let lower = lower_projection(child, &leaves, &passthrough)?;
+    let narrows = passthrough.len() < child.schema().fields().len();
+    let new_child = if leaves.is_empty() && !narrows {
+        None
+    } else if let Some(new_child) = child.try_swapping_with_projection(&lower)? {
+        Some(new_child)
+    } else if leaves.is_empty() {
+        None
+    } else {
+        try_split_leaf_projection(&(Arc::new(lower) as _), order_matters)?
+    };
+    // Only commit the split if the child really absorbs the lower projection.
     // Otherwise this would just add a projection that helps nobody.
-    let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
+    let split = if let Some(new_child) = new_child {
+        let new_child = new_child
+            .transform_down(remove_unnecessary_projections)
+            .data()?;
+        rebuild_split(
+            projection,
+            &exprs,
+            &leaves,
+            &output,
+            &passthrough,
+            child,
+            new_child,
+        )?
+    } else if let Some(filter) = input.downcast_ref::<FilterExec>()
+        && let Some(embedded) = try_embed_projection(projection, filter)?
+    {
+        embedded
+    } else {
         return Ok(None);
     };
-
-    let split =
-        rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
     // The columns were chosen before the lower projection moved, and the operator
     // that absorbs it recomputes its own properties.
     Ok((keeps_equivalences(plan, &split)?
@@ -666,6 +705,7 @@ fn try_split_leaf_projection(
 fn choose_passthrough(
     plan: &Arc<dyn ExecutionPlan>,
     projection: &ProjectionExec,
+    exprs: &[ProjectionExpr],
     child: &Arc<dyn ExecutionPlan>,
     leaves: &[Arc<dyn PhysicalExpr>],
     order_matters: bool,
@@ -674,14 +714,23 @@ fn choose_passthrough(
     // column used *only* inside an extracted leaf must be dropped, otherwise the
     // source keeps reading it: for `s['a'] + 1` that would read the whole struct
     // alongside the extracted field, which is worse than not splitting at all.
-    let mut indices = collect_outer_columns(projection.expr(), leaves)?;
+    let mut indices = collect_outer_columns(exprs, leaves)?;
     let properties = plan.equivalence_properties();
     let has_ordering = order_matters && !properties.oeq_class().is_empty();
     if !has_ordering && properties.eq_group().is_empty() {
         return Ok(indices);
     }
-    let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
-    let split = rebuild_split(projection, leaves, &indices, child, lower_projection)?;
+    let passthrough = with_predicate_columns(projection.input(), &indices);
+    let lower_projection = Arc::new(lower_projection(child, leaves, &passthrough)?);
+    let split = rebuild_split(
+        projection,
+        exprs,
+        leaves,
+        &indices,
+        &passthrough,
+        child,
+        lower_projection,
+    )?;
 
     // A property of the output can depend on a column that no expression reads.
     // With `CAST(c) = a + b`, input sorted by `c` sorts `a + b`, but the order cannot
@@ -739,25 +788,101 @@ fn lower_projection(
     ProjectionExec::try_new(lower_exprs, Arc::clone(child))
 }
 
-/// Returns `projection` over its repartition of `new_child`, which outputs what
+/// Returns the expressions of `projection` in terms of the input of `filter`, which
+/// can have a projection of its own.
+fn exprs_over_filter_input(
+    projection: &ProjectionExec,
+    filter: &FilterExec,
+) -> Result<Vec<ProjectionExpr>> {
+    let Some(indices) = filter.projection() else {
+        return Ok(projection.expr().to_vec());
+    };
+    let input_len = filter.input().schema().fields().len();
+    projection
+        .expr()
+        .iter()
+        .map(|e| {
+            let expr =
+                remap_filter_expr(Arc::clone(&e.expr), indices.len(), input_len, |c| {
+                    Ok(Column::new(c.name(), indices[c.index()]))
+                })?;
+            Ok(ProjectionExpr::new(expr, &e.alias))
+        })
+        .collect()
+}
+
+/// Returns the sorted union of `indices` and the columns that the predicate reads if
+/// `input` is a filter.
+fn with_predicate_columns(
+    input: &Arc<dyn ExecutionPlan>,
+    indices: &[usize],
+) -> Vec<usize> {
+    let mut indices = indices.to_vec();
+    if let Some(filter) = input.downcast_ref::<FilterExec>() {
+        indices.extend(
+            collect_columns(filter.predicate())
+                .iter()
+                .map(|c| c.index()),
+        );
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    indices
+}
+
+/// Returns `filter` over `new_child`, which outputs the columns of the old input at
+/// `passthrough` and then the leaves. The filter outputs those at `output` and the leaves.
+fn rebuild_filter(
+    filter: &FilterExec,
+    output: &[usize],
+    passthrough: &[usize],
+    new_child: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let old_len = filter.input().schema().fields().len();
+    let new_len = new_child.schema().fields().len();
+    let position = |index: usize| {
+        passthrough.binary_search(&index).map_err(|_| {
+            internal_datafusion_err!("projection split dropped column {index}")
+        })
+    };
+    let predicate =
+        remap_filter_expr(Arc::clone(filter.predicate()), old_len, new_len, |c| {
+            Ok(Column::new(c.name(), position(c.index())?))
+        })?;
+    let mut projection = output
+        .iter()
+        .map(|&index| position(index))
+        .collect::<Result<Vec<_>>>()?;
+    projection.extend(passthrough.len()..new_len);
+    FilterExecBuilder::from(filter)
+        .with_input(new_child)
+        .with_predicate(predicate)
+        .apply_projection(None)?
+        .apply_projection((projection.len() < new_len).then_some(projection))?
+        .build()
+        .map(|filter| Arc::new(filter) as _)
+}
+
+/// Returns `projection` over its input rebuilt on `new_child`, which outputs what
 /// [`lower_projection`] of `child` does.
 fn rebuild_split(
     projection: &ProjectionExec,
+    exprs: &[ProjectionExpr],
     leaves: &[Arc<dyn PhysicalExpr>],
-    passthrough_indices: &[usize],
+    output: &[usize],
+    passthrough: &[usize],
     child: &Arc<dyn ExecutionPlan>,
     new_child: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let child_schema = child.schema();
-    let new_exprs = projection
-        .expr()
+    let new_exprs = exprs
         .iter()
         .map(|proj_expr| {
             Ok(ProjectionExpr {
                 expr: rewrite_outer_expr(
                     Arc::clone(&proj_expr.expr),
                     leaves,
-                    passthrough_indices,
+                    output,
                     child_schema.fields().len(),
                 )?,
                 alias: proj_expr.alias.clone(),
@@ -765,17 +890,22 @@ fn rebuild_split(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // The child gained the leaf columns, so the repartition's properties have to
-    // be recomputed rather than carried over.
-    let new_repartition = Arc::clone(projection.input()).replace_children(
-        vec![new_child],
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?;
+    // The child gained the leaf columns, so the properties of the input have to be
+    // recomputed rather than carried over.
+    let input = projection.input();
+    let new_input = if let Some(filter) = input.downcast_ref::<FilterExec>() {
+        rebuild_filter(filter, output, passthrough, new_child)?
+    } else {
+        Arc::clone(input).replace_children(
+            vec![new_child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?
+    };
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.
     Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
         new_exprs,
-        new_repartition,
+        new_input,
         projection.schema().as_ref(),
     )?))
 }
@@ -945,7 +1075,6 @@ mod test {
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
     use datafusion_physical_plan::displayable;
     use datafusion_physical_plan::empty::EmptyExec;
-    use datafusion_physical_plan::filter::FilterExec;
     use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
     use datafusion_physical_plan::sorts::sort::SortExec;
     use insta::assert_snapshot;
