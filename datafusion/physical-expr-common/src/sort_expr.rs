@@ -549,10 +549,10 @@ impl LexOrdering {
     /// let a = PhysicalSortExpr::new_default(a);
     /// let b = PhysicalSortExpr::new_default(b);
     /// let file1 = LexOrdering::from([a.clone(), b]);
-    /// let file2 = LexOrdering::from([a]);
+    /// let file2 = LexOrdering::from([a.clone()]);
     ///
     /// let common = LexOrdering::common_prefix([Some(&file1), Some(&file2)]);
-    /// assert_eq!(common, Some(file2));
+    /// assert_eq!(common, Some(LexOrdering::from([a])));
     ///
     /// // The order of the rows in one file is not known.
     /// assert_eq!(LexOrdering::common_prefix([Some(&file1), None]), None);
