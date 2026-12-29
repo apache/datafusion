@@ -487,8 +487,17 @@ impl LogicalPlan {
         exprs
     }
 
-    /// Returns all the out reference(correlated) expressions (recursively) in the current
-    /// logical plan nodes and all its descendant nodes.
+    /// Returns the distinct outer column references ([`Expr::OuterReferenceColumn`])
+    /// in this plan and its descendants by recursively following
+    /// [`LogicalPlan::inputs`].
+    ///
+    /// This method is NOT an exact test for correlation:
+    /// * References inside subqueries embedded in [`Expr`]s are excluded.
+    /// * References inside nested `LATERAL` subqueries are included, even
+    ///   when they refer to relations within this plan.
+    ///
+    /// [Issue #28879](https://github.com/apache/datafusion/issues/28879)
+    /// tracks changes to how DataFusion records outer references.
     pub fn all_out_ref_exprs(self: &LogicalPlan) -> Vec<Expr> {
         let mut exprs = vec![];
         self.apply_expressions(|e| {
@@ -5110,14 +5119,10 @@ impl PartialOrd for Join {
 pub struct Subquery {
     /// The subquery
     pub subquery: Arc<LogicalPlan>,
-    /// References to columns in outer query blocks used in this subquery.
+    /// Outer column references, collected by
+    /// [`LogicalPlan::all_out_ref_exprs`].
     ///
-    /// This is a list of [`Expr::OuterReferenceColumn`] expressions that
-    /// appear directly in the current query block (recursive
-    /// [`LogicalPlan::inputs`]) .
-    ///
-    /// Note it DOES NOT include references within subqueries embedded in
-    /// [`Expr`]s.
+    /// See that method for more details.
     pub outer_ref_columns: Vec<Expr>,
     /// Span information for subquery projection columns
     pub spans: Spans,
