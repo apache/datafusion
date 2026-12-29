@@ -3,14 +3,12 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use datafusion_physical_expr::projection::{
-    ProjectionExprs, ProjectionRef, combine_projections,
-};
+use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
 use itertools::Itertools;
 
 use super::{
@@ -45,16 +43,19 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
     plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
-use datafusion_expr::Operator;
+use datafusion_expr::{ExpressionPlacement, Operator};
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, lit,
+    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LambdaVariable, LikeExpr,
+    Literal, lit,
 };
 use datafusion_physical_expr::intervals::utils::check_statistics_support;
 use datafusion_physical_expr::utils::collect_columns;
@@ -235,7 +236,196 @@ impl From<&FilterExec> for FilterExecBuilder {
     }
 }
 
+/// Returns true if only a scan can evaluate `expr`, such as `file_row_index()`.
+fn is_scan_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.children().is_empty()
+        && expr.placement() == ExpressionPlacement::MoveTowardsLeafNodes
+}
+
+/// Returns true if every ordering, constant and equality of the output of `old_plan`
+/// also holds for `new_plan`.
+///
+/// They can depend on a column that `old_plan` does not output. If `CAST(c) = a + b`,
+/// input sorted by `c` sorts `a + b`, but the order cannot be expressed without `c`.
+fn keeps_properties(
+    old_plan: &dyn ExecutionPlan,
+    new_plan: &dyn ExecutionPlan,
+) -> Result<bool> {
+    let old = old_plan.properties().equivalence_properties();
+    let new = new_plan.properties().equivalence_properties();
+    for ordering in old.oeq_class().iter() {
+        if !new.ordering_satisfy(ordering.iter().cloned())? {
+            return Ok(false);
+        }
+    }
+    let (old, new) = (old.eq_group(), new.eq_group());
+    Ok(old.iter().all(|class| {
+        let mut exprs = class.iter();
+        let Some(first) = exprs.next() else {
+            return true;
+        };
+        let constant = old.is_expr_constant(first);
+        (constant.is_none() || new.is_expr_constant(first) == constant)
+            && exprs.all(|expr| new.exprs_equal(first, expr))
+    }))
+}
+
 impl FilterExec {
+    /// Returns the input index of the output column at `index`.
+    fn input_index(&self, index: usize) -> usize {
+        self.projection.as_ref().map_or(index, |p| p[index])
+    }
+
+    /// Splits a computed `projection` around the filter: the columns and the
+    /// expressions that only a scan can evaluate move below, and the computation stays
+    /// above.
+    ///
+    /// ```text
+    /// ProjectionExec: expr=[file_row_index() + b@1 as x]
+    ///   FilterExec: a@0 > 0
+    ///     DataSourceExec: projection=[a, b, c]
+    /// ```
+    ///
+    /// becomes
+    ///
+    /// ```text
+    /// ProjectionExec: expr=[__datafusion_filter_leaf_0@1 + b@0 as x]
+    ///   FilterExec: a@0 > 0, projection=[b@1, __datafusion_filter_leaf_0@2]
+    ///     DataSourceExec: projection=[a, b, file_row_index() as __datafusion_filter_leaf_0]
+    /// ```
+    ///
+    /// Returns `None` if the input would not get narrower and there is nothing that the
+    /// scan has to evaluate.
+    fn try_split_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let mut leaves: Vec<Arc<dyn PhysicalExpr>> = vec![];
+        let mut columns = BTreeSet::new();
+        for proj_expr in projection.expr() {
+            proj_expr.expr.apply(|node| {
+                if let Some(column) = node.downcast_ref::<Column>() {
+                    columns.insert(self.input_index(column.index()));
+                } else if is_scan_expr(node) && !leaves.contains(node) {
+                    leaves.push(Arc::clone(node));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if leaves.is_empty() && columns.is_empty() {
+            return Ok(None);
+        }
+        let split = self.split_projection_at(projection, &columns, &leaves)?;
+        match split {
+            Some(split) if !keeps_properties(projection, split.as_ref())? => {
+                if leaves.is_empty() {
+                    return Ok(None);
+                }
+                let columns = (0..self.input.schema().fields().len()).collect();
+                self.split_projection_at(projection, &columns, &leaves)
+            }
+            split => Ok(split),
+        }
+    }
+
+    /// Splits `projection` so that the filter outputs the input `columns`, then `leaves`.
+    fn split_projection_at(
+        &self,
+        projection: &ProjectionExec,
+        columns: &BTreeSet<usize>,
+        leaves: &[Arc<dyn PhysicalExpr>],
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let input_schema = self.input.schema();
+        let mut lower_columns = columns.clone();
+        lower_columns.extend(collect_columns(&self.predicate).iter().map(|c| c.index()));
+        if leaves.is_empty() && lower_columns.len() == input_schema.fields().len() {
+            return Ok(None);
+        }
+
+        let leaf_name = |i: usize| format!("__datafusion_filter_leaf_{i}");
+        let lower =
+            lower_columns
+                .iter()
+                .map(|&index| {
+                    let name = input_schema.field(index).name();
+                    ProjectionExpr::new(Arc::new(Column::new(name, index)), name)
+                })
+                .chain(leaves.iter().enumerate().map(|(i, leaf)| {
+                    ProjectionExpr::new(Arc::clone(leaf), leaf_name(i))
+                }));
+        let lower = ProjectionExec::try_new(lower, Arc::clone(&self.input))?;
+        let input = match self.input.try_swapping_with_projection(&lower)? {
+            Some(input) => input,
+            None if leaves.is_empty() => return Ok(None),
+            // The leaves may still move further down, for example through another filter.
+            None => Arc::new(lower),
+        };
+
+        let lower_columns = lower_columns.into_iter().collect::<Vec<_>>();
+        let output = (columns.len() < lower_columns.len()).then(|| {
+            let positions = lower_columns.iter().positions(|c| columns.contains(c));
+            let leaves = (0..leaves.len()).map(|i| lower_columns.len() + i);
+            positions.chain(leaves).collect::<Vec<_>>()
+        });
+        let columns = columns.iter().copied().collect::<Vec<_>>();
+
+        // Lambda variables are indexed after all columns, so they must stay beyond the
+        // columns that the split adds.
+        let dropped = input_schema
+            .fields()
+            .len()
+            .saturating_sub(self.schema().fields().len());
+        let lambda_offset = leaves.len() + dropped;
+
+        let rewrite = |expr: &Arc<dyn PhysicalExpr>,
+                       columns: &[usize],
+                       input_index: &dyn Fn(usize) -> usize| {
+            Arc::clone(expr)
+                .transform(|node| {
+                    let expr: Arc<dyn PhysicalExpr> = if let Some(column) =
+                        node.downcast_ref::<Column>()
+                    {
+                        let index = input_index(column.index());
+                        let Ok(index) = columns.binary_search(&index) else {
+                            return internal_err!("split dropped column {column}");
+                        };
+                        Arc::new(Column::new(column.name(), index))
+                    } else if let Some(i) = leaves.iter().position(|l| l.eq(&node)) {
+                        Arc::new(Column::new(&leaf_name(i), columns.len() + i))
+                    } else if let Some(variable) = node.downcast_ref::<LambdaVariable>() {
+                        Arc::new(LambdaVariable::new(
+                            variable.index() + lambda_offset,
+                            Arc::clone(variable.field()),
+                        ))
+                    } else {
+                        return Ok(Transformed::no(node));
+                    };
+                    Ok(Transformed::yes(expr))
+                })
+                .data()
+        };
+        let filter = FilterExecBuilder::from(self)
+            .with_input(input)
+            .with_predicate(rewrite(&self.predicate, &lower_columns, &|index| index)?)
+            .apply_projection(None)?
+            .apply_projection(output)?
+            .build()?;
+        let upper = projection
+            .expr()
+            .iter()
+            .map(|e| {
+                let expr = rewrite(&e.expr, &columns, &|index| self.input_index(index))?;
+                Ok(ProjectionExpr::new(expr, &e.alias))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let upper = ProjectionExec::try_new_with_schema_metadata(
+            upper,
+            Arc::new(filter),
+            projection.schema().as_ref(),
+        )?;
+        Ok(Some(Arc::new(upper)))
+    }
+
     /// Create a FilterExec on an input using the builder pattern
     pub fn try_new(
         predicate: Arc<dyn PhysicalExpr>,
@@ -823,25 +1013,34 @@ impl ExecutionPlan for FilterExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        // Only push down a projection that narrows the schema. It must select
-        // columns only: an expression could fail on rows the filter removes.
-        if all_columns(projection.expr())
-            && projection.expr().len() < projection.input().schema().fields().len()
-        {
-            // Rewrite the projection in terms of the filter's input.
-            let exprs = match self.projection() {
-                Some(indices) => {
-                    ProjectionExprs::from_indices(indices, &self.input().schema())
-                        .try_merge(projection.projection_expr())?
+        // An expression could fail on rows the filter removes, so a computed projection
+        // does not move below the filter as a whole.
+        if !all_columns(projection.expr()) {
+            if let Some(plan) = self.try_split_projection(projection)? {
+                return Ok(Some(plan));
+            }
+            return match try_embed_projection(projection, self)? {
+                Some(plan) if keeps_properties(projection, plan.as_ref())? => {
+                    Ok(Some(plan))
                 }
-                None => projection.projection_expr().clone(),
+                _ => Ok(None),
             };
+        }
+        if projection.expr().len() < projection.input().schema().fields().len() {
+            let exprs = projection
+                .expr()
+                .iter()
+                .filter_map(|e| {
+                    let column = e.expr.downcast_ref::<Column>()?;
+                    let index = self.input_index(column.index());
+                    let column = Column::new(column.name(), index);
+                    Some(ProjectionExpr::new(Arc::new(column), &e.alias))
+                })
+                .collect::<Vec<_>>();
             // Each column in the predicate expression must exist after the projection.
-            if let Some(new_predicate) =
-                update_expr(self.predicate(), exprs.as_ref(), false)?
-            {
+            if let Some(new_predicate) = update_expr(self.predicate(), &exprs, false)? {
                 let new_input = ProjectionExec::try_new_with_schema_metadata(
-                    exprs.iter().cloned(),
+                    exprs,
                     Arc::clone(self.input()),
                     projection.schema().as_ref(),
                 )?;

@@ -3133,8 +3133,175 @@ DROP TABLE swap_b;
 statement ok
 DROP TABLE swap_t;
 
+# `file_row_index()` and `input_file_name()` can only be evaluated by the scan, so
+# they move below the filter while the arithmetic stays above. The logical rewrite
+# would extract them earlier, so these queries disable it.
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query I
+COPY (VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300))
+TO 'test_files/scratch/projection_pushdown/swap_leaf.parquet' STORED AS PARQUET;
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE swap_leaf STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/swap_leaf.parquet';
+
+query TT
+EXPLAIN SELECT file_row_index() + column2 + column3, column1 FROM swap_leaf WHERE column1 > 1;
+----
+logical_plan
+01)Projection: file_row_index() + swap_leaf.column2 + swap_leaf.column3, swap_leaf.column1
+02)--Filter: swap_leaf.column1 > Int64(1)
+03)----TableScan: swap_leaf projection=[column1, column2, column3], partial_filters=[swap_leaf.column1 > Int64(1)]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_filter_leaf_0@3 + column2@1 + column3@2 as file_row_index() + swap_leaf.column2 + swap_leaf.column3, column1@0 as column1]
+02)--FilterExec: column1@0 > 1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_leaf.parquet]]}, projection=[column1, column2, column3, CAST(__datafusion_file_row_index@3 AS Int64;N) as __datafusion_filter_leaf_0], file_type=parquet, predicate=column1@0 > 1, pruning_predicate=column1_null_count@1 != row_count@2 AND column1_max@0 > 1, required_guarantees=[]
+
+query III
+SELECT file_row_index() + column2 + column3, column1, file_row_index() FROM swap_leaf WHERE column1 > 1;
+----
+221 2 1
+332 3 2
+
+# The predicate reads a column that the projection does not
+query I
+SELECT file_row_index() + column2 FROM swap_leaf WHERE column1 > 1;
+----
+21
+32
+
+query BI
+SELECT length(input_file_name()) > 0, column1 + 1 FROM swap_leaf WHERE column1 > 1;
+----
+true 3
+true 4
+
 statement ok
 SET datafusion.execution.target_partitions = 4;
+
+# The same with a RepartitionExec between the filter and the scan
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+query TT
+EXPLAIN SELECT file_row_index() + column2 + column3, column1 FROM swap_leaf WHERE column1 > 1;
+----
+logical_plan
+01)Projection: file_row_index() + swap_leaf.column2 + swap_leaf.column3, swap_leaf.column1
+02)--Filter: swap_leaf.column1 > Int64(1)
+03)----TableScan: swap_leaf projection=[column1, column2, column3], partial_filters=[swap_leaf.column1 > Int64(1)]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_filter_leaf_0@3 + column2@1 + column3@2 as file_row_index() + swap_leaf.column2 + swap_leaf.column3, column1@0 as column1]
+02)--FilterExec: column1@0 > 1
+03)----ProjectionExec: expr=[column1@0 as column1, column2@1 as column2, column3@2 as column3, __datafusion_leaf_0@3 as __datafusion_filter_leaf_0]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_leaf.parquet]]}, projection=[column1, column2, column3, CAST(__datafusion_file_row_index@3 AS Int64;N) as __datafusion_leaf_0], file_type=parquet, predicate=column1@0 > 1, pruning_predicate=column1_null_count@1 != row_count@2 AND column1_max@0 > 1, required_guarantees=[]
+
+query III
+SELECT file_row_index() + column2 + column3, column1, file_row_index() FROM swap_leaf WHERE column1 > 1 ORDER BY column1;
+----
+221 2 1
+332 3 2
+
+# The predicate reads a column that the projection does not
+query I
+SELECT file_row_index() + column2 AS x FROM swap_leaf WHERE column1 > 1 ORDER BY x;
+----
+21
+32
+
+query BI
+SELECT length(input_file_name()) > 0, column1 + 1 FROM swap_leaf WHERE column1 > 1 ORDER BY column1;
+----
+true 3
+true 4
+
+statement ok
+SET datafusion.execution.batch_size = 8192;
+
+statement ok
+DROP TABLE swap_leaf;
+
+# The predicate captures a column, and its lambda variable is indexed after the
+# columns of the input that the split widens.
+query I
+COPY (SELECT 1 AS u, [1, 2] AS arr UNION ALL SELECT 7, [9])
+TO 'test_files/scratch/projection_pushdown/swap_lambda.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE swap_lambda STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/swap_lambda.parquet';
+
+statement ok
+SET datafusion.sql_parser.dialect = databricks;
+
+query I?
+SELECT file_row_index() + u AS x, array_transform(arr, v -> v + u) FROM swap_lambda
+WHERE array_any_match(arr, v -> v > u) ORDER BY x;
+----
+1 [2, 3]
+8 [16]
+
+statement ok
+RESET datafusion.sql_parser.dialect;
+
+statement ok
+DROP TABLE swap_lambda;
+
+# The scan absorbs `c = a + b`, so only `c` shows that `k` is sorted. The merge
+# needs that order, so `c` cannot be dropped.
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+query I
+COPY (SELECT CAST(value * 2 AS INT) AS c, value AS a, value AS b, value + 1 AS w
+      FROM range(0, 6) ORDER BY c)
+TO 'test_files/scratch/projection_pushdown/swap_ordered/1.parquet' STORED AS PARQUET;
+----
+6
+
+query I
+COPY (SELECT CAST(value * 2 AS INT) AS c, value AS a, value AS b, value + 1 AS w
+      FROM range(0, 6) ORDER BY c)
+TO 'test_files/scratch/projection_pushdown/swap_ordered/2.parquet' STORED AS PARQUET;
+----
+6
+
+statement ok
+CREATE EXTERNAL TABLE swap_ordered (c INT, a BIGINT, b BIGINT, w BIGINT)
+STORED AS PARQUET LOCATION 'test_files/scratch/projection_pushdown/swap_ordered/'
+WITH ORDER (c ASC);
+
+query II
+SELECT a + b AS k, w FROM swap_ordered
+WHERE c = a + b AND w + random() > 0 ORDER BY k LIMIT 3;
+----
+0 1
+0 1
+2 2
+
+query II
+SELECT a + b AS k, file_row_index() + 1 FROM swap_ordered
+WHERE c = a + b AND w + random() > 0 ORDER BY k LIMIT 3;
+----
+0 1
+0 1
+2 2
+
+statement ok
+DROP TABLE swap_ordered;
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+RESET datafusion.optimizer.enable_leaf_expression_pushdown;
 
 #####################
 # Section 19: One leaf expression with several readers or sources

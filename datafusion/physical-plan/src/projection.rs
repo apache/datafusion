@@ -850,6 +850,10 @@ pub fn try_embed_projection<Exec: EmbeddedProjection + 'static>(
     }
 
     let columns_reduced = projection_index.len() < execution_plan.schema().fields().len();
+    // A computed expression always leaves a residual projection.
+    if !columns_reduced && !all_columns(projection.expr()) {
+        return Ok(None);
+    }
 
     let new_execution_plan =
         Arc::new(execution_plan.with_projection(Some(projection_index.to_vec()))?);
