@@ -237,10 +237,6 @@ pub(crate) struct GlobalFilterOptions {
     /// Use an InList when the merged list of all partitions has at most this many
     /// bytes (`hash_join_inlist_pushdown_max_size`).
     pub(crate) inlist_max_size: usize,
-    /// Scans prune containers with the min/max of an InList only up to this many
-    /// values (`max_in_list_size` of parquet). Longer InLists carry a
-    /// [`KeyRangeBitmap`] for that.
-    pub(crate) inlist_max_prunable_values: usize,
     pub(crate) bloom_filter: BloomFilterOptions,
     /// Pool that the bloom filter memory is charged to. `None` (tests only)
     /// does not track the memory.
@@ -254,7 +250,6 @@ impl GlobalFilterOptions {
             inlist_max_distinct_values: optimizer
                 .hash_join_inlist_pushdown_max_distinct_values,
             inlist_max_size: optimizer.hash_join_inlist_pushdown_max_size,
-            inlist_max_prunable_values: config.execution.parquet.max_in_list_size,
             bloom_filter: BloomFilterOptions {
                 fpp: optimizer.hash_join_bloom_filter_fpp,
                 max_bytes: optimizer.hash_join_bloom_filter_max_bytes,
@@ -990,8 +985,6 @@ impl SharedBuildAccumulator {
     /// keys of all partitions when they fit the limits of one InList together
     /// (`hash_join_inlist_pushdown_max_distinct_values` and
     /// `hash_join_inlist_pushdown_max_size`), and a [`BloomFilterExpr`] otherwise.
-    /// There is no `membership` when the bounds hold exactly the build keys, unless
-    /// the InList is short enough for container pruning.
     /// The filter is true for every build key, whatever the partitioning of the build and probe sides, so it is
     /// correct for hash, range and collect-left joins.
     fn build_global_filter(
@@ -1039,33 +1032,13 @@ impl SharedBuildAccumulator {
             keys_have_null,
             pruning_bitmap: None,
         };
-        // Bounds that hold exactly the build keys make a long InList redundant.
-        // Keep a short InList: scans also prune containers with its values.
-        if num_distinct > options.inlist_max_prunable_values
-            && self.bounds_are_exact(rest.bounds.as_ref(), num_distinct)
-        {
-            self.update_filter(&rest, None)?;
-            return Ok(None);
-        }
         if let Some(values) = in_list_values {
             let in_list = create_in_list_predicate(
                 &self.on_right,
                 &values,
                 self.probe_schema.as_ref(),
             )?;
-            let bitmap = (num_distinct > options.inlist_max_prunable_values)
-                .then(|| self.merge_pruning_bitmaps(&non_empty, rest.bounds.as_ref()))
-                .flatten();
-            let membership = match bitmap {
-                Some(bitmap) => {
-                    let pruning =
-                        BloomFilterExpr::new(self.on_right.clone(), None, Some(bitmap));
-                    Arc::new(BinaryExpr::new(in_list, Operator::And, Arc::new(pruning)))
-                        as Arc<dyn PhysicalExpr>
-                }
-                None => in_list,
-            };
-            self.update_filter(&rest, Some(membership))?;
+            self.update_filter(&rest, Some(in_list))?;
             return Ok(None);
         }
         if self.bounds_are_exact(rest.bounds.as_ref(), num_distinct) {
@@ -1836,64 +1809,6 @@ mod tests {
             acc.build_filter_for_test(partitions()).unwrap();
             let expr = current_expr(&acc).to_string();
             assert!(expr.contains(membership), "{max_size}: {expr}");
-        }
-    }
-
-    /// Scans prune containers with an InList only up to a number of values. A
-    /// longer InList carries a bitmap of the key ranges instead.
-    #[test]
-    fn long_inlist_carries_pruning_bitmap() {
-        // 21 keys in all, with a gap between the partitions
-        let partitions = || {
-            FinalizeInput::Partitioned(vec![
-                in_list_partition((0..10).map(|k| k * 2).collect()),
-                in_list_partition((0..11).map(|k| 10_000 + k * 2).collect()),
-            ])
-        };
-        for (max_prunable, has_bitmap) in [(20, true), (21, false)] {
-            let mut acc = make_partitioned_expr_accumulator_for_test(2);
-            acc.global_filter_options.inlist_max_prunable_values = max_prunable;
-            acc.build_filter_for_test(partitions()).unwrap();
-            let expr = current_expr(&acc);
-            let membership = Arc::clone(binary_expr(&expr).right());
-            if has_bitmap {
-                let and = binary_expr(&membership);
-                assert_eq!(in_list_expr(and.left()).list().len(), 21);
-                let pruning = and.right().downcast_ref::<BloomFilterExpr>().unwrap();
-                assert!(!pruning.has_filter());
-                let bitmap = pruning.pruning_bitmap().unwrap();
-                assert!(bitmap.may_contain_range(0, 18));
-                assert!(!bitmap.may_contain_range(4000, 6000));
-            } else {
-                assert_eq!(in_list_expr(&membership).list().len(), 21);
-            }
-            let keys = (0..10_100).collect();
-            let kept = eval_bool(&expr, keys).into_iter().filter(|v| *v).count();
-            assert_eq!(kept, 21);
-        }
-    }
-
-    /// Bounds that hold exactly the build keys replace an InList that is too long
-    /// for container pruning. A shorter InList stays.
-    #[test]
-    fn dense_keys_need_no_long_inlist() {
-        for (num_keys, has_in_list) in [(20, true), (21, false)] {
-            let mut acc = make_partitioned_expr_accumulator_for_test(2);
-            acc.global_filter_options.inlist_max_prunable_values = 20;
-            acc.build_filter_for_test(FinalizeInput::Partitioned(vec![
-                in_list_partition((0..10).collect()),
-                in_list_partition((10..num_keys).collect()),
-            ]))
-            .unwrap();
-            let expr = current_expr(&acc);
-            let bounds = format!("probe_key@0 >= 0 AND probe_key@0 <= {}", num_keys - 1);
-            if has_in_list {
-                let and = binary_expr(&expr);
-                assert_eq!(and.left().to_string(), bounds);
-                assert_eq!(in_list_expr(and.right()).list().len(), 20);
-            } else {
-                assert_eq!(expr.to_string(), bounds);
-            }
         }
     }
 
