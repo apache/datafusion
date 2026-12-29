@@ -9,7 +9,6 @@ use arrow::array::{ArrayRef, Int64Array};
 use arrow::compute::SortOptions;
 use arrow::datatypes::DataType;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_expr::Accumulator;
 use datafusion_expr::groups_accumulator::GroupsAccumulator;
 use datafusion_functions_aggregate::nth_value::{
@@ -43,7 +42,6 @@ fn ordered_accumulator(n: i64) -> NthValueAccumulator {
 }
 
 fn grouped_adapter_benchmark(c: &mut Criterion) {
-    let tracker = MemoryAccount::default();
     let values = int64_array(0..ADAPTER_GROUPS as i64);
     let n_values = int64_array(std::iter::repeat_n(1, ADAPTER_GROUPS));
     let ordering_values = int64_array(0..ADAPTER_GROUPS as i64);
@@ -55,10 +53,9 @@ fn grouped_adapter_benchmark(c: &mut Criterion) {
         |b| {
             b.iter_batched(
                 || {
-                    GroupsAccumulatorAdapter::new(
-                        || Ok(Box::new(ordered_accumulator(1)) as Box<dyn Accumulator>),
-                        tracker.allocator(),
-                    )
+                    GroupsAccumulatorAdapter::new(|| {
+                        Ok(Box::new(ordered_accumulator(1)) as Box<dyn Accumulator>)
+                    })
                 },
                 |mut accumulator| {
                     accumulator

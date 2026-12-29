@@ -8,7 +8,6 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Float64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::groups_accumulator::GroupsAccumulator;
 use datafusion_expr::{Accumulator, AggregateUDFImpl};
@@ -114,7 +113,6 @@ fn sliding_window_bench(
 }
 
 fn grouped_adapter_benchmark(c: &mut Criterion) {
-    let tracker = MemoryAccount::default();
     let values = stream_array(ADAPTER_GROUPS, None);
     let group_indices: Vec<_> = (0..ADAPTER_GROUPS).collect();
 
@@ -122,12 +120,7 @@ fn grouped_adapter_benchmark(c: &mut Criterion) {
         "approx_percentile_cont/groups_accumulator_adapter/8192_groups",
         |b| {
             b.iter_batched(
-                || {
-                    GroupsAccumulatorAdapter::new(
-                        || Ok(prepare_approx_accumulator()),
-                        tracker.allocator(),
-                    )
-                },
+                || GroupsAccumulatorAdapter::new(|| Ok(prepare_approx_accumulator())),
                 |mut accumulator| {
                     accumulator
                         .update_batch(

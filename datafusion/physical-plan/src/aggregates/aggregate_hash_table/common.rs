@@ -13,7 +13,7 @@ use arrow::compute::prep_null_mask_filter;
 use arrow::datatypes::SchemaRef;
 use arrow::downcast_dictionary_array;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::{MemoryAccount, TrackAlloc};
+use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -50,55 +50,13 @@ pub(in crate::aggregates) struct PartialSkipMarker;
 /// Marker for partial state -> final value aggregation.
 pub(in crate::aggregates) struct FinalMarker;
 
-/// Tracked allocations of one aggregate table, charged to the operator's
-/// [`MemoryAccount`].
-///
-/// Every table of an aggregate operator shares that account, and
-/// [`MemoryAccount::publish`] only reports what this thread allocated since its
-/// previous call. Each table therefore keeps the signed total it published and
-/// adds it to the memory it reports, so its own buffers are charged once.
-pub(super) struct AggregateTableMemory {
-    pub(super) account: MemoryAccount,
-    /// Sum of the deltas [`MemoryAccount::publish`] returned for this table.
-    tracked_bytes: isize,
-}
-
-impl AggregateTableMemory {
-    pub(super) fn new(account: &MemoryAccount) -> Self {
-        Self {
-            account: account.clone(),
-            tracked_bytes: 0,
-        }
-    }
-
-    /// Publishes this thread's pending allocations of the account and keeps the
-    /// signed delta, which also covers buffers released since the last call.
-    pub(super) fn settle(&mut self) {
-        self.tracked_bytes += self.account.publish();
-    }
-
-    /// Runs `f` and settles the account afterwards, even when `f` fails, so
-    /// buffers it released are no longer reported as held.
-    pub(super) fn settle_after<T>(&mut self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let result = f();
-        self.settle();
-        result
-    }
-
-    /// Returns `size`, the memory the table's containers report, plus the bytes
-    /// this table allocated through the account.
-    pub(super) fn memory_size(&self, size: usize) -> usize {
-        size.saturating_add_signed(self.tracked_bytes)
-    }
-}
-
 /// Create an accumulator for `agg_expr` -- a [`GroupsAccumulator`] if
 /// that is supported by the aggregate, or a
 /// [`GroupsAccumulatorAdapter`] if not.
 pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
-    allocator: Option<TrackAlloc>,
+    account: &MemoryAccount,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator_with_metrics(metrics)
@@ -108,16 +66,10 @@ pub(in crate::aggregates) fn create_group_accumulator(
             "Creating GroupsAccumulatorAdapter for {}: {agg_expr:?}",
             agg_expr.name()
         );
-        let Some(allocator) = allocator else {
-            return internal_err!(
-                "Aggregate {} requires a tracking allocator for its groups accumulator adapter",
-                agg_expr.name()
-            );
-        };
         let agg_expr = Arc::clone(agg_expr);
-        let mut adapter = GroupsAccumulatorAdapter::new(
+        let mut adapter = GroupsAccumulatorAdapter::new_with_account(
             move || agg_expr.create_accumulator(),
-            allocator,
+            account.clone(),
         );
         adapter.set_metrics(metrics);
         Ok(Box::new(adapter))
@@ -180,13 +132,6 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
     /// Lifecycle-specific state: building stage / outputting stage.
     pub(super) state: AggregateHashTableState,
 
-    /// Account shared with the operator, plus the bytes this table allocated
-    /// through it.
-    ///
-    /// Declared after `state` so the buffers holding tracked allocations are
-    /// released before this publishes the last delta.
-    pub(super) memory: AggregateTableMemory,
-
     pub(super) _mode: PhantomData<AggrMode>,
 }
 
@@ -205,8 +150,6 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         }
 
         let input_schema = agg.input().schema();
-        let allocator = Some(agg.memory_account.allocator());
-        let memory = AggregateTableMemory::new(&agg.memory_account);
         let metrics = AggregateTableMetrics::new(agg, partition);
         let aggregate_arguments = aggregate_expressions(
             agg.aggr_expr(),
@@ -223,7 +166,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 let accumulator = create_group_accumulator(
                     agg_expr,
                     Arc::clone(submetrics),
-                    allocator,
+                    &agg.memory_account,
                 )?;
                 let arguments = arguments
                     .into_iter()
@@ -235,7 +178,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
-                    allocator,
+                    agg.memory_account.clone(),
                 ))
             })
             .collect::<Result<_>>()?;
@@ -258,7 +201,6 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 batch_group_indices: Default::default(),
                 accumulators,
             }),
-            memory,
             _mode: PhantomData,
         })
     }
@@ -310,35 +252,33 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let group_by_metrics = self.group_by_metrics.clone();
         let state = self.state.building_mut();
 
-        self.memory.settle_after(|| {
-            for group_values in &evaluated_batch.grouping_set_args {
-                group_by_metrics.time_group_key_preparation(|| {
-                    state
-                        .group_values
-                        .intern(group_values, &mut state.batch_group_indices)
-                })?;
+        for group_values in &evaluated_batch.grouping_set_args {
+            group_by_metrics.time_group_key_preparation(|| {
+                state
+                    .group_values
+                    .intern(group_values, &mut state.batch_group_indices)
+            })?;
 
-                // Register groups from the full input. Each filtered aggregate compacts
-                // this row-aligned vector independently immediately before its update.
-                let group_indices = &state.batch_group_indices;
-                let total_num_groups = state.group_values.len();
-                group_by_metrics.time_aggregation(|| {
-                    for (idx, (acc, values)) in state
-                        .accumulators
-                        .iter_mut()
-                        .zip(evaluated_batch.accumulator_args.iter())
-                        .enumerate()
-                    {
-                        accumulator_metrics.time(idx, accumulator_phase, || {
-                            aggregate_fn(acc, values, group_indices, total_num_groups)
-                        })?;
-                    }
-                    Ok::<(), datafusion_common::DataFusionError>(())
-                })?;
-            }
+            // Register groups from the full input. Each filtered aggregate compacts
+            // this row-aligned vector independently immediately before its update.
+            let group_indices = &state.batch_group_indices;
+            let total_num_groups = state.group_values.len();
+            group_by_metrics.time_aggregation(|| {
+                for (idx, (acc, values)) in state
+                    .accumulators
+                    .iter_mut()
+                    .zip(evaluated_batch.accumulator_args.iter())
+                    .enumerate()
+                {
+                    accumulator_metrics.time(idx, accumulator_phase, || {
+                        aggregate_fn(acc, values, group_indices, total_num_groups)
+                    })?;
+                }
+                Ok::<(), datafusion_common::DataFusionError>(())
+            })?;
+        }
 
-            Ok(())
-        })
+        Ok(())
     }
 
     /// Materializes the full output once, then returns it downstream incrementally
@@ -362,53 +302,47 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         accumulator_phase: AccumulatorPhase,
         baseline_metrics: &BaselineMetrics,
     ) -> Result<Option<RecordBatch>> {
+        let output_schema = Arc::clone(&self.output_schema);
+        let batch_size = self.batch_size;
+        let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
+
         let mut output =
             match std::mem::replace(&mut self.state, AggregateHashTableState::Done) {
+                AggregateHashTableState::Outputting(mut state) => {
+                    if state.group_values.is_empty() {
+                        return Ok(None);
+                    }
+
+                    // Accumulator output consumes internal state. Materialize all
+                    // groups once, then slice the materialized batch on later polls.
+                    let emit_to = EmitTo::All;
+                    let columns = self.group_by_metrics.time_emitting(|| {
+                        let mut columns = state.group_values.emit(emit_to)?;
+                        for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                            columns.extend(accumulator_metrics.time(
+                                idx,
+                                accumulator_phase,
+                                || materialize_accumulator_fn(acc, emit_to),
+                            )?);
+                        }
+                        Ok::<_, datafusion_common::DataFusionError>(columns)
+                    })?;
+
+                    let batch = RecordBatch::try_new(output_schema, columns)?;
+                    debug_assert!(batch.num_rows() > 0);
+                    baseline_metrics.record_output_bytes(&batch);
+                    MaterializedAggregateOutput::new(batch)
+                }
                 AggregateHashTableState::OutputtingMaterialized(output) => output,
                 AggregateHashTableState::Done => return Ok(None),
-                state => {
-                    let group_by_metrics = &self.group_by_metrics;
-                    let output_schema = &self.output_schema;
-                    let accumulator_metrics = &self.aggregate_accumulator_metrics;
-                    let materialized = self.memory.settle_after(move || {
-                        let AggregateHashTableState::Outputting(mut state) = state else {
-                            return internal_err!(
-                                "next_output_batch must be called in the outputting state"
-                            );
-                        };
-                        if state.group_values.is_empty() {
-                            return Ok(None);
-                        }
-
-                        // Accumulator output consumes internal state. Materialize all
-                        // groups once, then slice the materialized batch on later polls.
-                        let emit_to = EmitTo::All;
-                        let columns = group_by_metrics.time_emitting(|| {
-                            let mut columns = state.group_values.emit(emit_to)?;
-                            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
-                                columns.extend(accumulator_metrics.time(
-                                    idx,
-                                    accumulator_phase,
-                                    || materialize_accumulator_fn(acc, emit_to),
-                                )?);
-                            }
-                            Ok::<_, datafusion_common::DataFusionError>(columns)
-                        })?;
-
-                        let batch =
-                            RecordBatch::try_new(Arc::clone(output_schema), columns)?;
-                        debug_assert!(batch.num_rows() > 0);
-                        baseline_metrics.record_output_bytes(&batch);
-                        Ok(Some(MaterializedAggregateOutput::new(batch)))
-                    })?;
-                    let Some(output) = materialized else {
-                        return Ok(None);
-                    };
-                    output
+                AggregateHashTableState::Building(_) => {
+                    return internal_err!(
+                        "next_output_batch must be called in the outputting state"
+                    );
                 }
             };
 
-        let batch = output.next_batch(self.batch_size)?;
+        let batch = output.next_batch(batch_size)?;
         if batch.is_some() {
             baseline_metrics.record_output_batch();
         }
@@ -421,7 +355,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     }
 
     pub(in crate::aggregates) fn memory_size(&self) -> usize {
-        let size = match &self.state {
+        match &self.state {
             AggregateHashTableState::Building(state)
             | AggregateHashTableState::Outputting(state) => {
                 let acc = state
@@ -436,11 +370,8 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             AggregateHashTableState::OutputtingMaterialized(output) => {
                 output.memory_size()
             }
-            // Materialization released the tracked buffers, and callers release
-            // their reservation when a done table reports no memory.
-            AggregateHashTableState::Done => return 0,
-        };
-        self.memory.memory_size(size)
+            AggregateHashTableState::Done => 0,
+        }
     }
 
     /// Returns the number of distinct groups accumulated so far.
@@ -461,39 +392,36 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
         let state = self.state.building_mut();
+        if state.group_values.is_empty() {
+            return Ok(None);
+        }
 
-        self.memory.settle_after(|| {
-            if state.group_values.is_empty() {
-                return Ok(None);
+        let output = group_by_metrics.time_emitting(|| {
+            let mut output = state.group_values.emit(EmitTo::All)?;
+            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                output.extend(accumulator_metrics.time(
+                    idx,
+                    AccumulatorPhase::State,
+                    || acc.state(EmitTo::All),
+                )?);
             }
+            Ok::<_, datafusion_common::DataFusionError>(output)
+        })?;
 
-            let output = group_by_metrics.time_emitting(|| {
-                let mut output = state.group_values.emit(EmitTo::All)?;
-                for (idx, acc) in state.accumulators.iter_mut().enumerate() {
-                    output.extend(accumulator_metrics.time(
-                        idx,
-                        AccumulatorPhase::State,
-                        || acc.state(EmitTo::All),
-                    )?);
-                }
-                Ok::<_, datafusion_common::DataFusionError>(output)
-            })?;
+        let batch = RecordBatch::try_new(state_schema, output)?;
+        debug_assert!(batch.num_rows() > 0);
 
-            let batch = RecordBatch::try_new(state_schema, output)?;
-            debug_assert!(batch.num_rows() > 0);
+        // `emit(EmitTo::All)` resets accumulator state. Explicitly shrink the
+        // key/index buffers and accumulator scratch too so the memory
+        // reservation can be released before the batch is sorted for spilling.
+        state.group_values.clear_shrink(0);
+        state.batch_group_indices.clear();
+        state.batch_group_indices.shrink_to_fit();
+        for acc in &mut state.accumulators {
+            acc.shrink_to_fit();
+        }
 
-            // `emit(EmitTo::All)` resets accumulator state. Explicitly shrink the
-            // key/index buffers and accumulator scratch too so the memory
-            // reservation can be released before the batch is sorted for spilling.
-            state.group_values.clear_shrink(0);
-            state.batch_group_indices.clear();
-            state.batch_group_indices.shrink_to_fit();
-            for acc in &mut state.accumulators {
-                acc.shrink_to_fit();
-            }
-
-            Ok(Some(batch))
-        })
+        Ok(Some(batch))
     }
 
     pub(in crate::aggregates) fn is_building(&self) -> bool {
@@ -533,75 +461,70 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     pub(super) fn init_empty_grouping_sets(&mut self) -> Result<()> {
         let group_by_metrics = self.group_by_metrics.clone();
         let state = self.state.building_mut();
+        if !state.group_by.has_grouping_set() || !state.group_values.is_empty() {
+            return Ok(());
+        }
 
-        self.memory.settle_after(|| {
-            if !state.group_by.has_grouping_set() || !state.group_values.is_empty() {
-                return Ok(());
-            }
+        let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
+        let any_interned = group_by_metrics.time_group_key_preparation(|| {
+            let max_ordinal = max_duplicate_ordinal(state.group_by.groups());
+            let mut ordinals: HashMap<&[bool], usize> =
+                HashMap::with_capacity(state.group_by.groups().len());
+            let group_schema = state.group_by.group_schema(&self.input_schema)?;
+            let n_expr = state.group_by.expr().len();
+            let mut any_interned = false;
 
-            let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
-            let any_interned = group_by_metrics.time_group_key_preparation(|| {
-                let max_ordinal = max_duplicate_ordinal(state.group_by.groups());
-                let mut ordinals: HashMap<&[bool], usize> =
-                    HashMap::with_capacity(state.group_by.groups().len());
-                let group_schema = state.group_by.group_schema(&self.input_schema)?;
-                let n_expr = state.group_by.expr().len();
-                let mut any_interned = false;
+            for group in state.group_by.groups() {
+                let ordinal = {
+                    let entry = ordinals.entry(group.as_slice()).or_insert(0);
+                    let ordinal = *entry;
+                    *entry += 1;
+                    ordinal
+                };
 
-                for group in state.group_by.groups() {
-                    let ordinal = {
-                        let entry = ordinals.entry(group.as_slice()).or_insert(0);
-                        let ordinal = *entry;
-                        *entry += 1;
-                        ordinal
-                    };
-
-                    if !group.iter().all(|&is_null| is_null) {
-                        continue;
-                    }
-
-                    let mut cols: Vec<ArrayRef> = group_schema
-                        .fields()
-                        .iter()
-                        .take(n_expr)
-                        .map(|field| new_null_array(field.data_type(), 1))
-                        .collect();
-                    cols.push(group_id_array(group, ordinal, max_ordinal, 1)?);
-
-                    state
-                        .group_values
-                        .intern(&cols, &mut state.batch_group_indices)?;
-                    any_interned = true;
+                if !group.iter().all(|&is_null| is_null) {
+                    continue;
                 }
-                Ok::<_, datafusion_common::DataFusionError>(any_interned)
-            })?;
 
-            if any_interned {
-                let total_groups = state.group_values.len();
-                let values = state
-                    .accumulators
+                let mut cols: Vec<ArrayRef> = group_schema
+                    .fields()
                     .iter()
-                    .map(|acc| CompactedAccumulatorArgs {
-                        arguments: acc.null_arguments(0),
-                        selection: AggregateSelection::All,
-                    })
-                    .collect::<Vec<_>>();
-                group_by_metrics.time_aggregation(|| {
-                    for (idx, (acc, values)) in
-                        state.accumulators.iter_mut().zip(values.iter()).enumerate()
-                    {
-                        accumulator_metrics.time(
-                            idx,
-                            AccumulatorPhase::Update,
-                            || acc.update_batch(values, &[], total_groups),
-                        )?;
-                    }
-                    Ok::<(), datafusion_common::DataFusionError>(())
-                })?;
-            }
+                    .take(n_expr)
+                    .map(|field| new_null_array(field.data_type(), 1))
+                    .collect();
+                cols.push(group_id_array(group, ordinal, max_ordinal, 1)?);
 
-            Ok(())
-        })
+                state
+                    .group_values
+                    .intern(&cols, &mut state.batch_group_indices)?;
+                any_interned = true;
+            }
+            Ok::<_, datafusion_common::DataFusionError>(any_interned)
+        })?;
+
+        if any_interned {
+            let total_groups = state.group_values.len();
+            let values = state
+                .accumulators
+                .iter()
+                .map(|acc| CompactedAccumulatorArgs {
+                    arguments: acc.null_arguments(0),
+                    selection: AggregateSelection::All,
+                })
+                .collect::<Vec<_>>();
+            group_by_metrics.time_aggregation(|| {
+                for (idx, (acc, values)) in
+                    state.accumulators.iter_mut().zip(values.iter()).enumerate()
+                {
+                    accumulator_metrics.time(idx, AccumulatorPhase::Update, || {
+                        acc.update_batch(values, &[], total_groups)
+                    })?;
+                }
+                Ok::<(), datafusion_common::DataFusionError>(())
+            })?;
+        }
+
+        Ok(())
     }
 }
 
@@ -630,7 +553,7 @@ pub(super) struct HashAggregateAccumulator {
     /// Optional internal metrics owned by this aggregate expression.
     submetrics: Arc<dyn AggregateMetrics>,
 
-    allocator: Option<TrackAlloc>,
+    account: MemoryAccount,
 }
 
 pub(super) type AggregateAccumulator = HashAggregateAccumulator;
@@ -844,7 +767,7 @@ impl HashAggregateAccumulator {
         filter: Option<Arc<dyn PhysicalExpr>>,
         accumulator: Box<dyn GroupsAccumulator>,
         submetrics: Arc<dyn AggregateMetrics>,
-        allocator: Option<TrackAlloc>,
+        account: MemoryAccount,
     ) -> Self {
         let filter = filter.map(|predicate| AggregateFilter::new(predicate, &arguments));
         Self {
@@ -853,7 +776,7 @@ impl HashAggregateAccumulator {
             filter,
             accumulator,
             submetrics,
-            allocator,
+            account,
         }
     }
 
@@ -863,7 +786,7 @@ impl HashAggregateAccumulator {
         let accumulator = create_group_accumulator(
             &self.aggregate_expr,
             Arc::clone(&self.submetrics),
-            self.allocator,
+            &self.account,
         )?;
         Ok(Self::new(
             Arc::clone(&self.aggregate_expr),
@@ -876,7 +799,7 @@ impl HashAggregateAccumulator {
                 .map(|filter| Arc::clone(filter.predicate())),
             accumulator,
             Arc::clone(&self.submetrics),
-            self.allocator,
+            self.account.clone(),
         ))
     }
 
@@ -1086,7 +1009,6 @@ mod tests {
         ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Schema,
         UInt8Type,
     };
-    use datafusion_common::memory_tracking::MemoryAccount;
     use datafusion_expr::AggregateMetric;
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, sum::sum_udaf};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -1123,12 +1045,9 @@ mod tests {
     fn distinct_adapter(
         aggregate_expr: Arc<AggregateFunctionExpr>,
         metrics: Arc<dyn AggregateMetrics>,
-        allocator: TrackAlloc,
     ) -> GroupsAccumulatorAdapter {
-        let mut adapter = GroupsAccumulatorAdapter::new(
-            move || aggregate_expr.create_accumulator(),
-            allocator,
-        );
+        let mut adapter =
+            GroupsAccumulatorAdapter::new(move || aggregate_expr.create_accumulator());
         adapter.set_metrics(metrics);
         adapter
     }
@@ -1150,14 +1069,12 @@ mod tests {
         );
         let metric_resolutions = Arc::new(AtomicUsize::new(0));
         let metric_durations = Arc::new(AtomicUsize::new(0));
-        let account = MemoryAccount::default();
         let mut accumulator = distinct_adapter(
             aggregate_expr,
             Arc::new(CountingMetrics {
                 resolutions: Arc::clone(&metric_resolutions),
                 durations: Arc::clone(&metric_durations),
             }),
-            account.allocator(),
         );
         let values: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3]));
 
@@ -1187,14 +1104,12 @@ mod tests {
         );
         let metric_resolutions = Arc::new(AtomicUsize::new(0));
         let metric_durations = Arc::new(AtomicUsize::new(0));
-        let account = MemoryAccount::default();
         let mut accumulator = distinct_adapter(
             aggregate_expr,
             Arc::new(CountingMetrics {
                 resolutions: Arc::clone(&metric_resolutions),
                 durations: Arc::clone(&metric_durations),
             }),
-            account.allocator(),
         );
 
         let mut state = ListBuilder::new(UInt32Builder::new());
@@ -1393,15 +1308,16 @@ mod tests {
                 .alias("SUM(value)")
                 .build()?,
         );
+        let account = MemoryAccount::default();
         let accumulator =
-            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics), None)?;
+            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics), &account)?;
         Ok(HashAggregateAccumulator::new(
             aggregate_expr,
             vec![AggregateArgument::try_new(argument, schema)?],
             Some(Arc::new(Column::new(filter_name, filter_index))),
             accumulator,
             submetrics,
-            None,
+            account,
         ))
     }
 

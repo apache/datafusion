@@ -11,7 +11,6 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator};
 use datafusion_functions_aggregate::array_agg::{
@@ -401,7 +400,6 @@ fn distinct_array_agg_groups_benchmark(c: &mut Criterion) {
                         "distinct_array_agg adapter {num_groups} groups, {input_name}, {emit}"
                     ),
                     |b| {
-                        let tracker = MemoryAccount::default();
                         b.iter(|| {
                             let factory = || {
                                 Ok(Box::new(DistinctArrayAggAccumulator::try_new(
@@ -410,7 +408,7 @@ fn distinct_array_agg_groups_benchmark(c: &mut Criterion) {
                                     false,
                                 )?) as Box<dyn Accumulator>)
                             };
-                            let mut acc = GroupsAccumulatorAdapter::new(factory, tracker.allocator());
+                            let mut acc = GroupsAccumulatorAdapter::new(factory);
                             run(&mut acc)
                         })
                     },

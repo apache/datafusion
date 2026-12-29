@@ -21,7 +21,9 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
-use datafusion_common::memory_tracking::{TrackAlloc, TrackVec};
+use datafusion_common::memory_tracking::{
+    MemoryAccount, SCOPED, ScopedVec, TrackAlloc, Tracked, TrackedVec,
+};
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
@@ -82,8 +84,12 @@ use datafusion_expr_common::groups_accumulator::{
 /// by first collecting the input rows for each group into a contiguous array
 /// using [`compute::take`]
 pub struct GroupsAccumulatorAdapter {
+    inner: Tracked<AdapterState>,
+}
+
+struct AdapterState {
     /// state for each group, stored in group_index order
-    states: TrackVec<AccumulatorState>,
+    states: ScopedVec<AccumulatorState>,
 
     /// Incrementally maintained part of `size()`: the memory the group
     /// accumulators report for their own state.
@@ -111,14 +117,14 @@ pub struct GroupsAccumulatorAdapter {
 struct Scratch {
     /// Group indexes that have rows in the batch, in order of first
     /// appearance in the batch
-    groups_with_rows: TrackVec<usize>,
+    groups_with_rows: ScopedVec<usize>,
 
     /// `offsets[i]` is the index into `batch_indices` where the rows for
     /// `groups_with_rows[i]` start
-    offsets: TrackVec<usize>,
+    offsets: ScopedVec<usize>,
 
     /// Indices into the batch rows, with the rows of each group contiguous
-    batch_indices: TrackVec<u32>,
+    batch_indices: TrackedVec<u32>,
 }
 
 /// A scratch buffer keeps its capacity after a batch unless that capacity is
@@ -133,9 +139,9 @@ const SCRATCH_RETAIN_RATIO: usize = 4;
 impl Scratch {
     fn new(allocator: TrackAlloc) -> Self {
         Self {
-            groups_with_rows: TrackVec::new_in(allocator),
-            offsets: TrackVec::new_in(allocator),
-            batch_indices: TrackVec::new_in(allocator),
+            groups_with_rows: ScopedVec::new_in(SCOPED),
+            offsets: ScopedVec::new_in(SCOPED),
+            batch_indices: TrackedVec::new_in(allocator),
         }
     }
 
@@ -143,20 +149,22 @@ impl Scratch {
     /// it. Call this after the batch, before the buffers are cleared for the
     /// next batch.
     fn release_oversized(&mut self) {
-        fn release_if_oversized<T>(buffer: &mut TrackVec<T>) {
-            let keep = SCRATCH_RETAIN_RATIO * buffer.len();
-            if buffer.capacity() > MAX_RETAINED_SCRATCH_ENTRIES
-                && buffer.capacity() > keep
-            {
-                // The batch is done with the contents, so clear them first
-                // and the shrink has nothing to copy
+        fn target(len: usize, capacity: usize) -> Option<usize> {
+            let keep = SCRATCH_RETAIN_RATIO * len;
+            (capacity > MAX_RETAINED_SCRATCH_ENTRIES && capacity > keep)
+                .then_some(MAX_RETAINED_SCRATCH_ENTRIES.min(keep))
+        }
+        for buffer in [&mut self.groups_with_rows, &mut self.offsets] {
+            if let Some(keep) = target(buffer.len(), buffer.capacity()) {
                 buffer.clear();
-                buffer.shrink_to(MAX_RETAINED_SCRATCH_ENTRIES.min(keep));
+                buffer.shrink_to(keep);
             }
         }
-        release_if_oversized(&mut self.groups_with_rows);
-        release_if_oversized(&mut self.offsets);
-        release_if_oversized(&mut self.batch_indices);
+        let buffer = &mut self.batch_indices;
+        if let Some(keep) = target(buffer.len(), buffer.capacity()) {
+            buffer.clear();
+            buffer.shrink_to(keep);
+        }
     }
 }
 
@@ -168,20 +176,17 @@ struct AccumulatorState {
     /// scratch space: indexes in the input array that will be fed to
     /// this accumulator. Stores indexes as `u32` to match the arrow
     /// `take` kernel input.
-    ///
-    /// Its capacity is charged to the adapter's allocator while the buffer is
-    /// held, including while it is lent to the `take` kernels.
-    indices: TrackVec<u32>,
+    indices: ScopedVec<u32>,
 
     /// [`Accumulator`] that stores the per-group state
     accumulator: Box<dyn Accumulator>,
 }
 
 impl AccumulatorState {
-    fn new(accumulator: Box<dyn Accumulator>, allocator: TrackAlloc) -> Self {
+    fn new(accumulator: Box<dyn Accumulator>) -> Self {
         Self {
             accumulator,
-            indices: TrackVec::new_in(allocator),
+            indices: ScopedVec::new_in(SCOPED),
         }
     }
 
@@ -195,31 +200,35 @@ impl AccumulatorState {
 }
 
 impl GroupsAccumulatorAdapter {
-    /// Create a new adapter that will create a new [`Accumulator`]
-    /// for each group, using the specified factory function and allocator.
-    ///
-    /// The allocator does not own its account. Keep the account alive until
-    /// the adapter and all tracked allocations have been dropped. Each worker
-    /// must publish its remaining deltas before it exits or the last account
-    /// owner is dropped, whichever comes first.
-    ///
-    /// [`GroupsAccumulator::size`] reports only the per-group accumulators'
-    /// state. Account for the tracked state slots, indices and scratch buffers
-    /// separately, counting a shared account's total only once.
-    pub fn new<F>(factory: F, allocator: TrackAlloc) -> Self
+    /// Create an adapter with a private memory account.
+    pub fn new<F>(factory: F) -> Self
+    where
+        F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
+    {
+        Self::new_with_account(factory, MemoryAccount::default())
+    }
+
+    /// Charge collection buffers to the operator's shared account. `size()`
+    /// includes only this adapter's share, plus its accumulators' own state.
+    #[doc(hidden)]
+    pub fn new_with_account<F>(factory: F, account: MemoryAccount) -> Self
     where
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
     {
         Self {
-            factory: Box::new(factory),
-            states: TrackVec::new_in(allocator),
-            allocation_bytes: 0,
-            metrics: None,
-            grouped_update_metric: OnceLock::new(),
-            scratch: Scratch::new(allocator),
+            inner: Tracked::new(account, |allocator| AdapterState {
+                factory: Box::new(factory),
+                states: ScopedVec::new_in(SCOPED),
+                allocation_bytes: 0,
+                metrics: None,
+                grouped_update_metric: OnceLock::new(),
+                scratch: Scratch::new(allocator),
+            }),
         }
     }
+}
 
+impl AdapterState {
     /// Creates an accumulator with this adapter's optional metrics.
     fn create_accumulator(&self) -> Result<Box<dyn Accumulator>> {
         let mut accumulator = (self.factory)()?;
@@ -249,7 +258,7 @@ impl GroupsAccumulatorAdapter {
         let new_accumulators = total_num_groups - self.states.len();
         for _ in 0..new_accumulators {
             let accumulator = self.create_accumulator()?;
-            let state = AccumulatorState::new(accumulator, *self.states.allocator());
+            let state = AccumulatorState::new(accumulator);
             self.add_allocation(state.size());
             self.states.push(state);
         }
@@ -337,14 +346,16 @@ impl GroupsAccumulatorAdapter {
         offsets.push(0);
 
         for &group_index in groups_with_rows.iter() {
-            batch_indices.append(&mut states[group_index].indices);
+            let indices = &mut states[group_index].indices;
+            batch_indices.extend_from_slice(indices);
+            indices.clear();
             offsets.push(batch_indices.len());
         }
 
         // Move the buffer into an array without a copy, for the take kernels.
         // The kernels only borrow it, so it comes back at the end of the batch
         // and the next batch reuses its capacity.
-        let empty = TrackVec::new_in(*batch_indices.allocator());
+        let empty = TrackedVec::new_in(batch_indices.allocator().clone());
         let indices_buffer =
             ScalarBuffer::<u32>::from_owner(std::mem::replace(batch_indices, empty));
         let indices_array = PrimitiveArray::<UInt32Type>::new(indices_buffer, None);
@@ -362,7 +373,7 @@ impl GroupsAccumulatorAdapter {
         // Take the buffer back before an error propagates, so the scratch
         // keeps the capacity it already owns
         let (_, indices_buffer, _) = indices_array.into_parts();
-        if let Ok(indices) = indices_buffer.try_into_owner::<TrackVec<u32>>() {
+        if let Ok(indices) = indices_buffer.try_into_owner::<TrackedVec<u32>>() {
             *batch_indices = indices;
         }
 
@@ -471,14 +482,11 @@ impl GroupsAccumulatorAdapter {
     ///
     /// All taken states are dropped by the caller, even if the emit fails, so
     /// their whole charge is released here.
-    fn take_states(&mut self, emit_to: EmitTo) -> TrackVec<AccumulatorState> {
-        let allocator = *self.states.allocator();
+    fn take_states(&mut self, emit_to: EmitTo) -> ScopedVec<AccumulatorState> {
         let states = match emit_to {
-            EmitTo::All => {
-                std::mem::replace(&mut self.states, TrackVec::new_in(allocator))
-            }
+            EmitTo::All => std::mem::replace(&mut self.states, ScopedVec::new_in(SCOPED)),
             EmitTo::First(n) if n <= self.states.len() / 2 => {
-                let mut taken = TrackVec::with_capacity_in(n, allocator);
+                let mut taken = ScopedVec::with_capacity_in(n, SCOPED);
                 taken.extend(self.states.drain(..n));
                 taken
             }
@@ -498,7 +506,7 @@ impl GroupsAccumulatorAdapter {
 
     /// Release the scratch buffers. The next batch allocates them again.
     fn free_scratch(&mut self) {
-        self.scratch = Scratch::new(*self.states.allocator());
+        self.scratch = Scratch::new(self.scratch.batch_indices.allocator().clone());
     }
 
     /// Adjusts the allocation for something that started with
@@ -511,31 +519,6 @@ impl GroupsAccumulatorAdapter {
         } else {
             self.free_allocation(old_size - new_size)
         }
-    }
-}
-
-impl GroupsAccumulator for GroupsAccumulatorAdapter {
-    fn set_metrics(&mut self, metrics: Arc<dyn AggregateMetrics>) {
-        self.metrics = Some(metrics);
-    }
-
-    fn update_batch(
-        &mut self,
-        values: &[ArrayRef],
-        group_indices: &[usize],
-        opt_filter: Option<&BooleanArray>,
-        total_num_groups: usize,
-    ) -> Result<()> {
-        self.invoke_per_accumulator(
-            values,
-            group_indices,
-            opt_filter,
-            total_num_groups,
-            |accumulator, values_to_accumulate| {
-                accumulator.update_batch_grouped(values_to_accumulate)
-            },
-        )?;
-        Ok(())
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
@@ -573,11 +556,6 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
         ScalarValue::iter_to_array(results)
     }
 
-    fn supports_evaluate_preserving(&self) -> bool {
-        true
-    }
-
-    // filtered_null_mask(opt_filter, &values);
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let states = self.take_states(emit_to);
         let num_states = states.len();
@@ -608,28 +586,6 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
             }
         }
         Ok(arrays)
-    }
-
-    fn merge_batch(
-        &mut self,
-        values: &[ArrayRef],
-        group_indices: &[usize],
-        total_num_groups: usize,
-    ) -> Result<()> {
-        self.invoke_per_accumulator(
-            values,
-            group_indices,
-            None,
-            total_num_groups,
-            |accumulator, values_to_accumulate| {
-                accumulator.merge_batch_grouped(values_to_accumulate)
-            },
-        )?;
-        Ok(())
-    }
-
-    fn size(&self) -> usize {
-        self.allocation_bytes
     }
 
     fn shrink_to_fit(&mut self) {
@@ -720,6 +676,80 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
     }
 }
 
+impl GroupsAccumulator for GroupsAccumulatorAdapter {
+    fn set_metrics(&mut self, metrics: Arc<dyn AggregateMetrics>) {
+        self.inner.with_mut(|state| state.metrics = Some(metrics));
+    }
+
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.inner.with_mut(|state| {
+            state.invoke_per_accumulator(
+                values,
+                group_indices,
+                opt_filter,
+                total_num_groups,
+                |acc, values| acc.update_batch_grouped(values),
+            )
+        })
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.inner.with_mut(|state| {
+            state.invoke_per_accumulator(
+                values,
+                group_indices,
+                None,
+                total_num_groups,
+                |acc, values| acc.merge_batch_grouped(values),
+            )
+        })
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        self.inner.with_mut(|state| state.evaluate(emit_to))
+    }
+
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        self.inner
+            .with_mut(|state| state.evaluate_preserving(selection))
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        self.inner.with_mut(|state| state.state(emit_to))
+    }
+
+    fn size(&self) -> usize {
+        self.inner.get().allocation_bytes + self.inner.requested()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.inner.with_mut(AdapterState::shrink_to_fit);
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.inner.get().convert_to_state(values, opt_filter)
+    }
+}
+
 /// Extension trait for [`Vec`] to account for allocations.
 pub trait VecAllocExt {
     /// Item type.
@@ -788,7 +818,6 @@ mod tests {
     use crate::min_max::MaxAccumulator;
     use arrow::array::{AsArray, BooleanArray, Int64Array};
     use arrow::datatypes::{DataType, Int64Type};
-    use datafusion_common::memory_tracking::MemoryAccount;
 
     impl Scratch {
         /// Size of the retained capacity, for tests that check the accounting
@@ -802,6 +831,7 @@ mod tests {
 
     /// Bytes reported by the adapter and tracked allocator, computed from capacities.
     fn expected_size(adapter: &GroupsAccumulatorAdapter) -> usize {
+        let adapter = adapter.inner.get();
         adapter.states.capacity() * size_of::<AccumulatorState>()
             + adapter
                 .states
@@ -811,13 +841,6 @@ mod tests {
                 })
                 .sum::<usize>()
             + adapter.scratch.allocated_size()
-    }
-
-    fn combined_size(
-        adapter: &GroupsAccumulatorAdapter,
-        account: &MemoryAccount,
-    ) -> usize {
-        adapter.size() + account.requested()
     }
 
     #[derive(Debug)]
@@ -921,15 +944,11 @@ mod tests {
 
     #[test]
     fn adapter_supplies_metrics_to_every_group() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let metric_updates = Arc::new(AtomicUsize::new(0));
-        let mut adapter = GroupsAccumulatorAdapter::new(
-            || {
-                Ok(Box::new(MetricsAwareAccumulator { metric: None })
-                    as Box<dyn Accumulator>)
-            },
-            tracker.allocator(),
-        );
+        let mut adapter = GroupsAccumulatorAdapter::new(|| {
+            Ok(Box::new(MetricsAwareAccumulator { metric: None })
+                as Box<dyn Accumulator>)
+        });
         adapter.set_metrics(Arc::new(CountingMetrics(Arc::clone(&metric_updates))));
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
@@ -941,19 +960,15 @@ mod tests {
 
     #[test]
     fn adapter_grouped_update_records_one_metric_after_filtering() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let metric_updates = Arc::new(AtomicUsize::new(0));
-        let mut accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let metric_updates = Arc::clone(&metric_updates);
-                move || {
-                    Ok(Box::new(TimedAccumulator {
-                        metric: Arc::new(CountingMetric(Arc::clone(&metric_updates))),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let mut accumulator = GroupsAccumulatorAdapter::new({
+            let metric_updates = Arc::clone(&metric_updates);
+            move || {
+                Ok(Box::new(TimedAccumulator {
+                    metric: Arc::new(CountingMetric(Arc::clone(&metric_updates))),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3, 4]));
         let filter = BooleanArray::from(vec![true, false, true, false]);
@@ -965,19 +980,15 @@ mod tests {
 
     #[test]
     fn adapter_grouped_update_records_zero_duration_for_empty_batch() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let metric_updates = Arc::new(AtomicUsize::new(0));
-        let mut accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let metric_updates = Arc::clone(&metric_updates);
-                move || {
-                    Ok(Box::new(TimedAccumulator {
-                        metric: Arc::new(CountingMetric(Arc::clone(&metric_updates))),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let mut accumulator = GroupsAccumulatorAdapter::new({
+            let metric_updates = Arc::clone(&metric_updates);
+            move || {
+                Ok(Box::new(TimedAccumulator {
+                    metric: Arc::new(CountingMetric(Arc::clone(&metric_updates))),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1]));
         accumulator.update_batch(&[values], &[0], None, 1)?;
@@ -992,19 +1003,15 @@ mod tests {
 
     #[test]
     fn adapter_convert_to_state_records_metric_once() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let metric_updates = Arc::new(AtomicUsize::new(0));
-        let accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let metric_updates = Arc::clone(&metric_updates);
-                move || {
-                    Ok(Box::new(TimedAccumulator {
-                        metric: Arc::new(CountingMetric(Arc::clone(&metric_updates))),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let accumulator = GroupsAccumulatorAdapter::new({
+            let metric_updates = Arc::clone(&metric_updates);
+            move || {
+                Ok(Box::new(TimedAccumulator {
+                    metric: Arc::new(CountingMetric(Arc::clone(&metric_updates))),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
         accumulator.convert_to_state(&[values], None)?;
@@ -1048,19 +1055,15 @@ mod tests {
     #[test]
     fn adapter_convert_to_state_excludes_state_materialization_from_metric() -> Result<()>
     {
-        let tracker = MemoryAccount::default();
         let recorded_nanos = Arc::new(AtomicU64::new(0));
-        let accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let recorded_nanos = Arc::clone(&recorded_nanos);
-                move || {
-                    Ok(Box::new(SlowStateAccumulator {
-                        metric: Arc::new(DurationMetric(Arc::clone(&recorded_nanos))),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let accumulator = GroupsAccumulatorAdapter::new({
+            let recorded_nanos = Arc::clone(&recorded_nanos);
+            move || {
+                Ok(Box::new(SlowStateAccumulator {
+                    metric: Arc::new(DurationMetric(Arc::clone(&recorded_nanos))),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         let filter = BooleanArray::from(vec![true, false]);
@@ -1112,19 +1115,15 @@ mod tests {
 
     #[test]
     fn adapter_grouped_update_excludes_size_accounting_from_metric() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let recorded_nanos = Arc::new(AtomicU64::new(0));
-        let mut accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let recorded_nanos = Arc::clone(&recorded_nanos);
-                move || {
-                    Ok(Box::new(SlowSizeAccumulator {
-                        metric: Arc::new(DurationMetric(Arc::clone(&recorded_nanos))),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let mut accumulator = GroupsAccumulatorAdapter::new({
+            let recorded_nanos = Arc::clone(&recorded_nanos);
+            move || {
+                Ok(Box::new(SlowSizeAccumulator {
+                    metric: Arc::new(DurationMetric(Arc::clone(&recorded_nanos))),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1]));
         accumulator.update_batch(&[values], &[0], None, 1)?;
@@ -1181,27 +1180,25 @@ mod tests {
 
     #[test]
     fn adapter_keeps_tail_and_surviving_groups_after_error() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let created = Arc::new(AtomicUsize::new(0));
         let successful_group_rows = Arc::new(AtomicUsize::new(0));
-        let mut accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let created = Arc::clone(&created);
-                let successful_group_rows = Arc::clone(&successful_group_rows);
-                move || {
-                    let group = created.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(FailOnceAccumulator {
-                        fail_first_update: group == 1,
-                        successful_group_rows: Some(Arc::clone(&successful_group_rows)),
-                        allocation_bytes: 0,
-                        metric: None,
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let mut accumulator = GroupsAccumulatorAdapter::new({
+            let created = Arc::clone(&created);
+            let successful_group_rows = Arc::clone(&successful_group_rows);
+            move || {
+                let group = created.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(FailOnceAccumulator {
+                    fail_first_update: group == 1,
+                    successful_group_rows: Some(Arc::clone(&successful_group_rows)),
+                    allocation_bytes: 0,
+                    metric: None,
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
-        accumulator.make_accumulators_if_needed(3)?;
+        accumulator
+            .inner
+            .with_mut(|s| s.make_accumulators_if_needed(3))?;
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
         // Group 1 fails, so group 0 was updated and the tail group 2 was not
         // reached. Both keep their state and their index buffers.
@@ -1210,19 +1207,20 @@ mod tests {
                 .update_batch(&[Arc::clone(&values)], &[0, 1, 2], None, 3)
                 .is_err()
         );
-        assert_eq!(accumulator.states.len(), 3);
-        assert_eq!(
-            combined_size(&accumulator, &tracker),
-            expected_size(&accumulator)
-        );
+        assert_eq!(accumulator.inner.get().states.len(), 3);
+        assert_eq!(accumulator.size(), expected_size(&accumulator));
         assert!(
             accumulator
+                .inner
+                .get()
                 .states
                 .iter()
                 .all(|state| state.indices.is_empty())
         );
         assert!(
             accumulator
+                .inner
+                .get()
                 .states
                 .iter()
                 .all(|state| state.indices.capacity() > 0)
@@ -1238,65 +1236,56 @@ mod tests {
     #[test]
     fn adapter_reconciles_allocation_after_later_error_with_grouped_metric() -> Result<()>
     {
-        let tracker = MemoryAccount::default();
         let created = Arc::new(AtomicUsize::new(0));
         let successful_group_rows = Arc::new(AtomicUsize::new(0));
         let metric: Arc<dyn AggregateMetric> =
             Arc::new(CountingMetric(Arc::new(AtomicUsize::new(0))));
-        let mut accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let created = Arc::clone(&created);
-                let successful_group_rows = Arc::clone(&successful_group_rows);
-                move || {
-                    let group = created.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(FailOnceAccumulator {
-                        fail_first_update: group == 1,
-                        successful_group_rows: (group == 0)
-                            .then(|| Arc::clone(&successful_group_rows)),
-                        allocation_bytes: 0,
-                        metric: Some(Arc::clone(&metric)),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let mut accumulator = GroupsAccumulatorAdapter::new({
+            let created = Arc::clone(&created);
+            let successful_group_rows = Arc::clone(&successful_group_rows);
+            move || {
+                let group = created.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(FailOnceAccumulator {
+                    fail_first_update: group == 1,
+                    successful_group_rows: (group == 0)
+                        .then(|| Arc::clone(&successful_group_rows)),
+                    allocation_bytes: 0,
+                    metric: Some(Arc::clone(&metric)),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
-        accumulator.make_accumulators_if_needed(2)?;
+        accumulator
+            .inner
+            .with_mut(|s| s.make_accumulators_if_needed(2))?;
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         assert!(
             accumulator
                 .update_batch(&[values], &[0, 1], None, 2)
                 .is_err()
         );
-        assert_eq!(
-            combined_size(&accumulator, &tracker),
-            expected_size(&accumulator)
-        );
+        assert_eq!(accumulator.size(), expected_size(&accumulator));
         Ok(())
     }
 
     #[test]
     fn adapter_convert_to_state_records_metric_on_update_error() -> Result<()> {
-        let tracker = MemoryAccount::default();
         let created = Arc::new(AtomicUsize::new(0));
         let metric_updates = Arc::new(AtomicUsize::new(0));
         let metric: Arc<dyn AggregateMetric> =
             Arc::new(CountingMetric(Arc::clone(&metric_updates)));
-        let accumulator = GroupsAccumulatorAdapter::new(
-            {
-                let created = Arc::clone(&created);
-                move || {
-                    let group = created.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(FailOnceAccumulator {
-                        fail_first_update: group == 1,
-                        successful_group_rows: None,
-                        allocation_bytes: 0,
-                        metric: Some(Arc::clone(&metric)),
-                    }) as Box<dyn Accumulator>)
-                }
-            },
-            tracker.allocator(),
-        );
+        let accumulator = GroupsAccumulatorAdapter::new({
+            let created = Arc::clone(&created);
+            move || {
+                let group = created.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(FailOnceAccumulator {
+                    fail_first_update: group == 1,
+                    successful_group_rows: None,
+                    allocation_bytes: 0,
+                    metric: Some(Arc::clone(&metric)),
+                }) as Box<dyn Accumulator>)
+            }
+        });
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         assert!(accumulator.convert_to_state(&[values], None).is_err());
@@ -1308,15 +1297,11 @@ mod tests {
     /// for the smaller batches after it.
     #[test]
     fn adapter_releases_oversized_scratch() -> Result<()> {
-        let tracker = MemoryAccount::default();
         const NUM_GROUPS: usize = 2 * MAX_RETAINED_SCRATCH_ENTRIES;
-        let mut adapter = GroupsAccumulatorAdapter::new(
-            || {
-                Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
-                    as Box<dyn Accumulator>)
-            },
-            tracker.allocator(),
-        );
+        let mut adapter = GroupsAccumulatorAdapter::new(|| {
+            Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
+                as Box<dyn Accumulator>)
+        });
 
         // every row is a different group, so the scratch buffers need one
         // entry for each row
@@ -1324,28 +1309,31 @@ mod tests {
         let values: ArrayRef =
             Arc::new(Int64Array::from_iter_values(0..NUM_GROUPS as i64));
         adapter.update_batch(&[values], &group_indices, None, NUM_GROUPS)?;
-        let large_scratch = adapter.scratch.allocated_size();
+        let large_scratch = adapter.inner.get().scratch.allocated_size();
         assert!(large_scratch >= NUM_GROUPS * size_of::<usize>());
-        let size_after_large_batch = combined_size(&adapter, &tracker);
+        let size_after_large_batch = adapter.size();
 
         // a batch with one row shrinks each large buffer to
         // SCRATCH_RETAIN_RATIO times what it used: one group, two offsets and
         // one row index
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1]));
         adapter.update_batch(&[values], &[0], None, NUM_GROUPS)?;
-        let small_scratch = adapter.scratch.allocated_size();
+        let small_scratch = adapter.inner.get().scratch.allocated_size();
         assert!(small_scratch < large_scratch);
         assert_eq!(
-            adapter.scratch.groups_with_rows.capacity(),
-            SCRATCH_RETAIN_RATIO
-        );
-        assert_eq!(adapter.scratch.offsets.capacity(), 2 * SCRATCH_RETAIN_RATIO);
-        assert_eq!(
-            adapter.scratch.batch_indices.capacity(),
+            adapter.inner.get().scratch.groups_with_rows.capacity(),
             SCRATCH_RETAIN_RATIO
         );
         assert_eq!(
-            combined_size(&adapter, &tracker),
+            adapter.inner.get().scratch.offsets.capacity(),
+            2 * SCRATCH_RETAIN_RATIO
+        );
+        assert_eq!(
+            adapter.inner.get().scratch.batch_indices.capacity(),
+            SCRATCH_RETAIN_RATIO
+        );
+        assert_eq!(
+            adapter.size(),
             size_after_large_batch - large_scratch + small_scratch
         );
         Ok(())
@@ -1353,14 +1341,10 @@ mod tests {
 
     #[test]
     fn adapter_preserving_evaluation_uses_accumulator_contract() -> Result<()> {
-        let tracker = MemoryAccount::default();
-        let mut accumulator = GroupsAccumulatorAdapter::new(
-            || {
-                Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
-                    as Box<dyn Accumulator>)
-            },
-            tracker.allocator(),
-        );
+        let mut accumulator = GroupsAccumulatorAdapter::new(|| {
+            Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
+                as Box<dyn Accumulator>)
+        });
         let values = Arc::new(Int64Array::from(vec![Some(1), Some(5), Some(2), None]));
         accumulator.update_batch(&[values], &[0, 0, 1, 2], None, 4)?;
 
@@ -1397,100 +1381,167 @@ mod tests {
     /// and reused by the next batch.
     #[test]
     fn adapter_reuses_batch_indices_buffer_across_batches() -> Result<()> {
-        let tracker = MemoryAccount::default();
-        let mut adapter = GroupsAccumulatorAdapter::new(
-            || {
-                Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
-                    as Box<dyn Accumulator>)
-            },
-            tracker.allocator(),
-        );
-        adapter.make_accumulators_if_needed(2)?;
-        let allocation_before_update = combined_size(&adapter, &tracker);
+        let mut adapter = GroupsAccumulatorAdapter::new(|| {
+            Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
+                as Box<dyn Accumulator>)
+        });
+        adapter
+            .inner
+            .with_mut(|s| s.make_accumulators_if_needed(2))?;
+        let allocation_before_update = adapter.size();
         let values: ArrayRef = Arc::new(Int64Array::from(vec![3, 9, 4, 7]));
         let num_rows = values.len();
         let group_indices = [0, 0, 1, 1];
 
         adapter.update_batch(&[Arc::clone(&values)], &group_indices, None, 2)?;
         let retained_indices = adapter
+            .inner
+            .get()
             .states
             .iter()
             .map(|state| state.indices.capacity() * size_of::<u32>())
             .sum::<usize>();
         assert!(retained_indices > 0);
-        assert!(adapter.states.iter().all(|state| state.indices.is_empty()));
+        assert!(
+            adapter
+                .inner
+                .get()
+                .states
+                .iter()
+                .all(|state| state.indices.is_empty())
+        );
         // The indices buffer comes back from the take kernels without a copy
-        let indices_ptr = adapter.scratch.batch_indices.as_ptr();
-        let indices_capacity = adapter.scratch.batch_indices.capacity();
+        let indices_ptr = adapter.inner.get().scratch.batch_indices.as_ptr();
+        let indices_capacity = adapter.inner.get().scratch.batch_indices.capacity();
         assert!(indices_capacity >= num_rows);
-        let retained_scratch = adapter.scratch.allocated_size();
+        let retained_scratch = adapter.inner.get().scratch.allocated_size();
         assert!(retained_scratch > 0);
         assert_eq!(
-            combined_size(&adapter, &tracker),
+            adapter.size(),
             allocation_before_update + retained_indices + retained_scratch
         );
-        assert_eq!(combined_size(&adapter, &tracker), expected_size(&adapter));
+        assert_eq!(adapter.size(), expected_size(&adapter));
 
         // The take kernels only lend the buffer, so the next batch of the same
         // size reuses the same allocation instead of charging a new one
-        let size_after_first_batch = combined_size(&adapter, &tracker);
+        let size_after_first_batch = adapter.size();
         let filter = BooleanArray::from(vec![true, false, true, false]);
         adapter.update_batch(&[values], &group_indices, Some(&filter), 2)?;
-        assert_eq!(adapter.scratch.batch_indices.as_ptr(), indices_ptr);
-        assert_eq!(adapter.scratch.batch_indices.capacity(), indices_capacity);
-        assert_eq!(combined_size(&adapter, &tracker), size_after_first_batch);
+        assert_eq!(
+            adapter.inner.get().scratch.batch_indices.as_ptr(),
+            indices_ptr
+        );
+        assert_eq!(
+            adapter.inner.get().scratch.batch_indices.capacity(),
+            indices_capacity
+        );
+        assert_eq!(adapter.size(), size_after_first_batch);
         assert_eq!(
             adapter.evaluate(EmitTo::All)?.as_primitive::<Int64Type>(),
             &Int64Array::from(vec![Some(9), Some(7)])
         );
-        assert_eq!(combined_size(&adapter, &tracker), 0);
+        assert_eq!(adapter.size(), 0);
         Ok(())
     }
 
     #[test]
     fn adapter_partial_emit_releases_only_the_emitted_groups() -> Result<()> {
-        let tracker = MemoryAccount::default();
-        let mut adapter = GroupsAccumulatorAdapter::new(
-            || {
-                Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
-                    as Box<dyn Accumulator>)
-            },
-            tracker.allocator(),
-        );
+        let mut adapter = GroupsAccumulatorAdapter::new(|| {
+            Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)
+                as Box<dyn Accumulator>)
+        });
         let values: ArrayRef = Arc::new(Int64Array::from(vec![5, 1, 8, 2]));
         adapter.update_batch(&[values], &[0, 1, 2, 3], None, 4)?;
-        assert!(adapter.scratch.allocated_size() > 0);
-        let size_before = combined_size(&adapter, &tracker);
+        assert!(adapter.inner.get().scratch.allocated_size() > 0);
+        let size_before = adapter.size();
 
         let emitted = adapter.evaluate(EmitTo::First(2))?;
         assert_eq!(
             emitted.as_primitive::<Int64Type>(),
             &Int64Array::from(vec![Some(5), Some(1)])
         );
-        assert_eq!(adapter.states.len(), 2);
+        assert_eq!(adapter.inner.get().states.len(), 2);
         // Only the state slots that are left, their accumulators and row
         // indices, and the scratch buffers are still charged
-        assert_eq!(combined_size(&adapter, &tracker), expected_size(&adapter));
-        assert!(combined_size(&adapter, &tracker) < size_before);
+        assert_eq!(adapter.size(), expected_size(&adapter));
+        assert!(adapter.size() < size_before);
 
         // The states buffer kept room for the groups that were emitted
-        let states_capacity = adapter.states.capacity();
+        let states_capacity = adapter.inner.get().states.capacity();
         adapter.shrink_to_fit();
-        assert!(adapter.states.capacity() < states_capacity);
-        assert_eq!(adapter.scratch.allocated_size(), 0);
+        assert!(adapter.inner.get().states.capacity() < states_capacity);
+        assert_eq!(adapter.inner.get().scratch.allocated_size(), 0);
         assert!(
             adapter
+                .inner
+                .get()
                 .states
                 .iter()
                 .all(|state| state.indices.capacity() == 0)
         );
-        assert_eq!(combined_size(&adapter, &tracker), expected_size(&adapter));
+        assert_eq!(adapter.size(), expected_size(&adapter));
 
         assert_eq!(
             adapter.evaluate(EmitTo::All)?.as_primitive::<Int64Type>(),
             &Int64Array::from(vec![Some(8), Some(2)])
         );
-        assert_eq!(combined_size(&adapter, &tracker), 0);
+        assert_eq!(adapter.size(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_account_tracks_distinct_adapters_across_threads() -> Result<()> {
+        let account = MemoryAccount::default();
+        let make = || {
+            GroupsAccumulatorAdapter::new_with_account(
+                || Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)),
+                account.clone(),
+            )
+        };
+        let mut a = make();
+        let mut b = make();
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        a.update_batch(&[Arc::clone(&values)], &[0, 0, 0], None, 1)?;
+        b.update_batch(&[values], &[0, 1, 2], None, 3)?;
+        assert_eq!(a.size(), expected_size(&a));
+        assert_eq!(b.size(), expected_size(&b));
+        assert_eq!(
+            account.requested(),
+            a.inner.requested() + b.inner.requested()
+        );
+        std::thread::spawn(move || drop(a)).join().unwrap();
+        assert_eq!(account.requested(), b.inner.requested());
+        b.evaluate(EmitTo::First(2))?;
+        assert_eq!(b.size(), expected_size(&b));
+        assert_eq!(account.requested(), b.inner.requested());
+        drop(b);
+        assert_eq!(account.requested(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_arrow_indices_outlive_the_adapter() -> Result<()> {
+        let account = MemoryAccount::default();
+        let mut adapter = GroupsAccumulatorAdapter::new_with_account(
+            || Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)),
+            account.clone(),
+        );
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        adapter.update_batch(&[values], &[0, 1, 0], None, 2)?;
+        let owner = adapter.inner.with_mut(|state| {
+            let batch = &mut state.scratch.batch_indices;
+            let empty = TrackedVec::new_in(batch.allocator().clone());
+            std::mem::replace(batch, empty)
+        });
+        let retained = owner.capacity() * size_of::<u32>();
+        let indices = ScalarBuffer::<u32>::from_owner(owner);
+        let shared = indices.clone();
+        assert!(indices.try_into_owner::<TrackedVec<u32>>().is_err());
+        drop(adapter);
+        assert!(retained > 0);
+        assert_eq!(account.requested(), retained);
+        std::thread::spawn(move || drop(shared)).join().unwrap();
+        assert_eq!(account.requested(), 0);
         Ok(())
     }
 }

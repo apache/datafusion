@@ -14,7 +14,7 @@ use datafusion_common::{Result, assert_eq_or_internal_err};
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
-    AggregateTableMemory, HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
+    HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
 };
 use crate::metrics::BaselineMetrics;
 
@@ -91,7 +91,6 @@ impl AggregateHashTable<PartialMarker> {
                 batch_group_indices: Default::default(),
                 accumulators,
             }),
-            memory: AggregateTableMemory::new(&self.memory.account),
             _mode: PhantomData,
         })
     }
