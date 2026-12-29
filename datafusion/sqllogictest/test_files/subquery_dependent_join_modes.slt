@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for the option `datafusion.optimizer.dependent_join_decorrelation`:
+# its values, and which rules decorrelate a subquery in each mode. The
+# tests of the rule `DecorrelateDependentJoins` itself are in
+# subquery_dependent_join.slt.
+
+statement ok
+SET datafusion.catalog.information_schema = true;
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation after_existing
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'EXCLUSIVE';
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation exclusive
+
+statement error Invalid dependent join decorrelation mode: on\. Expected one of: off, after_existing, exclusive
+SET datafusion.optimizer.dependent_join_decorrelation = 'on';
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+query TT
+SHOW datafusion.optimizer.dependent_join_decorrelation
+----
+datafusion.optimizer.dependent_join_decorrelation off
+
+statement ok
+RESET datafusion.catalog.information_schema;
+
+statement ok
+CREATE TABLE t(a INT) AS VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE u(b INT) AS VALUES (1), (10);
+
+# With `after_existing`, the existing rules still decorrelate the subqueries
+# they handle.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+# With `exclusive`, the existing rules leave every subquery to
+# DecorrelateDependentJoins. A subquery that it declines stays in the plan.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a);
+----
+1
+
+query error Physical plan does not support logical expression Exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a GROUP BY u.b HAVING u.b > min(t.a));
+
+# The rule declines this subquery in the first optimizer pass, and
+# `push_down_filter` then moves the filter that holds it below the alias `o`.
+# In the second pass, the outer reference `o.a` names a column that the
+# filter's input doesn't have, so the rule declines again instead of leaving
+# the reference in the plan (#28407).
+query error Physical plan does not support logical expression Exists
+SELECT o.a FROM t AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.b = o.a GROUP BY u.b HAVING u.b > min(o.a));
+
+# The existing rules decline this subquery in the first optimizer pass, and
+# with `after_existing`, DecorrelateDependentJoins takes it there.
+
+statement ok
+CREATE TABLE v(c INT, d INT) AS VALUES (1, 1), (2, 3);
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'after_existing';
+
+query I
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN v ON (u.b = v.c AND v.d = t.a));
+----
+1
+
+# A subquery in `ORDER BY` that reads a column the select list leaves out.
+# The analyzer rule moves the subquery into the projection that the select
+# list makes, which reads `v.d` from its input. `ScalarSubqueryToJoin` then
+# decorrelates it. Expected rows from DuckDB.
+query I
+SELECT c FROM v ORDER BY (SELECT max(b) FROM u WHERE u.b = v.d) NULLS FIRST;
+----
+2
+1
+
+statement ok
+DROP TABLE v;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+# With the option off, the analyzer rejects a correlated scalar subquery in
+# `ORDER BY`, as it does on main.
+query error Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes
+SELECT a FROM t ORDER BY (SELECT max(b) FROM u WHERE u.b = t.a);
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE u;

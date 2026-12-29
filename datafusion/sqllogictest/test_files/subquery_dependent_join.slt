@@ -1,0 +1,3212 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for the rule `DecorrelateDependentJoins`. The file runs with
+# `dependent_join_decorrelation = 'exclusive'`, so the existing decorrelation
+# rules leave every subquery to the rule. subquery_dependent_join_modes.slt
+# tests the option itself.
+#
+# EXPLAIN prints logical plans only. A record shows a plan only where the plan
+# is what the test checks, such as a removal that builds no binding domain.
+
+statement ok
+SET datafusion.optimizer.dependent_join_decorrelation = 'exclusive';
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+statement ok
+CREATE TABLE t(a INT) AS VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE u(b INT) AS VALUES (1), (10);
+
+# DecorrelateDependentJoins removes a dependent join whose right input reads no
+# binding. Expected rows from DuckDB.
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+----
+1
+2
+NULL
+
+query I rowsort
+SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.b > 5);
+----
+
+query I rowsort
+SELECT a FROM t WHERE a > 1 AND NOT EXISTS (SELECT 1 FROM u WHERE u.b > 50);
+----
+2
+
+query I rowsort
+SELECT a FROM t WHERE EXISTS (SELECT a FROM t WHERE a = 2);
+----
+1
+2
+NULL
+
+# A correlated scalar subquery over an aggregate without GROUP BY. Expected
+# rows from DuckDB.
+query II rowsort
+SELECT a, (SELECT max(b) FROM u WHERE u.b = t.a) FROM t;
+----
+1 1
+2 NULL
+NULL NULL
+
+# correlated_count_with_having_on_outer_column in subquery_decorrelation.slt.
+# With `after_existing`, ScalarSubqueryToJoin raises an error for it before
+# DecorrelateDependentJoins runs. Expected rows from DuckDB.
+query III
+SELECT x.a, x.d, (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d) ORDER BY x.d, x.a;
+----
+1 1 1
+2 1 NULL
+1 9 NULL
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE u;
+
+# DecorrelateDependentJoins pushes a dependent join through `Filter`,
+# `Projection` and `Union`. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE t1(a INT, b INT) AS VALUES (1, 10), (1, 11), (2, 20), (3, 30), (NULL, 40), (4, NULL);
+
+statement ok
+CREATE TABLE t2(a INT, b INT) AS VALUES (1, 10), (NULL, 0), (4, 99);
+
+statement ok
+CREATE TABLE t3(a INT, b INT) AS VALUES (3, 30), (5, 50);
+
+query I rowsort
+SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+1
+1
+3
+4
+
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+2 20
+NULL 40
+
+# The binding NULL has a match in t2, so the final join must treat NULL as
+# equal to NULL.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a IS NOT DISTINCT FROM t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+NULL 40
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b = t1.b UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b = t1.b);
+----
+1 10
+3 30
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a > t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < t1.a);
+----
+1 10
+1 11
+2 20
+3 30
+4 NULL
+
+# Outer columns in the select lists of the branches.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t1.b FROM t2 WHERE t2.a = t1.a UNION ALL SELECT t3.b + t1.b FROM t3 WHERE t3.a = t1.a);
+----
+1 10
+1 11
+3 30
+4 NULL
+
+query I rowsort
+SELECT a FROM t1 WHERE a > 1 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.a = t1.a);
+----
+3
+4
+
+# A left input with a volatile expression could return different rows each
+# time it is evaluated, so it is materialized. The second input of the union
+# reads the binding in an inequality, so the rule builds D and reads the left
+# input twice.
+query II rowsort
+SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < s.a);
+----
+1 10
+1 11
+4 NULL
+
+query TT
+EXPLAIN SELECT s.a, s.b FROM (SELECT a, b, random() AS r FROM t1) AS s WHERE s.r >= 0 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a = s.a UNION ALL SELECT 1 FROM t3 WHERE t3.a < s.a);
+----
+logical_plan
+01)MaterializedCte: name=__dj_left_2
+02)--SubqueryAlias: s
+03)----Projection: t1.a, t1.b
+04)------Filter: r >= Float64(0)
+05)--------Projection: t1.a, t1.b, random() AS r
+06)----------TableScan: t1 projection=[a, b]
+07)--MaterializedCte: name=__dj_domain_4
+08)----Aggregate: groupBy=[[__dj_binding_3]], aggr=[[]]
+09)------Projection: s.a AS __dj_binding_3
+10)--------MaterializedCteScan: name=__dj_left_2 projection=[a]
+11)----LeftSemi Join: s.a = __dj_right_1.__dj_binding_3
+12)------MaterializedCteScan: name=__dj_left_2
+13)------SubqueryAlias: __dj_right_1
+14)--------Union
+15)----------Projection: t2.a AS __dj_binding_3
+16)------------Filter: t2.a IS NOT NULL
+17)--------------TableScan: t2 projection=[a]
+18)----------Projection: __dj_binding_3
+19)------------Inner Join:  Filter: t3.a < __dj_binding_3
+20)--------------TableScan: t3 projection=[a]
+21)--------------MaterializedCteScan: name=__dj_domain_4
+
+# The other conjuncts of the filter go below the dependent join. The left input
+# is then the comma join with its join condition, which push_down_filter turns
+# into an inner join inside the materialized left input, not a cross join.
+query III rowsort
+SELECT t1.a, t1.b, t2.b FROM t1, t2 WHERE t1.a = t2.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a UNION ALL SELECT 1 FROM t3 WHERE t3.b = t2.b + 40);
+----
+1 10 10
+1 11 10
+
+# A join whose condition reads a binding, below an aliased outer table.
+# Expected rows from DuckDB.
+
+query II
+SELECT o.a, o.b FROM t1 o WHERE EXISTS (SELECT 1 FROM t2 JOIN t1 x ON t2.a = x.a AND x.a = o.a) ORDER BY o.a, o.b;
+----
+1 10
+1 11
+4 NULL
+
+# The outer subquery reads t1.a only inside the inner subquery. The reference
+# resolves to t1, so it is a binding of the outer dependent join, which
+# removes the inner one while it is pushed down. Expected rows from DuckDB.
+query II
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a AND t3.b > t2.b));
+----
+3 30
+
+# The push-down replaces the outer reference in the inner projection, whose
+# column has no alias. The outer projection reads it by its original name.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT * FROM (SELECT t2.b + t1.b FROM t2 WHERE t2.a = t1.a));
+----
+1 10
+1 11
+4 NULL
+
+# When the right input reads bindings only in filters with a path of filters and
+# projections to the top, DecorrelateDependentJoins moves those conjuncts into
+# the join condition and builds no binding domain. Expected rows from DuckDB.
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b > 5);
+----
+1 10
+1 11
+4 NULL
+
+query TT
+EXPLAIN SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b > 5);
+----
+logical_plan
+01)LeftSemi Join: t1.a = __dj_right_1.a
+02)--TableScan: t1 projection=[a, b]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: t2.a
+05)------Filter: t2.b > Int32(5)
+06)--------TableScan: t2 projection=[a, b]
+
+# A non-equi conjunct that reads a binding, and NULLs on both sides.
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b <> t1.b);
+----
+1 10
+2 20
+3 30
+4 NULL
+NULL 40
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b AS x FROM t2 WHERE t2.a IS NOT DISTINCT FROM t1.a);
+----
+1 10
+1 11
+4 NULL
+NULL 40
+
+# The conjunct reads the column `k` of the inner projection. The outer
+# projection returns another expression as `k`, so the rule can't add the inner
+# `k` to its output.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT CAST(k + 100 AS INT) AS k FROM (SELECT t2.a AS k FROM t2) WHERE k = t1.a));
+----
+1 10
+1 11
+4 NULL
+
+# A subquery inside the right input that reads only columns of the right input
+# stays in the plan, and is decorrelated in the next optimizer pass.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND EXISTS (SELECT 1 FROM t3 WHERE t3.b > t2.b));
+----
+1 10
+1 11
+
+# Without `GROUP BY`, an aggregate returns a row also for a binding without
+# input rows, with the value on empty input. Substitution gives the rows of
+# `t2` the binding `t2.a`, so the rule groups by it and joins with a left join,
+# as `PullUpCorrelatedExpr` does, which gives a binding without a group the
+# value on empty input. The rule evaluates the `HAVING` on the joined row.
+# Expected rows from DuckDB.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING count(*) = 0);
+----
+2 20
+3 30
+NULL 40
+
+# An inequality gives no column to substitute, so the rule pushes the dependent
+# join through the aggregate instead, by grouping by the columns of the binding domain as
+# well. A left join of D with the groups gives a binding without input rows
+# the value on empty input.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a > t1.a HAVING count(*) = 0);
+----
+4 NULL
+NULL 40
+
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT sum(t2.b) FROM t2 WHERE t2.a = t1.a HAVING sum(t2.b) IS NULL);
+----
+2 20
+3 30
+NULL 40
+
+# Wrong today with `off`: the existing rules return only the rows with a match.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.a = t1.a HAVING t1.a > 1);
+----
+2 20
+3 30
+4 NULL
+
+# An aggregate argument that reads a binding and a column of the subquery.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT sum(t2.b + t1.b) FROM t2 WHERE t2.a = t1.a HAVING sum(t2.b + t1.b) > 20);
+----
+1 11
+
+query II rowsort
+SELECT a, b FROM t1 WHERE NOT EXISTS (SELECT t2.b FROM t2 WHERE t2.a = t1.a GROUP BY t2.b HAVING count(*) > 0);
+----
+2 20
+3 30
+NULL 40
+
+# The aggregate groups by a column of the outer query, which has one value for
+# each binding.
+query II rowsort
+SELECT a, b FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t2.b < t1.b GROUP BY t1.a HAVING count(*) > 1);
+----
+1 11
+2 20
+3 30
+NULL 40
+
+# SQL evaluates an aggregate over columns of the outer query only in the outer
+# query, where this one is not allowed. DuckDB: "WHERE clause cannot contain
+# aggregates". The rule declines it.
+query error Physical plan does not support logical expression Exists
+SELECT a, b FROM t1 WHERE EXISTS (SELECT t2.b FROM t2 GROUP BY t2.b HAVING t2.b > min(t1.b));
+
+# The pulled-up predicates read two columns named `a` of the right input. The
+# alias that the rule gives the right input renames the second one. Expected
+# rows from DuckDB.
+query II
+SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 x, t2 y WHERE x.a = t1.a AND y.a = t1.a + 3) ORDER BY a, b;
+----
+1 10
+1 11
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t3;
+
+# `max` doesn't read the left join's right input, so an earlier rule removes
+# the join, and with it the subquery's only outer reference. The subquery still
+# lists `so.b` in its outer reference columns, so the physical planner can't
+# plan it as uncorrelated. Expected rows from DuckDB.
+statement ok
+CREATE TABLE so(a INT, b INT) AS VALUES (1, 1), (2, NULL);
+
+statement ok
+CREATE TABLE si(a INT, b INT) AS VALUES (1, 5), (2, 7);
+
+statement ok
+CREATE TABLE sj(a INT, c INT) AS VALUES (1, 1);
+
+query II
+SELECT so.a, (SELECT max(si.b) FROM si LEFT JOIN (SELECT * FROM sj WHERE sj.c = so.b) j ON j.a = si.a) AS v FROM so ORDER BY so.a;
+----
+1 7
+2 7
+
+statement ok
+DROP TABLE so;
+
+statement ok
+DROP TABLE si;
+
+statement ok
+DROP TABLE sj;
+
+# A scalar subquery whose aggregate groups only by a column that the
+# correlation compares with the outer row returns at most one row per outer
+# row. An outer row without a group gets NULL, also from `count`. Expected rows
+# from DuckDB.
+statement ok
+CREATE TABLE go(a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL), (NULL, 4);
+
+statement ok
+CREATE TABLE gi(a INT, b INT) AS VALUES (1, 10), (1, 11), (2, 20), (NULL, 30);
+
+query II
+SELECT go.a, (SELECT max(gi.b) FROM gi WHERE gi.a = go.a AND gi.b <> 11 GROUP BY gi.a) AS v FROM go ORDER BY go.a;
+----
+1 10
+2 20
+3 NULL
+NULL NULL
+
+query II
+SELECT go.a, (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.a) AS v FROM go ORDER BY go.a;
+----
+1 2
+2 1
+3 NULL
+NULL NULL
+
+# Type coercion casts `gi.a` to the type of `go.b - 1`. The cast keeps distinct
+# values distinct, so the comparison still fixes the group.
+
+query II
+SELECT go.b, (SELECT sum(gi.b) FROM gi WHERE gi.a = go.b - 1 GROUP BY gi.a) AS v FROM go ORDER BY go.b;
+----
+1 NULL
+2 21
+4 NULL
+NULL NULL
+
+# The equality `gi.a = go.a` makes the binding equal to `gi.a` below the
+# aggregate, so the aggregate groups by `gi.a` under the binding's name,
+# without D.
+query IB
+SELECT go.a, go.b IN (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.b) AS r FROM go ORDER BY go.a;
+----
+1 true
+2 false
+3 false
+NULL false
+
+query TT
+EXPLAIN SELECT go.a, go.b IN (SELECT count(*) FROM gi WHERE gi.a = go.a GROUP BY gi.b) AS r FROM go;
+----
+logical_plan
+01)Projection: go.a, __dj_right_1.mark AS r
+02)--LeftMark Join: CAST(go.b AS Int64) = __dj_right_1.count(*), go.a = __dj_right_1.__dj_binding_3 null_aware
+03)----TableScan: go projection=[a, b]
+04)----SubqueryAlias: __dj_right_1
+05)------Projection: count(Int64(1)) AS count(*), __dj_binding_3
+06)--------Aggregate: groupBy=[[gi.b, __dj_binding_3]], aggr=[[count(Int64(1))]]
+07)----------Projection: gi.b, gi.a AS __dj_binding_3
+08)------------Filter: gi.a IS NOT NULL
+09)--------------TableScan: gi projection=[a, b]
+
+# A predicate that reads only columns the aggregate groups by keeps or drops
+# whole groups, so it moves above the aggregate, also when it is an
+# inequality, and the subquery needs no D.
+query I
+SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.a >= go.a GROUP BY gi.a HAVING count(*) > 1) ORDER BY go.a;
+----
+1
+
+query TT
+EXPLAIN SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.a >= go.a GROUP BY gi.a HAVING count(*) > 1);
+----
+logical_plan
+01)LeftSemi Join:  Filter: __dj_right_1.a >= go.a
+02)--TableScan: go projection=[a]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: gi.a
+05)------Filter: count(Int64(1)) > Int64(1)
+06)--------Aggregate: groupBy=[[gi.a]], aggr=[[count(Int64(1))]]
+07)----------TableScan: gi projection=[a]
+
+# An inequality on a column the aggregate doesn't group by gives no column to
+# substitute, so the subquery gets D.
+query I
+SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.b > go.b * 10 GROUP BY gi.a HAVING count(*) > 1) ORDER BY go.a;
+----
+
+# `GROUP BY` puts `-0.0` and `0.0` in one group, but `1 / fi.k > fo.x` tells
+# them apart, so a predicate on a float column doesn't move above the
+# aggregate. Only the row with `0.0` passes the filter, which leaves a group of
+# one row. DuckDB stores `-0.0` as `0.0`, so the expected rows are derived by
+# hand.
+statement ok
+CREATE TABLE fo(id INT, x DOUBLE) AS VALUES (1, 0.0);
+
+statement ok
+CREATE TABLE fi(k DOUBLE) AS VALUES (-0.0), (0.0);
+
+query I
+SELECT fo.id FROM fo WHERE EXISTS (SELECT 1 FROM fi WHERE 1 / fi.k > fo.x GROUP BY fi.k HAVING count(*) = 2);
+----
+
+statement ok
+DROP TABLE fo;
+
+statement ok
+DROP TABLE fi;
+
+# An aggregate without `GROUP BY` returns a row also when `go.a > 1` drops
+# every row of its input, so that predicate doesn't move above it.
+query II
+SELECT go.a, (SELECT count(*) FROM gi WHERE go.a > 1) AS c FROM go ORDER BY go.a;
+----
+1 0
+2 4
+3 4
+NULL 0
+
+# The same holds for the empty grouping set.
+query II
+SELECT go.a, (SELECT count(*) FROM (SELECT gi.a FROM gi WHERE go.a > 1 GROUP BY GROUPING SETS ((gi.a), ())) s) AS c FROM go ORDER BY go.a;
+----
+1 1
+2 4
+3 4
+NULL 1
+
+# The empty grouping set of a `ROLLUP` returns a row also for an outer row
+# without inner rows, so grouping sets get D as well.
+query I
+SELECT go.a FROM go WHERE EXISTS (SELECT 1 FROM gi WHERE gi.a = go.a GROUP BY ROLLUP(gi.b)) ORDER BY go.a;
+----
+1
+2
+3
+NULL
+
+# Grouped by a column that the correlation compares with `<`, the subquery can
+# return several rows per outer row, so the rule declines it. DuckDB: "More
+# than one row returned by a subquery used as an expression".
+statement error Physical plan does not support logical expression ScalarSubquery
+SELECT go.a, (SELECT max(gi.b) FROM gi WHERE gi.a < go.a GROUP BY gi.a) AS v FROM go;
+
+# '1' and '01' are one value after the cast but two groups, so the rule
+# declines. DuckDB: "More than one row returned by a subquery used as an
+# expression".
+statement ok
+CREATE TABLE gs(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20);
+
+statement error Physical plan does not support logical expression ScalarSubquery
+SELECT go.a, (SELECT max(gs.v) FROM gs WHERE CAST(gs.k AS INT) = go.a GROUP BY gs.k) AS v FROM go;
+
+statement ok
+DROP TABLE gs;
+
+statement ok
+DROP TABLE go;
+
+statement ok
+DROP TABLE gi;
+
+# An aggregate without `GROUP BY` returns a row also for a binding without
+# input rows. When substitution removes D from the aggregate's input, the rule
+# groups by the bindings and joins with a left join, as `PullUpCorrelatedExpr`
+# does, and gives a binding without a group the values on empty input.
+# Expected rows from DuckDB.
+statement ok
+CREATE TABLE co(id INT, k INT) AS VALUES (1, 1), (2, 2), (3, 3), (4, NULL);
+
+statement ok
+CREATE TABLE ci(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 30), (NULL, 40);
+
+query II
+SELECT id, (SELECT count(*) + 2 FROM ci WHERE ci.k = co.k) FROM co ORDER BY id;
+----
+1 4
+2 3
+3 2
+4 2
+
+# The outer projection returns the count under the name `k` of the column that
+# the equality substitutes.
+query II
+SELECT id, (SELECT CAST(count(*) AS INT) AS k FROM (SELECT ci.v / 10 AS k FROM ci) WHERE k = co.k) FROM co ORDER BY id;
+----
+1 1
+2 1
+3 1
+4 0
+
+# The operators above the aggregate are evaluated on the joined row, where a
+# binding without input rows has the values on empty input. A `HAVING` that is
+# false for them gives such a binding no row, as a group that it removes.
+query II
+SELECT id, (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) > 1) FROM co ORDER BY id;
+----
+1 2
+2 NULL
+3 NULL
+4 NULL
+
+# A `HAVING` that is true for them gives such a binding a row, and a group that
+# it removes gets NULL.
+query II
+SELECT id, (SELECT count(*) + 2 FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co ORDER BY id;
+----
+1 NULL
+2 3
+3 2
+4 2
+
+query TT
+EXPLAIN SELECT id, (SELECT count(*) + 2 FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co;
+----
+logical_plan
+01)Projection: co.id, CASE WHEN __common_expr_1 < Int64(2) IS TRUE THEN __common_expr_1 + Int64(2) END AS count(*) + Int64(2)
+02)--Projection: CASE WHEN __dj_right_1.__dj_present_5 IS NULL THEN Int64(0) ELSE __dj_right_1.count(Int64(1)) END AS __common_expr_1, co.id
+03)----Left Join: co.k = __dj_right_1.__dj_binding_3
+04)------TableScan: co projection=[id, k]
+05)------SubqueryAlias: __dj_right_1
+06)--------Projection: __dj_binding_3, count(Int64(1)), Boolean(true) AS __dj_present_5
+07)----------Aggregate: groupBy=[[__dj_binding_3]], aggr=[[count(Int64(1))]]
+08)------------Projection: ci.k AS __dj_binding_3
+09)--------------Filter: ci.k IS NOT NULL
+10)----------------TableScan: ci projection=[k]
+
+query II
+SELECT id, (SELECT max(v) FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co ORDER BY id;
+----
+1 NULL
+2 30
+3 NULL
+4 NULL
+
+# The `HAVING` and the outer filter become one condition.
+query II
+SELECT id, (SELECT c FROM (SELECT count(*) AS c FROM ci WHERE ci.k = co.k HAVING count(*) < 2) WHERE c > 0) FROM co ORDER BY id;
+----
+1 NULL
+2 1
+3 NULL
+4 NULL
+
+# A volatile `HAVING` would be evaluated in more than one place, so the
+# subquery gets D.
+query II
+SELECT id, (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) < random() * 0 + 1) FROM co ORDER BY id;
+----
+1 NULL
+2 NULL
+3 0
+4 0
+
+query II
+SELECT id, (SELECT count(*) FROM ci WHERE ci.k = co.k AND ci.v = co.id * 10) FROM co ORDER BY id;
+----
+1 1
+2 0
+3 0
+4 0
+
+# The guard restricts the join, and the `CASE` reads the subquery's value only
+# where the guard is true.
+query II
+SELECT id, CASE WHEN co.id > 1 THEN (SELECT count(*) FROM ci WHERE ci.k = co.k) END FROM co ORDER BY id;
+----
+1 NULL
+2 1
+3 0
+4 0
+
+# A lateral join returns the row of a binding without input rows. One whose
+# `HAVING` removes a group returns no row for it.
+query II
+SELECT co.id, s.c FROM co, LATERAL (SELECT count(*) AS c FROM ci WHERE ci.k = co.k) s ORDER BY co.id;
+----
+1 2
+2 1
+3 0
+4 0
+
+query II
+SELECT co.id, s.c FROM co, LATERAL (SELECT count(*) AS c FROM ci WHERE ci.k = co.k HAVING count(*) < 2) s ORDER BY co.id;
+----
+2 1
+3 0
+4 0
+
+query II
+SELECT co.id, s.c FROM co LEFT JOIN LATERAL (SELECT count(*) AS c FROM ci WHERE ci.k = co.k HAVING count(*) < 2) s ON true ORDER BY co.id;
+----
+1 NULL
+2 1
+3 0
+4 0
+
+query I
+SELECT id FROM co WHERE NOT EXISTS (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) < 2) ORDER BY id;
+----
+1
+
+query IB
+SELECT id, EXISTS (SELECT count(*) FROM ci WHERE ci.k = co.k HAVING count(*) < 2) FROM co ORDER BY id;
+----
+1 false
+2 true
+3 true
+4 true
+
+statement ok
+DROP TABLE co;
+
+statement ok
+DROP TABLE ci;
+
+# A `DISTINCT` under a subquery that asks only whether a matching row exists.
+# Expected rows from DuckDB.
+statement ok
+CREATE TABLE xo(id INT, k INT, t INT) AS VALUES (1, 1, 10), (2, 2, 30), (3, 3, 99), (4, NULL, 10);
+
+statement ok
+CREATE TABLE xi(k INT, v INT) AS VALUES (1, 10), (2, 10), (2, 20), (3, NULL), (NULL, 30);
+
+# `NOT EXISTS` and `IN` ignore repeated rows, so the rule drops the `DISTINCT`
+# and pulls the inequality up, without D.
+query I
+SELECT xo.id FROM xo WHERE NOT EXISTS (SELECT DISTINCT xi.v FROM xi WHERE xi.k > xo.k) ORDER BY xo.id;
+----
+3
+4
+
+query TT
+EXPLAIN SELECT xo.id FROM xo WHERE NOT EXISTS (SELECT DISTINCT xi.v FROM xi WHERE xi.k > xo.k);
+----
+logical_plan
+01)Projection: xo.id
+02)--LeftAnti Join:  Filter: __dj_right_1.k > xo.k
+03)----TableScan: xo projection=[id, k]
+04)----SubqueryAlias: __dj_right_1
+05)------TableScan: xi projection=[k]
+
+query IB
+SELECT xo.id, xo.t IN (SELECT DISTINCT xi.v FROM xi WHERE xi.k >= xo.k) AS r FROM xo ORDER BY xo.id;
+----
+1 true
+2 NULL
+3 NULL
+4 false
+
+# A lateral join returns each row of the subquery, so the repeated values would
+# show: the subquery gets D.
+query II
+SELECT xo.id, s.v FROM xo, LATERAL (SELECT DISTINCT xi.v FROM xi WHERE xi.k >= xo.k) AS s ORDER BY xo.id, s.v;
+----
+1 10
+1 20
+1 NULL
+2 10
+2 20
+2 NULL
+3 NULL
+
+statement ok
+DROP TABLE xo;
+
+statement ok
+DROP TABLE xi;
+
+# A scalar subquery without an aggregate returns at most one row per outer row
+# when its filter fixes every column of a unique key, or when it reads a
+# relation of one row. The analyzer accepts these subqueries for the same
+# reason. Expected rows from DuckDB.
+statement ok
+CREATE TABLE uo(a INT, b INT) AS VALUES (1, 10), (2, 99), (3, 30), (NULL, 40);
+
+statement ok
+CREATE TABLE uk(id INT PRIMARY KEY, v INT) AS VALUES (1, 10), (2, 20), (4, 40);
+
+query II
+SELECT uo.a, (SELECT uk.v FROM uk WHERE uk.id = uo.a) AS v FROM uo ORDER BY uo.a;
+----
+1 10
+2 20
+3 NULL
+NULL NULL
+
+query I
+SELECT uo.a FROM uo WHERE uo.b = (SELECT uk.v FROM uk WHERE uk.id = uo.a) ORDER BY uo.a;
+----
+1
+
+query II
+SELECT uo.a, (SELECT x FROM (SELECT 1 AS x) WHERE x = uo.a) AS v FROM uo ORDER BY uo.a;
+----
+1 1
+2 NULL
+3 NULL
+NULL NULL
+
+statement ok
+DROP TABLE uo;
+
+statement ok
+DROP TABLE uk;
+
+# DecorrelateDependentJoins pushes a dependent join through grouping sets by
+# putting the columns of D in every set. An empty grouping set returns a row on
+# empty input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE gso(a INT, c INT) AS VALUES (1, 1), (2, 2), (3, 9), (4, NULL);
+
+statement ok
+CREATE TABLE gsi(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 2), (NULL, 2), (5, NULL);
+
+# `IN`: the empty set's row has a NULL `b`, which matches nothing.
+query II
+SELECT a, c FROM gso WHERE c IN (SELECT gsi.b FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+1 1
+2 2
+
+# `NOT IN`: for an outer row without matching input rows, the empty set still
+# returns a row with a NULL `b`, so the result is NULL.
+query II
+SELECT a, c FROM gso WHERE c NOT IN (SELECT gsi.b FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+
+# `EXISTS`: the empty set returns a row even for an outer row without input
+# rows.
+query II
+SELECT a, c FROM gso WHERE EXISTS (SELECT 1 FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) ORDER BY a, c;
+----
+1 1
+2 2
+3 9
+4 NULL
+
+# `NOT EXISTS` without an empty set.
+query II
+SELECT a, c FROM gso WHERE NOT EXISTS (SELECT 1 FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), (gsi.a))) ORDER BY a, c;
+----
+3 9
+4 NULL
+
+# The empty set's `count(*)` is 0 for an outer row without input rows.
+query IIB
+SELECT a, c, c IN (SELECT count(*) FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), ())) AS m FROM gso ORDER BY a, c;
+----
+1 1 false
+2 2 true
+3 9 false
+4 NULL NULL
+
+# `ROLLUP`.
+query II
+SELECT a, c FROM gso WHERE 2 IN (SELECT count(*) FROM gsi WHERE gsi.a = gso.a GROUP BY ROLLUP (gsi.a, gsi.b)) ORDER BY a, c;
+----
+
+# `GROUPING()` over `CUBE` reads the grouping id, whose layout the push-down
+# keeps.
+query II
+SELECT a, (SELECT sum(g) FROM (SELECT GROUPING(gsi.a, gsi.b) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY CUBE (gsi.a, gsi.b)) s) AS v FROM gso ORDER BY a, v;
+----
+1 7
+2 7
+3 3
+4 3
+
+# Two empty sets give an outer row without input rows two rows.
+query II
+SELECT a, (SELECT count(*) FROM (SELECT GROUPING(gsi.b) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.b), (), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 3
+2 3
+3 2
+4 2
+
+# The empty set's `count(*)` on empty input.
+query II
+SELECT a, (SELECT max(n) FROM (SELECT count(*) AS n FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.a), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 2
+2 2
+3 0
+4 0
+
+# Identical sets differ only in the ordinal of the grouping id.
+query IT
+SELECT a, (SELECT string_agg(CAST(g AS VARCHAR), '|' ORDER BY g) FROM (SELECT GROUPING(gsi.a) AS g FROM gsi WHERE gsi.b = gso.c GROUP BY GROUPING SETS ((gsi.a), (gsi.a), ())) s) AS v FROM gso ORDER BY a, v;
+----
+1 0|0|0|0|1
+2 0|0|0|0|1
+3 1
+4 1
+
+statement ok
+DROP TABLE gso;
+
+statement ok
+DROP TABLE gsi;
+
+# Mark joins and IN. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE mo(id INT, k INT, p INT) AS VALUES (1, 1, 10), (2, NULL, 10), (3, 3, 30), (4, 2, 10), (5, NULL, NULL), (6, 1, NULL), (7, 4, 40), (8, 1, 99);
+
+statement ok
+CREATE TABLE mi(k INT, v INT) AS VALUES (1, 10), (NULL, 10), (NULL, NULL), (2, 20), (3, NULL), (3, 31), (4, 40);
+
+# `EXISTS` under `OR` becomes a dependent join of kind mark.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 1 OR EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+3
+4
+6
+7
+8
+
+# `EXISTS` and `NOT EXISTS` in a projection.
+query IBB
+SELECT mo.id, EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k) AS e, NOT EXISTS (SELECT 1 FROM mi WHERE mi.k = mo.k AND mi.v > 15) AS ne FROM mo ORDER BY mo.id;
+----
+1 true true
+2 false true
+3 true false
+4 true false
+5 false true
+6 true true
+7 true false
+8 true true
+
+# `IN` under `OR`. Row 5 has a NULL `IN` value, which the `OR` keeps.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+1
+5
+7
+
+# The filter keeps the same rows whether the `IN` under `OR` is NULL or FALSE,
+# so a plain mark join replaces the null-aware one. Unlike a null-aware one,
+# it can be swapped to build on the subquery (`RightMark`).
+query TT
+EXPLAIN SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k);
+----
+logical_plan
+01)Projection: mo.id
+02)--Filter: mo.id = Int32(5) OR __dj_right_1.mark
+03)----Projection: mo.id, __dj_right_1.mark
+04)------LeftMark Join: mo.p = __dj_right_1.v, mo.k = __dj_right_1.k
+05)--------TableScan: mo projection=[id, k, p]
+06)--------SubqueryAlias: __dj_right_1
+07)----------Projection: mi.v, mi.k
+08)------------TableScan: mi projection=[k, v]
+
+# Also under an `AND` inside the `OR`.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 3 OR (mo.k > 1 AND mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k)) ORDER BY mo.id;
+----
+3
+7
+
+# `NOT` turns FALSE into TRUE but keeps NULL, so `NOT IN` and `NOT (... IN
+# ...)` under `OR` keep the three-valued mark: rows 3 and 6 are NULL and
+# dropped.
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+query I
+SELECT mo.id FROM mo WHERE mo.id = 5 OR NOT (mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k)) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+# `IN` in a projection follows three-valued logic: NULL when the value is
+# NULL and the subquery returns rows (row 6), or when the subquery returns
+# NULL and no match (row 3). FALSE when the subquery returns no rows, also
+# for a NULL value (row 5).
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a projection.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 true
+6 NULL
+7 false
+8 true
+
+# `NOT IN` in a `WHERE` conjunct drops the rows whose result is NULL.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+# An uncorrelated `NOT IN` whose subquery returns NULL returns no rows.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi) ORDER BY mo.id;
+----
+
+# Without the NULL, the rows whose value is not NULL and matches nothing.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.v IS NOT NULL) ORDER BY mo.id;
+----
+3
+8
+
+# A binding compared with `IS NOT DISTINCT FROM`: a NULL binding (rows 2, 5)
+# reads the subquery's rows with NULL keys.
+query IB
+SELECT mo.id, mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k IS NOT DISTINCT FROM mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 false
+2 false
+3 NULL
+4 true
+5 NULL
+6 NULL
+7 false
+8 true
+
+# The right input reads a binding in its projection, so the rule builds D.
+query IB
+SELECT mo.id, mo.p IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) AS r FROM mo ORDER BY mo.id;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 false
+6 NULL
+7 true
+8 false
+
+# `NOT IN` in a `WHERE` conjunct, through D.
+query I
+SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v + mo.k - mo.k FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+2
+4
+5
+8
+
+query TT
+EXPLAIN SELECT mo.id FROM mo WHERE mo.p NOT IN (SELECT mi.v FROM mi WHERE mi.k = mo.k) ORDER BY mo.id;
+----
+logical_plan
+01)Sort: mo.id ASC NULLS LAST
+02)--Projection: mo.id
+03)----LeftAnti Join: mo.p = __dj_right_1.v, mo.k = __dj_right_1.k null_aware
+04)------TableScan: mo projection=[id, k, p]
+05)------SubqueryAlias: __dj_right_1
+06)--------Projection: mi.v, mi.k
+07)----------TableScan: mi projection=[k, v]
+
+# The null-aware anti join builds on the subquery, so `NOT IN` over a large
+# outer table runs under a memory limit that only the subquery's side fits in.
+# The NULL row of the outer table makes the join null-aware; `NOT IN` is NULL
+# for it, so the filter drops it.
+statement ok
+CREATE TABLE na_big AS SELECT v AS a FROM generate_series(1, 200000) AS t(v) UNION ALL SELECT NULL;
+
+statement ok
+CREATE TABLE na_small AS SELECT v AS a FROM generate_series(1, 100) AS t(v);
+
+statement ok
+SET datafusion.runtime.memory_limit = '2M'
+
+query I
+SELECT count(*) FROM na_big WHERE a NOT IN (SELECT a FROM na_small);
+----
+199900
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+DROP TABLE na_big;
+
+statement ok
+DROP TABLE na_small;
+
+# Setting a runtime option rebuilds the session state from the existing one,
+# which turns this option off because the default catalog already exists.
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema
+
+# The null-aware mark join reads its first join key as the `IN` value. Here
+# the `IN` comparison is also the correlation, so after the pull-up it is the
+# only key. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na1(id INT) AS VALUES (1), (2), (NULL), (4);
+
+statement ok
+CREATE TABLE na2(id INT) AS VALUES (1), (NULL), (5);
+
+query I
+SELECT id FROM na1 WHERE id NOT IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) ORDER BY id;
+----
+2
+4
+NULL
+
+query IB
+SELECT id, id IN (SELECT na2.id FROM na2 WHERE na2.id = na1.id) AS m FROM na1 ORDER BY id;
+----
+1 true
+2 false
+4 false
+NULL false
+
+# A constant `IN` value can't be a join key, so the rule projects it as a
+# column of the left input. Expected rows from DuckDB.
+statement ok
+CREATE TABLE na_in(id INT, g INT) AS VALUES (1, 1), (NULL, 2);
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in WHERE na_in.g = o.g) ORDER BY g;
+----
+1
+
+query IB
+SELECT g, 3 IN (SELECT id FROM na_in WHERE na_in.g = o.g) AS m FROM (VALUES (1), (2)) AS o(g) ORDER BY g;
+----
+1 false
+2 NULL
+
+query I
+SELECT g FROM (VALUES (1), (2)) AS o(g) WHERE 3 NOT IN (SELECT id FROM na_in) ORDER BY g;
+----
+
+# A multi-column `(a, b) IN (SELECT x, y ...)` compares tuples: the comparison
+# is NULL when no element is a definite mismatch and some element involves a
+# NULL. Expected rows from DuckDB. DuckDB doesn't support a correlated
+# multi-column `IN`; for those queries the rows come from the equivalent
+# `EXISTS`, with `NOT ((x <> a) IS TRUE OR (y <> b) IS TRUE)` for a tuple
+# comparison that is not FALSE.
+statement ok
+CREATE TABLE mc_o(id INT, a INT, b INT, g INT) AS VALUES
+(1, 1, 2, 1), (2, 3, 4, 1), (3, NULL, 8, 1), (4, NULL, 2, 1),
+(5, 1, NULL, 2), (6, 5, 6, 2), (7, 7, NULL, 2);
+
+statement ok
+CREATE TABLE mc_i(x INT, y INT, g INT) AS VALUES
+(1, 2, 1), (NULL, 4, 1), (5, NULL, 2), (7, 8, 2);
+
+query I
+SELECT id FROM mc_o WHERE (a, b) NOT IN (SELECT x, y FROM mc_i) ORDER BY id;
+----
+
+query IB
+SELECT id, (a, b) IN (SELECT x, y FROM mc_i) AS m FROM mc_o ORDER BY id;
+----
+1 true
+2 NULL
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+7 NULL
+
+# Correlated, as a whole `WHERE` conjunct: a semi join.
+query I
+SELECT id FROM mc_o WHERE (a, b) IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+1
+
+# Row 3 is compared only with the rows of its group, where `b` differs from
+# every row; row 5 likewise through `a`.
+query I
+SELECT id FROM mc_o WHERE (a, b) NOT IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+3
+5
+
+query IB
+SELECT id, (a, b) IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) AS m FROM mc_o ORDER BY id;
+----
+1 true
+2 NULL
+3 false
+4 NULL
+5 false
+6 NULL
+7 NULL
+
+# A constant element becomes a column of the left input.
+query I
+SELECT id FROM mc_o WHERE (1, b) NOT IN (SELECT x, y FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+3
+5
+6
+7
+
+# Through D.
+query I
+SELECT id FROM mc_o WHERE (a, b) NOT IN (SELECT x, y + mc_o.g - mc_o.g FROM mc_i WHERE mc_i.g = mc_o.g) ORDER BY id;
+----
+3
+5
+
+# An element that can't be NULL on either side never makes the comparison NULL,
+# so the join reads it as a scope key after the value key of the other element:
+# `b = y` comes first.
+statement ok
+CREATE TABLE mc_nn(id INT NOT NULL, a INT NOT NULL, b INT) AS VALUES
+(1, 1, 2), (2, 1, NULL), (3, 2, 5);
+
+statement ok
+CREATE TABLE mc_nni(x INT NOT NULL, y INT) AS VALUES (1, NULL), (2, 6);
+
+query I
+SELECT id FROM mc_nn WHERE (a, b) NOT IN (SELECT x, y FROM mc_nni) ORDER BY id;
+----
+3
+
+query IB
+SELECT id, (a, b) IN (SELECT x, y FROM mc_nni) AS m FROM mc_nn ORDER BY id;
+----
+1 NULL
+2 NULL
+3 false
+
+statement ok
+DROP TABLE mc_o;
+
+statement ok
+DROP TABLE mc_i;
+
+statement ok
+DROP TABLE mc_nn;
+
+statement ok
+DROP TABLE mc_nni;
+
+statement ok
+DROP TABLE na1;
+
+statement ok
+DROP TABLE na2;
+
+statement ok
+DROP TABLE na_in;
+
+statement ok
+DROP TABLE mo;
+
+statement ok
+DROP TABLE mi;
+
+# A RunEndEncoded column can't be a hash join key, so the `IN` comparison
+# can't be the first key of a null-aware join. The rule builds the result from
+# three plain mark joins instead. Expected rows from DuckDB, for the same
+# queries over INT columns.
+statement ok
+CREATE TABLE rio AS SELECT k, arrow_cast(a, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS a FROM (VALUES (1, 1), (2, 1), (3, NULL), (4, 7), (5, 4), (6, NULL), (7, NULL)) AS v(k, a);
+
+statement ok
+CREATE TABLE rii AS SELECT k, arrow_cast(x, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS x FROM (VALUES (1, 1), (3, NULL), (3, 9), (4, 8), (5, 4), (5, NULL), (6, 2)) AS v(k, x);
+
+# `NOT IN` in a `WHERE` conjunct keeps the rows for which it is TRUE. Row 3's
+# scope holds a NULL; row 6's value is NULL and its scope isn't empty; row 7's
+# value is NULL and its scope is empty.
+query I
+SELECT o.k FROM rio o WHERE o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k) ORDER BY o.k;
+----
+2
+4
+7
+
+query IB
+SELECT o.k, o.a IN (SELECT i.x FROM rii i WHERE i.k = o.k) AS r FROM rio o ORDER BY o.k;
+----
+1 true
+2 false
+3 NULL
+4 false
+5 true
+6 NULL
+7 false
+
+query IB
+SELECT o.k, o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k) AS r FROM rio o ORDER BY o.k;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 false
+6 NULL
+7 true
+
+# Uncorrelated, with and without a NULL in the subquery.
+query I
+SELECT o.k FROM rio o WHERE o.a NOT IN (SELECT i.x FROM rii i) ORDER BY o.k;
+----
+
+query I
+SELECT o.k FROM rio o WHERE o.a NOT IN (SELECT i.x FROM rii i WHERE i.x IS NOT NULL) ORDER BY o.k;
+----
+4
+
+# Through D.
+query IB
+SELECT o.k, o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k LIMIT 5) AS r FROM rio o ORDER BY o.k;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 false
+6 NULL
+7 true
+
+# In a `CASE` branch, with a guard.
+query IB
+SELECT o.k, CASE WHEN o.k > 2 THEN o.a NOT IN (SELECT i.x FROM rii i WHERE i.k = o.k) END AS r FROM rio o ORDER BY o.k;
+----
+1 NULL
+2 NULL
+3 NULL
+4 true
+5 false
+6 NULL
+7 true
+
+statement ok
+DROP TABLE rio;
+
+statement ok
+DROP TABLE rii;
+
+# Limits. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+# `EXISTS` asks only whether the subquery returns a row, which a limit that
+# skips no rows and fetches at least one doesn't change. The rule removes it
+# and joins on the pulled-up filter.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 1) ORDER BY lo.id;
+----
+1
+2
+
+query TT
+EXPLAIN SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 1);
+----
+logical_plan
+01)Projection: lo.id
+02)--LeftSemi Join: lo.k = __dj_right_1.k
+03)----TableScan: lo projection=[id, k]
+04)----SubqueryAlias: __dj_right_1
+05)------TableScan: li projection=[k]
+
+query I
+SELECT lo.id FROM lo WHERE NOT EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 1 OFFSET 0) ORDER BY lo.id;
+----
+3
+4
+
+# A limit of no rows returns no row.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k LIMIT 0) ORDER BY lo.id;
+----
+
+# Also below a sort, in a projection.
+query IB
+SELECT lo.id, EXISTS (SELECT li.v FROM li WHERE li.k = lo.k ORDER BY li.v LIMIT 2) AS e FROM lo ORDER BY lo.id;
+----
+1 true
+2 true
+3 false
+4 false
+
+# Below a filter the limit stays: without it, the filter would see row 2 of
+# `li` for row 1 of `lo`.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT 1 FROM (SELECT li.v FROM li WHERE li.k = lo.k ORDER BY li.v LIMIT 1) AS s WHERE s.v > 15) ORDER BY lo.id;
+----
+2
+
+# An offset stays: only row 1 of `lo` has more than one match.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT * FROM li WHERE li.k = lo.k OFFSET 1) ORDER BY lo.id;
+----
+1
+
+# An aggregate without `GROUP BY` returns a row even for no input rows, so
+# `EXISTS` over it is TRUE for every row and `NOT EXISTS` is FALSE, and the
+# rule builds no join.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k) ORDER BY lo.id;
+----
+1
+2
+3
+4
+
+query TT
+EXPLAIN SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k);
+----
+logical_plan TableScan: lo projection=[id]
+
+query I
+SELECT lo.id FROM lo WHERE NOT EXISTS (SELECT max(li.v) FROM li WHERE li.k = lo.k) ORDER BY lo.id;
+----
+
+# Also in a projection, above a limit.
+query IB
+SELECT lo.id, EXISTS (SELECT sum(s.v) FROM (SELECT li.v FROM li WHERE li.k = lo.k LIMIT 1) AS s) AS e FROM lo ORDER BY lo.id;
+----
+1 true
+2 true
+3 true
+4 true
+
+# `HAVING` and `GROUP BY` can leave no row.
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k HAVING count(*) > 1) ORDER BY lo.id;
+----
+1
+
+query I
+SELECT lo.id FROM lo WHERE EXISTS (SELECT count(*) FROM li WHERE li.k = lo.k GROUP BY li.v) ORDER BY lo.id;
+----
+1
+2
+
+# A limit above a sort keeps the first rows of each binding in the sort's
+# order. The projection between the limit and the sort drops `i.id`.
+query II
+SELECT o.id, (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.id DESC LIMIT 1) AS last_v FROM lo o ORDER BY o.id;
+----
+1 20
+2 40
+3 NULL
+4 NULL
+
+# `OFFSET`, with a binding compared with `IS NOT DISTINCT FROM`: row 4 reads
+# the rows with a NULL key.
+query II
+SELECT o.id, (SELECT i.v FROM li i WHERE i.k IS NOT DISTINCT FROM o.k ORDER BY i.id LIMIT 1 OFFSET 1) AS second_v FROM lo o ORDER BY o.id;
+----
+1 30
+2 NULL
+3 NULL
+4 60
+
+# A limit of two rows below an aggregate.
+query II
+SELECT o.id, (SELECT sum(v) FROM (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.v DESC LIMIT 2)) AS top2 FROM lo o ORDER BY o.id;
+----
+1 50
+2 40
+3 NULL
+4 NULL
+
+# A limit in an `IN` subquery.
+query I
+SELECT o.id FROM lo o WHERE 30 IN (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY i.id LIMIT 2) ORDER BY o.id;
+----
+1
+
+# `LIMIT 0` returns no rows for any binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i WHERE i.k = o.k ORDER BY i.id LIMIT 0) ORDER BY o.id;
+----
+
+# The sort reads a binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY abs(i.v - o.t) LIMIT 2)) AS near FROM lo o ORDER BY o.id;
+----
+1 2
+2 1
+3 0
+4 0
+
+# The nearest value, by a sort that reads a binding.
+query II
+SELECT o.id, (SELECT max(v) FROM (SELECT i.v FROM li i WHERE i.k = o.k ORDER BY abs(i.v - o.t) LIMIT 1)) AS nearest FROM lo o ORDER BY o.id;
+----
+1 10
+2 40
+3 NULL
+4 NULL
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# Windows. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+# The window numbers the rows of each binding separately.
+query II
+SELECT o.id, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.k = o.k)) AS n FROM lo o ORDER BY o.id;
+----
+1 3
+2 1
+3 NULL
+4 NULL
+
+# A filter on a window's result.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT i.v, rank() OVER (ORDER BY i.v DESC) AS r FROM li i WHERE i.k = o.k) WHERE r = 1 AND v > 25) ORDER BY o.id;
+----
+1
+2
+
+# A window with a partitioning of its own, and a binding compared with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, (SELECT max(s) FROM (SELECT sum(i.v) OVER (PARTITION BY i.v > 15 ORDER BY i.id) AS s FROM li i WHERE i.k IS NOT DISTINCT FROM o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 50
+2 40
+3 NULL
+4 110
+
+# A window over all rows of a binding.
+query II
+SELECT o.id, (SELECT sum(c) FROM (SELECT count(*) OVER () AS c FROM li i WHERE i.k = o.k)) AS m FROM lo o ORDER BY o.id;
+----
+1 9
+2 1
+3 NULL
+4 NULL
+
+# The equality `i.k = o.k` makes the binding equal to `i.k` below the window,
+# so the window partitions by `i.k` under the binding's name, without D. The
+# window function keeps its name.
+query III
+SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.v DESC) AS rn FROM li i WHERE i.k = o.k) AS s ORDER BY o.id, s.id;
+----
+1 1 3
+1 2 1
+1 3 2
+2 4 1
+
+query TT
+EXPLAIN SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.v DESC) AS rn FROM li i WHERE i.k = o.k) AS s;
+----
+logical_plan
+01)Projection: o.id, __dj_right_1.id AS id, __dj_right_1.rn AS rn
+02)--Inner Join: o.k = __dj_right_1.__dj_binding_2
+03)----SubqueryAlias: o
+04)------TableScan: lo projection=[id, k]
+05)----SubqueryAlias: __dj_right_1
+06)------Projection: s.id, s.rn, s.__dj_binding_2 AS __dj_binding_2
+07)--------SubqueryAlias: s
+08)----------Projection: i.id, row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, __dj_binding_2
+09)------------WindowAggr: windowExpr=[[row_number() PARTITION BY [__dj_binding_2] ORDER BY [i.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+10)--------------Projection: i.id, i.v, i.k AS __dj_binding_2
+11)----------------SubqueryAlias: i
+12)------------------Filter: li.k IS NOT NULL
+13)--------------------TableScan: li projection=[id, k, v]
+
+# A predicate that reads only a column the window partitions by keeps or drops
+# whole partitions, so it moves above the window, also when it is an
+# inequality, and the subquery needs no D.
+query III
+SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (PARTITION BY i.k ORDER BY i.id) AS rn FROM li i WHERE i.k > o.k) AS s ORDER BY o.id, s.id;
+----
+1 4 1
+
+query TT
+EXPLAIN SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (PARTITION BY i.k ORDER BY i.id) AS rn FROM li i WHERE i.k > o.k) AS s;
+----
+logical_plan
+01)Projection: o.id, __dj_right_1.id AS id, __dj_right_1.rn AS rn
+02)--Inner Join:  Filter: __dj_right_1.k > o.k
+03)----SubqueryAlias: o
+04)------TableScan: lo projection=[id, k]
+05)----SubqueryAlias: __dj_right_1
+06)------SubqueryAlias: s
+07)--------Projection: i.id, row_number() PARTITION BY [i.k] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn, i.k
+08)----------WindowAggr: windowExpr=[[row_number() PARTITION BY [i.k] ORDER BY [i.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+09)------------SubqueryAlias: i
+10)--------------TableScan: li projection=[id, k]
+
+# `-0.0 = 0.0` holds, but a partition keeps the two apart, so an equality on
+# a float column gives no column to substitute either. Expected rows from
+# DuckDB.
+statement ok
+CREATE TABLE fo(id INT, k DOUBLE) AS VALUES (1, 0.0);
+
+statement ok
+CREATE TABLE fi(id INT, k DOUBLE) AS VALUES (1, -0.0), (2, 0.0);
+
+query III
+SELECT o.id, s.id, s.rn FROM fo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.id) AS rn FROM fi i WHERE i.k = o.k) AS s ORDER BY s.id;
+----
+1 1 1
+1 2 2
+
+statement ok
+DROP TABLE fo;
+
+statement ok
+DROP TABLE fi;
+
+# A predicate on a column the window doesn't partition by gets D as well: the
+# window numbers the rows of each binding.
+query III
+SELECT o.id, s.id, s.rn FROM lo o, LATERAL (SELECT i.id, row_number() OVER (ORDER BY i.id) AS rn FROM li i WHERE i.v > o.t) AS s WHERE s.rn <= 2 ORDER BY o.id, s.id;
+----
+1 2 1
+1 3 2
+3 1 1
+3 2 2
+4 1 1
+4 2 2
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# Inner joins whose condition reads a binding. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+# The condition of an inner join reads a binding. The rule pulls the
+# conjunct up into the condition of the dependent join, as for a filter.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k = o.k) ORDER BY o.id;
+----
+1
+2
+
+# A conjunct of the join condition that is not an equality.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+2
+
+# An inner join in an `IN` subquery.
+query I
+SELECT o.id FROM lo o WHERE o.id IN (SELECT i.id FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) ORDER BY o.id;
+----
+4
+
+# Two inner joins, the outer one with a conjunct that reads a binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id JOIN lo x ON x.k = i.k AND x.t = o.t) ORDER BY o.id;
+----
+1
+2
+
+# A binding compared with `IS NOT DISTINCT FROM` in a join condition.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k IS NOT DISTINCT FROM o.k) ORDER BY o.id;
+----
+3
+
+# The plan has no domain: the join condition holds every conjunct that reads
+# a binding.
+query TT
+EXPLAIN SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM li i JOIN lj j ON i.id = j.id AND i.k = o.k) ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id
+03)----LeftSemi Join: o.k = __dj_right_1.k
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k]
+06)------SubqueryAlias: __dj_right_1
+07)--------Projection: i.k
+08)----------LeftSemi Join: i.id = j.id
+09)------------SubqueryAlias: i
+10)--------------TableScan: li projection=[id, k]
+11)------------SubqueryAlias: j
+12)--------------TableScan: lj projection=[id]
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
+# Joins below an aggregate or an outer join, which the predicate pull-up
+# doesn't go through. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+# The input of the join that reads a binding gets D.
+query II
+SELECT o.id, (SELECT sum(i.v + j.w) FROM li i JOIN lj j ON i.id = j.id WHERE i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 60
+2 65
+3 NULL
+4 NULL
+
+# The join condition reads a binding, and neither input does: the left input
+# gets D.
+query II
+SELECT o.id, (SELECT count(*) FROM li i JOIN lj j ON i.id = j.id AND j.w > o.t) AS s FROM lo o ORDER BY o.id;
+----
+1 3
+2 0
+3 4
+4 4
+
+# The left join keeps the rows of its left input without a match, so they
+# are kept for each binding: the left input gets D.
+query II
+SELECT o.id, (SELECT count(*) FROM lj j LEFT JOIN li i ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 5
+2 5
+3 5
+4 5
+
+# A left join below a filter that compares a binding with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, (SELECT count(j.w) FROM li i LEFT JOIN lj j ON i.id = j.id WHERE i.k IS NOT DISTINCT FROM o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 2
+2 1
+3 0
+4 1
+
+# The right join keeps the rows of its right input without a match: the
+# right input gets D.
+query II
+SELECT o.id, (SELECT count(*) FROM li i RIGHT JOIN lj j ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 5
+2 5
+3 5
+4 5
+
+# The full join keeps the rows of both inputs without a match, so both get
+# D, and the join matches their columns of D, with NULL equal to NULL.
+query II
+SELECT o.id, (SELECT count(*) FROM li i FULL JOIN lj j ON i.id = j.id AND i.k = o.k) AS s FROM lo o ORDER BY o.id;
+----
+1 9
+2 10
+3 11
+4 11
+
+# `INTERSECT` and `EXCEPT` are a semi and an anti join, which return only the
+# columns of their left input. The left input gets D because the join keeps
+# its rows, the right input because it reads a binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT i.v FROM li i INTERSECT SELECT j.w + 5 FROM lj j WHERE j.w > o.t)) AS s FROM lo o ORDER BY o.id;
+----
+1 4
+2 0
+3 5
+4 5
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT i.v FROM li i EXCEPT SELECT j.w + 5 FROM lj j WHERE j.w > o.t)) AS s FROM lo o ORDER BY o.id;
+----
+1 2
+2 6
+3 1
+4 1
+
+# A left join returns each row of its left input with its columns
+# unchanged, so the rule pulls a filter that reads a binding up out of the
+# left input, and builds no D.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k) AS i LEFT JOIN lj j ON i.id = j.id WHERE j.w IS NULL) ORDER BY o.id;
+----
+1
+
+query IB
+SELECT o.id, EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k) AS i LEFT JOIN lj j ON i.id = j.id WHERE j.w IS NULL) AS e FROM lo o ORDER BY o.id;
+----
+1 true
+2 false
+3 false
+4 false
+
+query TT
+EXPLAIN SELECT o.id, EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k) AS i LEFT JOIN lj j ON i.id = j.id WHERE j.w IS NULL) AS e FROM lo o;
+----
+logical_plan
+01)Projection: o.id, __dj_right_1.mark AS e
+02)--LeftMark Join: o.k = __dj_right_1.k
+03)----SubqueryAlias: o
+04)------TableScan: lo projection=[id, k]
+05)----SubqueryAlias: __dj_right_1
+06)------Projection: i.k
+07)--------Filter: j.w IS NULL
+08)----------Projection: i.k, j.w
+09)------------Left Join: i.id = j.id
+10)--------------SubqueryAlias: i
+11)----------------TableScan: li projection=[id, k]
+12)--------------SubqueryAlias: j
+13)----------------TableScan: lj projection=[id, w]
+
+# The same for the right input of a right join.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM lj j RIGHT JOIN (SELECT * FROM li WHERE li.k = o.k) AS i ON i.id = j.id WHERE j.w IS NULL) ORDER BY o.id;
+----
+1
+
+# The right input of a left join gets D: its columns are NULL for a row of
+# the left input without a match, which a filter above the join would drop.
+query IB
+SELECT o.id, EXISTS (SELECT 1 FROM lj j LEFT JOIN (SELECT * FROM li WHERE li.k = o.k) AS i ON i.id = j.id WHERE i.v IS NULL AND j.w > 10) AS e FROM lo o ORDER BY o.id;
+----
+1 true
+2 true
+3 true
+4 true
+
+# The condition of a left join decides which rows of the right input match,
+# so a binding read there gets D as well.
+query IB
+SELECT o.id, EXISTS (SELECT 1 FROM li i LEFT JOIN lj j ON i.id = j.id AND j.w > o.t WHERE j.w IS NULL AND i.v < 15) AS e FROM lo o ORDER BY o.id;
+----
+1 true
+2 true
+3 false
+4 false
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
+# Derived tables. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+# A derived table with a filter that reads a binding. The rule pulls the
+# conjunct up through the alias.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k AND li.v > 25) x) ORDER BY o.id;
+----
+1
+2
+
+# A binding compared with `IS NOT DISTINCT FROM` inside the derived table, and
+# another above it.
+query I
+SELECT o.id FROM lo o WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x WHERE x.v > o.t) ORDER BY o.id;
+----
+2
+3
+
+# A derived table that renames its column.
+query I
+SELECT o.id FROM lo o WHERE o.t IN (SELECT x.a FROM (SELECT li.v + 2 FROM li WHERE li.k = o.k) AS x(a)) ORDER BY o.id;
+----
+1
+
+# Two nested derived tables, each with a filter that reads a binding.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT * FROM li WHERE li.k = o.k) y WHERE y.v < o.t) x) ORDER BY o.id;
+----
+1
+2
+
+# A derived table with two columns named `v`: the alias renames the second,
+# and the pulled-up conjunct reads the column of `b`.
+query I
+SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT a.v, b.v FROM li a JOIN li b ON a.id = b.id + 1 WHERE b.k = o.k) x) ORDER BY o.id;
+----
+1
+2
+
+# The plan has no domain.
+query TT
+EXPLAIN SELECT o.id FROM lo o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM li WHERE li.k = o.k AND li.v > 25) x) ORDER BY o.id;
+----
+logical_plan
+01)Sort: o.id ASC NULLS LAST
+02)--Projection: o.id
+03)----LeftSemi Join: o.k = __dj_right_1.k
+04)------SubqueryAlias: o
+05)--------TableScan: lo projection=[id, k]
+06)------SubqueryAlias: __dj_right_1
+07)--------SubqueryAlias: x
+08)----------Projection: li.k
+09)------------Filter: li.v > Int32(25)
+10)--------------TableScan: li projection=[k, v]
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# Derived tables below operators that the predicate pull-up doesn't go
+# through. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+statement ok
+CREATE TABLE lj(id INT, w INT) AS VALUES (1, 5), (2, 15), (4, 25), (6, 35), (7, 45);
+
+# An aggregate over a derived table: the dependent join is pushed below the
+# alias, and the columns of D keep their own names above it.
+query II
+SELECT o.id, (SELECT sum(x.v) FROM (SELECT * FROM li WHERE li.k IS NOT DISTINCT FROM o.k) x) AS s FROM lo o ORDER BY o.id;
+----
+1 60
+2 40
+3 NULL
+4 110
+
+# Two nested derived tables below an aggregate.
+query II
+SELECT o.id, (SELECT max(y.w) FROM (SELECT x.v AS w FROM (SELECT li.v FROM li WHERE li.k = o.k) AS x) AS y) AS s FROM lo o ORDER BY o.id;
+----
+1 30
+2 40
+3 NULL
+4 NULL
+
+# A derived table that renames its columns, below a filter that reads a
+# binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT * FROM li WHERE li.k = o.k) AS x(a, b, c) WHERE x.c > o.t) AS s FROM lo o ORDER BY o.id;
+----
+1 2
+2 0
+3 0
+4 0
+
+# A full join of two derived tables that each read a binding.
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT * FROM li WHERE li.k = o.k) i FULL JOIN (SELECT * FROM lj WHERE lj.w > o.t) j ON i.id = j.id) AS s FROM lo o ORDER BY o.id;
+----
+1 6
+2 1
+3 5
+4 5
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+statement ok
+DROP TABLE lj;
+
+# Unnest. Expected rows from DuckDB.
+statement ok
+CREATE TABLE uno(k INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE uni(id INT, arr INT[]) AS VALUES (1, [3, 4]), (2, [5]), (2, [6, NULL]), (3, []), (NULL, [7]);
+
+# A filter that reads a binding below an unnest.
+query I
+SELECT uno.k FROM uno WHERE EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM uni WHERE uni.id = uno.k) AS t) AS x WHERE x.u > 4) ORDER BY uno.k;
+----
+2
+
+query I
+SELECT uno.k FROM uno WHERE NOT EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM uni WHERE uni.id = uno.k) AS t) AS x WHERE x.u > 4) ORDER BY uno.k;
+----
+1
+3
+NULL
+
+# The rule pulls the filter that reads the binding up through the unnest, so
+# the plan has no domain.
+query TT
+EXPLAIN SELECT uno.k FROM uno WHERE EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM uni WHERE uni.id = uno.k) AS t) AS x WHERE x.u > 4);
+----
+logical_plan
+01)LeftSemi Join: uno.k = __dj_right_1.id
+02)--TableScan: uno projection=[k]
+03)--SubqueryAlias: __dj_right_1
+04)----SubqueryAlias: x
+05)------Projection: t.id
+06)--------Filter: __unnest_placeholder(t.arr,depth=1) > Int32(4)
+07)----------Unnest: lists[__unnest_placeholder(t.arr)|depth=1] structs[]
+08)------------Projection: t.arr AS __unnest_placeholder(t.arr), t.id
+09)--------------SubqueryAlias: t
+10)----------------TableScan: uni projection=[id, arr]
+
+# An aggregate over an unnest: an outer row whose arrays are empty, or that
+# has none, counts 0.
+query II
+SELECT uno.k, (SELECT count(x.u) FROM (SELECT unnest(t.arr) AS u FROM uni AS t WHERE t.id = uno.k) AS x) AS c FROM uno ORDER BY uno.k;
+----
+1 2
+2 2
+3 0
+NULL 0
+
+query II
+SELECT uno.k, s.u FROM uno, LATERAL (SELECT unnest(i.arr) AS u FROM uni AS i WHERE i.id = uno.k) AS s ORDER BY uno.k, s.u;
+----
+1 3
+1 4
+2 5
+2 6
+2 NULL
+
+# An unnest over an aggregate without GROUP BY. For row 3 no input row passes
+# the filter, so `max` is NULL and the `IN` is NULL.
+query IB
+SELECT uno.k, uno.k + 1 IN (SELECT unnest([m, m + 1]) FROM (SELECT max(id) m FROM uni WHERE uni.id = uno.k AND uni.id < 3) e) AS r FROM uno ORDER BY uno.k;
+----
+1 true
+2 true
+3 NULL
+NULL NULL
+
+statement ok
+DROP TABLE uno;
+
+statement ok
+DROP TABLE uni;
+
+# Materialized CTEs inside a subquery. Expected rows from DuckDB. sqlparser
+# only parses `MATERIALIZED` for the PostgreSQL dialect.
+statement ok
+CREATE TABLE mco(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);
+
+statement ok
+CREATE TABLE mci(k INT, v INT) AS VALUES (2, 1), (3, 2), (3, 3), (NULL, 4);
+
+statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+# The continuation reads a binding.
+query I
+SELECT k FROM mco WHERE EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT 1 FROM r WHERE r.rk = mco.k + 1) ORDER BY k;
+----
+1
+2
+
+query I
+SELECT k FROM mco WHERE NOT EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT 1 FROM r WHERE r.rk = mco.k + 1) ORDER BY k;
+----
+3
+NULL
+
+# The rule pulls the filter that reads the binding up out of the
+# continuation, so the plan has no domain.
+query TT
+EXPLAIN SELECT k FROM mco WHERE EXISTS (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT 1 FROM r WHERE r.rk = mco.k + 1);
+----
+logical_plan
+01)LeftSemi Join: CAST(mco.k AS Int64) + Int64(1) = CAST(__dj_right_1.rk AS Int64)
+02)--TableScan: mco projection=[k]
+03)--SubqueryAlias: __dj_right_1
+04)----MaterializedCte: name=r
+05)------SubqueryAlias: r
+06)--------Projection: mci.k AS rk
+07)----------TableScan: mci projection=[k]
+08)------MaterializedCteScan: name=r
+
+query I
+SELECT k FROM mco WHERE v / 10 IN (WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM mci) SELECT rv FROM r WHERE r.rk = mco.k) ORDER BY k;
+----
+3
+
+# An aggregate in the continuation: row 1 has no match and counts 0.
+query I
+SELECT k FROM mco WHERE v / 10 - 1 IN (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT count(*) FROM r WHERE r.rk = mco.k) ORDER BY k;
+----
+1
+2
+3
+
+# Two scans of the CTE in the continuation.
+query IB
+SELECT k, v / 10 - 1 IN (WITH r AS MATERIALIZED (SELECT k AS rk FROM mci) SELECT count(*) FROM r a JOIN r b ON a.rk = b.rk WHERE a.rk = mco.k) AS m FROM mco ORDER BY k;
+----
+1 true
+2 true
+3 false
+NULL false
+
+statement ok
+SET datafusion.sql_parser.dialect = generic;
+
+statement ok
+DROP TABLE mco;
+
+statement ok
+DROP TABLE mci;
+
+# ASOF joins. Expected rows from DuckDB, with `ASOF LEFT JOIN`: an ASOF join
+# keeps the rows of its left input without a match.
+statement ok
+CREATE TABLE aso(k INT) AS VALUES (1), (2), (3), (4), (NULL);
+
+statement ok
+CREATE TABLE asl(id INT, g INT, ts INT) AS VALUES (1, 1, 10), (1, 2, 5), (2, 1, 3), (3, 2, 1), (NULL, 1, 10);
+
+statement ok
+CREATE TABLE asr(g INT, ts INT, val INT) AS VALUES (1, 2, 1), (1, 8, 2), (2, 4, 3), (2, 6, NULL);
+
+# The left input reads a binding.
+query I
+SELECT aso.k FROM aso WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE r.val > 1) ORDER BY aso.k;
+----
+1
+
+query I
+SELECT aso.k FROM aso WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE r.val > 1) ORDER BY aso.k;
+----
+2
+3
+4
+NULL
+
+# The rule pulls the filter that reads the binding up out of the left input,
+# so the plan has no domain.
+query TT
+EXPLAIN SELECT aso.k FROM aso WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE r.val > 1);
+----
+logical_plan
+01)LeftSemi Join: aso.k = __dj_right_1.id
+02)--TableScan: aso projection=[k]
+03)--SubqueryAlias: __dj_right_1
+04)----Projection: l.id
+05)------Filter: r.val > Int32(1)
+06)--------Projection: l.id, r.val
+07)----------AsOf Join: match=[l.ts >= r.ts], constraint=On, on=[l.g = r.g]
+08)------------SubqueryAlias: l
+09)--------------TableScan: asl projection=[id, g, ts]
+10)------------SubqueryAlias: r
+11)--------------TableScan: asr projection=[g, ts, val]
+
+# An aggregate over an ASOF join. Row 3 has a left row without a match, which
+# `count(*)` counts and `count(r.val)` doesn't; row 4 has no left row.
+query II
+SELECT aso.k, (SELECT count(r.val) FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g) AS c FROM aso ORDER BY aso.k;
+----
+1 2
+2 1
+3 0
+4 0
+NULL 0
+
+query II
+SELECT aso.k, (SELECT count(*) FROM (SELECT * FROM asl WHERE asl.id = aso.k) l ASOF JOIN asr r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g) AS c FROM aso ORDER BY aso.k;
+----
+1 2
+2 1
+3 1
+4 0
+NULL 0
+
+# A binding read in the right input would restrict the rows each left row can
+# match, so the rule declines, as the existing rules do.
+statement error Physical plan does not support logical expression Exists
+SELECT aso.k FROM aso WHERE EXISTS (SELECT 1 FROM asl l ASOF JOIN (SELECT * FROM asr WHERE asr.val = aso.k) r MATCH_CONDITION (l.ts >= r.ts) ON l.g = r.g WHERE l.id = aso.k);
+
+statement ok
+DROP TABLE aso;
+
+statement ok
+DROP TABLE asl;
+
+statement ok
+DROP TABLE asr;
+
+# Nested subqueries. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE nt(a INT) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE nv(c INT, d INT) AS VALUES (1, 1), (2, 3), (3, 7), (NULL, 5);
+
+# A reference two levels up: the middle subquery doesn't read `o.a` itself,
+# so its dependent join passes the reference on to the outer one.
+query I
+SELECT a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the outer `nt`, because the middle
+# query names its table `m`.
+query I
+SELECT a FROM nt WHERE EXISTS (SELECT 1 FROM nt AS m WHERE m.a > 1 AND EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+
+# `nt.a` in the innermost subquery means the middle `nt`, the nearest
+# enclosing query whose input has the column, so every outer row qualifies.
+query I
+SELECT nt.a FROM nt WHERE EXISTS (SELECT 1 FROM nt WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = nt.a)) ORDER BY a;
+----
+1
+2
+3
+NULL
+
+# The middle query returns a column `a` without a qualifier. A copy of the
+# binding `nt.a` for the innermost subquery can't be in a schema next to it, so
+# the rule declines. DuckDB: (1, 2), (2, 2), (3, 1), (NULL, 0).
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT nt.a, (SELECT count(*) FROM (SELECT nv.c AS a FROM nv) WHERE a > nt.a OR EXISTS (SELECT 1 FROM nv WHERE nv.d = a + nt.a)) AS n FROM nt ORDER BY nt.a;
+
+# Each subquery reads only the query directly around it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+
+# The innermost subquery reads both enclosing queries: removing the outer
+# dependent join through D removes the nested one with it.
+query I
+SELECT o.a FROM nt AS o WHERE EXISTS (SELECT 1 FROM nv WHERE nv.c >= o.a AND EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d - o.a)) ORDER BY o.a;
+----
+1
+2
+
+# A scalar subquery inside a scalar subquery, reading the outer query.
+query II
+SELECT o.a, (SELECT count(*) FROM nv WHERE nv.d > (SELECT max(i.a) FROM nt AS i WHERE i.a <= o.a)) AS n FROM nt AS o ORDER BY o.a;
+----
+1 3
+2 3
+3 2
+NULL 0
+
+# `NOT EXISTS` inside `NOT EXISTS`.
+query I
+SELECT o.a FROM nt AS o WHERE NOT EXISTS (SELECT 1 FROM nv WHERE nv.c = o.a AND NOT EXISTS (SELECT 1 FROM nt AS i WHERE i.a = nv.d)) ORDER BY o.a;
+----
+1
+2
+NULL
+
+statement ok
+DROP TABLE nt;
+
+statement ok
+DROP TABLE nv;
+
+# Nested subqueries over three tables. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE nc(ck INT, bal INT) AS VALUES (1, 50), (2, 10), (3, 0), (NULL, 5);
+
+statement ok
+CREATE TABLE no(ok INT, ck INT, price INT) AS VALUES (10, 1, 30), (11, 1, 40), (12, 2, 5), (13, NULL, 1), (14, 3, 100);
+
+statement ok
+CREATE TABLE nl(ok INT, ext INT) AS VALUES (10, 20), (10, 15), (11, 100), (12, 1), (14, 50);
+
+# When the rule removes the outer dependent join, the inner one is still in its
+# right input. The inner subquery reads only columns of `no`, so the predicate
+# `no.ck = nc.ck` moves up out of the inner dependent join's left input, and the
+# outer subquery needs no D. The rule removes the inner dependent join next.
+query I
+SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND NOT EXISTS (SELECT 1 FROM nl WHERE nl.ok = no.ok AND nl.ext > no.price)) ORDER BY ck;
+----
+1
+2
+3
+
+query TT
+EXPLAIN SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND NOT EXISTS (SELECT 1 FROM nl WHERE nl.ok = no.ok AND nl.ext > no.price));
+----
+logical_plan
+01)LeftSemi Join: nc.ck = __dj_right_2.ck
+02)--TableScan: nc projection=[ck]
+03)--SubqueryAlias: __dj_right_2
+04)----Projection: no.ck
+05)------LeftAnti Join: no.ok = __dj_right_1.ok Filter: __dj_right_1.ext > no.price
+06)--------TableScan: no projection=[ok, ck, price]
+07)--------SubqueryAlias: __dj_right_1
+08)----------TableScan: nl projection=[ok, ext]
+
+# With an aggregate without `GROUP BY` in the outer subquery, substitution
+# through the inner dependent join's left input removes D from the aggregate's
+# input, so the rule joins with the grouped aggregate.
+query I
+SELECT ck FROM nc WHERE bal < (SELECT sum(price) FROM no WHERE no.ck = nc.ck AND price < (SELECT sum(ext) FROM nl WHERE nl.ok = no.ok)) ORDER BY ck;
+----
+1
+
+query TT
+EXPLAIN SELECT ck FROM nc WHERE bal < (SELECT sum(price) FROM no WHERE no.ck = nc.ck AND price < (SELECT sum(ext) FROM nl WHERE nl.ok = no.ok));
+----
+logical_plan
+01)Projection: nc.ck
+02)--LeftSemi Join: nc.ck = __dj_right_3.__dj_binding_5 Filter: CAST(nc.bal AS Int64) < __dj_right_3.sum(no.price)
+03)----TableScan: nc projection=[ck, bal]
+04)----SubqueryAlias: __dj_right_3
+05)------Aggregate: groupBy=[[__dj_binding_5]], aggr=[[sum(CAST(no.price AS Int64))]]
+06)--------Projection: no.price, __dj_binding_5
+07)----------LeftSemi Join: no.ok = __dj_right_1.__dj_binding_7 Filter: CAST(no.price AS Int64) < __dj_right_1.sum(nl.ext)
+08)------------Projection: no.ok, no.price, no.ck AS __dj_binding_5
+09)--------------Filter: no.ck IS NOT NULL
+10)----------------TableScan: no projection=[ok, ck, price]
+11)------------SubqueryAlias: __dj_right_1
+12)--------------Aggregate: groupBy=[[__dj_binding_7]], aggr=[[sum(CAST(nl.ext AS Int64))]]
+13)----------------Projection: nl.ext, nl.ok AS __dj_binding_7
+14)------------------Filter: nl.ok IS NOT NULL
+15)--------------------TableScan: nl projection=[ok, ext]
+
+# The inner subquery reads `nc.bal` of the outer query, so the outer subquery
+# gets D.
+query I
+SELECT ck FROM nc WHERE bal < (SELECT sum(price) FROM no WHERE no.ck = nc.ck AND price < (SELECT sum(ext) FROM nl WHERE nl.ok = no.ok AND nl.ext > nc.bal - 50)) ORDER BY ck;
+----
+1
+
+# The value of the inner `IN` or `NOT IN` reads `nc.bal` of the outer query, so
+# the comparison of the inner dependent join reads a binding of the outer one.
+query I
+SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND nc.bal * 2 IN (SELECT ext FROM nl WHERE nl.ok = no.ok)) ORDER BY ck;
+----
+1
+
+query I
+SELECT ck FROM nc WHERE EXISTS (SELECT 1 FROM no WHERE no.ck = nc.ck AND nc.bal - 30 NOT IN (SELECT ext FROM nl WHERE nl.ok = no.ok)) ORDER BY ck;
+----
+1
+2
+3
+
+query IIB
+SELECT nc.ck, s.ok, s.m FROM nc, LATERAL (SELECT no.ok, nc.bal / 10 IN (SELECT ext FROM nl WHERE nl.ok = no.ok) AS m FROM no WHERE no.ck = nc.ck) s ORDER BY nc.ck, s.ok;
+----
+1 10 false
+1 11 false
+2 12 true
+3 14 false
+
+# The `CASE` evaluates the inner subquery only if `nc.bal` of the outer query is
+# greater than 5, so the guard of the inner dependent join reads a binding of
+# the outer one.
+query III
+SELECT nc.ck, s.ok, s.m FROM nc, LATERAL (SELECT no.ok, CASE WHEN nc.bal > 5 THEN (SELECT max(ext) FROM nl WHERE nl.ok = no.ok) END AS m FROM no WHERE no.ck = nc.ck) s ORDER BY nc.ck, s.ok;
+----
+1 10 20
+1 11 100
+2 12 1
+3 14 NULL
+
+statement ok
+DROP TABLE nc;
+
+statement ok
+DROP TABLE no;
+
+statement ok
+DROP TABLE nl;
+
+# LATERAL. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lo(id INT, k INT, t INT) AS VALUES (1, 1, 12), (2, 2, 100), (3, 3, 0), (4, NULL, 0);
+
+statement ok
+CREATE TABLE li(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 40), (5, NULL, 50), (6, NULL, 60);
+
+# An inner `LATERAL` join with a correlated filter.
+query II
+SELECT o.id, s.v FROM lo o, LATERAL (SELECT i.v FROM li i WHERE i.k = o.k) AS s ORDER BY o.id, s.v;
+----
+1 10
+1 20
+1 30
+2 40
+
+# A left `LATERAL` join keeps the rows without a result, with NULLs.
+query II
+SELECT o.id, s.v FROM lo o LEFT JOIN LATERAL (SELECT i.v FROM li i WHERE i.k = o.k AND i.v > o.t) AS s ON true ORDER BY o.id, s.v;
+----
+1 20
+1 30
+2 NULL
+3 NULL
+4 NULL
+
+# The largest value for each row, with a binding compared with
+# `IS NOT DISTINCT FROM`.
+query II
+SELECT o.id, s.v FROM lo o, LATERAL (SELECT i.v FROM li i WHERE i.k IS NOT DISTINCT FROM o.k ORDER BY i.v DESC LIMIT 1) AS s ORDER BY o.id;
+----
+1 30
+2 40
+4 60
+
+# The `ON` condition of a left `LATERAL` join reads both inputs.
+query II
+SELECT o.id, s.v FROM lo o LEFT JOIN LATERAL (SELECT i.v FROM li i WHERE i.k = o.k) AS s ON s.v > o.t ORDER BY o.id, s.v;
+----
+1 20
+1 30
+2 NULL
+3 NULL
+4 NULL
+
+# The select list of the `LATERAL` subquery reads the outer row.
+query II
+SELECT o.id, s.w FROM lo o, LATERAL (SELECT i.v + o.t AS w FROM li i WHERE i.k = o.k) AS s ORDER BY o.id, s.w;
+----
+1 22
+1 32
+1 42
+2 140
+
+# A grouped aggregate returns no row for a row without matches, so the left
+# join fills in NULL.
+query II
+SELECT o.id, s.m FROM lo o LEFT JOIN LATERAL (SELECT max(i.v) AS m FROM li i WHERE i.k = o.k GROUP BY i.k) AS s ON true ORDER BY o.id;
+----
+1 30
+2 40
+3 NULL
+4 NULL
+
+# The aggregate groups by a column of the outer row, which it also returns.
+query III
+SELECT o.id, s.k, s.c FROM lo o, LATERAL (SELECT o.k AS k, count(*) AS c FROM li i WHERE i.v > o.t GROUP BY o.k) AS s ORDER BY o.id;
+----
+1 1 5
+3 3 6
+4 NULL 6
+
+statement ok
+DROP TABLE lo;
+
+statement ok
+DROP TABLE li;
+
+# A `LATERAL` subquery that reads only the outer columns of a nested
+# `LATERAL` is a derived table once the nested one is a dependent join.
+# Expected rows from DuckDB.
+statement ok
+CREATE TABLE nlo(s TEXT, id INT) AS VALUES ('a', 1), ('b', 2), ('c', NULL);
+
+statement ok
+CREATE TABLE nli(s TEXT, id INT) AS VALUES ('x', 1), ('y', 3), ('z', 1);
+
+query TITITI rowsort
+SELECT * FROM nlo, LATERAL (SELECT * FROM nlo, LATERAL (SELECT * FROM nli WHERE nlo.id = nli.id) AS i) AS j;
+----
+a 1 a 1 x 1
+a 1 a 1 z 1
+b 2 a 1 x 1
+b 2 a 1 z 1
+c NULL a 1 x 1
+c NULL a 1 z 1
+
+query TT rowsort
+SELECT o.s, j.s FROM nlo AS o LEFT JOIN LATERAL (SELECT nlo.id, i.s FROM nlo, LATERAL (SELECT * FROM nli WHERE nlo.id = nli.id) AS i) AS j ON o.id = j.id;
+----
+a x
+a z
+b NULL
+c NULL
+
+statement ok
+DROP TABLE nlo;
+
+statement ok
+DROP TABLE nli;
+
+# The cases in section 6 of lateral_join.slt, which fail there because the
+# existing rules don't decorrelate them. Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE lji(i INTEGER) AS VALUES (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE ljt1(id INTEGER, val TEXT) AS VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+CREATE TABLE ljt2(id INTEGER, t1_id INTEGER, data TEXT) AS VALUES   (10, 1, 'x'),   (20, 1, 'y'),   (30, 2, 'z');
+
+statement ok
+CREATE TABLE ljt3(id INTEGER, t2_id INTEGER) AS VALUES (100, 10), (200, 20), (300, 30);
+
+query II rowsort
+SELECT * FROM (SELECT 42) t(a) CROSS JOIN LATERAL (SELECT t.a + 1) ljt2(b);
+----
+42 43
+
+query II rowsort
+SELECT * FROM (VALUES (42), (84)) t(a), LATERAL (SELECT t.a + 1) ljt2(b);
+----
+42 43
+84 85
+
+query II
+SELECT i1.i, sub.s FROM lji i1, LATERAL (SELECT SUM(i2.i + i1.i) AS s FROM lji i2) sub ORDER BY i1.i;
+----
+1 9
+2 12
+3 15
+NULL NULL
+
+query III
+SELECT i1.i, sub1.j, sub2.k FROM lji i1, LATERAL (SELECT i1.i * 2 AS j) sub1, LATERAL (SELECT sub1.j + 1 AS k) sub2 ORDER BY i1.i;
+----
+1 2 3
+2 4 5
+3 6 7
+NULL NULL NULL
+
+query II
+SELECT i1.i, sub.b FROM lji i1 LEFT JOIN LATERAL (SELECT i1.i AS b WHERE i1.i IN (1, 3)) sub ON (i1.i = sub.b) ORDER BY i1.i;
+----
+1 1
+2 NULL
+3 3
+NULL NULL
+
+query II
+SELECT i1.i, sub.b FROM lji i1 LEFT JOIN LATERAL (SELECT i1.i AS b) sub ON (i1.i = sub.b) ORDER BY i1.i;
+----
+1 1
+2 2
+3 3
+NULL NULL
+
+query II
+SELECT i1.i, sub.b FROM lji i1 LEFT JOIN LATERAL (SELECT i1.i + 1 AS b) sub ON (i1.i = sub.b) ORDER BY i1.i;
+----
+1 NULL
+2 NULL
+3 NULL
+NULL NULL
+
+query ITI
+SELECT ljt1.id, ljt1.val, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) < 2 ) AS sub ORDER BY ljt1.id;
+----
+2 b 1
+3 c 0
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) > 1 ) AS sub ORDER BY ljt1.id;
+----
+1 2
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING max(ljt2.id) > 15 ) AS sub ORDER BY ljt1.id;
+----
+1 2
+2 1
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1, LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) > ljt1.id ) AS sub ORDER BY ljt1.id;
+----
+1 2
+
+query II
+SELECT ljt1.id, sub.cnt FROM ljt1 LEFT JOIN LATERAL ( SELECT count(*) AS cnt FROM ljt2 WHERE ljt2.t1_id = ljt1.id HAVING count(*) > ljt1.id ) AS sub ON true ORDER BY ljt1.id;
+----
+1 2
+2 NULL
+3 NULL
+
+query III
+SELECT ljt1.id, sub.x, sub.y FROM ljt1, LATERAL ( SELECT ljt3.id AS x, ljt2.t1_id AS y FROM ljt3 LEFT JOIN (SELECT * FROM ljt2 WHERE ljt2.t1_id = ljt1.id) AS ljt2 ON ljt3.t2_id = ljt2.id ) AS sub ORDER BY ljt1.id, sub.x;
+----
+1 100 1
+1 200 1
+1 300 NULL
+2 100 NULL
+2 200 NULL
+2 300 2
+3 100 NULL
+3 200 NULL
+3 300 NULL
+
+statement ok
+DROP TABLE lji;
+
+statement ok
+DROP TABLE ljt1;
+
+statement ok
+DROP TABLE ljt2;
+
+statement ok
+DROP TABLE ljt3;
+
+# Subqueries in conditional branches. A subquery runs only for the rows that
+# reach it, so it must not raise an error for a binding that only other rows
+# have. DuckDB evaluates these subqueries for every row and raises the
+# errors, so the expected rows are derived by hand from the tables.
+
+statement ok
+CREATE TABLE gt(a INT, b INT) AS VALUES (0, NULL), (1, 1), (2, 1);
+
+statement ok
+CREATE TABLE gu(k INT, v INT) AS VALUES (0, 5), (1, 10), (2, 20);
+
+# The subquery divides by `gt.a`, which is 0 only in a row that doesn't take
+# the branch. D holds only the bindings of the rows that take it.
+query II
+SELECT a, CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# The predicate that divides by `gt.a` moves up to the join. The guard comes
+# first in the join's filter, so the join doesn't evaluate the division for
+# the row that doesn't take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN EXISTS (SELECT 1 FROM gu WHERE gu.k = gt.a AND 10 / gt.a > 1) ELSE false END AS x FROM gt ORDER BY a;
+----
+0 false
+1 true
+2 true
+
+# The same for an aggregate without `GROUP BY`: the predicate compares with an
+# expression of `gt.a`, which gives no column to substitute, and D holds only
+# the bindings of the rows that take the branch.
+query II
+SELECT a, CASE WHEN a <> 0 THEN (SELECT count(*) FROM gu WHERE gu.k = 20 / gt.a / 10) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 1
+2 1
+
+# A subquery in a later `WHEN` condition. The guard evaluates `10 / a` only
+# for the rows for which `a = 0` isn't true, as the `CASE` does.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 WHEN 10 / a > 6 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -2 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 -2
+
+# The `IN` comparison becomes a join key, which the join evaluates for every
+# row, so it reads `10 / a` only for the rows that take the branch.
+query IB
+SELECT a, CASE WHEN a <> 0 THEN 10 / a IN (SELECT v FROM gu WHERE gu.k >= gt.a) END AS x FROM gt ORDER BY a;
+----
+0 NULL
+1 true
+2 false
+
+# Each branch has a dependent join and a D of its own, so the binding 0 is in
+# the first subquery's D and not in the second's.
+query II
+SELECT a, CASE WHEN a = 0 THEN (SELECT count(*) FROM gu WHERE gu.k = gt.a) WHEN a > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 1
+1 20
+2 25
+
+# A subquery in `ELSE`.
+query II
+SELECT a, CASE WHEN a = 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# The `IN` in the condition compares the value of another subquery. The
+# guard of the subquery in `THEN` reads the mark of the `IN`. Expected rows
+# from DuckDB.
+query II
+SELECT a, CASE WHEN (SELECT max(v) FROM gu WHERE gu.k = gt.a) IN (SELECT v FROM gu AS x WHERE x.k >= gt.a AND x.v < 20) THEN (SELECT count(*) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 1
+1 1
+2 -1
+
+# A condition that is NULL isn't true, so the row with `b` NULL doesn't take
+# the branch.
+query II
+SELECT a, CASE WHEN b > 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A subquery in a nested `CASE` gets the outer guard too.
+query II
+SELECT a, CASE WHEN a > 0 THEN CASE WHEN a < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) ELSE 0 END ELSE -1 END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 0
+
+# A `CASE` with an operand compares it with each `WHEN` value.
+query II
+SELECT a, CASE a WHEN 0 THEN -1 ELSE (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+----
+0 -1
+1 20
+2 25
+
+# A `CASE` in a filter.
+query I
+SELECT a FROM gt WHERE CASE WHEN a <> 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) > 20 ELSE true END ORDER BY a;
+----
+0
+2
+
+# A row that takes the branch still gets the error.
+query error Divide by zero
+SELECT a, CASE WHEN a >= 0 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+# The guard would be evaluated twice, for D and in the `CASE`, and a volatile
+# guard can give two answers, so the rule declines it.
+query error Physical plan does not support logical expression ScalarSubquery
+SELECT a, CASE WHEN random() < 2 THEN (SELECT 10 / gt.a + max(v) FROM gu WHERE gu.k = gt.a) END AS x FROM gt ORDER BY a;
+
+statement ok
+DROP TABLE gt;
+
+statement ok
+DROP TABLE gu;
+
+# Subqueries in aggregate functions: in an argument, in a `FILTER` and in an
+# `ORDER BY` within the function. Expected rows from DuckDB, unless a comment
+# says otherwise.
+statement ok
+CREATE TABLE ao(k INT, g VARCHAR, f BOOLEAN) AS VALUES (0, 'p', false), (1, 'p', true), (2, 'p', false), (2, 'q', true), (3, 'q', NULL), (NULL, 'q', true);
+
+statement ok
+CREATE TABLE ai(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 5), (3, NULL);
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 25
+q 5
+
+# Without `GROUP BY`, and a count that is 0 for an outer row without a match.
+query II
+SELECT count((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS c, sum((SELECT count(*) FROM ai WHERE ai.k = ao.k)) AS n FROM ao;
+----
+3 5
+
+query TI
+SELECT g, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 2
+
+query TI
+SELECT g, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k AND ai.v > 6)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 3
+
+query TI
+SELECT g, count(*) FILTER (WHERE ao.k IN (SELECT ai.k FROM ai WHERE ai.v > ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 2
+q 1
+
+query TI
+SELECT g, count(*) FILTER (WHERE ao.k NOT IN (SELECT ai.v FROM ai WHERE ai.k = ao.k)) AS n FROM ao GROUP BY g ORDER BY g;
+----
+p 3
+q 2
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) FILTER (WHERE f) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 20
+q 5
+
+query I
+SELECT count(DISTINCT (SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS c FROM ao;
+----
+2
+
+# A `HAVING` reads the aggregate's output by its name.
+query T
+SELECT g FROM ao GROUP BY g HAVING sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) > 20 ORDER BY g;
+----
+p
+
+query TI
+SELECT g, max((SELECT max(v) FROM ai WHERE ai.k = ao.k)) - min((SELECT min(v) FROM ai WHERE ai.k = ao.k)) AS d FROM ao GROUP BY g ORDER BY g;
+----
+p 15
+q 0
+
+# The argument is evaluated only for the rows that pass the `FILTER`, as for
+# `sum(10 / k) FILTER (WHERE k <> 0)`, so the row with k = 0 doesn't divide by
+# zero. Rows by hand: DuckDB evaluates the argument for every row and fails.
+query TI
+SELECT g, sum((SELECT 10 / ao.k + max(v) FROM ai WHERE ai.k = ao.k)) FILTER (WHERE ao.k <> 0) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 40
+q 10
+
+# A subquery in the argument and one in the `FILTER`.
+query TI
+SELECT g, sum(CAST(EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k) AS INT)) FILTER (WHERE (SELECT max(v) FROM ai WHERE ai.k = ao.k) > 5) AS s FROM ao GROUP BY g ORDER BY g;
+----
+p 1
+q NULL
+
+query TT
+SELECT g, string_agg(CAST(k AS VARCHAR), ',' ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) DESC NULLS LAST, k) AS l FROM ao GROUP BY g ORDER BY g;
+----
+p 1,2,0
+q 2,3
+
+query TI
+SELECT g, sum((SELECT max(v) FROM ai WHERE ai.k = ao.k)) AS s FROM ao GROUP BY ROLLUP(g) ORDER BY g NULLS LAST;
+----
+p 25
+q 5
+NULL 30
+
+# Subqueries in `ORDER BY`. The analyzer rejects a correlated scalar subquery
+# in a `Sort`, so when the option is on an analyzer rule moves it into a
+# projection below the `Sort`. Expected rows from DuckDB.
+query IT
+SELECT k, g FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) DESC NULLS LAST, g, k NULLS LAST;
+----
+1 p
+2 p
+2 q
+0 p
+3 q
+NULL q
+
+# With a fetch.
+query I
+SELECT k FROM ao ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) NULLS FIRST, k NULLS FIRST LIMIT 3;
+----
+NULL
+0
+3
+
+query TI
+SELECT g, k FROM ao ORDER BY EXISTS (SELECT 1 FROM ai WHERE ai.k = ao.k), g, k NULLS LAST;
+----
+p 0
+q NULL
+p 1
+p 2
+q 2
+q 3
+
+query IT
+SELECT k, g FROM ao ORDER BY ao.k IN (SELECT ai.k FROM ai WHERE ai.v > ao.k) DESC NULLS LAST, k NULLS LAST, g;
+----
+1 p
+2 p
+2 q
+0 p
+3 q
+NULL q
+
+# The subquery reads a column that the select list leaves out.
+query I
+SELECT k + 1 AS k1 FROM ao ORDER BY (SELECT count(*) FROM ai WHERE ai.k = ao.k), k1 NULLS LAST;
+----
+1
+NULL
+3
+3
+4
+2
+
+# Above an aggregate, the subquery reads a grouping column.
+query TI
+SELECT g, sum(k) AS s FROM ao GROUP BY g ORDER BY (SELECT count(*) FROM ai WHERE ai.v > CASE ao.g WHEN 'p' THEN 6 ELSE 0 END) DESC, g;
+----
+q 5
+p 3
+
+# In a subquery of its own.
+query I
+SELECT x.k FROM (SELECT k FROM ao WHERE k IS NOT NULL ORDER BY (SELECT max(v) FROM ai WHERE ai.k = ao.k) LIMIT 2) x ORDER BY x.k;
+----
+2
+2
+
+statement ok
+DROP TABLE ao;
+
+statement ok
+DROP TABLE ai;
+
+# With `enable_physical_uncorrelated_scalar_subquery` off, the rule also
+# replaces uncorrelated scalar subqueries, as `ScalarSubqueryToJoin` does.
+# Expected rows as with `off`.
+statement ok
+CREATE TABLE ut(id INT, k INT, v INT) AS VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, NULL, 40);
+
+statement ok
+CREATE TABLE uu(k INT, v INT) AS VALUES (1, 5), (1, 25), (2, 35);
+
+# With the option on, the physical planner evaluates the subquery.
+query TT
+EXPLAIN SELECT id FROM ut WHERE v > (SELECT avg(v) FROM uu);
+----
+logical_plan
+01)Projection: ut.id
+02)--Filter: CAST(ut.v AS Float64) > (<subquery>)
+03)----Subquery:
+04)------Aggregate: groupBy=[[]], aggr=[[avg(CAST(uu.v AS Float64))]]
+05)--------TableScan: uu projection=[v]
+06)----TableScan: ut projection=[id, v]
+
+statement ok
+SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+query TT
+EXPLAIN SELECT id FROM ut WHERE v > (SELECT avg(v) FROM uu);
+----
+logical_plan
+01)Projection: ut.id
+02)--Inner Join:  Filter: CAST(ut.v AS Float64) > __dj_right_1.__dj_scalar_2
+03)----TableScan: ut projection=[id, v]
+04)----SubqueryAlias: __dj_right_1
+05)------Projection: avg(uu.v) AS __dj_scalar_2
+06)--------Aggregate: groupBy=[[]], aggr=[[avg(CAST(uu.v AS Float64))]]
+07)----------TableScan: uu projection=[v]
+
+query I rowsort
+SELECT id FROM ut WHERE v > (SELECT avg(v) FROM uu);
+----
+3
+4
+
+# An empty subquery gives NULL.
+query III rowsort
+SELECT id, (SELECT max(v) FROM uu) AS m, (SELECT max(v) FROM uu WHERE v > 100) AS e FROM ut;
+----
+1 35 NULL
+2 35 NULL
+3 35 NULL
+4 35 NULL
+
+query II rowsort
+SELECT id, CASE WHEN id > 2 THEN (SELECT min(v) FROM uu) ELSE -1 END FROM ut;
+----
+1 -1
+2 -1
+3 5
+4 5
+
+# Nested in a correlated subquery.
+query I rowsort
+SELECT id FROM ut WHERE EXISTS (SELECT 1 FROM uu WHERE uu.k = ut.k AND uu.v > (SELECT avg(v) FROM uu));
+----
+1
+2
+3
+
+# A subquery that doesn't end in an aggregate becomes a left join as well.
+query I rowsort
+SELECT id FROM ut WHERE v = (SELECT v + 5 FROM uu WHERE k = 2);
+----
+4
+
+# With two rows, each outer row appears twice, as with `off`. With the option
+# on, the query fails with "Scalar subquery returned more than one row".
+query II rowsort
+SELECT id, (SELECT v FROM uu WHERE k = 1) FROM ut;
+----
+1 25
+1 5
+2 25
+2 5
+3 25
+3 5
+4 25
+4 5
+
+statement ok
+RESET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
+
+statement ok
+DROP TABLE ut;
+
+statement ok
+DROP TABLE uu;
+
+# Substitution: where an equality above a subtree that reads no binding makes
+# the binding equal to a column of that subtree, through operators that handle
+# each row on their own or keep the rows with one value of the column
+# together, the rule gives each row that column as its binding instead of
+# joining with D. Both inputs have NULL keys, which the equality rejects.
+# Expected rows from DuckDB.
+
+statement ok
+CREATE TABLE so(id INT, k INT) AS VALUES (1, 1), (2, 2), (3, NULL), (4, 4);
+
+statement ok
+CREATE TABLE si(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 30), (NULL, 40), (5, 50);
+
+statement ok
+CREATE TABLE si2(k INT, v INT) AS VALUES (2, 5), (NULL, 6), (4, 7);
+
+# Below a limit, which the pull-up can't pass.
+query II
+SELECT id, (SELECT v FROM si WHERE si.k = so.k ORDER BY v DESC LIMIT 1) AS v FROM so ORDER BY id;
+----
+1 20
+2 30
+3 NULL
+4 NULL
+
+# In each input of a union.
+query I
+SELECT id FROM so WHERE EXISTS (
+  SELECT 1 FROM si WHERE si.k = so.k
+  UNION ALL
+  SELECT 1 FROM si2 WHERE si2.k = so.k
+) ORDER BY id;
+----
+1
+2
+4
+
+# In one input of a union; the other reads the binding in an inequality and
+# joins with D, whose final join matches NULL with NULL.
+query IB
+SELECT id, EXISTS (
+  SELECT 1 FROM si WHERE si.k = so.k
+  UNION ALL
+  SELECT 1 FROM si2 WHERE si2.k > so.k
+) AS e FROM so ORDER BY id;
+----
+1 true
+2 true
+3 false
+4 false
+
+# Through a projection that renames the column, whose input reads the binding.
+query II
+SELECT id, (
+  SELECT max(s.v) FROM (SELECT si.k AS kk, si.v FROM si WHERE si.v > so.k * 15) s
+  WHERE s.kk = so.k
+) AS m FROM so ORDER BY id;
+----
+1 20
+2 NULL
+3 NULL
+4 NULL
+
+# Through an inner join whose condition reads the binding.
+query II
+SELECT id, (
+  SELECT max(si.v) FROM si JOIN si2 ON si2.k = si.k AND si2.v < so.k * 3
+  WHERE si.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 NULL
+2 30
+3 NULL
+4 NULL
+
+# Below an aggregate without GROUP BY: the rule joins with the aggregate grouped
+# by the substituted column, and gives a binding without input rows the count
+# of no rows, 0.
+query II
+SELECT id, (SELECT count(*) FROM (SELECT v FROM si WHERE si.k = so.k ORDER BY v LIMIT 1)) AS c FROM so ORDER BY id;
+----
+1 1
+2 1
+3 0
+4 0
+
+# The equality is above a window whose input reads a binding. Substituting
+# `so.k` with `s.k` below the window would partition `row_number` by `s.k` and
+# number each key on its own.
+query II
+SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.id * 10
+  ) s WHERE s.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 4
+2 3
+3 NULL
+4 NULL
+
+# The same with a window input that reads only `so.k`. The window doesn't
+# partition by `s.k`, so the equality gives no column to substitute below the
+# window, and the subquery gets D.
+query II
+SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.k
+  ) s WHERE s.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 5
+2 3
+3 NULL
+4 NULL
+
+# With `PARTITION BY si.k`, the window keeps the rows of each value of `si.k`
+# together, so the equality's column passes the window. Below it, each row of
+# `si` gets `si.k` as its binding, and the subquery needs no D.
+query II
+SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (PARTITION BY si.k ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.k
+  ) s WHERE s.k = so.k
+) AS m FROM so ORDER BY id;
+----
+1 2
+2 1
+3 NULL
+4 NULL
+
+query TT
+EXPLAIN SELECT id, (
+  SELECT max(r) FROM (
+    SELECT si.k, row_number() OVER (PARTITION BY si.k ORDER BY si.v DESC) AS r
+    FROM si WHERE si.v > so.k
+  ) s WHERE s.k = so.k
+) AS m FROM so;
+----
+logical_plan
+01)Projection: so.id, __dj_right_1.max(s.r) AS m
+02)--Left Join: so.k = __dj_right_1.__dj_binding_3
+03)----TableScan: so projection=[id, k]
+04)----SubqueryAlias: __dj_right_1
+05)------Aggregate: groupBy=[[__dj_binding_3]], aggr=[[max(s.r)]]
+06)--------Projection: s.r, s.__dj_binding_3 AS __dj_binding_3
+07)----------SubqueryAlias: s
+08)------------Projection: row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS r, __dj_binding_3
+09)--------------WindowAggr: windowExpr=[[row_number() PARTITION BY [si.k, __dj_binding_3] ORDER BY [si.v DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+10)----------------Projection: si.k, si.v, si.k AS __dj_binding_3
+11)------------------Filter: si.v > si.k AND si.k IS NOT NULL
+12)--------------------TableScan: si projection=[k, v]
+
+statement ok
+DROP TABLE so;
+
+statement ok
+DROP TABLE si;
+
+statement ok
+DROP TABLE si2;
+
+statement ok
+RESET datafusion.optimizer.dependent_join_decorrelation;
+
+statement ok
+RESET datafusion.explain.logical_plan_only;
