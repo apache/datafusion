@@ -131,18 +131,29 @@ impl MapAgg {
         Self::default()
     }
 
+    fn map_entries_field(key_field: &Field, value_field: &Field) -> FieldRef {
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(key_field.clone().with_name("key").with_nullable(false))
+                    as FieldRef,
+                Arc::new(value_field.clone().with_name("value").with_nullable(true))
+                    as FieldRef,
+            ])),
+            false,
+        ))
+    }
+
+    /// Build the Arrow `Map` data type for `map_agg(key, value)`
+    fn map_data_type_from_fields(key_field: &Field, value_field: &Field) -> DataType {
+        DataType::Map(Self::map_entries_field(key_field, value_field), false)
+    }
+
     /// Build the Arrow `Map` data type for `map_agg(key, value)`
     fn map_data_type(key_type: &DataType, value_type: &DataType) -> DataType {
-        DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("key", key_type.clone(), false),
-                    Field::new("value", value_type.clone(), true),
-                ])),
-                false,
-            )),
-            false,
+        Self::map_data_type_from_fields(
+            &Field::new("key", key_type.clone(), false),
+            &Field::new("value", value_type.clone(), true),
         )
     }
 }
@@ -161,10 +172,20 @@ impl AggregateUDFImpl for MapAgg {
         Ok(Self::map_data_type(key_type, value_type))
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let [key_field, value_field] = take_function_args(self.name(), arg_fields)?;
+        Ok(Field::new(
+            self.name(),
+            Self::map_data_type_from_fields(key_field.as_ref(), value_field.as_ref()),
+            true,
+        )
+        .into())
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        let map_type = Self::map_data_type(
-            args.input_fields[0].data_type(),
-            args.input_fields[1].data_type(),
+        let map_type = Self::map_data_type_from_fields(
+            args.input_fields[0].as_ref(),
+            args.input_fields[1].as_ref(),
         );
 
         let mut fields = vec![
@@ -204,11 +225,11 @@ impl AggregateUDFImpl for MapAgg {
         }
         let [key_field, value_field] =
             take_function_args(self.name(), acc_args.expr_fields)?;
-        let key_type = key_field.data_type().clone();
-        let value_type = value_field.data_type().clone();
+        let key_field = Arc::clone(key_field);
+        let value_field = Arc::clone(value_field);
 
         let Some(ordering) = LexOrdering::new(acc_args.order_bys.to_vec()) else {
-            return MapAggAccumulator::try_new(key_type, value_type)
+            return MapAggAccumulator::try_new_with_fields(key_field, value_field)
                 .map(|acc| Box::new(acc) as _);
         };
 
@@ -217,9 +238,9 @@ impl AggregateUDFImpl for MapAgg {
             .map(|e| e.expr.data_type(acc_args.schema))
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Box::new(OrderSensitiveMapAggAccumulator::new(
-            key_type,
-            value_type,
+        Ok(Box::new(OrderSensitiveMapAggAccumulator::new_with_fields(
+            key_field,
+            value_field,
             ordering_dtypes,
             ordering,
             self.is_input_pre_ordered,
@@ -255,10 +276,8 @@ impl AggregateUDFImpl for MapAgg {
 /// Only the first pair for each key is retained, in compact array batches.
 #[derive(Debug)]
 pub struct MapAggAccumulator {
-    /// Data type of the map keys.
-    key_type: DataType,
-    /// Data type of the map values.
-    value_type: DataType,
+    key_field: FieldRef,
+    value_field: FieldRef,
     batches: Vec<Vec<ArrayRef>>,
     seen: HashSet<ScalarValue>,
 }
@@ -266,9 +285,19 @@ pub struct MapAggAccumulator {
 impl MapAggAccumulator {
     /// Create a new map_agg accumulator for the given key and value types
     pub fn try_new(key_type: DataType, value_type: DataType) -> Result<Self> {
+        Self::try_new_with_fields(
+            Arc::new(Field::new("key", key_type, false)),
+            Arc::new(Field::new("value", value_type, true)),
+        )
+    }
+
+    pub fn try_new_with_fields(
+        key_field: FieldRef,
+        value_field: FieldRef,
+    ) -> Result<Self> {
         Ok(Self {
-            key_type,
-            value_type,
+            key_field,
+            value_field,
             batches: vec![],
             seen: HashSet::new(),
         })
@@ -279,15 +308,15 @@ impl Accumulator for MapAggAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         assert_eq_or_internal_err!(values.len(), 2, "map_agg expects (key, value)");
 
-        let keys = cast(&values[0], &self.key_type)?;
-        let vals = cast(&values[1], &self.value_type)?;
+        let keys = cast(&values[0], self.key_field.data_type())?;
+        let vals = cast(&values[1], self.value_field.data_type())?;
 
         assert_eq_or_internal_err!(keys.len(), vals.len(), "key/value length mismatch");
         if keys.logical_null_count() != 0 {
             return exec_err!("map key cannot be null");
         }
         let mut indices = Vec::new();
-        let nested_keys = self.key_type.is_nested();
+        let nested_keys = self.key_field.data_type().is_nested();
         // Dictionary GC builds a remapping table for each row below. Trim sparse
         // dictionaries once per batch so those tables don't cover unused values.
         let keys = if nested_keys {
@@ -347,9 +376,9 @@ impl Accumulator for MapAggAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let keys = concat_column(&self.batches, 0, &self.key_type)?;
-        let values = concat_column(&self.batches, 1, &self.value_type)?;
-        build_single_map(keys, values)
+        let keys = concat_column(&self.batches, 0, self.key_field.data_type())?;
+        let values = concat_column(&self.batches, 1, self.value_field.data_type())?;
+        build_single_map_with_fields(keys, values, &self.key_field, &self.value_field)
     }
 
     fn size(&self) -> usize {
@@ -359,10 +388,10 @@ impl Accumulator for MapAggAccumulator {
         } else {
             self.seen.capacity().next_power_of_two()
         };
-        size_of_val(self) + batches_size(&self.batches) + self.key_type.size()
-            - size_of_val(&self.key_type)
-            + self.value_type.size()
-            - size_of_val(&self.value_type)
+        size_of_val(self) + batches_size(&self.batches) + self.key_field.size()
+            - size_of_val(self.key_field.as_ref())
+            + self.value_field.size()
+            - size_of_val(self.value_field.as_ref())
             + buckets * (size_of::<ScalarValue>() + 1)
             + self
                 .seen
@@ -377,10 +406,8 @@ impl Accumulator for MapAggAccumulator {
 /// partitions).
 #[derive(Debug)]
 pub struct OrderSensitiveMapAggAccumulator {
-    /// Data type of the map keys.
-    key_type: DataType,
-    /// Data type of the map values.
-    value_type: DataType,
+    key_field: FieldRef,
+    value_field: FieldRef,
     /// Key, value, and ordering columns, retained as compact batches.
     batches: Vec<Vec<ArrayRef>>,
     /// Data types of the ordering expressions, used to build the state field.
@@ -403,9 +430,25 @@ impl OrderSensitiveMapAggAccumulator {
         ordering_req: LexOrdering,
         is_input_pre_ordered: bool,
     ) -> Self {
+        Self::new_with_fields(
+            Arc::new(Field::new("key", key_type, false)),
+            Arc::new(Field::new("value", value_type, true)),
+            ordering_dtypes,
+            ordering_req,
+            is_input_pre_ordered,
+        )
+    }
+
+    pub fn new_with_fields(
+        key_field: FieldRef,
+        value_field: FieldRef,
+        ordering_dtypes: Vec<DataType>,
+        ordering_req: LexOrdering,
+        is_input_pre_ordered: bool,
+    ) -> Self {
         Self {
-            key_type,
-            value_type,
+            key_field,
+            value_field,
             batches: Vec::new(),
             ordering_dtypes,
             ordering_req,
@@ -488,8 +531,8 @@ impl OrderSensitiveMapAggAccumulator {
         let batch_indices: Vec<UInt64Array> =
             per_batch_rows.into_iter().map(UInt64Array::from).collect();
 
-        std::iter::once(&self.key_type)
-            .chain(std::iter::once(&self.value_type))
+        std::iter::once(self.key_field.data_type())
+            .chain(std::iter::once(self.value_field.data_type()))
             .chain(self.ordering_dtypes.iter())
             .enumerate()
             .map(|(column, dtype)| {
@@ -543,8 +586,8 @@ impl Accumulator for OrderSensitiveMapAggAccumulator {
             2 + self.ordering_dtypes.len(),
             "map_agg column count mismatch"
         );
-        let keys = cast(&values[0], &self.key_type)?;
-        let vals = cast(values[1].as_ref(), &self.value_type)?;
+        let keys = cast(&values[0], self.key_field.data_type())?;
+        let vals = cast(values[1].as_ref(), self.value_field.data_type())?;
 
         for array in &values[1..] {
             assert_eq_or_internal_err!(
@@ -600,21 +643,31 @@ impl Accumulator for OrderSensitiveMapAggAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         let rows = self.sorted_deduped()?;
         let orderings = self.evaluate_orderings(&rows[2..])?;
-        let map = build_single_map(Arc::clone(&rows[0]), Arc::clone(&rows[1]))?;
+        let map = build_single_map_with_fields(
+            Arc::clone(&rows[0]),
+            Arc::clone(&rows[1]),
+            &self.key_field,
+            &self.value_field,
+        )?;
         Ok(vec![map, orderings])
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let rows = self.sorted_deduped()?;
-        build_single_map(Arc::clone(&rows[0]), Arc::clone(&rows[1]))
+        build_single_map_with_fields(
+            Arc::clone(&rows[0]),
+            Arc::clone(&rows[1]),
+            &self.key_field,
+            &self.value_field,
+        )
     }
 
     fn size(&self) -> usize {
         let mut total =
-            size_of_val(self) + batches_size(&self.batches) + self.key_type.size()
-                - size_of_val(&self.key_type)
-                + self.value_type.size()
-                - size_of_val(&self.value_type);
+            size_of_val(self) + batches_size(&self.batches) + self.key_field.size()
+                - size_of_val(self.key_field.as_ref())
+                + self.value_field.size()
+                - size_of_val(self.value_field.as_ref());
 
         // ordering_dtypes: Vec spine plus the heap owned by each DataType.
         total += size_of::<DataType>() * self.ordering_dtypes.capacity();
@@ -630,11 +683,13 @@ impl Accumulator for OrderSensitiveMapAggAccumulator {
 ///
 /// An empty input yields a one-row array that is NULL, so empty groups
 /// evaluate to a NULL map just like [`MapAggAccumulator`] does.
-fn build_single_map(keys: ArrayRef, values: ArrayRef) -> Result<ScalarValue> {
-    let map_type = MapAgg::map_data_type(keys.data_type(), values.data_type());
-    let DataType::Map(entries_field, ordered) = &map_type else {
-        return internal_err!("map_agg expected Map type, got {map_type}");
-    };
+fn build_single_map_with_fields(
+    keys: ArrayRef,
+    values: ArrayRef,
+    key_field: &Field,
+    value_field: &Field,
+) -> Result<ScalarValue> {
+    let entries_field = MapAgg::map_entries_field(key_field, value_field);
     let DataType::Struct(entry_fields) = entries_field.data_type() else {
         return internal_err!(
             "map_agg expected struct entries, got {}",
@@ -654,11 +709,11 @@ fn build_single_map(keys: ArrayRef, values: ArrayRef) -> Result<ScalarValue> {
     let nulls = entries.is_empty().then(|| NullBuffer::from(vec![false]));
 
     Ok(ScalarValue::Map(Arc::new(MapArray::try_new(
-        Arc::clone(entries_field),
+        entries_field,
         offsets,
         entries,
         nulls,
-        *ordered,
+        false,
     )?)))
 }
 
@@ -669,11 +724,54 @@ fn map_row_to_arrays(map: &MapArray, row: usize) -> [ArrayRef; 2] {
 
 /// Returns replacement data only when a dictionary in the array was compacted.
 fn compact_sparse_key_dictionaries(data: &ArrayData) -> Result<Option<ArrayData>> {
-    let compacted = if matches!(data.data_type(), DataType::Dictionary(_, _))
-        && data.child_data()[0].len()
-            > MAX_DICTIONARY_VALUES_PER_ROW.saturating_mul(data.len())
+    compact_sparse_key_dictionaries_range(data, 0, data.len())
+}
+
+/// Returns a replacement for `data.slice(offset, len)` when a dictionary in the
+/// referenced range was compacted.
+///
+/// `offset` and `len` identify the logical range of `data` that is actually
+/// referenced by parent arrays. This prevents sliced list/map parents from
+/// causing sparsity checks and compaction to scan child elements outside the
+/// visible range.
+fn compact_sparse_key_dictionaries_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    match data.data_type() {
+        DataType::Dictionary(_, _) => compact_dictionary_range(data, offset, len),
+        DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => {
+            compact_variable_sized_list_range(data, offset, len)
+        }
+        DataType::FixedSizeList(_, _) => compact_fixed_size_list_range(data, offset, len),
+        DataType::ListView(_) | DataType::LargeListView(_) => {
+            compact_list_view_range(data, offset, len)
+        }
+        DataType::Struct(_) => compact_struct_range(data, offset, len),
+        _ => compact_generic_children_range(data, offset, len),
+    }
+}
+
+fn slice_data(data: &ArrayData, offset: usize, len: usize) -> ArrayData {
+    if offset == 0 && len == data.len() {
+        data.clone()
+    } else {
+        data.slice(offset, len)
+    }
+}
+
+fn compact_dictionary_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    let sliced = slice_data(data, offset, len);
+    let compacted = if !sliced.child_data().is_empty()
+        && sliced.child_data()[0].len()
+            > MAX_DICTIONARY_VALUES_PER_ROW.saturating_mul(sliced.len())
     {
-        let dictionary = make_array(data.clone());
+        let dictionary = make_array(sliced.clone());
         let array = dictionary.as_ref();
         Some(downcast_dictionary_array! {
             array => compact_dictionary(array)?.into_data(),
@@ -683,18 +781,246 @@ fn compact_sparse_key_dictionaries(data: &ArrayData) -> Result<Option<ArrayData>
         None
     };
 
-    let data = compacted.as_ref().unwrap_or(data);
+    let base = compacted.as_ref().unwrap_or(&sliced);
     let mut children = None;
-    for (i, child) in data.child_data().iter().enumerate() {
-        if let Some(child) = compact_sparse_key_dictionaries(child)? {
-            children.get_or_insert_with(|| data.child_data().to_vec())[i] = child;
+    for (i, child) in base.child_data().iter().enumerate() {
+        if let Some(child) = compact_sparse_key_dictionaries_range(child, 0, child.len())?
+        {
+            children.get_or_insert_with(|| base.child_data().to_vec())[i] = child;
         }
     }
     match children {
         Some(children) => Ok(Some(
-            data.clone().into_builder().child_data(children).build()?,
+            base.clone().into_builder().child_data(children).build()?,
         )),
         None => Ok(compacted),
+    }
+}
+
+fn compact_variable_sized_list_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    let view = slice_data(data, offset, len);
+    let child = &view.child_data()[0];
+    let (child_offset, child_len) = match data.data_type() {
+        DataType::List(_) | DataType::Map(_, _) => list_child_range::<i32>(&view, child)?,
+        DataType::LargeList(_) => list_child_range::<i64>(&view, child)?,
+        t => return internal_err!("expected list-like type, got {t}"),
+    };
+
+    let Some(new_child) =
+        compact_sparse_key_dictionaries_range(child, child_offset, child_len)?
+    else {
+        return Ok(None);
+    };
+
+    let offsets = rebased_offsets(&view, child_offset)?;
+    Ok(Some(
+        view.into_builder()
+            .buffers(vec![offsets])
+            .child_data(vec![new_child])
+            .build()?,
+    ))
+}
+
+fn list_child_range<O: OffsetSizeTrait>(
+    list_data: &ArrayData,
+    child: &ArrayData,
+) -> Result<(usize, usize)> {
+    let offsets = list_data.buffers()[0].typed_data::<O>();
+    let start = offsets
+        .first()
+        .ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("list offsets buffer was empty")
+        })?
+        .as_usize();
+    let end = offsets
+        .last()
+        .ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("list offsets buffer was empty")
+        })?
+        .as_usize();
+    let _ = child;
+    Ok((start, end.saturating_sub(start)))
+}
+
+fn rebased_offsets(
+    list_data: &ArrayData,
+    child_offset: usize,
+) -> Result<arrow::buffer::Buffer> {
+    match list_data.data_type() {
+        DataType::List(_) | DataType::Map(_, _) => {
+            rebased_offsets_typed::<i32>(list_data, child_offset)
+        }
+        DataType::LargeList(_) => rebased_offsets_typed::<i64>(list_data, child_offset),
+        t => internal_err!("expected list-like type, got {t}"),
+    }
+}
+
+fn rebased_offsets_typed<O: OffsetSizeTrait>(
+    list_data: &ArrayData,
+    child_offset: usize,
+) -> Result<arrow::buffer::Buffer> {
+    let offsets = list_data.buffers()[0].typed_data::<O>();
+    let base = O::usize_as(child_offset);
+    let rebased: ScalarBuffer<O> = offsets.iter().map(|&o| o - base).collect();
+    Ok(rebased.into_inner())
+}
+
+fn compact_fixed_size_list_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    let view = slice_data(data, offset, len);
+    let DataType::FixedSizeList(_, size) = view.data_type().clone() else {
+        return internal_err!("expected FixedSizeList");
+    };
+    let value_len = size as usize;
+    let child_offset = view.offset() * value_len;
+    let child_len = view.len() * value_len;
+    let child = &view.child_data()[0];
+    let Some(new_child) =
+        compact_sparse_key_dictionaries_range(child, child_offset, child_len)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        view.into_builder().child_data(vec![new_child]).build()?,
+    ))
+}
+
+fn compact_list_view_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    let view = slice_data(data, offset, len);
+    let child = &view.child_data()[0];
+    let (child_offset, child_len) = list_view_child_range(&view)?;
+    let Some((child_offset, child_len)) = child_offset.zip(child_len) else {
+        return Ok(None);
+    };
+    let Some(new_child) =
+        compact_sparse_key_dictionaries_range(child, child_offset, child_len)?
+    else {
+        return Ok(None);
+    };
+
+    let (offsets_buffer, sizes_buffer) = rebased_list_view_buffers(&view, child_offset)?;
+    Ok(Some(
+        view.into_builder()
+            .buffers(vec![offsets_buffer, sizes_buffer])
+            .child_data(vec![new_child])
+            .build()?,
+    ))
+}
+
+fn list_view_child_range(data: &ArrayData) -> Result<(Option<usize>, Option<usize>)> {
+    match data.data_type() {
+        DataType::ListView(_) => list_view_child_range_typed::<i32>(data),
+        DataType::LargeListView(_) => list_view_child_range_typed::<i64>(data),
+        t => internal_err!("expected ListView type, got {t}"),
+    }
+}
+
+fn list_view_child_range_typed<O: OffsetSizeTrait>(
+    data: &ArrayData,
+) -> Result<(Option<usize>, Option<usize>)> {
+    let offsets = data.buffers()[0].typed_data::<O>();
+    let sizes = data.buffers()[1].typed_data::<O>();
+    let nulls = data.nulls();
+    let mut min_start: Option<usize> = None;
+    let mut max_end: usize = 0;
+    for i in 0..data.len() {
+        if nulls.is_some_and(|n| n.is_null(i)) {
+            continue;
+        }
+        let size = sizes[i].as_usize();
+        if size == 0 {
+            continue;
+        }
+        let start = offsets[i].as_usize();
+        let end = start + size;
+        min_start = Some(min_start.map_or(start, |m| m.min(start)));
+        max_end = max_end.max(end);
+    }
+    let Some(min_start) = min_start else {
+        return Ok((None, None));
+    };
+    Ok((Some(min_start), Some(max_end - min_start)))
+}
+
+fn rebased_list_view_buffers(
+    data: &ArrayData,
+    child_offset: usize,
+) -> Result<(arrow::buffer::Buffer, arrow::buffer::Buffer)> {
+    match data.data_type() {
+        DataType::ListView(_) => {
+            rebased_list_view_buffers_typed::<i32>(data, child_offset)
+        }
+        DataType::LargeListView(_) => {
+            rebased_list_view_buffers_typed::<i64>(data, child_offset)
+        }
+        t => internal_err!("expected ListView type, got {t}"),
+    }
+}
+
+fn rebased_list_view_buffers_typed<O: OffsetSizeTrait>(
+    data: &ArrayData,
+    child_offset: usize,
+) -> Result<(arrow::buffer::Buffer, arrow::buffer::Buffer)> {
+    let offsets = data.buffers()[0].typed_data::<O>();
+    let sizes = data.buffers()[1].typed_data::<O>();
+    let base = O::usize_as(child_offset);
+    let rebased: ScalarBuffer<O> = offsets.iter().map(|&o| o - base).collect();
+    let sizes_buf: ScalarBuffer<O> = sizes.iter().copied().collect();
+    Ok((rebased.into_inner(), sizes_buf.into_inner()))
+}
+
+fn compact_struct_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    let view = slice_data(data, offset, len);
+    let mut children = None;
+    for (i, child) in view.child_data().iter().enumerate() {
+        if let Some(child) =
+            compact_sparse_key_dictionaries_range(child, view.offset(), view.len())?
+        {
+            children.get_or_insert_with(|| view.child_data().to_vec())[i] = child;
+        }
+    }
+    match children {
+        Some(children) => Ok(Some(view.into_builder().child_data(children).build()?)),
+        None => Ok(None),
+    }
+}
+
+fn compact_generic_children_range(
+    data: &ArrayData,
+    offset: usize,
+    len: usize,
+) -> Result<Option<ArrayData>> {
+    if data.child_data().is_empty() {
+        return Ok(None);
+    }
+    let view = slice_data(data, offset, len);
+    let mut children = None;
+    for (i, child) in view.child_data().iter().enumerate() {
+        // Without type-specific knowledge, preserve prior behavior by
+        // traversing the full child.
+        if let Some(child) = compact_sparse_key_dictionaries_range(child, 0, child.len())?
+        {
+            children.get_or_insert_with(|| view.child_data().to_vec())[i] = child;
+        }
+    }
+    match children {
+        Some(children) => Ok(Some(view.into_builder().child_data(children).build()?)),
+        None => Ok(None),
     }
 }
 
@@ -1313,7 +1639,8 @@ mod tests {
         for ordered in [false, true] {
             let mut acc: Box<dyn Accumulator> = if ordered {
                 let mut acc = ordered_accumulator(false)?;
-                acc.key_type = keys.data_type().clone();
+                acc.key_field =
+                    Arc::new(Field::new("key", keys.data_type().clone(), false));
                 Box::new(acc)
             } else {
                 Box::new(MapAggAccumulator::try_new(
@@ -1456,7 +1783,8 @@ mod tests {
             assert_eq!(lists, &values);
 
             let mut ordered = ordered_accumulator(false)?;
-            ordered.value_type = values.data_type().clone();
+            ordered.value_field =
+                Arc::new(Field::new("value", values.data_type().clone(), true));
             ordered.update_batch(&[
                 Arc::new(StringArray::from(vec!["a", "b", "c"])),
                 Arc::new(values.clone()),
@@ -1486,7 +1814,7 @@ mod tests {
             None,
         )?;
         let mut acc = ordered_accumulator(false)?;
-        acc.value_type = values.data_type().clone();
+        acc.value_field = Arc::new(Field::new("value", values.data_type().clone(), true));
         acc.update_batch(&[
             Arc::new(StringArray::from(vec!["a", "a"])),
             Arc::new(values),
@@ -1524,7 +1852,8 @@ mod tests {
         let mut unordered =
             MapAggAccumulator::try_new(DataType::Utf8, input.data_type().clone())?;
         let mut ordered = ordered_accumulator(false)?;
-        ordered.value_type = input.data_type().clone();
+        ordered.value_field =
+            Arc::new(Field::new("value", input.data_type().clone(), true));
         let batch = [
             Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
             input,
@@ -1634,6 +1963,360 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    fn assert_map_eq(
+        result: ScalarValue,
+        expected_keys: ArrayRef,
+        expected_values: ArrayRef,
+    ) {
+        let ScalarValue::Map(map) = result else {
+            panic!("expected map scalar");
+        };
+        assert_eq!(map.len(), 1);
+        assert!(map.is_valid(0));
+        let entries = map.value(0);
+        assert_eq!(entries.column(0).as_ref(), expected_keys.as_ref());
+        assert_eq!(entries.column(1).as_ref(), expected_values.as_ref());
+    }
+
+    fn metadata_field(name: &str, data_type: DataType, metadata: &str) -> FieldRef {
+        Field::new(name, data_type, true)
+            .with_metadata(std::collections::HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                metadata.to_string(),
+            )]))
+            .into()
+    }
+
+    #[test]
+    fn map_agg_preserves_key_and_value_field_metadata() -> Result<()> {
+        use arrow::array::FixedSizeBinaryArray;
+
+        let key_field = metadata_field("k", DataType::FixedSizeBinary(16), "arrow.uuid");
+        let value_field = metadata_field("v", DataType::Utf8, "arrow.json");
+        let agg = MapAgg::default();
+
+        let return_field =
+            agg.return_field(&[Arc::clone(&key_field), Arc::clone(&value_field)])?;
+        let DataType::Map(entries_field, _) = return_field.data_type() else {
+            panic!("expected Map return type");
+        };
+        let DataType::Struct(fields) = entries_field.data_type() else {
+            panic!("expected entries struct");
+        };
+        assert_eq!(fields[0].metadata(), key_field.metadata());
+        assert_eq!(fields[1].metadata(), value_field.metadata());
+        assert!(!fields[0].is_nullable());
+        assert!(fields[1].is_nullable());
+
+        let return_field_ref =
+            Arc::new(Field::new("m", return_field.data_type().clone(), true));
+        let state_fields = agg.state_fields(StateFieldsArgs {
+            name: agg.name(),
+            input_fields: &[Arc::clone(&key_field), Arc::clone(&value_field)],
+            return_field: Arc::clone(&return_field_ref),
+            ordering_fields: &[],
+            is_distinct: false,
+        })?;
+        let DataType::Map(state_entries, _) = state_fields[0].data_type() else {
+            panic!("expected Map state type");
+        };
+        let DataType::Struct(state_entry_fields) = state_entries.data_type() else {
+            panic!("expected entries struct");
+        };
+        assert_eq!(state_entry_fields[0].metadata(), key_field.metadata());
+        assert_eq!(state_entry_fields[1].metadata(), value_field.metadata());
+
+        let keys: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(
+            [b"00010203040506070809000102030506".as_slice()].into_iter(),
+        )?);
+        let vals: ArrayRef = Arc::new(StringArray::from(vec!["1"]));
+
+        for ordered in [false, true] {
+            let mut acc = if ordered {
+                let mut acc = ordered_accumulator(false)?;
+                acc.key_field = Arc::new(
+                    Field::new("key", keys.data_type().clone(), false)
+                        .with_metadata(key_field.metadata().clone()),
+                );
+                acc.value_field = Arc::new(
+                    Field::new("value", vals.data_type().clone(), true)
+                        .with_metadata(value_field.metadata().clone()),
+                );
+                Box::new(acc) as Box<dyn Accumulator>
+            } else {
+                Box::new(MapAggAccumulator::try_new_with_fields(
+                    Arc::new(
+                        Field::new("key", keys.data_type().clone(), false)
+                            .with_metadata(key_field.metadata().clone()),
+                    ),
+                    Arc::new(
+                        Field::new("value", vals.data_type().clone(), true)
+                            .with_metadata(value_field.metadata().clone()),
+                    ),
+                )?)
+            };
+            if ordered {
+                acc.update_batch(&[
+                    Arc::clone(&keys),
+                    Arc::clone(&vals),
+                    Arc::new(Int32Array::from(vec![1])),
+                ])?;
+            } else {
+                acc.update_batch(&[Arc::clone(&keys), Arc::clone(&vals)])?;
+            }
+
+            let mut state = acc.state()?;
+            for value in std::iter::once(acc.evaluate()?).chain(state.drain(..1)) {
+                let ScalarValue::Map(map) = value else {
+                    panic!("expected map scalar");
+                };
+                let DataType::Map(entries, _) = map.data_type() else {
+                    panic!("expected Map type");
+                };
+                let DataType::Struct(entry_fields) = entries.data_type() else {
+                    panic!("expected entries struct");
+                };
+                assert_eq!(entry_fields[0].metadata(), key_field.metadata());
+                assert_eq!(entry_fields[1].metadata(), value_field.metadata());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_preserves_field_metadata_through_merge() -> Result<()> {
+        use arrow::array::FixedSizeBinaryArray;
+
+        let key_field = metadata_field("k", DataType::FixedSizeBinary(16), "arrow.uuid");
+        let value_field = metadata_field("v", DataType::Utf8, "arrow.json");
+        let keys: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(
+            [b"00010203040506070809000102030506".as_slice()].into_iter(),
+        )?);
+        let vals: ArrayRef = Arc::new(StringArray::from(vec!["1"]));
+
+        let mut partial = MapAggAccumulator::try_new_with_fields(
+            Arc::new(
+                Field::new("key", keys.data_type().clone(), false)
+                    .with_metadata(key_field.metadata().clone()),
+            ),
+            Arc::new(
+                Field::new("value", vals.data_type().clone(), true)
+                    .with_metadata(value_field.metadata().clone()),
+            ),
+        )?;
+        partial.update_batch(&[Arc::clone(&keys), Arc::clone(&vals)])?;
+
+        let state = partial
+            .state()?
+            .iter()
+            .map(ScalarValue::to_array)
+            .collect::<Result<Vec<_>>>()?;
+        let mut final_acc = MapAggAccumulator::try_new_with_fields(
+            Arc::new(
+                Field::new("key", keys.data_type().clone(), false)
+                    .with_metadata(key_field.metadata().clone()),
+            ),
+            Arc::new(
+                Field::new("value", vals.data_type().clone(), true)
+                    .with_metadata(value_field.metadata().clone()),
+            ),
+        )?;
+        final_acc.merge_batch(&state)?;
+
+        let ScalarValue::Map(map) = final_acc.evaluate()? else {
+            panic!("expected map scalar");
+        };
+        let DataType::Map(entries, _) = map.data_type() else {
+            panic!("expected Map type");
+        };
+        let DataType::Struct(entry_fields) = entries.data_type() else {
+            panic!("expected entries struct");
+        };
+        assert_eq!(entry_fields[0].metadata(), key_field.metadata());
+        assert_eq!(entry_fields[1].metadata(), value_field.metadata());
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_compacts_sliced_list_of_dictionary() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int64Array};
+        use arrow::datatypes::Int32Type;
+
+        let n = 10_000i64;
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values(0..n as i32),
+            Arc::new(Int64Array::from_iter_values(0..n)),
+        )?);
+        let field = Arc::new(Field::new("item", dict.data_type().clone(), true));
+        let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1usize, n as usize));
+        let list: ArrayRef = Arc::new(ListArray::try_new(
+            Arc::clone(&field),
+            offsets,
+            Arc::clone(&dict),
+            None,
+        )?);
+        let sliced = list.slice((n as usize) - 2, 2);
+
+        let mut acc =
+            MapAggAccumulator::try_new(DataType::Int32, sliced.data_type().clone())?;
+        acc.update_batch(&[Arc::new(Int32Array::from(vec![1, 2])), Arc::clone(&sliced)])?;
+
+        let expected_keys = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let expected_values = sliced;
+        let result = acc.evaluate()?;
+        assert_map_eq(result, expected_keys, expected_values);
+
+        assert!(
+            acc.size() < 20_000,
+            "accumulator retained sliced-off child: {}",
+            acc.size()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_compacts_sliced_list_of_dictionary_with_nonzero_offsets() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int64Array};
+        use arrow::datatypes::Int32Type;
+
+        let n = 8_000i64;
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values(0..n as i32),
+            Arc::new(Int64Array::from_iter_values(0..n)),
+        )?);
+        let field = Arc::new(Field::new("item", dict.data_type().clone(), true));
+        let offsets =
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 4, 6, 8, 10, 12]));
+        let list: ArrayRef =
+            Arc::new(ListArray::try_new(field, offsets, Arc::clone(&dict), None)?);
+        // slice starting at index 2, len 2 => covers child offsets [4..8)
+        let sliced = list.slice(2, 2);
+
+        let mut acc =
+            MapAggAccumulator::try_new(DataType::Int32, sliced.data_type().clone())?;
+        acc.update_batch(&[
+            Arc::new(Int32Array::from(vec![10, 11])),
+            Arc::clone(&sliced),
+        ])?;
+
+        let ScalarValue::Map(map) = acc.evaluate()? else {
+            panic!("expected map");
+        };
+        let values = map.values().as_list::<i32>();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values.value(0).as_ref(), dict.slice(4, 2).as_ref());
+        assert_eq!(values.value(1).as_ref(), dict.slice(6, 2).as_ref());
+        assert!(
+            acc.size() < 20_000,
+            "accumulator retained sliced-off child: {}",
+            acc.size()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_compacts_nested_list_of_dictionary() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int64Array};
+        use arrow::datatypes::Int32Type;
+
+        let n = 6_000i64;
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values(0..n as i32),
+            Arc::new(Int64Array::from_iter_values(0..n)),
+        )?);
+        let inner_field = Arc::new(Field::new("item", dict.data_type().clone(), true));
+        let inner_offsets =
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1usize, n as usize));
+        let inner: ArrayRef = Arc::new(ListArray::try_new(
+            Arc::clone(&inner_field),
+            inner_offsets,
+            dict,
+            None,
+        )?);
+        let outer_field = Arc::new(Field::new("item", inner.data_type().clone(), true));
+        let outer_offsets =
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1usize, n as usize));
+        let outer: ArrayRef =
+            Arc::new(ListArray::try_new(outer_field, outer_offsets, inner, None)?);
+        let sliced = outer.slice((n as usize) - 1, 1);
+
+        let mut acc =
+            MapAggAccumulator::try_new(DataType::Int32, sliced.data_type().clone())?;
+        acc.update_batch(&[Arc::new(Int32Array::from(vec![7])), Arc::clone(&sliced)])?;
+
+        let ScalarValue::Map(map) = acc.evaluate()? else {
+            panic!("expected map")
+        };
+        let outer_vals = map.values().as_list::<i32>();
+        let inner_vals = outer_vals.value(0);
+        let inner_vals = inner_vals.as_list::<i32>();
+        let leaf = inner_vals.value(0);
+        let leaf = leaf.as_dictionary::<Int32Type>();
+        assert_eq!(leaf.keys().values(), &[0]);
+        assert_eq!(
+            leaf.values()
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0),
+            n - 1
+        );
+        assert!(
+            acc.size() < 20_000,
+            "accumulator retained sliced-off child: {}",
+            acc.size()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_compacts_sliced_list_of_dictionary_with_nulls_and_empty() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int64Array};
+        use arrow::datatypes::Int32Type;
+
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None, Some(1), Some(2)]),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        )?);
+        // lists: [10], null, [], [20,30]
+        let field = Arc::new(Field::new("item", dict.data_type().clone(), true));
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2, 2, 4]));
+        let nulls = NullBuffer::from(vec![true, false, true, true]);
+        let list: ArrayRef =
+            Arc::new(ListArray::try_new(field, offsets, dict, Some(nulls))?);
+        let sliced = list.slice(1, 3); // null, [], [20,30]
+
+        let mut acc =
+            MapAggAccumulator::try_new(DataType::Int32, sliced.data_type().clone())?;
+        acc.update_batch(&[
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::clone(&sliced),
+        ])?;
+
+        let ScalarValue::Map(map) = acc.evaluate()? else {
+            panic!("expected map")
+        };
+        let values = map.values().as_list::<i32>();
+        assert!(values.is_null(0));
+        assert_eq!(values.value(1).len(), 0);
+        let third = values.value(2);
+        let third = third.as_dictionary::<Int32Type>();
+        assert_eq!(third.len(), 2);
+        assert_eq!(
+            third
+                .values()
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0),
+            20
+        );
+        assert_eq!(
+            third
+                .values()
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(1),
+            30
+        );
         Ok(())
     }
 }

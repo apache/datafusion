@@ -329,3 +329,65 @@ FROM (
 
 statement ok
 set datafusion.execution.target_partitions = 4
+
+# Arrow field metadata on map keys and values survives partial/final aggregation,
+# with and without ORDER BY.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+query ?T
+SELECT m, arrow_field(m)['data_type']
+FROM (SELECT map_agg(CAST(k AS UUID), CAST(v AS JSON)) AS m
+      FROM (VALUES (X'00010203040506070809000102030506', '1'),
+                   (X'00010203040506070809000102030507', '2')) AS t(k, v));
+----
+{00010203040506070809000102030506: 1, 00010203040506070809000102030507: 2} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+query ?T
+SELECT m, arrow_field(m)['data_type']
+FROM (SELECT map_agg(CAST(k AS UUID), CAST(v AS JSON) ORDER BY v) AS m
+      FROM (VALUES (X'00010203040506070809000102030506', '1'),
+                   (X'00010203040506070809000102030507', '2')) AS t(k, v));
+----
+{00010203040506070809000102030506: 1, 00010203040506070809000102030507: 2} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+query ?T
+SELECT m, arrow_field(m)['data_type']
+FROM (SELECT map_agg(CAST(k AS UUID), CAST(v AS JSON)) AS m
+      FROM (VALUES (X'00010203040506070809000102030506', '1'),
+                   (X'00010203040506070809000102030507', '2')) AS t(k, v));
+----
+{00010203040506070809000102030506: 1, 00010203040506070809000102030507: 2} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+query ?T
+SELECT m, arrow_field(m)['data_type']
+FROM (SELECT map_agg(CAST(k AS UUID), CAST(v AS JSON) ORDER BY v) AS m
+      FROM (VALUES (X'00010203040506070809000102030506', '1'),
+                   (X'00010203040506070809000102030507', '2')) AS t(k, v));
+----
+{00010203040506070809000102030506: 1, 00010203040506070809000102030507: 2} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+query I?T rowsort
+SELECT g, m, arrow_field(m)['data_type']
+FROM (SELECT g, map_agg(CAST(k AS UUID), CAST(v AS JSON)) AS m
+      FROM (VALUES (0, X'00010203040506070809000102030506', '1'),
+                   (0, X'00010203040506070809000102030507', '2'),
+                   (1, X'00010203040506070809000102030508', '3')) AS t(g, k, v)
+      GROUP BY g);
+----
+0 {00010203040506070809000102030506: 1, 00010203040506070809000102030507: 2} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+1 {00010203040506070809000102030508: 3} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+query I?T rowsort
+SELECT g, m, arrow_field(m)['data_type']
+FROM (SELECT g, map_agg(CAST(k AS UUID), CAST(v AS JSON) ORDER BY v) AS m
+      FROM (VALUES (0, X'00010203040506070809000102030506', '1'),
+                   (0, X'00010203040506070809000102030507', '2'),
+                   (1, X'00010203040506070809000102030508', '3')) AS t(g, k, v)
+      GROUP BY g);
+----
+0 {00010203040506070809000102030506: 1, 00010203040506070809000102030507: 2} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+1 {00010203040506070809000102030508: 3} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
