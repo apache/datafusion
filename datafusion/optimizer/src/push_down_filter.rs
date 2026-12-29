@@ -5879,8 +5879,9 @@ mod tests {
     }
 
     /// The weaker filter must be found again below an `Aggregate` that groups by
-    /// an expression, and below a `Union` whose input computes the column, so
-    /// later passes do not push a second copy.
+    /// an expression, a `Union` whose input computes the column, a `Window`, and
+    /// in the filters of a `TableScan` that applies them exactly, so later passes
+    /// do not push a second copy.
     #[test]
     fn weakened_filter_below_aggregate_and_union_is_pushed_once() -> Result<()> {
         let sum = |c: Expr, from: i32| {
@@ -5889,6 +5890,8 @@ mod tests {
                 .reduce(|acc, e| acc + e)
                 .unwrap()
         };
+        // Columns after the first two are passed through, so the node that
+        // computes them is not removed.
         let filter_over = |input: LogicalPlanBuilder| -> Result<LogicalPlan> {
             let columns = input.schema().columns();
             let (g, b) = (
@@ -5898,19 +5901,20 @@ mod tests {
             let branches = (0..10i32)
                 .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
                 .collect();
+            let passed = columns[2..].iter().cloned().map(Expr::Column);
             input
-                .project(vec![sum(g, 2).alias("u"), sum(b, 6).alias("v")])?
+                .project(
+                    [sum(g, 2).alias("u"), sum(b, 6).alias("v")]
+                        .into_iter()
+                        .chain(passed),
+                )?
                 .filter(balanced_or(branches))?
                 .build()
         };
-        let scan = |name: &str| {
-            table_scan_with_pushdown_provider_builder(
-                TableProviderFilterPushDown::Unsupported,
-                vec![],
-                None,
-            )?
-            .alias(name)
+        let scan_with = |pushdown: TableProviderFilterPushDown, name: &str| {
+            table_scan_with_pushdown_provider_builder(pushdown, vec![], None)?.alias(name)
         };
+        let scan = |name: &str| scan_with(TableProviderFilterPushDown::Unsupported, name);
         let optimize = |plan: LogicalPlan| {
             Optimizer::new().optimize(plan, &OptimizerContext::new(), |_, _| {})
         };
@@ -5944,6 +5948,38 @@ mod tests {
               SubqueryAlias: t2
                 Filter: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
                   TableScan: test projection=[a, b]
+        ");
+
+        let rank = Expr::from(WindowFunction::new(
+            WindowFunctionDefinition::WindowUDF(
+                datafusion_functions_window::rank::rank_udwf(),
+            ),
+            vec![],
+        ))
+        .partition_by(vec![col("a"), col("b")])
+        .build()?;
+        let window = scan("t")?
+            .project(vec![(col("a") + lit(1i32)).alias("a"), col("b")])?
+            .window(vec![rank])?;
+        assert_snapshot!(optimize(filter_over(window)?)?, @r"
+        Filter: u = Int32(0) AND v = Int32(0) OR u = Int32(1) AND v = Int32(1) OR u = Int32(2) AND v = Int32(2) OR u = Int32(3) AND v = Int32(3) OR u = Int32(4) AND v = Int32(4) OR u = Int32(5) AND v = Int32(5) OR u = Int32(6) AND v = Int32(6) OR u = Int32(7) AND v = Int32(7) OR u = Int32(8) AND v = Int32(8) OR u = Int32(9) AND v = Int32(9)
+          Projection: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) AS u, t.b * Int32(6) + t.b * Int32(7) + t.b * Int32(8) + t.b * Int32(9) AS v, rank() PARTITION BY [a, t.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            WindowAggr: windowExpr=[[rank() PARTITION BY [a, t.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+              Projection: t.a + Int32(1) AS a, t.b
+                SubqueryAlias: t
+                  Projection: test.a AS a, test.b AS b
+                    Filter: __common_expr_3 * Int32(2) + __common_expr_3 * Int32(3) + __common_expr_3 * Int32(4) + __common_expr_3 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                      Projection: a + Int32(1) AS __common_expr_3, test.a, test.b
+                        TableScan: test projection=[a, b]
+        ");
+        let exact = scan_with(TableProviderFilterPushDown::Exact, "t")?
+            .project(vec![(col("a") + lit(1i32)).alias("a"), col("b")])?;
+        assert_snapshot!(optimize(filter_over(exact)?)?, @r"
+        Filter: u = Int32(0) AND v = Int32(0) OR u = Int32(1) AND v = Int32(1) OR u = Int32(2) AND v = Int32(2) OR u = Int32(3) AND v = Int32(3) OR u = Int32(4) AND v = Int32(4) OR u = Int32(5) AND v = Int32(5) OR u = Int32(6) AND v = Int32(6) OR u = Int32(7) AND v = Int32(7) OR u = Int32(8) AND v = Int32(8) OR u = Int32(9) AND v = Int32(9)
+          Projection: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) AS u, t.b * Int32(6) + t.b * Int32(7) + t.b * Int32(8) + t.b * Int32(9) AS v
+            Projection: t.a + Int32(1) AS a, t.b
+              SubqueryAlias: t
+                TableScan: test projection=[a, b], full_filters=[(a + Int32(1)) * Int32(2) + (a + Int32(1)) * Int32(3) + (a + Int32(1)) * Int32(4) + (a + Int32(1)) * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]), b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])]
         ");
         Ok(())
     }

@@ -20,7 +20,9 @@ use datafusion_expr::expr::InList;
 use datafusion_expr::utils::{
     conjunction, disjunction, split_binary, split_binary_owned, split_conjunction,
 };
-use datafusion_expr::{BinaryExpr, Expr, LogicalPlan, Operator, Projection, or};
+use datafusion_expr::{
+    BinaryExpr, Distinct, Expr, LogicalPlan, Operator, Projection, or,
+};
 use indexmap::IndexSet;
 
 use crate::push_down_filter::{replace_cols_by_column, unalias};
@@ -250,7 +252,11 @@ fn is_applied_below(input: &LogicalPlan, predicate: &Expr) -> bool {
     let Ok(simplified) = simplifier.simplify(predicate.clone()) else {
         return false;
     };
-    contains_predicate(input, &resolve_columns(simplified, input))
+    // Filters below are compared one `AND`ed predicate at a time, so the
+    // simplified predicate is split the same way.
+    split_conjunction(&simplified)
+        .into_iter()
+        .all(|p| contains_predicate(input, &resolve_columns(p.clone(), input)))
 }
 
 /// Whether `plan` or a node below it already filters rows with `target`.
@@ -277,7 +283,10 @@ fn applies_predicate(plan: &LogicalPlan, target: &Expr) -> bool {
         LogicalPlan::Filter(filter) => {
             has_conjunct(&filter.predicate, &filter.input, target)
         }
-        LogicalPlan::TableScan(scan) => scan.filters.contains(target),
+        LogicalPlan::TableScan(scan) => scan
+            .filters
+            .iter()
+            .any(|filter| has_conjunct(filter, plan, target)),
         LogicalPlan::Join(join) => join
             .filter
             .as_ref()
@@ -376,10 +385,19 @@ fn resolve_column(column: &Column, plan: &LogicalPlan) -> Expr {
                 _ => Expr::Column(column.clone()),
             }
         }
+        // An unnested column keeps the name of its input column but not its
+        // values, so only the other columns pass through.
+        LogicalPlan::Unnest(unnest) if !unnest.exec_columns.contains(column) => {
+            resolve_column(column, &unnest.input)
+        }
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
-        | LogicalPlan::Repartition(_) => resolve_column(column, plan.inputs()[0]),
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Distinct(Distinct::All(_)) => {
+            resolve_column(column, plan.inputs()[0])
+        }
         // Rules can drop the qualifier of a column (for example when they
         // unwrap a cast), so compare qualified columns.
         _ => match plan.schema().qualified_field_from_column(column) {
