@@ -41,9 +41,10 @@ ITERATIONS=10 ./benchmarks/bench.sh run wide_struct
 ```
 
 Generation uses Python 3's standard library to write setup SQL, then
-`datafusion-cli` to execute its `COPY` statements. It refuses an existing
-`wide_struct` destination to avoid silently mixing old and new files. Choose
-a new `DATA_DIR` to generate another copy. Generated data is about 44 MiB.
+`datafusion-cli` to execute its `COPY` statements. `bench.sh` skips complete
+data and regenerates incomplete data. Delete `wide_struct` under `DATA_DIR` to
+force regeneration. When run directly, `generate.py` refuses an existing
+destination. Generated data is about 44 MiB.
 
 From `benchmarks/`, validate the query results or select one case:
 
