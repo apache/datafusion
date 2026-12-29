@@ -371,8 +371,20 @@ impl<'a> BinaryTypeCoercer<'a> {
                     ret,
                 })
             } else if let Some(numeric) = mathematics_numerical_coercion(lhs, rhs) {
-                // Numeric arithmetic, e.g. Int32 + Int32
-                Ok(Signature::uniform(numeric))
+                // Numeric arithmetic, e.g. Int32 + Int32. The result type is
+                // computed from the coerced operands, since it can differ from
+                // them (e.g. Decimal128(20, 0) - Decimal128(20, 0) is
+                // Decimal128(21, 0)).
+                let ret = self.get_result(&numeric, &numeric).map_err(|e| {
+                    plan_datafusion_err!(
+                        "Cannot get result type for numeric operation {} {} {}: {e}", self.lhs, self.op, self.rhs
+                    )
+                })?;
+                Ok(Signature {
+                    lhs: numeric.clone(),
+                    rhs: numeric,
+                    ret,
+                })
             } else {
                 plan_err!(
                     "Cannot coerce arithmetic expression {} {} {} to valid types", self.lhs, self.op, self.rhs
