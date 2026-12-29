@@ -124,8 +124,8 @@ pub(crate) fn weaken_bloated_predicates(
 /// other conditions of its branch, so an expression that can fail (such as
 /// `100 / column = 7`, guarded by another condition) or that is volatile must
 /// not be part of it. Ranges such as `column > 1 AND column < 5` are left out
-/// too: unlike equalities, they cannot be merged into one `IN` list, so with
-/// many branches they would copy `column` over the bloat limit anyway.
+/// too: unlike equalities, they cannot be merged into one `IN` list, so the
+/// weaker predicate would copy `column` once per branch.
 fn implied_literals(expr: &Expr, column: &Column) -> Option<Vec<Expr>> {
     let is_column = |e: &Expr| matches!(e, Expr::Column(c) if c == column);
     let is_literal = |e: &Expr| matches!(e, Expr::Literal(..));
