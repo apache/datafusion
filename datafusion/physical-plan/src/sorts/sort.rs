@@ -726,8 +726,17 @@ impl ExternalSorter {
         if self.in_mem_batches.len() == 1 {
             let batch = self.in_mem_batches.swap_remove(0);
             let reservation = self.reservation.take();
-            let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size, spill)?;
+            let guard = is_output_stream
+                .then(|| self.active_partition.take())
+                .flatten();
+            let sorted_stream = self.sort_batch_stream(
+                batch,
+                reservation,
+                None,
+                self.batch_size,
+                spill,
+                guard,
+            )?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
@@ -744,8 +753,17 @@ impl ExternalSorter {
                 .try_resize(get_reserved_bytes_for_record_batch(&batch)?)
                 .map_err(Self::err_with_oom_context)?;
             let reservation = self.reservation.take();
-            let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size, spill)?;
+            let guard = is_output_stream
+                .then(|| self.active_partition.take())
+                .flatten();
+            let sorted_stream = self.sort_batch_stream(
+                batch,
+                reservation,
+                None,
+                self.batch_size,
+                spill,
+                guard,
+            )?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
@@ -814,6 +832,7 @@ impl ExternalSorter {
                         shared_input.clone(),
                         batch_size,
                         true,
+                        None,
                     )?;
                     let permits = Arc::clone(&concurrency.permits);
                     Ok::<_, DataFusionError>(async move {
@@ -994,6 +1013,7 @@ impl ExternalSorter {
                     shared_input.clone(),
                     batch_size,
                     true,
+                    None,
                 )
             })
             .collect()
@@ -1021,10 +1041,17 @@ impl ExternalSorter {
         shared_input: Option<Arc<MemoryReservation>>,
         batch_size: usize,
         hand_off: bool,
+        active_partition: Option<ActivePartitionGuard>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = batch.schema();
-        let sort =
-            self.sort_run(batch, reservation, shared_input, batch_size, hand_off)?;
+        let sort = self.sort_run(
+            batch,
+            reservation,
+            shared_input,
+            batch_size,
+            hand_off,
+            active_partition,
+        )?;
         let stream = futures::stream::once(sort).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
@@ -1045,6 +1072,7 @@ impl ExternalSorter {
         shared_input: Option<Arc<MemoryReservation>>,
         batch_size: usize,
         hand_off: bool,
+        mut active_partition: Option<ActivePartitionGuard>,
     ) -> Result<impl Future<Output = Result<SendableRecordBatchStream>> + Send + use<>>
     {
         let reserved_bytes = get_reserved_bytes_for_record_batch(&batch)?;
@@ -1115,6 +1143,9 @@ impl ExternalSorter {
                 match &hold {
                     Some(hold) => hold.hand_off(&reservation, size - borrowed)?,
                     None => reservation.shrink(size - borrowed),
+                }
+                if let Some(guard) = active_partition.as_mut() {
+                    guard.mark_emitting(reservation.size() + workspace.size());
                 }
                 Ok(batch)
             });
@@ -2753,6 +2784,7 @@ mod tests {
                 None,
                 sorter.batch_size,
                 false,
+                None,
             )?;
             assert_eq!(elapsed_compute.value(), before);
 

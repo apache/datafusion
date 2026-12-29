@@ -1921,15 +1921,109 @@ async fn test_sort_exec_emitting_siblings_with_upper_consumer_memory() -> Result
     // partitions while the remaining large partition merges.
     let upper = MemoryConsumer::new("join or window above sort")
         .register(&context.runtime_env().memory_pool);
-    pool.set_limit(pool.reserved() + 8 * 1024 * kb);
-    upper.try_grow(3 * 1024 * kb)?;
-    let output: Vec<RecordBatch> =
-        sort.execute(0, Arc::clone(&context))?.try_collect().await?;
+    let siblings_reserved = pool.reserved();
+    let limit = siblings_reserved + 8 * 1024 * kb;
+    pool.set_limit(limit);
+    let upper_before = 3 * 1024 * kb;
+    upper.try_grow(upper_before)?;
+
+    let mut p0 = sort.execute(0, Arc::clone(&context))?;
+    let first = p0.try_next().await?.unwrap();
+    let reserved_after_first = pool.reserved();
+    let taken = (reserved_after_first - siblings_reserved - upper_before)
+        .saturating_sub(128 * kb);
+    assert!(
+        limit - reserved_after_first >= taken,
+        "final merge took {taken} bytes beyond workspace and left {} free",
+        limit - reserved_after_first
+    );
+    upper.try_grow(taken)?;
+
+    let mut output = vec![first];
+    while let Some(batch) = p0.try_next().await? {
+        output.push(batch);
+    }
     assert_eq!(
         concat_batches(&schema, &output)?,
         sort_batch(&concat_batches(&schema, &p0_input)?, &ordering, None)?
     );
-    drop((siblings, upper));
+    drop((p0, siblings, upper));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Single-batch in-memory siblings release their reservation as soon as their
+/// first batch is emitted. While those streams remain paused before EOF, the
+/// tracker must reflect their released bytes so the remaining partition can
+/// still use the freed pool memory without an extra merge pass.
+#[tokio::test]
+async fn test_sort_exec_single_batch_emitting_siblings_release_tracked_bytes()
+-> Result<()> {
+    let partitions = 16;
+    let rows = 1024;
+    let kb = 1024;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let make_batch = |b: usize| -> Result<RecordBatch> {
+        let keys =
+            (0..rows).map(|row| (((b * rows + row) * 2654435761) % 1000003) as i64);
+        let payload = (0..rows).map(|row| format!("{row:0120}"));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(keys)),
+            Arc::new(StringArray::from_iter_values(payload)),
+        ];
+        Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+    };
+    let p0_batches: Vec<_> = (0..64).map(make_batch).collect::<Result<_>>()?;
+    let mut inputs = vec![p0_batches];
+    for _ in 1..partitions {
+        inputs.push(vec![make_batch(0)?]);
+    }
+    let input = TestMemoryExec::try_new_exec(&inputs, Arc::clone(&schema), None)?;
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let sort = SortExec::new(ordering, input).with_preserve_partitioning(true);
+    let pool = AdjustablePool::new(16 * 1024 * kb);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as _)
+        .build_arc()?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(
+                SessionConfig::new()
+                    .with_batch_size(rows)
+                    .with_sort_spill_reservation_bytes(128 * kb),
+            )
+            .with_runtime(runtime),
+    );
+    let mut siblings = Vec::new();
+    for p in 1..partitions {
+        let mut stream = sort.execute(p, Arc::clone(&context))?;
+        let batch = stream.try_next().await?.unwrap();
+        assert_eq!(batch.num_rows(), rows);
+        siblings.push(stream);
+    }
+    // All 15 single-batch siblings have already returned their reservations
+    // (~3.9 MB combined pre-emission) while paused before EOF. Give partition
+    // 0 enough room for one merge pass with fan-in headroom active (5 MB,
+    // matching `test_sort_exec_unrelated_consumer_does_not_cap_sole_remaining_partition`),
+    // where stale pre-emission tracking would push the cap down to ~1.1 MB
+    // and force a rewrite.
+    assert_eq!(pool.reserved(), 0);
+    pool.set_limit(5000 * kb);
+    let output: Vec<RecordBatch> =
+        sort.execute(0, Arc::clone(&context))?.try_collect().await?;
+    assert_eq!(
+        output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        64 * rows
+    );
+    let spilled = sort.metrics().unwrap().spilled_rows().unwrap();
+    assert_eq!(spilled, 64 * rows, "spilled={spilled}");
+    drop(siblings);
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }

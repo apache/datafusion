@@ -139,10 +139,13 @@ impl FanInHeadroom {
     }
 
     /// Cap extra read buffers and runs at this partition's share of a finite
-    /// pool plus any part of the emitting siblings' shares they do not hold,
-    /// or `owned` if larger. Emitting siblings already have their final
-    /// buffers, so only siblings that have not merged yet need their full
-    /// `limit / active` share.
+    /// pool plus an equal slice (across waiting siblings) of any part of the
+    /// emitting siblings' shares they do not hold, or `owned` if larger.
+    /// Emitting siblings already have their final buffers, so only siblings
+    /// that have not merged yet need their full `limit / active` share;
+    /// dividing the unused remainder by `waiting = active - emitting` prevents
+    /// concurrent pending merges from double-borrowing it while still letting
+    /// the last waiting partition use the full remainder.
     fn per_partition_cap(&self, owned: usize) -> Option<usize> {
         let MemoryLimit::Finite(limit) = self.pool.memory_limit() else {
             return None;
@@ -152,8 +155,9 @@ impl FanInHeadroom {
             return None;
         }
         let share = limit / active;
+        let waiting = active.saturating_sub(emitting).max(1);
         let unused = emitting.saturating_mul(share).saturating_sub(emitting_held);
-        Some(share.saturating_add(unused).max(owned))
+        Some(share.saturating_add(unused / waiting).max(owned))
     }
 }
 
@@ -1920,8 +1924,8 @@ mod tests {
         let batch =
             make_sorted_spill_file(&manager, &schema, vec![0]).max_record_batch_memory;
         // Four active partitions, limit = 40 batches (share = 10 batches).
-        // Two emitting siblings hold 2 batches each (16 unused), so the pending
-        // merge cap is 10 + 16 = 26 batches and all 3 runs fit in one pass.
+        // Two emitting siblings hold 2 batches each (16 unused), split across
+        // the two waiting siblings so neither double-borrows: 10 + 16/2 = 18.
         let active = Arc::new(ActivePartitions::new(4));
         let mut s1 = ActivePartitionGuard::new(Arc::clone(&active));
         let mut s2 = ActivePartitionGuard::new(Arc::clone(&active));
@@ -1933,13 +1937,31 @@ mod tests {
             pool: Arc::clone(&pool),
             active_partitions: Arc::clone(&active),
         };
-        assert_eq!(headroom.per_partition_cap(0), Some(26 * batch));
+        assert_eq!(headroom.per_partition_cap(0), Some(18 * batch));
 
-        // If one emitting sibling exceeds its share (16 batches) and the other
-        // holds 2, unused is clamped in aggregate to 20 - 18 = 2 (cap = 12),
-        // leaving the fourth unmerged sibling its full 10-batch share.
+        // Once the third sibling is emitting with 2 batches too (24 unused),
+        // the sole remaining waiting partition receives the full remainder.
+        {
+            let mut s3 = ActivePartitionGuard::new(Arc::clone(&active));
+            s3.mark_emitting(2 * batch);
+            assert_eq!(headroom.per_partition_cap(0), Some(34 * batch));
+        }
+
+        // Fresh 4-partition check for overrun clamping: if one emitting
+        // sibling exceeds its share (16 batches) and the other holds 2, unused
+        // is clamped in aggregate to 20 - 18 = 2 and split across the two
+        // waiting siblings (cap = 10 + 1 = 11), leaving each unmerged sibling
+        // its full 10-batch share.
+        let active = Arc::new(ActivePartitions::new(4));
+        let mut s1 = ActivePartitionGuard::new(Arc::clone(&active));
+        let mut s2 = ActivePartitionGuard::new(Arc::clone(&active));
+        let headroom = FanInHeadroom {
+            pool: Arc::clone(&pool),
+            active_partitions: Arc::clone(&active),
+        };
         s1.mark_emitting(16 * batch);
-        assert_eq!(headroom.per_partition_cap(0), Some(12 * batch));
+        s2.mark_emitting(2 * batch);
+        assert_eq!(headroom.per_partition_cap(0), Some(11 * batch));
 
         // If emitting siblings hold more than their combined shares, unused
         // saturates at 0 without underflowing below the base share.
