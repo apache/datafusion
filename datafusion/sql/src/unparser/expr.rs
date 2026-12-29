@@ -19,7 +19,7 @@ use std::vec;
 use super::Unparser;
 use super::dialect::{ArrayTypeStyle, DistinctFromStyle, IntervalStyle};
 use arrow::array::{
-    ArrayRef, Date32Array, Date64Array, PrimitiveArray,
+    Array as _, ArrayRef, Date32Array, Date64Array, PrimitiveArray,
     types::{
         ArrowTemporalType, Time32MillisecondType, Time32SecondType,
         Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
@@ -354,11 +354,7 @@ impl Unparser<'_> {
                     negated: *negated,
                     expr: Box::new(self.expr_to_sql_inner(expr)?),
                     pattern: Box::new(self.expr_to_sql_inner(pattern)?),
-                    escape_char: escape_char.map(|c| {
-                        Box::new(ast::Expr::Value(
-                            SingleQuotedString(c.to_string()).into(),
-                        ))
-                    }),
+                    escape_char: self.escape_char_to_sql(*escape_char)?,
                 })
             }
             Expr::Like(Like {
@@ -371,9 +367,7 @@ impl Unparser<'_> {
                 let negated = *negated;
                 let expr = Box::new(self.expr_to_sql_inner(expr)?);
                 let pattern = Box::new(self.expr_to_sql_inner(pattern)?);
-                let escape_char = escape_char.map(|c| {
-                    Box::new(ast::Expr::Value(SingleQuotedString(c.to_string()).into()))
-                });
+                let escape_char = self.escape_char_to_sql(*escape_char)?;
 
                 if *case_insensitive {
                     Ok(ast::Expr::ILike {
@@ -646,6 +640,18 @@ impl Unparser<'_> {
         })
     }
 
+    fn escape_char_to_sql(
+        &self,
+        escape_char: Option<char>,
+    ) -> Result<Option<Box<ast::Expr>>> {
+        escape_char
+            .map(|c| {
+                self.scalar_to_sql(&ScalarValue::from(c.to_string()))
+                    .map(Box::new)
+            })
+            .transpose()
+    }
+
     pub fn scalar_function_to_sql(
         &self,
         func_name: &str,
@@ -731,6 +737,10 @@ impl Unparser<'_> {
             args.len().is_multiple_of(2),
             "named_struct must have an even number of arguments"
         );
+
+        if !self.dialect.supports_dictionary_syntax() {
+            return self.function_to_sql_internal("named_struct", args);
+        }
 
         let args = args
             .as_chunks::<2>()
@@ -1421,7 +1431,11 @@ impl Unparser<'_> {
                 if let Some(expr) = self.dialect.string_literal_to_sql(str) {
                     return Ok(expr);
                 }
-                Ok(ast::Expr::value(SingleQuotedString(str.to_string())))
+                // sqlparser prints `''` and `\'` unchanged, because it takes them for
+                // quotes that are already escaped. So double each quote here.
+                Ok(ast::Expr::value(SingleQuotedString(
+                    str.replace('\'', "''"),
+                )))
             }
             ScalarValue::Utf8(None)
             | ScalarValue::Utf8View(None)
@@ -1447,6 +1461,15 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
+            ScalarValue::FixedSizeList(_)
+            | ScalarValue::List(_)
+            | ScalarValue::LargeList(_)
+            | ScalarValue::ListView(_)
+            | ScalarValue::LargeListView(_)
+                if v.is_null() =>
+            {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
             ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::List(a) => self.scalar_value_list_to_sql(a.values()),
             ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(a.values()),
@@ -1575,6 +1598,37 @@ impl Unparser<'_> {
             }
             ScalarValue::DurationNanosecond(None) => {
                 Ok(ast::Expr::value(ast::Value::Null))
+            }
+            // `named_struct` rejects a struct without fields and an empty field name.
+            ScalarValue::Struct(array)
+                if array.len() == 1
+                    && array.is_valid(0)
+                    && !array.fields().is_empty()
+                    && array.fields().iter().all(|f| !f.name().is_empty()) =>
+            {
+                let args = array
+                    .fields()
+                    .iter()
+                    .zip(array.columns())
+                    .map(|(field, column)| {
+                        Ok([
+                            Expr::Literal(
+                                ScalarValue::Utf8(Some(field.name().clone())),
+                                None,
+                            ),
+                            Expr::Literal(ScalarValue::try_from_array(column, 0)?, None),
+                        ])
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .concat();
+                match self.dialect.scalar_function_to_sql_overrides(
+                    self,
+                    "named_struct",
+                    &args,
+                )? {
+                    Some(expr) => Ok(expr),
+                    None => self.named_struct_to_sql(&args),
+                }
             }
             ScalarValue::Struct(_) => not_impl_err!("Unsupported scalar: {v:?}"),
             ScalarValue::Map(_) => not_impl_err!("Unsupported scalar: {v:?}"),
@@ -1990,8 +2044,11 @@ mod tests {
     use std::{sync::Arc, vec};
 
     use crate::unparser::dialect::{MySqlDialect, SnowflakeDialect, SqliteDialect};
-    use arrow::array::{LargeListArray, LargeListViewArray, ListArray, ListViewArray};
-    use arrow::datatypes::{DataType::Int8, Field, Int32Type, Schema, TimeUnit};
+    use arrow::array::{
+        Int32Array, LargeListArray, LargeListViewArray, ListArray, ListViewArray,
+        StringArray, StructArray,
+    };
+    use arrow::datatypes::{DataType::Int8, Field, Fields, Int32Type, Schema, TimeUnit};
     use ast::ObjectName;
     use datafusion_common::datatype::DataTypeExt;
     use datafusion_common::{Spans, TableReference};
@@ -3526,6 +3583,243 @@ mod tests {
 
         let ast = unparser.expr_to_sql(&expr)?;
         assert_eq!(ast.to_string(), "ARRAY[1, 2, 3]");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_named_struct_to_sql_by_dialect() -> Result<()> {
+        let expr = named_struct(vec![lit("a"), col("x"), lit("b"), lit(2)]);
+        let default_dialect = DefaultDialect {};
+        let duckdb = DuckDBDialect::new();
+        let postgres = PostgreSqlDialect {};
+        let mysql = MySqlDialect {};
+        let sqlite = SqliteDialect {};
+        let bigquery = BigQueryDialect {};
+        let custom_default = CustomDialect::default();
+        let custom_no_dictionary = CustomDialectBuilder::new()
+            .with_supports_dictionary_syntax(false)
+            .build();
+        let cases: [(&dyn Dialect, &str); 8] = [
+            (&default_dialect, "{a: x, b: 2}"),
+            (&duckdb, r#"{"a": "x", "b": 2}"#),
+            (&postgres, r#"named_struct('a', "x", 'b', 2)"#),
+            (&mysql, "named_struct('a', `x`, 'b', 2)"),
+            (&sqlite, "named_struct('a', `x`, 'b', 2)"),
+            (&bigquery, "named_struct('a', `x`, 'b', 2)"),
+            (&custom_default, "{a: x, b: 2}"),
+            (&custom_no_dictionary, "named_struct('a', x, 'b', 2)"),
+        ];
+
+        for (dialect, expected) in cases {
+            let ast = Unparser::new(dialect).expr_to_sql(&expr)?;
+            assert_eq!(ast.to_string(), expected);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_literal_scalar_value_to_sql() -> Result<()> {
+        let fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let array = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["one"])),
+            ],
+            None,
+        );
+        let expr = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+
+        let ast = Unparser::new(&DefaultDialect {}).expr_to_sql(&expr)?;
+        assert_eq!(ast.to_string(), "{a: 1, b: 'one'}");
+
+        let ast = Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?;
+        assert_eq!(ast.to_string(), "named_struct('a', 1, 'b', 'one')");
+
+        let null_struct =
+            Expr::Literal(ScalarValue::try_from(DataType::Struct(fields))?, None);
+        let err = Unparser::new(&DefaultDialect {})
+            .expr_to_sql(&null_struct)
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported scalar"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backslash_in_string_literal_round_trip() -> Result<()> {
+        let mysql = MySqlDialect {};
+        let bigquery = BigQueryDialect {};
+        let snowflake = SnowflakeDialect {};
+        let dialects: [(&dyn Dialect, &dyn sqlparser::dialect::Dialect); 3] = [
+            (&mysql, &sqlparser::dialect::MySqlDialect {}),
+            (&bigquery, &sqlparser::dialect::BigQueryDialect {}),
+            (&snowflake, &sqlparser::dialect::SnowflakeDialect {}),
+        ];
+
+        for (dialect, parser_dialect) in dialects {
+            let unparser = Unparser::new(dialect);
+            for value in [
+                r"a\nb", r"a\", r"a\'b", r"\\''", r"100\%", "it's", "a''b", "'abc",
+            ] {
+                let sql = unparser.expr_to_sql(&lit(value))?.to_string();
+                let parsed = sqlparser::parser::Parser::new(parser_dialect)
+                    .try_with_sql(&sql)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(
+                    parsed,
+                    ast::Expr::value(SingleQuotedString(value.to_string())),
+                    "{sql}"
+                );
+            }
+        }
+
+        for dialect in [&mysql as &dyn Dialect, &bigquery] {
+            let expr = named_struct(vec![lit(r"a\nb"), lit(1)]);
+            assert_eq!(
+                Unparser::new(dialect).expr_to_sql(&expr)?.to_string(),
+                r"named_struct('a\\nb', 1)"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_quotes_in_string_literal_round_trip() -> Result<()> {
+        let dialects: [(&dyn Dialect, &dyn sqlparser::dialect::Dialect); 4] = [
+            (&DefaultDialect {}, &sqlparser::dialect::GenericDialect {}),
+            (
+                &PostgreSqlDialect {},
+                &sqlparser::dialect::PostgreSqlDialect {},
+            ),
+            (&SqliteDialect {}, &sqlparser::dialect::SQLiteDialect {}),
+            (&DuckDBDialect::new(), &sqlparser::dialect::DuckDbDialect {}),
+        ];
+
+        for (dialect, parser_dialect) in dialects {
+            for value in [
+                "it's", "a''b", "'abc", "abc'", r"a\'b", r"a\''b", r"\\''", r"a\",
+                r"a\nb",
+            ] {
+                let sql = Unparser::new(dialect).expr_to_sql(&lit(value))?.to_string();
+                let parsed = sqlparser::parser::Parser::new(parser_dialect)
+                    .try_with_sql(&sql)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(
+                    parsed,
+                    ast::Expr::value(SingleQuotedString(value.to_string())),
+                    "{sql}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backslash_escape_char_to_sql() -> Result<()> {
+        let like = Like::new(
+            false,
+            Box::new(col("a")),
+            Box::new(lit(r"x\_y")),
+            Some('\\'),
+            false,
+        );
+        let ilike = Like {
+            case_insensitive: true,
+            ..like.clone()
+        };
+        let cases = [
+            (Expr::Like(like.clone()), "LIKE"),
+            (Expr::Like(ilike), "ILIKE"),
+            (Expr::SimilarTo(like), "SIMILAR TO"),
+        ];
+        for (expr, op) in cases {
+            let sql = Unparser::new(&MySqlDialect {}).expr_to_sql(&expr)?;
+            assert_eq!(sql.to_string(), format!(r"`a` {op} 'x\\_y' ESCAPE '\\'"));
+
+            let sql = Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?;
+            assert_eq!(sql.to_string(), format!(r#""a" {op} 'x\_y' ESCAPE '\'"#));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_literal_unsupported_by_named_struct() -> Result<()> {
+        let empty_name = StructArray::new(
+            Fields::from(vec![Field::new("", DataType::Int32, true)]),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            None,
+        );
+        for array in [StructArray::new_empty_fields(1, None), empty_name] {
+            let expr = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+            for dialect in [&DefaultDialect {} as &dyn Dialect, &PostgreSqlDialect {}] {
+                let err = Unparser::new(dialect).expr_to_sql(&expr).unwrap_err();
+                assert!(err.to_string().contains("Unsupported scalar"), "{err}");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_literal_uses_named_struct_override() -> Result<()> {
+        let dialect = DuckDBDialect::new().with_custom_scalar_overrides(vec![(
+            "named_struct",
+            Box::new(|unparser: &Unparser, args: &[Expr]| {
+                unparser
+                    .scalar_function_to_sql("struct_pack", args)
+                    .map(Some)
+            }) as ScalarFnToSqlHandler,
+        )]);
+        let array = StructArray::new(
+            Fields::from(vec![Field::new("a", DataType::Int32, true)]),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            None,
+        );
+        let literal = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+        let call = named_struct(vec![lit("a"), lit(1)]);
+
+        for expr in [call, literal] {
+            let ast = Unparser::new(&dialect).expr_to_sql(&expr)?;
+            assert_eq!(ast.to_string(), "struct_pack('a', 1)");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_list_literal_to_sql() -> Result<()> {
+        let item = Arc::new(Field::new_list_field(DataType::Int32, true));
+        for data_type in [
+            DataType::List(Arc::clone(&item)),
+            DataType::LargeList(Arc::clone(&item)),
+            DataType::FixedSizeList(Arc::clone(&item), 2),
+            DataType::ListView(Arc::clone(&item)),
+            DataType::LargeListView(Arc::clone(&item)),
+        ] {
+            let null_list = ScalarValue::try_new_null(&data_type)?;
+            let ast = expr_to_sql(&Expr::Literal(null_list.clone(), None))?;
+            assert_eq!(ast.to_string(), "NULL", "{data_type}");
+
+            let array = StructArray::new(
+                Fields::from(vec![Field::new("a", data_type.clone(), true)]),
+                vec![null_list.to_array()?],
+                None,
+            );
+            let expr = Expr::Literal(ScalarValue::Struct(Arc::new(array)), None);
+            let ast = expr_to_sql(&expr)?;
+            assert_eq!(ast.to_string(), "{a: NULL}", "{data_type}");
+        }
 
         Ok(())
     }

@@ -509,11 +509,11 @@ impl DiskReservation {
         let limit = self.disk_manager.max_temp_directory_size();
         if used.fetch_add(n, Ordering::Relaxed) + n > limit {
             used.fetch_sub(n, Ordering::Relaxed);
-            return Err(std::io::Error::other(format!(
+            return Err(resources_datafusion_err!(
                 "The used disk space during the spilling process has exceeded the allowable limit of {}. \
                         Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
                 human_readable_size(limit as usize)
-            )));
+            ).into());
         }
         self.size.fetch_add(n, Ordering::Relaxed);
         Ok(())

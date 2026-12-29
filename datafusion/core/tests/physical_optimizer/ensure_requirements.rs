@@ -43,7 +43,7 @@ use datafusion_physical_plan::{
 use datafusion_physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
 
-use datafusion_common::{JoinType, NullEquality};
+use datafusion_common::{Constraint, Constraints, JoinType, NullEquality};
 use datafusion_physical_expr::Distribution;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -74,11 +74,30 @@ impl MockMultiPartitionExec {
         ))
     }
 
+    fn with_primary_key_on_a(self) -> Self {
+        let mut properties = PlanProperties::clone(&self.properties);
+        properties
+            .eq_properties
+            .set_constraints(Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                vec![0],
+            )]));
+        Self {
+            properties: Arc::new(properties),
+        }
+    }
+
     fn with_partitioning(partitioning: Partitioning) -> Self {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int64, false),
-            Field::new("b", DataType::Int64, false),
-        ]));
+        Self::with_columns(&["a", "b"], partitioning)
+    }
+
+    /// `columns` must start with `a`, which the source is ordered by.
+    fn with_columns(columns: &[&str], partitioning: Partitioning) -> Self {
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|name| Field::new(*name, DataType::Int64, false))
+                .collect::<Vec<_>>(),
+        ));
         let mut eq = EquivalenceProperties::new(Arc::clone(&schema));
         if let Some(ordering) = LexOrdering::new(vec![PhysicalSortExpr::new(
             Arc::new(Column::new("a", 0)),
@@ -1787,6 +1806,212 @@ fn test_keep_sort_above_local_limit() -> Result<()> {
       SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
         LocalLimitExec: fetch=10
           MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// A sort above `left JOIN right ON left.a = right.a`, where both inputs have
+/// columns `(a, b)` and the sort-merge join outputs only `projection`, given as
+/// indexes into `[left.a, left.b, right.a, right.b]` (for a semi join, into the
+/// columns of the side it keeps).
+fn sort_over_projected_sort_merge_join(
+    join_type: JoinType,
+    projection: Vec<usize>,
+    sort_exprs: LexOrdering,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    sort_over_sort_merge_join(
+        MockMultiPartitionExec::new(1),
+        MockMultiPartitionExec::new(1),
+        join_type,
+        projection,
+        sort_exprs,
+    )
+}
+
+fn sort_over_sort_merge_join(
+    left: MockMultiPartitionExec,
+    right: MockMultiPartitionExec,
+    join_type: JoinType,
+    projection: Vec<usize>,
+    sort_exprs: LexOrdering,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let join = SortMergeJoinExec::try_new(
+        Arc::new(left),
+        Arc::new(right),
+        vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0)))],
+        None,
+        join_type,
+        vec![SortOptions::new(false, false)],
+        NullEquality::NullEqualsNothing,
+    )?
+    .with_projection(Some(projection))?;
+    Ok(Arc::new(SortExec::new(sort_exprs, Arc::new(join))))
+}
+
+/// The output's `a@0` is the right input's `a`, which is NULL for unmatched
+/// rows, so ordering the left input does not order it.
+#[test]
+fn test_keep_sort_above_projected_sort_merge_join() -> Result<()> {
+    let sort = sort_over_projected_sort_merge_join(
+        JoinType::Left,
+        vec![2],
+        sort_expr_on("a", 0, false, false),
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+      SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=Left, on=[(a@0, a@0)], projection=[a@2]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// The output has fewer columns than the right input, and the join needs that
+/// input ordered by `a` first.
+#[test]
+fn test_keep_sort_above_narrower_sort_merge_join() -> Result<()> {
+    let sort = sort_over_projected_sort_merge_join(
+        JoinType::RightSemi,
+        vec![1],
+        sort_expr_on("b", 0, false, false),
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [b@0 ASC NULLS LAST]
+      SortExec: expr=[b@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=RightSemi, on=[(a@0, a@0)], projection=[b@1]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// The projection swaps the left input's columns, so `[a@1, b@0]` above the
+/// join is `[a@0, b@1]` in the left input.
+#[test]
+fn test_push_sort_through_reordering_sort_merge_join() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort =
+        sort_over_projected_sort_merge_join(JoinType::Inner, vec![1, 0], ordering)?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0)], projection=[b@1, a@0]
+        SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+        RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+          MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// The projection swaps the right input's columns, so `[a@1, b@0]` above the
+/// join is `[a@0, b@1]` in the right input.
+#[test]
+fn test_push_sort_to_right_input_of_sort_merge_join() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort =
+        sort_over_projected_sort_merge_join(JoinType::Right, vec![3, 2], ordering)?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortMergeJoinExec: join_type=Right, on=[(a@0, a@0)], projection=[b@3, a@2]
+        RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+          MockMultiPartitionExec
+        SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// The join computes the mark column, so no input can be sorted by it. The right
+/// input is wider than the join's output.
+#[test]
+fn test_keep_sort_on_mark_above_sort_merge_join() -> Result<()> {
+    let right = MockMultiPartitionExec::with_columns(
+        &["a", "b", "c", "d"],
+        Partitioning::UnknownPartitioning(1),
+    );
+    let sort = sort_over_sort_merge_join(
+        MockMultiPartitionExec::new(1),
+        right,
+        JoinType::LeftMark,
+        vec![2],
+        sort_expr_on("mark", 0, false, false),
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [mark@0 ASC NULLS LAST]
+      SortExec: expr=[mark@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=LeftMark, on=[(a@0, a@0)], projection=[mark@2]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// A right mark join outputs the right input's columns first, then the mark.
+#[test]
+fn test_push_sort_through_right_mark_sort_merge_join() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort =
+        sort_over_projected_sort_merge_join(JoinType::RightMark, vec![1, 0], ordering)?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortMergeJoinExec: join_type=RightMark, on=[(a@0, a@0)], projection=[b@1, a@0]
+        RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+          MockMultiPartitionExec
+        SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+    ");
+    Ok(())
+}
+
+/// Ordering the left input by its primary key `a` also orders it by `[a, b]`, so
+/// no sort is added there, but the join only reports that its output is ordered
+/// by `a`.
+#[test]
+fn test_keep_sort_above_sort_merge_join_with_primary_key_input() -> Result<()> {
+    let mut ordering = sort_expr_on("a", 1, false, false);
+    ordering.extend(sort_expr_on("b", 0, false, false));
+    let sort = sort_over_sort_merge_join(
+        MockMultiPartitionExec::new(1).with_primary_key_on_a(),
+        MockMultiPartitionExec::new(1),
+        JoinType::Left,
+        vec![1, 0],
+        ordering,
+    )?;
+
+    let optimized = optimize_and_sanity_check(sort)?;
+    assert_snapshot!(plan_string(&optimized), @r"
+    SortPreservingMergeExec: [a@1 ASC NULLS LAST, b@0 ASC NULLS LAST]
+      SortExec: expr=[a@1 ASC NULLS LAST, b@0 ASC NULLS LAST], preserve_partitioning=[true]
+        SortMergeJoinExec: join_type=Left, on=[(a@0, a@0)], projection=[b@1, a@0]
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
+          RepartitionExec: partitioning=Hash([a@0], 8), input_partitions=1, maintains_sort_order=true
+            MockMultiPartitionExec
     ");
     Ok(())
 }

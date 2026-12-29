@@ -66,10 +66,12 @@ To get started, see
 
 * The `example usage`_ section of the user guide and the `datafusion-examples`_ directory.
 * The `library user guide`_ for examples of using DataFusion's extension APIs
+* The `roadmap`_ to see what’s planned for the next release and request features.
 * The `developer’s guide`_ for contributing and `communication`_ for getting in touch with us.
 
 .. _example usage: user-guide/example-usage.html
 .. _datafusion-examples: https://github.com/apache/datafusion/tree/main/datafusion-examples
+.. _roadmap: contributor-guide/roadmap.html
 .. _developer’s guide: contributor-guide/index.html#developer-s-guide
 .. _library user guide: library-user-guide/index.html
 .. _community: contributor-guide/communication.html

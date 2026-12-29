@@ -20,7 +20,6 @@ use crate::variation_const::{
     DEFAULT_CONTAINER_TYPE_VARIATION_REF, LARGE_CONTAINER_TYPE_VARIATION_REF,
     VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
-use async_recursion::async_recursion;
 use chrono::DateTime;
 use datafusion::datasource::memory::DataSourceExec;
 use object_store::ObjectMeta;
@@ -32,7 +31,7 @@ use substrait::proto::{
 };
 
 /// Convert Substrait Rel to DataFusion ExecutionPlan
-#[async_recursion]
+#[expect(clippy::unused_async, reason = "public API is async")]
 pub async fn from_substrait_rel(
     _ctx: &SessionContext,
     rel: &Rel,

@@ -195,7 +195,7 @@ fn general_list_resize<O: OffsetSizeTrait + TryInto<i64>>(
     // materialize one reusable fill buffer of the required size.
     let mut max_extra: usize = 0;
     let mut output_values_len: usize = 0;
-    for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in array.offsets().array_windows().enumerate() {
         if array.is_null(row_index) || count_array.is_null(row_index) {
             continue;
         }
@@ -204,7 +204,7 @@ fn general_list_resize<O: OffsetSizeTrait + TryInto<i64>>(
             output_values_len.checked_add(target_count).ok_or_else(|| {
                 internal_datafusion_err!("array_resize: output size overflow")
             })?;
-        let current_len = (offset_window[1] - offset_window[0]).to_usize().unwrap();
+        let current_len = (end - start).to_usize().unwrap();
         if target_count > current_len {
             max_extra = max_extra.max(target_count - current_len);
         }
@@ -308,7 +308,7 @@ where
     let mut mutable = MutableArrayData::with_capacities(sources, false, capacity);
     let mut null_builder = NullBufferBuilder::new(array.len());
 
-    for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in array.offsets().array_windows().enumerate() {
         if array.is_null(row_index) || count_array.is_null(row_index) {
             null_builder.append_null();
             offsets.push(offsets[row_index]);
@@ -318,14 +318,12 @@ where
 
         let count = resize_count(count_array, row_index)?;
         let count = O::usize_as(count);
-        let start = offset_window[0];
-        if start + count > offset_window[1] {
+        if start + count > end {
             assert_or_internal_err!(
                 default_value_data.is_some(),
                 "fill values are required when growing a list"
             );
-            let extra_count = (start + count - offset_window[1]).to_usize().unwrap();
-            let end = offset_window[1];
+            let extra_count = (start + count - end).to_usize().unwrap();
             mutable.try_extend(0, start.to_usize().unwrap(), end.to_usize().unwrap())?;
             append_fill_values(&mut mutable, row_index, extra_count)?;
         } else {
