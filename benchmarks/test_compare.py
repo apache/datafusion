@@ -14,11 +14,17 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import compare
 
 QUERIES = 10
 ITERATIONS = 5
+
+# Rich adds ANSI escapes to captured output if one of these variables is set.
+PLAIN_ENV = {
+    k: v for k, v in os.environ.items() if k not in ("FORCE_COLOR", "TTY_COMPATIBLE")
+}
 
 
 def noisy_run(rng: random.Random, scale: float, iterations: int = ITERATIONS) -> dict:
@@ -74,8 +80,12 @@ def result_files(baseline: dict, comparison: dict):
 
 def run_compare(baseline: dict, comparison: dict, **kwargs) -> str:
     out = io.StringIO()
-    with result_files(baseline, comparison) as paths, contextlib.redirect_stdout(out):
-        compare.compare(*paths, 0.05, False, **kwargs)
+    with (
+        result_files(baseline, comparison) as paths,
+        contextlib.redirect_stdout(out),
+        mock.patch.dict(os.environ, PLAIN_ENV, clear=True),
+    ):
+        compare.compare(*paths, 0.05, **{"detailed": False, **kwargs})
     return out.getvalue()
 
 
@@ -86,7 +96,7 @@ def run_cli(baseline: dict, comparison: dict, *args: str) -> str:
             check=True,
             capture_output=True,
             encoding="utf-8",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            env={**PLAIN_ENV, "PYTHONIOENCODING": "utf-8"},
         ).stdout
 
 
