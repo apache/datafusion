@@ -7,6 +7,11 @@
 //! The tests are grouped by the kind of plan they cover; the shared
 //! round trip helpers live here.
 
+#![expect(
+    deprecated,
+    reason = "Physical plan integration tests cover both ProtoDecoderRegistry and the deprecated PhysicalExtensionCodec APIs"
+)]
+
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use datafusion_common::Result;

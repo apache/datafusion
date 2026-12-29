@@ -144,6 +144,10 @@ mod physical_plan {
     use datafusion_execution::TaskContext;
     use datafusion_proto::physical_plan::from_proto::parse_physical_expr;
     use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
+    #[expect(
+        deprecated,
+        reason = "AsExecutionPlan and serialize_physical_expr/parse_physical_expr still require a PhysicalExtensionCodec"
+    )]
     use datafusion_proto::physical_plan::{
         AsExecutionPlan, DefaultPhysicalExtensionCodec,
     };
@@ -167,6 +171,10 @@ mod physical_plan {
                     .name("two-megabyte-stack".into())
                     .stack_size(2 * 1024 * 1024)
                     .spawn(move || {
+                        #[expect(
+                            deprecated,
+                            reason = "AsExecutionPlan still requires a PhysicalExtensionCodec"
+                        )]
                         let codec = DefaultPhysicalExtensionCodec {};
                         let proto =
                             PhysicalPlanNode::try_from_physical_plan(plan, &codec)
@@ -206,6 +214,10 @@ mod physical_plan {
                     .name("two-megabyte-stack".into())
                     .stack_size(2 * 1024 * 1024)
                     .spawn(move || {
+                        #[expect(
+                            deprecated,
+                            reason = "AsExecutionPlan still requires a PhysicalExtensionCodec"
+                        )]
                         let codec = DefaultPhysicalExtensionCodec {};
                         let proto = serialize_physical_expr(&expr, &codec).unwrap();
                         let decoded = parse_physical_expr(

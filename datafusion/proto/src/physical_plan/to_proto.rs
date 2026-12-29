@@ -17,6 +17,10 @@ use datafusion_physical_plan::udaf::AggregateFunctionExpr;
 use datafusion_physical_plan::windows::encode_physical_window_expr;
 use datafusion_physical_plan::{Partitioning, PhysicalExpr, WindowExpr};
 
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still supports PhysicalExtensionCodec for backwards compatibility"
+)]
 use super::{
     ConverterPlanEncoder, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     PhysicalProtoConverterExtension, encode_human_display_alias,
@@ -24,6 +28,10 @@ use super::{
 use crate::protobuf::{self, PhysicalSortExprNode, physical_aggregate_expr_node};
 
 #[expect(clippy::needless_pass_by_value)]
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_aggr_expr(
     aggr_expr: Arc<AggregateFunctionExpr>,
     codec: &dyn PhysicalExtensionCodec,
@@ -73,6 +81,10 @@ pub fn serialize_physical_aggr_expr(
     })
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_window_expr(
     window_expr: &Arc<dyn WindowExpr>,
     codec: &dyn PhysicalExtensionCodec,
@@ -85,6 +97,10 @@ pub fn serialize_physical_window_expr(
     encode_physical_window_expr(window_expr, &ExecutionPlanEncodeCtx::new(&encoder))
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_sort_exprs<I>(
     sort_exprs: I,
     codec: &dyn PhysicalExtensionCodec,
@@ -99,6 +115,10 @@ where
         .collect()
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_sort_expr(
     sort_expr: PhysicalSortExpr,
     codec: &dyn PhysicalExtensionCodec,
@@ -113,6 +133,10 @@ pub fn serialize_physical_sort_expr(
     })
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_exprs<'a, I>(
     values: I,
     codec: &dyn PhysicalExtensionCodec,
@@ -131,6 +155,10 @@ where
 ///
 /// If required, a [`PhysicalExtensionCodec`] can be provided which can handle
 /// serialization of udfs requiring specialized serialization (see [`PhysicalExtensionCodec::try_encode_udf`])
+#[expect(
+    deprecated,
+    reason = "serialize_physical_expr still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_expr(
     value: &Arc<dyn PhysicalExpr>,
     codec: &dyn PhysicalExtensionCodec,
@@ -152,6 +180,10 @@ pub fn serialize_physical_expr(
 /// [`PhysicalExprEncode`]: datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode
 /// [`PhysicalExprEncodeCtx`]: datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx
 struct ConverterEncoder<'a> {
+    #[expect(
+        deprecated,
+        reason = "Internal adapter still forwards deprecated PhysicalExtensionCodec for backwards compatibility"
+    )]
     codec: &'a dyn PhysicalExtensionCodec,
     proto_converter: &'a dyn PhysicalProtoConverterExtension,
 }
@@ -172,6 +204,10 @@ impl datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprE
 /// A [`PhysicalProtoConverterExtension`] can be provided to handle the
 /// conversion process (see [`PhysicalProtoConverterExtension::physical_expr_to_proto`]).
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+#[expect(
+    deprecated,
+    reason = "Physical expression serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_physical_expr_with_converter(
     value: &Arc<dyn PhysicalExpr>,
     codec: &dyn PhysicalExtensionCodec,
@@ -285,6 +321,10 @@ pub fn serialize_physical_expr_with_converter(
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_partitioning(
     partitioning: &Partitioning,
     codec: &dyn PhysicalExtensionCodec,
@@ -299,6 +339,10 @@ pub fn serialize_partitioning(
     )
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_file_scan_config(
     conf: &FileScanConfig,
     codec: &dyn PhysicalExtensionCodec,
@@ -311,6 +355,10 @@ pub fn serialize_file_scan_config(
     conf.try_to_proto(&ExecutionPlanEncodeCtx::new(&encoder))
 }
 
+#[expect(
+    deprecated,
+    reason = "Physical serialization still accepts PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn serialize_maybe_filter(
     expr: Option<Arc<dyn PhysicalExpr>>,
     codec: &dyn PhysicalExtensionCodec,
@@ -360,6 +408,10 @@ fn encode_function_definition(
     Ok(EncodedFunction::ByName((!buf.is_empty()).then_some(buf)))
 }
 
+#[expect(
+    deprecated,
+    reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+)]
 pub(crate) fn encode_scalar_udf(
     fun: &datafusion_expr::ScalarUDF,
     codec: &dyn PhysicalExtensionCodec,
@@ -370,6 +422,10 @@ pub(crate) fn encode_scalar_udf(
     })
 }
 
+#[expect(
+    deprecated,
+    reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+)]
 pub(crate) fn encode_aggregate_udf(
     fun: &datafusion_expr::AggregateUDF,
     codec: &dyn PhysicalExtensionCodec,
@@ -380,6 +436,10 @@ pub(crate) fn encode_aggregate_udf(
     })
 }
 
+#[expect(
+    deprecated,
+    reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+)]
 pub(crate) fn encode_window_udf(
     fun: &datafusion_expr::WindowUDF,
     codec: &dyn PhysicalExtensionCodec,
@@ -390,6 +450,10 @@ pub(crate) fn encode_window_udf(
     })
 }
 
+#[expect(
+    deprecated,
+    reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+)]
 pub(crate) fn encode_higher_order_udf(
     fun: &datafusion_expr::HigherOrderUDF,
     codec: &dyn PhysicalExtensionCodec,

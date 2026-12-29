@@ -36,6 +36,10 @@ use datafusion_physical_plan::windows::decode_physical_window_expr;
 use datafusion_physical_plan::{Partitioning, PhysicalExpr, WindowExpr};
 use datafusion_proto_common::common::proto_error;
 
+#[expect(
+    deprecated,
+    reason = "Physical expression deserialization still supports PhysicalExtensionCodec for backwards compatibility"
+)]
 use super::{
     ConverterPlanDecoder, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
@@ -153,6 +157,10 @@ where
 ///   expression data types when performing type coercion.
 /// * `codec` - Physical extension codec used to construct the root decode
 ///   context for deserialization.
+#[expect(
+    deprecated,
+    reason = "parse_physical_expr still accepts a PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn parse_physical_expr(
     proto: &protobuf::PhysicalExprNode,
     ctx: &TaskContext,
@@ -180,6 +188,10 @@ pub fn parse_physical_expr(
 /// * `proto_converter` - Converter hooks used for recursive physical plan and
 ///   expression deserialization.
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+#[expect(
+    deprecated,
+    reason = "Fallback to deprecated PhysicalExtensionCodec for backwards compatibility"
+)]
 pub fn parse_physical_expr_with_converter(
     proto: &protobuf::PhysicalExprNode,
     input_schema: &Schema,

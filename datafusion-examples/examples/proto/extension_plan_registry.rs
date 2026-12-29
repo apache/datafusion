@@ -33,7 +33,7 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions, SendableRecordBatchStream,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
+use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 use datafusion_proto::protobuf::PhysicalPlanNode;
 use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 
@@ -50,11 +50,10 @@ pub fn extension_plan_registry() -> Result<()> {
     crate_b::register(&mut config)?;
     let ctx = SessionContext::new_with_config(config);
 
-    // `DefaultPhysicalExtensionCodec` decodes nothing at all, so whatever
-    // survives the round trip came from the registry.
-    let codec = DefaultPhysicalExtensionCodec {};
-    let node = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)?;
-    let decoded = node.try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)?;
+    // Serialize and decode without any extension codec: whatever survives the
+    // round trip came from the session's `ProtoDecoderRegistry`.
+    let bytes = physical_plan_to_bytes(Arc::clone(&plan))?;
+    let decoded = physical_plan_from_bytes(&bytes, ctx.task_ctx().as_ref())?;
 
     assert_eq!(format!("{plan:?}"), format!("{decoded:?}"));
 
@@ -68,8 +67,7 @@ pub fn extension_plan_registry() -> Result<()> {
     //     ProtoDecoderRegistry attached to the decoding session's
     //     SessionConfig, ... Registered extension plans: none
     let bare = SessionContext::new();
-    let err = node
-        .try_into_physical_plan(bare.task_ctx().as_ref(), &codec)
+    let err = physical_plan_from_bytes(&bytes, bare.task_ctx().as_ref())
         .expect_err("an unregistered plan must not decode");
     assert!(err.to_string().contains("No decoder is registered"));
     assert!(err.to_string().contains(ChildExec::NAME));

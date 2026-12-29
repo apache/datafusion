@@ -41,6 +41,11 @@
 //! reference-counted planner, so it outlives A's original session, whereas
 //! `FFI_SessionRef` borrows its session with the lifetime erased.
 
+#![expect(
+    deprecated,
+    reason = "FFI_QueryPlanner still bridges PhysicalExtensionCodec across FFI for backwards compatibility"
+)]
+
 use std::ffi::c_void;
 use std::sync::Arc;
 

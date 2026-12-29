@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+#![expect(
+    deprecated,
+    reason = "FFI_PhysicalExtensionCodec wraps the deprecated PhysicalExtensionCodec trait for FFI backwards compatibility"
+)]
+
 use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
