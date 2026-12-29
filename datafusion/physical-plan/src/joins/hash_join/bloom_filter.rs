@@ -56,7 +56,7 @@ impl BloomFilterOptions {
             return None;
         }
         let bits = -8.0 * num_distinct as f64 / (1.0 - self.fpp.powf(1.0 / 8.0)).ln();
-        let bytes = ((bits / 8.0) as usize)
+        let bytes = ((bits / 8.0).ceil() as usize)
             .max(32)
             .checked_next_power_of_two()?;
         (bytes <= self.max_bytes).then_some(bytes)
@@ -833,6 +833,13 @@ mod tests {
             assert!(error.to_string().contains("cannot read keys"), "{error}");
             assert_eq!(pool.reserved(), 0);
         }
+    }
+
+    #[test]
+    fn fractional_bytes_round_up() {
+        // 52 keys need 62.9 bytes and 53 keys need 64.1 bytes.
+        assert_eq!(OPTIONS.bytes(52), Some(64));
+        assert_eq!(OPTIONS.bytes(53), Some(128));
     }
 
     /// The limit applies to the allocated size, which is a power of two.
