@@ -1919,14 +1919,14 @@ config_namespace! {
         /// `hash_join_inlist_pushdown_max_distinct_values` and
         /// `hash_join_inlist_pushdown_max_size`). The join sizes the filter for the
         /// number of distinct keys that it holds.
-        pub hash_join_bloom_filter_fpp: f64, default = 0.01
+        pub hash_join_bloom_filter_fpp: f64, default = 0.001
 
         /// Maximum size, in bytes, of each bloom filter in the dynamic filter of a
         /// hash join. No bloom filter is built when the keys need a larger filter
         /// at `hash_join_bloom_filter_fpp`: a build side with so many keys is rarely
         /// selective. The dynamic filter then tests only the min/max bounds (and
         /// keeps key range pruning).
-        pub hash_join_bloom_filter_max_bytes: usize, default = 8 * 1024 * 1024
+        pub hash_join_bloom_filter_max_bytes: usize, default = 4 * 1024 * 1024
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are

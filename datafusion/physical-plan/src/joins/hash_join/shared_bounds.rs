@@ -1598,10 +1598,10 @@ mod tests {
         // (partitions, keys of one partition, keys of each other partition,
         // filter bytes after folding)
         let shapes = [
-            (128, 200_000, 8, 256 * 1024),
-            (128, 60_000, 2000, 512 * 1024),
-            (128, 1025, 30_000, 8 * 1024 * 1024),
-            (12, 700_000, 10_000, 1024 * 1024),
+            (128, 200_000, 8, 512 * 1024),
+            (128, 60_000, 2000, 1024 * 1024),
+            (128, 1025, 15_000, 4 * 1024 * 1024),
+            (12, 700_000, 10_000, 2 * 1024 * 1024),
         ];
         for (n, one, rest, bytes) in shapes {
             for position in [0, n / 2, n - 1] {
@@ -1647,7 +1647,7 @@ mod tests {
                 assert!(eval_bool(&expr, probe).into_iter().all(|kept| kept));
                 let others: Vec<i32> = (0..100_000).map(|k| k * 3 + 1).collect();
                 let passed = eval_bool(&expr, others).iter().filter(|v| **v).count();
-                assert!(passed < 1500, "{passed} false positives");
+                assert!(passed < 200, "{passed} false positives");
             }
         }
     }
