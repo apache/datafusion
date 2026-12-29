@@ -3740,6 +3740,7 @@ impl ScalarValue {
     ///
     /// Errors if `self` is
     /// - a decimal that fails be converted to a decimal array of size
+    /// - a `Utf8`, `LargeUtf8`, `Binary`, or `LargeBinary` whose repeated byte length overflows the array offsets or cannot be allocated
     /// - a `FixedSizeList` that fails to be concatenated into an array of size
     /// - a `List` that fails to be concatenated into an array of size
     /// - a `Dictionary` that fails be converted to a dictionary array of size
@@ -3846,7 +3847,7 @@ impl ScalarValue {
                 )
             }
             ScalarValue::Utf8(e) => match e {
-                Some(value) => Arc::new(StringArray::new_repeated(value, size)),
+                Some(value) => Arc::new(StringArray::try_new_repeated(value, size)?),
                 None => new_null_array(&DataType::Utf8, size),
             },
             ScalarValue::Utf8View(e) => match e {
@@ -3859,12 +3860,12 @@ impl ScalarValue {
                 None => new_null_array(&DataType::Utf8View, size),
             },
             ScalarValue::LargeUtf8(e) => match e {
-                Some(value) => Arc::new(LargeStringArray::new_repeated(value, size)),
+                Some(value) => Arc::new(LargeStringArray::try_new_repeated(value, size)?),
                 None => new_null_array(&DataType::LargeUtf8, size),
             },
             ScalarValue::Binary(e) => match e {
                 Some(value) => {
-                    Arc::new(BinaryArray::new_repeated(value.as_slice(), size))
+                    Arc::new(BinaryArray::try_new_repeated(value.as_slice(), size)?)
                 }
                 None => new_null_array(&DataType::Binary, size),
             },
@@ -3889,7 +3890,7 @@ impl ScalarValue {
             },
             ScalarValue::LargeBinary(e) => match e {
                 Some(value) => {
-                    Arc::new(LargeBinaryArray::new_repeated(value.as_slice(), size))
+                    Arc::new(LargeBinaryArray::try_new_repeated(value.as_slice(), size)?)
                 }
                 None => new_null_array(&DataType::LargeBinary, size),
             },
@@ -6572,6 +6573,101 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result.null_count(), 2);
         assert_eq!(result.as_fixed_size_binary().values().len(), 10);
+    }
+
+    #[test]
+    fn test_to_array_of_size_byte_offset_overflow() {
+        let one_mb_str = "a".repeat(1 << 20);
+        let one_mb_bytes = vec![b'a'; 1 << 20];
+
+        // 2^20 * 2^11 = 2^31 > i32::MAX
+        for sv in [
+            ScalarValue::Utf8(Some(one_mb_str.clone())),
+            ScalarValue::Binary(Some(one_mb_bytes.clone())),
+        ] {
+            let err = sv.to_array_of_size(1 << 11).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::ArrowError(ref inner, _)
+                        if matches!(
+                            inner.as_ref(),
+                            ArrowError::OffsetOverflowError(2_147_483_648)
+                        )
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Multiplication overflowing usize returns an error instead of panicking
+        let overflow_size = (usize::MAX / 2) + 1;
+        for sv in [
+            ScalarValue::Utf8(Some("ab".to_string())),
+            ScalarValue::Binary(Some(vec![1, 2])),
+            ScalarValue::LargeUtf8(Some("ab".to_string())),
+            ScalarValue::LargeBinary(Some(vec![1, 2])),
+        ] {
+            let err = sv.to_array_of_size(overflow_size).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::ArrowError(ref inner, _)
+                        if matches!(
+                            inner.as_ref(),
+                            ArrowError::OffsetOverflowError(usize::MAX)
+                        )
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // LargeUtf8 / LargeBinary overflowing i64::MAX on 64-bit platforms
+        #[cfg(target_pointer_width = "64")]
+        {
+            let expected_large_overflow = (i64::MAX as usize) + 1;
+            for sv in [
+                ScalarValue::LargeUtf8(Some(one_mb_str)),
+                ScalarValue::LargeBinary(Some(one_mb_bytes)),
+            ] {
+                let err = sv.to_array_of_size(1 << 43).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        DataFusionError::ArrowError(ref inner, _)
+                            if matches!(
+                                inner.as_ref(),
+                                ArrowError::OffsetOverflowError(n) if *n == expected_large_overflow
+                            )
+                    ),
+                    "unexpected error: {err:?}"
+                );
+            }
+        }
+
+        // Empty values and size = 0 continue to succeed
+        assert_eq!(
+            ScalarValue::Utf8(Some(String::new()))
+                .to_array_of_size(10)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(
+            ScalarValue::Utf8(Some("abc".to_string()))
+                .to_array_of_size(0)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            ScalarValue::Binary(Some(vec![1, 2, 3]))
+                .to_array_of_size(3)
+                .unwrap()
+                .as_binary::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(&[1, 2, 3][..]); 3]
+        );
     }
 
     #[test]

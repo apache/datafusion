@@ -6,8 +6,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
+use std::task::{Context, Poll, ready};
 
 #[cfg(test)]
 use super::metrics::ExecutionPlanMetricsSet;
@@ -20,7 +19,6 @@ use datafusion_common::{Result, exec_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::TaskContext;
 
-use futures::ready;
 use futures::stream::BoxStream;
 use futures::{Future, Stream, StreamExt};
 use log::debug;

@@ -44,7 +44,7 @@ pub async fn memory_pool_execution_plan() -> Result<()> {
         .with_memory_limit(15000, 1.0) // Allow only enough for 1 batch at once
         .build_arc()?;
 
-    let config = SessionConfig::new().with_coalesce_batches(false);
+    let config = SessionConfig::new();
     let ctx = SessionContext::new_with_config_rt(config, runtime.clone());
 
     // Create smaller batches to ensure we get multiple RecordBatches from the scan

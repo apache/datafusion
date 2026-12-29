@@ -54,8 +54,7 @@
 //! without reading the streamed side, and `RightAnti`/`RightMark` a passthrough of it (`mark`
 //! false on every row for the latter). A NULL streamed key makes its comparison NULL rather
 //! than false, which is "no match" — dropped by `RightSemi`, kept by `RightAnti`, and folded
-//! to `false` rather than left NULL for `RightMark`, matching the `mark` column's documented
-//! never-NULL semantics (see `JoinType::LeftMark`).
+//! to `false` for [`JoinType::RightMark`].
 //!
 //! Picking the extreme and comparing against it must agree on ordering. `min_batch`/`max_batch`
 //! order floats by `total_cmp` (`arrow-arith`'s `MinAccumulator` compares with
@@ -120,8 +119,7 @@ pub(super) enum RightExistencePWMJStreamState {
 }
 
 pub(super) struct RightExistencePWMJStream {
-    /// Output schema, which for `RightSemi`/`RightAnti` is the streamed side's schema, and for
-    /// `RightMark` is that schema plus a trailing `mark` column
+    /// [Join output schema](JoinType#output-schema) for the streamed right side.
     schema: SchemaRef,
     /// Physical expression evaluated on the streamed side. The buffered side's
     /// equivalent is already evaluated when the buffered side is collected.
@@ -332,7 +330,7 @@ impl RightExistencePWMJStream {
     /// Keeps every streamed row -- nothing is filtered -- and appends the comparison against
     /// the single buffered extreme as a `mark` column: `true` where some buffered row
     /// matches, `false` everywhere else, including where the streamed key is NULL (the `mark`
-    /// column is documented never to be NULL; see `JoinType::LeftMark`).
+    /// column is documented never to be NULL; see [`JoinType::LeftMark`]).
     fn mark_streamed_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let mark: ArrayRef = match self.matched_mask(batch)? {
             None => Arc::new(BooleanArray::new(
