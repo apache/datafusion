@@ -36,8 +36,9 @@ use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 /// matched, however many branches the `OR` has. The original filter stays
 /// above and keeps only the rows that really match.
 ///
-/// Branches that only use plain columns are kept once, in front:
-/// `c = 0 OR (a = 1 AND b = 2) OR ...` implies `c = 0 OR (a IN (..) AND b IN (..))`.
+/// The comparisons with literals of branches that only use plain columns are
+/// kept once, in front: `c = 0 OR (a = 1 AND b = 2) OR ...` implies
+/// `c = 0 OR (a IN (..) AND b IN (..))`.
 /// Repeating `c = 0` in a weaker predicate per column would let common
 /// subexpression elimination rewrite them, so the next optimizer pass would no
 /// longer find them below and push them again.
@@ -63,11 +64,15 @@ pub(crate) fn weaken_bloated_predicates(
                 .partition(|branch| {
                     !computed_columns_in_order(branch, pushable_map).is_empty()
                 });
-        // Plain branches are copied whole into the weaker filter, so a volatile
-        // one would run there and again in the original.
-        if plain_branches.iter().any(|branch| branch.is_volatile()) {
+        // The weaker filter runs a plain branch before the computed branches that
+        // can guard it, so it keeps only the comparisons with literals.
+        let Some(plain_branches) = plain_branches
+            .into_iter()
+            .map(|branch| implied_plain_filter(branch, pushable_map))
+            .collect::<Option<Vec<_>>>()
+        else {
             continue;
-        }
+        };
         let Some(computed_part) = disjunction(computed_branches.into_iter().cloned())
         else {
             continue;
@@ -95,13 +100,9 @@ pub(crate) fn weaken_bloated_predicates(
         let candidates = if plain_branches.is_empty() {
             per_column
         } else {
-            let weak = disjunction(
-                plain_branches
-                    .into_iter()
-                    .cloned()
-                    .chain(conjunction(per_column)),
-            )
-            .expect("at least one branch");
+            let weak =
+                disjunction(plain_branches.into_iter().chain(conjunction(per_column)))
+                    .expect("at least one branch");
             vec![weak]
         };
         for weak in candidates {
