@@ -661,9 +661,8 @@ name to be used in a schema, <code class="docutils literal notranslate"><span cl
 <section id="recursively-walk-an-expression-tree">
 <h3>Recursively walk an expression tree<a class="headerlink" href="#recursively-walk-an-expression-tree" title="Link to this heading">#</a></h3>
 <p>The <a class="reference external" href="https://docs.rs/datafusion/latest/datafusion/common/tree_node/trait.TreeNode.html">TreeNode API</a> provides a convenient way to recursively walk an expression or plan tree.</p>
-<p>For example, to find all subquery references in a logical plan, the following code can be used:</p>
-<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Return all subquery references in an expression</span>
-<span class="k">fn</span><span class="w"> </span><span class="nf">extract_subquery_filters</span><span class="p">(</span><span class="n">expression</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">Expr</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="nb">Vec</span><span class="o">&lt;&amp;</span><span class="n">Expr</span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="p">{</span>
+<p>For example, the following code finds <code class="docutils literal notranslate"><span class="pre">IN</span></code> subqueries in an expression.</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">fn</span><span class="w"> </span><span class="nf">extract_subquery_filters</span><span class="p">(</span><span class="n">expression</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">Expr</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="nb">Vec</span><span class="o">&lt;&amp;</span><span class="n">Expr</span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">extracted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="fm">vec!</span><span class="p">[];</span>
 <span class="w">    </span><span class="n">expression</span><span class="p">.</span><span class="n">apply</span><span class="p">(</span><span class="o">|</span><span class="n">expr</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
 <span class="w">            </span><span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="n">Expr</span><span class="p">::</span><span class="n">InSubquery</span><span class="p">(</span><span class="n">_</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">expr</span><span class="w"> </span><span class="p">{</span>
@@ -689,6 +688,86 @@ name to be used in a schema, <code class="docutils literal notranslate"><span cl
 <span class="p">}</span>
 </pre></div>
 </div>
+</section>
+<section id="working-with-subqueries">
+<h3>Working with subqueries<a class="headerlink" href="#working-with-subqueries" title="Link to this heading">#</a></h3>
+<p>When writing an optimizer rule, it is important to remember that subqueries may
+appear in both expressions and as inputs.</p>
+<p>For example, when a subquery appears in an <code class="docutils literal notranslate"><span class="pre">EXISTS</span></code> expression, the <a class="reference external" href="https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/struct.Subquery.html"><code class="docutils literal notranslate"><span class="pre">Subquery</span></code></a>
+is stored in the <code class="docutils literal notranslate"><span class="pre">Expr</span></code> as shown below.</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">state</span><span class="p">();</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">state</span><span class="p">.</span><span class="n">create_logical_plan</span><span class="p">(</span><span class="s">&quot;</span>
+<span class="s">    SELECT o.id FROM orders o</span>
+<span class="s">    WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)</span>
+<span class="s">&quot;</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="c1">// The `EXISTS` expression stores the inner plan in a `Subquery` struct, which is</span>
+<span class="c1">// not an input of the `Filter`. The plan display prints it as `Subquery:`.</span>
+<span class="c1">// outer_ref(o.id) is a reference to a column in the outer query.</span>
+<span class="n">insta</span><span class="p">::</span><span class="n">assert_snapshot</span><span class="o">!</span><span class="p">(</span><span class="n">plan</span><span class="p">.</span><span class="n">display_indent</span><span class="p">(),</span><span class="w"> </span><span class="o">@</span><span class="s">&quot;</span>
+<span class="s">Projection: o.id</span>
+<span class="s">  Filter: EXISTS (&lt;subquery&gt;)</span>
+<span class="s">    Subquery:</span>
+<span class="s">      Projection: Int64(1)</span>
+<span class="s">        Filter: i.order_id = outer_ref(o.id)</span>
+<span class="s">          SubqueryAlias: i</span>
+<span class="s">            TableScan: items</span>
+<span class="s">    SubqueryAlias: o</span>
+<span class="s">      TableScan: orders</span>
+<span class="s">&quot;</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>A subquery in the <code class="docutils literal notranslate"><span class="pre">FROM</span></code> clause can also serve as a relation. In the following
+query, the subquery is the right input.</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">state</span><span class="p">();</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">state</span><span class="p">.</span><span class="n">create_logical_plan</span><span class="p">(</span><span class="s">&quot;</span>
+<span class="s">    SELECT o.id FROM orders o</span>
+<span class="s">    JOIN (SELECT order_id, price FROM items i WHERE price &gt; 100) AS sq</span>
+<span class="s">      ON sq.order_id = o.id</span>
+<span class="s">&quot;</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="n">insta</span><span class="p">::</span><span class="n">assert_snapshot</span><span class="o">!</span><span class="p">(</span><span class="n">plan</span><span class="p">.</span><span class="n">display_indent</span><span class="p">(),</span><span class="w"> </span><span class="o">@</span><span class="s">&quot;</span>
+<span class="s">Projection: o.id</span>
+<span class="s">  Inner Join:  Filter: sq.order_id = o.id</span>
+<span class="s">    SubqueryAlias: o</span>
+<span class="s">      TableScan: orders</span>
+<span class="s">    SubqueryAlias: sq</span>
+<span class="s">      Projection: i.order_id, i.price</span>
+<span class="s">        Filter: i.price &gt; Int64(100)</span>
+<span class="s">          SubqueryAlias: i</span>
+<span class="s">            TableScan: items</span>
+<span class="s">&quot;</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>A subquery is <em>correlated</em> when it references a column from an outer query.
+The <a class="reference internal" href="../user-guide/sql/select.html#lateral-join"><span class="std std-ref"><code class="docutils literal notranslate"><span class="pre">LATERAL</span></code></span></a> syntax lets a subquery reference
+columns from earlier relations in the <code class="docutils literal notranslate"><span class="pre">FROM</span></code> clause.</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">state</span><span class="p">();</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">state</span><span class="p">.</span><span class="n">create_logical_plan</span><span class="p">(</span><span class="s">&quot;</span>
+<span class="s">    SELECT o.id, s.price FROM orders o</span>
+<span class="s">    CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s</span>
+<span class="s">&quot;</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="c1">// Note that outer_ref(o.id) is a reference to a column in the outer relation.</span>
+<span class="n">insta</span><span class="p">::</span><span class="n">assert_snapshot</span><span class="o">!</span><span class="p">(</span><span class="n">plan</span><span class="p">.</span><span class="n">display_indent</span><span class="p">(),</span><span class="w"> </span><span class="o">@</span><span class="s">&quot;</span>
+<span class="s">Projection: o.id, s.price</span>
+<span class="s">  Cross Join:</span>
+<span class="s">    SubqueryAlias: o</span>
+<span class="s">      TableScan: orders</span>
+<span class="s">    SubqueryAlias: s</span>
+<span class="s">      Subquery:</span>
+<span class="s">        Projection: i.price</span>
+<span class="s">          Filter: i.order_id = outer_ref(o.id)</span>
+<span class="s">            SubqueryAlias: i</span>
+<span class="s">              TableScan: items</span>
+<span class="s">&quot;</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>When working with subqueries, the optimizer must take care to preserve the correlation during
+rewrites. See <a class="reference external" href="https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.apply_with_subqueries"><code class="docutils literal notranslate"><span class="pre">LogicalPlan::apply_with_subqueries</span></code></a> to visit all subqueries in a plan.</p>
 </section>
 <section id="rewriting-expressions">
 <h3>Rewriting expressions<a class="headerlink" href="#rewriting-expressions" title="Link to this heading">#</a></h3>
@@ -951,6 +1030,7 @@ take.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#building-expression-names">Building Expression Names</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#utilities">Utilities</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#recursively-walk-an-expression-tree">Recursively walk an expression tree</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#working-with-subqueries">Working with subqueries</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rewriting-expressions">Rewriting expressions</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#writing-tests">Writing Tests</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#debugging">Debugging</a></li>
