@@ -4762,7 +4762,7 @@ logical_plan
 04)--SubqueryAlias: b
 05)----TableScan: lineitem projection=[c1]
 physical_plan
-01)CrossJoinExec
+01)NestedLoopJoinExec: join_type=Inner
 02)--DataSourceExec: partitions=1, partition_sizes=[0]
 03)--DataSourceExec: partitions=1, partition_sizes=[0]
 
@@ -4848,7 +4848,7 @@ logical_plan
 06)------SubqueryAlias: j2
 07)--------TableScan: j2 projection=[j2_string, j2_id]
 physical_plan
-01)CrossJoinExec
+01)NestedLoopJoinExec: join_type=Inner
 02)--DataSourceExec: partitions=1, partition_sizes=[0]
 03)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(j1_id@1, j2_id@1)]
 04)----DataSourceExec: partitions=1, partition_sizes=[0]
@@ -5734,6 +5734,54 @@ DROP TABLE nlj_left;
 
 statement ok
 DROP TABLE nlj_right;
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.optimizer.join_reordering = false;
+
+statement ok
+CREATE TABLE empty_left (v INT);
+
+statement ok
+CREATE TABLE right_input (v INT) AS VALUES (0);
+
+statement ok
+CREATE VIEW fail_on_read AS SELECT * FROM right_input WHERE 1 / v > 0;
+
+query II
+SELECT * FROM empty_left CROSS JOIN fail_on_read;
+----
+
+query II
+SELECT * FROM empty_left LEFT JOIN fail_on_read ON TRUE;
+----
+
+query I
+SELECT * FROM empty_left LEFT SEMI JOIN fail_on_read ON TRUE;
+----
+
+query I
+SELECT * FROM empty_left LEFT ANTI JOIN fail_on_read ON TRUE;
+----
+
+query B
+SELECT EXISTS (SELECT 1 FROM fail_on_read r WHERE r.v > l.v)
+FROM empty_left l;
+----
+
+statement ok
+DROP VIEW fail_on_read;
+
+statement ok
+DROP TABLE right_input;
+
+statement ok
+DROP TABLE empty_left;
+
+statement ok
+reset datafusion.optimizer.join_reordering;
 
 statement ok
 set datafusion.execution.target_partitions = 4;

@@ -50,9 +50,8 @@ use crate::file_groups::FileGroup;
 use arrow::datatypes::SchemaRef;
 use chrono::TimeZone;
 use datafusion_common::stats::{Precision, is_known_empty};
-use datafusion_common::{ColumnStatistics, Result, TableReference};
+use datafusion_common::{ColumnStatistics, Result};
 use datafusion_common::{ScalarValue, Statistics};
-use datafusion_physical_expr::LexOrdering;
 use futures::Stream;
 use object_store::{ObjectMeta, path::Path};
 #[doc(hidden)]
@@ -139,23 +138,12 @@ pub struct PartitionedFile {
     /// When set via [`Self::with_statistics`], partition column statistics are automatically
     /// computed from [`Self::partition_values`] with exact min/max/null_count/distinct_count.
     pub statistics: Option<Arc<Statistics>>,
-    /// The known lexicographical ordering of the rows in this file, if any.
-    ///
-    /// This describes how the data within the file is sorted with respect to one or more
-    /// columns, and is used by the optimizer for planning operations that depend on input
-    /// ordering (e.g. merges, sorts, and certain aggregations).
-    ///
-    /// When available, this is typically inferred from file-level metadata exposed by the
-    /// underlying format (for example, Parquet `sorting_columns`), but it may also be set
-    /// explicitly via [`Self::with_ordering`].
-    pub ordering: Option<LexOrdering>,
     /// User-defined per-file metadata, keyed by Rust type. Multiple
     /// independent components can each attach their own data here without
     /// conflict — see [`FileExtensions`].
     pub extensions: FileExtensions,
     /// The estimated size of the parquet metadata, in bytes
     pub metadata_size_hint: Option<usize>,
-    pub table_reference: Option<TableReference>,
     /// A user-provided physical Arrow schema for this file.
     ///
     /// This schema describes only the columns stored in the file. It must not
@@ -183,10 +171,8 @@ impl PartitionedFile {
             partition_values: vec![],
             range: None,
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
-            table_reference: None,
         }
     }
 
@@ -198,10 +184,8 @@ impl PartitionedFile {
             partition_values: vec![],
             range: None,
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
-            table_reference: None,
         }
     }
 
@@ -219,10 +203,8 @@ impl PartitionedFile {
             partition_values: vec![],
             range: Some(FileRange { start, end }),
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
-            table_reference: None,
         }
         .with_range(start, end)
     }
@@ -240,14 +222,6 @@ impl PartitionedFile {
     /// This replaces any existing partition values.
     pub fn with_partition_values(mut self, partition_values: Vec<ScalarValue>) -> Self {
         self.partition_values = partition_values;
-        self
-    }
-
-    pub fn with_table_reference(
-        mut self,
-        table_reference: Option<TableReference>,
-    ) -> Self {
-        self.table_reference = table_reference;
         self
     }
 
@@ -387,15 +361,6 @@ impl PartitionedFile {
             false
         }
     }
-
-    /// Set the known ordering of data in this file.
-    ///
-    /// The ordering represents the lexicographical sort order of the data,
-    /// typically inferred from file metadata (e.g., Parquet sorting_columns).
-    pub fn with_ordering(mut self, ordering: Option<LexOrdering>) -> Self {
-        self.ordering = ordering;
-        self
-    }
 }
 
 impl From<ObjectMeta> for PartitionedFile {
@@ -406,10 +371,8 @@ impl From<ObjectMeta> for PartitionedFile {
             partition_values: vec![],
             range: None,
             statistics: None,
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
-            table_reference: None,
         }
     }
 }
@@ -497,10 +460,8 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
                     byte_size: Precision::Absent,
                 }],
             })),
-            ordering: None,
             extensions: FileExtensions::new(),
             metadata_size_hint: None,
-            table_reference: None,
         };
         files.push(file);
     }
