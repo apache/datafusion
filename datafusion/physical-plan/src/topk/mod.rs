@@ -2312,7 +2312,10 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
                 let released = admission.pending_released;
                 match turned_at {
                     None => {
-                        backwards = !backwards;
+                        // Never to front to back: a right guess also displaces a
+                        // few rows per partition, and for the partitions not
+                        // reached yet the other end is the worst one.
+                        backwards = true;
                         turned_at = Some(released);
                     }
                     // Different partitions can favor opposite directions.
@@ -3150,8 +3153,7 @@ impl PartitionedTopKRank {
 #[derive(Debug, Default)]
 struct DenseRankPartitionState {
     /// Keyed by the row-encoded ORDER BY bytes, capped at `k` keys. Each
-    /// group's rows are in the order they were admitted, which `emit` keeps:
-    /// arrival order, reversed for a batch visited back to front.
+    /// group's rows are in the order they were admitted, which `emit` keeps.
     groups: HashMap<Vec<u8>, Vec<StoreRef>>,
     /// The same keys as `groups`, in a max-heap: the admission boundary
     /// (the largest tracked ob value) is an O(1) `peek()` check, and
@@ -9604,7 +9606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partitioned_topk_dense_rank_scatters_after_both_directions_churn()
+    async fn test_partitioned_topk_dense_rank_scatters_after_back_to_front_churns()
     -> Result<()> {
         let n = 4096_i32;
         for backwards in [false, true] {
@@ -9622,6 +9624,38 @@ mod tests {
             assert!(replaced < n as usize / 4, "{backwards}: {replaced}");
             assert_eq!(pk_val_rows(state.emit()?).await?, vec![(0, 0)]);
         }
+        Ok(())
+    }
+
+    /// A batch visited from its good end can still displace a few rows per
+    /// partition, here 82 partitions whose rows arrive slightly late. Turning
+    /// to the other end would visit every partition not reached yet worst first.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_keeps_a_right_guess_over_late_rows()
+    -> Result<()> {
+        let n = 8192;
+        let pks: Vec<i32> = (0..n).map(|i| i / 100).collect();
+        let vals: Vec<i32> = (0..n).map(|i| -(i % 100 * 60 + i * 7919 % 1800)).collect();
+        let (schema, mut state) = build_partitioned_topk_dense_rank(10)?;
+        state.insert_batch(&pk_val_batch(&schema, pks, vals)?)?;
+
+        let replaced = state.core.metrics.row_replacements.value();
+        assert!(replaced < 500, "{replaced}");
+        Ok(())
+    }
+
+    /// `ROW_NUMBER` keeps the tied rows that come first, so its batches stay in
+    /// order however many rows they displace.
+    #[tokio::test]
+    async fn test_partitioned_topk_row_number_visits_a_churning_batch_in_order()
+    -> Result<()> {
+        // Falls from 200 to 0, evicting 200 rows, then ties at 0.
+        let vals: Vec<i32> = (0..=200).rev().chain([0; 9]).collect();
+        let (schema, mut state) = build_partitioned_topk(1)?;
+        state.insert_batch(&pk_val_batch(&schema, vec![1; vals.len()], vals)?)?;
+
+        assert_eq!(state.core.metrics.row_replacements.value(), 201);
+        assert_eq!(pk_val_rows(state.emit()?).await?, vec![(1, 0)]);
         Ok(())
     }
 
