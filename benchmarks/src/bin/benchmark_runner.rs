@@ -753,6 +753,7 @@ async fn run_simple_benchmark(
     run.start_new_case(&case_name);
 
     while let Some(iteration) = sampler.next_iteration() {
+        run.start_iteration();
         let start = Instant::now();
         let row_count = benchmark.run(ctx, false).await?;
         let elapsed = start.elapsed();
@@ -795,6 +796,9 @@ fn criterion_like_styles() -> clap::builder::Styles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::DataType;
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     use datafusion_benchmarks::sql_benchmark_runner::run_criterion_benchmarks_impl;
     use datafusion_benchmarks::sql_benchmark_runner::{
         load_benchmark_definitions, sort_benchmarks, unknown_benchmark_error,
@@ -804,7 +808,7 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     const CLI_ENV_TEST_CHILD: &str = "DATAFUSION_BENCHMARK_RUNNER_ENV_TEST_CHILD";
 
@@ -2262,6 +2266,61 @@ description = "Run query one against CSV data."
         assert!(json.contains("\"query\": \"alpha/Q01\""));
         assert!(json.contains("\"row_count\": 2"));
         assert_eq!(json.matches("\"row_count\": 2").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn basic_runner_measures_the_pool_peak_of_each_iteration() {
+        let temp = tempfile::tempdir().unwrap();
+        write_benchmark(
+            temp.path(),
+            "alpha/benchmarks/q01.benchmark",
+            "name Q01\n\nrun\nSELECT reserve(v) FROM (VALUES (1)) AS t(v)\n",
+        );
+        let config = SqlRunConfig {
+            common: CommonOpt {
+                memory_limit: Some(100 * 1024 * 1024),
+                ..common(3)
+            },
+            filter: BenchmarkFilter::default(),
+            replacements: HashMap::new(),
+            query_filename: None,
+            persist_results: false,
+            validate_results: false,
+            output: None,
+        };
+        let ctx = make_ctx(&config.common).unwrap();
+
+        // Each execution of the query reserves the next size: first the warm-up,
+        // then the three measured iterations.
+        let sizes = Mutex::new([8000, 3000, 1000, 2000].into_iter());
+        let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+        ctx.register_udf(create_udf(
+            "reserve",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(move |args: &[ColumnarValue]| {
+                let bytes = sizes.lock().unwrap().next().unwrap();
+                MemoryConsumer::new("reserve")
+                    .register(&pool)
+                    .try_grow(bytes)?;
+                Ok(args[0].clone())
+            }),
+        ));
+
+        let mut benchmarks = load_benchmarks(&config.filter, &ctx, temp.path())
+            .await
+            .unwrap();
+        let benchmark = &mut benchmarks.get_mut("alpha").unwrap()[0];
+        let mut run = BenchmarkRun::new();
+        run_simple_benchmark(&ctx, benchmark, &config, &mut run)
+            .await
+            .unwrap();
+
+        let json: serde_json::Value = serde_json::from_str(&run.to_json()).unwrap();
+        let query = &json["queries"][0];
+        assert_eq!(query["iterations"].as_array().unwrap().len(), 3);
+        assert_eq!(query["pool_peak_bytes"], 1000);
     }
 
     #[tokio::test]

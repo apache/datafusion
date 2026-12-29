@@ -81,8 +81,10 @@ pub struct BenchQuery {
     start_time: SystemTime,
     success: bool,
     /// Peak [`MemoryPool`] reservation observed while running this query, in
-    /// bytes. Recorded for failed queries too, since a query that ran out of
-    /// memory is one whose peak is worth seeing.
+    /// bytes. For a query with several iterations, this is the smallest of the
+    /// iteration peaks, because an unlucky interleaving of the partitions raises
+    /// the peak of one iteration. Recorded for failed queries too, since a query
+    /// that ran out of memory is one whose peak is worth seeing.
     ///
     /// `None` (and omitted from the JSON) only when the benchmark ran without a
     /// memory limit, since there is then no pool to record.
@@ -160,16 +162,29 @@ impl BenchmarkRun {
             self.current_case = Some(0);
         }
     }
+
+    /// Give the iteration that is about to run its own memory pool reading.
+    ///
+    /// Call this before every iteration, including one that is not written,
+    /// such as a warm-up. Otherwise the next written iteration also reports the
+    /// peak of the iterations before it.
+    pub fn start_iteration(&self) {
+        if let Some(recorder) = self.peak_recorder() {
+            recorder.reset_peak();
+        }
+    }
+
     /// Write a new iteration to the current case
     pub fn write_iter(&mut self, elapsed: Duration, row_count: usize) {
-        // The peak is not reset between iterations, so this ends up holding the
-        // largest reservation seen across all of them.
-        let pool_peak_bytes = self.peak_recorder().map(PeakRecordingPool::peak_reserved);
+        let iteration_peak = self.peak_recorder().map(PeakRecordingPool::peak_reserved);
         if let Some(idx) = self.current_case {
-            self.queries[idx]
-                .iterations
-                .push(QueryIter { elapsed, row_count });
-            self.queries[idx].pool_peak_bytes = pool_peak_bytes;
+            let query = &mut self.queries[idx];
+            query.iterations.push(QueryIter { elapsed, row_count });
+            query.pool_peak_bytes = query
+                .pool_peak_bytes
+                .into_iter()
+                .chain(iteration_peak)
+                .min();
         } else {
             panic!("no cases existed yet");
         }
@@ -265,6 +280,26 @@ mod tests {
 
         assert_eq!(run.queries[0].pool_peak_bytes, Some(600));
         assert_eq!(run.queries[1].pool_peak_bytes, Some(100));
+    }
+
+    #[test]
+    fn bytes_held_across_iterations_count_for_each_of_them() {
+        let pool = recording_pool(1024);
+        let mut run = BenchmarkRun::new();
+        run.set_memory_pool(&pool);
+        run.start_new_case("q1");
+        let held = MemoryConsumer::new("loaded up front").register(&pool);
+        held.try_grow(100).unwrap();
+
+        for bytes in [500, 200, 300] {
+            run.start_iteration();
+            let reservation = MemoryConsumer::new("q1").register(&pool);
+            reservation.try_grow(bytes).unwrap();
+            drop(reservation);
+            run.write_iter(Duration::from_millis(1), 1);
+        }
+
+        assert_eq!(run.queries[0].pool_peak_bytes, Some(300));
     }
 
     #[test]
