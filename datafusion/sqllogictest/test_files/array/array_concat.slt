@@ -389,11 +389,19 @@ query ?
 select array_concat(column4, column1) from arrays_values_v2;
 ----
 [[30, 40, 50], [NULL, 2, 3]]
-[[NULL, NULL, 60], NULL]
+[[NULL, NULL, 60]]
 [[70, NULL, NULL], [9, NULL, 10]]
 [[NULL, 1]]
 [[11, 12]]
-[NULL]
+NULL
+
+# A NULL argument wrapped to a higher dimension is skipped, the same as for 1D
+# inputs, so a row's result does not depend on the other rows in its batch
+# (https://github.com/apache/datafusion/issues/27223)
+query ?
+select array_concat(column4, column1) from arrays_values_v2 where column4 is null and column1 is null;
+----
+NULL
 
 # array_concat column-wise #12 (1D + 1D + 1D)
 query ?

@@ -21,7 +21,7 @@ use arrow::datatypes::{
     DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE, DataType, Field, FieldRef, Fields,
     TimeUnit,
 };
-use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::{
     Diagnostic, Result, Span, Spans, exec_datafusion_err, internal_datafusion_err,
@@ -244,6 +244,13 @@ impl<'a> BinaryTypeCoercer<'a> {
             string_concat_coercion(lhs, rhs).ok_or_else(|| {
                 plan_datafusion_err!(
                     "Cannot infer common string type for string concat operation {} {} {}", self.lhs, self.op, self.rhs
+                )
+            })
+        }
+        Overlap => {
+            list_coercion(lhs, rhs, comparison_coercion).map(Signature::comparison).ok_or_else(|| {
+                plan_datafusion_err!(
+                    "Cannot infer common array type for overlap operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             })
         }
@@ -845,9 +852,16 @@ fn type_union_resolution_coercion(
 pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType>> {
     let common_type = match common_struct_type(data_types)? {
         Some(data_type) => data_type,
-        None => type_union_resolution(data_types).ok_or_else(|| {
-            exec_datafusion_err!("Fail to find the coerced type for {data_types:?}")
-        })?,
+        None => {
+            let target = type_union_resolution(data_types).ok_or_else(|| {
+                exec_datafusion_err!("Fail to find the coerced type for {data_types:?}")
+            })?;
+            let non_null = data_types
+                .iter()
+                .filter(|data_type| !data_type.is_null())
+                .collect::<Vec<_>>();
+            reconcile_nested_type(&non_null, &target, false)?
+        }
     };
     Ok(vec![common_type; data_types.len()])
 }
@@ -921,10 +935,136 @@ fn common_struct_type(data_types: &[DataType]) -> Result<Option<DataType>> {
     Ok(Some(DataType::Struct(merge_struct_fields(
         &structs,
         &common_fields,
+        false,
     )?)))
 }
 
-fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fields> {
+/// Reconciles nested `Struct`, `List`-family, and `Map` child field metadata
+/// from `non_null_inputs` onto `target`.
+///
+/// When `preserve_target_nullability` is `true`, `target`'s child nullability
+/// acts as a lower bound even when `non_null_inputs` is a value-contributing
+/// subset of the arguments that determined `target`.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy]
+/// for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn reconcile_nested_type(
+    non_null_inputs: &[&DataType],
+    target: &DataType,
+    preserve_target_nullability: bool,
+) -> Result<DataType> {
+    match target {
+        DataType::Struct(target_fields) => {
+            let Some(structs) = non_null_inputs
+                .iter()
+                .map(|data_type| match data_type {
+                    DataType::Struct(fields) => Some(fields),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(target.clone());
+            };
+            Ok(DataType::Struct(merge_struct_fields(
+                &structs,
+                target_fields,
+                preserve_target_nullability,
+            )?))
+        }
+        DataType::List(target_field)
+        | DataType::LargeList(target_field)
+        | DataType::FixedSizeList(target_field, _) => {
+            let Some(item_fields) = non_null_inputs
+                .iter()
+                .map(|data_type| match data_type {
+                    DataType::List(field)
+                    | DataType::LargeList(field)
+                    | DataType::ListView(field)
+                    | DataType::LargeListView(field)
+                    | DataType::FixedSizeList(field, _) => Some(field.as_ref()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(target.clone());
+            };
+            let merged_field = merge_coerced_field(
+                &item_fields,
+                target_field,
+                preserve_target_nullability,
+            )?;
+            Ok(match target {
+                DataType::List(_) => DataType::List(merged_field),
+                DataType::LargeList(_) => DataType::LargeList(merged_field),
+                DataType::FixedSizeList(_, size) => {
+                    DataType::FixedSizeList(merged_field, *size)
+                }
+                _ => unreachable!(),
+            })
+        }
+        DataType::Map(target_entries, sorted) => {
+            // Map entries are positional even when producers use different
+            // names for the entry, key, or value fields.
+            let Some(target_fields) = map_entry_fields(target) else {
+                return Ok(target.clone());
+            };
+            let Some(entries) = non_null_inputs
+                .iter()
+                .map(|ty| map_entry_fields(ty))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(target.clone());
+            };
+            let fields = target_fields
+                .iter()
+                .enumerate()
+                .map(|(i, target)| {
+                    let inputs = entries
+                        .iter()
+                        .map(|fields| fields[i].as_ref())
+                        .collect::<Vec<_>>();
+                    let mut field = merge_coerced_field(
+                        &inputs,
+                        target,
+                        preserve_target_nullability,
+                    )?;
+                    if field.name() != target.name() {
+                        Arc::make_mut(&mut field).set_name(target.name());
+                    }
+                    Ok(field)
+                })
+                .collect::<Result<Fields>>()?;
+            let entries = target_entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(fields));
+            Ok(DataType::Map(Arc::new(entries), *sorted))
+        }
+        _ => Ok(target.clone()),
+    }
+}
+
+fn map_entry_fields(data_type: &DataType) -> Option<&Fields> {
+    let DataType::Map(entries, _) = data_type else {
+        return None;
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        return None;
+    };
+    (fields.len() == 2 && !entries.is_nullable() && !fields[0].is_nullable())
+        .then_some(fields)
+}
+
+fn merge_struct_fields(
+    structs: &[&Fields],
+    common_fields: &Fields,
+    preserve_target_nullability: bool,
+) -> Result<Fields> {
     common_fields
         .iter()
         .enumerate()
@@ -947,51 +1087,61 @@ fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fi
                         })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let data_type = match target.data_type() {
-                DataType::Struct(fields) => {
-                    let nested = inputs
-                        .iter()
-                        .filter_map(|field| match field.data_type() {
-                            DataType::Struct(fields) => Some(fields),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    DataType::Struct(merge_struct_fields(&nested, fields)?)
-                }
-                data_type => data_type.clone(),
-            };
-            let coerced = inputs
-                .iter()
-                .filter(|field| !field.data_type().is_null())
-                .map(|field| {
-                    if field.data_type() == &data_type {
-                        Cow::Borrowed(*field)
-                    } else {
-                        let mut field =
-                            (*field).clone().with_data_type(data_type.clone());
-                        field.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
-                        field.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
-                        Cow::Owned(field)
-                    }
-                })
-                .collect::<Vec<_>>();
-            let metadata =
-                coerced_fields_metadata(coerced.iter().map(|field| field.as_ref()))?;
-            let nullable = inputs.iter().any(|field| field.is_nullable());
-            let field = inputs
-                .iter()
-                .find(|field| !field.data_type().is_null())
-                .copied()
-                .unwrap_or_else(|| target.as_ref());
-            Ok(Arc::new(
-                field
-                    .clone()
-                    .with_data_type(data_type)
-                    .with_nullable(nullable)
-                    .with_metadata(metadata.into_inner()),
-            ))
+            merge_coerced_field(&inputs, target, preserve_target_nullability)
         })
         .collect()
+}
+
+fn merge_coerced_field(
+    inputs: &[&Field],
+    target: &Field,
+    preserve_target_nullability: bool,
+) -> Result<FieldRef> {
+    let non_null_types = inputs
+        .iter()
+        .map(|field| field.data_type())
+        .filter(|ty| !ty.is_null())
+        .collect::<Vec<_>>();
+    let data_type = reconcile_nested_type(
+        &non_null_types,
+        target.data_type(),
+        preserve_target_nullability,
+    )?;
+    let coerced = inputs
+        .iter()
+        .filter(|field| !field.data_type().is_null())
+        .map(|field| {
+            if same_storage_type(field.data_type(), &data_type) {
+                Cow::Borrowed(*field)
+            } else {
+                // Storage promotion invalidates the extension type;
+                // `coerced_fields_metadata` pairs `ARROW:extension:metadata`
+                // with `ARROW:extension:name` and ignores orphan parameters.
+                let mut field = (*field).clone().with_data_type(data_type.clone());
+                field.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
+                Cow::Owned(field)
+            }
+        })
+        .collect::<Vec<_>>();
+    let metadata = coerced_fields_metadata(coerced.iter().map(|field| field.as_ref()))?;
+    let nullable = if inputs.is_empty() {
+        target.is_nullable()
+    } else {
+        (preserve_target_nullability && target.is_nullable())
+            || inputs.iter().any(|field| field.is_nullable())
+    };
+    let field = inputs
+        .iter()
+        .find(|field| !field.data_type().is_null())
+        .copied()
+        .unwrap_or(target);
+    Ok(Arc::new(
+        field
+            .clone()
+            .with_data_type(data_type)
+            .with_nullable(nullable)
+            .with_metadata(metadata.into_inner()),
+    ))
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for type unification
@@ -1007,8 +1157,7 @@ fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fi
 /// [`comparison_coercion`], which prefers numeric types so that ordering and
 /// equality follow numeric semantics.
 pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) && struct_field_names_match(lhs_type, rhs_type)
-    {
+    if same_storage_type(lhs_type, rhs_type) {
         return Some(lhs_type.clone());
     }
     binary_numeric_coercion(lhs_type, rhs_type)
@@ -1528,6 +1677,20 @@ where
     }
 }
 
+/// Return true if `lhs_type` and `rhs_type` have the same storage layout,
+/// ignoring nested field metadata while preserving nested nullability and
+/// struct field names.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn same_storage_type(lhs_type: &DataType, rhs_type: &DataType) -> bool {
+    lhs_type.equals_datatype(rhs_type) && struct_field_names_match(lhs_type, rhs_type)
+}
+
 /// Return true if the field names of every nested struct agree.
 ///
 /// Guards the `equals_datatype` fast paths: `equals_datatype` ignores struct
@@ -1972,8 +2135,7 @@ fn string_concat_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<Si
 }
 
 fn array_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) && struct_field_names_match(lhs_type, rhs_type)
-    {
+    if same_storage_type(lhs_type, rhs_type) {
         Some(lhs_type.to_owned())
     } else {
         None

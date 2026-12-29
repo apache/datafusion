@@ -100,11 +100,12 @@ impl From<parquet::file::properties::WriterVersion> for DFParquetWriterVersion {
 /// row group exactly once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RowGroupRangeAssignment {
-    /// The start of the row group's first column chunk
+    /// The start of column 0's chunk
     #[default]
     StartOffset,
-    /// That start plus half of the row group's compressed size, as parquet-java
-    /// (and therefore Spark) computes it
+    /// The row group's first page plus half of its compressed size, like
+    /// parquet-java (and therefore Spark) but without assuming column 0 is
+    /// stored first
     Midpoint,
 }
 

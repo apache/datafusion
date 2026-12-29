@@ -373,14 +373,12 @@ impl TreeNode for LogicalPlan {
                 (cte, continuation)
                     .map_elements(f)?
                     .update_data(|(cte, continuation)| {
-                        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                            MaterializedCte {
-                                id,
-                                name,
-                                cte,
-                                continuation,
-                            },
-                        ))
+                        LogicalPlan::from(MaterializedCte {
+                            id,
+                            name,
+                            cte,
+                            continuation,
+                        })
                     })
             }
             LogicalPlan::Statement(stmt) => match stmt {
@@ -1107,9 +1105,7 @@ impl LogicalPlan {
         mut f: F,
     ) -> Result<Transformed<Self>> {
         self.map_subqueries(|subquery_plan| match &subquery_plan {
-            LogicalPlan::Subquery(sq) if sq.outer_ref_columns.is_empty() => {
-                f(subquery_plan)
-            }
+            LogicalPlan::Subquery(sq) if !sq.is_correlated() => f(subquery_plan),
             _ => Ok(Transformed::no(subquery_plan)),
         })
     }

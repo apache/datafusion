@@ -1,0 +1,22 @@
+name Q29
+group hj
+
+init sql_benchmarks/hj/init/set_config.sql
+
+load sql_benchmarks/hj/init/load.sql
+
+assert I
+SELECT count(*) > 0 FROM lineitem
+----
+true
+
+expect_plan HashJoinExec
+
+run
+-- Q29: a fact table carrying four DECIMAL columns through a join to a dimension, as
+-- TPC-DS q04, q11 and q74 carry their sales tables' columns through their joins.
+-- Small Build Side: supplier (100K rows) | Probe Side: lineitem (60M rows). Every
+-- probe row finds one supplier, so each probe batch's indices form one contiguous
+-- run. Q3 is the same join without the payload.
+SELECT l.l_quantity, l.l_extendedprice, l.l_discount, l.l_tax
+FROM supplier s JOIN lineitem l ON s.s_suppkey = l.l_suppkey;

@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit,
 };
 use datafusion::common::test_util::batches_to_sort_string;
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Spans, not_impl_err, plan_err,
 };
@@ -902,7 +902,7 @@ async fn case_with_base_expression() -> Result<()> {
                             WHEN 1 THEN 'one'
                             ELSE 'other'
                            END) FROM data",
-        "Projection: CASE WHEN data.a = Int64(0) THEN Utf8(\"zero\") WHEN data.a = Int64(1) THEN Utf8(\"one\") ELSE Utf8(\"other\") END AS CASE data.a WHEN Int64(0) THEN Utf8(\"zero\") WHEN Int64(1) THEN Utf8(\"one\") ELSE Utf8(\"other\") END\
+        "Projection: CASE data.a WHEN Int64(0) THEN Utf8(\"zero\") WHEN Int64(1) THEN Utf8(\"one\") ELSE Utf8(\"other\") END AS CASE data.a WHEN Int64(0) THEN Utf8(\"zero\") WHEN Int64(1) THEN Utf8(\"one\") ELSE Utf8(\"other\") END\
         \n  TableScan: data projection=[a]",
         true,
     )
@@ -1434,6 +1434,44 @@ async fn roundtrip_left_join() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_left_join_with_same_side_equality() -> Result<()> {
+    let ctx = SessionContext::new();
+    let sql = "SELECT l.a, l.b, r.a AS ra \
+               FROM (VALUES (1, 1), (2, 3), (3, 3)) l(a, b) \
+               LEFT JOIN (VALUES (1), (2), (3)) r(a) \
+                 ON r.a = l.a AND l.a = l.b \
+               ORDER BY l.a";
+
+    let plans = [
+        ("unoptimized", ctx.sql(sql).await?.into_unoptimized_plan()),
+        ("optimized", ctx.sql(sql).await?.into_optimized_plan()?),
+    ];
+    for (label, plan) in plans {
+        let roundtripped = substrait_roundtrip(&plan, &ctx)
+            .await
+            .map_err(|e| e.context(format!("Round-tripping the {label} plan")))?;
+        let results = DataFrame::new(ctx.state(), roundtripped)
+            .collect()
+            .await
+            .map_err(|e| e.context(format!("Collecting results for the {label} plan")))?;
+
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+----+",
+                "| a | b | ra |",
+                "+---+---+----+",
+                "| 1 | 1 | 1  |",
+                "| 2 | 3 |    |",
+                "| 3 | 3 | 3  |",
+                "+---+---+----+",
+            ],
+            &results
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_right_join() -> Result<()> {
     roundtrip("SELECT data.a FROM data RIGHT JOIN data2 ON data.a = data2.a").await
 }
@@ -1662,6 +1700,28 @@ async fn roundtrip_union_all() -> Result<()> {
 }
 
 #[tokio::test]
+async fn consume_nary_union_as_single_union() -> Result<()> {
+    let ctx = create_context().await?;
+    let plan = ctx
+        .sql("SELECT a, e FROM data UNION ALL SELECT a, e FROM data UNION ALL SELECT a, e FROM data")
+        .await?
+        .into_optimized_plan()?;
+    let proto = to_substrait_plan(&plan, &ctx.state())?;
+    // Skip optimization: OptimizeUnions would hide a chain of nested 2-input unions.
+    let consumed = from_substrait_plan(&ctx.state(), &proto).await?;
+
+    let mut union_widths = vec![];
+    consumed.apply(|node| {
+        if let LogicalPlan::Union(union) = node {
+            union_widths.push(union.inputs.len());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(union_widths, vec![3]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn simple_intersect() -> Result<()> {
     async fn check_wildcard(syntax: &str) -> Result<()> {
         let expected_plan_str = format!(
@@ -1872,6 +1932,41 @@ async fn union_distinct_consume() -> Result<()> {
     let proto_plan = read_json("tests/testdata/test_plans/union_distinct.substrait.json");
 
     assert_substrait_sql(proto_plan, "SELECT a FROM data UNION SELECT a FROM data2").await
+}
+
+#[tokio::test]
+async fn nary_union_distinct_consume() -> Result<()> {
+    let proto_plan =
+        read_json("tests/testdata/test_plans/union_distinct_nary.substrait.json");
+
+    assert_substrait_sql(
+        proto_plan,
+        "SELECT a FROM data UNION SELECT a FROM data2 UNION SELECT a FROM data",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn consume_nary_union_distinct_as_single_union() -> Result<()> {
+    let ctx = create_context().await?;
+    let proto_plan =
+        read_json("tests/testdata/test_plans/union_distinct_nary.substrait.json");
+    // Skip optimization: OptimizeUnions would hide nested unions and distincts.
+    let consumed = from_substrait_plan(&ctx.state(), &proto_plan).await?;
+
+    let mut distincts = 0;
+    let mut union_widths = vec![];
+    consumed.apply(|node| {
+        match node {
+            LogicalPlan::Distinct(_) => distincts += 1,
+            LogicalPlan::Union(union) => union_widths.push(union.inputs.len()),
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(distincts, 1);
+    assert_eq!(union_widths, vec![3]);
+    Ok(())
 }
 
 #[tokio::test]

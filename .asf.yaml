@@ -47,7 +47,6 @@ github:
           - "Spell Check with Typos"
           - "Circular Dependency Check"
           - "Detect Unused Dependencies"
-          - "linux build test"
           - "cargo check datafusion-common features"
           - "cargo check datafusion-substrait features"
           - "cargo check datafusion-proto features"

@@ -32,7 +32,9 @@ use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion_physical_expr::expressions::{self, col};
 use datafusion_physical_expr::projection::ProjectionExprs;
-use datafusion_physical_expr::{Distribution, EquivalenceProperties};
+use datafusion_physical_expr::{
+    AcrossPartitions, ConstExpr, Distribution, EquivalenceProperties,
+};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{
     LexOrdering, OrderingRequirements, PhysicalSortExpr,
@@ -226,8 +228,39 @@ pub fn inexact_memory_exec(
     partitions: &[Vec<RecordBatch>],
     schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let source = InexactMemorySource {
+    let source = PushdownMemorySource {
         inner: MemorySourceConfig::try_new(partitions, schema, None)?,
+        exact: false,
+        split: false,
+    };
+    Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+}
+
+/// A memory scan that answers `Exact` to any sort pushdown by putting every
+/// batch in a partition of its own. Each batch must already be in the order
+/// the test requests.
+pub fn splitting_exact_memory_exec(
+    partitions: &[Vec<RecordBatch>],
+    schema: SchemaRef,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let source = PushdownMemorySource {
+        inner: MemorySourceConfig::try_new(partitions, schema, None)?,
+        exact: true,
+        split: true,
+    };
+    Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+}
+
+/// A memory scan that answers `Exact` to any sort pushdown. The batches
+/// must already be in the order the test requests.
+pub fn exact_memory_exec(
+    partitions: &[Vec<RecordBatch>],
+    schema: SchemaRef,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let source = PushdownMemorySource {
+        inner: MemorySourceConfig::try_new(partitions, schema, None)?,
+        exact: true,
+        split: false,
     };
     Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
 }
@@ -929,6 +962,13 @@ pub struct TestScan {
     supports_fetch: bool,
     /// The fetch (LIMIT) value pushed into this scan via `with_fetch()`.
     fetch: Option<usize>,
+    /// If set, the scan returned by `try_pushdown_sort` has this many partitions, as a
+    /// source that splits a group to serve the ordering would.
+    pushdown_partition_count: Option<usize>,
+    /// If true, an `Exact` answer satisfies the leading sort key by holding it
+    /// constant in each partition, and reports only the remaining keys as its
+    /// output ordering.
+    leading_key_constant_per_partition: bool,
 }
 
 impl TestScan {
@@ -965,6 +1005,8 @@ impl TestScan {
             exact_pushdown: false,
             supports_fetch: false,
             fetch: None,
+            pushdown_partition_count: None,
+            leading_key_constant_per_partition: false,
         }
     }
 
@@ -982,6 +1024,18 @@ impl TestScan {
     /// Set whether `with_fetch()` returns `Some` (true) or `None` (false).
     pub fn with_supports_fetch(mut self, supports: bool) -> Self {
         self.supports_fetch = supports;
+        self
+    }
+
+    /// Set the number of partitions the scan has after `try_pushdown_sort`.
+    pub fn with_pushdown_partition_count(mut self, partition_count: usize) -> Self {
+        self.pushdown_partition_count = Some(partition_count);
+        self
+    }
+
+    /// Make an `Exact` answer hold the leading sort key constant in each partition.
+    pub fn with_leading_key_constant_per_partition(mut self) -> Self {
+        self.leading_key_constant_per_partition = true;
         self
     }
 
@@ -1089,10 +1143,6 @@ impl ExecutionPlan for TestScan {
         Ok(Arc::new(Statistics::new_unknown(&self.schema)))
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        self.supports_fetch
-    }
-
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         if self.supports_fetch {
             let mut new_scan = self.clone();
@@ -1118,17 +1168,31 @@ impl ExecutionPlan for TestScan {
 
         let mut new_scan = self.clone();
         new_scan.requested_ordering = requested_ordering;
+        if let Some(partition_count) = self.pushdown_partition_count {
+            new_scan = new_scan.with_partition_count(partition_count);
+        }
 
         if self.exact_pushdown {
             // Update plan properties to reflect the guaranteed ordering
-            let orderings: Vec<Vec<PhysicalSortExpr>> = vec![order.to_vec()];
-            let eq_properties = EquivalenceProperties::new_with_orderings(
-                Arc::clone(&self.schema),
-                orderings,
-            );
+            let eq_properties = if self.leading_key_constant_per_partition {
+                let mut eq_properties = EquivalenceProperties::new_with_orderings(
+                    Arc::clone(&self.schema),
+                    vec![order[1..].to_vec()],
+                );
+                eq_properties.add_constants([ConstExpr::new(
+                    Arc::clone(&order[0].expr),
+                    AcrossPartitions::Heterogeneous,
+                )])?;
+                eq_properties
+            } else {
+                EquivalenceProperties::new_with_orderings(
+                    Arc::clone(&self.schema),
+                    vec![order.to_vec()],
+                )
+            };
             new_scan.plan_properties = Arc::new(PlanProperties::new(
                 eq_properties,
-                Partitioning::UnknownPartitioning(1),
+                new_scan.plan_properties.output_partitioning().clone(),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             ));
@@ -1159,11 +1223,15 @@ pub fn test_scan_with_ordering(
 }
 
 #[derive(Debug, Clone)]
-struct InexactMemorySource {
+struct PushdownMemorySource {
     inner: MemorySourceConfig,
+    /// If true, `try_pushdown_sort` returns `Exact` instead of `Inexact`.
+    exact: bool,
+    /// If true, an `Exact` answer puts every batch in a partition of its own.
+    split: bool,
 }
 
-impl DataSource for InexactMemorySource {
+impl DataSource for PushdownMemorySource {
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
@@ -1216,8 +1284,26 @@ impl DataSource for InexactMemorySource {
         &self,
         _order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
-        Ok(SortOrderPushdownResult::Inexact {
-            inner: Arc::new(self.clone()),
-        })
+        let mut source = self.clone();
+        if self.exact && self.split {
+            let partitions = self
+                .inner
+                .partitions()
+                .iter()
+                .flatten()
+                .map(|batch| vec![batch.clone()])
+                .collect::<Vec<_>>();
+            source.inner = MemorySourceConfig::try_new(
+                &partitions,
+                self.inner.original_schema(),
+                self.inner.projection().clone(),
+            )?;
+        }
+        let inner: Arc<dyn DataSource> = Arc::new(source);
+        if self.exact {
+            Ok(SortOrderPushdownResult::Exact { inner })
+        } else {
+            Ok(SortOrderPushdownResult::Inexact { inner })
+        }
     }
 }

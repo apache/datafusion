@@ -50,6 +50,7 @@ pub use crate::visitor::{ExecutionPlanVisitor, accept, visit_execution_plan};
 pub use crate::work_table::WorkTable;
 pub use spill::spill_manager::SpillManager;
 
+mod byte_view;
 mod ordering;
 mod render_tree;
 mod topk;
@@ -60,7 +61,6 @@ pub mod analyze;
 pub mod async_func;
 pub mod buffer;
 pub mod coalesce;
-pub mod coalesce_batches;
 pub mod coalesce_partitions;
 pub mod column_rewriter;
 pub mod common;

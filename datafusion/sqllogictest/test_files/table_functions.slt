@@ -832,3 +832,25 @@ statement error
 SELECT * FROM generate_series(t.*)
 ----
 DataFusion error: Error during planning: Unsupported function argument type: t.*
+
+
+# ExistenceJoinToAggregate gives each subquery it creates its own alias. Scans
+# of generate_series compare equal whatever their arguments, and the physical
+# planner runs equal scalar subqueries once, so without the alias both
+# branches would use one `max`. Kept here rather than in
+# existence_join_to_aggregate.slt because the unparser does not keep a table
+# function's arguments.
+statement ok
+set datafusion.optimizer.enable_existence_join_to_aggregate = true;
+
+query TI
+SELECT 'gs3' k, count(*) FROM generate_series(1, 7) l LEFT SEMI JOIN generate_series(1, 3) r ON l.value < r.value
+UNION ALL
+SELECT 'gs10' k, count(*) FROM generate_series(1, 7) l LEFT SEMI JOIN generate_series(1, 10) r ON l.value < r.value
+ORDER BY k;
+----
+gs10 7
+gs3 2
+
+statement ok
+reset datafusion.optimizer.enable_existence_join_to_aggregate;

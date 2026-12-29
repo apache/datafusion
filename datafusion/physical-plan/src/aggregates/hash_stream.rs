@@ -419,6 +419,8 @@ impl PartialHashAggregateStream {
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
         hash_table_mem_size: usize,
     ) -> Result<()> {
+        // Count shared buffers once per materialization, not once per slice.
+        self.baseline_metrics.record_output_bytes(&remaining_groups);
         let mut output = MaterializedAggregateOutput::new(remaining_groups);
         let last_batch = loop {
             let Some(batch) = output.next_batch(self.batch_size)? else {
@@ -438,18 +440,16 @@ impl PartialHashAggregateStream {
                 Err(error) => return Err(error),
             }
             self.reduction_factor.add_part(batch.num_rows());
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            self.baseline_metrics.record_output_batch();
+            emitter.emit(batch).await;
         };
 
         drop(output);
         self.reservation.try_resize(hash_table_mem_size)?;
         if let Some(batch) = last_batch {
             self.reduction_factor.add_part(batch.num_rows());
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            self.baseline_metrics.record_output_batch();
+            emitter.emit(batch).await;
         }
         Ok(())
     }
@@ -466,7 +466,10 @@ impl PartialHashAggregateStream {
         let mut timer = elapsed_compute.timer();
 
         loop {
-            let Some(batch) = hash_table.next_output_batch()? else {
+            // The table records output metrics itself: rows and bytes once
+            // per materialization, batch count once per slice.
+            let Some(batch) = hash_table.next_output_batch(&self.baseline_metrics)?
+            else {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
@@ -483,9 +486,7 @@ impl PartialHashAggregateStream {
             self.reduction_factor.add_part(batch.num_rows());
 
             timer.done();
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            emitter.emit(batch).await;
             timer = elapsed_compute.timer();
         }
     }
@@ -800,7 +801,10 @@ impl FinalHashAggregateStream {
         hash_table.start_output()?;
 
         loop {
-            let Some(batch) = hash_table.next_output_batch()? else {
+            // The table records output metrics itself: rows and bytes once
+            // per materialization, batch count once per slice.
+            let Some(batch) = hash_table.next_output_batch(&self.baseline_metrics)?
+            else {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
@@ -819,8 +823,11 @@ impl FinalHashAggregateStream {
                     let spill_context = spill_context.ok_or_else(|| e.context(
                         "Final hash aggregate cannot spill its output because temporary files are not enabled in the DiskManager",
                     ))?;
-                    let remaining =
-                        std::iter::from_fn(|| hash_table.next_output_batch().transpose());
+                    let remaining = std::iter::from_fn(|| {
+                        hash_table
+                            .next_output_batch(&self.baseline_metrics)
+                            .transpose()
+                    });
                     let mut output = spill_context.spill_output(
                         Arc::clone(&self.schema),
                         std::iter::once(Ok(batch)).chain(remaining),
@@ -829,10 +836,10 @@ impl FinalHashAggregateStream {
                     self.reservation.try_resize(0)?;
                     timer.done();
 
+                    // The spilled batches were already recorded as output
+                    // when the table materialized them.
                     while let Some(batch) = output.next().await.transpose()? {
-                        emitter
-                            .emit(batch.record_output(&self.baseline_metrics))
-                            .await;
+                        emitter.emit(batch).await;
                     }
                     return Ok(());
                 }
@@ -840,9 +847,7 @@ impl FinalHashAggregateStream {
             }
 
             timer.done();
-            emitter
-                .emit(batch.record_output(&self.baseline_metrics))
-                .await;
+            emitter.emit(batch).await;
             timer = elapsed_compute.timer();
         }
     }
@@ -1269,7 +1274,10 @@ mod tests {
         let stream = aggregate.execute_typed(0, &context)?;
         let output = collect(stream.into()).await?;
         let mut actual = BTreeMap::<i32, (i64, i64)>::new();
+        let mut output_memory =
+            datafusion_common::utils::memory::RecordBatchMemoryCounter::new();
         for batch in &output {
+            output_memory.count_batch(batch);
             let keys = batch.column(0).as_primitive::<Int32Type>();
             let counts = batch.column(1).as_primitive::<Int64Type>();
             let sums = batch.column(2).as_primitive::<Int64Type>();
@@ -1284,9 +1292,15 @@ mod tests {
         let metrics = aggregate.metrics().unwrap();
         let metric = |name| {
             metrics
-                .sum_by_name(name)
+                .sum(|metric| metric.value().name() == name)
                 .map_or(0, |value| value.as_usize())
         };
+        assert_eq!(metric("output_bytes"), output_memory.memory_usage());
+        assert_eq!(metric("output_batches"), output.len());
+        assert_eq!(
+            metric("output_rows"),
+            output.iter().map(RecordBatch::num_rows).sum::<usize>()
+        );
         if memory_limit.is_some() {
             assert!(metric("early_emit_count") > 0, "expected early emission");
         }

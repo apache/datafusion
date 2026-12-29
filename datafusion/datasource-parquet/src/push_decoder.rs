@@ -44,15 +44,16 @@ use parquet::arrow::push_decoder::{
 };
 use parquet::file::metadata::ParquetMetaData;
 
+use crate::pruning::ParquetPruningPredicate;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
-use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
+use crate::metadata::missing_null_counts_are_zero;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
@@ -146,7 +147,7 @@ pub(crate) struct InitialDecoderState {
 /// the row-group level: subscribes once to every still-incomplete dynamic
 /// filter inside the predicate via
 /// [`DynamicFilterTracker`](datafusion_physical_expr::expressions::DynamicFilterTracker)
-/// and only rebuilds the [`PruningPredicate`] when one of those
+/// and only rebuilds the [`ParquetPruningPredicate`] when one of those
 /// subscriptions reports an update, then evaluates the cached predicate
 /// against the statistics of the requested row groups.
 pub(crate) struct RowGroupPruner {
@@ -164,7 +165,7 @@ pub(crate) struct RowGroupPruner {
     /// Cached pruning predicate. `None` means we couldn't build one for the
     /// current generation (e.g. the predicate has no analyzable bounds);
     /// in that case we conservatively don't prune.
-    pruning_predicate: Option<Arc<PruningPredicate>>,
+    pruning_predicate: Option<Arc<ParquetPruningPredicate>>,
     /// Metric for `build_pruning_predicate` failures (predicate creation).
     predicate_creation_errors: Count,
     /// Metric for `PruningPredicate::prune` failures (evaluating an
@@ -220,12 +221,21 @@ impl RowGroupPruner {
             .tracking
             .watcher()
             .is_some_and(|tracker| tracker.changed());
+        let file_metadata = self.parquet_metadata.file_metadata();
         if self.needs_initial_build || dynamic_changed {
-            self.pruning_predicate = PruningPredicateBuilder::new()
-                .with_file_schema(Arc::clone(&self.arrow_schema))
-                .with_error_counter(&self.predicate_creation_errors)
-                .with_max_in_list_size(self.max_in_list_size)
-                .build(Arc::clone(&self.predicate));
+            self.pruning_predicate = match ParquetPruningPredicate::try_new(
+                Arc::clone(&self.predicate),
+                &self.arrow_schema,
+                &file_metadata.schema_descr_ptr(),
+                self.max_in_list_size,
+            ) {
+                Ok(pp) => pp.map(Arc::new),
+                Err(e) => {
+                    debug!("Could not create pruning predicate for: {e}");
+                    self.predicate_creation_errors.add(1);
+                    None
+                }
+            };
             self.needs_initial_build = false;
         }
 
@@ -238,17 +248,16 @@ impl RowGroupPruner {
             .map(|&i| self.parquet_metadata.row_group(i))
             .collect::<Vec<_>>();
         let stats = RowGroupPruningStatistics {
-            parquet_schema: self.parquet_metadata.file_metadata().schema_descr(),
-            column_orders: self
-                .parquet_metadata
-                .file_metadata()
-                .column_orders()
-                .map(Vec::as_slice),
+            parquet_schema: file_metadata.schema_descr(),
+            column_orders: file_metadata.column_orders().map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
+            missing_null_counts_as_zero: missing_null_counts_are_zero(
+                self.parquet_metadata.file_metadata(),
+            ),
         };
 
-        match pp.prune(&stats) {
+        match pp.predicate().prune(&stats) {
             // `prune` returns `false` per container that the predicate proves
             // cannot contain matching rows. We can skip the run only when
             // every requested row group is in that state.
@@ -791,19 +800,17 @@ impl RowGroupReverser {
     /// Adds the next decoded batch of the current row group. Under
     /// [`Self::limit`], batches that fall entirely before the row group's last
     /// `limit` rows are dropped as soon as later batches cover the limit, so
-    /// at most `limit` rows plus one batch are held.
+    /// at most `limit` rows plus one batch are held. They are released before
+    /// `batch` is charged, so the reservation never covers a batch that
+    /// `batch` replaces.
     fn push(&mut self, batch: RecordBatch) -> Result<()> {
-        if batch.num_rows() == 0 {
+        // No row of the row group can reach the output under a limit of zero.
+        if batch.num_rows() == 0 || self.limit == Some(0) {
             return Ok(());
         }
-        if let Some(reservation) = &self.reservation {
-            reservation.try_grow(batch.get_array_memory_size())?;
-        }
-        self.pending_rows += batch.num_rows();
-        self.pending.push_back(batch);
         if let Some(limit) = self.limit {
             while let Some(front) = self.pending.front()
-                && self.pending_rows - front.num_rows() >= limit
+                && self.pending_rows - front.num_rows() + batch.num_rows() >= limit
             {
                 self.pending_rows -= front.num_rows();
                 if let Some(dropped) = self.pending.pop_front()
@@ -813,6 +820,13 @@ impl RowGroupReverser {
                 }
             }
         }
+        if let Some(reservation) = &self.reservation {
+            reservation.try_grow(batch.get_array_memory_size())?;
+        }
+        // Counted only once the batch is held, so a failed reservation leaves
+        // the count matching `pending`.
+        self.pending_rows += batch.num_rows();
+        self.pending.push_back(batch);
         Ok(())
     }
 
@@ -865,6 +879,9 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use bytes::Bytes;
     use datafusion_common::ScalarValue;
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{
         BinaryExpr, Column, DynamicFilterPhysicalExpr, lit,
@@ -1081,5 +1098,92 @@ mod tests {
             err.to_string().contains("diverged"),
             "expected a divergence internal error, got: {err}",
         );
+    }
+
+    /// A batch of `rows` consecutive `Int64` values starting at `first`.
+    fn int64_batch(first: i64, rows: i64) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(first..first + rows))],
+        )
+        .unwrap()
+    }
+
+    /// Pushes three 8192-row batches of one row group through a reverser with
+    /// `limit` and a memory pool of `pool_size` bytes, and returns the values
+    /// it emits.
+    fn reverse_three_batches(limit: Option<usize>, pool_size: usize) -> Result<Vec<i64>> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut reverser = RowGroupReverser::new(limit, Some(reservation));
+        for first in [0, 8192, 16384] {
+            reverser.push(int64_batch(first, 8192))?;
+        }
+        reverser.finish()?;
+        let mut values = vec![];
+        while let Some(batch) = reverser.pop() {
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            values.extend(column.unwrap().values().iter().copied());
+        }
+        assert_eq!(pool.reserved(), 0);
+        Ok(values)
+    }
+
+    /// Under a limit that the newest batch covers, the earlier batches are
+    /// released before the newest one is charged, so a pool that fits one
+    /// batch is enough.
+    #[test]
+    fn row_group_reverser_releases_batches_before_charging_the_next() {
+        let one_batch = int64_batch(0, 8192).get_array_memory_size();
+        let values = reverse_three_batches(Some(10), one_batch).unwrap();
+        assert_eq!(values, (24566..24576).rev().collect::<Vec<i64>>());
+    }
+
+    /// A limit that spans two batches still needs both of them.
+    #[test]
+    fn row_group_reverser_keeps_the_batches_the_limit_spans() {
+        let one_batch = int64_batch(0, 8192).get_array_memory_size();
+        let limit = Some(8192 + 10);
+        let err = reverse_three_batches(limit, 2 * one_batch - 1).unwrap_err();
+        assert!(err.to_string().contains("Resources exhausted"), "{err}");
+        let values = reverse_three_batches(limit, 2 * one_batch).unwrap();
+        assert_eq!(values, (16374..24576).rev().collect::<Vec<i64>>());
+    }
+
+    /// Without a limit the whole row group is held.
+    #[test]
+    fn row_group_reverser_without_a_limit_holds_the_row_group() {
+        let one_batch = int64_batch(0, 8192).get_array_memory_size();
+        let err = reverse_three_batches(None, 3 * one_batch - 1).unwrap_err();
+        assert!(err.to_string().contains("Resources exhausted"), "{err}");
+        let values = reverse_three_batches(None, 3 * one_batch).unwrap();
+        assert_eq!(values, (0..24576).rev().collect::<Vec<i64>>());
+    }
+
+    /// A limit of zero holds nothing and emits nothing.
+    #[test]
+    fn row_group_reverser_with_a_zero_limit_holds_nothing() {
+        assert!(reverse_three_batches(Some(0), 0).unwrap().is_empty());
+    }
+
+    /// A batch whose reservation fails is not held, so it is not counted
+    /// either: the rows held before it are still emitted in full.
+    #[test]
+    fn row_group_reverser_does_not_count_a_batch_it_could_not_reserve() {
+        let small = int64_batch(0, 10);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(small.get_array_memory_size()));
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut reverser = RowGroupReverser::new(Some(8192 + 5), Some(reservation));
+        reverser.push(small).unwrap();
+        let err = reverser.push(int64_batch(10, 8192)).unwrap_err();
+        assert!(err.to_string().contains("Resources exhausted"), "{err}");
+        reverser.finish().unwrap();
+        let mut rows = 0;
+        while let Some(batch) = reverser.pop() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 10);
     }
 }
