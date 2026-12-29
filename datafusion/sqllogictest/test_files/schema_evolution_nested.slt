@@ -131,6 +131,25 @@ LOCATION 'test_files/scratch/schema_evolution_nested/explicit_struct_cast/';
 statement error While casting struct field 'y'
 SELECT get_field(CAST(s AS STRUCT<x BIGINT, y INT>), 'x') FROM explicit_struct_cast;
 
+# Unlike an explicit cast, schema adaptation need not convert an unread sibling.
+statement ok
+CREATE EXTERNAL TABLE incompatible_sibling (
+  s STRUCT<x BIGINT, y STRUCT<bad INT>>
+)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/schema_evolution_nested/explicit_struct_cast/';
+
+query I
+SELECT s['x'] FROM incompatible_sibling;
+----
+1
+
+statement error Cannot cast struct field 'y'
+SELECT s['y'] FROM incompatible_sibling;
+
+statement error Cannot cast struct field 'y'
+SELECT s FROM incompatible_sibling;
+
 ##########
 # An all-null Struct must stay null when a child evolves to a decimal whose
 # conversion is rejected while it is being set up, before any value is read.
