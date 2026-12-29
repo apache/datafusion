@@ -396,8 +396,8 @@ fn resolve_column(column: &Column, plan: &LogicalPlan) -> Expr {
 /// branch of an `OR` has no such comparison.
 ///
 /// Other expressions are left out: they can be volatile or fail, for example
-/// `100 / c > 2`, and in the weaker filter they would run without the rest of
-/// their branch.
+/// `100 / c > 2` or a regex comparison whose pattern does not compile, and in
+/// the weaker filter they would run without the rest of their branch.
 fn implied_plain_filter(
     expr: &Expr,
     pushable_map: &HashMap<Column, &Expr>,
@@ -423,9 +423,18 @@ fn implied_plain_filter(
                 .filter_map(|side| implied_plain_filter(side, pushable_map)),
         ),
         Expr::BinaryExpr(BinaryExpr { left, op, right })
-            if op.supports_propagation()
-                && (is_plain(left) && is_literal(right)
-                    || is_literal(left) && is_plain(right)) =>
+            if matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+            ) && (is_plain(left) && is_literal(right)
+                || is_literal(left) && is_plain(right)) =>
         {
             Some(expr.clone())
         }

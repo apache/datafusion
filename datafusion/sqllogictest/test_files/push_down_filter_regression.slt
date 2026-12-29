@@ -1238,12 +1238,22 @@ drop table guarded_t;
 # match every row, so the original filter never runs `100 / c` with `c = 0`.
 
 statement ok
-CREATE TABLE guarded_plain_t AS SELECT value AS x, 0 AS c FROM generate_series(1, 5);
+CREATE TABLE guarded_plain_t AS SELECT value AS x, 0 AS c, '[' AS pattern FROM generate_series(1, 5);
 
 query I
 SELECT count(*) FROM (SELECT x*2+x*3+x*4+x*5 AS u, x*3+x*4+x*5+x*6 AS v, c FROM guarded_plain_t)
 WHERE (u = 14 AND v = 18) OR (u = 28 AND v = 36) OR (u = 42 AND v = 54)
    OR (u = 56 AND v = 72) OR (u = 70 AND v = 90) OR 100 / c > 2;
+----
+5
+
+# A regex comparison fails if the pattern does not compile, so it is left out
+# of the weaker filter too.
+
+query I
+SELECT count(*) FROM (SELECT x*2+x*3+x*4+x*5 AS u, x*3+x*4+x*5+x*6 AS v, pattern FROM guarded_plain_t)
+WHERE (u = 14 AND v = 18) OR (u = 28 AND v = 36) OR (u = 42 AND v = 54)
+   OR (u = 56 AND v = 72) OR (u = 70 AND v = 90) OR 'abc' ~ pattern;
 ----
 5
 
