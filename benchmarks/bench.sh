@@ -953,6 +953,12 @@ data_wide_schema() {
 
 data_wide_struct() {
     local destination="${DATA_DIR}/wide_struct"
+    if [ "$(find "${destination}" -name '*.parquet' 2>/dev/null | wc -l)" -eq 48 ]; then
+        echo "wide_struct data already exists at ${destination}"
+        return
+    fi
+    # generate.py refuses an existing directory, so clear an incomplete one.
+    rm -rf "${destination}"
     debug_run python3 "${SCRIPT_DIR}/sql_benchmarks/wide_struct/generate.py" "${destination}"
     debug_run $CARGO_COMMAND --manifest-path "${DATAFUSION_DIR}/Cargo.toml" \
       -p datafusion-cli --bin datafusion-cli -- -f "${destination}/setup.sql"
