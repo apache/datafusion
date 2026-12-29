@@ -1179,10 +1179,7 @@ DROP TABLE t2;
 
 # https://github.com/apache/datafusion/issues/25808
 # Both inner rows match and have the same b. DISTINCT and GROUP BY must
-# therefore yield one row, even if decorrelation adds c to the group keys.
-# The colliding alias currently causes a schema error. Once supported,
-# expect (4, 2) for (t1.c, s.x) and (2, 4) for (s.x, t1.c), each exactly once.
-# Reversing the columns keeps the outer projection during pruning.
+# therefore yield one row
 statement ok
 CREATE TABLE t1(c INT) AS VALUES (4);
 
