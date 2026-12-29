@@ -21,9 +21,7 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
-use datafusion_common::memory_tracking::{
-    MemoryAccount, SCOPED, ScopedVec, TrackAlloc, Tracked, TrackedVec,
-};
+use datafusion_common::memory_tracking::prelude::*;
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,

@@ -12,6 +12,18 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 use allocator_api2::vec::Vec as AllocVec;
 
+/// Opt-in imports for operators. `Vec` and `vec!` keep their standard meaning.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub mod prelude {
+    pub use super::{MemoryAccount, SCOPED, ScopedVec, TrackAlloc, Tracked, TrackedVec};
+}
+
 /// Total requested bytes published by the owners sharing this account.
 #[derive(Clone, Default)]
 pub struct MemoryAccount(Arc<AtomicIsize>);
