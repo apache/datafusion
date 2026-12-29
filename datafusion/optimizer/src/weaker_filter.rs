@@ -21,6 +21,7 @@ use datafusion_expr::utils::{
     conjunction, disjunction, split_binary, split_binary_owned, split_conjunction,
 };
 use datafusion_expr::{BinaryExpr, Expr, LogicalPlan, Operator, Projection, or};
+use indexmap::IndexSet;
 
 use crate::push_down_filter::{replace_cols_by_column, unalias};
 use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
@@ -76,7 +77,7 @@ pub(crate) fn weaken_bloated_predicates(
         for computed in computed_columns_in_order(&computed_part, pushable_map) {
             if let Some(values) = implied_literals(&computed_part, &computed) {
                 per_column.push(collapse_or_equalities(
-                    Expr::Column(computed).in_list(values, false),
+                    Expr::Column(computed).in_list(values.into_iter().collect(), false),
                 ));
             }
         }
@@ -126,28 +127,24 @@ pub(crate) fn weaken_bloated_predicates(
 /// not be part of it. Ranges such as `column > 1 AND column < 5` are left out
 /// too: unlike equalities, they cannot be merged into one `IN` list, so the
 /// weaker predicate would copy `column` once per branch.
-fn implied_literals(expr: &Expr, column: &Column) -> Option<Vec<Expr>> {
+fn implied_literals(expr: &Expr, column: &Column) -> Option<IndexSet<Expr>> {
     let is_column = |e: &Expr| matches!(e, Expr::Column(c) if c == column);
     let is_literal = |e: &Expr| matches!(e, Expr::Literal(..));
     match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             Operator::Or => {
                 let mut values = implied_literals(left, column)?;
-                for value in implied_literals(right, column)? {
-                    if !values.contains(&value) {
-                        values.push(value);
-                    }
-                }
+                values.extend(implied_literals(right, column)?);
                 Some(values)
             }
             Operator::And => {
                 implied_literals(left, column).or_else(|| implied_literals(right, column))
             }
             Operator::Eq if is_column(left) && is_literal(right) => {
-                Some(vec![right.as_ref().clone()])
+                Some(IndexSet::from([right.as_ref().clone()]))
             }
             Operator::Eq if is_column(right) && is_literal(left) => {
-                Some(vec![left.as_ref().clone()])
+                Some(IndexSet::from([left.as_ref().clone()]))
             }
             _ => None,
         },
@@ -155,7 +152,9 @@ fn implied_literals(expr: &Expr, column: &Column) -> Option<Vec<Expr>> {
             expr,
             list,
             negated: false,
-        }) if is_column(expr) && list.iter().all(is_literal) => Some(list.clone()),
+        }) if is_column(expr) && list.iter().all(is_literal) => {
+            Some(list.iter().cloned().collect())
+        }
         _ => None,
     }
 }
@@ -185,7 +184,7 @@ fn computed_columns_in_order(
 /// column `c` compared with literals in the disjunction, so a weakened
 /// predicate references each column once.
 fn collapse_or_equalities(expr: Expr) -> Expr {
-    let mut lists: Vec<(Expr, Vec<Expr>)> = vec![];
+    let mut lists: Vec<(Expr, IndexSet<Expr>)> = vec![];
     let mut others = vec![];
     for disjunct in split_binary_owned(expr, Operator::Or) {
         let (col, values) = match disjunct {
@@ -195,7 +194,9 @@ fn collapse_or_equalities(expr: Expr) -> Expr {
                 right,
             }) => match (*left, *right) {
                 (col @ Expr::Column(_), lit @ Expr::Literal(..))
-                | (lit @ Expr::Literal(..), col @ Expr::Column(_)) => (col, vec![lit]),
+                | (lit @ Expr::Literal(..), col @ Expr::Column(_)) => {
+                    (col, IndexSet::from([lit]))
+                }
                 (left, right) => {
                     others.push(left.eq(right));
                     continue;
@@ -208,7 +209,7 @@ fn collapse_or_equalities(expr: Expr) -> Expr {
             }) if matches!(expr.as_ref(), Expr::Column(_))
                 && list.iter().all(|e| matches!(e, Expr::Literal(..))) =>
             {
-                (*expr, list)
+                (*expr, list.into_iter().collect())
             }
             other => {
                 others.push(other);
@@ -216,13 +217,7 @@ fn collapse_or_equalities(expr: Expr) -> Expr {
             }
         };
         match lists.iter_mut().find(|(c, _)| c == &col) {
-            Some((_, existing)) => {
-                for value in values {
-                    if !existing.contains(&value) {
-                        existing.push(value);
-                    }
-                }
-            }
+            Some((_, existing)) => existing.extend(values),
             None => lists.push((col, values)),
         }
     }
@@ -230,7 +225,7 @@ fn collapse_or_equalities(expr: Expr) -> Expr {
         if values.len() == 1 {
             col.eq(values.into_iter().next().unwrap())
         } else {
-            col.in_list(values, false)
+            col.in_list(values.into_iter().collect(), false)
         }
     });
     disjunction(others.into_iter().chain(collapsed))
