@@ -325,7 +325,8 @@ let plan = state.create_logical_plan("
     WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
 ").await?;
 
-// The `EXISTS` expression contains a `LogicalPlan::Subquery` node.
+// The `EXISTS` expression stores the inner plan in a `Subquery` struct, which is
+// not an input of the `Filter`. The plan display prints it as `Subquery:`.
 // outer_ref(o.id) is a reference to a column in the outer query.
 insta::assert_snapshot!(plan.display_indent(), @"
 Projection: o.id
