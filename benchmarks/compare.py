@@ -113,6 +113,11 @@ def mean_ratio_ci(
     log times. Each side needs at least two values. The sides can have different
     variances and different numbers of iterations.
 
+    The 95% coverage is approximate. It assumes roughly log-normal times. If the
+    times cluster around two values, such as 100 and 140 ms, about 12% of the
+    intervals at two iterations exclude 1.0 without any real change. At three
+    iterations, about 3% do.
+
     A percentile bootstrap of the medians is not reliable here. With two or three
     iterations it excludes 1.0 whenever the two samples do not overlap. Without
     any real change, that occurs in 1/3 and 1/10 of the comparisons.
