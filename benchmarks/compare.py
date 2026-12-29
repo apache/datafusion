@@ -166,14 +166,19 @@ def classify_change(
 
     With at least two iterations on each side, `ratio` is the ratio of the
     geometric means. The change is significant only when the 95% CI excludes
-    1.0 and `ratio` lies outside `noise_threshold`. With fewer iterations,
-    no CI exists. The verdict then uses `comparison_value / baseline_value`
-    and the threshold alone.
+    1.0 and `ratio` lies outside `noise_threshold`. With fewer iterations, or
+    with a time that is not positive and so has no logarithm, no CI exists. The
+    verdict then uses `comparison_value / baseline_value` and the threshold alone.
     """
     b = [i.elapsed for i in baseline.iterations]
     c = [i.elapsed for i in comparison.iterations]
-    if len(b) < 2 or len(c) < 2:
-        ratio = comparison_value / baseline_value
+    if len(b) < 2 or len(c) < 2 or min(b + c) <= 0:
+        if baseline_value == comparison_value:
+            ratio = 1.0
+        elif baseline_value == 0:
+            ratio = math.inf
+        else:
+            ratio = comparison_value / baseline_value
         return ratio, None, not within_noise(ratio, noise_threshold)
     ratio, low, high = mean_ratio_ci(b, c)
     excludes_one = low > 1.0 or high < 1.0
@@ -293,7 +298,8 @@ def compare(
             change_text = "no change"
             no_change_count += 1
         elif change < 1.0:
-            change_text = f"+{(1 / change):.2f}x faster"
+            speedup = 1 / change if change else math.inf
+            change_text = f"+{speedup:.2f}x faster"
             faster_count += 1
         else:
             change_text = f"{change:.2f}x slower"
@@ -352,7 +358,7 @@ def main() -> None:
         help="Minimum relative change to report (default: 0.05, which is +/- 5%%). "
         "If both sides have at least two iterations of a query, a change must also "
         "have a 95%% confidence interval that excludes 1.0. If either side has one "
-        "iteration, no interval exists and this threshold alone decides.",
+        "iteration or a time of zero, no interval exists and this threshold alone decides.",
     )
     compare_parser.add_argument(
         "--detailed",
@@ -366,7 +372,8 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Show a column with the 95%% confidence interval of the ratio of geometric "
-        "means, or n/a if either side has one iteration. Use --no-show-ci to hide it.",
+        "means, or n/a if either side has one iteration or a time of zero. Use "
+        "--no-show-ci to hide it.",
     )
 
     compare_parser.add_argument(

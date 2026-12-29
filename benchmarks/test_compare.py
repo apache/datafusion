@@ -128,6 +128,21 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(out.count("no change"), QUERIES - 1, out)
         self.assertIn("n/a", out)
 
+    def test_zero_time_uses_threshold(self):
+        some, zero = [100.0, 100.0, 100.0], [0.0, 100.0, 101.0]
+        for base, comp, detailed, verdict in [
+            (some, zero, True, "+1.49x faster"),
+            (some, zero, False, "+infx faster"),
+            (zero, some, True, "1.49x slower"),
+            (zero, some, False, "infx slower"),
+            (zero, zero, False, "no change"),
+            ([0.0], [0.0], False, "no change"),
+        ]:
+            with self.subTest(base=base, comp=comp, detailed=detailed):
+                out = run_compare(fixed_run(base), fixed_run(comp), detailed=detailed)
+                self.assertIn(verdict, out)
+                self.assertIn("n/a", out)
+
     def test_threshold_is_inclusive(self):
         for iterations in (1, 5):
             for elapsed, verdict in [
