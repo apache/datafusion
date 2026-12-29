@@ -80,6 +80,5 @@ datafusion-functions-window-common = { workspace = true }
 flate2 = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
-pretty_assertions = "1.4"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

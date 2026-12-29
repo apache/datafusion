@@ -13,7 +13,7 @@ For example:
 
 ```toml
 [dependencies]
-datafusion = "56.0.0"
+datafusion = "56.1.0"
 ```
 
 While DataFusion is distributed via [crates.io] as a convenience, the
@@ -25,7 +25,7 @@ official Apache DataFusion releases are provided as source artifacts.
 
 These are the latest source releases of DataFusion and of each subproject without its own download page:
 
-- DataFusion: [apache-datafusion-56.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz.sha512))
+- DataFusion: [apache-datafusion-56.1.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-56.1.0/apache-datafusion-56.1.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-56.1.0/apache-datafusion-56.1.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-56.1.0/apache-datafusion-56.1.0.tar.gz.sha512))
 - DataFusion Ballista: [apache-datafusion-ballista-56.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz.sha512))
 - DataFusion Java: [apache-datafusion-java-56.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-java-56.0.0/apache-datafusion-java-56.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-java-56.0.0/apache-datafusion-java-56.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-java-56.0.0/apache-datafusion-java-56.0.0.tar.gz.sha512))
 - DataFusion Python: [apache-datafusion-python-55.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-python-55.0.0/apache-datafusion-python-55.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-python-55.0.0/apache-datafusion-python-55.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-python-55.0.0/apache-datafusion-python-55.0.0.tar.gz.sha512))

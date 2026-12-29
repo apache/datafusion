@@ -14,6 +14,34 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `PartitionedFile` no longer has `ordering` or `table_reference`
+
+`PartitionedFile` now holds only what a scan reads ([#28859]). `ListingTable`
+used these two fields only while it listed files. Plans do not change.
+
+| If your code                                                                    | Change it to                                                                                                               |
+| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Sets `PartitionedFile::ordering` to compute the ordering of a scan              | Keep the orderings next to your files, and call `LexOrdering::common_prefix` to get the ordering that they share           |
+| Reads the orderings of the files that `ListingTable::list_files_for_scan` lists | Use `ListFilesResult::common_ordering`                                                                                     |
+| Calls `ListingTable::try_create_output_ordering(props, &file_groups)`           | Drop the second argument. The result is now only the declared `file_sort_order`, so use `common_ordering` if that is empty |
+| Sets or reads `PartitionedFile::table_reference`                                | Use `ListingTableUrl::get_table_ref` on the table path that you listed                                                     |
+
+`ListFilesResult` has the new public field `common_ordering`. Code that builds
+it with a struct literal, or destructures it without `..`, must add the field.
+
+For example, to build a scan from files with known orderings:
+
+```rust,ignore
+// Before
+let files = files.map(|(file, ordering)| file.with_ordering(ordering));
+let ordering = my_common_ordering(&files);
+
+// After
+let ordering = LexOrdering::common_prefix(files.iter().map(|(_, ordering)| ordering.as_ref()));
+```
+
+[#28859]: https://github.com/apache/datafusion/pull/28859
+
 ### Stateful function serialization moved to decoder registries
 
 A scalar, aggregate, window, or higher-order function with per-instance state

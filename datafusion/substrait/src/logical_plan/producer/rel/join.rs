@@ -3,10 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::producer::SubstraitProducer;
-use datafusion::common::{JoinConstraint, JoinType, NullEquality, not_impl_err};
-use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, Join, Operator, lit};
-use datafusion::prelude::binary_expr;
+use datafusion::common::{JoinConstraint, JoinType, not_impl_err};
+use datafusion::logical_expr::{Join, lit};
 use std::sync::Arc;
 use substrait::proto::rel::RelType;
 use substrait::proto::{CrossRel, JoinRel, Rel, join_rel};
@@ -25,11 +23,8 @@ pub fn from_join(
     let right = producer.handle_plan(join.right.as_ref())?;
     let join_type = to_substrait_jointype(join.join_type);
 
-    let join_expression = match to_substrait_join_expr(
-        join.on.clone(),
-        join.null_equality,
-        join.filter.clone(),
-    ) {
+    // Combine join on and filter conditions into a single Boolean expression (#7611)
+    let join_expression = match join.predicate() {
         Some(expr) => {
             let in_join_schema = Arc::new(join.left.schema().join(join.right.schema())?);
             producer.handle_expr(&expr, &in_join_schema)?
@@ -60,23 +55,6 @@ pub fn from_join(
             advanced_extension: None,
         }))),
     }))
-}
-
-fn to_substrait_join_expr(
-    join_on: Vec<(Expr, Expr)>,
-    null_equality: NullEquality,
-    join_filter: Option<Expr>,
-) -> Option<Expr> {
-    // Combine join on and filter conditions into a single Boolean expression (#7611)
-    let eq_op = match null_equality {
-        NullEquality::NullEqualsNothing => Operator::Eq,
-        NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
-    };
-    let all_conditions = join_on
-        .into_iter()
-        .map(|(left, right)| binary_expr(left, eq_op, right))
-        .chain(join_filter);
-    conjunction(all_conditions)
 }
 
 fn to_substrait_jointype(join_type: JoinType) -> join_rel::JoinType {
