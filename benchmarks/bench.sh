@@ -116,9 +116,10 @@ filter_or_past_projection: Filters with 3, 10 and 50 OR branches on columns comp
                           (compare planning and execution separately with compare.py --metric)
                           (data generated inline by the suite's load SQL)
 range_exists:           EXISTS / NOT EXISTS subqueries correlated by one range predicate (l.a < r.b), planned as semi, anti and mark
-                          nested-loop joins (or piecewise merge joins with RE_PWMJ=true); l is clustered or scrambled Parquet, so a filter
+                          nested-loop joins (or piecewise merge joins with DATAFUSION_OPTIMIZER_ENABLE_PIECEWISE_MERGE_JOIN=true, or a min/max
+                          filter with DATAFUSION_OPTIMIZER_ENABLE_EXISTENCE_JOIN_TO_AGGREGATE=true); l is clustered or scrambled Parquet, so a filter
                           form of the subquery could also prune it (see https://github.com/apache/datafusion/issues/17427)
-                          (data generated inline by the suite's load SQL; knobs: RE_L_ROWS, RE_R_ROWS, RE_RG_SIZE, RE_PWMJ)
+                          (data generated inline by the suite's load SQL; knobs: RE_L_ROWS, RE_R_ROWS, RE_RG_SIZE)
 
 # ClickBench Benchmarks
 clickbench_1:           ClickBench queries against a single parquet file
@@ -1108,17 +1109,19 @@ run_filter_or_past_projection() {
 #   RE_L_ROWS   rows in `l`, a multiple of 100 (default 10_000_000)
 #   RE_R_ROWS   rows in `r` (default 1_000)
 #   RE_RG_SIZE  Parquet row-group size of `l` (default 1_000_000)
-#   RE_PWMJ     enable_piecewise_merge_join (default false)
+# The plan is selected with the standard config variables:
+#   DATAFUSION_OPTIMIZER_ENABLE_PIECEWISE_MERGE_JOIN=true      piecewise merge join
+#   DATAFUSION_OPTIMIZER_ENABLE_EXISTENCE_JOIN_TO_AGGREGATE=true  min/max filter
 # The checked-in result files hold the counts for the default sizes. q18-q21
-# need an `r` that spans many batches and a small `l` to show anything, for
-# example RE_L_ROWS=1000 RE_R_ROWS=1000000 (do not validate at those sizes).
+# need the piecewise merge join, an `r` that spans many batches and a small `l`
+# to show anything, for example RE_L_ROWS=1000 RE_R_ROWS=1000000 (do not
+# validate at those sizes).
 run_range_exists() {
-    echo "Running range_exists benchmark (l_rows=${RE_L_ROWS:-10000000}, r_rows=${RE_R_ROWS:-1000}, pwmj=${RE_PWMJ:-false})..."
+    echo "Running range_exists benchmark (l_rows=${RE_L_ROWS:-10000000}, r_rows=${RE_R_ROWS:-1000})..."
      run_benchmark_runner range_exists range_exists \
           --l-rows "${RE_L_ROWS:-10000000}" \
           --r-rows "${RE_R_ROWS:-1000}" \
-          --rg-size "${RE_RG_SIZE:-1000000}" \
-          --pwmj "${RE_PWMJ:-false}"
+          --rg-size "${RE_RG_SIZE:-1000000}"
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView

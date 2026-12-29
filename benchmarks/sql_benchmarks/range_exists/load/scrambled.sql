@@ -5,8 +5,9 @@
 --
 -- `a` is `value` times a fixed odd multiplier that is not a multiple of 5,
 -- modulo RE_L_ROWS. For the default 10^7 rows that is a permutation of
--- 0..RE_L_ROWS, so `l` holds the same keys as the clustered layout and every
--- query returns the same result on both. The NULL keys sit on the same rows.
+-- 0..RE_L_ROWS before the NULLs are applied. The NULLs sit on the same rows as in
+-- the clustered layout, so they replace different keys, and `v` follows the row
+-- number, not `a`. Results therefore differ slightly between the two layouts.
 COPY (
   SELECT
     CASE WHEN value % 1009 = 0 THEN NULL

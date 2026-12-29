@@ -7,19 +7,18 @@
 #   RE_L_ROWS   rows in `l`, a multiple of 100      (default 10000000)
 #   RE_R_ROWS   rows in `r`                         (default 1000)
 #   RE_RG_SIZE  Parquet row-group size of `l`       (default 1000000)
-#   RE_PWMJ     enable_piecewise_merge_join          (default false)
 #
 # There is deliberately no `expect_plan`. The suite exists to compare plans for
-# the same queries: the nested-loop join, the piecewise merge join (RE_PWMJ),
-# and a filter over `l` once the subquery is rewritten to its min or max. So
+# the same queries: the nested-loop join, the piecewise merge join
+# (DATAFUSION_OPTIMIZER_ENABLE_PIECEWISE_MERGE_JOIN=true), and a filter over `l`
+# once the subquery is rewritten to its min or max
+# (DATAFUSION_OPTIMIZER_ENABLE_EXISTENCE_JOIN_TO_AGGREGATE=true). So
 # the plan is the variable, and the checked-in results are what pin
 # correctness. The checked-in results hold for the default sizes only.
 
 load sql_benchmarks/range_exists/load/${DATASET}.sql
 
 load sql_benchmarks/range_exists/load/r.sql
-
-init sql_benchmarks/range_exists/init/settings.sql
 
 name ${NAME}
 group range_exists
@@ -51,12 +50,6 @@ FROM r;
 ----
 true
 
-# Guard against a silent config no-op: the RE_PWMJ arm must actually plan with
-# the flag it names.
-assert I
-SELECT value = '${RE_PWMJ:-false}' FROM information_schema.df_settings WHERE name = 'datafusion.optimizer.enable_piecewise_merge_join';
-----
-true
 
 result sql_benchmarks/range_exists/results/${NAME}.csv
 
