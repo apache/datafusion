@@ -44,6 +44,11 @@
 //!
 //! The offset is part of the UDF's serialized state, so the worker can
 //! reconstruct `numbers_add` without knowing the offset in advance.
+//!
+//! Custom `DataSource`, `DataSink`, and stateful aggregate, window, and
+//! higher-order functions follow the same pattern using
+//! `ExtensionDataSourceFromProto`, `ExtensionDataSinkFromProto`, and the
+//! matching `*UdfFromProto` traits.
 
 use std::sync::Arc;
 

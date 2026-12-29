@@ -54,6 +54,56 @@
 //!
 //! [DataFusion Security Model]: https://github.com/apache/datafusion/blob/main/SECURITY.md#serialized-plans
 //!
+//! # Serializing Custom Extensions
+//!
+//! Prefer per-type decoder registries backed by [`ProtoDecoderRegistry`] over
+//! [`PhysicalExtensionCodec`] and [`ComposedPhysicalExtensionCodec`]. Each
+//! extension type serializes its own wire name and state, and the decoding
+//! session registers decoders in any order with
+//! [`SessionConfig::update_extension`]:
+//!
+//! | Extension kind | Encode hook | Decoder trait |
+//! | --- | --- | --- |
+//! | [`ExecutionPlan`] | [`ExecutionPlan::try_to_proto`] | [`ExtensionPlanFromProto`] |
+//! | [`PhysicalExpr`] | [`PhysicalExpr::try_to_proto`] | [`ExtensionExprFromProto`] |
+//! | [`DataSource`] | [`DataSource::try_to_proto_source`] | [`ExtensionDataSourceFromProto`] |
+//! | [`FileSource`] | [`FileSource::try_to_proto_file_source`] | [`ExtensionFileSourceFromProto`] |
+//! | [`DataSink`] | [`DataSink::try_to_proto_sink`] | [`ExtensionDataSinkFromProto`] |
+//! | Stateful `ScalarUDF` | [`ScalarUDFImpl::try_encode_state`] | [`ScalarUdfFromProto`] |
+//! | Stateful `AggregateUDF` | [`AggregateUDFImpl::try_encode_state`] | [`AggregateUdfFromProto`] |
+//! | Stateful `WindowUDF` | [`WindowUDFImpl::try_encode_state`] | [`WindowUdfFromProto`] |
+//! | Stateful `HigherOrderUDF` | [`HigherOrderUDFImpl::try_encode_state`] | [`HigherOrderUdfFromProto`] |
+//!
+//! See the [`extension_crate` example] for a complete crate registering custom
+//! plans, expressions, file sources, and stateful UDFs.
+//!
+//! [`ProtoDecoderRegistry`]: datafusion_proto_models::ProtoDecoderRegistry
+//! [`PhysicalExtensionCodec`]: crate::physical_plan::PhysicalExtensionCodec
+//! [`ComposedPhysicalExtensionCodec`]: crate::physical_plan::ComposedPhysicalExtensionCodec
+//! [`SessionConfig::update_extension`]: datafusion_execution::config::SessionConfig::update_extension
+//! [`ExecutionPlan::try_to_proto`]: datafusion_physical_plan::ExecutionPlan::try_to_proto
+//! [`ExtensionPlanFromProto`]: datafusion_physical_plan::proto::ExtensionPlanFromProto
+//! [`PhysicalExpr::try_to_proto`]: datafusion_physical_expr::PhysicalExpr::try_to_proto
+//! [`ExtensionExprFromProto`]: datafusion_physical_plan::proto::ExtensionExprFromProto
+//! [`DataSource`]: datafusion_datasource::source::DataSource
+//! [`DataSource::try_to_proto_source`]: datafusion_datasource::source::DataSource::try_to_proto_source
+//! [`ExtensionDataSourceFromProto`]: datafusion_datasource::source::ExtensionDataSourceFromProto
+//! [`FileSource`]: datafusion_datasource::file::FileSource
+//! [`FileSource::try_to_proto_file_source`]: datafusion_datasource::file::FileSource::try_to_proto_file_source
+//! [`ExtensionFileSourceFromProto`]: datafusion_datasource::file::ExtensionFileSourceFromProto
+//! [`DataSink`]: datafusion_datasource::sink::DataSink
+//! [`DataSink::try_to_proto_sink`]: datafusion_datasource::sink::DataSink::try_to_proto_sink
+//! [`ExtensionDataSinkFromProto`]: datafusion_datasource::sink::ExtensionDataSinkFromProto
+//! [`ScalarUDFImpl::try_encode_state`]: datafusion_expr::ScalarUDFImpl::try_encode_state
+//! [`ScalarUdfFromProto`]: datafusion_execution::proto::ScalarUdfFromProto
+//! [`AggregateUDFImpl::try_encode_state`]: datafusion_expr::AggregateUDFImpl::try_encode_state
+//! [`AggregateUdfFromProto`]: datafusion_execution::proto::AggregateUdfFromProto
+//! [`WindowUDFImpl::try_encode_state`]: datafusion_expr::WindowUDFImpl::try_encode_state
+//! [`WindowUdfFromProto`]: datafusion_execution::proto::WindowUdfFromProto
+//! [`HigherOrderUDFImpl::try_encode_state`]: datafusion_expr::HigherOrderUDFImpl::try_encode_state
+//! [`HigherOrderUdfFromProto`]: datafusion_execution::proto::HigherOrderUdfFromProto
+//! [`extension_crate` example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs
+//!
 //! # Example: Serializing [`Expr`]s
 //! ```
 //! # use datafusion_common::Result;

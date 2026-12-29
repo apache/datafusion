@@ -4,19 +4,21 @@
 
 //! See `main.rs` for how to run it.
 //!
-//! The same problem as `composed_extension_codec.rs`, solved without composing
-//! codecs: two plans from two independent crates in one tree.
+//! Recommended replacement for `ComposedPhysicalExtensionCodec` (compare with
+//! `composed_extension_codec.rs`): two plans from two independent crates in one
+//! tree, decoded through `ProtoDecoderRegistry`.
 //!
 //! ```text
 //! ParentExec      (from crate A)
 //!     ChildExec   (from crate B)
 //! ```
 //!
-//! With `ComposedPhysicalExtensionCodec` the decoding side has to register the
-//! same codecs in the same *order* the encoder used, because the composed codec
-//! writes the position of the encoding codec into the payload. Here each plan
-//! names itself on the wire instead, so order does not matter and a name two
-//! crates both claim is an error at registration rather than a wrong decode.
+//! With `ComposedPhysicalExtensionCodec`, the decoding side must register the
+//! same codecs in the exact order the encoder used, because the composed codec
+//! writes the position of the encoding codec into the payload. With
+//! `ProtoDecoderRegistry` and `ExtensionPlanFromProto`, each plan names itself
+//! on the wire, so registration order does not matter and a name collision
+//! fails at registration rather than producing a wrong decode.
 
 use std::fmt::Formatter;
 use std::sync::Arc;

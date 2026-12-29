@@ -7,15 +7,22 @@
 //! These examples show how to serialize plans that contain extension types defined
 //! outside the core DataFusion crate.
 //!
-//! Start with [`extension_crate`]. It shows the recommended path: each type
-//! serializes itself, and a crate registers all of its types with one function.
-//! [`extension_plan_registry`] uses the same path for plans from two independent
-//! crates. [`composed_extension_codec`] and [`expression_deduplication`] use a
-//! [`PhysicalExtensionCodec`], the older path, which also serves types that
-//! cannot serialize themselves. <https://github.com/apache/datafusion/issues/28177>
-//! tracks unifying the two paths.
+//! Start with [`extension_crate`]. It demonstrates the recommended
+//! `ProtoDecoderRegistry` API: each type serializes itself, and a crate
+//! registers all of its decoders on the decoding session with one function.
+//! [`extension_plan_registry`] shows the same API for combining plans from two
+//! independent crates without codec ordering constraints.
+//!
+//! [`composed_extension_codec`] demonstrates the legacy
+//! [`PhysicalExtensionCodec`] and [`ComposedPhysicalExtensionCodec`] API, which
+//! remains available as a fallback for unnamed payloads or third-party types
+//! that cannot implement the per-type traits. [`expression_deduplication`]
+//! demonstrates the orthogonal [`PhysicalProtoConverterExtension`] decorator
+//! pattern for caching repeated expressions.
 //!
 //! [`PhysicalExtensionCodec`]: datafusion_proto::physical_plan::PhysicalExtensionCodec
+//! [`ComposedPhysicalExtensionCodec`]: datafusion_proto::physical_plan::ComposedPhysicalExtensionCodec
+//! [`PhysicalProtoConverterExtension`]: datafusion_proto::physical_plan::PhysicalProtoConverterExtension
 //!
 //! ## Usage
 //! ```bash
@@ -23,19 +30,19 @@
 //! ```
 //!
 //! Each subcommand runs a corresponding example:
-//! - `all` — run all examples included in this module
+//! - `all`: run all examples included in this module
 //!
 //! - `composed_extension_codec`
-//!   (file: composed_extension_codec.rs, desc: Use multiple extension codecs for serialization/deserialization)
+//!   (file: composed_extension_codec.rs, desc: Legacy API: compose multiple `PhysicalExtensionCodec` implementations)
 //!
 //! - `expression_deduplication`
-//!   (file: expression_deduplication.rs, desc: Example of expression caching/deduplication using the codec decorator pattern)
+//!   (file: expression_deduplication.rs, desc: Example of expression caching/deduplication using `PhysicalProtoConverterExtension`)
 //!
 //! - `extension_crate`
-//!   (file: extension_crate.rs, desc: Recommended path. A crate whose custom expression, plan, file source and UDF serialize, with one function that registers them)
+//!   (file: extension_crate.rs, desc: Recommended API: a crate whose custom expression, plan, file source, and stateful UDF serialize through `ProtoDecoderRegistry`)
 //!
 //! - `extension_plan_registry`
-//!   (file: extension_plan_registry.rs, desc: Decode two crates' extension plans by name, with no composed codec)
+//!   (file: extension_plan_registry.rs, desc: Recommended API: decode two crates' extension plans by name with `ProtoDecoderRegistry`, replacing `ComposedPhysicalExtensionCodec`)
 
 // The module docs link to the example modules, which are private
 #![allow(rustdoc::private_intra_doc_links)]

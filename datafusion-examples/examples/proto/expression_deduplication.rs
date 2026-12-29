@@ -20,6 +20,11 @@
 //! This demonstrates the decorator pattern enabled by
 //! `PhysicalProtoConverterExtension`, where physical-expression
 //! serialization and deserialization route through converter hooks.
+//!
+//! `PhysicalProtoConverterExtension` is orthogonal to `ProtoDecoderRegistry`.
+//! To serialize custom extension plans, expressions, sources, sinks, or
+//! stateful functions, register per-type decoders in `ProtoDecoderRegistry`
+//! (see `extension_crate.rs`).
 
 use std::collections::HashMap;
 use std::fmt::Debug;
