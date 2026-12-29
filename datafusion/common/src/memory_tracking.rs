@@ -21,7 +21,10 @@ use allocator_api2::vec::Vec as AllocVec;
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 pub mod prelude {
-    pub use super::{MemoryAccount, SCOPED, ScopedVec, TrackAlloc, Tracked, TrackedVec};
+    pub use super::{
+        MemoryAccount, SCOPED, ScopedBox, ScopedHashMap, ScopedVec, TrackAlloc, Tracked,
+        TrackedVec,
+    };
 }
 
 /// Total requested bytes published by the owners sharing this account.
@@ -131,12 +134,17 @@ impl TrackAlloc {
 }
 
 /// Allocation policy fixed at compile time: scoped or explicit.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct TrackingAllocator<A>(A);
 
 /// Zero-sized allocator for private collections inside [`Tracked`].
 pub const SCOPED: TrackingAllocator<()> = TrackingAllocator(());
 
+/// A hash map whose buckets belong to the current scope.
+pub type ScopedHashMap<K, V, S = hashbrown::DefaultHashBuilder> =
+    hashbrown::HashMap<K, V, S, TrackingAllocator<()>>;
+/// Private boxed data, including fixed-length encoded keys.
+pub type ScopedBox<T> = allocator_api2::boxed::Box<T, TrackingAllocator<()>>;
 /// A private vector charged to the current synchronous scope.
 pub type ScopedVec<T> = AllocVec<T, TrackingAllocator<()>>;
 /// A movable vector that keeps charging its original owner, not the caller.
