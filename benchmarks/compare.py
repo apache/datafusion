@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, List, Any
 from pathlib import Path
@@ -33,7 +34,7 @@ class QueryResult:
 
 @dataclass
 class QueryRun:
-    query: int
+    query: str | int
     iterations: List[QueryResult]
     start_time: int
     success: bool = True
@@ -131,6 +132,15 @@ class BenchmarkRun:
         with open(path, "r") as f:
             return cls.load_from(json.load(f))
 
+    def indexed_queries(self) -> dict[tuple[str | int, int], QueryRun]:
+        # Pair repeated names in encounter order instead of overwriting earlier runs.
+        counts = Counter()
+        results = {}
+        for result in self.queries:
+            counts[result.query] += 1
+            results[result.query, counts[result.query]] = result
+        return results
+
 
 def compare(
     baseline_path: Path,
@@ -138,8 +148,8 @@ def compare(
     noise_threshold: float,
     detailed: bool,
 ) -> None:
-    baseline = BenchmarkRun.load_from_file(baseline_path)
-    comparison = BenchmarkRun.load_from_file(comparison_path)
+    baseline = BenchmarkRun.load_from_file(baseline_path).indexed_queries()
+    comparison = BenchmarkRun.load_from_file(comparison_path).indexed_queries()
 
     console = Console(width=200)
 
@@ -157,28 +167,41 @@ def compare(
     slower_count = 0
     no_change_count = 0
     failure_count = 0
+    added_count = 0
+    removed_count = 0
     total_baseline_time = 0
     total_comparison_time = 0
 
-    for baseline_result, comparison_result in zip(baseline.queries, comparison.queries):
-        assert baseline_result.query == comparison_result.query
+    def time_report(result: QueryRun | None) -> tuple[float | None, str]:
+        if result is None:
+            return None, "-"
+        if not result.success:
+            return None, "FAIL"
+        return result.execution_time_report(detailed)
 
-        base_failed = not baseline_result.success
-        comp_failed = not comparison_result.success
-        # If a query fails, its execution time is excluded from the performance comparison
-        if base_failed or comp_failed:
-            change_text = "incomparable"
-            failure_count += 1
-            table.add_row(
-                f"Q{baseline_result.query}",
-                "FAIL" if base_failed else baseline_result.execution_time_report(detailed)[1],
-                "FAIL" if comp_failed else comparison_result.execution_time_report(detailed)[1],
-                change_text,
-            )
+    # Keep baseline order, then append queries unique to the comparison.
+    for key in baseline | comparison:
+        name = f"Q{key[0]}"
+        baseline_result = baseline.get(key)
+        comparison_result = comparison.get(key)
+        baseline_value, baseline_text = time_report(baseline_result)
+        comparison_value, comparison_text = time_report(comparison_result)
+        if baseline_value is None or comparison_value is None:
+            if any(
+                result is not None and not result.success
+                for result in (baseline_result, comparison_result)
+            ):
+                failure_count += 1
+            if baseline_result is None:
+                added_count += 1
+                change_text = "added"
+            elif comparison_result is None:
+                removed_count += 1
+                change_text = "removed"
+            else:
+                change_text = "incomparable"
+            table.add_row(name, baseline_text, comparison_text, change_text)
             continue
-
-        baseline_value, baseline_text = baseline_result.execution_time_report(detailed)
-        comparison_value, comparison_text = comparison_result.execution_time_report(detailed)
 
         total_baseline_time += baseline_value
         total_comparison_time += comparison_value
@@ -195,22 +218,11 @@ def compare(
             change_text = f"{change:.2f}x slower"
             slower_count += 1
 
-        table.add_row(
-            f"Q{baseline_result.query}",
-            baseline_text,
-            comparison_text,
-            change_text,
-        )
+        table.add_row(name, baseline_text, comparison_text, change_text)
 
     console.print(table)
 
-    # Calculate averages
-    avg_baseline_time = 0.0
-    avg_comparison_time = 0.0
-    if len(baseline.queries) - failure_count > 0:
-        avg_baseline_time = total_baseline_time / (len(baseline.queries) - failure_count)
-    if len(comparison.queries) - failure_count > 0:
-        avg_comparison_time = total_comparison_time / (len(comparison.queries) - failure_count)
+    compared = faster_count + slower_count + no_change_count
 
     # Summary table
     summary_table = Table(show_header=True, header_style="bold magenta")
@@ -219,12 +231,19 @@ def compare(
 
     summary_table.add_row(f"Total Time ({baseline_header})", f"{total_baseline_time:.2f}ms")
     summary_table.add_row(f"Total Time ({comparison_header})", f"{total_comparison_time:.2f}ms")
-    summary_table.add_row(f"Average Time ({baseline_header})", f"{avg_baseline_time:.2f}ms")
-    summary_table.add_row(f"Average Time ({comparison_header})", f"{avg_comparison_time:.2f}ms")
+    for header, total in [
+        (baseline_header, total_baseline_time),
+        (comparison_header, total_comparison_time),
+    ]:
+        average = f"{total / compared:.2f}ms" if compared else "N/A"
+        summary_table.add_row(f"Average Time ({header})", average)
     summary_table.add_row("Queries Faster", str(faster_count))
     summary_table.add_row("Queries Slower", str(slower_count))
     summary_table.add_row("Queries with No Change", str(no_change_count))
     summary_table.add_row("Queries with Failure", str(failure_count))
+    if added_count or removed_count:
+        summary_table.add_row("Queries Added", str(added_count))
+        summary_table.add_row("Queries Removed", str(removed_count))
 
     console.print(summary_table)
 
