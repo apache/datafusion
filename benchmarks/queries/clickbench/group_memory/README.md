@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: See the NOTICE file distributed with this work for addit
 SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
-# Grouped aggregate memory POC
+# Grouped aggregate memory
 
 This standalone runner uses real ClickBench hits, but these four queries are not
 the official ClickBench query set:
@@ -120,4 +120,4 @@ expression's `groups_accumulator_supported` capability. That capability is not
 by itself proof of the aggregate implementation actually selected. Results of
 up to 100 rows are printed in full with column types and explicit nulls; larger
 results are counted but not printed. The supplied queries return at most 10
-rows. No performance or correctness comparison is implied by this POC.
+rows. The runner does not itself compare performance or correctness.

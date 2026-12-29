@@ -4,6 +4,7 @@
 
 use std::alloc::Layout;
 use std::cell::{Cell, UnsafeCell};
+use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -11,7 +12,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 use allocator_api2::vec::Vec as AllocVec;
 
-#[derive(Debug)]
 struct Account {
     id: usize,
     published: AtomicIsize,
@@ -63,9 +63,16 @@ impl Drop for Account {
 ///
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MemoryAccount {
     account: Arc<Account>,
+}
+
+impl fmt::Debug for MemoryAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Runtime account state must not affect execution plan debug output.
+        f.debug_struct("MemoryAccount").finish_non_exhaustive()
+    }
 }
 
 impl Default for MemoryAccount {

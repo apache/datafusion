@@ -197,6 +197,15 @@ impl AccumulatorState {
 impl GroupsAccumulatorAdapter {
     /// Create a new adapter that will create a new [`Accumulator`]
     /// for each group, using the specified factory function and allocator.
+    ///
+    /// The allocator does not own its account. Keep the account alive until
+    /// the adapter and all tracked allocations have been dropped. Each worker
+    /// must publish its remaining deltas before it exits or the last account
+    /// owner is dropped, whichever comes first.
+    ///
+    /// [`GroupsAccumulator::size`] reports only the per-group accumulators'
+    /// state. Account for the tracked state slots, indices and scratch buffers
+    /// separately, counting a shared account's total only once.
     pub fn new<F>(factory: F, allocator: TrackAlloc) -> Self
     where
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
