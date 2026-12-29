@@ -252,26 +252,71 @@ fn is_applied_below(input: &LogicalPlan, predicate: &Expr) -> bool {
     contains_predicate(input, &resolve_columns(simplified, input))
 }
 
-/// Whether `plan` or a node below it applies `target`, a predicate whose
-/// columns are resolved with [`resolve_columns`].
+/// Whether `plan` or a node below it already filters rows with `target`.
+/// `target` is written with its columns resolved by [`resolve_columns`].
 fn contains_predicate(plan: &LogicalPlan, target: &Expr) -> bool {
-    let applied_here = match plan {
-        LogicalPlan::Filter(filter) => split_conjunction(&filter.predicate)
-            .into_iter()
-            .any(|p| resolve_columns(p.clone(), &filter.input) == *target),
-        LogicalPlan::TableScan(scan) => scan.filters.contains(target),
-        LogicalPlan::Join(join) => join.filter.as_ref().is_some_and(|filter| {
-            split_conjunction(filter)
-                .into_iter()
-                .any(|p| resolve_columns(p.clone(), plan) == *target)
-        }),
-        _ => false,
-    };
-    applied_here
+    if let LogicalPlan::Union(union) = plan {
+        // Rows come from every input, so every input must filter with `target`.
+        return union.inputs.iter().all(|input| {
+            contains_predicate(input, &rewrite_for_union_input(target, plan, input))
+        });
+    }
+    // Found if this node filters with `target`, or if any node below does.
+    applies_predicate(plan, target)
         || plan
             .inputs()
             .into_iter()
             .any(|input| contains_predicate(input, target))
+}
+
+/// Whether `target` is one of the `AND`ed predicates of the filter of `plan`
+/// itself: a `Filter`, the filters of a `TableScan` or the filter of a `Join`.
+fn applies_predicate(plan: &LogicalPlan, target: &Expr) -> bool {
+    match plan {
+        LogicalPlan::Filter(filter) => {
+            has_conjunct(&filter.predicate, &filter.input, target)
+        }
+        LogicalPlan::TableScan(scan) => scan.filters.contains(target),
+        LogicalPlan::Join(join) => join
+            .filter
+            .as_ref()
+            .is_some_and(|filter| has_conjunct(filter, plan, target)),
+        _ => false,
+    }
+}
+
+/// Whether one of the `AND`ed predicates in `predicate`, written over the
+/// output of `input`, equals `target` once its columns are resolved.
+fn has_conjunct(predicate: &Expr, input: &LogicalPlan, target: &Expr) -> bool {
+    split_conjunction(predicate)
+        .into_iter()
+        .any(|p| resolve_columns(p.clone(), input) == *target)
+}
+
+/// Rewrites `target`, written over the output of `union`, for one of its
+/// inputs: each output column becomes the expression that `input` computes
+/// for it. Inputs can compute the same column differently (`a + 1` in one,
+/// `a` in another), so this cannot be done by [`resolve_column`].
+fn rewrite_for_union_input(
+    target: &Expr,
+    union: &LogicalPlan,
+    input: &LogicalPlan,
+) -> Expr {
+    target
+        .clone()
+        .transform_up(|e| match e {
+            Expr::Column(column) => match union.schema().index_of_column(&column) {
+                Ok(i) => {
+                    let (qualifier, field) = input.schema().qualified_field(i);
+                    let column = Column::new(qualifier.cloned(), field.name());
+                    Ok(Transformed::yes(resolve_column(&column, input)))
+                }
+                Err(_) => Ok(Transformed::no(Expr::Column(column))),
+            },
+            other => Ok(Transformed::no(other)),
+        })
+        .data()
+        .expect("closure never fails")
 }
 
 /// Replaces each column of `expr`, written over the output of `plan`, with the
@@ -314,6 +359,20 @@ fn resolve_column(column: &Column, plan: &LogicalPlan) -> Expr {
                 resolve_column(column, &join.right)
             } else {
                 Expr::Column(column.clone())
+            }
+        }
+        LogicalPlan::Aggregate(aggregate)
+            if !aggregate
+                .group_expr
+                .iter()
+                .any(|e| matches!(e, Expr::GroupingSet(_))) =>
+        {
+            match aggregate.schema.index_of_column(column) {
+                Ok(i) if i < aggregate.group_expr.len() => resolve_columns(
+                    unalias(&aggregate.group_expr[i]).clone(),
+                    &aggregate.input,
+                ),
+                _ => Expr::Column(column.clone()),
             }
         }
         LogicalPlan::Filter(_)

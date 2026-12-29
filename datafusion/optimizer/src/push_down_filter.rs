@@ -5878,6 +5878,76 @@ mod tests {
         assert_reaches_fixed_point(plan)
     }
 
+    /// The weaker filter must be found again below an `Aggregate` that groups by
+    /// an expression, and below a `Union` whose input computes the column, so
+    /// later passes do not push a second copy.
+    #[test]
+    fn weakened_filter_below_aggregate_and_union_is_pushed_once() -> Result<()> {
+        let sum = |c: Expr, from: i32| {
+            (from..from + 4)
+                .map(|k| c.clone() * lit(k))
+                .reduce(|acc, e| acc + e)
+                .unwrap()
+        };
+        let filter_over = |input: LogicalPlanBuilder| -> Result<LogicalPlan> {
+            let columns = input.schema().columns();
+            let (g, b) = (
+                Expr::Column(columns[0].clone()),
+                Expr::Column(columns[1].clone()),
+            );
+            let branches = (0..10i32)
+                .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
+                .collect();
+            input
+                .project(vec![sum(g, 2).alias("u"), sum(b, 6).alias("v")])?
+                .filter(balanced_or(branches))?
+                .build()
+        };
+        let scan = |name: &str| {
+            table_scan_with_pushdown_provider_builder(
+                TableProviderFilterPushDown::Unsupported,
+                vec![],
+                None,
+            )?
+            .alias(name)
+        };
+        let optimize = |plan: LogicalPlan| {
+            Optimizer::new().optimize(plan, &OptimizerContext::new(), |_, _| {})
+        };
+
+        let aggregate = scan("t")?
+            .aggregate(vec![col("a") % lit(10i32), col("b")], Vec::<Expr>::new())?;
+        assert_snapshot!(optimize(filter_over(aggregate)?)?, @r"
+        Filter: u = Int32(0) AND v = Int32(0) OR u = Int32(1) AND v = Int32(1) OR u = Int32(2) AND v = Int32(2) OR u = Int32(3) AND v = Int32(3) OR u = Int32(4) AND v = Int32(4) OR u = Int32(5) AND v = Int32(5) OR u = Int32(6) AND v = Int32(6) OR u = Int32(7) AND v = Int32(7) OR u = Int32(8) AND v = Int32(8) OR u = Int32(9) AND v = Int32(9)
+          Projection: t.a % Int32(10) * Int32(2) + t.a % Int32(10) * Int32(3) + t.a % Int32(10) * Int32(4) + t.a % Int32(10) * Int32(5) AS u, t.b * Int32(6) + t.b * Int32(7) + t.b * Int32(8) + t.b * Int32(9) AS v
+            Aggregate: groupBy=[[t.a % Int32(10), t.b]], aggr=[[]]
+              SubqueryAlias: t
+                Projection: test.a AS a, test.b AS b
+                  Filter: __common_expr_3 * Int32(2) + __common_expr_3 * Int32(3) + __common_expr_3 * Int32(4) + __common_expr_3 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                    Projection: a % Int32(10) AS __common_expr_3, test.a, test.b
+                      TableScan: test projection=[a, b]
+        ");
+
+        let union = scan("t")?
+            .project(vec![(col("a") + lit(1i32)).alias("a"), col("b")])?
+            .union(scan("t2")?.build()?)?;
+        assert_snapshot!(optimize(filter_over(union)?)?, @r"
+        Filter: u = Int32(0) AND v = Int32(0) OR u = Int32(1) AND v = Int32(1) OR u = Int32(2) AND v = Int32(2) OR u = Int32(3) AND v = Int32(3) OR u = Int32(4) AND v = Int32(4) OR u = Int32(5) AND v = Int32(5) OR u = Int32(6) AND v = Int32(6) OR u = Int32(7) AND v = Int32(7) OR u = Int32(8) AND v = Int32(8) OR u = Int32(9) AND v = Int32(9)
+          Projection: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) AS u, b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) AS v
+            Union
+              Projection: t.a + Int32(1) AS a, t.b
+                SubqueryAlias: t
+                  Projection: test.a AS a, test.b AS b
+                    Filter: __common_expr_3 * Int32(2) + __common_expr_3 * Int32(3) + __common_expr_3 * Int32(4) + __common_expr_3 * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                      Projection: a + Int32(1) AS __common_expr_3, test.a, test.b
+                        TableScan: test projection=[a, b]
+              SubqueryAlias: t2
+                Filter: a * Int32(2) + a * Int32(3) + a * Int32(4) + a * Int32(5) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)]) AND b * Int32(6) + b * Int32(7) + b * Int32(8) + b * Int32(9) IN ([Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8), Int32(9)])
+                  TableScan: test projection=[a, b]
+        ");
+        Ok(())
+    }
+
     /// A weaker filter uses each computed column once, so it is pushed even when
     /// that column's expression alone is larger than the bloat limit.
     #[test]
