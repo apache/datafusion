@@ -152,6 +152,7 @@ impl DataSource for MemorySourceConfig {
             return Ok(None);
         }
 
+        let preserve_order = output_ordering.is_some();
         let maybe_repartitioned = if let Some(output_ordering) = output_ordering {
             self.repartition_preserving_order(target_partitions, output_ordering)?
         } else {
@@ -159,11 +160,17 @@ impl DataSource for MemorySourceConfig {
         };
 
         if let Some(repartitioned) = maybe_repartitioned {
-            Ok(Some(Arc::new(Self::try_new(
+            let mut source = Self::try_new(
                 &repartitioned,
                 self.original_schema(),
                 self.projection.clone(),
-            )?)))
+            )?;
+            if preserve_order {
+                // Each partition was split into contiguous runs of its batches,
+                // so every declared ordering still holds within each new one.
+                source.sort_information.clone_from(&self.sort_information);
+            }
+            Ok(Some(Arc::new(source)))
         } else {
             Ok(None)
         }
