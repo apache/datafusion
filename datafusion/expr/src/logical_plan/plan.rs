@@ -5082,6 +5082,11 @@ impl PartialOrd for Join {
 /// FROM (SELECT id FROM orders) o JOIN items i ON o.id = i.order_id
 /// ```
 ///
+/// Neither query creates a `Subquery`: the planner uses the inner plan directly,
+/// under a [`SubqueryAlias`]. A relation is wrapped in [`LogicalPlan::Subquery`]
+/// only when it references columns of the outer scope, such as a correlated
+/// `LATERAL` subquery, so that its outer references are recorded.
+///
 /// [Working with subqueries]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#working-with-subqueries
 ///
 /// # Correlated subqueries
