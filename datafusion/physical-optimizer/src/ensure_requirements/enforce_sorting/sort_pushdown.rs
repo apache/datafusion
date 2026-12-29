@@ -5,7 +5,9 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
+use crate::utils::{
+    add_sort_above_with_distribution, is_expr_constant, is_union, is_window,
+};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -217,33 +219,27 @@ fn stronger_distribution(a: &Distribution, b: &Distribution) -> Distribution {
 /// Returns the keys of `sort` as written, without the redundant ones. A key is
 /// redundant if it is constant, or if it is equal to another key.
 ///
-/// Do not use `output_ordering()` here. It can replace a key with a different
-/// expression that is equal to it only because of the current input. The parent
-/// still requires the key as written. If a later rule rewrites the input and
-/// loses the equality, the plan fails the sanity check.
+/// Do not use [`ExecutionPlanProperties::output_ordering`] here. It can replace
+/// a key with a different expression that is equal to it only because of the
+/// current input. The parent still requires the key as written. If a later rule
+/// rewrites the input and loses the equality, the plan fails the sanity check.
 fn minimal_sort_keys(sort: &SortExec) -> LexOrdering {
     let eq_properties = &sort.properties().eq_properties;
     let mut keys: Vec<PhysicalSortExpr> = vec![];
     let mut normalized: Vec<Arc<dyn PhysicalExpr>> = vec![];
     for key in sort.expr() {
+        if matches!(
+            is_expr_constant(eq_properties, &key.expr),
+            Some(AcrossPartitions::Uniform(_))
+        ) {
+            continue;
+        }
         let normal = eq_properties
             .eq_group()
             .normalize_expr(Arc::clone(&key.expr));
-        if let Some(AcrossPartitions::Uniform(_)) =
-            eq_properties.is_expr_constant(&normal)
-        {
-            continue;
-        }
-        match normalized.iter().position(|seen| seen.eq(&normal)) {
-            // Both keys are in the query, so prefer the one that is free to evaluate.
-            Some(idx) if key.expr.is::<Column>() && !keys[idx].expr.is::<Column>() => {
-                keys[idx].expr = Arc::clone(&key.expr);
-            }
-            Some(_) => {}
-            None => {
-                keys.push(key.clone());
-                normalized.push(normal);
-            }
+        if !normalized.iter().any(|seen| seen.eq(&normal)) {
+            keys.push(key.clone());
+            normalized.push(normal);
         }
     }
     LexOrdering::new(keys).unwrap_or_else(|| sort.expr().clone())

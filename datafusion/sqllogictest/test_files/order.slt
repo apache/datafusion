@@ -2974,5 +2974,44 @@ SELECT a, b, c FROM t_equal_key WHERE b + c = a ORDER BY a, c;
 2 1 1
 3 1 2
 
+# Equal keys in the same ORDER BY keep the first key as written and drop the
+# redundant second key, even when the second key is a plain column.
+query TT
+EXPLAIN SELECT a, b, c FROM t_equal_key WHERE b + c = a ORDER BY b + c DESC, a ASC;
+----
+logical_plan
+01)Sort: t_equal_key.b + t_equal_key.c DESC NULLS FIRST, t_equal_key.a ASC NULLS LAST
+02)--Filter: t_equal_key.b + t_equal_key.c = t_equal_key.a
+03)----TableScan: t_equal_key projection=[a, b, c]
+physical_plan
+01)SortExec: expr=[b@1 + c@2 DESC], preserve_partitioning=[false]
+02)--FilterExec: b@1 + c@2 = a@0
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A constant leading sort key is dropped, leaving the remaining key.
+query TT
+EXPLAIN SELECT a, b, c FROM t_equal_key WHERE a = 2 ORDER BY a, c;
+----
+logical_plan
+01)Sort: t_equal_key.a ASC NULLS LAST, t_equal_key.c ASC NULLS LAST
+02)--Filter: t_equal_key.a = Int32(2)
+03)----TableScan: t_equal_key projection=[a, b, c]
+physical_plan
+01)SortExec: expr=[c@2 ASC NULLS LAST], preserve_partitioning=[false]
+02)--FilterExec: a@0 = 2
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# When all sort keys are constant, the sort is removed.
+query TT
+EXPLAIN SELECT a, b, c FROM t_equal_key WHERE a = 2 ORDER BY a;
+----
+logical_plan
+01)Sort: t_equal_key.a ASC NULLS LAST
+02)--Filter: t_equal_key.a = Int32(2)
+03)----TableScan: t_equal_key projection=[a, b, c]
+physical_plan
+01)FilterExec: a@0 = 2
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
 statement ok
 drop table t_equal_key;
