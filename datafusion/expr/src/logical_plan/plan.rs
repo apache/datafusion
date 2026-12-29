@@ -5082,10 +5082,10 @@ impl PartialOrd for Join {
 /// FROM (SELECT id FROM orders) o JOIN items i ON o.id = i.order_id
 /// ```
 ///
-/// Neither query creates a `Subquery`: the planner uses the inner plan directly,
-/// under a [`SubqueryAlias`]. A relation is wrapped in [`LogicalPlan::Subquery`]
-/// only when it references columns of the outer scope, such as a correlated
-/// `LATERAL` subquery, so that its outer references are recorded.
+/// Since these subqueries are uncorrelated (don't refer to outer relations), the
+/// planner uses  [`SubqueryAlias`] rather than [`Subquery`].
+/// A relation is wrapped in [`LogicalPlan::Subquery`] only
+/// when it references columns of the outer scope. See [`Self::is_correlated`] for more details.
 ///
 /// [Working with subqueries]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#working-with-subqueries
 ///
@@ -5169,14 +5169,14 @@ impl Subquery {
         }
     }
 
-    /// Returns `true` if this subquery references columns from an outer query scope.
+    /// Returns `true` if this subquery references columns from an outer query
+    /// scope.
     ///
-    /// Correlated subqueries form a correlation scope boundary and must be
-    /// decorrelated before physical planning. Uncorrelated subqueries act as
-    /// plain (optionally aliased) relations.
-    ///
-    /// See [`Subquery`] for more details about how DataFusion represents subqueries in
-    /// logical plans.
+    /// # See Also
+    /// * [`Subquery::outer_ref_columns`] for what columns are considered
+    ///   outer references.
+    /// * [`Subquery`] for details about how DataFusion represents
+    ///   subqueries in logical plans.
     pub fn is_correlated(&self) -> bool {
         !self.outer_ref_columns.is_empty()
     }
