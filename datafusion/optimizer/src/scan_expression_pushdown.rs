@@ -55,7 +55,7 @@ pub(crate) fn is_pure_extraction_projection(exprs: &[Expr]) -> bool {
 ///    and collects maximal `MoveTowardsLeafNodes` sub-expressions whose column
 ///    references all originate from the same `TableScan` (deduplicating identical
 ///    expressions per scan).
-///    Every other node that produces a column is also a source: see [`Placement`].
+///    Every other node that produces a column is also a source: see `Placement`.
 /// 2. Bottom-up rewrite wraps each source with extracted expressions in one
 ///    `Projection`, threads needed extracted columns upward, rewrites consuming
 ///    expressions, and restores schemas at barriers and the plan root.
