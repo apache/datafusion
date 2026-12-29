@@ -1701,7 +1701,6 @@ message PartitionedFile {
   repeated FileExtensionNode extensions = 9;
   optional string e_tag = 10;
   optional string version = 11;
-  TableReference table_reference = 12;
 }
 
 // An entry of `PartitionedFile::extensions`.

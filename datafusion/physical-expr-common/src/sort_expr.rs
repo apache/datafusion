@@ -534,6 +534,49 @@ impl LexOrdering {
         true
     }
 
+    /// Returns the longest prefix that all `orderings` share.
+    ///
+    /// Use this to find the ordering of a scan over several files, where each
+    /// item is the known ordering of one file. Returns `None` if `orderings` is
+    /// empty, if any item is `None`, or if there is no shared prefix.
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+    /// # use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+    /// # fn example(a: Arc<dyn PhysicalExpr>, b: Arc<dyn PhysicalExpr>) {
+    /// let a = PhysicalSortExpr::new_default(a);
+    /// let b = PhysicalSortExpr::new_default(b);
+    /// let file1 = LexOrdering::from([a.clone(), b]);
+    /// let file2 = LexOrdering::from([a.clone()]);
+    ///
+    /// let common = LexOrdering::common_prefix([Some(&file1), Some(&file2)]);
+    /// assert_eq!(common, Some(LexOrdering::from([a])));
+    ///
+    /// // The order of the rows in one file is not known.
+    /// assert_eq!(LexOrdering::common_prefix([Some(&file1), None]), None);
+    /// # }
+    /// ```
+    pub fn common_prefix<'a>(
+        orderings: impl IntoIterator<Item = Option<&'a LexOrdering>>,
+    ) -> Option<LexOrdering> {
+        let mut orderings = orderings.into_iter();
+        let mut common = orderings.next()??.clone();
+        for ordering in orderings {
+            let len = common
+                .iter()
+                .zip(ordering?.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if len == 0 {
+                return None;
+            }
+            common.truncate(len);
+        }
+        Some(common)
+    }
+
     /// Check if reversing this ordering would satisfy another ordering requirement.
     ///
     /// This supports **prefix matching**: if this ordering is `[A DESC, B ASC]`
