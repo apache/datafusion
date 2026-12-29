@@ -6167,4 +6167,31 @@ mod tests {
         assert_eq!(pushed_filters_with_v_conjuncts(kept(), 51)?, 0);
         Ok(())
     }
+
+    #[test]
+    fn filter_bloat_ignores_uses_of_bloated_predicates() -> Result<()> {
+        // u = a + 1 + ... (7 additions => 15 nodes). The `OR` uses `u` 10 times
+        // and stays above, while `u > 5` copies `u` one time and is pushed.
+        let u = || (0..7u32).fold(col("a"), |acc, _| acc + lit(1u32));
+        let branches = (10..20u32)
+            .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
+            .collect();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![u().alias("u"), (col("b") + lit(1u32)).alias("v")])?
+            .filter(col("u").gt(lit(5u32)).and(balanced_or(branches)))?
+            .build()?;
+
+        let u_in_scan = || (0..7u32).fold(col("test.a"), |acc, _| acc + lit(1u32));
+        let values = (10..20u32).map(lit).collect::<Vec<_>>();
+        let optimized = optimize_push_down_filter(plan)?;
+        assert_filter_over_projection_scan(
+            &optimized,
+            &[
+                u_in_scan().gt(lit(5u32)),
+                u_in_scan().in_list(values.clone(), false),
+                (col("test.b") + lit(1u32)).in_list(values, false),
+            ],
+        );
+        Ok(())
+    }
 }

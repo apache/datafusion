@@ -9,6 +9,12 @@ use std::hash::Hash;
 
 /// Maximum number of extra expression nodes that a filter may add when it moves
 /// below a projection. The value matches the default of Apache Calcite.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 pub const MAX_PROJECTION_INLINING_BLOAT: usize = 100;
 
@@ -36,38 +42,67 @@ pub const MAX_PROJECTION_INLINING_BLOAT: usize = 100;
 /// - the nodes that the predicate adds, summed over its columns
 /// - the nodes that all predicates together add for one of its columns
 ///
+/// A predicate that is over the limit on its own is left out of the second
+/// check: it stays above, so its columns count as kept for the others. Otherwise
+/// `u > 5 AND (u = 1 OR u = 2 OR ...)` would keep `u > 5` above too, although
+/// moving it copies `u` one time.
+///
 /// The second check is per column, so the result is stable. All predicates that
 /// use an over-limit column stay, and the next optimizer pass finds the same
 /// count again.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 pub fn exceeds_projection_inlining_bloat<C: Copy + Eq + Hash>(
     references: &[HashMap<C, usize>],
     kept_columns: &HashSet<C>,
     node_count: impl Fn(C) -> usize,
 ) -> Vec<bool> {
-    let mut totals = HashMap::<C, usize>::new();
-    for (&column, &uses) in references.iter().flatten() {
-        *totals.entry(column).or_default() += uses;
-    }
-    let extra_nodes: HashMap<C, usize> = totals
-        .keys()
+    let extra_nodes: HashMap<C, usize> = references
+        .iter()
+        .flat_map(|uses_by_column| uses_by_column.keys())
         .map(|&column| (column, node_count(column).saturating_sub(1)))
         .collect();
-    let bloat = |column: C, uses: usize| {
-        let free = usize::from(!kept_columns.contains(&column));
+    let bloat = |column: C, uses: usize, kept: &HashSet<C>| {
+        let free = usize::from(!kept.contains(&column));
         uses.saturating_sub(free)
             .saturating_mul(extra_nodes[&column])
     };
+    let own_bloat = |uses_by_column: &HashMap<C, usize>, kept: &HashSet<C>| {
+        uses_by_column.iter().fold(0usize, |sum, (&column, &uses)| {
+            sum.saturating_add(bloat(column, uses, kept))
+        })
+    };
+
+    let over_alone: Vec<bool> = references
+        .iter()
+        .map(|uses_by_column| {
+            own_bloat(uses_by_column, kept_columns) > MAX_PROJECTION_INLINING_BLOAT
+        })
+        .collect();
+    let mut kept = kept_columns.clone();
+    let mut totals = HashMap::<C, usize>::new();
+    for (uses_by_column, &over) in references.iter().zip(&over_alone) {
+        if over {
+            kept.extend(uses_by_column.keys().copied());
+        } else {
+            for (&column, &uses) in uses_by_column {
+                *totals.entry(column).or_default() += uses;
+            }
+        }
+    }
 
     references
         .iter()
-        .map(|uses_by_column| {
-            let own = uses_by_column.iter().fold(0usize, |sum, (&column, &uses)| {
-                sum.saturating_add(bloat(column, uses))
-            });
-            own > MAX_PROJECTION_INLINING_BLOAT
+        .zip(over_alone)
+        .map(|(uses_by_column, over)| {
+            over || own_bloat(uses_by_column, &kept) > MAX_PROJECTION_INLINING_BLOAT
                 || uses_by_column.keys().any(|&column| {
-                    bloat(column, totals[&column]) > MAX_PROJECTION_INLINING_BLOAT
+                    bloat(column, totals[&column], &kept) > MAX_PROJECTION_INLINING_BLOAT
                 })
         })
         .collect()
@@ -128,6 +163,16 @@ mod tests {
         assert_eq!(
             check(&[&[(0, 31)], &[(1, 31)]], &[], &[3, 3]),
             [false, false]
+        );
+    }
+
+    #[test]
+    fn predicate_over_the_limit_alone_does_not_block_others() {
+        // `u > 5 AND (u = 1 AND v = 1 OR ... 10 branches)`: the `OR` stays above,
+        // and `u > 5` copies `u` one time.
+        assert_eq!(
+            check(&[&[(0, 1)], &[(0, 10), (1, 10)]], &[], &[15, 15]),
+            [false, true]
         );
     }
 }
