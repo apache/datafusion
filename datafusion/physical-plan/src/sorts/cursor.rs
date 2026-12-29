@@ -51,12 +51,6 @@ pub trait CursorValues: Debug + Sync + Send {
     fn set_offset(&mut self, offset: usize) {
         let _ = offset;
     }
-
-    /// Bytes these values hold that the array they were made from does not,
-    /// such as a copy made by [`CursorArray::values`]
-    fn copied_size(&self) -> usize {
-        0
-    }
 }
 
 /// A comparable cursor, used by sort operations
@@ -500,8 +494,16 @@ impl<T: ByteArrayType> CursorArray for GenericByteArray<T> {
 
 impl CursorArray for StringViewArray {
     type Values = StringViewArray;
+    /// Shares the array, since a copy would hold memory that nothing reserves.
+    /// Sorted runs put the values of their key in row order instead, see
+    /// `ExternalSorter::sort_run`. Without values longer than 12 bytes, `gc`
+    /// drops the data buffers without copying, so the views compare inline.
     fn values(&self) -> Self {
-        self.gc()
+        if self.data_buffers().is_empty() || self.total_buffer_bytes_used() > 0 {
+            self.clone()
+        } else {
+            self.gc()
+        }
     }
 }
 
@@ -577,21 +579,6 @@ impl CursorValues for StringViewArray {
 
     fn eq_to_single_row_value(l: &Self, l_idx: usize, r: &Box<[u8]>) -> bool {
         l.value(l_idx).as_bytes() == r.as_ref()
-    }
-
-    /// [`CursorArray::values`] compacts the array with `gc`, which copies the
-    /// views and the bytes of values longer than 12 bytes, and shares the nulls.
-    /// Without such values, `gc` shares the views too and returns no data buffer.
-    fn copied_size(&self) -> usize {
-        if self.data_buffers().is_empty() {
-            return 0;
-        }
-        self.views().inner().capacity()
-            + self
-                .data_buffers()
-                .iter()
-                .map(|b| b.capacity())
-                .sum::<usize>()
     }
 }
 
@@ -706,10 +693,6 @@ impl<T: CursorValues> CursorValues for ArrayValues<T> {
     fn set_offset(&mut self, offset: usize) {
         // Forward to the wrapped values (e.g. caching `PrimitiveValues`).
         self.values.set_offset(offset);
-    }
-
-    fn copied_size(&self) -> usize {
-        self.values.copied_size()
     }
 
     #[inline(always)]
@@ -1044,5 +1027,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `Utf8View` cursors share the key's buffers. Without values longer than
+    /// 12 bytes they drop the data buffers, so the views compare inline.
+    #[test]
+    fn test_string_view_values_share_buffers() {
+        let array =
+            StringViewArray::from_iter_values(["short", "longer than twelve bytes"]);
+        let values = CursorArray::values(&array);
+        assert_eq!(values.views().as_ptr(), array.views().as_ptr());
+        assert_eq!(
+            values.data_buffers()[0].as_ptr(),
+            array.data_buffers()[0].as_ptr()
+        );
+        let inline = array.slice(0, 1);
+        let values = CursorArray::values(&inline);
+        assert_eq!(values.views().as_ptr(), inline.views().as_ptr());
+        assert!(values.data_buffers().is_empty());
     }
 }

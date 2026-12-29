@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::sorts::cursor::{ArrayValues, CursorArray, CursorValues, RowValues};
+use crate::sorts::cursor::{ArrayValues, CursorArray, RowValues};
 use crate::spill::gc_columns;
 use crate::spill::spilled_row_sizes::SpilledRowSizes;
 use crate::{EmptyRecordBatchStream, SendableRecordBatchStream};
@@ -262,8 +262,8 @@ pub struct FieldCursorStream<T: CursorArray> {
     sort: PhysicalSortExpr,
     /// Input streams
     streams: FusedStreams,
-    /// Tracks the memory used by each partition's sort key outside its batch,
-    /// see [`Self::convert_batch`]
+    /// Tracks the memory used by each partition's computed sort key, see
+    /// [`Self::convert_batch`]
     key_reservations: Vec<MemoryReservation>,
     phantom: PhantomData<fn(T) -> T>,
 }
@@ -299,22 +299,18 @@ impl<T: CursorArray> FieldCursorStream<T> {
     ) -> Result<ArrayValues<T::Values>> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
-        let values = ArrayValues::new(
-            self.sort.options,
-            array.as_any().downcast_ref::<T>().expect("field values"),
-        );
-        // A column key is part of `batch`, which the merge reserves until an
-        // output batch takes its last row, so it needs memory of its own only
-        // for a copy that its cursor makes, as of a `Utf8View` key.
-        // A key stays reserved for its partition until the next batch's key
-        // replaces it, as `RowCursorStream` keeps its `Rows`, so the merge does
-        // not free the key and reserve it again for every batch.
-        let key_size = match self.sort.expr.downcast_ref::<Column>() {
-            Some(_) => values.copied_size(),
-            None => array.get_buffer_memory_size(),
-        };
-        self.key_reservations[stream_idx].try_resize(key_size)?;
-        Ok(values)
+        // A column key is part of `batch`, so only a computed key needs memory
+        // of its own. The merge reserves `batch` until an output batch takes
+        // its last row.
+        // A computed key stays reserved for its partition until the next
+        // batch's key replaces it, as `RowCursorStream` keeps its `Rows`, so
+        // the merge does not free the key and reserve it again for every batch.
+        if self.sort.expr.downcast_ref::<Column>().is_none() {
+            self.key_reservations[stream_idx]
+                .try_resize(array.get_buffer_memory_size())?;
+        }
+        let array = array.as_any().downcast_ref::<T>().expect("field values");
+        Ok(ArrayValues::new(self.sort.options, array))
     }
 }
 
@@ -1116,14 +1112,13 @@ mod tests {
     }
 
     /// A column key is part of its batch, which the merge reserves, so it needs
-    /// no reservation unless its cursor copies it, as a `Utf8View` cursor copies
-    /// values longer than 12 bytes. A computed key is a new array. A key stays
-    /// reserved for its partition after the merge drops its cursor, until the
-    /// next batch's key replaces it or the partition is finished. A key that
-    /// does not fit in the pool is an error.
+    /// no reservation. A computed key is a new array, which stays reserved for
+    /// its partition after the merge drops its cursor, until the next batch's
+    /// key replaces it or the partition is finished. A key that does not fit
+    /// in the pool is an error.
     #[test]
-    fn field_cursor_reserves_keys_outside_batches() -> Result<()> {
-        use arrow::array::{PrimitiveArray, StringViewArray};
+    fn field_cursor_reserves_only_computed_keys() -> Result<()> {
+        use arrow::array::PrimitiveArray;
         use datafusion_expr::Operator;
         use datafusion_physical_expr::expressions::{BinaryExpr, lit};
 
@@ -1134,90 +1129,60 @@ mod tests {
             Operator::Plus,
             lit(1i32),
         ));
-        let ints = |rows| Arc::new(Int32Array::from_iter_values(0..rows)) as ArrayRef;
         for (expr, key_bytes_per_row) in [(column, 0), (computed, size_of::<i32>())] {
-            check_field_cursor_keys::<PrimitiveArray<Int32Type>>(
-                &schema,
-                expr,
-                ints,
-                key_bytes_per_row,
-            )?;
-        }
-        // A view and the bytes of each string, unless the view inlines them
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "a",
-            DataType::Utf8View,
-            false,
-        )]));
-        for (len, key_bytes_per_row) in [(40, size_of::<u128>() + 40), (12, 0)] {
-            let strings = |rows| {
-                let values = (0..rows).map(|i| format!("{i:0len$}"));
-                Arc::new(StringViewArray::from_iter_values(values)) as ArrayRef
-            };
-            check_field_cursor_keys::<StringViewArray>(
-                &schema,
-                col("a", &schema)?,
-                strings,
-                key_bytes_per_row,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Polls the cursors of two partitions of batches of `array(rows)`, sorted
-    /// on `expr`, whose keys need `key_bytes_per_row` for each row
-    fn check_field_cursor_keys<T: CursorArray>(
-        schema: &SchemaRef,
-        expr: Arc<dyn PhysicalExpr>,
-        array: impl Fn(i32) -> ArrayRef,
-        key_bytes_per_row: usize,
-    ) -> Result<()> {
-        // Two partitions, with the rows of each of their batches
-        let streams = [[1024, 4096], [2048, 512]]
-            .into_iter()
-            .map(|partition| {
-                let batches = partition
-                    .into_iter()
-                    .map(|rows| {
-                        RecordBatch::try_new(Arc::clone(schema), vec![array(rows)])
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let stream = MemoryStream::try_new(batches, Arc::clone(schema), None)?;
-                Ok(Box::pin(stream) as SendableRecordBatchStream)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Fits the first key of both partitions
-        let pool: Arc<dyn MemoryPool> =
-            Arc::new(GreedyMemoryPool::new((1024 + 2048) * key_bytes_per_row));
-        let mut cursors = FieldCursorStream::<T>::new(
-            PhysicalSortExpr::new_default(Arc::clone(&expr)),
-            streams,
-            &MemoryConsumer::new("cursor").register(&pool),
-        );
-        let key = format!("sort key {expr} with {key_bytes_per_row} bytes per row");
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        for (stream_idx, reserved_rows) in [(0, 1024), (1, 1024 + 2048), (1, 1024 + 512)]
-        {
-            let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, stream_idx) else {
+            // Two partitions, with the rows of each of their batches
+            let streams = [[1024, 4096], [2048, 512]]
+                .into_iter()
+                .map(|partition| {
+                    let batches = partition
+                        .into_iter()
+                        .map(|rows| {
+                            RecordBatch::try_new(
+                                Arc::clone(&schema),
+                                vec![Arc::new(Int32Array::from_iter_values(0..rows))],
+                            )
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let stream =
+                        MemoryStream::try_new(batches, Arc::clone(&schema), None)?;
+                    Ok(Box::pin(stream) as SendableRecordBatchStream)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Fits the first key of both partitions
+            let pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new((1024 + 2048) * size_of::<i32>()));
+            let mut cursors = FieldCursorStream::<PrimitiveArray<Int32Type>>::new(
+                PhysicalSortExpr::new_default(Arc::clone(&expr)),
+                streams,
+                &MemoryConsumer::new("cursor").register(&pool),
+            );
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            for (stream_idx, reserved_rows) in
+                [(0, 1024), (1, 1024 + 2048), (1, 1024 + 512)]
+            {
+                let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, stream_idx)
+                else {
+                    panic!("expected a cursor");
+                };
+                // The merge drops a finished cursor before it polls the next batch
+                drop(polled?);
+                let expected = reserved_rows * key_bytes_per_row;
+                assert_eq!(pool.reserved(), expected, "sort key {expr}");
+            }
+            // Partition 0's second key does not fit next to partition 1's
+            let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
                 panic!("expected a cursor");
             };
-            // The merge drops a finished cursor before it polls the next batch
-            drop(polled?);
-            assert_eq!(pool.reserved(), reserved_rows * key_bytes_per_row, "{key}");
+            let exhausted = matches!(polled, Err(DataFusionError::ResourcesExhausted(_)));
+            assert_eq!(exhausted, key_bytes_per_row > 0, "sort key {expr}");
+            // Finished partitions free their keys
+            for stream_idx in [0, 1] {
+                let polled = cursors.poll_next(&mut cx, stream_idx);
+                assert!(matches!(polled, Poll::Ready(None)));
+            }
+            assert_eq!(pool.reserved(), 0, "sort key {expr}");
         }
-        // Partition 0's second key does not fit next to partition 1's
-        let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
-            panic!("expected a cursor");
-        };
-        let exhausted = matches!(polled, Err(DataFusionError::ResourcesExhausted(_)));
-        assert_eq!(exhausted, key_bytes_per_row > 0, "{key}");
-        // Finished partitions free their keys
-        for stream_idx in [0, 1] {
-            let polled = cursors.poll_next(&mut cx, stream_idx);
-            assert!(matches!(polled, Poll::Ready(None)));
-        }
-        assert_eq!(pool.reserved(), 0, "{key}");
         Ok(())
     }
 }

@@ -47,7 +47,7 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, Statistics,
 };
 
-use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::array::{AsArray, RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::config::SpillCompression;
@@ -1055,6 +1055,7 @@ impl ExternalSorter {
         let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
         // Set when `merge_run_batch_size` split this run
         let split = batch_size < self.batch_size;
+        let view_key = self.view_key_to_compact(&batch)?;
 
         Ok(async move {
             // Held until `batch` is sorted, when this block ends. A spawned sort
@@ -1075,6 +1076,13 @@ impl ExternalSorter {
                     .iter()
                     .map(gc_view_arrays)
                     .collect::<Result<_>>()?;
+            }
+            if let Some(index) = view_key {
+                for sorted in &mut sorted_batches {
+                    let mut columns = sorted.columns().to_vec();
+                    columns[index] = Arc::new(columns[index].as_string_view().gc());
+                    *sorted = RecordBatch::try_new(sorted.schema(), columns)?;
+                }
             }
 
             // Chunked output can retain shared buffers in every batch and
@@ -1117,6 +1125,23 @@ impl ExternalSorter {
                 futures::stream::iter(batches),
             )) as SendableRecordBatchStream)
         })
+    }
+
+    /// Returns the column of the sort key if it is a single `Utf8View` column
+    /// with data buffers, whose views in `run` share no bytes. A merge compares
+    /// such a key where its views point, which `take` leaves out of row order,
+    /// so sorting puts its values in row order. Views that share bytes would
+    /// each get a copy.
+    fn view_key_to_compact(&self, run: &RecordBatch) -> Result<Option<usize>> {
+        let index = match self.expr.first().expr.downcast_ref::<Column>() {
+            Some(column) if self.expr.len() == 1 => column.index(),
+            _ => return Ok(None),
+        };
+        let has_data = run
+            .column(index)
+            .as_string_view_opt()
+            .is_some_and(|key| !key.data_buffers().is_empty());
+        Ok((has_data && !views_share_bytes(&run.project(&[index])?)).then_some(index))
     }
 
     /// Batch size of the sorted run `run` when it feeds a merge. A merge in the
