@@ -677,6 +677,58 @@ async fn test_in_mem_sort_coalesce_runs_oom_falls_back() -> Result<()> {
     run_shared_buffer_concat_oom_fallback_case(|buffered| buffered / 2).await
 }
 
+/// Optional concatenation must reuse the buffered sorted-copy budget rather
+/// than double-reserving it; otherwise a two-key sort that fits in 32 KiB
+/// falsely falls back to row-format merge and fails with `ResourcesExhausted`.
+#[tokio::test]
+async fn test_in_mem_sort_concat_reuses_copy_budget_on_two_keys() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    let batch = |offset: i32| -> Result<RecordBatch> {
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values((offset..offset + 1024).rev())),
+                Arc::new(Int32Array::from_iter_values(offset..offset + 1024)),
+            ],
+        )?)
+    };
+    let batches = [batch(0)?, batch(1024)?];
+    let ordering: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+    ]
+    .into();
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    let pool = AdjustablePool::new(32 * 1024);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering,
+        1024,
+        0,
+        64 * 1024,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in batches {
+        sorter.insert_batch(batch).await?;
+    }
+
+    let output: Vec<RecordBatch> = sorter.sort().await?.try_collect().await?;
+    assert_eq!(pool.state.lock().unwrap().denied, 0);
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    drop(sorter);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
 /// Dropping a coalesced group must release its non-shared reservation
 /// immediately so subsequent groups still fit in a tight pool, while keeping
 /// shared parent buffers reserved until the last referencing group drops.
@@ -798,6 +850,61 @@ async fn test_coalesce_runs_releases_dropped_group_reservation_across_groups()
     drop(runs);
     drop(shared_sorter);
     assert_released(&shared_pool, &shared_runtime).await;
+
+    // Case 3: a smaller-capacity buffer sharing the start address of a dropped
+    // larger-capacity batch must not leave the tracker's historical max
+    // capacity reserved past what `sort_run_sizes` splits.
+    let data = bytes::Bytes::from(vec![0u8; 16 * 1024]);
+    let large = arrow::buffer::Buffer::from(data.clone());
+    let small = arrow::buffer::Buffer::from(data.slice(..4 * 1024));
+    assert_eq!(large.data_ptr(), small.data_ptr());
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::new(
+            arrow::buffer::ScalarBuffer::new(large, 0, 4096),
+            None,
+        ))],
+    )?;
+    let b2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![0i32; 1024]))],
+    )?;
+    let b3 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::new(
+            arrow::buffer::ScalarBuffer::new(small, 0, 1024),
+            None,
+        ))],
+    )?;
+    let mixed_ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();
+    let mixed_pool = AdjustablePool::new(68 * 1024);
+    let mixed_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&mixed_pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut mixed_sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        mixed_ordering,
+        256,
+        0,
+        40 * 1024,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&mixed_runtime),
+    )?;
+    for batch in [b1, b2, b3] {
+        mixed_sorter.insert_batch(batch).await?;
+    }
+    let buffered = std::mem::take(&mut mixed_sorter.in_mem_batches);
+    let runs = mixed_sorter.coalesce_in_mem_batches_into_runs(buffered)?;
+    assert_eq!(runs.len(), 2);
+    let (sizes, shared_input_size) = mixed_sorter.sort_run_sizes(&runs)?;
+    let split_total: usize = shared_input_size.unwrap_or(0) + sizes.iter().sum::<usize>();
+    assert_eq!(mixed_sorter.used(), split_total);
+    drop(runs);
+    drop(mixed_sorter);
+    assert_released(&mixed_pool, &mixed_runtime).await;
     Ok(())
 }
 
@@ -865,8 +972,8 @@ fn test_try_concat_batches_handles_wrapped_oom_and_propagates_non_oom() -> Resul
     ];
     let schema = batches[0].schema();
 
-    for (fail_on_call, wrapped_oom) in [(1, true), (2, true), (1, false), (2, false)] {
-        let pool = FailingTryGrowPool::new(fail_on_call, wrapped_oom);
+    for wrapped_oom in [true, false] {
+        let pool = FailingTryGrowPool::new(1, wrapped_oom);
         let mut reservation = MemoryConsumer::new("test")
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         reservation.grow(100);
@@ -876,7 +983,7 @@ fn test_try_concat_batches_handles_wrapped_oom_and_propagates_non_oom() -> Resul
             &batches,
             &mut reservation,
             |merged| {
-                // Force a second `try_grow` inside `try_resize` when testing call #2.
+                // Force `try_grow` inside `try_resize`.
                 Ok(get_reserved_bytes_for_record_batch(merged)? + 10_000)
             },
         );
@@ -2350,7 +2457,6 @@ async fn check_spill_while_another_consumer_takes_freed_memory(
     buffered_batches: usize,
     sort_in_place_threshold_bytes: usize,
     workspace: usize,
-    expected_denied: usize,
 ) -> Result<()> {
     let fixture = fixture()?;
     let pool = AdjustablePool::new(fixture.capacity);
@@ -2376,9 +2482,8 @@ async fn check_spill_while_another_consumer_takes_freed_memory(
         let state = pool.state.lock().unwrap();
         (state.denied, state.last_release)
     };
-    // Only the growth that made the sorter spill (plus the optional concat
-    // copy probe in `case::concat`, which falls back to merge) asked the pool
-    assert_eq!(denied, expected_denied);
+    // Only the growth that made the sorter spill asked the pool
+    assert_eq!(denied, 1);
     assert!(
         last_release < buffered / 10,
         "{last_release} of {buffered} bytes released when the spill ended"
@@ -2404,24 +2509,20 @@ async fn check_spill_while_another_consumer_takes_freed_memory(
 }
 
 #[rstest::rstest]
-#[case::merge(BUFFERED_BATCHES, 0, MERGE_BYTES, 1)]
-#[case::one_batch(1, 0, MERGE_BYTES, 1)]
-// Optional concatenation probes the pool before copying (1 additional denial
-// under a full pool) and falls back to multi-batch merge while keeping the
-// merge workspace reserved.
-#[case::concat(BUFFERED_BATCHES, usize::MAX, MERGE_BYTES, 2)]
+#[case::merge(BUFFERED_BATCHES, 0, MERGE_BYTES)]
+#[case::one_batch(1, 0, MERGE_BYTES)]
+// Concatenating keeps the idle merge workspace reserved (#25804).
+#[case::concat(BUFFERED_BATCHES, usize::MAX, MERGE_BYTES)]
 #[tokio::test]
 async fn test_spill_while_another_consumer_takes_freed_memory(
     #[case] buffered_batches: usize,
     #[case] sort_in_place_threshold_bytes: usize,
     #[case] workspace: usize,
-    #[case] expected_denied: usize,
 ) -> Result<()> {
     check_spill_while_another_consumer_takes_freed_memory(
         buffered_batches,
         sort_in_place_threshold_bytes,
         workspace,
-        expected_denied,
     )
     .await
 }
@@ -2433,7 +2534,6 @@ async fn test_spill_while_another_consumer_takes_freed_memory_multithreaded() ->
         BUFFERED_BATCHES,
         0,
         MERGE_BYTES,
-        1,
     )
     .await
 }

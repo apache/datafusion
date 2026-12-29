@@ -743,9 +743,10 @@ impl ExternalSorter {
         let mut allow_coalesce = coalesce_runs && self.expr.len() == 1;
 
         // If less than sort_in_place_threshold_bytes, concatenate and sort in place.
-        // Reserve the copy budget up front; if memory is too tight, skip
-        // concatenation and fall back to multi-batch merge without disturbing
-        // any retained spill workspace in `merge_pool`.
+        // Reuse the already-reserved sorted-copy budget and grow via `try_resize`
+        // only if the post-drop target exceeds `self.reservation`; if memory is
+        // too tight, fall back to multi-batch merge without disturbing any
+        // retained spill workspace in `merge_pool`.
         if self.reservation.size() < self.sort_in_place_threshold_bytes {
             if let Some((batch, target)) = try_concat_batches_with_reservation(
                 &self.schema,
@@ -931,8 +932,9 @@ impl ExternalSorter {
         let mut counter = self.new_buffered_batches_counter();
 
         // Flush a group into a run, skipping the copy for a single-batch group.
-        // Reserve the temporary copy budget before concatenating so a tight pool
-        // falls back to the already-reserved input batches instead of OOMing.
+        // Reuse the already-reserved sorted-copy budget and grow via `try_resize`
+        // only if the post-drop target exceeds the current reservation; if a
+        // tight pool refuses, fall back to the already-reserved input batches.
         let flush = |group: &mut Vec<RecordBatch>,
                      runs: &mut Vec<RecordBatch>,
                      reservation: &mut MemoryReservation,
@@ -1043,6 +1045,17 @@ impl ExternalSorter {
                 self.reservation.size(),
                 tracker.memory_usage() + total_sliced
             );
+            // Dropping a larger-capacity batch that shared a start address with
+            // a surviving smaller-capacity batch leaves `tracker` at the old
+            // maximum capacity. Realign downward to `sort_run_sizes` so the
+            // caller's per-run splits stay exact.
+            let (sizes, shared_input_size) = self.sort_run_sizes(&runs)?;
+            let split_total =
+                shared_input_size.unwrap_or(0) + sizes.iter().sum::<usize>();
+            debug_assert!(split_total <= self.reservation.size());
+            if split_total < self.reservation.size() {
+                self.reservation.resize(split_total);
+            }
         }
 
         Ok(runs)
@@ -1371,63 +1384,37 @@ fn is_resources_exhausted(err: &DataFusionError) -> bool {
 /// Attempts to concatenate `batches` into a single `RecordBatch` without
 /// exceeding the memory pool.
 ///
-/// Pre-reserves the estimated copy size (the sum of each batch's sliced size)
-/// on `reservation` before calling `concat_batches`. After concatenation,
-/// invokes `target_size(&merged)` to compute the reservation required once
-/// `batches` are dropped, growing `reservation` via `try_resize` if needed.
+/// The caller's `reservation` already covers the live input buffers plus the
+/// idle sorted-copy budget (`sum(get_sliced_size())`), which `concat_batches`
+/// reuses without double-reserving. After concatenation, invokes
+/// `target_size(&merged)` to compute the reservation required once `batches`
+/// are dropped, growing `reservation` via `try_resize` only if needed.
 ///
 /// On success, leaves `reservation` at `>= target` and returns
 /// `Ok(Some((merged, target)))` so the caller can release any tracking state
 /// and drop `batches` before shrinking `reservation` to `target`.
 ///
-/// If either reservation step fails with `ResourcesExhausted` (matched via
-/// [`DataFusionError::find_root`]), restores `reservation` to its prior size
-/// and returns `Ok(None)`. Non-OOM errors are propagated.
+/// If growing to `target` fails with `ResourcesExhausted` (matched via
+/// [`DataFusionError::find_root`]), drops `merged` and returns `Ok(None)`.
+/// Non-OOM errors are propagated.
 fn try_concat_batches_with_reservation(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     reservation: &mut MemoryReservation,
     target_size: impl FnOnce(&RecordBatch) -> Result<usize>,
 ) -> Result<Option<(RecordBatch, usize)>> {
-    let saved = reservation.size();
-    let copy_est: usize = batches
-        .iter()
-        .map(RecordBatch::get_sliced_size)
-        .sum::<Result<usize>>()?;
-    match reservation.try_grow(copy_est) {
-        Ok(()) => {}
-        Err(err) if is_resources_exhausted(&err) => return Ok(None),
-        Err(err) => return Err(err),
-    }
-
-    let merged = match concat_batches(schema, batches.iter()) {
-        Ok(merged) => merged,
-        Err(err) => {
-            reservation.resize(saved);
-            return Err(err.into());
-        }
-    };
-
-    let target = match target_size(&merged) {
-        Ok(target) => target,
-        Err(err) => {
-            drop(merged);
-            reservation.resize(saved);
-            return Err(err);
-        }
-    };
+    let merged = concat_batches(schema, batches.iter())?;
+    let target = target_size(&merged)?;
 
     if target > reservation.size() {
         match reservation.try_resize(target) {
             Ok(()) => {}
             Err(err) if is_resources_exhausted(&err) => {
                 drop(merged);
-                reservation.resize(saved);
                 return Ok(None);
             }
             Err(err) => {
                 drop(merged);
-                reservation.resize(saved);
                 return Err(err);
             }
         }
