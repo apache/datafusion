@@ -1056,12 +1056,6 @@ SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT a, b + 1 AS c FROM t2 WH
 # 3 2
 # NULL 1
 # NULL 2
-# The first optimizer pass keeps the lateral join correlated. A later pass
-# prunes the derived table's `c`, and then decorrelates the lateral join into a
-# plan whose join filter reads columns its inputs don't have. That rewrite also
-# adds the join column `s.c` to the plan's output, which the optimizer's schema
-# check rejects. With https://github.com/apache/datafusion/pull/28826 the
-# lateral rule leaves the join correlated in that pass too.
 query error Check optimizer-specific invariants after optimizer rule: decorrelate_lateral_join
 SELECT t1.a, s.x FROM t1 CROSS JOIN LATERAL (SELECT x.a AS x FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) s;
 
