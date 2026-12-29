@@ -907,8 +907,8 @@ impl PhysicalExpr for BinaryExpr {
                     (SortProperties::Singleton, SortProperties::Singleton) => {
                         SortProperties::Singleton
                     }
-                    (SortProperties::Singleton, order)
-                    | (order, SortProperties::Singleton) => {
+                    (SortProperties::Singleton, order @ SortProperties::Ordered(_))
+                    | (order @ SortProperties::Ordered(_), SortProperties::Singleton) => {
                         let factor = if l_order == SortProperties::Singleton {
                             l_range
                         } else {
@@ -2006,6 +2006,16 @@ mod tests {
         ];
         for (children, expected) in cases {
             assert_eq!(a_mul_b.get_properties(&children)?.sort_properties, expected);
+        }
+
+        let unordered = bounded(1, 3, SortProperties::Unordered);
+        for children in [
+            [singleton(-2), unordered.clone()],
+            [unordered, singleton(-2)],
+        ] {
+            let product = a_mul_b.get_properties(&children)?;
+            assert_eq!(product.sort_properties, SortProperties::Unordered);
+            assert_eq!(product.range, Interval::make(Some(-6), Some(-2))?);
         }
 
         // Checked arithmetic errors instead of wrapping, so ordering is preserved.

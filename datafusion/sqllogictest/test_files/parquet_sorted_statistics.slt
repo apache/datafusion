@@ -627,6 +627,37 @@ SELECT a * -2 AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
 -6
 NULL
 
+# The product's bounds prove that adding 10 cannot wrap.
+query TT
+EXPLAIN SELECT (-2 * a) + 10 AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[-2 * a@0 + 10 as x], file_type=parquet
+
+query I
+SELECT (-2 * a) + 10 AS x FROM arithmetic_bounds ORDER BY x DESC NULLS LAST;
+----
+8
+6
+4
+NULL
+
+# Squaring a - 2 across zero produces 1, 0, 1, so the sort is required.
+query TT
+EXPLAIN SELECT (a - 2) * (a - 2) AS x FROM arithmetic_bounds ORDER BY x;
+----
+physical_plan
+01)SortExec: expr=[x@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--ProjectionExec: expr=[__common_expr_1@0 * __common_expr_1@0 as x]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/arithmetic_bounds.parquet]]}, projection=[a@0 - 2 as __common_expr_1], file_type=parquet
+
+query I
+SELECT (a - 2) * (a - 2) AS x FROM arithmetic_bounds ORDER BY x;
+----
+0
+1
+1
+NULL
+
 # 2^63 - 1 cannot overflow for u in [0, 2], so the sort is eliminated.
 query TT
 EXPLAIN SELECT u * 9223372036854775807::BIGINT UNSIGNED AS x FROM arithmetic_bounds ORDER BY x;
