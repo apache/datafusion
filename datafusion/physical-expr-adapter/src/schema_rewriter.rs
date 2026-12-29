@@ -329,31 +329,26 @@ impl PhysicalExprAdapter for DefaultPhysicalExprAdapter {
 
 /// A Struct cast compatibility check that runs only if the expression it
 /// belongs to survives the rewrite.
-#[derive(Clone)]
 struct DeferredValidation<'a> {
     physical_field: &'a Field,
     logical_field: &'a Field,
-    narrowed_types: Option<Box<(DataType, DataType)>>,
+    narrowed_fields: Option<(FieldRef, FieldRef)>,
 }
 
 impl DeferredValidation<'_> {
     fn validate(&self) -> Result<()> {
-        let (source_type, target_type) = match self.narrowed_types.as_deref() {
-            Some((source, target)) => (source, target),
-            None => (
+        let result = match &self.narrowed_fields {
+            Some((source, target)) => validate_struct_compatibility(
+                std::slice::from_ref(source),
+                std::slice::from_ref(target),
+            ),
+            None => validate_data_type_compatibility(
+                self.physical_field.name(),
                 self.physical_field.data_type(),
                 self.logical_field.data_type(),
             ),
         };
-        with_cast_context(
-            self.physical_field,
-            self.logical_field,
-            validate_data_type_compatibility(
-                self.physical_field.name(),
-                source_type,
-                target_type,
-            ),
-        )
+        with_cast_context(self.physical_field, self.logical_field, result)
     }
 }
 
@@ -602,9 +597,8 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
     ///
     /// Only struct casts introduced by this adapter are narrowed. Explicit
     /// casts must still evaluate sibling conversions, which may fail.
-    /// `get_field` on a Map column performs a
-    /// runtime key lookup rather than a schema-level field access, so the map
-    /// value must keep its cast.
+    /// At the first Map, narrow only the Struct prefix. The remaining keys
+    /// perform runtime lookups on the converted Map.
     fn try_narrow_struct_cast(
         &mut self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -628,16 +622,30 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
             return Ok(None);
         };
 
-        // Every key has to be a string literal, otherwise the leaf field
-        // cannot be resolved statically.
+        let DataType::Struct(logical_struct_fields) = cast.target_field().data_type()
+        else {
+            return Ok(None);
+        };
+        let mut logical_struct_field = cast.target_field();
+        let mut parent_nullable = false;
         let mut field_path = Vec::with_capacity(field_name_exprs.len());
         for field_name_expr in field_name_exprs {
+            let fields = match logical_struct_field.data_type() {
+                DataType::Struct(fields) => fields,
+                DataType::Map(..) => break,
+                _ => return Ok(None),
+            };
             let Some(field_name) = field_name_expr
                 .downcast_ref::<Literal>()
                 .and_then(|lit| lit.value().try_as_str().flatten())
             else {
                 return Ok(None);
             };
+            let Some((_, field)) = fields.find(field_name) else {
+                return Ok(None);
+            };
+            parent_nullable |= logical_struct_field.is_nullable();
+            logical_struct_field = field;
             field_path.push(field_name);
         }
         // A `get_field` with no keys is not a field access we can narrow.
@@ -645,14 +653,15 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
             return Ok(None);
         };
 
-        let DataType::Struct(logical_struct_fields) = cast.target_field().data_type()
-        else {
-            return Ok(None);
-        };
-        let FieldPathResolution::Found(logical_struct_field) =
-            resolve_field_path(logical_struct_fields, first_key, rest_keys)
-        else {
-            return Ok(None);
+        let (struct_keys, lookup_keys) = field_name_exprs.split_at(field_path.len());
+        let apply_keys = |base: Arc<dyn PhysicalExpr>, keys: &[Arc<dyn PhysicalExpr>]| {
+            if keys.is_empty() {
+                return Ok(base);
+            }
+            let mut args = Vec::with_capacity(1 + keys.len());
+            args.push(base);
+            args.extend_from_slice(keys);
+            Arc::clone(expr).with_new_children(args)
         };
 
         let inner = cast.expr();
@@ -679,10 +688,11 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
                     validate_path()?;
                     let null_value =
                         ScalarValue::Null.cast_to(logical_struct_field.data_type())?;
-                    return Ok(Some(Arc::new(Literal::new_with_metadata(
+                    let missing = Arc::new(Literal::new_with_metadata(
                         null_value,
                         Some(FieldMetadata::from(logical_struct_field.as_ref())),
-                    ))));
+                    ));
+                    return Ok(Some(apply_keys(missing, lookup_keys)?));
                 }
                 FieldPathResolution::NotAStruct => return Ok(None),
             };
@@ -708,7 +718,7 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
         let source_type = physical_struct_field.data_type();
         let target_type = logical_struct_field.data_type();
         let is_struct = |data_type: &DataType| matches!(data_type, DataType::Struct(_));
-        let narrowed = if source_type != target_type
+        let (narrowed, remaining_keys) = if source_type != target_type
             && !matches!(
                 (source_type, target_type),
                 (DataType::Struct(_), DataType::Struct(_))
@@ -725,28 +735,30 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
             else {
                 return Ok(None);
             };
-            let mut args = get_field_expr.args().to_vec();
-            args[0] = Arc::new(
+            let retained: Arc<dyn PhysicalExpr> = Arc::new(
                 cast.with_new_expr_and_target_field(Arc::clone(inner), target_field),
             );
-            Arc::clone(expr).with_new_children(args)?
+            (retained, field_name_exprs)
         } else {
             // Rebuild `get_field` over the uncast struct so its return field is
             // recomputed from the physical field type.
-            let mut args = Vec::with_capacity(get_field_expr.args().len());
+            let mut args = Vec::with_capacity(1 + struct_keys.len());
             args.push(Arc::clone(inner));
-            args.extend(field_name_exprs.iter().map(Arc::clone));
-            let extracted = Arc::new(ScalarFunctionExpr::try_new(
-                Arc::new(get_field_expr.fun().clone()),
-                args,
-                self.physical_file_schema,
-                Arc::new(get_field_expr.config_options().clone()),
-            )?) as Arc<dyn PhysicalExpr>;
+            args.extend_from_slice(struct_keys);
+            let extracted: Arc<dyn PhysicalExpr> = Arc::new(
+                get_field_expr.try_with_new_args(args, self.physical_file_schema)?,
+            );
 
-            // get_field inherits nullability from every parent along the path.
-            // Its complete return field can differ even when the leaf fields match.
-            let logical_return_field = expr.return_field(self.logical_file_schema)?;
-            if physical_struct_field == logical_struct_field
+            // With lookup keys the original return field describes the value, not
+            // the Map. The Map inherits nullability from every Struct ancestor.
+            let logical_return_field = if lookup_keys.is_empty() {
+                expr.return_field(self.logical_file_schema)?
+            } else if parent_nullable && !logical_struct_field.is_nullable() {
+                Arc::new(logical_struct_field.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(logical_struct_field)
+            };
+            let converted = if physical_struct_field == logical_struct_field
                 && extracted.return_field(self.physical_file_schema)?
                     == logical_return_field
             {
@@ -755,21 +767,20 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
                 Arc::new(
                     cast.with_new_expr_and_target_field(extracted, logical_return_field),
                 )
-            }
+            };
+            (converted, lookup_keys)
         };
         validate_path()?;
-        let validation = match retain_field_path(cast.target_field(), &field_path) {
-            Some(target) => DeferredValidation {
-                narrowed_types: Some(Box::new((
-                    DataType::Struct(physical_struct_fields),
-                    target.data_type().clone(),
-                ))),
-                ..*parent
-            },
-            None => parent.clone(),
+        let validation = DeferredValidation {
+            narrowed_fields: Some((
+                Arc::clone(physical_struct_field),
+                Arc::clone(logical_struct_field),
+            )),
+            ..*parent
         };
+        // Tracking the outer get_field would skip validation of its runtime keys.
         self.defer_validation(&narrowed, validation);
-        Ok(Some(narrowed))
+        Ok(Some(apply_keys(narrowed, remaining_keys)?))
     }
 
     /// Attempt to rewrite struct field access expressions to return null if the field does not exist in the physical schema.
@@ -913,7 +924,7 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
             Some(DeferredValidation {
                 physical_field,
                 logical_field,
-                narrowed_types: None,
+                narrowed_fields: None,
             })
         } else {
             with_cast_context(
@@ -2998,6 +3009,62 @@ mod tests {
             get_field.args()[0].downcast_ref::<CastExpr>().is_some(),
             "map columns must keep the whole-column cast, got: {rewritten}"
         );
+    }
+
+    #[test]
+    fn test_struct_map_lookup_with_integer_key() -> Result<()> {
+        use arrow::array::{Int32Builder, MapBuilder};
+        use datafusion_expr::{col, lit};
+        use datafusion_functions::core::get_field;
+        use datafusion_physical_expr::planner::logical2physical;
+
+        let mut builder = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        builder.keys().append_value(7);
+        builder.values().append_value(42);
+        builder.append(true)?;
+        let map = Arc::new(builder.finish());
+        let fields = vec![
+            Field::new("m", map.data_type().clone(), true),
+            Field::new("other", DataType::Utf8, true),
+        ];
+        let column = StructArray::new(
+            fields.clone().into(),
+            vec![map, Arc::new(StringArray::from(vec!["bad"]))],
+            None,
+        );
+        let (logical, physical) = struct_schemas(
+            fields,
+            vec![
+                Field::new_map(
+                    "m",
+                    "entries",
+                    Field::new("key", DataType::Int32, false),
+                    Field::new("value", DataType::Int64, true),
+                    false,
+                    true,
+                ),
+                Field::new_struct(
+                    "other",
+                    vec![Field::new("x", DataType::Int32, true)],
+                    true,
+                ),
+            ],
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&physical), vec![Arc::new(column)])?;
+        let adapter = DefaultPhysicalExprAdapter::new(Arc::clone(&logical), physical);
+        let m = get_field().call(vec![col("s"), lit("m")]);
+        for expr in [
+            get_field().call(vec![col("s"), lit("m"), lit(7_i32)]),
+            get_field().call(vec![m, lit(7_i32)]),
+        ] {
+            let rewritten = adapter.rewrite(logical2physical(&expr, &logical))?;
+            let values = rewritten.evaluate(&batch)?.into_array(1)?;
+            assert_eq!(
+                ScalarValue::try_from_array(&values, 0)?,
+                ScalarValue::Int64(Some(42))
+            );
+        }
+        Ok(())
     }
 
     // ============================================================================

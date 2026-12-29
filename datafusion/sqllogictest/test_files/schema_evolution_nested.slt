@@ -150,6 +150,38 @@ SELECT s['y'] FROM incompatible_sibling;
 statement error Cannot cast struct field 'y'
 SELECT s FROM incompatible_sibling;
 
+# A Map key is a runtime lookup, not a field of the enclosing Struct.
+statement ok
+COPY (
+  SELECT named_struct('m', map(['k'], [arrow_cast(42, 'Int32')]), 'other', 'bad') AS s
+) TO 'test_files/scratch/schema_evolution_nested/struct_map/data.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE struct_map (
+  s STRUCT<m MAP(VARCHAR, BIGINT), other STRUCT<x INT>>
+)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/schema_evolution_nested/struct_map/';
+
+query II
+SELECT get_field(s, 'm', arrow_cast('k', 'Utf8View')),
+       get_field(s, 'm', arrow_cast('absent', 'Utf8View'))
+FROM struct_map;
+----
+42 NULL
+
+query I
+SELECT get_field(get_field(s, 'm'), arrow_cast('k', 'Utf8View')) FROM struct_map;
+----
+42
+
+statement error Cannot cast struct field 'other'
+SELECT s['other'] FROM struct_map;
+
+statement error Cannot cast struct field 'other'
+SELECT s FROM struct_map;
+
 ##########
 # An all-null Struct must stay null when a child evolves to a decimal whose
 # conversion is rejected while it is being set up, before any value is read.

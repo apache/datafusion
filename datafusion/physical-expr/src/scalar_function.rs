@@ -107,6 +107,28 @@ impl ScalarFunctionExpr {
         })
     }
 
+    /// Rebuilds the function with new arguments, recomputing the return field
+    /// against `schema` while sharing the function and configuration.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_with_new_args(
+        &self,
+        args: Vec<Arc<dyn PhysicalExpr>>,
+        schema: &Schema,
+    ) -> Result<Self> {
+        Self::try_new(
+            Arc::clone(&self.fun),
+            args,
+            schema,
+            Arc::clone(&self.config_options),
+        )
+    }
+
     /// Get the scalar function implementation
     pub fn fun(&self) -> &ScalarUDF {
         &self.fun
