@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::aggregate_statistics::AggregateStatistics;
 use crate::combine_partial_final_agg::CombinePartialFinalAggregate;
 use crate::eliminate_constant_join::EliminateConstantJoin;
+use crate::eliminate_empty_union_child::EliminateEmptyUnionChild;
 use crate::ensure_coop::EnsureCooperative;
 use crate::ensure_requirements::EnsureRequirements;
 use crate::filter_pushdown::FilterPushdown;
@@ -184,6 +185,7 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// | rule (name in EXPLAIN plan)    | struct name                      | summary                                                                                       |
 /// | ------------------------------ | -------------------------------- | --------------------------------------------------------------------------------------------- |
 /// | `OutputRequirements`           | [`OutputRequirements`]           | Adds helper nodes so output requirements survive later rewrites (add mode).                   |
+/// | `EliminateEmptyUnionChild`     | [`EliminateEmptyUnionChild`]     | Removes the inputs of a union that provably produce no rows.                                  |
 /// | `aggregate_statistics`         | [`AggregateStatistics`]          | Answers some aggregates from exact statistics without scanning data.                          |
 /// | `EliminateConstantJoin`        | [`EliminateConstantJoin`]        | Replaces inner joins against a single row of literals with a filter.                          |
 /// | `join_selection`               | [`JoinSelection`]                | Chooses the join implementation, build side, and partition mode.                              |
@@ -228,6 +230,10 @@ impl PhysicalOptimizer {
             // If there is a output requirement of the query, make sure that
             // this information is not lost across different rules during optimization.
             Arc::new(OutputRequirements::new_add_mode()),
+            // Runs early, so that the rules below see the properties of the inputs
+            // that remain: a union reports unknown partitioning, and only the
+            // ordering that all of its inputs share.
+            Arc::new(EliminateEmptyUnionChild::new()),
             Arc::new(AggregateStatistics::new()),
             // Runs after AggregateStatistics, which can fold a scalar subquery into a
             // row of literals, and before EnsureRequirements, so that the filter

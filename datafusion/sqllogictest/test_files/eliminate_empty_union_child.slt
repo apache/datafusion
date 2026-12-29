@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# A partition filter that matches no file makes a listing table scan an
+# `EmptyExec`. The logical optimizer cannot see this, because the files are
+# listed when the physical plan is created.
+
+statement ok
+COPY (SELECT 1 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t1/p=1/data.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT 2 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t1/p=2/data.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT 10 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t2/p=1/data.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT 30 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE t1
+STORED AS PARQUET
+PARTITIONED BY (p)
+LOCATION 'test_files/scratch/eliminate_empty_union_child/t1/';
+
+statement ok
+CREATE EXTERNAL TABLE t2
+STORED AS PARQUET
+PARTITIONED BY (p)
+LOCATION 'test_files/scratch/eliminate_empty_union_child/t2/';
+
+# One input is left: the union is replaced by it.
+query TT
+EXPLAIN SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 3;
+----
+logical_plan
+01)Union
+02)--TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)]
+03)--TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet
+
+query I
+SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 3;
+----
+30
+
+# No input is left.
+query TT
+EXPLAIN SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 4;
+----
+logical_plan
+01)Union
+02)--TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)]
+03)--TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(4)]
+physical_plan EmptyExec
+
+query I
+SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 4;
+----
+
+# Two inputs are left.
+query TT
+EXPLAIN SELECT a FROM t1 WHERE p = 1 UNION ALL SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 3;
+----
+logical_plan
+01)Union
+02)--TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(1)]
+03)--TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)]
+04)--TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)]
+physical_plan
+01)UnionExec
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t1/p=1/data.parquet]]}, projection=[a], file_type=parquet
+03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet
+
+query I rowsort
+SELECT a FROM t1 WHERE p = 1 UNION ALL SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 3;
+----
+1
+30
+
+# A filter and a grouped aggregate return no rows for an empty input.
+query TT
+EXPLAIN SELECT a, count(*) FROM t1 WHERE p = 3 AND a > 0 GROUP BY a UNION ALL SELECT a, 1 FROM t2 WHERE p = 3;
+----
+logical_plan
+01)Union
+02)--Projection: t1.a, count(Int64(1)) AS count(*)
+03)----Aggregate: groupBy=[[t1.a]], aggr=[[count(Int64(1))]]
+04)------Filter: t1.a > Int64(0)
+05)--------TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)], partial_filters=[t1.a > Int64(0)]
+06)--Projection: t2.a, Int64(1) AS count(*)
+07)----TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a, 1 as count(*)], file_type=parquet
+
+query II
+SELECT a, count(*) FROM t1 WHERE p = 3 AND a > 0 GROUP BY a UNION ALL SELECT a, 1 FROM t2 WHERE p = 3;
+----
+30 1
+
+# An aggregate without GROUP BY returns one row for an empty input, so both
+# inputs stay. The count of the empty input is then answered from statistics.
+query TT
+EXPLAIN SELECT count(*) FROM t1 WHERE p = 3 AND a > 0 UNION ALL SELECT count(*) FROM t2 WHERE p = 3 AND a > 0;
+----
+logical_plan
+01)Union
+02)--Projection: count(Int64(1)) AS count(*)
+03)----Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+04)------Projection:
+05)--------Filter: t1.a > Int64(0)
+06)----------TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)], partial_filters=[t1.a > Int64(0)]
+07)--Projection: count(Int64(1)) AS count(*)
+08)----Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+09)------Projection:
+10)--------Filter: t2.a > Int64(0)
+11)----------TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)], partial_filters=[t2.a > Int64(0)]
+physical_plan
+01)UnionExec
+02)--ProjectionExec: expr=[0 as count(*)]
+03)----PlaceholderRowExec
+04)--ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+05)----AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+06)------CoalescePartitionsExec
+07)--------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+08)----------FilterExec: a@0 > 0, projection=[]
+09)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet, predicate=a@0 > 0, pruning_predicate=a_null_count@1 != row_count@2 AND a_max@0 > 0, required_guarantees=[]
+
+query I rowsort
+SELECT count(*) FROM t1 WHERE p = 3 AND a > 0 UNION ALL SELECT count(*) FROM t2 WHERE p = 3 AND a > 0;
+----
+0
+1
+
+# So does a grouping set without expressions.
+query II rowsort
+SELECT a, count(*) FROM t1 WHERE p = 3 GROUP BY ROLLUP (a) UNION ALL SELECT a, count(*) FROM t2 WHERE p = 3 GROUP BY ROLLUP (a);
+----
+30 1
+NULL 0
+NULL 1
+
+# The remaining input keeps its ordering, which the union did not report: no sort is needed.
+statement ok
+CREATE EXTERNAL TABLE sorted
+STORED AS PARQUET
+PARTITIONED BY (p)
+WITH ORDER (a ASC)
+LOCATION 'test_files/scratch/eliminate_empty_union_child/t2/';
+
+query TT
+EXPLAIN SELECT a FROM (SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM sorted WHERE p = 3) ORDER BY a;
+----
+logical_plan
+01)Sort: a ASC NULLS LAST
+02)--Union
+03)----TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)]
+04)----TableScan: sorted projection=[a], full_filters=[CAST(sorted.p AS Int64) = Int64(3)]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+statement ok
+DROP TABLE sorted;
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+DROP TABLE t2;
