@@ -197,3 +197,16 @@ impl ScalarUDFImpl for ToUnixtimeFunc {
         self.doc()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evaluate_bounds_float64_is_unbounded() -> Result<()> {
+        let input = Interval::make(Some(-1.5_f64), Some(2.5))?;
+        let bounds = ToUnixtimeFunc::new().evaluate_bounds(&[&input])?;
+        assert_eq!(bounds, Interval::make_unbounded(&DataType::Int64)?);
+        Ok(())
+    }
+}

@@ -1042,6 +1042,40 @@ mod tests {
     }
 
     #[test]
+    fn test_evaluate_bounds_timestamp_units() -> Result<()> {
+        let input = Interval::make(Some(-123_i64), Some(456))?;
+        for timezone in [None, Some("America/New_York")] {
+            let mut config = ConfigOptions::default();
+            config.execution.time_zone = timezone.map(str::parse).transpose()?;
+            let expected_tz = timezone.map(Arc::<str>::from);
+            let cases: [(&dyn ScalarUDFImpl, TimeUnit); 4] = [
+                (&ToTimestampSecondsFunc::new_with_config(&config), Second),
+                (
+                    &ToTimestampMillisFunc::new_with_config(&config),
+                    Millisecond,
+                ),
+                (
+                    &ToTimestampMicrosFunc::new_with_config(&config),
+                    Microsecond,
+                ),
+                (&ToTimestampNanosFunc::new_with_config(&config), Nanosecond),
+            ];
+            for (udf, unit) in cases {
+                let bounds = udf.evaluate_bounds(&[&input])?;
+                assert_eq!(
+                    bounds.lower().try_as_timestamp(),
+                    Some((-123, unit, expected_tz.as_ref()))
+                );
+                assert_eq!(
+                    bounds.upper().try_as_timestamp(),
+                    Some((456, unit, expected_tz.as_ref()))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn to_timestamp_arrays_and_nulls() -> Result<()> {
         // ensure that arrow array implementation is wired up and handles nulls correctly
 
