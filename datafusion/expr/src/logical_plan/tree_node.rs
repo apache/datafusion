@@ -967,7 +967,7 @@ impl LogicalPlan {
         transform_up_with_subqueries_impl(self, &mut f)
     }
 
-    /// Similarly to [`Self::transform_down`], rewrites this node and its inputs using `f`,
+    /// Similarly to [`Self::transform_down_up`], rewrites this node and its inputs using `f`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
     ///

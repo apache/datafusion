@@ -5169,14 +5169,10 @@ impl Subquery {
         }
     }
 
-    /// Returns `true` if this subquery references columns from an outer query
-    /// scope.
+    /// Returns `true` if [`Self::outer_ref_columns`] is non-empty.
     ///
-    /// # See Also
-    /// * [`Subquery::outer_ref_columns`] for what columns are considered
-    ///   outer references.
-    /// * [`Subquery`] for details about how DataFusion represents
-    ///   subqueries in logical plans.
+    /// See [`LogicalPlan::all_out_ref_exprs`] for limitations of using
+    /// outer references to determine correlation.
     pub fn is_correlated(&self) -> bool {
         !self.outer_ref_columns.is_empty()
     }
