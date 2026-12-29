@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+SET datafusion.sql_parser.dialect = 'spark';
+
+query TTTTTT
+SELECT arrow_typeof(1), arrow_typeof(-2147483648), arrow_typeof(2147483648), arrow_typeof(-2147483649), arrow_typeof(1.5), arrow_typeof(1e2);
+----
+Int32 Int32 Int64 Int64 Decimal128(2, 1) Float64
+
+query TTT
+SELECT arrow_typeof(1L), arrow_typeof(-1L), arrow_typeof(-(2147483648));
+----
+Int64 Int64 Int64
+
+query TTTT
+SELECT arrow_typeof(9223372036854775807), arrow_typeof(-9223372036854775808), arrow_typeof(9223372036854775808), arrow_typeof(-9223372036854775809);
+----
+Int64 Int64 Decimal128(19, 0) Decimal128(19, 0)
+
+query TTTT
+SELECT arrow_typeof(0.00), arrow_typeof(.5), arrow_typeof(1.5e2), arrow_typeof(-1e2);
+----
+Decimal128(2, 2) Decimal128(1, 1) Float64 Float64
+
+query TI
+SELECT k, count(*) AS n FROM VALUES ('a'), ('a'), ('b') AS t(k) GROUP BY 1 ORDER BY 1;
+----
+a 2
+b 1
+
+statement error Cannot find column with position 0 in SELECT clause
+SELECT k, count(*) FROM VALUES ('a') AS t(k) GROUP BY 0;
+
+statement error Cannot find column with position 3 in SELECT clause
+SELECT k, count(*) FROM VALUES ('a') AS t(k) GROUP BY 3;
+
+statement error BIGINT literal .* is out of range
+SELECT 9223372036854775808L;
+
+statement error BIGINT literal .* is out of range
+SELECT -9223372036854775809L;
+
+statement error DOUBLE literal .* is out of range
+SELECT 1e999;
+
+statement error Spark decimal literal exceeds the maximum precision of 38
+SELECT 999999999999999999999999999999999999999;
+
+query I
+SELECT value FROM generate_series(1, 3L, 1);
+----
+1
+2
+3
+
+# Common numeric coercion applies beyond VALUES, without narrowing doubles.
+query T
+SELECT arrow_typeof(x) FROM VALUES (COALESCE(CAST('NaN' AS DOUBLE), 1.5)), (1.0) AS t(x) LIMIT 1;
+----
+Float64
+
+query I
+SELECT count(*) FROM VALUES (COALESCE(CAST('NaN' AS DOUBLE), 1.5)), (COALESCE(CAST(1e20 AS DOUBLE), 1.5)), (1.0) AS t(x) WHERE x > 0.5;
+----
+3
+
+query T
+SELECT arrow_typeof(x) FROM VALUES (COALESCE(CAST('NaN' AS DOUBLE), 1.5)) AS t(x);
+----
+Float64
+
+# An explicit cast is not a planner-inserted coercion and remains authoritative.
+query T
+SELECT arrow_typeof(x) FROM VALUES (CAST(COALESCE(CAST(1 AS DOUBLE), 1.5) AS DECIMAL(5,2))) AS t(x);
+----
+Decimal128(5, 2)
+
+statement error
+SELECT x FROM VALUES (CAST(COALESCE(CAST('NaN' AS DOUBLE), 1.5) AS DECIMAL(5,2))) AS t(x);
+
+statement ok
+CREATE TABLE spark_literal_target(x DECIMAL(5,2));
+
+statement ok
+INSERT INTO spark_literal_target VALUES (COALESCE(CAST(1 AS DOUBLE), 1.5));
+
+query TR
+SELECT arrow_typeof(x), x FROM spark_literal_target;
+----
+Decimal128(5, 2) 1.00
+
+statement error
+INSERT INTO spark_literal_target VALUES (COALESCE(CAST('NaN' AS DOUBLE), 1.5));
+
+statement ok
+DROP TABLE spark_literal_target;
+
+query B
+SELECT CAST(1e-20 AS DOUBLE) > 0.0;
+----
+true
+
+query B
+SELECT arrow_cast(1e-20, 'Dictionary(Int32, Float64)') > 0.0;
+----
+true
+
+query I
+SELECT count(*) FROM VALUES (CAST(1e20 AS DOUBLE)), (CAST('NaN' AS DOUBLE)) AS t(x) WHERE x > 0.5;
+----
+2
+
+query TTT
+SELECT arrow_typeof(CASE WHEN true THEN CAST(1 AS DOUBLE) ELSE 1.5 END), arrow_typeof(COALESCE(CAST('NaN' AS DOUBLE), 1.5)), arrow_typeof(COALESCE(1.5, CAST(NULL AS FLOAT)));
+----
+Float64 Float64 Float64
+
+query BBB
+SELECT CAST(1e-20 AS DOUBLE) IN (0.0, CAST(1e-20 AS DOUBLE)), CAST(1e-20 AS DOUBLE) BETWEEN 0.0 AND 1.0, CASE CAST(1e-20 AS DOUBLE) WHEN 0.0 THEN false ELSE true END;
+----
+true true true
+
+query TT
+SELECT arrow_typeof(x), arrow_typeof(y) FROM VALUES (1.25, 1.25), (2.5e0, 2.5), (NULL, NULL) AS t(x,y) LIMIT 1;
+----
+Float64 Decimal128(3, 2)
+
+query T
+SELECT arrow_typeof(x) FROM (SELECT CAST(1 AS DOUBLE) AS x UNION ALL SELECT 1.5) t LIMIT 1;
+----
+Float64
+
+statement error Inconsistent data length across values list
+VALUES (1.0, 2), (1e0);
+
+statement ok
+SET datafusion.sql_parser.dialect = 'generic';
+
+query TTT
+SELECT arrow_typeof(1), arrow_typeof(1.5), arrow_typeof(1e2);
+----
+Int64 Float64 Float64
+
+# Generic coercion keeps its decimal preference and TPC-H q6 boundary behavior.
+query TB
+SELECT arrow_typeof(COALESCE(CAST(1 AS DOUBLE), CAST(1.5 AS DECIMAL(2,1)))), CAST(0.07 AS DECIMAL(15,2)) BETWEEN 0.06 - 0.01 AND 0.06 + 0.01;
+----
+Decimal128(30, 15) true

@@ -62,6 +62,20 @@ pub trait UDFCoercionExt {
     fn array_value_arguments(&self) -> Option<&[bool]> {
         None
     }
+
+    /// Apply a session numeric policy only where the UDF supports it.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn coerce_types_with_numeric_policy(
+        &self,
+        arg_types: &[DataType],
+        _policy: super::numeric::NumericCoercion,
+    ) -> Result<Vec<DataType>> {
+        self.coerce_types(arg_types)
+    }
 }
 
 impl UDFCoercionExt for ScalarUDF {
@@ -80,6 +94,43 @@ impl UDFCoercionExt for ScalarUDF {
     fn array_value_arguments(&self) -> Option<&[bool]> {
         self.inner().array_value_arguments()
     }
+
+    fn coerce_types_with_numeric_policy(
+        &self,
+        arg_types: &[DataType],
+        policy: super::numeric::NumericCoercion,
+    ) -> Result<Vec<DataType>> {
+        self.coerce_types_with_numeric_policy(arg_types, policy)
+    }
+}
+
+/// Signature coercion with an opt-in numeric policy for union-like scalar UDFs.
+///
+/// # Public Only for Internal Use:
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn fields_with_udf_and_numeric_policy<F: UDFCoercionExt>(
+    current_fields: &[FieldRef],
+    func: &F,
+    policy: super::numeric::NumericCoercion,
+) -> Result<Vec<FieldRef>> {
+    struct WithPolicy<'a, F>(&'a F, super::numeric::NumericCoercion);
+    impl<F: UDFCoercionExt> UDFCoercionExt for WithPolicy<'_, F> {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn signature(&self) -> &Signature {
+            self.0.signature()
+        }
+        fn array_value_arguments(&self) -> Option<&[bool]> {
+            self.0.array_value_arguments()
+        }
+        fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+            self.0.coerce_types_with_numeric_policy(types, self.1)
+        }
+    }
+    fields_with_udf(current_fields, &WithPolicy(func, policy))
 }
 
 impl UDFCoercionExt for AggregateUDF {

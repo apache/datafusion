@@ -15,7 +15,7 @@ use crate::utils::{NamePreserver, merge_into_schema};
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
-use datafusion_common::config::ConfigOptions;
+use datafusion_common::config::{ConfigOptions, Dialect};
 use datafusion_common::metadata::{
     FieldMetadata, has_extension_type_metadata, merge_metadata_for_union,
 };
@@ -37,12 +37,12 @@ use datafusion_expr::expr_schema::{
     cast_subquery, cast_subquery_columns, cast_to_with_type,
 };
 use datafusion_expr::logical_plan::Subquery;
-use datafusion_expr::type_coercion::binary::{
-    comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
-};
+use datafusion_expr::type_coercion::binary::{like_coercion, regex_coercion};
 use datafusion_expr::type_coercion::functions::{
-    UDFCoercionExt, fields_with_udf, value_fields_with_higher_order_udf_and_lambdas,
+    UDFCoercionExt, fields_with_udf_and_numeric_policy,
+    value_fields_with_higher_order_udf_and_lambdas,
 };
+use datafusion_expr::type_coercion::numeric::NumericCoercion;
 use datafusion_expr::type_coercion::other::{
     coerce_union_type, get_coerce_type_for_case_expression,
 };
@@ -143,6 +143,11 @@ fn coerce_plan_and_subqueries(
                 &EMPTY_SCHEMA,
                 plan,
                 config.execution.time_zone.as_ref().map(|tz| tz.as_str()),
+                if config.sql_parser.dialect == Dialect::Spark {
+                    NumericCoercion::Float
+                } else {
+                    NumericCoercion::Decimal
+                },
             )
         },
     )
@@ -156,6 +161,7 @@ fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
+    numeric_policy: NumericCoercion,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -189,8 +195,9 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
+    let mut expr_rewrite = TypeCoercionRewriter::new(&schema)
+        .with_session_time_zone(session_time_zone)
+        .with_numeric_policy(numeric_policy);
 
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
@@ -230,6 +237,7 @@ fn analyze_internal(
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
+    numeric_policy: NumericCoercion,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -239,6 +247,7 @@ impl<'a> TypeCoercionRewriter<'a> {
         Self {
             schema,
             session_time_zone: None,
+            numeric_policy: NumericCoercion::default(),
         }
     }
 
@@ -272,15 +281,48 @@ impl<'a> TypeCoercionRewriter<'a> {
         self.coerce_expr_transformed(expr).map(|t| t.data)
     }
 
+    /// Select the session's numeric common-type policy.
+    fn with_numeric_policy(mut self, policy: NumericCoercion) -> Self {
+        self.numeric_policy = policy;
+        self
+    }
+
     /// Coerce the [`LogicalPlan`].
     ///
     /// Refer to [`TypeCoercionRewriter::coerce_join`] and [`TypeCoercionRewriter::coerce_union`]
     /// for type-coercion approach.
     pub fn coerce_plan(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
         match plan {
+            LogicalPlan::Values(values)
+                if values
+                    .schema
+                    .metadata()
+                    .get(NumericCoercion::VALUES_INFERENCE_KEY)
+                    .is_some_and(|value| value == "float") =>
+            {
+                datafusion_expr::LogicalPlanBuilder::finish_values_numeric_inference(
+                    values,
+                )
+            }
+            LogicalPlan::Values(mut values)
+                if self.numeric_policy == NumericCoercion::Float =>
+            {
+                // Unmarked VALUES has a fixed destination schema. Expression
+                // coercion may change a UDF's return type, but must not widen
+                // this target or remove an explicit user cast.
+                for row in &mut values.values {
+                    for (expr, field) in row.iter_mut().zip(values.schema.fields()) {
+                        *expr = std::mem::take(expr)
+                            .cast_to(field.data_type(), self.schema)?;
+                    }
+                }
+                Ok(LogicalPlan::Values(values))
+            }
             LogicalPlan::Join(join) => self.coerce_join(join),
             LogicalPlan::AsOfJoin(join) => self.coerce_asof_join(join),
-            LogicalPlan::Union(union) => Self::coerce_union(union),
+            LogicalPlan::Union(union) => {
+                Self::coerce_union_with_policy(union, self.numeric_policy)
+            }
             LogicalPlan::Limit(limit) => Self::coerce_limit(limit),
             LogicalPlan::Dml(dml) => self.coerce_dml(dml),
             _ => Ok(plan),
@@ -406,9 +448,17 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// Coerce the union’s inputs to a common schema compatible with all inputs.
     /// This occurs after wildcard expansion and the coercion of the input expressions.
     pub fn coerce_union(union_plan: Union) -> Result<LogicalPlan> {
+        Self::coerce_union_with_policy(union_plan, NumericCoercion::default())
+    }
+
+    fn coerce_union_with_policy(
+        union_plan: Union,
+        numeric_policy: NumericCoercion,
+    ) -> Result<LogicalPlan> {
         let union_schema = Arc::new(coerce_union_schema_with_schema(
             &union_plan.inputs,
             &union_plan.schema,
+            numeric_policy,
         )?);
         let new_inputs = union_plan
             .inputs
@@ -507,6 +557,26 @@ impl<'a> TypeCoercionRewriter<'a> {
         right_data_type: &DataType,
         need_type: bool,
     ) -> Result<(Expr, Expr, Option<DataType>)> {
+        if matches!(
+            op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        ) && let Some(common) = self
+            .numeric_policy
+            .decimal_float([left_data_type, right_data_type])
+        {
+            return Ok((
+                cast_to_with_type(left, left_data_type, &common)?,
+                cast_to_with_type(right, right_data_type, &common)?,
+                need_type.then_some(DataType::Boolean),
+            ));
+        }
         let (left_type, right_type) =
             BinaryTypeCoercer::new(left_data_type, &op, right_data_type)
                 .with_session_time_zone(self.session_time_zone)
@@ -740,6 +810,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             self.schema,
             Arc::unwrap_or_clone(subquery.subquery),
             self.session_time_zone,
+            self.numeric_policy,
         )?
         .data;
         Ok(Subquery {
@@ -777,6 +848,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             args,
             self.schema,
             func.as_ref(),
+            self.numeric_policy,
         )?;
         Ok(ScalarFunction::new_udf(func, args))
     }
@@ -868,6 +940,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                             subquery,
                             self.schema,
                             self.session_time_zone,
+                            self.numeric_policy,
                         )?;
                         Ok(boolean(Expr::InSubquery(InSubquery::new(
                             Box::new(expr),
@@ -879,7 +952,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                         let (expr, expr_type) = self.coerce_typed(expr)?;
                         let subquery_type =
                             subquery.subquery.schema().field(0).data_type();
-                        let common_type = comparison_coercion_with_session_timezone(
+                        let common_type = self.numeric_policy.comparison(
                             &expr_type,
                             subquery_type,
                             self.session_time_zone,
@@ -915,7 +988,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                         "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
                     );
                 }
-                let common_type = comparison_coercion_with_session_timezone(
+                let common_type = self.numeric_policy.comparison(
                     &expr_type,
                     subquery_type,
                     self.session_time_zone,
@@ -1026,7 +1099,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             }) => {
                 let (expr, expr_type) = self.coerce_typed(*expr)?;
                 let (low, low_type) = self.coerce_typed(*low)?;
-                let low_coerced_type = comparison_coercion_with_session_timezone(
+                let low_coerced_type = self.numeric_policy.comparison(
                     &expr_type,
                     &low_type,
                     self.session_time_zone,
@@ -1037,7 +1110,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                     )
                 })?;
                 let (high, high_type) = self.coerce_typed(*high)?;
-                let coercion_type = comparison_coercion_with_session_timezone(
+                let coercion_type = self.numeric_policy.comparison(
                     &low_coerced_type,
                     &high_type,
                     self.session_time_zone,
@@ -1070,7 +1143,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                 let result_type = list_data_types.iter().try_fold(
                     expr_data_type.clone(),
                     |coerced_type, list_data_type| {
-                        comparison_coercion_with_session_timezone(
+                        self.numeric_policy.comparison(
                             &coerced_type,
                             list_data_type,
                             self.session_time_zone,
@@ -1563,7 +1636,8 @@ fn coerce_arguments_for_signature<F: UDFCoercionExt>(
     schema: &DFSchema,
     func: &F,
 ) -> Result<Vec<Expr>> {
-    let fields = coerced_argument_fields(&expressions, schema, func)?;
+    let fields =
+        coerced_argument_fields(&expressions, schema, func, NumericCoercion::default())?;
 
     expressions
         .into_iter()
@@ -1582,8 +1656,9 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
     expressions: Vec<Expr>,
     schema: &DFSchema,
     func: &F,
+    numeric_policy: NumericCoercion,
 ) -> Result<Vec<Expr>> {
-    let fields = coerced_argument_fields(&expressions, schema, func)?;
+    let fields = coerced_argument_fields(&expressions, schema, func, numeric_policy)?;
 
     expressions
         .into_iter()
@@ -1600,13 +1675,15 @@ fn coerced_argument_fields<F: UDFCoercionExt>(
     expressions: &[Expr],
     schema: &DFSchema,
     func: &F,
+    numeric_policy: NumericCoercion,
 ) -> Result<Vec<(FieldRef, FieldRef)>> {
     let current_fields = expressions
         .iter()
         .map(|e| e.to_field(schema).map(|(_, f)| f))
         .collect::<Result<Vec<_>>>()?;
 
-    let coerced_fields = fields_with_udf(&current_fields, func)?;
+    let coerced_fields =
+        fields_with_udf_and_numeric_policy(&current_fields, func, numeric_policy)?;
     Ok(current_fields.into_iter().zip(coerced_fields).collect())
 }
 
@@ -1729,7 +1806,7 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
             let coerced_type = when_types.iter().try_fold(
                 case_type.clone(),
                 |coerced_type, when_type| {
-                    comparison_coercion_with_session_timezone(
+                    rewriter.numeric_policy.comparison(
                         &coerced_type,
                         when_type,
                         rewriter.session_time_zone,
@@ -1745,24 +1822,25 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
             })
         })
         .transpose()?;
-    let then_else_coerce_type =
-        get_coerce_type_for_case_expression(&then_types, else_type.as_ref()).ok_or_else(
-            || {
-                if let Some(else_type) = else_type.as_ref() {
-                    plan_datafusion_err!(
-                        "Failed to coerce then ({}) and else ({else_type}) \
+    let then_else_coerce_type = rewriter
+        .numeric_policy
+        .decimal_float(then_types.iter().chain(else_type.iter()))
+        .or_else(|| get_coerce_type_for_case_expression(&then_types, else_type.as_ref()))
+        .ok_or_else(|| {
+            if let Some(else_type) = else_type.as_ref() {
+                plan_datafusion_err!(
+                    "Failed to coerce then ({}) and else ({else_type}) \
                          to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                } else {
-                    plan_datafusion_err!(
-                        "Failed to coerce then ({}) and else (None) \
+                    then_types.iter().join(", ")
+                )
+            } else {
+                plan_datafusion_err!(
+                    "Failed to coerce then ({}) and else (None) \
                          to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                }
-            },
-        )?;
+                    then_types.iter().join(", ")
+                )
+            }
+        })?;
 
     // do cast if found common coercible types
     let case_expr = case_expr
@@ -1855,12 +1933,13 @@ pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
     let Some(first) = inputs.first() else {
         return plan_err!("UNION requires at least one input");
     };
-    coerce_union_schema_with_schema(inputs, first.schema())
+    coerce_union_schema_with_schema(inputs, first.schema(), NumericCoercion::default())
 }
 
 fn coerce_union_schema_with_schema(
     inputs: &[Arc<LogicalPlan>],
     base_schema: &DFSchemaRef,
+    numeric_policy: NumericCoercion,
 ) -> Result<DFSchema> {
     for (i, plan) in inputs.iter().enumerate() {
         if plan.schema().fields().len() != base_schema.fields().len() {
@@ -1890,7 +1969,10 @@ fn coerce_union_schema_with_schema(
                 .map(|plan| plan.schema().field(i).as_ref())
                 .collect();
 
-            let datatype = coerce_union_type(input_fields.iter().copied())?;
+            let datatype = numeric_policy
+                .decimal_float(input_fields.iter().map(|field| field.data_type()))
+                .map(Ok)
+                .unwrap_or_else(|| coerce_union_type(input_fields.iter().copied()))?;
             let nullable = field.is_nullable()
                 || inputs
                     .iter()
@@ -1918,8 +2000,12 @@ fn coerce_union_schema_with_schema(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let metadata =
+    let mut metadata =
         merge_metadata_for_union(all_schemas.iter().map(|schema| schema.metadata()));
+    // The stored UNION schema predates coercion of the VALUES inputs.
+    if numeric_policy == NumericCoercion::Float {
+        metadata.remove(NumericCoercion::VALUES_INFERENCE_KEY);
+    }
     DFSchema::new_with_metadata(union_qualified_fields, metadata)
 }
 
@@ -1960,6 +2046,7 @@ fn coerce_multi_column_in_subquery(
     subquery: Subquery,
     schema: &DFSchema,
     session_time_zone: Option<&str>,
+    numeric_policy: NumericCoercion,
 ) -> Result<(Expr, Subquery)> {
     let subquery_schema = Arc::clone(subquery.subquery.schema());
     let mut common_types = Vec::with_capacity(func.args.len());
@@ -1967,14 +2054,11 @@ fn coerce_multi_column_in_subquery(
     for (arg, field) in func.args.into_iter().zip(subquery_schema.fields()) {
         let expr_type = arg.get_type(schema)?;
         let subquery_type = field.data_type();
-        let common_type = comparison_coercion_with_session_timezone(
-            &expr_type,
-            subquery_type,
-            session_time_zone,
-        )
-        .ok_or(plan_datafusion_err!(
-            "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
-        ))?;
+        let common_type = numeric_policy
+            .comparison(&expr_type, subquery_type, session_time_zone)
+            .ok_or(plan_datafusion_err!(
+                "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
+            ))?;
         args.push(cast_to_with_type(arg, &expr_type, &common_type)?);
         common_types.push(common_type);
     }
@@ -2023,6 +2107,135 @@ mod test {
             TypeCoercionRewriter::new(schema).with_session_time_zone(session_time_zone);
         let (coerced, _) = super::coerce_case(case, &rewriter)?;
         Ok(coerced)
+    }
+
+    #[test]
+    fn spark_values_finish_inference_without_leaking_marker_or_metadata() -> Result<()> {
+        use datafusion_expr::LogicalPlanBuilder;
+        use datafusion_expr::type_coercion::numeric::NumericCoercion;
+        let rows = vec![
+            vec![lit(1.0f64)],
+            vec![lit(ScalarValue::Decimal128(Some(15), 2, 1))],
+        ];
+        let plan = LogicalPlanBuilder::values_with_numeric_policy(
+            rows.clone(),
+            NumericCoercion::Float,
+        )?
+        .build()?;
+        let LogicalPlan::Values(mut values) = plan else {
+            panic!("expected VALUES")
+        };
+        assert_eq!(
+            values.values, rows,
+            "inferred Spark VALUES must not insert casts before analyzer"
+        );
+        for malformed in [
+            vec![],
+            vec![vec![lit(1)], vec![]],
+            vec![vec![lit(1), lit(2)]],
+        ] {
+            let mut invalid = values.clone();
+            invalid.values = malformed;
+            assert!(
+                LogicalPlanBuilder::finish_values_numeric_inference(invalid).is_err()
+            );
+        }
+        let field = values
+            .schema
+            .field(0)
+            .as_ref()
+            .clone()
+            .with_name("kept_name")
+            .with_metadata(std::collections::HashMap::from([(
+                "field_tag".to_owned(),
+                "kept".to_owned(),
+            )]));
+        let mut metadata = values.schema.metadata().clone();
+        metadata.insert("user_tag".to_owned(), "kept".to_owned());
+        values.schema = Arc::new(DFSchema::new_with_metadata(
+            vec![(None, Arc::new(field))],
+            metadata,
+        )?);
+        let mut config = ConfigOptions::default();
+        config.sql_parser.dialect = datafusion_common::config::Dialect::Spark;
+        let plan = LogicalPlan::Values(values);
+        let union = LogicalPlanBuilder::from(plan.clone())
+            .union(plan.clone())?
+            .build()?;
+        assert!(
+            union
+                .schema()
+                .metadata()
+                .contains_key(NumericCoercion::VALUES_INFERENCE_KEY)
+        );
+        let union = TypeCoercion::new().analyze(union, &config)?;
+        assert!(
+            !union
+                .schema()
+                .metadata()
+                .contains_key(NumericCoercion::VALUES_INFERENCE_KEY)
+        );
+        assert_eq!(
+            union
+                .schema()
+                .metadata()
+                .get("user_tag")
+                .map(String::as_str),
+            Some("kept")
+        );
+        let analyzed = TypeCoercion::new().analyze(plan, &config)?;
+        assert_eq!(analyzed.schema().field(0).name(), "kept_name");
+        assert_eq!(analyzed.schema().field(0).data_type(), &DataType::Float64);
+        assert_eq!(
+            analyzed
+                .schema()
+                .field(0)
+                .metadata()
+                .get("field_tag")
+                .map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(
+            analyzed
+                .schema()
+                .metadata()
+                .get("user_tag")
+                .map(String::as_str),
+            Some("kept")
+        );
+        assert!(
+            !analyzed
+                .schema()
+                .metadata()
+                .contains_key(NumericCoercion::VALUES_INFERENCE_KEY)
+        );
+        let LogicalPlan::Values(values) = analyzed else {
+            panic!("expected VALUES")
+        };
+        for row in values.values {
+            assert_eq!(row[0].get_type(&DFSchema::empty())?, DataType::Float64);
+        }
+
+        let target = Arc::new(DFSchema::new_with_metadata(
+            vec![(
+                None,
+                Arc::new(Field::new("target", DataType::Decimal128(5, 2), true)),
+            )],
+            Metadata::default(),
+        )?);
+        let explicit = LogicalPlanBuilder::values_with_schema(rows, &target)?.build()?;
+        assert!(
+            !explicit
+                .schema()
+                .metadata()
+                .contains_key(NumericCoercion::VALUES_INFERENCE_KEY)
+        );
+        let explicit = TypeCoercion::new().analyze(explicit, &config)?;
+        assert_eq!(
+            explicit.schema().field(0).data_type(),
+            &DataType::Decimal128(5, 2)
+        );
+        Ok(())
     }
 
     fn empty() -> Arc<LogicalPlan> {
@@ -3999,6 +4212,7 @@ mod test {
                 vec![Expr::Literal(ScalarValue::Int32(Some(1)), metadata)],
                 &DFSchema::empty(),
                 &int64_udf,
+                super::NumericCoercion::default(),
             )?;
             assert_eq!(
                 coerced.pop().unwrap(),

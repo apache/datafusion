@@ -210,4 +210,16 @@ impl ScalarUDFImpl for CoalesceFunc {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn coerce_types_with_numeric_policy(
+        &self,
+        arg_types: &[DataType],
+        policy: datafusion_expr::type_coercion::numeric::NumericCoercion,
+    ) -> Result<Vec<DataType>> {
+        if let Some(data_type) = policy.decimal_float(arg_types) {
+            Ok(vec![data_type; arg_types.len()])
+        } else {
+            self.coerce_types(arg_types)
+        }
+    }
 }

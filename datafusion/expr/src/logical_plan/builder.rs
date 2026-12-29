@@ -50,9 +50,7 @@ use datafusion_common::{
     plan_err,
 };
 use datafusion_expr_common::casts::is_lossless_decimal_cast;
-use datafusion_expr_common::type_coercion::binary::{
-    type_union_coercion, type_union_resolution,
-};
+use datafusion_expr_common::type_coercion::binary::type_union_coercion;
 
 use indexmap::IndexSet;
 
@@ -333,10 +331,30 @@ impl LogicalPlanBuilder {
     ///
     /// If the values include params/binders such as $1, $2, $3, etc, then the `param_data_types` should be provided.
     pub fn values(values: Vec<Vec<Expr>>) -> Result<Self> {
+        Self::values_with_numeric_policy(
+            values,
+            crate::type_coercion::numeric::NumericCoercion::default(),
+        )
+    }
+
+    /// Infer a VALUES schema using the selected numeric common-type policy.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn values_with_numeric_policy(
+        values: Vec<Vec<Expr>>,
+        numeric_policy: crate::type_coercion::numeric::NumericCoercion,
+    ) -> Result<Self> {
+        Self::validate_values_shape(&values, values.first().map_or(0, Vec::len))?;
+        Self::infer_data(values, numeric_policy, true)
+    }
+
+    fn validate_values_shape(values: &[Vec<Expr>], n_cols: usize) -> Result<()> {
         if values.is_empty() {
             return plan_err!("Values list cannot be empty");
         }
-        let n_cols = values[0].len();
         if n_cols == 0 {
             return plan_err!("Values list cannot be zero length");
         }
@@ -351,8 +369,7 @@ impl LogicalPlanBuilder {
             }
         }
 
-        // Infer from data itself
-        Self::infer_data(values)
+        Ok(())
     }
 
     /// Create a values list based relation, and the schema is inferred from data itself or table schema if provided, consuming
@@ -368,24 +385,7 @@ impl LogicalPlanBuilder {
         values: Vec<Vec<Expr>>,
         schema: &DFSchemaRef,
     ) -> Result<Self> {
-        if values.is_empty() {
-            return plan_err!("Values list cannot be empty");
-        }
-        let n_cols = schema.fields().len();
-        if n_cols == 0 {
-            return plan_err!("Values list cannot be zero length");
-        }
-        for (i, row) in values.iter().enumerate() {
-            if row.len() != n_cols {
-                return plan_err!(
-                    "Inconsistent data length across values list: got {} values in row {} but expected {}",
-                    row.len(),
-                    i,
-                    n_cols
-                );
-            }
-        }
-
+        Self::validate_values_shape(&values, schema.fields().len())?;
         // Check the type of value against the schema
         Self::infer_values_from_schema(values, schema)
     }
@@ -424,7 +424,11 @@ impl LogicalPlanBuilder {
         Self::infer_inner(values, fields, schema)
     }
 
-    fn infer_data(values: Vec<Vec<Expr>>) -> Result<Self> {
+    fn infer_data(
+        values: Vec<Vec<Expr>>,
+        numeric_policy: crate::type_coercion::numeric::NumericCoercion,
+        defer_numeric_inference: bool,
+    ) -> Result<Self> {
         let n_cols = values[0].len();
         let schema = DFSchema::empty();
         let mut fields = ValuesFields::new();
@@ -459,7 +463,7 @@ impl LogicalPlanBuilder {
                     // Widen the running type so that it can hold both the
                     // previously seen rows and this row's value.
                     let data_types = [prev_type.clone(), data_type.clone()];
-                    let Some(new_type) = type_union_resolution(&data_types) else {
+                    let Some(new_type) = numeric_policy.resolution(&data_types) else {
                         return plan_err!(
                             "Inconsistent data type across values list at row {i} column {j}. Was {prev_type} but found {data_type}"
                         );
@@ -478,7 +482,64 @@ impl LogicalPlanBuilder {
             fields.push_with_metadata(data_type, nullable, common_metadata);
         }
 
-        Self::infer_inner(values, fields, &schema)
+        if defer_numeric_inference
+            && numeric_policy == crate::type_coercion::numeric::NumericCoercion::Float
+        {
+            // Do not freeze casts before session-aware UDF/CASE coercion has
+            // established the real row types. Explicit destination schemas use
+            // infer_values_from_schema and never take this path.
+            let mut metadata = HashMap::new();
+            metadata.insert(
+                crate::type_coercion::numeric::NumericCoercion::VALUES_INFERENCE_KEY
+                    .to_owned(),
+                "float".to_owned(),
+            );
+            let schema = Arc::new(DFSchema::from_unqualified_fields(
+                fields.into_fields(),
+                metadata,
+            )?);
+            Ok(Self::new(LogicalPlan::Values(Values { schema, values })))
+        } else {
+            Self::infer_inner(values, fields, &schema)
+        }
+    }
+
+    /// Finish inferred VALUES after the analyzer coerces its row expressions.
+    /// Keeps names and user metadata, and consumes the reserved planning marker.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn finish_values_numeric_inference(values: Values) -> Result<LogicalPlan> {
+        let original_schema = values.schema;
+        Self::validate_values_shape(&values.values, original_schema.fields().len())?;
+        let plan = Self::infer_data(
+            values.values,
+            crate::type_coercion::numeric::NumericCoercion::Float,
+            false,
+        )?
+        .build()?;
+        let LogicalPlan::Values(mut values) = plan else {
+            return datafusion_common::internal_err!("Expected inferred VALUES");
+        };
+        let fields = original_schema
+            .iter()
+            .zip(values.schema.fields())
+            .map(|((qualifier, original), inferred)| {
+                let field = original
+                    .as_ref()
+                    .clone()
+                    .with_data_type(inferred.data_type().clone())
+                    .with_nullable(inferred.is_nullable());
+                (qualifier.cloned(), Arc::new(field))
+            })
+            .collect();
+        let mut metadata = original_schema.metadata().clone();
+        metadata
+            .remove(crate::type_coercion::numeric::NumericCoercion::VALUES_INFERENCE_KEY);
+        values.schema = Arc::new(DFSchema::new_with_metadata(fields, metadata)?);
+        Ok(LogicalPlan::Values(values))
     }
 
     fn infer_inner(

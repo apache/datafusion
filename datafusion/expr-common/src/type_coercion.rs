@@ -4,3 +4,5 @@
 
 pub mod aggregates;
 pub mod binary;
+#[doc(hidden)]
+pub mod numeric;
