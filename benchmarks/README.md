@@ -293,6 +293,20 @@ To run the suite from [bench.sh](bench.sh):
 
 The sections below describe each benchmark. Run `./bench.sh` to see the name to pass to `bench.sh` for each one.
 
+## Wide structs
+
+The [wide_struct suite](sql_benchmarks/wide_struct/README.md) reads two fields
+from synthetic Parquet structs. Its three cases cover narrow evolving schemas,
+wide evolving schemas, and wide matching schemas. The suite fixes the metadata
+cache at 100 MiB before registration and checks the query results.
+
+```shell
+./benchmarks/bench.sh data wide_struct
+./benchmarks/bench.sh run wide_struct
+```
+
+The suite README also gives a reproducer using only Python 3 and `datafusion-cli`.
+
 ## ClickBench
 
 The ClickBench[1] benchmarks are widely cited in the industry and
