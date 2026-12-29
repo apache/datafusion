@@ -4,7 +4,7 @@
 
 use crate::config::SchemaSource;
 use crate::helpers::{
-    expr_applicable_for_cols, filter_partitioned_file, pruned_partition_list,
+    expr_applicable_for_cols, partition_values_match, pruned_partition_list,
 };
 use crate::{ListingOptions, ListingTableConfig};
 use arrow::datatypes::{Field, Metadata, Schema, SchemaBuilder, SchemaRef};
@@ -67,7 +67,7 @@ pub struct ListFilesResult {
     pub common_ordering: Option<LexOrdering>,
 }
 
-/// A listed file with the metadata that only planning needs.
+/// A listed file with its planning-only metadata.
 struct ListedFile {
     file: PartitionedFile,
     ordering: Option<LexOrdering>,
@@ -442,12 +442,12 @@ fn derive_common_ordering<'a>(
     )
 }
 
-/// Separates the files from their orderings.
+/// Collects the files into one group and computes the ordering that they share.
 ///
 /// The returned group still contains the `excluded` files, because the
 /// boundaries between file groups must not depend on the filters. The returned
 /// ordering ignores them, because the scan does not read them.
-fn split_listed_files(
+fn group_listed_files(
     files: Vec<ListedFile>,
     excluded: &HashSet<Path>,
 ) -> (FileGroup, Option<LexOrdering>) {
@@ -1064,7 +1064,7 @@ impl ListingTable {
             .await?;
         let excluded =
             self.files_excluded_by_statistics(ctx, &listed_files, data_filters);
-        let (file_group, common_ordering) = split_listed_files(listed_files, &excluded);
+        let (file_group, common_ordering) = group_listed_files(listed_files, &excluded);
 
         // Threshold: 0 = disabled, N > 0 = enabled when distinct_keys >= N
         //
@@ -1138,7 +1138,7 @@ impl ListingTable {
             self.collect_files_for_scan(ctx, &store, &[], None).await?;
         let excluded =
             self.files_excluded_by_partition_filters(&listed_files, filters)?;
-        let (file_group, common_ordering) = split_listed_files(listed_files, &excluded);
+        let (file_group, common_ordering) = group_listed_files(listed_files, &excluded);
         let mut file_groups = file_group.split_files(file_group_count);
         if !file_groups.is_empty() {
             file_groups.resize_with(file_group_count, || FileGroup::new(vec![]));
@@ -1179,7 +1179,7 @@ impl ListingTable {
         )?;
 
         for ListedFile { file, .. } in files {
-            if filter_partitioned_file(file.clone(), filters, &df_schema)?.is_none() {
+            if !partition_values_match(file, filters, &df_schema)? {
                 excluded.insert(file.object_meta.location.clone());
             }
         }

@@ -296,10 +296,20 @@ pub fn filter_partitioned_file(
     filters: &[Expr],
     df_schema: &DFSchema,
 ) -> Result<Option<PartitionedFile>> {
-    if pf.partition_values.is_empty() && !filters.is_empty() {
-        return Ok(None);
-    } else if filters.is_empty() {
-        return Ok(Some(pf));
+    Ok(partition_values_match(&pf, filters, df_schema)?.then_some(pf))
+}
+
+/// Returns whether the partition values of `pf` satisfy all `filters`.
+pub(crate) fn partition_values_match(
+    pf: &PartitionedFile,
+    filters: &[Expr],
+    df_schema: &DFSchema,
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    if pf.partition_values.is_empty() {
+        return Ok(false);
     }
 
     let arrays = pf
@@ -324,11 +334,7 @@ pub fn filter_partitioned_file(
     // a null partition value makes that reachable, as `part = 1` is NULL for a null partition.
     let matches = expr.evaluate(&batch)?.into_array(1)?;
     let matches = matches.as_boolean();
-    if matches.is_valid(0) && matches.value(0) {
-        return Ok(Some(pf));
-    }
-
-    Ok(None)
+    Ok(matches.is_valid(0) && matches.value(0))
 }
 
 /// Returns `Ok(None)` when the file is not inside a valid partition path
