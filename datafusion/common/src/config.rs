@@ -1395,10 +1395,12 @@ config_namespace! {
         /// parquet reader setting. 0 means no caching.
         pub max_predicate_cache_size: Option<usize>, default = None
 
-        /// Maximum number of input values in an `IN (...)` list eligible for exact statistics pruning.
-        /// A cap of 0 disables this rewrite; other predicates and Bloom-filter pruning remain
-        /// available. See the `PruningPredicateBuilder::with_max_in_list_size` API documentation
-        /// for how lists above this cap are handled. Defaults to 20.
+        /// Maximum number of input values in an `IN (...)` list eligible for exact per-value or
+        /// compact statistics pruning. Larger positive lists may use a conservative enclosing-range
+        /// fallback. A cap of 0 disables `IN`-list pruning rewrites; other predicates and
+        /// Bloom-filter pruning remain available. See the
+        /// `PruningPredicateBuilder::with_max_in_list_size` API documentation for details.
+        /// Defaults to 20.
         pub max_in_list_size: usize, default = 20
 
         /// (reading) If true, top-level string and binary Parquet columns with

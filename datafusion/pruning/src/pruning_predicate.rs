@@ -2273,7 +2273,8 @@ fn build_predicate_expression<R: StatisticsResolver>(
                 required_columns,
                 properties,
             );
-        } else if !in_list.negated() && !in_list.list().is_empty() && max_in_list_size > 0 {
+        } else if !in_list.negated() && !in_list.list().is_empty() && max_in_list_size > 0
+        {
             return build_enclosing_range_in_list_expr(
                 in_list,
                 ctx,
