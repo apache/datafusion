@@ -104,6 +104,7 @@ for existing code you can reuse or extend. This includes private helpers.
 
 - A PR merges as one squashed commit titled with the PR title, so it should do only what that title says. Put unrelated renames, reformatting, refactors, and drive-by fixes in a
   separate PR.
+- Treat `output_ordering()` (`ExecutionPlanProperties::output_ordering` and `EquivalenceProperties::output_ordering`) as a read-only normalized proof artifact, not a source of executable sort keys. It rewrites expressions to canonical `EquivalenceGroup` representatives, concatenates `oeq_class` orderings, and drops constants. When building or rewriting a `SortExec`, `SortPreservingMergeExec`, or `LexRequirement`, use concrete keys (`sort.expr()`, `merge.expr()`, or the parent requirement) instead of copying `output_ordering()`.
 - Default to no comment. Comment only what the code cannot say: invariants, non-obvious constraints, and why
   a choice that looks wrong is right. Do not restate the code or describe how it changed. To explain a change
   to reviewers, leave an inline PR review comment on the changed line instead. New public items get
