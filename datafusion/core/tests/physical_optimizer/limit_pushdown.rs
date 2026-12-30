@@ -453,14 +453,13 @@ fn keeps_pushed_local_limit_exec_when_there_are_multiple_input_partitions() -> R
     Ok(())
 }
 
-/// Outputs the rows of all its children's partitions in one partition, and
+/// Combines its children's partitions into `partitions` output partitions and
 /// declares `behavior` as its `limit_behavior`. It takes a fetch only if it
 /// reports one.
 #[derive(Debug)]
 struct CombineExec {
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     behavior: LimitBehavior,
-    partitions: usize,
     /// If true, `with_fetch()` returns `Some` (the node absorbs a limit).
     takes_fetch: bool,
     fetch: Option<usize>,
@@ -468,17 +467,23 @@ struct CombineExec {
 }
 
 impl CombineExec {
+    fn plan_properties(
+        input: &Arc<dyn ExecutionPlan>,
+        partitions: usize,
+    ) -> Arc<PlanProperties> {
+        Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(input.schema()),
+            Partitioning::UnknownPartitioning(partitions),
+            input.properties().emission_type,
+            input.properties().boundedness,
+        ))
+    }
+
     fn new(inputs: Vec<Arc<dyn ExecutionPlan>>, behavior: LimitBehavior) -> Self {
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(inputs[0].schema()),
-            Partitioning::UnknownPartitioning(1),
-            inputs[0].properties().emission_type,
-            inputs[0].properties().boundedness,
-        ));
+        let properties = Self::plan_properties(&inputs[0], 1);
         Self {
             inputs,
             behavior,
-            partitions: 1,
             takes_fetch: false,
             fetch: None,
             properties,
@@ -488,14 +493,7 @@ impl CombineExec {
     /// Report `partitions` output partitions, like a node that merges the
     /// partitions of its inputs.
     fn with_partition_count(mut self, partitions: usize) -> Self {
-        let input = &self.inputs[0];
-        self.properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(input.schema()),
-            Partitioning::UnknownPartitioning(partitions),
-            input.properties().emission_type,
-            input.properties().boundedness,
-        ));
-        self.partitions = partitions;
+        self.properties = Self::plan_properties(&self.inputs[0], partitions);
         self
     }
 
@@ -542,8 +540,9 @@ impl ExecutionPlan for CombineExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let partitions = self.properties.output_partitioning().partition_count();
         let mut plan =
-            Self::new(children, self.behavior).with_partition_count(self.partitions);
+            Self::new(children, self.behavior).with_partition_count(partitions);
         plan.takes_fetch = self.takes_fetch;
         plan.fetch = self.fetch;
         Ok(Arc::new(plan))
@@ -558,7 +557,6 @@ impl ExecutionPlan for CombineExec {
             Arc::new(Self {
                 inputs: self.inputs.clone(),
                 behavior: self.behavior,
-                partitions: self.partitions,
                 takes_fetch: true,
                 fetch,
                 properties: Arc::clone(&self.properties),
@@ -1247,18 +1245,69 @@ async fn limit_pushdown_consults_statistics_providers() -> Result<()> {
     Ok(())
 }
 
-/// A `TestScan` that takes a fetch, with two output partitions.
-fn two_partition_fetch_scan(schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
-    let scan = TestScan::new(schema, vec![]);
-    Arc::new(scan.with_supports_fetch(true).with_partition_count(2))
+fn optimize_limit_pushdown(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    LimitPushdown::new().optimize(plan, &ConfigOptions::new())
+}
+
+fn fetch_scan(schema: &SchemaRef, partitions: usize) -> Arc<dyn ExecutionPlan> {
+    Arc::new(
+        TestScan::new(Arc::clone(schema), vec![])
+            .with_supports_fetch(true)
+            .with_partition_count(partitions),
+    )
+}
+
+fn two_scan_union(schema: &SchemaRef) -> Arc<dyn ExecutionPlan> {
+    union_exec(vec![fetch_scan(schema, 1), fetch_scan(schema, 1)])
+}
+
+fn two_stream_union(schema: &SchemaRef) -> Arc<dyn ExecutionPlan> {
+    union_exec(vec![stream_exec(schema), stream_exec(schema)])
+}
+
+fn move_combine_with_two_outputs(schema: &SchemaRef) -> Arc<dyn ExecutionPlan> {
+    let inputs = (0..4)
+        .map(|_| empty_exec(Arc::clone(schema)))
+        .collect::<Vec<_>>();
+    Arc::new(CombineExec::new(inputs, LimitBehavior::MoveToInput).with_partition_count(2))
+}
+
+/// `partitions` memory partitions of `rows` rows each.
+fn partitioned_memory_exec(
+    schema: &SchemaRef,
+    partitions: usize,
+    rows: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let batch = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1; rows])),
+            Arc::new(Int32Array::from(vec![2; rows])),
+            Arc::new(Int32Array::from(vec![3; rows])),
+        ],
+    )?;
+    let partitions = vec![vec![batch]; partitions];
+    Ok(MemorySourceConfig::try_new_exec(
+        &partitions,
+        Arc::clone(schema),
+        None,
+    )?)
+}
+
+async fn collect_limit_rows(plan: Arc<dyn ExecutionPlan>) -> Result<usize> {
+    let optimized = optimize_limit_pushdown(plan)?;
+    let batches = collect(optimized, Arc::new(TaskContext::default())).await?;
+    Ok(batches.iter().map(|b| b.num_rows()).sum())
 }
 
 #[test]
 fn keeps_global_offset_limit_above_fetch_capable_multi_partition_scan() -> Result<()> {
-    let scan = two_partition_fetch_scan(create_schema());
+    let scan = fetch_scan(&create_schema(), 2);
     let global_limit = global_limit_exec(scan, 2, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1276,11 +1325,11 @@ fn keeps_global_offset_limit_above_fetch_capable_multi_partition_scan() -> Resul
 fn preserves_existing_per_partition_fetch_under_global_limit() -> Result<()> {
     // The scan's fetch of 3 counts per partition and is tighter than what the
     // global limit needs, so it stays.
-    let scan = two_partition_fetch_scan(create_schema());
+    let scan = fetch_scan(&create_schema(), 2);
     let scan = scan.with_fetch(Some(3)).unwrap();
     let global_limit = global_limit_exec(scan, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1297,14 +1346,10 @@ fn preserves_existing_per_partition_fetch_under_global_limit() -> Result<()> {
 #[test]
 fn materializes_global_boundary_before_pushing_into_union_children() -> Result<()> {
     // Each child of the union would keep its own 5 rows.
-    let schema = create_schema();
-    let left =
-        Arc::new(TestScan::new(Arc::clone(&schema), vec![]).with_supports_fetch(true));
-    let right = Arc::new(TestScan::new(schema, vec![]).with_supports_fetch(true));
-    let union = union_exec(vec![left, right]);
+    let union = two_scan_union(&create_schema());
     let global_limit = global_limit_exec(union, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1336,7 +1381,7 @@ fn materializes_ordered_global_limit_with_sort_preserving_merge() -> Result<()> 
     );
     let global_limit = global_limit_exec(scan, 2, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1356,7 +1401,7 @@ fn materializes_global_boundary_for_offset_only_multi_partition_scan() -> Result
     let scan = Arc::new(TestScan::new(schema, vec![]).with_partition_count(2));
     let global_limit = global_limit_exec(scan, 2, None);
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1374,15 +1419,10 @@ fn materializes_global_boundary_for_offset_only_multi_partition_scan() -> Result
 fn keeps_global_limit_above_local_limit_on_multi_partition_union() -> Result<()> {
     // The local limit caps each union partition, so the global limit still
     // needs the merged output.
-    let schema = create_schema();
-    let left =
-        Arc::new(TestScan::new(Arc::clone(&schema), vec![]).with_supports_fetch(true));
-    let right = Arc::new(TestScan::new(schema, vec![]).with_supports_fetch(true));
-    let union = union_exec(vec![left, right]);
-    let local_limit = local_limit_exec(union, 3);
-    let global_limit = global_limit_exec(local_limit, 0, Some(5));
+    let local = local_limit_exec(two_scan_union(&create_schema()), 3);
+    let global_limit = global_limit_exec(local, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1400,15 +1440,10 @@ fn keeps_global_limit_above_local_limit_on_multi_partition_union() -> Result<()>
 
 #[test]
 fn keeps_global_offset_limit_above_local_limit_on_multi_partition_union() -> Result<()> {
-    let schema = create_schema();
-    let left =
-        Arc::new(TestScan::new(Arc::clone(&schema), vec![]).with_supports_fetch(true));
-    let right = Arc::new(TestScan::new(schema, vec![]).with_supports_fetch(true));
-    let union = union_exec(vec![left, right]);
-    let local_limit = local_limit_exec(union, 3);
-    let global_limit = global_limit_exec(local_limit, 2, Some(5));
+    let local = local_limit_exec(two_scan_union(&create_schema()), 3);
+    let global_limit = global_limit_exec(local, 2, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1522,14 +1557,12 @@ impl ExecutionPlan for FetchOnlyExec {
 fn keeps_global_limit_when_existing_fetch_is_looser_than_owed() -> Result<()> {
     // A fetch of 10 is weaker than `LIMIT 5` and cannot be lowered, so the
     // global limit stays.
-    for (skip, fetch) in [(0, Some(5)), (2, Some(5))] {
-        let schema = create_schema();
-        let scan = Arc::new(TestScan::new(schema, vec![]));
+    for (skip, fetch) in [(0, 5), (2, 5)] {
+        let scan = Arc::new(TestScan::new(create_schema(), vec![]));
         let fetch_only = Arc::new(FetchOnlyExec::new(scan, Some(10)));
-        let global_limit = global_limit_exec(fetch_only, skip, fetch);
+        let global_limit = global_limit_exec(fetch_only, skip, Some(fetch));
 
-        let optimized =
-            LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+        let optimized = optimize_limit_pushdown(global_limit)?;
 
         assert_eq!(
             format_plan(&optimized),
@@ -1539,8 +1572,7 @@ fn keeps_global_limit_when_existing_fetch_is_looser_than_owed() -> Result<()> {
                     "  FetchOnlyExec: fetch=10\n",
                     "    TestScan"
                 ),
-                skip,
-                fetch.unwrap(),
+                skip, fetch,
             )
         );
     }
@@ -1553,13 +1585,12 @@ fn pushes_owed_limit_below_fetch_only_unary_when_limit_pushdown_supported() -> R
 {
     // The node cannot lower its fetch from 10 to 5 and the scan takes no
     // fetch, so the limit goes between them.
-    let schema = create_schema();
-    let scan = Arc::new(TestScan::new(schema, vec![]));
+    let scan = Arc::new(TestScan::new(create_schema(), vec![]));
     let fetch_only =
         Arc::new(FetchOnlyExec::new(scan, Some(10)).with_supports_limit_pushdown(true));
     let global_limit = global_limit_exec(fetch_only, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1577,12 +1608,11 @@ fn pushes_owed_limit_below_fetch_only_unary_when_limit_pushdown_supported() -> R
 fn does_not_add_redundant_wrapper_when_existing_fetch_is_tighter_than_owed() -> Result<()>
 {
     // A fetch of 3 is stricter than `LIMIT 5`.
-    let schema = create_schema();
-    let scan = Arc::new(TestScan::new(schema, vec![]));
+    let scan = Arc::new(TestScan::new(create_schema(), vec![]));
     let fetch_only = Arc::new(FetchOnlyExec::new(scan, Some(3)));
     let global_limit = global_limit_exec(fetch_only, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1609,7 +1639,7 @@ fn tightens_existing_sort_fetch_to_owed_limit() -> Result<()> {
     let sort = sort_exec(ordering, scan).with_fetch(Some(10)).unwrap();
     let global_limit = global_limit_exec(sort, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(global_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(global_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1627,11 +1657,11 @@ fn outer_local_limit_does_not_erase_inner_global_boundary() -> Result<()> {
     // The inner GlobalLimit outputs one partition, so the outer LocalLimit(5)
     // must still cap the final result at five rows, not five per scan
     // partition.
-    let scan = two_partition_fetch_scan(create_schema());
+    let scan = fetch_scan(&create_schema(), 2);
     let global_limit = global_limit_exec(scan, 0, Some(10));
     let local_limit = local_limit_exec(global_limit, 5);
 
-    let optimized = LimitPushdown::new().optimize(local_limit, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(local_limit)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1645,37 +1675,17 @@ fn outer_local_limit_does_not_erase_inner_global_boundary() -> Result<()> {
     Ok(())
 }
 
-/// Two partitions of ten rows each.
-fn two_partition_memory_exec(schema: &SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {
-    let batch = RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![
-            Arc::new(Int32Array::from(vec![1; 10])),
-            Arc::new(Int32Array::from(vec![2; 10])),
-            Arc::new(Int32Array::from(vec![3; 10])),
-        ],
-    )?;
-    Ok(MemorySourceConfig::try_new_exec(
-        &[vec![batch.clone()], vec![batch]],
-        Arc::clone(schema),
-        None,
-    )?)
-}
-
 #[tokio::test]
 async fn collects_the_limit_rows_from_all_partitions() -> Result<()> {
     let schema = create_schema();
-    let scan = || two_partition_memory_exec(&schema);
+    let scan = || partitioned_memory_exec(&schema, 2, 10);
     let plans = vec![
         global_limit_exec(scan()?, 0, Some(5)),
         local_limit_exec(global_limit_exec(scan()?, 0, Some(10)), 5),
     ];
 
     for plan in plans {
-        let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
-        let batches = collect(optimized, Arc::new(TaskContext::default())).await?;
-        let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
-        assert_eq!(rows, 5);
+        assert_eq!(collect_limit_rows(plan).await?, 5);
     }
 
     Ok(())
@@ -1685,16 +1695,14 @@ async fn collects_the_limit_rows_from_all_partitions() -> Result<()> {
 fn rule_is_idempotent_and_keeps_the_bounded_boundary() -> Result<()> {
     // The merge keeps the unboundedness of the streams, so a second run must
     // not drop the `GlobalLimitExec` that bounds the plan.
-    let schema = create_schema();
-    let union = union_exec(vec![stream_exec(&schema), stream_exec(&schema)]);
+    let union = two_stream_union(&create_schema());
     let plan = global_limit_exec(union, 0, Some(5));
 
-    let once = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let once = optimize_limit_pushdown(plan)?;
     assert!(once.is::<GlobalLimitExec>(), "{}", format_plan(&once));
     assert_eq!(once.properties().boundedness, Boundedness::Bounded);
 
-    let twice =
-        LimitPushdown::new().optimize(Arc::clone(&once), &ConfigOptions::new())?;
+    let twice = optimize_limit_pushdown(Arc::clone(&once))?;
     assert_eq!(format_plan(&once), format_plan(&twice));
     assert_eq!(twice.properties().boundedness, Boundedness::Bounded);
     Ok(())
@@ -1704,12 +1712,11 @@ fn rule_is_idempotent_and_keeps_the_bounded_boundary() -> Result<()> {
 fn keeps_the_wrapper_above_a_merge_that_already_has_its_fetch() -> Result<()> {
     // The merge had the limit's fetch before the rule ran; that fetch is not a
     // boundary, so the global limit still has to be there.
-    let schema = create_schema();
-    let union = union_exec(vec![stream_exec(&schema), stream_exec(&schema)]);
+    let union = two_stream_union(&create_schema());
     let merge = coalesce_partitions_exec(union).with_fetch(Some(5)).unwrap();
     let plan = global_limit_exec(merge, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(plan)?;
 
     assert!(
         optimized.is::<GlobalLimitExec>(),
@@ -1725,12 +1732,11 @@ fn keeps_the_wrapper_above_a_merge_that_already_has_its_fetch() -> Result<()> {
 fn does_not_widen_the_fetch_a_merge_already_has() -> Result<()> {
     // The merge stops after three rows, which is tighter than the limit above
     // it: raising its fetch would return more rows than the plan did before.
-    let schema = create_schema();
-    let scan = two_partition_fetch_scan(schema);
+    let scan = fetch_scan(&create_schema(), 2);
     let merge = coalesce_partitions_exec(scan).with_fetch(Some(3)).unwrap();
     let plan = global_limit_exec(merge, 0, Some(10));
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(plan)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1747,11 +1753,10 @@ fn does_not_widen_the_fetch_a_merge_already_has() -> Result<()> {
 fn passes_a_merge_fetch_to_its_input() -> Result<()> {
     // Nothing asks for a bound here, but the merge still stops after three
     // rows, so its input can too.
-    let schema = create_schema();
-    let scan = two_partition_fetch_scan(schema);
+    let scan = fetch_scan(&create_schema(), 2);
     let merge = coalesce_partitions_exec(scan).with_fetch(Some(3)).unwrap();
 
-    let optimized = LimitPushdown::new().optimize(merge, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(merge)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1768,16 +1773,14 @@ fn does_not_pass_a_multi_partition_merge_fetch_to_its_inputs() -> Result<()> {
     // The merge routes rows to its two output partitions, so stopping each
     // input after three rows would leave one output short.
     let schema = create_schema();
-    let inputs = (0..4)
-        .map(|_| two_partition_fetch_scan(Arc::clone(&schema)))
-        .collect::<Vec<_>>();
+    let inputs = (0..4).map(|_| fetch_scan(&schema, 2)).collect::<Vec<_>>();
     let merge: Arc<dyn ExecutionPlan> = Arc::new(
         CombineExec::new(inputs, LimitBehavior::Merge)
             .with_partition_count(2)
             .with_own_fetch(Some(3)),
     );
 
-    let optimized = LimitPushdown::new().optimize(merge, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(merge)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1796,12 +1799,11 @@ fn does_not_pass_a_multi_partition_merge_fetch_to_its_inputs() -> Result<()> {
 fn keeps_the_wrapper_above_a_merge_below_a_merge() -> Result<()> {
     // The outer merge's boundary makes the rows counted above it global, but
     // the inner merge still keeps the unboundedness of the streams.
-    let schema = create_schema();
-    let union = union_exec(vec![stream_exec(&schema), stream_exec(&schema)]);
+    let union = two_stream_union(&create_schema());
     let inner = coalesce_partitions_exec(coalesce_partitions_exec(union));
     let plan = global_limit_exec(inner, 0, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(plan)?;
 
     let inner_boundary = optimized.children()[0].children()[0];
     assert!(
@@ -1832,7 +1834,7 @@ fn keeps_a_limit_per_partition_above_a_merge_with_fewer_output_partitions() -> R
     )?);
     let plan = local_limit_exec(repartition, 3);
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(plan)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1853,16 +1855,9 @@ fn keeps_a_limit_per_partition_above_a_merge_with_fewer_output_partitions() -> R
 fn keeps_a_limit_per_partition_above_a_merge_node_with_fewer_outputs() -> Result<()> {
     // A merge that reads four partitions and outputs two: a `GlobalLimitExec`
     // there has two input partitions and would fail at execution.
-    let schema = create_schema();
-    let inputs = (0..4)
-        .map(|_| empty_exec(Arc::clone(&schema)))
-        .collect::<Vec<_>>();
-    let combine: Arc<dyn ExecutionPlan> = Arc::new(
-        CombineExec::new(inputs, LimitBehavior::MoveToInput).with_partition_count(2),
-    );
-    let plan = local_limit_exec(combine, 3);
+    let plan = local_limit_exec(move_combine_with_two_outputs(&create_schema()), 3);
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(plan)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1887,14 +1882,7 @@ fn carries_the_per_partition_bound_across_helper_calls() -> Result<()> {
         GlobalRequirements, pushdown_limit_helper,
     };
 
-    let schema = create_schema();
-    let inputs = (0..4)
-        .map(|_| empty_exec(Arc::clone(&schema)))
-        .collect::<Vec<_>>();
-    let combine: Arc<dyn ExecutionPlan> = Arc::new(
-        CombineExec::new(inputs, LimitBehavior::MoveToInput).with_partition_count(2),
-    );
-    let plan = local_limit_exec(combine, 3);
+    let plan = local_limit_exec(move_combine_with_two_outputs(&create_schema()), 3);
 
     let (transformed, state) =
         pushdown_limit_helper(plan, GlobalRequirements::default())?;
@@ -1921,17 +1909,14 @@ async fn collects_the_limit_rows_of_each_partition() -> Result<()> {
     // Three rows of each of the two partitions the four inputs are merged
     // into.
     let schema = create_schema();
-    let scan = four_partition_memory_exec(&schema)?;
+    let scan = partitioned_memory_exec(&schema, 4, 5)?;
     let repartition = Arc::new(RepartitionExec::try_new(
         scan,
         Partitioning::RoundRobinBatch(2),
     )?);
     let plan = local_limit_exec(repartition, 3);
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
-    let batches = collect(optimized, Arc::new(TaskContext::default())).await?;
-
-    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 6);
+    assert_eq!(collect_limit_rows(plan).await?, 6);
     Ok(())
 }
 
@@ -1944,7 +1929,7 @@ fn folds_a_limit_once_through_a_delegating_wrapper() -> Result<()> {
     let wrapper: Arc<dyn ExecutionPlan> = Arc::new(DelegatingWrapperExec::new(inner));
     let plan = global_limit_exec(wrapper, 2, Some(5));
 
-    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let optimized = optimize_limit_pushdown(plan)?;
 
     insta::assert_snapshot!(
         format_plan(&optimized),
@@ -1956,28 +1941,6 @@ fn folds_a_limit_once_through_a_delegating_wrapper() -> Result<()> {
     "
     );
     Ok(())
-}
-
-/// Four partitions of five rows each.
-fn four_partition_memory_exec(schema: &SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {
-    let batch = RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![
-            Arc::new(Int32Array::from(vec![1; 5])),
-            Arc::new(Int32Array::from(vec![2; 5])),
-            Arc::new(Int32Array::from(vec![3; 5])),
-        ],
-    )?;
-    Ok(MemorySourceConfig::try_new_exec(
-        &[
-            vec![batch.clone()],
-            vec![batch.clone()],
-            vec![batch.clone()],
-            vec![batch],
-        ],
-        Arc::clone(schema),
-        None,
-    )?)
 }
 
 /// Forwards [`ExecutionPlan::limit_behavior`] and

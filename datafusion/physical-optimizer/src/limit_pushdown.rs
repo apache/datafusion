@@ -125,11 +125,12 @@ enum Above {
 }
 
 /// What a row bound counts: the rows of one partition, or of all of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum LimitScope {
     /// The combined output of all partitions, as `GlobalLimitExec` enforces.
     /// Only a node with a single output partition can enforce it: a fetch on a
     /// node with several partitions limits each of them.
+    #[default]
     Global,
     /// Each output partition on its own, as `LocalLimitExec` enforces.
     Local,
@@ -315,16 +316,9 @@ fn push_limits(
             let hint = if plan.output_partitioning().partition_count() > 1 {
                 Above::Nothing
             } else {
-                match above {
-                    // A merge with a fetch lets its input stop early too.
-                    Above::Nothing | Above::Enforced(None) => {
-                        Above::Enforced(plan.fetch())
-                    }
-                    Above::Open(bound, _) => Above::Enforced(merge_fetch(&plan, bound)),
-                    Above::Enforced(Some(fetch)) => {
-                        Above::Enforced(merge_fetch(&plan, RowBound::fetch(Some(fetch))))
-                    }
-                }
+                // A single-output merge's fetch, tightened by the outer
+                // bound, lets its input stop early too.
+                Above::Enforced(merge_fetch(&plan, above.bound()))
             };
             let child = push_children(plan, hint, stats_ctx)?;
             return Ok(place_on_merge(child, above));
@@ -363,17 +357,32 @@ fn push_children(
 
 /// Writes `above` on a merge node whose output is `plan`.
 fn place_on_merge(plan: Arc<dyn ExecutionPlan>, above: Above) -> Arc<dyn ExecutionPlan> {
-    match above {
-        Above::Nothing | Above::Enforced(None) => plan,
+    let (bound, needs_global_limit) = match above {
+        Above::Nothing | Above::Enforced(None) => return plan,
         // A limit on several output partitions caps each of them. A bound that
         // skips rows counts them across partitions and was merged into one
         // stream before it got here.
         Above::Open(bound, _) if plan.output_partitioning().partition_count() > 1 => {
             debug_assert_eq!(bound.skip, 0);
-            limit_node(plan, bound)
+            return limit_node(plan, bound);
         }
-        Above::Open(bound, _) => enforce_on_merge(plan, bound),
-        Above::Enforced(Some(fetch)) => enforce_fetch_on_merge(plan, fetch),
+        Above::Open(bound, _) => (bound, true),
+        // A merge keeps the boundedness of its input, which may be unbounded:
+        // its own fetch cannot make it bounded, so an unbounded merge needs a
+        // [`GlobalLimitExec`] to enforce even a fetch already owed.
+        Above::Enforced(Some(fetch)) => (
+            RowBound::fetch(Some(fetch)),
+            plan.output_partitioning().partition_count() == 1
+                && plan.properties().boundedness.is_unbounded(),
+        ),
+    };
+    // The merge takes `skip + fetch` as its own fetch so it can stop early,
+    // but never looser than the fetch it already stops at.
+    let merge = plan.with_fetch(merge_fetch(&plan, bound)).unwrap_or(plan);
+    if needs_global_limit {
+        Arc::new(GlobalLimitExec::new(merge, bound.skip, bound.fetch))
+    } else {
+        merge
     }
 }
 
@@ -384,20 +393,6 @@ fn merge_partitions(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         Some(ordering) => Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan)),
         None => Arc::new(CoalescePartitionsExec::new(plan)),
     }
-}
-
-/// Enforces `bound` on `plan`, whose output is one stream of all partitions.
-///
-/// The merge takes `skip + fetch` as its own fetch so it can stop early, and a
-/// [`GlobalLimitExec`] applies the bound on top: a merge keeps the boundedness
-/// of its input, which may be unbounded, while a global limit is always
-/// bounded.
-fn enforce_on_merge(
-    plan: Arc<dyn ExecutionPlan>,
-    bound: RowBound,
-) -> Arc<dyn ExecutionPlan> {
-    let merge = plan.with_fetch(merge_fetch(&plan, bound)).unwrap_or(plan);
-    Arc::new(GlobalLimitExec::new(merge, bound.skip, bound.fetch))
 }
 
 /// The fetch a merge stops at while enforcing `bound`: `skip + fetch` rows,
@@ -452,9 +447,13 @@ fn apply_bound(
         // stream when it has several. A per-partition one caps each of them
         // where it is, and a merge that outputs several cannot be merged
         // again without changing which rows each of them holds.
-        let merges = matches!(above, Above::Open(_, LimitScope::Global))
-            && plan.output_partitioning().partition_count() > 1;
-        let plan = if merges { merge_partitions(plan) } else { plan };
+        let plan = if matches!(above, Above::Open(_, LimitScope::Global))
+            && plan.output_partitioning().partition_count() > 1
+        {
+            merge_partitions(plan)
+        } else {
+            plan
+        };
         // A merge with several outputs routes rows to them, so a fetch below
         // would change which rows each output holds.
         let below = if plan.output_partitioning().partition_count() > 1 {
@@ -488,48 +487,17 @@ fn apply_bound(
     }
 }
 
-/// Enforces `fetch` on a merge. A merge over an unbounded input stays
-/// unbounded however small its fetch is, while a global limit is always
-/// bounded, so the bound needs a [`GlobalLimitExec`] there.
-fn enforce_fetch_on_merge(
-    plan: Arc<dyn ExecutionPlan>,
-    fetch: usize,
-) -> Arc<dyn ExecutionPlan> {
-    let unbounded = plan.output_partitioning().partition_count() == 1
-        && plan.properties().boundedness.is_unbounded();
-    let merge = plan
-        .with_fetch(merge_fetch(&plan, RowBound::fetch(Some(fetch))))
-        .unwrap_or(plan);
-    if unbounded {
-        Arc::new(GlobalLimitExec::new(merge, 0, Some(fetch)))
-    } else {
-        merge
-    }
-}
-
 /// The state [`pushdown_limit_helper`] carries from one node to the next.
 #[deprecated(
     since = "56.0.0",
     note = "LimitPushdown no longer works one node at a time; run the `LimitPushdown` rule"
 )]
-#[derive(Clone, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct GlobalRequirements {
     fetch: Option<usize>,
     skip: usize,
     satisfied: bool,
     scope: LimitScope,
-}
-
-#[expect(deprecated)]
-impl Default for GlobalRequirements {
-    fn default() -> Self {
-        Self {
-            fetch: None,
-            skip: 0,
-            satisfied: false,
-            scope: LimitScope::Global,
-        }
-    }
 }
 
 #[expect(deprecated)]
