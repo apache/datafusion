@@ -1410,3 +1410,68 @@ SELECT * FROM (VALUES (3)) AS x(a) CROSS JOIN (VALUES (4)) AS y(a);
 ----
 1 2
 3 4
+
+# A fetch over an estimated row count may drop rows, so it must not keep the
+# input's column statistics exact (#28807). The aggregate estimates 1001 groups
+# for 2000 distinct ids, so `Max=Exact(2000)` would be wrong above the TopK.
+statement ok
+set datafusion.execution.parquet.write_row_group_number_distinct_values = true;
+
+query I
+COPY (SELECT value * 2 AS id FROM generate_series(1, 1000))
+TO 'test_files/scratch/limit/fetch_estimate/even.parquet' STORED AS PARQUET;
+----
+1000
+
+query I
+COPY (SELECT value * 2 - 1 AS id FROM generate_series(1, 1000))
+TO 'test_files/scratch/limit/fetch_estimate/odd.parquet' STORED AS PARQUET;
+----
+1000
+
+statement ok
+CREATE EXTERNAL TABLE t_28807 STORED AS PARQUET
+LOCATION 'test_files/scratch/limit/fetch_estimate/';
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.optimizer.enable_topk_dynamic_filter_pushdown = false;
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+statement ok
+set datafusion.explain.show_statistics = true;
+
+query TT
+EXPLAIN SELECT DISTINCT id FROM t_28807 ORDER BY id LIMIT 1500;
+----
+physical_plan
+01)SortExec: TopK(fetch=1500), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false], statistics=[Rows=Inexact(1001), Bytes=Inexact(8008), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(2000)) Null=Exact(0) Distinct=Inexact(1001))]]
+02)--AggregateExec: mode=Single, gby=[id@0 as id], aggr=[], lim=[1500], statistics=[Rows=Inexact(1001), Bytes=Inexact(8008), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(2000)) Null=Exact(0) Distinct=Inexact(1001))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/limit/fetch_estimate/even.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/limit/fetch_estimate/odd.parquet]]}, projection=[id], file_type=parquet, statistics=[Rows=Exact(2000), Bytes=Exact(16000), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(2000)) Null=Exact(0) Distinct=Inexact(1001) ScanBytes=Exact(16000))]]
+
+query I
+SELECT max(id) FROM (SELECT DISTINCT id FROM t_28807 ORDER BY id LIMIT 1500);
+----
+1500
+
+statement ok
+set datafusion.explain.show_statistics = false;
+
+statement ok
+set datafusion.explain.physical_plan_only = false;
+
+statement ok
+reset datafusion.optimizer.enable_topk_dynamic_filter_pushdown;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.parquet.write_row_group_number_distinct_values;
+
+statement ok
+DROP TABLE t_28807;
