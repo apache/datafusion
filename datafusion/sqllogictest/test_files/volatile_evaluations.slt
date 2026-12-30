@@ -246,5 +246,99 @@ SELECT evaluations();
 ----
 1
 
+# https://github.com/apache/datafusion/issues/28931
+# Volatile sort, DISTINCT ON, and window keys must be evaluated once per row
+# instead of once per execution step (TopK filter/heap/merge, each first_value
+# in DISTINCT ON, and repartition/sort/partition-bound search in Window).
+
+statement ok
+SELECT a FROM t ORDER BY counted_volatile(a) LIMIT 5;
+
+query I
+SELECT evaluations();
+----
+10
+
+statement ok
+SELECT count(*) OVER (PARTITION BY counted_volatile(a) % 2) AS c1, sum(a) OVER (PARTITION BY counted_volatile(a) % 2) AS s1 FROM t;
+
+query I
+SELECT evaluations();
+----
+10
+
 statement ok
 DROP TABLE t;
+
+statement ok
+CREATE TABLE t_big AS SELECT value AS id, value % 10 AS k, value % 7 AS v FROM generate_series(1, 10000);
+
+statement ok
+SELECT id FROM t_big ORDER BY counted_volatile(id) LIMIT 200;
+
+query I
+SELECT evaluations();
+----
+10000
+
+statement ok
+SELECT id FROM t_big ORDER BY counted_volatile(id);
+
+query I
+SELECT evaluations();
+----
+10000
+
+query I
+SELECT count(*) AS rows_of_t FROM (SELECT DISTINCT ON (k) k, id, v FROM t_big ORDER BY k, counted_volatile(id)) d WHERE d.id % 10 = d.k AND d.id % 7 = d.v;
+----
+10
+
+query I
+SELECT evaluations();
+----
+10000
+
+query I
+SELECT count(*) AS rows_of_t FROM (SELECT DISTINCT ON (k) k, id, v FROM t_big ORDER BY k, random()) d WHERE d.id % 10 = d.k AND d.id % 7 = d.v;
+----
+10
+
+query I
+SELECT DISTINCT count(*) OVER (PARTITION BY counted_volatile(id) % 2) AS size FROM t_big WHERE id <= 1000;
+----
+500
+
+query I
+SELECT evaluations();
+----
+1000
+
+query BB
+WITH w AS (SELECT count(*) OVER (PARTITION BY random() < 0.5) AS size FROM t_big WHERE id <= 1000)
+SELECT min(size) > 100, count(DISTINCT size) <= 2 FROM w;
+----
+true true
+
+query I
+SELECT sum(rn) FROM (SELECT row_number() OVER (ORDER BY counted_volatile(id)) AS rn FROM t_big WHERE id <= 1000);
+----
+500500
+
+query I
+SELECT evaluations();
+----
+1000
+
+query I
+SELECT count(*) FROM (SELECT k, id, v, row_number() OVER (PARTITION BY k ORDER BY counted_volatile(id)) AS rn FROM t_big) WHERE rn = 1 AND id % 10 = k AND id % 7 = v;
+----
+10
+
+query I
+SELECT evaluations();
+----
+10000
+
+statement ok
+DROP TABLE t_big;

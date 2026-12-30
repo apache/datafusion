@@ -5,14 +5,15 @@
 //! [`ReplaceDistinctWithAggregate`] replaces `DISTINCT ...` with `GROUP BY ...`
 
 use crate::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
+use crate::utils::{next_unique_alias, strip_outer_aliases};
 use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
 use datafusion_common::tree_node::Transformed;
-use datafusion_common::{Column, Dependency, Result};
+use datafusion_common::{Column, Dependency, HashSet, Result};
 use datafusion_expr::expr_rewriter::normalize_cols;
 use datafusion_expr::utils::expand_wildcard;
-use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan};
+use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan, Projection};
 use datafusion_expr::{ExprFunctionExt, Limit, LogicalPlanBuilder, col, lit};
 
 /// Optimizer that replaces logical [[Distinct]] with a logical [[Aggregate]]
@@ -114,12 +115,45 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
             }
             LogicalPlan::Distinct(Distinct::On(DistinctOn {
                 select_expr,
-                on_expr,
-                sort_expr,
-                input,
+                mut on_expr,
+                mut sort_expr,
+                mut input,
                 schema,
             })) => {
                 let expr_cnt = on_expr.len();
+
+                // Materialize volatile `ORDER BY` (and matching `ON`) keys once
+                // in a projection below the aggregate so every `first_value`
+                // sees the same value per row instead of re-evaluating them.
+                if let Some(ref mut sort_exprs) = sort_expr
+                    && sort_exprs.iter().any(|s| s.expr.is_volatile())
+                {
+                    let alias_generator = config.alias_generator();
+                    let input_schema = Arc::clone(input.schema());
+                    let mut proj_exprs: Vec<Expr> =
+                        input_schema.iter().map(Expr::from).collect();
+                    let mut used_aliases = HashSet::new();
+
+                    for (i, sort) in sort_exprs.iter_mut().enumerate() {
+                        if sort.expr.is_volatile() {
+                            let alias = next_unique_alias(
+                                alias_generator,
+                                "__distinct_on_sort_key",
+                                &input_schema,
+                                &mut used_aliases,
+                            );
+                            let orig = std::mem::replace(&mut sort.expr, col(&alias));
+                            if i < expr_cnt {
+                                on_expr[i] = col(&alias);
+                            }
+                            proj_exprs.push(strip_outer_aliases(orig).alias(&alias));
+                        }
+                    }
+
+                    input = Arc::new(LogicalPlan::Projection(Projection::try_new(
+                        proj_exprs, input,
+                    )?));
+                }
 
                 // Construct the aggregation expression to be used to fetch the selected expressions.
                 let first_value_udaf: Arc<datafusion_expr::AggregateUDF> =
@@ -299,5 +333,116 @@ mod tests {
         Limit: skip=0, fetch=1
           TableScan: test
         ")
+    }
+
+    fn registry_ctx() -> RegistryOptimizerContext {
+        RegistryOptimizerContext::new(
+            datafusion_common::config::ConfigOptions::default(),
+            [datafusion_functions_aggregate::first_last::first_value_udaf()],
+        )
+    }
+
+    fn volatile_udf(name: &str) -> datafusion_expr::ScalarUDF {
+        use arrow::datatypes::DataType;
+        use datafusion_expr::{ScalarUDF, Volatility, create_udf};
+        let fun = Arc::new(|_args: &[datafusion_expr::ColumnarValue]| {
+            unimplemented!("not executed in optimizer test")
+        });
+        let udf: ScalarUDF = create_udf(
+            name,
+            vec![DataType::UInt32],
+            DataType::UInt32,
+            Volatility::Volatile,
+            fun,
+        );
+        udf
+    }
+
+    #[test]
+    fn distinct_on_materializes_volatile_sort_key() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let rand = volatile_udf("rand_u32");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .distinct_on(
+                vec![col("a")],
+                vec![col("a"), col("b"), col("c")],
+                Some(vec![
+                    col("a").sort(true, false),
+                    rand.call(vec![col("b")]).sort(true, false),
+                ]),
+            )?
+            .build()?;
+
+        let optimizer_ctx = registry_ctx();
+        let rules: Vec<Arc<dyn crate::OptimizerRule + Send + Sync>> =
+            vec![Arc::new(ReplaceDistinctWithAggregate::new())];
+        assert_optimized_plan_eq_snapshot!(
+            optimizer_ctx,
+            rules,
+            plan,
+            @r"
+        Projection: first_value(test.a) ORDER BY [test.a ASC NULLS LAST, __distinct_on_sort_key_1 ASC NULLS LAST] AS a, first_value(test.b) ORDER BY [test.a ASC NULLS LAST, __distinct_on_sort_key_1 ASC NULLS LAST] AS b, first_value(test.c) ORDER BY [test.a ASC NULLS LAST, __distinct_on_sort_key_1 ASC NULLS LAST] AS c
+          Sort: test.a ASC NULLS LAST
+            Aggregate: groupBy=[[test.a]], aggr=[[first_value(test.a) ORDER BY [test.a ASC NULLS LAST, __distinct_on_sort_key_1 ASC NULLS LAST], first_value(test.b) ORDER BY [test.a ASC NULLS LAST, __distinct_on_sort_key_1 ASC NULLS LAST], first_value(test.c) ORDER BY [test.a ASC NULLS LAST, __distinct_on_sort_key_1 ASC NULLS LAST]]]
+              Projection: test.a, test.b, test.c, rand_u32(test.b) AS __distinct_on_sort_key_1
+                TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn distinct_on_materializes_volatile_on_and_sort_key() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let rand = volatile_udf("rand_u32");
+        let on_key = rand.call(vec![col("a")]);
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .distinct_on(
+                vec![on_key.clone()],
+                vec![col("b"), col("c")],
+                Some(vec![
+                    on_key.sort(true, false),
+                    rand.call(vec![col("b")]).sort(false, true),
+                ]),
+            )?
+            .build()?;
+
+        let optimizer_ctx = registry_ctx();
+        let rules: Vec<Arc<dyn crate::OptimizerRule + Send + Sync>> =
+            vec![Arc::new(ReplaceDistinctWithAggregate::new())];
+        assert_optimized_plan_eq_snapshot!(
+            optimizer_ctx,
+            rules,
+            plan,
+            @r"
+        Projection: first_value(test.b) ORDER BY [__distinct_on_sort_key_1 ASC NULLS LAST, __distinct_on_sort_key_2 DESC NULLS FIRST] AS b, first_value(test.c) ORDER BY [__distinct_on_sort_key_1 ASC NULLS LAST, __distinct_on_sort_key_2 DESC NULLS FIRST] AS c
+          Sort: __distinct_on_sort_key_1 ASC NULLS LAST
+            Aggregate: groupBy=[[__distinct_on_sort_key_1]], aggr=[[first_value(test.b) ORDER BY [__distinct_on_sort_key_1 ASC NULLS LAST, __distinct_on_sort_key_2 DESC NULLS FIRST], first_value(test.c) ORDER BY [__distinct_on_sort_key_1 ASC NULLS LAST, __distinct_on_sort_key_2 DESC NULLS FIRST]]]
+              Projection: test.a, test.b, test.c, rand_u32(test.a) AS __distinct_on_sort_key_1, rand_u32(test.b) AS __distinct_on_sort_key_2
+                TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn distinct_on_volatile_on_without_sort_unchanged() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let rand = volatile_udf("rand_u32");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .distinct_on(vec![rand.call(vec![col("a")])], vec![col("b")], None)?
+            .build()?;
+
+        let optimizer_ctx = registry_ctx();
+        let rules: Vec<Arc<dyn crate::OptimizerRule + Send + Sync>> =
+            vec![Arc::new(ReplaceDistinctWithAggregate::new())];
+        assert_optimized_plan_eq_snapshot!(
+            optimizer_ctx,
+            rules,
+            plan,
+            @r"
+        Projection: first_value(test.b) AS b
+          Aggregate: groupBy=[[rand_u32(test.a)]], aggr=[[first_value(test.b)]]
+            TableScan: test
+        "
+        )
     }
 }

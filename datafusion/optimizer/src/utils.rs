@@ -10,6 +10,7 @@ use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
+use datafusion_common::alias::AliasGenerator;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
@@ -305,6 +306,32 @@ fn evaluate_expr_with_null_column<'a>(
         &PhysicalPlanningContext::default(),
     )?
     .evaluate(&input_batch)
+}
+
+/// Returns an unqualified alias from `alias_generator` that does not collide
+/// with any field name in `schema` or any name already recorded in `used`.
+pub(crate) fn next_unique_alias(
+    alias_generator: &AliasGenerator,
+    prefix: &str,
+    schema: &DFSchema,
+    used: &mut datafusion_common::HashSet<String>,
+) -> String {
+    loop {
+        let candidate = alias_generator.next(prefix);
+        if schema.fields().iter().all(|f| f.name() != &candidate)
+            && used.insert(candidate.clone())
+        {
+            return candidate;
+        }
+    }
+}
+
+/// Strips outer [`Expr::Alias`] wrappers without recursing into child expressions.
+pub(crate) fn strip_outer_aliases(mut expr: Expr) -> Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = *alias.expr;
+    }
+    expr
 }
 
 /// No session timezone is threaded in here on purpose. This runs over a plan the
