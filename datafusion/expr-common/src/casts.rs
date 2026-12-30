@@ -124,17 +124,16 @@ pub fn cast_predicate_preimage(
         PreimageOutcome::Preimage(preimage) => return Ok(Some(preimage)),
     }
 
-    // A declined decimal-to-integer range must keep the cast instead of falling
-    // through to an exact rewrite that would drop truncation buckets.
-    if signed_integer_type_bounds(target_type).is_some()
-        && matches!(
-            unwrap_dictionary_type(source_type),
-            DataType::Decimal128(_, _)
-        )
+    // Never rewrite a decimal-to-signed-integer cast as an exact bound:
+    // truncation is many-to-one, and a declined range must keep the cast.
+    if let DataType::Decimal128(precision, scale) = unwrap_dictionary_type(source_type)
+        && let Some(target_bounds) = signed_integer_type_bounds(target_type)
     {
         return Ok(decimal_to_integer_range_preimage(
             source_type,
-            target_type,
+            *precision,
+            *scale,
+            target_bounds,
             lit_value,
         )
         .map(CastPredicatePreimage::Range));
@@ -261,18 +260,15 @@ fn wrap_dictionary_scalar(source_type: &DataType, scalar: ScalarValue) -> Scalar
 /// hide CAST errors or TRY_CAST nulls.
 fn decimal_to_integer_range_preimage(
     source_type: &DataType,
-    target_type: &DataType,
+    precision: u8,
+    scale: i8,
+    (target_min, target_max): (i128, i128),
     lit_value: &ScalarValue,
 ) -> Option<Interval> {
-    let DataType::Decimal128(precision, scale) = unwrap_dictionary_type(source_type)
-    else {
-        return None;
-    };
-    if *scale <= 0 {
+    if scale <= 0 {
         return None;
     }
 
-    let (target_min, target_max) = signed_integer_type_bounds(target_type)?;
     let literal = match lit_value {
         ScalarValue::Dictionary(_, inner) => inner.as_ref(),
         other => other,
@@ -282,8 +278,8 @@ fn decimal_to_integer_range_preimage(
         return None;
     }
 
-    let bucket_width = 10_i128.checked_pow(u32::try_from(*scale).ok()?)?;
-    let (min, max) = decimal128_value_bounds(*precision)?;
+    let bucket_width = 10_i128.checked_pow(u32::try_from(scale).ok()?)?;
+    let (min, max) = decimal128_value_bounds(precision)?;
     if min.checked_div(bucket_width)? < target_min
         || max.checked_div(bucket_width)? > target_max
     {
@@ -298,7 +294,7 @@ fn decimal_to_integer_range_preimage(
     let bound = |value: i128| {
         wrap_dictionary_scalar(
             source_type,
-            ScalarValue::Decimal128(Some(value), *precision, *scale),
+            ScalarValue::Decimal128(Some(value), precision, scale),
         )
     };
     Interval::try_new(bound(lower), bound(upper)).ok()
