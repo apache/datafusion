@@ -5,6 +5,7 @@
 //! Optimizer rule for type validation and coercion
 
 use arrow::compute::can_cast_types;
+use arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion_expr::binary::BinaryTypeCoercer;
 use itertools::Itertools as _;
 use std::sync::{Arc, LazyLock};
@@ -12,7 +13,10 @@ use std::sync::{Arc, LazyLock};
 use crate::analyzer::AnalyzerRule;
 use crate::utils::{NamePreserver, merge_into_schema};
 
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field,
+    FieldRef, IntervalUnit, Schema, TimeUnit,
+};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
@@ -513,6 +517,23 @@ impl<'a> TypeCoercionRewriter<'a> {
                 .get_input_types()?;
         let left_cast_ok = can_cast_types(left_data_type, &left_type);
         let right_cast_ok = can_cast_types(right_data_type, &right_type);
+        let is_comparison = matches!(
+            op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        );
+
+        let decimal_comparison = is_comparison && left_type.is_decimal();
+        let left_compared_with_float =
+            decimal_comparison && has_float(&right, self.schema);
+        let right_compared_with_float =
+            decimal_comparison && has_float(&left, self.schema);
 
         // handle special cases for
         // * Date +/- int => Date
@@ -525,6 +546,13 @@ impl<'a> TypeCoercionRewriter<'a> {
                 &left_type,
                 &right_type,
             )?
+        } else if is_comparison {
+            cast_comparison_operand(
+                left,
+                left_data_type,
+                &left_type,
+                left_compared_with_float,
+            )?
         } else {
             cast_to_with_type(left, left_data_type, &left_type)?
         };
@@ -536,6 +564,13 @@ impl<'a> TypeCoercionRewriter<'a> {
                 right_data_type,
                 &right_type,
                 &left_type,
+            )?
+        } else if is_comparison {
+            cast_comparison_operand(
+                right,
+                right_data_type,
+                &right_type,
+                right_compared_with_float,
             )?
         } else {
             cast_to_with_type(right, right_data_type, &right_type)?
@@ -888,10 +923,11 @@ impl<'a> TypeCoercionRewriter<'a> {
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
                         Ok(boolean(Expr::InSubquery(InSubquery::new(
-                            Box::new(cast_to_with_type(
+                            Box::new(cast_comparison_operand(
                                 expr.data,
                                 &expr_type,
                                 &common_type,
+                                false,
                             )?),
                             cast_subquery(subquery, &common_type)?,
                             negated,
@@ -924,7 +960,12 @@ impl<'a> TypeCoercionRewriter<'a> {
                     "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
                 ))?;
                 Ok(boolean(Expr::SetComparison(SetComparison::new(
-                    Box::new(cast_to_with_type(expr.data, &expr_type, &common_type)?),
+                    Box::new(cast_comparison_operand(
+                        expr.data,
+                        &expr_type,
+                        &common_type,
+                        false,
+                    )?),
                     cast_subquery(subquery, &common_type)?,
                     op,
                     quantifier,
@@ -1047,11 +1088,22 @@ impl<'a> TypeCoercionRewriter<'a> {
                         "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
                     )
                 })?;
+                let compared_with_float = [&expr.data, &low.data, &high.data]
+                    .into_iter()
+                    .any(|operand| has_float(operand, self.schema));
+                let cast = |operand, operand_type| {
+                    cast_comparison_operand(
+                        operand,
+                        operand_type,
+                        &coercion_type,
+                        compared_with_float,
+                    )
+                };
                 Ok(boolean(Expr::Between(Between::new(
-                    Box::new(cast_to_with_type(expr.data, &expr_type, &coercion_type)?),
+                    Box::new(cast(expr.data, &expr_type)?),
                     negated,
-                    Box::new(cast_to_with_type(low.data, &low_type, &coercion_type)?),
-                    Box::new(cast_to_with_type(high.data, &high_type, &coercion_type)?),
+                    Box::new(cast(low.data, &low_type)?),
+                    Box::new(cast(high.data, &high_type)?),
                 ))))
             }
             Expr::InList(InList {
@@ -1062,8 +1114,11 @@ impl<'a> TypeCoercionRewriter<'a> {
                 let (expr, expr_data_type) = self.coerce_typed(*expr)?;
                 let mut coerced_list = Vec::with_capacity(list.len());
                 let mut list_data_types = Vec::with_capacity(list.len());
+                let mut compared_with_float = has_float(&expr.data, self.schema);
                 for list_expr in list {
                     let (list_expr, list_dt) = self.coerce_typed(list_expr)?;
+                    compared_with_float =
+                        compared_with_float || has_float(&list_expr.data, self.schema);
                     coerced_list.push(list_expr.data);
                     list_data_types.push(list_dt);
                 }
@@ -1083,13 +1138,22 @@ impl<'a> TypeCoercionRewriter<'a> {
                         list_data_types.iter().join(", ")
                     ),
                     Some(coerced_type) => {
-                        let cast_expr =
-                            cast_to_with_type(expr.data, &expr_data_type, &coerced_type)?;
+                        let cast_expr = cast_comparison_operand(
+                            expr.data,
+                            &expr_data_type,
+                            &coerced_type,
+                            compared_with_float,
+                        )?;
                         let cast_list_expr = coerced_list
                             .into_iter()
                             .zip(list_data_types.iter())
                             .map(|(list_expr, list_dt)| {
-                                cast_to_with_type(list_expr, list_dt, &coerced_type)
+                                cast_comparison_operand(
+                                    list_expr,
+                                    list_dt,
+                                    &coerced_type,
+                                    compared_with_float,
+                                )
                             })
                             .collect::<Result<Vec<_>>>()?;
                         Ok(boolean(Expr::InList(InList::new(
@@ -1610,6 +1674,122 @@ fn coerced_argument_fields<F: UDFCoercionExt>(
     Ok(current_fields.into_iter().zip(coerced_fields).collect())
 }
 
+/// Casts an operand of a comparison to `target_type`.
+///
+/// A `CAST` of a `Float64` literal to a decimal scales the binary value of the
+/// float: at scale 15, `1234567.89` becomes `1234567.889999999795200`, which
+/// does not equal a decimal column value `1234567.89`. So a `Float64` literal
+/// compared with a decimal becomes instead the decimal written by its shortest
+/// round-trip representation: `1234567.89` becomes `1234567.890000000000000`.
+///
+/// The literal keeps the `CAST`:
+/// - if its shortest representation has more than 15 significant digits. A
+///   number written with at most 15 significant digits is its own shortest
+///   representation (`DBL_DIG`), but from 16 digits the two can differ:
+///   `999999999999999.875` is written `999999999999999.9`
+/// - if the decimal does not fit `target_type`, for example
+///   `0.1234567890123456`, with 16 fractional digits, at scale 15
+/// - if `compared_with_float`, that is if another operand of the comparison has
+///   a float inside (see [`has_float`])
+fn cast_comparison_operand(
+    expr: Expr,
+    this_type: &DataType,
+    target_type: &DataType,
+    compared_with_float: bool,
+) -> Result<Expr> {
+    if !compared_with_float
+        && let Expr::Literal(value, metadata) = &expr
+        && let Some(decimal) = float_to_exact_decimal(value, target_type)
+    {
+        // The `CAST` this replaces drops the extension type of the float
+        let metadata = metadata.clone().map(|metadata| {
+            let mut metadata = metadata.into_inner();
+            metadata.remove(EXTENSION_TYPE_NAME_KEY);
+            metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+            FieldMetadata::from(metadata)
+        });
+        return Ok(Expr::Literal(decimal, metadata));
+    }
+    cast_to_with_type(expr, this_type, target_type)
+}
+
+/// Returns true if `expr` has a float inside, other than a `Float64` literal on
+/// its own.
+///
+/// A float compared with a decimal is cast from its binary value: with a
+/// `DOUBLE` column `f` holding `1234567.89` and a decimal column `d`, both
+/// `f IN (1234567.89, d)` and `CASE WHEN f > 0 THEN f ELSE d END = 1234567.89`
+/// cast `f` to `1234567.889999999795200`. A literal compared with it must keep
+/// its `CAST` to stay equal to it. This also keeps the `CAST` when the float is
+/// rounded first, as in `CAST(f AS DECIMAL(10, 2)) = 1234567.89`.
+fn has_float(expr: &Expr, schema: &DFSchema) -> bool {
+    if matches!(expr, Expr::Literal(ScalarValue::Float64(_), _)) {
+        return false;
+    }
+    expr.exists(|e| {
+        Ok(e.get_type(schema).map_or(true, |data_type| {
+            let value_type = match &data_type {
+                DataType::Dictionary(_, value_type) => value_type,
+                DataType::RunEndEncoded(_, values) => values.data_type(),
+                data_type => data_type,
+            };
+            value_type.is_floating()
+        }))
+    })
+    .unwrap_or(true)
+}
+
+fn float_to_exact_decimal(
+    value: &ScalarValue,
+    target_type: &DataType,
+) -> Option<ScalarValue> {
+    let (DataType::Decimal32(_, scale)
+    | DataType::Decimal64(_, scale)
+    | DataType::Decimal128(_, scale)
+    | DataType::Decimal256(_, scale)) = target_type
+    else {
+        return None;
+    };
+    let ScalarValue::Float64(Some(v)) = value else {
+        return None;
+    };
+    if !v.is_finite() {
+        return None;
+    }
+    // `Display` writes the shortest representation that parses back to the
+    // same float, without an exponent
+    let text = v.to_string();
+    let significant_digits = text.replace(['-', '.'], "").trim_matches('0').len();
+    let fraction_digits = text.split_once('.').map_or(0, |(_, digits)| digits.len());
+    if significant_digits > 15 || fraction_digits > usize::try_from(*scale).ok()? {
+        return None;
+    }
+    // `parse_decimal` fails if the integer digits exceed the precision
+    match *target_type {
+        DataType::Decimal32(precision, scale) => {
+            parse_decimal::<Decimal32Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal32(Some(value), precision, scale))
+        }
+        DataType::Decimal64(precision, scale) => {
+            parse_decimal::<Decimal64Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal64(Some(value), precision, scale))
+        }
+        DataType::Decimal128(precision, scale) => {
+            parse_decimal::<Decimal128Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal128(Some(value), precision, scale))
+        }
+        DataType::Decimal256(precision, scale) => {
+            parse_decimal::<Decimal256Type>(&text, precision, scale)
+                .ok()
+                .map(|value| ScalarValue::Decimal256(Some(value), precision, scale))
+        }
+        _ => None,
+    }
+}
+
 fn coerce_scalar_function_argument(
     expr: Expr,
     current_field: &FieldRef,
@@ -1708,6 +1888,9 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
     };
 
     let (case_expr, case_type) = coerce_optional(case.expr)?;
+    let mut compared_with_float = case_expr
+        .as_ref()
+        .is_some_and(|case_expr| has_float(case_expr, rewriter.schema));
 
     let mut when_then_exprs = Vec::with_capacity(case.when_then_expr.len());
     let mut when_types = Vec::with_capacity(case.when_then_expr.len());
@@ -1715,6 +1898,8 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
     for (when, then) in case.when_then_expr {
         let (when, when_dt) = rewriter.coerce_typed(*when)?;
         let (then, then_dt) = rewriter.coerce_typed(*then)?;
+        compared_with_float =
+            compared_with_float || has_float(&when.data, rewriter.schema);
         when_then_exprs.push((when.data, then.data));
         when_types.push(when_dt);
         then_types.push(then_dt);
@@ -1769,7 +1954,12 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
         .zip(case_when_coerce_type.as_ref())
         .zip(case_type.as_ref())
         .map(|((case_expr, coercible_type), orig_type)| {
-            cast_to_with_type(case_expr, orig_type, coercible_type)
+            cast_comparison_operand(
+                case_expr,
+                orig_type,
+                coercible_type,
+                compared_with_float,
+            )
         })
         .transpose()?
         .map(Box::new);
@@ -1778,16 +1968,21 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
         .zip(when_types.iter().zip(then_types.iter()))
         .map(|((when, then), (orig_when_type, orig_then_type))| {
             let when_type = case_when_coerce_type.as_ref().unwrap_or(&DataType::Boolean);
-            let when =
-                cast_to_with_type(when, orig_when_type, when_type).map_err(|e| {
-                    DataFusionError::Context(
-                        format!(
-                            "WHEN expressions in CASE couldn't be \
+            let when = cast_comparison_operand(
+                when,
+                orig_when_type,
+                when_type,
+                compared_with_float,
+            )
+            .map_err(|e| {
+                DataFusionError::Context(
+                    format!(
+                        "WHEN expressions in CASE couldn't be \
                          converted to common type ({when_type})"
-                        ),
-                        Box::new(e),
-                    )
-                })?;
+                    ),
+                    Box::new(e),
+                )
+            })?;
             let then = cast_to_with_type(then, orig_then_type, &then_else_coerce_type)?;
             Ok((Box::new(when), Box::new(then)))
         })
@@ -1975,7 +2170,12 @@ fn coerce_multi_column_in_subquery(
         .ok_or(plan_datafusion_err!(
             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
         ))?;
-        args.push(cast_to_with_type(arg, &expr_type, &common_type)?);
+        args.push(cast_comparison_operand(
+            arg,
+            &expr_type,
+            &common_type,
+            false,
+        )?);
         common_types.push(common_type);
     }
     Ok((
@@ -2010,7 +2210,8 @@ mod test {
         AccumulatorFactoryFunction, AggregateUDF, BinaryExpr, Case, ColumnarValue, Expr,
         ExprSchemable, Filter, Limit, LogicalPlan, Operator, ScalarFunctionArgs,
         ScalarUDF, ScalarUDFImpl, Signature, SimpleAggregateUDF, Subquery, Union,
-        Volatility, cast, col, create_udaf, grouping_set, is_true, lit, placeholder,
+        Volatility, cast, col, create_udaf, grouping_set, is_true, lit,
+        lit_with_metadata, placeholder,
     };
     use datafusion_functions_aggregate::average::AvgAccumulator;
 
@@ -2909,6 +3110,66 @@ mod test {
         Projection: CAST(a AS Decimal128(24, 4)) IN ([CAST(Int32(1) AS Decimal128(24, 4)), CAST(Int8(4) AS Decimal128(24, 4)), CAST(Int64(8) AS Decimal128(24, 4))])
           EmptyRelation: rows=0
         ")
+    }
+
+    #[test]
+    fn float32_literal_compared_with_decimal_keeps_cast() -> Result<()> {
+        // The shortest text of a `Float32` is not always its value:
+        // `1234567.9_f32` is `1234567.875`
+        let expr = col("a").eq(lit(1234567.9_f32));
+        let empty = empty_with_type(DataType::Decimal128(10, 3));
+        let plan = LogicalPlan::Filter(Filter::try_new(expr, empty)?);
+        assert_analyzed_plan_eq!(
+            plan,
+            @r"
+        Filter: CAST(a AS Decimal128(14, 7)) = CAST(Float32(1234567.9) AS Decimal128(14, 7))
+          EmptyRelation: rows=0
+        ")
+    }
+
+    #[test]
+    fn float32_literal_subject_keeps_float64_literal_cast() -> Result<()> {
+        // `1234567.9_f32` is `1234567.875`. Both literals are cast from their
+        // binary value, so they stay equal
+        let expr =
+            lit(1234567.9_f32).in_list(vec![lit(1234567.875_f64), col("a")], false);
+        let empty = empty_with_type(DataType::Decimal128(10, 3));
+        let plan = LogicalPlan::Filter(Filter::try_new(expr, empty)?);
+        assert_analyzed_plan_eq!(
+            plan,
+            @r"
+        Filter: CAST(Float32(1234567.9) AS Decimal128(30, 15)) IN ([CAST(Float64(1234567.875) AS Decimal128(30, 15)), CAST(a AS Decimal128(30, 15))])
+          EmptyRelation: rows=0
+        ")
+    }
+
+    #[test]
+    fn float_literal_converted_to_decimal_drops_extension_type() -> Result<()> {
+        let metadata = FieldMetadata::from(std::collections::HashMap::from([
+            (
+                "ARROW:extension:name".to_string(),
+                "arrow.opaque".to_string(),
+            ),
+            ("key".to_string(), "value".to_string()),
+        ]));
+        let expr = col("a").eq(lit_with_metadata(1234567.89_f64, Some(metadata)));
+        let empty = empty_with_type(DataType::Decimal128(10, 2));
+        let plan = LogicalPlan::Filter(Filter::try_new(expr, empty)?);
+        let plan = TypeCoercion::new().analyze(plan, &ConfigOptions::default())?;
+        let LogicalPlan::Filter(Filter { predicate, .. }) = plan else {
+            panic!("expected a filter");
+        };
+        let Expr::BinaryExpr(BinaryExpr { right, .. }) = predicate else {
+            panic!("expected a comparison");
+        };
+        let Expr::Literal(ScalarValue::Decimal128(..), Some(metadata)) = *right else {
+            panic!("expected a decimal literal with metadata, got {right}");
+        };
+        assert_eq!(
+            metadata.inner(),
+            &Metadata::from([("key".to_string(), "value".to_string())])
+        );
+        Ok(())
     }
 
     #[test]
