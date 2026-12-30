@@ -387,8 +387,8 @@ pub struct PruningPredicate<K = Column> {
 
 #[derive(Default)]
 struct PruningExpressionProperties {
-    /// The rewrite is a conservative filter relaxation and cannot prove that
-    /// every row accepted by the pruning expression passes the original filter.
+    /// The rewrite preserves which rows can be TRUE, but not whether rejected
+    /// rows are FALSE or UNKNOWN.
     has_filter_semantics_only: bool,
 }
 
