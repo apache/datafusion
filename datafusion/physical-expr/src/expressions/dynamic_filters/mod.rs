@@ -751,14 +751,25 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             generation,
             run: _,
             expr,
-            producer_schema,
+            mut producer_schema,
             is_complete,
         } = inner.read().clone();
-        // Schema-less callers can still supply an IN list validated against
-        // the original input schema.
+        // An IN list can retain the original input schema even when the
+        // producer does not supply it to the filter.
+        if producer_schema.is_none() {
+            expr.apply(|node| {
+                if let Some(schema) = node
+                    .downcast_ref::<InListExpr>()
+                    .and_then(|list| list.input_schema.as_ref())
+                {
+                    producer_schema = Some(Arc::clone(schema));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
         let producer_schema = producer_schema
             .as_deref()
-            .or_else(|| expr.downcast_ref::<InListExpr>()?.input_schema.as_deref())
             .map(datafusion_proto_models::datafusion_common::Schema::try_from)
             .transpose()?;
         let inner_expr = Box::new(ctx.encode_child(&expr)?);

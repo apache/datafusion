@@ -88,9 +88,13 @@ fn roundtrip_remapped_dynamic_filter_after_update() -> Result<()> {
     let decode_ctx = PhysicalPlanDecodeContext::new(&ctx, &codec);
     let expected = BooleanArray::from(vec![true, true, false]);
 
-    for key_type in [
-        DataType::Int64,
-        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64));
+    for (key_type, nested) in [
+        (DataType::Int64, false),
+        (DataType::Int64, true),
+        (dictionary.clone(), false),
+        (dictionary, true),
     ] {
         let join = RecordBatch::try_from_iter([
             ("a", Arc::clone(&zeros)),
@@ -103,12 +107,17 @@ fn roundtrip_remapped_dynamic_filter_after_update() -> Result<()> {
         let consumer = filter
             .clone()
             .with_new_children(vec![Arc::new(Column::new("id", 0))])?;
-        filter.update(Arc::new(InListExpr::try_new(
+        let in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
             key.clone(),
             vec![lit(1_i64), lit(2_i64)],
             false,
             &join.schema(),
-        )?))?;
+        )?);
+        filter.update(if nested {
+            Arc::new(BinaryExpr::new(lit(true), Operator::And, in_list))
+        } else {
+            in_list
+        })?;
 
         let proto = converter.physical_expr_to_proto(&consumer, &codec)?;
         for batch in [&scan, &reordered] {
