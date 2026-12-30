@@ -29,7 +29,7 @@ use crate::logical_plan::materialized_cte::{MaterializedCte, MaterializedCtePlan
 use crate::logical_plan::{DmlStatement, Statement, WriteOp};
 use crate::type_coercion::other::coerce_union_type;
 use crate::utils::{
-    check_aggregate_and_window_nesting, check_no_window_functions,
+    check_aggregate_and_window_nesting, check_no_window_functions, conjunction,
     enumerate_grouping_sets, expr_to_columns, exprlist_to_fields,
     find_out_reference_exprs, get_unnested_list_field, grouping_set_expr_count,
     grouping_set_to_exprlist, merge_schema, passthrough_field_index, split_conjunction,
@@ -37,8 +37,8 @@ use crate::utils::{
 use crate::{
     BinaryExpr, CreateMemoryTable, CreateView, Execute, Expr, ExprSchemable, GroupingSet,
     LogicalPlanBuilder, Operator, Prepare, TableProviderFilterPushDown, TableSource,
-    WindowFunctionDefinition, build_asof_join_schema, build_join_schema, expr_vec_fmt,
-    requalify_sides_if_needed,
+    WindowFunctionDefinition, binary_expr, build_asof_join_schema, build_join_schema,
+    expr_vec_fmt, requalify_sides_if_needed,
 };
 
 use crate::logical_plan::information_schema::ColumnsDetail;
@@ -161,6 +161,7 @@ pub use datafusion_common::{JoinConstraint, JoinType};
 /// not visit subqueries embedded in expressions. Use
 /// [`LogicalPlan::apply_with_subqueries`] and
 /// [`LogicalPlan::rewrite_with_subqueries`] to include those subqueries.
+/// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
 ///
 /// You can also rewrite plans using the [`tree_node`] API. For example, to
 /// replace the filter predicate in a plan:
@@ -311,8 +312,7 @@ pub enum LogicalPlan {
     /// produces 0 or 1 row. This is used to implement SQL `SELECT`
     /// that has no values in the `FROM` clause.
     EmptyRelation(EmptyRelation),
-    /// Produces the output of running another query.  This is used to
-    /// implement SQL subqueries
+    /// A [`Subquery`] used as a relation, for example in a correlated `LATERAL` join.
     Subquery(Subquery),
     /// Aliased relation provides, or changes, the name of a relation.
     SubqueryAlias(SubqueryAlias),
@@ -487,8 +487,17 @@ impl LogicalPlan {
         exprs
     }
 
-    /// Returns all the out reference(correlated) expressions (recursively) in the current
-    /// logical plan nodes and all its descendant nodes.
+    /// Returns the distinct outer column references ([`Expr::OuterReferenceColumn`])
+    /// in this plan and its descendants by recursively following
+    /// [`LogicalPlan::inputs`].
+    ///
+    /// This method is NOT an exact test for correlation:
+    /// * References inside subqueries embedded in [`Expr`]s are excluded.
+    /// * References inside nested `LATERAL` subqueries are included, even
+    ///   when they refer to relations within this plan.
+    ///
+    /// [Issue #28879](https://github.com/apache/datafusion/issues/28879)
+    /// tracks changes to how DataFusion records outer references.
     pub fn all_out_ref_exprs(self: &LogicalPlan) -> Vec<Expr> {
         let mut exprs = vec![];
         self.apply_expressions(|e| {
@@ -514,7 +523,8 @@ impl LogicalPlan {
 
     /// Returns all inputs / children of this `LogicalPlan` node.
     ///
-    /// Note does not include inputs to inputs, or subqueries.
+    /// Returns only direct inputs. To access subquery blocks in
+    /// expressions, see [`Self::apply_subqueries`].
     pub fn inputs(&self) -> Vec<&LogicalPlan> {
         match self {
             LogicalPlan::Projection(Projection { input, .. }) => vec![input],
@@ -2816,7 +2826,18 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
     Ok(Arc::new(schema))
 }
 
-/// Aliased subquery
+/// Gives a relation a name used to qualify output columns.
+///
+/// Note that despite its name, `SubqueryAlias` can wrap **any** relation.
+///
+/// For example, consider the following clause.
+///
+/// ```sql
+/// FROM orders AS o
+/// ```
+///
+/// The `SubqueryAlias` wraps the scan of `orders` so the query can refer to
+/// `o.id`. No nested query is involved. See [`Subquery`] for nested queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
@@ -4923,6 +4944,37 @@ impl Join {
         self
     }
 
+    /// Returns the comparison [`Operator`] for [`Self::on`] pairs implied by
+    /// [`Self::null_equality`].
+    ///
+    /// Returns [`Operator::Eq`] for [`NullEquality::NullEqualsNothing`] and
+    /// [`Operator::IsNotDistinctFrom`] for [`NullEquality::NullEqualsNull`].
+    pub fn on_operator(&self) -> Operator {
+        match self.null_equality {
+            NullEquality::NullEqualsNothing => Operator::Eq,
+            NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
+        }
+    }
+
+    /// Returns the complete join predicate combining [`Self::on`] and
+    /// [`Self::filter`] with `AND`, or `None` if both are empty.
+    ///
+    /// Each `(left, right)` pair in [`Self::on`] is compared using
+    /// [`Self::on_operator`], followed by [`Self::filter`].
+    ///
+    /// This does not encode [`Self::null_aware`] or
+    /// [`Self::null_aware_value_keys`]. Callers rewriting a null-aware join
+    /// must preserve those fields separately.
+    pub fn predicate(&self) -> Option<Expr> {
+        let op = self.on_operator();
+        conjunction(
+            self.on
+                .iter()
+                .map(|(left, right)| binary_expr(left.clone(), op, right.clone()))
+                .chain(self.filter.clone()),
+        )
+    }
+
     /// Create Join with input which wrapped with projection, this method is used in physical planning only to help
     /// create the physical join.
     pub fn try_new_with_project_input(
@@ -5027,12 +5079,86 @@ impl PartialOrd for Join {
     }
 }
 
-/// Subquery
+/// A nested query block, together with its outer references.
+///
+/// [`Self::subquery`] holds an inner [`LogicalPlan`] that the enclosing query
+/// can use as an expression or relation.
+///
+/// See the [Working with subqueries] section of the library user guide for
+/// an introduction including example SQL and plans.
+///
+/// # Subqueries in expressions
+///
+/// Subqueries can appear in several different [`Expr`] variants:
+///
+/// | SQL example                             | Expression               |
+/// | --------------------------------------- | ------------------------ |
+/// | `(SELECT max(price) FROM items)`        | [`Expr::ScalarSubquery`] |
+/// | `EXISTS (SELECT 1 FROM items)`          | [`Expr::Exists`]         |
+/// | `id IN (SELECT order_id FROM items)`    | [`Expr::InSubquery`]     |
+/// | `price > ALL (SELECT price FROM items)` | [`Expr::SetComparison`]  |
+///
+/// # Subqueries as relations
+///
+/// Subqueries can also be used as relations in the `FROM` clause. For example,
+/// `SELECT id FROM orders` is used as a relation (similarly to a table) in both
+/// of the following queries:
+///
+/// ```sql
+/// SELECT * FROM (SELECT id FROM orders) o
+/// ```
+///
+/// ```sql
+/// SELECT *
+/// FROM (SELECT id FROM orders) o JOIN items i ON o.id = i.order_id
+/// ```
+///
+/// Since these subqueries are uncorrelated (don't refer to outer relations), the
+/// planner uses  [`SubqueryAlias`] rather than [`Subquery`].
+/// A relation is wrapped in [`LogicalPlan::Subquery`] only
+/// when it references columns of the outer scope. See [`Self::is_correlated`] for more details.
+///
+/// [Working with subqueries]: https://datafusion.apache.org/library-user-guide/query-optimizer.html#working-with-subqueries
+///
+/// # Correlated subqueries
+///
+/// It is possible for a subquery to reference columns from relations in the
+/// **outer query** block. Such a subquery is called a *correlated subquery*.
+/// Semantically, correlated subqueries are evaluated once for each row of the
+/// outer query, though DataFusion and many other engines rewrite them into
+/// joins or other structures that can be evaluated more efficiently.
+///
+/// For example, the reference `o.id` in the subquery references the
+/// relation `orders o` in the outer query.
+///
+/// ```sql
+/// SELECT * FROM orders o
+/// WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
+/// ```
+///
+/// In this case, the expression `i.order_id` is a local column (represented as
+/// [`Expr::Column`]), and `o.id` is an outer column (represented as
+/// [`Expr::OuterReferenceColumn`]). The outer filter's [`Expr::Exists`] stores
+/// the inner query in [`Exists::subquery`](crate::expr::Exists::subquery).
+/// [`Self::outer_ref_columns`] records the reference to `o.id`.
+///
+/// # Traversing `LogicalPlan`s with subqueries
+///
+/// Because subqueries can appear in expressions, they are not all reachable by
+/// [`LogicalPlan::inputs`], which returns only direct plan inputs. To visit
+/// both types of subqueries recursively, see
+/// [`LogicalPlan::apply_with_subqueries`].
+///
+/// For more on decorrelation, see the
+/// [`decorrelate` module](https://docs.rs/datafusion-optimizer/latest/datafusion_optimizer/decorrelate/index.html).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct Subquery {
     /// The subquery
     pub subquery: Arc<LogicalPlan>,
-    /// The outer references used in the subquery
+    /// Outer column references, collected by
+    /// [`LogicalPlan::all_out_ref_exprs`].
+    ///
+    /// See that method for more details.
     pub outer_ref_columns: Vec<Expr>,
     /// Span information for subquery projection columns
     pub spans: Spans,
@@ -5074,14 +5200,10 @@ impl Subquery {
         }
     }
 
-    /// Returns `true` if this subquery references columns from an outer query scope.
+    /// Returns `true` if [`Self::outer_ref_columns`] is non-empty.
     ///
-    /// Correlated subqueries form a correlation scope boundary and must be
-    /// decorrelated before physical planning. Uncorrelated subqueries act as
-    /// plain (optionally aliased) relations.
-    ///
-    /// See [`Subquery`] for more details about how DataFusion represents subqueries in
-    /// logical plans.
+    /// See [`LogicalPlan::all_out_ref_exprs`] for limitations of using
+    /// outer references to determine correlation.
     pub fn is_correlated(&self) -> bool {
         !self.outer_ref_columns.is_empty()
     }
@@ -7608,6 +7730,72 @@ mod tests {
 
             assert_eq!(join.null_equality, NullEquality::NullEqualsNull);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_join_predicate() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let left = Arc::new(table_scan(Some("t1"), &schema, None)?.build()?);
+        let right = Arc::new(table_scan(Some("t2"), &schema, None)?.build()?);
+        let make_join =
+            |on: Vec<(Expr, Expr)>, filter: Option<Expr>, null_equality: NullEquality| {
+                Join::try_new(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    on,
+                    filter,
+                    JoinType::Inner,
+                    JoinConstraint::On,
+                    null_equality,
+                    false,
+                )
+            };
+
+        let empty = make_join(vec![], None, NullEquality::NullEqualsNothing)?;
+        assert_eq!(empty.on_operator(), Operator::Eq);
+        assert_eq!(empty.predicate(), None);
+
+        let filter = col("t1.b").gt(lit(0_i32));
+        let filter_only = make_join(
+            vec![],
+            Some(filter.clone()),
+            NullEquality::NullEqualsNothing,
+        )?;
+        assert_eq!(filter_only.predicate(), Some(filter.clone()));
+
+        let eq_join = make_join(
+            vec![(col("t1.a"), col("t2.a")), (col("t1.b"), col("t2.b"))],
+            Some(filter.clone()),
+            NullEquality::NullEqualsNothing,
+        )?;
+        assert_eq!(
+            eq_join.predicate(),
+            Some(
+                col("t1.a")
+                    .eq(col("t2.a"))
+                    .and(col("t1.b").eq(col("t2.b")))
+                    .and(filter.clone())
+            )
+        );
+
+        let null_eq_join = make_join(
+            vec![(col("t1.a"), col("t2.a"))],
+            Some(filter.clone()),
+            NullEquality::NullEqualsNull,
+        )?;
+        assert_eq!(null_eq_join.on_operator(), Operator::IsNotDistinctFrom);
+        assert_eq!(
+            null_eq_join.predicate(),
+            Some(
+                binary_expr(col("t1.a"), Operator::IsNotDistinctFrom, col("t2.a"))
+                    .and(filter)
+            )
+        );
 
         Ok(())
     }

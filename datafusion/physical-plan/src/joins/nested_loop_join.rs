@@ -842,18 +842,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
         // can create new unmatched rows. Only route filters to output-preserving
         // inputs; unlike a hash join, an NLJ has no equijoin keys to translate
         // filters onto the other input of a semi join.
-        let (left_preserved, right_preserved) = match self.join_type {
-            JoinType::Inner => (true, true),
-            JoinType::Left
-            | JoinType::LeftSemi
-            | JoinType::LeftAnti
-            | JoinType::LeftMark => (true, false),
-            JoinType::Right
-            | JoinType::RightSemi
-            | JoinType::RightAnti
-            | JoinType::RightMark => (false, true),
-            JoinType::Full => (false, false),
-        };
+        let (left_preserved, right_preserved) = self.join_type.lr_is_preserved();
         let output_indices: Vec<_> = match &self.projection {
             Some(projection) => projection.to_vec(),
             None => (0..self.column_indices.len()).collect(),

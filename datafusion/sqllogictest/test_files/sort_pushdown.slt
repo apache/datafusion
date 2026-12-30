@@ -2704,6 +2704,63 @@ SELECT * FROM te_inferred_multi ORDER BY id ASC;
 9 900
 10 1000
 
+# Test E.5: A file with no ordering blocks the inferred ordering only if the
+# scan reads it. `unsorted.parquet` has no sorting_columns metadata.
+statement ok
+COPY (SELECT * FROM te_src_a ORDER BY id ASC)
+TO 'test_files/scratch/sort_pushdown/te_inferred_mixed/sorted.parquet';
+
+statement ok
+CREATE TABLE te_src_unsorted(id INT, value INT) AS VALUES (103, 1030), (101, 1010);
+
+statement ok
+COPY te_src_unsorted
+TO 'test_files/scratch/sort_pushdown/te_inferred_mixed/unsorted.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE te_inferred_mixed(id INT, value INT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown/te_inferred_mixed/';
+
+query TT
+EXPLAIN SELECT * FROM te_inferred_mixed ORDER BY id ASC;
+----
+logical_plan
+01)Sort: te_inferred_mixed.id ASC NULLS LAST
+02)--TableScan: te_inferred_mixed projection=[id, value]
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/te_inferred_mixed/sorted.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/te_inferred_mixed/unsorted.parquet]]}, projection=[id, value], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
+
+# File statistics prune `unsorted.parquet`, so the scan keeps the ordering of
+# the other file.
+query TT
+EXPLAIN SELECT * FROM te_inferred_mixed WHERE id < 100 ORDER BY id ASC;
+----
+logical_plan
+01)Sort: te_inferred_mixed.id ASC NULLS LAST
+02)--Filter: te_inferred_mixed.id < Int32(100)
+03)----TableScan: te_inferred_mixed projection=[id, value], partial_filters=[te_inferred_mixed.id < Int32(100)]
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+02)--FilterExec: id@0 < 100
+03)----RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, maintains_sort_order=true
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/te_inferred_mixed/sorted.parquet]]}, projection=[id, value], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=id@0 < 100, pruning_predicate=id_null_count@1 != row_count@2 AND id_min@0 < 100, required_guarantees=[]
+
+query II
+SELECT * FROM te_inferred_mixed WHERE id < 100 ORDER BY id ASC;
+----
+1 100
+2 200
+3 300
+
+statement ok
+DROP TABLE te_inferred_mixed;
+
+statement ok
+DROP TABLE te_src_unsorted;
+
 # Cleanup Test E
 statement ok
 DROP TABLE te_src_a;

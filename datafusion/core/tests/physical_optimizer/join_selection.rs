@@ -44,7 +44,7 @@ use datafusion_physical_plan::displayable;
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::utils::JoinFilter;
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+    HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
 };
 use datafusion_physical_plan::operator_statistics::{
     ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
@@ -2372,16 +2372,23 @@ async fn join_selection_swaps_larger_single_partition_input() -> Result<()> {
     Ok(())
 }
 
-/// A cross join as `EnsureRequirements` leaves it: the larger input, merged into
-/// one partition, is the build side of the smaller input `probe`.
+/// A cross join (an inner nested loop join without a filter) as
+/// `EnsureRequirements` leaves it: the larger input, merged into one partition,
+/// is the build side of the smaller input `probe`.
 fn enforced_cross_join(
     big: Arc<dyn ExecutionPlan>,
     probe: Arc<dyn ExecutionPlan>,
 ) -> Arc<dyn ExecutionPlan> {
-    Arc::new(CrossJoinExec::new(
-        Arc::new(CoalescePartitionsExec::new(big)),
-        probe,
-    ))
+    Arc::new(
+        NestedLoopJoinExec::try_new(
+            Arc::new(CoalescePartitionsExec::new(big)),
+            probe,
+            None,
+            &JoinType::Inner,
+            None,
+        )
+        .unwrap(),
+    )
 }
 
 /// The join's output had two partitions without a key, which nothing above it
@@ -2395,7 +2402,7 @@ fn join_selection_after_enforcement_drops_merge_from_probe_side() -> Result<()> 
     let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
     assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
     ProjectionExec: expr=[big_col@1 as big_col, small_col@0 as small_col]
-      CrossJoinExec
+      NestedLoopJoinExec: join_type=Inner
         CoalescePartitionsExec
           StatisticsExec: col_count=1, row_count=Inexact(1024)
         StatisticsExec: col_count=1, row_count=Inexact(262144)
@@ -2419,7 +2426,7 @@ fn join_selection_after_enforcement_keeps_join_with_hash_partitioned_output() ->
 
     let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
     assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
-    CrossJoinExec
+    NestedLoopJoinExec: join_type=Inner
       CoalescePartitionsExec
         StatisticsExec: col_count=1, row_count=Inexact(262144)
       RepartitionExec: partitioning=Hash([small_col@0], 2), input_partitions=2
