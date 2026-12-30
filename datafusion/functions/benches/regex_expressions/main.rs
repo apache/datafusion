@@ -14,11 +14,13 @@ use criterion::criterion_main;
 mod regexp_count;
 mod regexp_instr;
 mod regexp_match;
+mod regexp_replace;
 mod regx;
 
 criterion_main!(
     regexp_count::benches,
     regexp_instr::benches,
     regexp_match::benches,
+    regexp_replace::benches,
     regx::benches,
 );
