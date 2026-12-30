@@ -25,7 +25,7 @@ use itertools::Itertools;
 #[tokio::test]
 async fn test_repartition_memory_limit() {
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_limit(1024 * 1024, 1.0)
+        .with_memory_limit(256 * 1024, 1.0)
         .build()
         .unwrap();
     let config = SessionConfig::new()
