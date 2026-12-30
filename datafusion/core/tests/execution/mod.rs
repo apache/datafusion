@@ -6,4 +6,5 @@ mod coop;
 mod datasource_split;
 mod logical_plan;
 mod register_arrow;
+mod union_without_empty_inputs;
 mod window_nested_range;

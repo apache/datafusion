@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Integration tests for the [`EliminateEmptyUnionChild`] physical optimizer rule.
-//! Cases that SQL can express are in `eliminate_empty_union_child.slt`.
+//! Tests for [`UnionExec::try_new_without_empty_inputs`], which the physical
+//! planner uses to create a union. Cases that SQL can express are in
+//! `union_without_empty_inputs.slt`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,14 +14,11 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::Operator;
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{BinaryExpr, col, lit};
-use datafusion_physical_optimizer::PhysicalOptimizerRule;
-use datafusion_physical_optimizer::eliminate_empty_union_child::EliminateEmptyUnionChild;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
@@ -33,51 +31,64 @@ use datafusion_physical_plan::{ExecutionPlan, collect, displayable};
 use insta::assert_snapshot;
 
 /// The empty input can be a bare [`EmptyExec`], or sit under operators that
-/// produce no rows without input. The nested union is visited first and is an
-/// [`EmptyExec`] by the time the filter above it is checked.
+/// produce no rows without input.
 #[tokio::test]
-async fn removes_empty_inputs() -> Result<()> {
+async fn leaves_out_empty_inputs() -> Result<()> {
     let filtered = Arc::new(FilterExec::try_new(
         Arc::new(BinaryExpr::new(
             col("a", &schema())?,
             Operator::Gt,
             lit(0i64),
         )),
-        UnionExec::try_new(vec![empty(), empty()])?,
+        empty(),
     )?);
     let limited = Arc::new(LocalLimitExec::new(filtered, 10));
-    let union = UnionExec::try_new(vec![empty(), data(&[1, 2])?, limited])?;
 
-    let optimized = optimize(&union)?;
-    assert_snapshot!(plan_string(&optimized), @"DataSourceExec: partitions=1, partition_sizes=[1]");
-    assert_eq!(rows(optimized).await?, rows(union).await?);
+    assert_snapshot!(before_and_after(vec![empty(), data(&[1, 2])?, limited]).await?, @r"
+    before:
+    UnionExec
+      EmptyExec
+      DataSourceExec: partitions=1, partition_sizes=[1]
+      LocalLimitExec: fetch=10
+        FilterExec: a@0 > 0
+          EmptyExec
+    after:
+    DataSourceExec: partitions=1, partition_sizes=[1]
+    ");
     Ok(())
 }
 
 #[tokio::test]
 async fn keeps_union_of_remaining_inputs() -> Result<()> {
-    let union = UnionExec::try_new(vec![data(&[1, 2])?, empty(), data(&[3])?])?;
-
-    let optimized = optimize(&union)?;
-    assert_snapshot!(plan_string(&optimized), @r"
+    assert_snapshot!(before_and_after(vec![data(&[1, 2])?, empty(), data(&[3])?]).await?, @r"
+    before:
+    UnionExec
+      DataSourceExec: partitions=1, partition_sizes=[1]
+      EmptyExec
+      DataSourceExec: partitions=1, partition_sizes=[1]
+    after:
     UnionExec
       DataSourceExec: partitions=1, partition_sizes=[1]
       DataSourceExec: partitions=1, partition_sizes=[1]
     ");
-    assert_eq!(rows(optimized).await?, rows(union).await?);
     Ok(())
 }
 
-/// A nested union with only empty inputs is itself an empty input.
+/// A union with only empty inputs is an [`EmptyExec`], so a union above it
+/// leaves it out as well: the planner creates the inner union first.
 #[tokio::test]
 async fn replaces_union_of_empty_inputs() -> Result<()> {
-    let nested = UnionExec::try_new(vec![empty(), empty()])?;
-    let union = UnionExec::try_new(vec![nested, empty()])?;
+    let nested = UnionExec::try_new_without_empty_inputs(vec![empty(), empty()])?;
+    assert_snapshot!(plan_string(&nested), @"EmptyExec");
 
-    let optimized = optimize(&union)?;
-    assert_snapshot!(plan_string(&optimized), @"EmptyExec");
-    assert_eq!(optimized.schema(), union.schema());
-    assert_eq!(rows(optimized).await?, rows(union).await?);
+    assert_snapshot!(before_and_after(vec![nested, empty()]).await?, @r"
+    before:
+    UnionExec
+      EmptyExec
+      EmptyExec
+    after:
+    EmptyExec
+    ");
     Ok(())
 }
 
@@ -124,42 +135,42 @@ async fn keeps_aggregate_that_counts_an_empty_input() -> Result<()> {
             vec![0, 1, 1, 2],
         ),
     ] {
-        let union = UnionExec::try_new(vec![empty_input, other_input])?;
-
-        let optimized = optimize(&union)?;
-        assert_eq!(
-            counts(optimized).await?,
-            expected,
-            "{}",
-            plan_string(&union)
-        );
+        let union =
+            UnionExec::try_new_without_empty_inputs(vec![empty_input, other_input])?;
+        let plan = plan_string(&union);
+        assert_eq!(counts(union).await?, expected, "{plan}");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn removes_grouped_aggregate_over_empty_input() -> Result<()> {
+async fn leaves_out_grouped_aggregate_over_empty_input() -> Result<()> {
     let group_by =
         PhysicalGroupBy::new_single(vec![(col("a", &schema())?, "a".to_string())]);
-    let union = UnionExec::try_new(vec![
+    let inputs = vec![
         count(AggregateMode::Single, group_by.clone(), empty())?,
         count(AggregateMode::Single, group_by, data(&[1, 1, 2])?)?,
-    ])?;
+    ];
 
-    let optimized = optimize(&union)?;
-    assert_snapshot!(plan_string(&optimized), @r"
+    assert_snapshot!(before_and_after(inputs).await?, @r"
+    before:
+    UnionExec
+      AggregateExec: mode=Single, gby=[a@0 as a], aggr=[count]
+        EmptyExec
+      AggregateExec: mode=Single, gby=[a@0 as a], aggr=[count]
+        DataSourceExec: partitions=1, partition_sizes=[1]
+    after:
     AggregateExec: mode=Single, gby=[a@0 as a], aggr=[count]
       DataSourceExec: partitions=1, partition_sizes=[1]
     ");
-    assert_eq!(rows(optimized).await?, rows(union).await?);
     Ok(())
 }
 
 /// The union takes nullability and metadata from all of its inputs. They must
-/// survive the removal of the input that they came from; otherwise the
-/// optimizer's schema check fails the query.
+/// survive when the input that they came from is left out; otherwise the plan
+/// no longer has the schema of the query.
 #[tokio::test]
-async fn keeps_schema_of_removed_input() -> Result<()> {
+async fn keeps_schema_of_input_left_out() -> Result<()> {
     let tagged = Arc::new(Schema::new_with_metadata(
         vec![
             Field::new("a", DataType::Int64, true)
@@ -172,19 +183,25 @@ async fn keeps_schema_of_removed_input() -> Result<()> {
         Arc::clone(&not_null),
         vec![Arc::new(Int64Array::from(vec![1, 2]))],
     )?;
-    let union = UnionExec::try_new(vec![
+    let inputs: Vec<Arc<dyn ExecutionPlan>> = vec![
         MemorySourceConfig::try_new_exec(&[vec![batch]], not_null, None)?,
         Arc::new(EmptyExec::new(Arc::clone(&tagged))),
-    ])?;
-    assert_eq!(union.schema(), tagged);
+    ];
+    assert_eq!(
+        UnionExec::try_new_without_empty_inputs(inputs.clone())?.schema(),
+        tagged
+    );
 
-    let optimized = optimize(&union)?;
-    assert_snapshot!(plan_string(&optimized), @r"
+    assert_snapshot!(before_and_after(inputs).await?, @r"
+    before:
+    UnionExec
+      ProjectionExec: expr=[CAST(a@0 AS Int64;N) as a]
+        DataSourceExec: partitions=1, partition_sizes=[1]
+      EmptyExec
+    after:
     ProjectionExec: expr=[CAST(a@0 AS Int64;N) as a]
       DataSourceExec: partitions=1, partition_sizes=[1]
     ");
-    assert_eq!(optimized.schema(), tagged);
-    assert_eq!(rows(optimized).await?, rows(union).await?);
     Ok(())
 }
 
@@ -199,12 +216,27 @@ async fn keeps_input_with_unknown_cardinality_effect() -> Result<()> {
     let analyze = || -> Arc<dyn ExecutionPlan> {
         Arc::new(AnalyzeExec::builder(false, false, empty(), Arc::clone(&report)).build())
     };
-    let union = UnionExec::try_new(vec![analyze(), analyze()])?;
+    let union = UnionExec::try_new_without_empty_inputs(vec![analyze(), analyze()])?;
 
-    let optimized = optimize(&union)?;
-    let reports = collect(optimized, Arc::new(Default::default())).await?;
+    let reports = collect(union, Arc::new(Default::default())).await?;
     assert_eq!(reports.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     Ok(())
+}
+
+/// Creates the union of `inputs` with and without its empty inputs, checks
+/// that both have the same schema and return the same rows, and returns the
+/// two plans.
+async fn before_and_after(inputs: Vec<Arc<dyn ExecutionPlan>>) -> Result<String> {
+    let before = UnionExec::try_new(inputs.clone())?;
+    let after = UnionExec::try_new_without_empty_inputs(inputs)?;
+    let plans = format!(
+        "before:\n{}after:\n{}",
+        plan_string(&before),
+        plan_string(&after)
+    );
+    assert_eq!(after.schema(), before.schema(), "{plans}");
+    assert_eq!(rows(after).await?, rows(before).await?, "{plans}");
+    Ok(plans)
 }
 
 fn schema() -> SchemaRef {
@@ -262,10 +294,6 @@ async fn counts(plan: Arc<dyn ExecutionPlan>) -> Result<Vec<i64>> {
         .collect::<Vec<_>>();
     counts.sort_unstable();
     Ok(counts)
-}
-
-fn optimize(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    EliminateEmptyUnionChild::new().optimize(Arc::clone(plan), &ConfigOptions::new())
 }
 
 fn plan_string(plan: &Arc<dyn ExecutionPlan>) -> String {

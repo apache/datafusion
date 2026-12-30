@@ -1989,7 +1989,11 @@ impl DefaultPhysicalPlanner {
             }
 
             // N Children
-            LogicalPlan::Union(_) => UnionExec::try_new(children.vec())?,
+            // The children are physical plans by now, so an input that only
+            // turned out to be empty when its scan was created can be left out.
+            LogicalPlan::Union(_) => {
+                UnionExec::try_new_without_empty_inputs(children.vec())?
+            }
             LogicalPlan::Extension(Extension { node }) => {
                 let mut maybe_plan = None;
                 let children = children.vec();

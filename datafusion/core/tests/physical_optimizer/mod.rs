@@ -8,7 +8,6 @@
 mod aggregate_statistics;
 mod combine_partial_final_agg;
 mod eliminate_constant_join;
-mod eliminate_empty_union_child;
 #[expect(clippy::needless_pass_by_value)]
 mod enforce_distribution;
 mod enforce_sorting;

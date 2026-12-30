@@ -7,28 +7,28 @@
 # listed when the physical plan is created.
 
 statement ok
-COPY (SELECT 1 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t1/p=1/data.parquet' STORED AS PARQUET;
+COPY (SELECT 1 AS a) TO 'test_files/scratch/union_without_empty_inputs/t1/p=1/data.parquet' STORED AS PARQUET;
 
 statement ok
-COPY (SELECT 2 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t1/p=2/data.parquet' STORED AS PARQUET;
+COPY (SELECT 2 AS a) TO 'test_files/scratch/union_without_empty_inputs/t1/p=2/data.parquet' STORED AS PARQUET;
 
 statement ok
-COPY (SELECT 10 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t2/p=1/data.parquet' STORED AS PARQUET;
+COPY (SELECT 10 AS a) TO 'test_files/scratch/union_without_empty_inputs/t2/p=1/data.parquet' STORED AS PARQUET;
 
 statement ok
-COPY (SELECT 30 AS a) TO 'test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet' STORED AS PARQUET;
+COPY (SELECT 30 AS a) TO 'test_files/scratch/union_without_empty_inputs/t2/p=3/data.parquet' STORED AS PARQUET;
 
 statement ok
 CREATE EXTERNAL TABLE t1
 STORED AS PARQUET
 PARTITIONED BY (p)
-LOCATION 'test_files/scratch/eliminate_empty_union_child/t1/';
+LOCATION 'test_files/scratch/union_without_empty_inputs/t1/';
 
 statement ok
 CREATE EXTERNAL TABLE t2
 STORED AS PARQUET
 PARTITIONED BY (p)
-LOCATION 'test_files/scratch/eliminate_empty_union_child/t2/';
+LOCATION 'test_files/scratch/union_without_empty_inputs/t2/';
 
 # One input is left: the union is replaced by it.
 query TT
@@ -38,7 +38,7 @@ logical_plan
 01)Union
 02)--TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)]
 03)--TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)]
-physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_without_empty_inputs/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet
 
 query I
 SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 3;
@@ -70,8 +70,8 @@ logical_plan
 04)--TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)]
 physical_plan
 01)UnionExec
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t1/p=1/data.parquet]]}, projection=[a], file_type=parquet
-03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_without_empty_inputs/t1/p=1/data.parquet]]}, projection=[a], file_type=parquet
+03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_without_empty_inputs/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet
 
 query I rowsort
 SELECT a FROM t1 WHERE p = 1 UNION ALL SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM t2 WHERE p = 3;
@@ -91,7 +91,7 @@ logical_plan
 05)--------TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)], partial_filters=[t1.a > Int64(0)]
 06)--Projection: t2.a, Int64(1) AS count(*)
 07)----TableScan: t2 projection=[a], full_filters=[CAST(t2.p AS Int64) = Int64(3)]
-physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a, 1 as count(*)], file_type=parquet
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_without_empty_inputs/t2/p=3/data.parquet]]}, projection=[a, 1 as count(*)], file_type=parquet
 
 query II
 SELECT a, count(*) FROM t1 WHERE p = 3 AND a > 0 GROUP BY a UNION ALL SELECT a, 1 FROM t2 WHERE p = 3;
@@ -125,7 +125,7 @@ physical_plan
 07)--------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
 08)----------FilterExec: a@0 > 0, projection=[]
 09)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-10)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet, predicate=a@0 > 0, pruning_predicate=a_null_count@1 != row_count@2 AND a_max@0 > 0, required_guarantees=[]
+10)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_without_empty_inputs/t2/p=3/data.parquet]]}, projection=[a], file_type=parquet, predicate=a@0 > 0, pruning_predicate=a_null_count@1 != row_count@2 AND a_max@0 > 0, required_guarantees=[]
 
 query I rowsort
 SELECT count(*) FROM t1 WHERE p = 3 AND a > 0 UNION ALL SELECT count(*) FROM t2 WHERE p = 3 AND a > 0;
@@ -147,7 +147,7 @@ CREATE EXTERNAL TABLE sorted
 STORED AS PARQUET
 PARTITIONED BY (p)
 WITH ORDER (a ASC)
-LOCATION 'test_files/scratch/eliminate_empty_union_child/t2/';
+LOCATION 'test_files/scratch/union_without_empty_inputs/t2/';
 
 query TT
 EXPLAIN SELECT a FROM (SELECT a FROM t1 WHERE p = 3 UNION ALL SELECT a FROM sorted WHERE p = 3) ORDER BY a;
@@ -157,7 +157,7 @@ logical_plan
 02)--Union
 03)----TableScan: t1 projection=[a], full_filters=[CAST(t1.p AS Int64) = Int64(3)]
 04)----TableScan: sorted projection=[a], full_filters=[CAST(sorted.p AS Int64) = Int64(3)]
-physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/eliminate_empty_union_child/t2/p=3/data.parquet]]}, projection=[a], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/union_without_empty_inputs/t2/p=3/data.parquet]]}, projection=[a], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
 
 statement ok
 DROP TABLE sorted;
