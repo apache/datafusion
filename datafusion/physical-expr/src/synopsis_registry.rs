@@ -41,10 +41,12 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Schema};
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
+use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::synopsis::{ExprSynopsis, SynopsisArgs};
 
 use crate::projection::bounds_statistics;
+use crate::utils::range_distinct_count;
 
 /// Result of attempting to compute a synopsis with a [`SynopsisProvider`],
 /// the expression-level counterpart of `StatisticsResult`.
@@ -194,6 +196,9 @@ impl<'a> SynopsisContext<'a> {
         if result.is_none() {
             result = self.compute_from_children(expr, &data_type);
         }
+        if let Some(synopsis) = result.as_mut() {
+            self.fill_missing_distinct_count(synopsis);
+        }
 
         self.cache
             .borrow_mut()
@@ -260,6 +265,38 @@ impl<'a> SynopsisContext<'a> {
             return synopsis;
         }
         self.merge_evaluated_range(expr, &child_synopses, data_type, synopsis)
+    }
+
+    /// Bounds the distinct count by the number of values in the range, or in
+    /// the type for a Boolean. A missing distinct count becomes that number
+    /// when it is below the input row count: a larger number says nothing
+    /// new, since there is at most one value per row.
+    fn fill_missing_distinct_count(&self, synopsis: &mut ExprSynopsis) {
+        let cardinality = range_distinct_count(&synopsis.column).or_else(|| {
+            (synopsis.data_type == DataType::Boolean)
+                .then(|| {
+                    Interval::make_unbounded(&DataType::Boolean)
+                        .ok()?
+                        .cardinality()
+                })
+                .flatten()
+                .and_then(|count| usize::try_from(count).ok())
+        });
+        let Some(cardinality) = cardinality else {
+            return;
+        };
+        if let Some(&ndv) = synopsis.column.distinct_count.get_value() {
+            if cardinality < ndv {
+                synopsis.column.distinct_count = Precision::Inexact(cardinality);
+            }
+            return;
+        }
+        let Some(&rows) = self.args.input_stats().num_rows.get_value() else {
+            return;
+        };
+        if cardinality < rows {
+            synopsis.column.distinct_count = Precision::Inexact(cardinality);
+        }
     }
 
     /// Fills a missing range of a provider's answer for a non-leaf `expr`,
@@ -919,6 +956,49 @@ mod tests {
             synopsis.column.max_value,
             Precision::Inexact(ScalarValue::Int64(Some(399))),
             "the missing maximum comes from evaluate_bounds"
+        );
+    }
+
+    // A missing distinct count is the number of values the range holds, or
+    // the type holds for a Boolean, when that is below the row count.
+    #[test]
+    fn distinct_count_from_the_size_of_the_range() {
+        let int = |v: i32| ScalarValue::Int32(Some(v));
+        let range = |min: i32, max: i32| ColumnStatistics {
+            min_value: Precision::Exact(int(min)),
+            max_value: Precision::Exact(int(max)),
+            ..ColumnStatistics::new_unknown()
+        };
+        let stats = Statistics {
+            num_rows: Precision::Exact(10_000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![range(0, 99), range(200, 300), range(0, 1_000_000)],
+        };
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]);
+        let ctx = SynopsisContext::new(&stats, &schema);
+        let ndv = |expr: &Arc<dyn PhysicalExpr>| {
+            ctx.compute(expr).map(|s| s.column.distinct_count)
+        };
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let c: Arc<dyn PhysicalExpr> = Arc::new(Column::new("c", 2));
+
+        let sum: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Plus, b));
+        assert_eq!(ndv(&sum), Some(Precision::Inexact(200)), "[200, 399]");
+
+        let gt: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(a, Operator::Gt, lit(50_i32)));
+        assert_eq!(ndv(&gt), Some(Precision::Inexact(2)), "true and false");
+
+        assert_eq!(
+            ndv(&c),
+            Some(Precision::Absent),
+            "a range larger than the row count says nothing new"
         );
     }
 }
