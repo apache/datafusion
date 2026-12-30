@@ -1390,3 +1390,12 @@ DROP TABLE map_metadata_input;
 
 statement ok
 DROP TABLE map_metadata_output;
+
+# Key and value lists are compared per row. Matching batch totals must not
+# pair a key with a value from another row, and one mismatched row must use
+# the same error as a mismatched literal rather than an Arrow struct error.
+query error DataFusion error: Execution error: map requires key and value lists to have the same length
+SELECT map(k, v) FROM (VALUES (['a', 'b'], [1]), (['c'], [2, 3])) AS t(k, v);
+
+query error DataFusion error: Execution error: map requires key and value lists to have the same length
+SELECT map(k, v) FROM (VALUES (['a', 'b'], [1])) AS t(k, v);

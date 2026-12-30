@@ -607,6 +607,10 @@ fn build_map_array(
     let mut key_array_vec = Vec::with_capacity(keys.len());
     let mut value_array_vec = Vec::with_capacity(values.len());
     for (k, v) in keys.iter().zip(values.iter()) {
+        // Key-list offsets are applied to both columns, so each row must match.
+        if k.len() != v.len() {
+            return exec_err!("map requires key and value lists to have the same length");
+        }
         key_array_vec.push(k.as_ref());
         value_array_vec.push(v.as_ref());
     }
@@ -933,5 +937,66 @@ mod tests {
         assert!(!map_array.is_null(0), "First map should not be NULL");
         assert!(map_array.is_null(1), "Second map should be NULL");
         assert!(!map_array.is_null(2), "Third map should not be NULL");
+    }
+
+    fn list_i32(rows: &[&[i32]]) -> ArrayRef {
+        let mut builder =
+            arrow::array::ListBuilder::new(arrow::array::Int32Builder::new());
+        for values in rows {
+            for value in *values {
+                builder.values().append_value(*value);
+            }
+            builder.append(true);
+        }
+        Arc::new(builder.finish())
+    }
+
+    fn list_utf8(rows: &[&[&str]]) -> ArrayRef {
+        let mut builder =
+            arrow::array::ListBuilder::new(arrow::array::StringBuilder::new());
+        for values in rows {
+            for value in *values {
+                builder.values().append_value(value);
+            }
+            builder.append(true);
+        }
+        Arc::new(builder.finish())
+    }
+
+    fn map_length_error(keys: ArrayRef, values: ArrayRef, rows: usize) -> String {
+        let entries = map_entries_field(keys.data_type(), values.data_type()).unwrap();
+        make_map_batch_with_entries(
+            vec![ColumnarValue::Array(keys), ColumnarValue::Array(values)],
+            rows,
+            &entries,
+        )
+        .unwrap_err()
+        .to_string()
+    }
+
+    #[test]
+    fn test_make_map_rejects_per_row_length_mismatch_when_batch_totals_match() {
+        let err = map_length_error(
+            list_utf8(&[&["a", "b"], &["c"]]),
+            list_i32(&[&[1], &[2, 3]]),
+            2,
+        );
+        assert!(
+            err.contains("map requires key and value lists to have the same length"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_make_map_single_row_length_mismatch_is_not_an_arrow_error() {
+        let err = map_length_error(list_utf8(&[&["a", "b"]]), list_i32(&[&[1]]), 1);
+        assert!(
+            err.contains("map requires key and value lists to have the same length"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains("Invalid argument error"),
+            "length mismatch must not surface as an Arrow struct error: {err}"
+        );
     }
 }
