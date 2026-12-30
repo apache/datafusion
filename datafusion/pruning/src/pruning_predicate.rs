@@ -4333,7 +4333,7 @@ mod tests {
         let default_expr = default_pp.predicate_expr().to_string();
         assert!(!is_always_true(default_pp.predicate_expr()));
         assert!(default_expr.contains("c1_min") && default_expr.contains("c1_max"));
-        assert!(!default_pp.can_be_inverted_for_full_match());
+        assert!(default_pp.can_be_inverted_for_full_match());
 
         let raised_pp = PruningPredicateBuilder::new()
             .with_file_schema(Arc::clone(&schema))
@@ -4348,6 +4348,7 @@ mod tests {
             raised_expr.contains("IN_SET_INTERSECTS"),
             "raised-cap predicate should use compact pruning, got: {raised_expr}"
         );
+        assert!(raised_pp.can_be_inverted_for_full_match());
         Ok(())
     }
 
