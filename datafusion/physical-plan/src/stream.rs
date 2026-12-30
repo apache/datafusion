@@ -799,12 +799,12 @@ mod test {
     #[tokio::test]
     async fn nested_streams_charge_plain_collections_only_to_the_active_operator()
     -> Result<()> {
-        use datafusion_common::memory_tracking as mem;
+        use datafusion_common::memory_tracking::{AllocationStats, prelude::*};
         let context = TaskContext::default();
         let metrics = ExecutionPlanMetricsSet::new();
         let mut stream = track_stream(&context, &metrics, "parent", 0, || {
             let mut child = track_stream(&context, &metrics, "child", 0, || {
-                let mut v = mem::vec_with_capacity::<u8>(16);
+                let mut v = Vec::<u8>::with_capacity(16);
                 let source = futures::stream::poll_fn(move |_| {
                     v.reserve_exact(32);
                     Poll::Pending
@@ -812,7 +812,7 @@ mod test {
                 Ok(Box::pin(RecordBatchStreamAdapter::new(schema(), source)))
             })?;
             let source = futures::stream::poll_fn(move |cx| {
-                let _scratch = mem::vec_with_capacity::<u8>(8);
+                let _scratch = Vec::<u8>::with_capacity(8);
                 child.as_mut().poll_next(cx)
             });
             Ok(Box::pin(RecordBatchStreamAdapter::new(schema(), source)))
@@ -824,14 +824,14 @@ mod test {
         let accounts = context.tracked_memory();
         assert_eq!(
             accounts[0].2.stats(),
-            mem::AllocationStats {
+            AllocationStats {
                 allocated: 8,
                 freed: 8
             }
         );
         assert_eq!(
             accounts[1].2.stats(),
-            mem::AllocationStats {
+            AllocationStats {
                 allocated: 32,
                 freed: 32
             }

@@ -20,7 +20,7 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
-use datafusion_common::memory_tracking as mem;
+use datafusion_common::memory_tracking::prelude::{CollectionInit, Vec as IndexVec};
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
@@ -169,14 +169,14 @@ struct AccumulatorState {
     /// scratch space: indexes in the input array that will be fed to
     /// this accumulator. Stores indexes as `u32` to match the arrow
     /// `take` kernel input.
-    indices: mem::Vec<u32>,
+    indices: IndexVec<u32>,
 }
 
 impl AccumulatorState {
     fn new(accumulator: Box<dyn Accumulator>) -> Self {
         Self {
             accumulator,
-            indices: mem::vec(),
+            indices: IndexVec::new(),
         }
     }
 
@@ -666,8 +666,8 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
         let mut freed = 0;
         for state in &mut self.states {
             if state.indices.is_empty() {
-                freed +=
-                    std::mem::replace(&mut state.indices, mem::vec()).allocated_size();
+                freed += std::mem::replace(&mut state.indices, IndexVec::new())
+                    .allocated_size();
             }
         }
         self.free_allocation(freed);
@@ -768,7 +768,7 @@ impl<T> VecAllocExt for Vec<T> {
     }
 }
 
-impl<T> VecAllocExt for mem::Vec<T> {
+impl<T> VecAllocExt for IndexVec<T> {
     type T = T;
     fn allocated_size(&self) -> usize {
         size_of::<T>() * self.capacity()

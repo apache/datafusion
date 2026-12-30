@@ -95,14 +95,39 @@ pub type HashMap<K, V, S = hashbrown::DefaultHashBuilder> =
 /// Tracked vector with no per-vector accounting fields.
 pub type Vec<T> = AllocVec<T, TrackingAllocator>;
 
-/// An empty tracked vector.
-pub fn vec<T>() -> Vec<T> {
-    Vec::new_in(TrackingAllocator)
+/// Constructors for collection aliases whose inherent constructors use `Global`.
+pub trait CollectionInit: Sized {
+    /// Create an empty collection without allocating.
+    fn new() -> Self;
+
+    /// Create a collection with room for at least `capacity` entries.
+    fn with_capacity(capacity: usize) -> Self;
 }
 
-/// A tracked vector with room for `capacity` elements.
-pub fn vec_with_capacity<T>(capacity: usize) -> Vec<T> {
-    Vec::with_capacity_in(capacity, TrackingAllocator)
+impl<T> CollectionInit for Vec<T> {
+    fn new() -> Self {
+        Self::new_in(TrackingAllocator)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_in(capacity, TrackingAllocator)
+    }
+}
+
+impl<K, V> CollectionInit for HashMap<K, V> {
+    fn new() -> Self {
+        Self::new_in(TrackingAllocator)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_in(capacity, TrackingAllocator)
+    }
+}
+
+/// Import in the scope that owns the tracked collections. `vec!` still
+/// constructs a standard vector, as do explicit `std::vec::Vec` imports.
+pub mod prelude {
+    pub use super::{CollectionInit, HashMap, Vec};
 }
 
 // Standalone collection users (including tests and benchmarks) may run
@@ -161,13 +186,30 @@ unsafe impl Allocator for TrackingAllocator {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::prelude::*;
+    use super::{AllocationStats, MemoryAccount};
+
+    #[test]
+    fn prelude_tracks_nested_collections() {
+        let account = MemoryAccount::default();
+        let (groups, bytes) = account.measure(|| {
+            let mut groups = HashMap::new();
+            let mut indices = Vec::new();
+            indices.push(42_u32);
+            let bytes = indices.capacity() * size_of::<u32>();
+            groups.insert(7, indices);
+            (groups, bytes)
+        });
+        assert_eq!(account.stats().allocated, bytes + groups.allocation_size());
+        account.measure(|| drop(groups));
+        assert_eq!(account.net_bytes(), 0);
+    }
 
     #[test]
     fn zero_net_does_not_hide_allocation_traffic() {
         let account = MemoryAccount::default();
         account.measure(|| {
-            let mut v = vec_with_capacity::<u8>(64);
+            let mut v = Vec::<u8>::with_capacity(64);
             v.reserve_exact(100);
             v.shrink_to(16);
         });
@@ -184,7 +226,7 @@ mod tests {
     fn release_counts_at_the_receiver_without_rebalancing() {
         let a = MemoryAccount::default();
         let b = MemoryAccount::default();
-        let buffer = a.measure(|| vec_with_capacity::<u8>(16));
+        let buffer = a.measure(|| Vec::<u8>::with_capacity(16));
         let sink = b.clone();
         std::thread::spawn(move || sink.measure(|| drop(buffer)))
             .join()
@@ -198,10 +240,10 @@ mod tests {
         let a = MemoryAccount::default();
         let b = MemoryAccount::default();
         a.measure(|| {
-            let mut v = vec_with_capacity::<u8>(16);
+            let mut v = Vec::<u8>::with_capacity(16);
             let result = std::panic::catch_unwind(|| {
                 b.measure(|| {
-                    let _scratch = vec_with_capacity::<u8>(32);
+                    let _scratch = Vec::<u8>::with_capacity(32);
                     panic!("unwind inner operator");
                 });
             });
