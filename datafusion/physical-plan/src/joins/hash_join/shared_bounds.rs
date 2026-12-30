@@ -390,25 +390,20 @@ pub(crate) enum PushdownStrategy {
 pub(crate) enum PartitionBuildData {
     Partitioned {
         partition_id: usize,
-        pushdown: PushdownStrategy,
-        bounds: PartitionBounds,
-        keys_have_null: bool,
+        data: PartitionData,
     },
-    CollectLeft {
-        pushdown: PushdownStrategy,
-        bounds: PartitionBounds,
-        keys_have_null: bool,
-    },
+    CollectLeft(PartitionData),
 }
 
-/// Per-partition accumulated data (Partitioned mode)
+/// Build-side data of one partition, or of the whole build side of a
+/// collect-left join
 #[derive(Clone)]
-struct PartitionData {
-    bounds: PartitionBounds,
-    pushdown: PushdownStrategy,
+pub(crate) struct PartitionData {
+    pub(crate) bounds: PartitionBounds,
+    pub(crate) pushdown: PushdownStrategy,
     /// Whether any build key of this partition is NULL. Decides whether the pushed
     /// filter must keep probe-side NULL rows for a null-equal join to match them.
-    keys_have_null: bool,
+    pub(crate) keys_have_null: bool,
 }
 
 /// Build-side data organized by partition mode
@@ -608,12 +603,7 @@ impl SharedBuildAccumulator {
     ) -> Result<()> {
         match (data, &mut guard.data) {
             (
-                PartitionBuildData::Partitioned {
-                    partition_id,
-                    pushdown,
-                    bounds,
-                    keys_have_null,
-                },
+                PartitionBuildData::Partitioned { partition_id, data },
                 AccumulatedBuildData::Partitioned {
                     partitions,
                     completed_partitions,
@@ -622,18 +612,10 @@ impl SharedBuildAccumulator {
                 if matches!(partitions[partition_id], PartitionStatus::Pending) {
                     *completed_partitions += 1;
                 }
-                partitions[partition_id] = PartitionStatus::Reported(PartitionData {
-                    bounds,
-                    pushdown,
-                    keys_have_null,
-                });
+                partitions[partition_id] = PartitionStatus::Reported(data);
             }
             (
-                PartitionBuildData::CollectLeft {
-                    pushdown,
-                    bounds,
-                    keys_have_null,
-                },
+                PartitionBuildData::CollectLeft(reported),
                 AccumulatedBuildData::CollectLeft {
                     data,
                     reported_count,
@@ -641,11 +623,7 @@ impl SharedBuildAccumulator {
                 },
             ) => {
                 if matches!(data, PartitionStatus::Pending) {
-                    *data = PartitionStatus::Reported(PartitionData {
-                        bounds,
-                        pushdown,
-                        keys_have_null,
-                    });
+                    *data = PartitionStatus::Reported(reported);
                 }
                 *reported_count += 1;
             }
@@ -745,27 +723,13 @@ impl SharedBuildAccumulator {
     /// Builds the single global filter used by a collect-left join.
     fn build_collect_left_filter(&self, partition: PartitionStatus) -> Result<()> {
         match partition {
+            // An empty build side keeps the filter unchanged.
             PartitionStatus::Reported(PartitionData {
-                bounds,
-                pushdown,
-                keys_have_null,
-            }) => {
-                let membership_expr = create_membership_predicate(
-                    &self.on_right,
-                    pushdown,
-                    &HASH_JOIN_SEED,
-                    self.probe_schema.as_ref(),
-                )?;
-                let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
-
-                if let Some(filter_expr) =
-                    combine_membership_and_bounds(membership_expr, bounds_expr)
-                {
-                    self.dynamic_filter.update(
-                        self.preserve_probe_nulls(filter_expr, keys_have_null)?,
-                    )?;
-                }
-                Ok(())
+                pushdown: PushdownStrategy::Empty,
+                ..
+            }) => Ok(()),
+            PartitionStatus::Reported(data) => {
+                self.build_global_filter(vec![(0, data)], 1)
             }
             PartitionStatus::Pending => datafusion_common::internal_err!(
                 "attempted to finalize collect-left dynamic filter without reported build data"
@@ -777,76 +741,74 @@ impl SharedBuildAccumulator {
     }
 
     /// Builds one probe-side filter from finalized partitioned build data.
+    ///
     /// Empty and canceled partitions contribute no key.
     fn build_partitioned_filter(&self, partitions: Vec<PartitionStatus>) -> Result<()> {
         let num_partitions = partitions.len();
-        let mut members = Vec::with_capacity(num_partitions);
-        let mut merged_bounds: Option<PartitionBounds> = None;
-        let mut keys_have_null = false;
-
+        let mut reported = Vec::with_capacity(num_partitions);
         for (partition_id, partition) in partitions.into_iter().enumerate() {
             match partition {
+                PartitionStatus::Reported(data) => reported.push((partition_id, data)),
                 // A canceled partition's stream never probes, so no key of its
                 // build side can matter.
-                PartitionStatus::CanceledUnknown
-                | PartitionStatus::Reported(PartitionData {
-                    pushdown: PushdownStrategy::Empty,
-                    ..
-                }) => {}
-                PartitionStatus::Reported(PartitionData {
-                    bounds,
-                    pushdown,
-                    keys_have_null: partition_keys_have_null,
-                }) => {
-                    keys_have_null |= partition_keys_have_null;
-                    merged_bounds = Some(match merged_bounds {
-                        None => bounds.clone(),
-                        Some(merged) => merged.union(&bounds),
-                    });
-                    members.push((partition_id, pushdown, bounds));
-                }
+                PartitionStatus::CanceledUnknown => {}
                 PartitionStatus::Pending => {
-                    return internal_err!(
+                    return datafusion_common::internal_err!(
                         "attempted to finalize dynamic filter with pending partition"
                     );
                 }
             }
         }
+        self.build_global_filter(reported, num_partitions)
+    }
 
-        let filter_expr = match members.as_slice() {
+    /// Builds one filter for all probe rows from the build data of each reported
+    /// partition, with its id, out of `num_partitions` partitions.
+    fn build_global_filter(
+        &self,
+        mut partitions: Vec<(usize, PartitionData)>,
+        num_partitions: usize,
+    ) -> Result<()> {
+        partitions.retain(|(_, p)| !matches!(p.pushdown, PushdownStrategy::Empty));
+        let bounds = partitions
+            .iter()
+            .map(|(_, p)| p.bounds.clone())
+            .reduce(|merged, bounds| merged.union(&bounds));
+        let Some(bounds) = bounds else {
             // No build row exists, so no probe row can match.
-            [] => lit(false),
+            return self.dynamic_filter.update(lit(false));
+        };
+        let keys_have_null = partitions.iter().any(|(_, p)| p.keys_have_null);
+
+        let membership = match partitions.as_slice() {
             // Only one build partition holds rows, so its own filter covers every
             // probe match without routing, and an IN list keeps its pruning.
-            [(_, pushdown, bounds)] => combine_membership_and_bounds(
-                create_membership_predicate(
-                    &self.on_right,
-                    pushdown.clone(),
-                    &HASH_JOIN_SEED,
-                    self.probe_schema.as_ref(),
-                )?,
-                create_bounds_predicate(&self.on_right, bounds),
-            )
-            .expect("membership predicate is always present"),
-            _ => {
-                self.merged_membership_filter(&members, merged_bounds, num_partitions)?
-            }
+            [(_, data)] => create_membership_predicate(
+                &self.on_right,
+                data.pushdown.clone(),
+                &HASH_JOIN_SEED,
+                self.probe_schema.as_ref(),
+            )?,
+            _ => Some(self.merged_membership(&partitions, &bounds, num_partitions)?),
         };
+        let bounds = create_bounds_predicate(&self.on_right, &bounds);
+        let filter_expr = combine_membership_and_bounds(membership, bounds)
+            .expect("membership predicate is always present");
         self.dynamic_filter
             .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)
     }
 
-    /// `members` holds each non-empty partition's id, strategy (an IN list, a
-    /// hash table or an array map) and bounds, out of `num_partitions` partitions.
-    fn merged_membership_filter(
+    /// The membership test of several partitions. `members` holds each non-empty
+    /// partition's id and data, out of `num_partitions` partitions.
+    fn merged_membership(
         &self,
-        members: &[(usize, PushdownStrategy, PartitionBounds)],
-        merged_bounds: Option<PartitionBounds>,
+        members: &[(usize, PartitionData)],
+        merged_bounds: &PartitionBounds,
         num_partitions: usize,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let lists = members
             .iter()
-            .filter_map(|(_, pushdown, _)| match pushdown {
+            .filter_map(|(_, p)| match &p.pushdown {
                 PushdownStrategy::InList(values) => Some(Arc::clone(values)),
                 _ => None,
             })
@@ -869,7 +831,7 @@ impl SharedBuildAccumulator {
         } else {
             None
         };
-        let membership = if let Some(values) = combined_in_list {
+        Ok(if let Some(values) = combined_in_list {
             create_membership_predicate(
                 &self.on_right,
                 PushdownStrategy::InList(values),
@@ -882,8 +844,8 @@ impl SharedBuildAccumulator {
             // routes to, so the partitions' tables are shared as they are: no
             // merged table to build while every probe stream waits on the filter.
             let mut maps = vec![None; num_partitions];
-            for (partition_id, pushdown, _) in members {
-                maps[*partition_id] = Some(match pushdown {
+            for (partition_id, data) in members {
+                maps[*partition_id] = Some(match &data.pushdown {
                     PushdownStrategy::Map(map, _) => Arc::clone(map),
                     PushdownStrategy::InList(values) => self.in_list_hash_map(values)?,
                     PushdownStrategy::Empty => {
@@ -897,14 +859,9 @@ impl SharedBuildAccumulator {
                 Some(self.partition_router(num_partitions)?),
                 maps,
                 String::from("hash_lookup"),
-                self.merged_pruning_bitmap(members, merged_bounds.as_ref()),
+                self.merged_pruning_bitmap(members, merged_bounds),
             )?)
-        };
-
-        let bounds = merged_bounds
-            .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
-        Ok(combine_membership_and_bounds(Some(membership), bounds)
-            .expect("membership predicate is always present"))
+        })
     }
 
     /// How probe rows find their build partition: as the probe side was
@@ -951,21 +908,22 @@ impl SharedBuildAccumulator {
     /// bounds. `None` when nothing can be excluded.
     fn merged_pruning_bitmap(
         &self,
-        members: &[(usize, PushdownStrategy, PartitionBounds)],
-        merged_bounds: Option<&PartitionBounds>,
+        members: &[(usize, PartitionData)],
+        merged_bounds: &PartitionBounds,
     ) -> Option<Arc<KeyRangeBitmap>> {
         if self.on_right.len() != 1 {
             return None;
         }
-        let merged = merged_bounds?.get_column_bounds(0)?;
+        let merged = merged_bounds.get_column_bounds(0)?;
         let parts = members
             .iter()
-            .map(|(_, pushdown, bounds)| match pushdown {
+            .map(|(_, p)| match &p.pushdown {
                 PushdownStrategy::Map(_, Some(bitmap)) => {
                     Some(KeyRangePart::Bitmap(bitmap))
                 }
                 PushdownStrategy::InList(keys) => Some(KeyRangePart::Keys(keys.as_ref())),
-                _ => bounds
+                _ => p
+                    .bounds
                     .get_column_bounds(0)
                     .map(|bounds| KeyRangePart::Range {
                         min: &bounds.min,
@@ -1275,20 +1233,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_left_updates_with_bounds_only() {
-        let acc = make_collect_left_accumulator_for_test();
-
-        acc.build_filter(FinalizeInput::CollectLeft(reported(
-            PushdownStrategy::Empty,
-            bounds(10, 20),
-        )))
-        .unwrap();
-
-        let expr = current_expr(&acc);
-        assert_top_binary_op(&expr, Operator::And);
-    }
-
-    #[test]
     fn collect_left_empty_build_data_does_not_update_filter() {
         let acc = make_collect_left_accumulator_for_test();
         let initial_generation = acc.dynamic_filter.snapshot_generation();
@@ -1531,12 +1475,26 @@ mod tests {
     fn disjoint_array_map_partitions_keep_gap_pruning() {
         let acc = make_partitioned_expr_accumulator_for_test(2);
         let members = [
-            (0, array_map_of(&[7, 8, 9]), bounds(7, 9)),
-            (1, array_map_of(&[37, 38, 39]), bounds(37, 39)),
+            (
+                0,
+                PartitionData {
+                    pushdown: array_map_of(&[7, 8, 9]),
+                    bounds: bounds(7, 9),
+                    keys_have_null: false,
+                },
+            ),
+            (
+                1,
+                PartitionData {
+                    pushdown: array_map_of(&[37, 38, 39]),
+                    bounds: bounds(37, 39),
+                    keys_have_null: false,
+                },
+            ),
         ];
 
         let bitmap = acc
-            .merged_pruning_bitmap(&members, Some(&bounds(7, 39)))
+            .merged_pruning_bitmap(&members, &bounds(7, 39))
             .expect("the gap between the partitions can be pruned");
 
         assert!(bitmap.may_contain_range(7, 9));
@@ -1695,9 +1653,11 @@ mod tests {
                 &mut guard,
                 PartitionBuildData::Partitioned {
                     partition_id: 0,
-                    pushdown: PushdownStrategy::Empty,
-                    bounds: PartitionBounds::new(vec![]),
-                    keys_have_null: false,
+                    data: PartitionData {
+                        pushdown: PushdownStrategy::Empty,
+                        bounds: PartitionBounds::new(vec![]),
+                        keys_have_null: false,
+                    },
                 },
             )
             .unwrap();
@@ -1985,11 +1945,8 @@ mod tests {
                     })
                     .collect(),
             );
-            acc.build_filter(FinalizeInput::CollectLeft(reported(
-                PushdownStrategy::Empty,
-                bounds,
-            )))
-            .unwrap();
+            acc.build_filter(FinalizeInput::CollectLeft(reported(hash_map(), bounds)))
+                .unwrap();
 
             let expr = current_expr(&acc);
             let or = binary_expr(&expr);
