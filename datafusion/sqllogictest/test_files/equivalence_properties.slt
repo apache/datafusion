@@ -753,10 +753,8 @@ statement ok
 CREATE TABLE t_issue_28804(id INT, v INT, f BOOLEAN) AS VALUES
   (0, 1, true), (1, 0, true), (2, 1, false);
 
-# Skipped in the Substrait and unparser round-trip engines: the deeply nested
-# windowed CTEs overflow the Substrait producer's stack during round-trip. The
-# regression this guards (ProjectionPushdown ordering) is in the main engine.
-skipif DatafusionSubstraitRoundTrip
+# The unparser overflows the 2 MB thread stack on these nested CTEs in a debug
+# build.
 skipif DatafusionUnparserRoundTrip
 query TIIRRB
 WITH base AS (
