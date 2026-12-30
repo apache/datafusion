@@ -22,7 +22,8 @@ use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{ColumnStatistics, Result, ScalarValue, assert_or_internal_err};
 use datafusion_execution::TaskContext;
-use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 
 use crate::execution_plan::SchedulingType;
 use crate::statistics::StatisticsArgs;
@@ -35,6 +36,8 @@ pub struct EmptyExec {
     schema: SchemaRef,
     /// Number of partitions
     partitions: usize,
+    /// Declared output orderings (empty by default).
+    sort_information: Vec<LexOrdering>,
     cache: Arc<PlanProperties>,
 }
 
@@ -45,6 +48,7 @@ impl EmptyExec {
         EmptyExec {
             schema,
             partitions: 1,
+            sort_information: vec![],
             cache: Arc::new(cache),
         }
     }
@@ -56,6 +60,55 @@ impl EmptyExec {
         let output_partitioning = Self::output_partitioning_helper(self.partitions);
         Arc::make_mut(&mut self.cache).partitioning = output_partitioning;
         self
+    }
+
+    /// Declare output orderings for this empty relation.
+    ///
+    /// An empty relation satisfies any ordering, so a declared ordering is
+    /// vacuously true for its output. Parents such as `UnionExec` keep the
+    /// ordering shared by their other inputs instead of losing it to an
+    /// empty input that reports none. The default is no ordering, so
+    /// existing plans are unchanged.
+    ///
+    /// ```rust
+    /// # use std::sync::Arc;
+    /// # use datafusion_physical_plan::empty::EmptyExec;
+    /// # use datafusion_physical_expr::{LexOrdering, expressions::{Column, PhysicalSortExpr}};
+    /// # use arrow::datatypes::{DataType, Field, Schema};
+    /// let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    /// let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))]).unwrap();
+    /// let empty = EmptyExec::new(schema).try_with_sort_information(vec![ordering]).unwrap();
+    /// ```
+    pub fn try_with_sort_information(
+        mut self,
+        sort_information: Vec<LexOrdering>,
+    ) -> Result<Self> {
+        // All sort expressions must refer to the schema, as in
+        // `MemorySourceConfig::try_with_sort_information`.
+        let fields = self.schema.fields();
+        let ambiguous_column = sort_information
+            .iter()
+            .flat_map(|ordering| ordering.iter())
+            .flat_map(|expr| collect_columns(&expr.expr))
+            .find(|col| {
+                fields
+                    .get(col.index())
+                    .map(|field| field.name() != col.name())
+                    .unwrap_or(true)
+            });
+        assert_or_internal_err!(
+            ambiguous_column.is_none(),
+            "Column {:?} is not found in the schema of the EmptyExec",
+            ambiguous_column.as_ref().unwrap()
+        );
+        Arc::make_mut(&mut self.cache).set_eq_properties(
+            EquivalenceProperties::new_with_orderings(
+                Arc::clone(&self.schema),
+                sort_information.clone(),
+            ),
+        );
+        self.sort_information = sort_information;
+        Ok(self)
     }
 
     fn data(&self) -> Result<Vec<RecordBatch>> {
@@ -198,7 +251,7 @@ impl ExecutionPlan for EmptyExec {
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
-        _ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+        ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
         use datafusion_common::utils::usize_to_wire;
         use datafusion_proto_models::protobuf;
@@ -208,17 +261,30 @@ impl ExecutionPlan for EmptyExec {
         let Self {
             schema,
             partitions,
-            // Derived from `schema` and `partitions`, recomputed on decode.
+            sort_information,
+            // Derived from `schema`, `partitions`, and `sort_information`,
+            // recomputed on decode.
             cache: _,
         } = self;
+        use datafusion_physical_expr_common::sort_expr::sort_exprs_try_to_proto;
+
         let schema = schema.as_ref().try_into()?;
         let partitions = usize_to_wire(*partitions, "EmptyExec", "partitions")?;
+        let mut proto_sort_information = Vec::with_capacity(sort_information.len());
+        for ordering in sort_information {
+            let physical_sort_expr_nodes =
+                sort_exprs_try_to_proto(ordering.iter(), &ctx.expr_ctx())?;
+            proto_sort_information.push(protobuf::PhysicalSortExprNodeCollection {
+                physical_sort_expr_nodes,
+            });
+        }
         Ok(Some(protobuf::PhysicalPlanNode {
             physical_plan_type: Some(
                 protobuf::physical_plan_node::PhysicalPlanType::Empty(
                     protobuf::EmptyExecNode {
                         schema: Some(schema),
                         partitions,
+                        sort_information: proto_sort_information,
                     },
                 ),
             ),
@@ -231,7 +297,7 @@ impl EmptyExec {
     /// Reconstruct an [`EmptyExec`] from its protobuf representation.
     pub fn try_from_proto(
         node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
-        _ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
+        ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion_proto_models::protobuf;
         let empty = crate::expect_plan_variant!(
@@ -241,7 +307,13 @@ impl EmptyExec {
         );
         // Destructure exhaustively so that a new field on `EmptyExecNode` is a
         // compile error here rather than a silently dropped field.
-        let protobuf::EmptyExecNode { schema, partitions } = empty;
+        let protobuf::EmptyExecNode {
+            schema,
+            partitions,
+            sort_information,
+        } = empty;
+        use datafusion_physical_expr_common::sort_expr::optional_ordering_try_from_proto;
+
         let schema = schema.as_ref().ok_or_else(|| {
             datafusion_common::internal_datafusion_err!(
                 "EmptyExec is missing required field 'schema'"
@@ -251,7 +323,23 @@ impl EmptyExec {
         // A zero (absent) partition count comes from a plan encoded before the
         // field existed, which always meant a single partition.
         let partitions = (*partitions).max(1) as usize;
-        Ok(Arc::new(EmptyExec::new(schema).with_partitions(partitions)))
+        let mut decoded_sort_information = Vec::with_capacity(sort_information.len());
+        for ordering in sort_information {
+            let protobuf::PhysicalSortExprNodeCollection {
+                physical_sort_expr_nodes,
+            } = ordering;
+            if let Some(ordering) = optional_ordering_try_from_proto(
+                physical_sort_expr_nodes,
+                &ctx.expr_ctx(&schema),
+            )? {
+                decoded_sort_information.push(ordering);
+            }
+        }
+        let mut exec = EmptyExec::new(schema).with_partitions(partitions);
+        if !decoded_sort_information.is_empty() {
+            exec = exec.try_with_sort_information(decoded_sort_information)?;
+        }
+        Ok(Arc::new(exec))
     }
 }
 
