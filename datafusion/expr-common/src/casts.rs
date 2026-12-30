@@ -199,8 +199,14 @@ fn temporal_preimage(
             // Scaling the full date domain to these units can overflow i64.
             return PreimageOutcome::NoRewrite;
         }
-        (DataType::Timestamp(_, _), DataType::Date32) => {
-            timestamp_to_date32_preimage(source_type, source, target_type, lit_value)
+        (DataType::Timestamp(unit, tz), DataType::Date32) => {
+            if tz.is_some()
+                || !matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond)
+                || !matches!(target_type, DataType::Date32)
+            {
+                return PreimageOutcome::NoRewrite;
+            }
+            timestamp_to_date32_preimage(source_type, unit, lit_value)
         }
         (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => {
             timestamp_preimage(source_type, source, target, op, lit_value)
@@ -531,22 +537,15 @@ fn date64_to_timestamp_preimage(
 /// Arrow floors to the start of the day: -1 µs falls on `1969-12-31`,
 /// whose microsecond range is `[-86_400_000_000, 0)`.
 ///
-/// Seconds and milliseconds can overflow `Date32`. Local days need timezone
-/// rules, and dictionary re-encoding can fail independently of the date.
+/// Only timezone-free microsecond and nanosecond sources with a plain `Date32`
+/// target reach here: seconds and milliseconds can overflow `Date32`, local days
+/// need timezone rules, and dictionary targets can fail while re-encoding the
+/// result independently of the day bucket.
 fn timestamp_to_date32_preimage(
     source_type: &DataType,
-    source: &DataType,
-    target_type: &DataType,
+    unit: &TimeUnit,
     lit_value: &ScalarValue,
 ) -> Option<CastPredicatePreimage> {
-    let (
-        DataType::Timestamp(unit @ (TimeUnit::Microsecond | TimeUnit::Nanosecond), None),
-        DataType::Date32,
-    ) = (source, target_type)
-    else {
-        return None;
-    };
-
     let lit_value = match lit_value {
         ScalarValue::Dictionary(_, inner) => inner.as_ref(),
         literal => literal,
