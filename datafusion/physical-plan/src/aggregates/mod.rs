@@ -173,12 +173,12 @@ use datafusion_common::{
     assert_eq_or_internal_err, internal_err, not_impl_err,
 };
 use datafusion_execution::TaskContext;
-use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::{Accumulator, Aggregate, AggregateMetrics};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::projection::expr_column_statistics;
+use datafusion_physical_expr::utils::range_distinct_count;
 use datafusion_physical_expr::{
     ConstExpr, EquivalenceProperties, physical_exprs_contains,
 };
@@ -2975,21 +2975,12 @@ struct FinalGroupCount {
 }
 
 /// Number of integers from `min_value` to `max_value` of `stats`, inclusive.
-/// Returns `None` if a bound is missing or NULL, if the bounds are not
-/// integers, or if the bounds are not in order.
+/// Returns `None` if the bounds are not integers, see [`range_distinct_count`].
 fn integer_range_size(stats: &ColumnStatistics) -> Option<usize> {
-    let (Some(min), Some(max)) =
-        (stats.min_value.get_value(), stats.max_value.get_value())
-    else {
-        return None;
-    };
-    if min.is_null() || max.is_null() || !min.data_type().is_integer() {
+    if !stats.min_value.get_value()?.data_type().is_integer() {
         return None;
     }
-    let size = Interval::try_new(min.clone(), max.clone())
-        .ok()?
-        .cardinality()?;
-    usize::try_from(size).ok()
+    range_distinct_count(stats)
 }
 
 /// Creates the output schema for an [`AggregateExec`] containing the group by columns followed
