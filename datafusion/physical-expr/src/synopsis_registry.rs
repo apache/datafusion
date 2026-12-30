@@ -341,7 +341,7 @@ fn conform(mut synopsis: ExprSynopsis, data_type: &DataType) -> Option<ExprSynop
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expressions::{BinaryExpr, Column, lit};
+    use crate::expressions::{BinaryExpr, CastExpr, Column, lit};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::stats::Precision;
     use datafusion_common::{ColumnStatistics, ScalarValue};
@@ -759,6 +759,56 @@ mod tests {
         assert!(
             (sel - 0.1).abs() < 1e-9,
             "AND selectivity = 0.2 * 0.5 = {sel}"
+        );
+    }
+
+    // A cast keeps the child's distinct count and null count when it keeps
+    // every value: a widening cast, or a narrowing cast whose input bounds
+    // fit the target type. Otherwise they are absent.
+    #[test]
+    fn cast_keeps_distinct_count_when_it_keeps_every_value() {
+        let range = |min: i32, max: i32| Statistics {
+            num_rows: Precision::Exact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics {
+                distinct_count: Precision::Exact(6),
+                null_count: Precision::Exact(3),
+                min_value: Precision::Exact(ScalarValue::Int32(Some(min))),
+                max_value: Precision::Exact(ScalarValue::Int32(Some(max))),
+                ..ColumnStatistics::new_unknown()
+            }],
+        };
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let cast = |data_type: DataType| -> Arc<dyn PhysicalExpr> {
+            Arc::new(CastExpr::new(
+                Arc::new(Column::new("a", 0)),
+                data_type,
+                None,
+            ))
+        };
+        let small = range(0, 100);
+        let ctx = SynopsisContext::new(&small, &schema);
+        let widened = ctx.compute(&cast(DataType::Int64)).unwrap().column;
+        assert_eq!(widened.distinct_count, Precision::Exact(6));
+        assert_eq!(widened.null_count, Precision::Exact(3));
+        assert_eq!(
+            ctx.compute(&cast(DataType::Int8))
+                .unwrap()
+                .column
+                .distinct_count,
+            Precision::Exact(6),
+            "[0, 100] fits in Int8"
+        );
+
+        let large = range(0, 1000);
+        let ctx = SynopsisContext::new(&large, &schema);
+        assert_eq!(
+            ctx.compute(&cast(DataType::Int8))
+                .unwrap()
+                .column
+                .distinct_count,
+            Precision::Absent,
+            "[0, 1000] does not fit in Int8"
         );
     }
 
