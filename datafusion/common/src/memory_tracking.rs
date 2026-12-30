@@ -4,188 +4,193 @@
 
 use std::alloc::Layout;
 use std::cell::Cell;
-use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 use allocator_api2::vec::Vec as AllocVec;
 
-/// Opt-in imports for operators. `Vec` and `vec!` keep their standard meaning.
-///
-/// # Public Only for Internal Use:
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-///
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-pub mod prelude {
-    pub use super::{
-        MemoryAccount, SCOPED, ScopedBox, ScopedHashMap, ScopedVec, TrackAlloc, Tracked,
-        TrackedVec,
-    };
+/// Requested capacity changes, not physical allocator traffic. A resize
+/// contributes only its successful increase or decrease.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct AllocationStats {
+    /// New allocations and growth.
+    pub allocated: usize,
+    /// Deallocations and shrinkage.
+    pub freed: usize,
 }
 
-/// Total requested bytes published by the owners sharing this account.
-#[derive(Clone, Default)]
-pub struct MemoryAccount(Arc<AtomicIsize>);
-
-impl fmt::Debug for MemoryAccount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MemoryAccount").finish_non_exhaustive()
+impl AllocationStats {
+    /// Releases count where they happen. This is not spillable memory.
+    pub fn net_bytes(self) -> isize {
+        self.allocated.wrapping_sub(self.freed) as isize
     }
 }
 
+#[derive(Debug, Default)]
+struct Counters {
+    allocated: AtomicUsize,
+    freed: AtomicUsize,
+}
+
+/// A pair of cumulative counters shared by executions of a tracked operator.
+#[derive(Clone, Default, Debug)]
+pub struct MemoryAccount(Arc<Counters>);
+
 impl MemoryAccount {
-    /// Excludes changes in scopes that have not returned yet.
-    pub fn requested(&self) -> usize {
-        self.0.load(Ordering::Relaxed).max(0) as usize
+    /// Completed calls only. Concurrent reads are not an atomic snapshot.
+    pub fn stats(&self) -> AllocationStats {
+        AllocationStats {
+            allocated: self.0.allocated.load(Ordering::Relaxed),
+            freed: self.0.freed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Signed contribution of this account, not a reservation.
+    pub fn net_bytes(&self) -> isize {
+        self.stats().net_bytes()
+    }
+
+    /// Merge once per synchronous call or metric aggregation, never per allocation.
+    pub fn add(&self, stats: AllocationStats) {
+        if stats.allocated != 0 {
+            self.0
+                .allocated
+                .fetch_add(stats.allocated, Ordering::Relaxed);
+        }
+        if stats.freed != 0 {
+            self.0.freed.fetch_add(stats.freed, Ordering::Relaxed);
+        }
     }
 }
 
 thread_local! {
-    static DELTA: Cell<Option<isize>> = const { Cell::new(None) };
+    static DELTA: Cell<Option<AllocationStats>> = const { Cell::new(None) };
 }
 
-/// A collection tree with one scope per synchronous mutation. Private
-/// [`ScopedVec`] buffers must never leave the tree. Use [`TrackedVec`] for
-/// buffers that can outlive it, be shared, or be released by another worker.
+/// Synchronous execution boundary for a state tree. The tree may move between
+/// workers. Move individual buffers only between tracked calls in the same task:
+/// the allocator has no identity and cannot infer a task from a pointer.
 pub struct Tracked<T> {
-    owner: TrackAlloc,
+    account: MemoryAccount,
+    net: isize,
     value: Option<T>,
 }
 
 impl<T> Tracked<T> {
-    /// Construct the tree inside its first scope. The allocator passed to the
-    /// factory gives escaping buffers the same attribution as private ones.
-    pub fn new(account: MemoryAccount, build: impl FnOnce(TrackAlloc) -> T) -> Self {
-        let owner = TrackAlloc::new(account);
-        let value = owner.scope(|| build(owner.clone()));
+    /// Include construction and destruction in the same account as mutations.
+    pub fn new(account: MemoryAccount, build: impl FnOnce() -> T) -> Self {
+        let mut net = 0;
+        let value = run(&account, &mut net, build);
         Self {
-            owner,
+            account,
+            net,
             value: Some(value),
         }
     }
 
-    /// This owner's share, including its independently retained buffers.
-    pub fn requested(&self) -> usize {
-        self.owner.0.bytes.load(Ordering::Relaxed).max(0) as usize
+    /// Local contribution, not the shared account total. Only for a closed
+    /// collection tree (no incoming or outgoing buffers) is this its live size.
+    pub fn net_bytes(&self) -> isize {
+        self.net
     }
 
-    /// Borrow without changing any scoped allocation through interior mutability.
+    /// Read state without allocating or freeing tracked storage.
     pub fn get(&self) -> &T {
         self.value.as_ref().expect("value is present until drop")
     }
 
-    /// Run synchronously, publishing on return or unwind. Do not move scoped
-    /// allocations to another owner or capture them in a future.
+    /// Nested calls charge only their own account. No guard spans a yield.
     pub fn with_mut<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
-        self.owner
-            .scope(|| f(self.value.as_mut().expect("value is present until drop")))
+        run(&self.account, &mut self.net, || {
+            f(self.value.as_mut().expect("value is present until drop"))
+        })
     }
 }
 
 impl<T> Drop for Tracked<T> {
     fn drop(&mut self) {
-        self.owner.scope(|| drop(self.value.take()));
+        run(&self.account, &mut self.net, || drop(self.value.take()));
     }
 }
 
-/// Per-owner balance, shared only with buffers which can escape.
-#[doc(hidden)]
-pub struct Owner {
-    account: MemoryAccount,
-    bytes: AtomicIsize,
-}
-
-impl Owner {
-    fn record(&self, delta: isize) {
-        if delta != 0 {
-            self.bytes.fetch_add(delta, Ordering::Relaxed);
-            self.account.0.fetch_add(delta, Ordering::Relaxed);
+fn run<R>(account: &MemoryAccount, net: &mut isize, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(&'a MemoryAccount, &'a mut isize, Option<AllocationStats>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let delta = DELTA.replace(self.2).expect("active tracking scope");
+            *self.1 = self.1.wrapping_add(delta.net_bytes());
+            self.0.add(delta);
         }
     }
+    let _restore = Restore(
+        account,
+        net,
+        DELTA.replace(Some(AllocationStats::default())),
+    );
+    f()
 }
 
-/// An allocator that carries its original owner across threads and scopes.
-pub type TrackAlloc = TrackingAllocator<Arc<Owner>>;
+/// Stateless allocator for collections used inside tracked calls.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TrackingAllocator;
 
-impl TrackAlloc {
-    /// Start an independently attributed set of allocations.
-    pub fn new(account: MemoryAccount) -> Self {
-        Self(Arc::new(Owner {
-            account,
-            bytes: AtomicIsize::new(0),
-        }))
-    }
+/// Hash table with tracked bucket storage.
+pub type HashMap<K, V, S = hashbrown::DefaultHashBuilder> =
+    hashbrown::HashMap<K, V, S, TrackingAllocator>;
+/// Tracked boxed storage.
+pub type Box<T> = allocator_api2::boxed::Box<T, TrackingAllocator>;
+/// Tracked vector with no per-vector accounting fields.
+pub type Vec<T> = AllocVec<T, TrackingAllocator>;
 
-    fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct Restore<'a>(&'a Owner, Option<isize>);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                let delta = DELTA.replace(self.1).expect("active tracking scope");
-                self.0.record(delta);
-            }
+/// An empty tracked vector.
+pub fn vec<T>() -> Vec<T> {
+    Vec::new_in(TrackingAllocator)
+}
+
+/// A tracked vector with room for `capacity` elements.
+pub fn vec_with_capacity<T>(capacity: usize) -> Vec<T> {
+    Vec::with_capacity_in(capacity, TrackingAllocator)
+}
+
+/// Copy a slice to a fixed-size tracked allocation.
+pub fn boxed_slice<T: Copy>(slice: &[T]) -> Box<[T]> {
+    let mut v = vec_with_capacity(slice.len());
+    v.extend_from_slice(slice);
+    v.into_boxed_slice()
+}
+
+fn check_scope() {
+    assert!(DELTA.get().is_some(), "allocation outside a tracking scope");
+}
+
+// Never unwind after a successful realloc or during deallocation.
+fn record(delta: isize) {
+    DELTA.set(DELTA.get().map(|mut stats| {
+        if delta >= 0 {
+            stats.allocated = stats.allocated.wrapping_add(delta as usize);
+        } else {
+            stats.freed = stats.freed.wrapping_add(delta.unsigned_abs());
         }
-        let _restore = Restore(&self.0, DELTA.replace(Some(0)));
-        f()
-    }
-}
-
-/// Allocation policy fixed at compile time: scoped or explicit.
-#[derive(Clone, Copy, Default)]
-pub struct TrackingAllocator<A>(A);
-
-/// Zero-sized allocator for private collections inside [`Tracked`].
-pub const SCOPED: TrackingAllocator<()> = TrackingAllocator(());
-
-/// A hash map whose buckets belong to the current scope.
-pub type ScopedHashMap<K, V, S = hashbrown::DefaultHashBuilder> =
-    hashbrown::HashMap<K, V, S, TrackingAllocator<()>>;
-/// Private boxed data, including fixed-length encoded keys.
-pub type ScopedBox<T> = allocator_api2::boxed::Box<T, TrackingAllocator<()>>;
-/// A private vector charged to the current synchronous scope.
-pub type ScopedVec<T> = AllocVec<T, TrackingAllocator<()>>;
-/// A movable vector that keeps charging its original owner, not the caller.
-pub type TrackedVec<T> = AllocVec<T, TrackAlloc>;
-
-// Check preconditions before handing memory to Global. Once a resize has
-// succeeded, applying the delta must not unwind: the old pointer may be gone.
-trait Attribution {
-    fn check(&self) {}
-    fn apply(&self, delta: isize);
-}
-
-impl Attribution for () {
-    fn check(&self) {
-        assert!(DELTA.get().is_some(), "allocation outside a tracking scope");
-    }
-    fn apply(&self, delta: isize) {
-        DELTA.set(DELTA.get().map(|old| old.wrapping_add(delta)));
-    }
-}
-
-impl Attribution for Arc<Owner> {
-    fn apply(&self, delta: isize) {
-        self.record(delta);
-    }
+        stats
+    }));
 }
 
 // SAFETY: every request is forwarded to `Global`, so a block is only reported
 // as allocated when `Global` allocated it, and the pointer and layout passed
 // back to each method are the ones `Global` produced.
-unsafe impl<A: Attribution> Allocator for TrackingAllocator<A> {
+unsafe impl Allocator for TrackingAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.0.check();
+        check_scope();
         let ptr = Global.allocate(layout)?;
-        self.0.apply(layout.size() as isize);
+        record(layout.size() as isize);
         Ok(ptr)
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         unsafe { Global.deallocate(ptr, layout) };
-        self.0.apply(-(layout.size() as isize));
+        record(-(layout.size() as isize));
     }
 
     unsafe fn grow(
@@ -195,9 +200,9 @@ unsafe impl<A: Attribution> Allocator for TrackingAllocator<A> {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let delta = new_layout.size() as isize - old_layout.size() as isize;
-        self.0.check();
+        check_scope();
         let ptr = unsafe { Global.grow(ptr, old_layout, new_layout)? };
-        self.0.apply(delta);
+        record(delta);
         Ok(ptr)
     }
 
@@ -208,9 +213,9 @@ unsafe impl<A: Attribution> Allocator for TrackingAllocator<A> {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let delta = new_layout.size() as isize - old_layout.size() as isize;
-        self.0.check();
+        check_scope();
         let ptr = unsafe { Global.shrink(ptr, old_layout, new_layout)? };
-        self.0.apply(delta);
+        record(delta);
         Ok(ptr)
     }
 }
@@ -220,33 +225,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retained_buffer_follows_its_owner_across_scopes() {
+    fn zero_net_does_not_hide_allocation_traffic() {
+        let account = MemoryAccount::default();
+        let mut state = Tracked::new(account.clone(), || ());
+        state.with_mut(|_| {
+            let mut v = vec_with_capacity::<u8>(64);
+            v.reserve_exact(100);
+            v.shrink_to(16);
+        });
+        assert_eq!(
+            account.stats(),
+            AllocationStats {
+                allocated: 100,
+                freed: 100
+            }
+        );
+    }
+
+    #[test]
+    fn release_counts_at_the_receiver_without_rebalancing() {
         let a = MemoryAccount::default();
         let b = MemoryAccount::default();
-        let mut source = Tracked::new(a.clone(), |alloc| {
-            Some(TrackedVec::<u8>::with_capacity_in(16, alloc))
-        });
-        let mut buffer = source.with_mut(Option::take).unwrap();
-        let mut other = Tracked::new(b.clone(), |_| ScopedVec::<u8>::new_in(SCOPED));
-        other.with_mut(|private| {
-            private.reserve_exact(64);
-            buffer.reserve_exact(32);
-        });
-        assert_eq!(source.requested(), 32);
-        assert_eq!(other.requested(), 64);
+        let mut source = Tracked::new(a.clone(), || Some(vec_with_capacity::<u8>(16)));
+        let buffer = source.with_mut(Option::take).unwrap();
         drop(source);
-        assert_eq!(a.requested(), 32);
-        std::thread::spawn(move || drop(buffer)).join().unwrap();
-        assert_eq!(a.requested(), 0);
-        assert_eq!(b.requested(), 64);
+        let mut sink = Tracked::new(b.clone(), || ());
+        std::thread::spawn(move || sink.with_mut(|_| drop(buffer)))
+            .join()
+            .unwrap();
+        assert_eq!(a.net_bytes(), 16);
+        assert_eq!(b.net_bytes(), -16);
     }
 
     #[test]
     fn nested_scopes_restore_the_outer_delta_on_unwind() {
         let a = MemoryAccount::default();
         let b = MemoryAccount::default();
-        let mut outer = Tracked::new(a.clone(), |_| ScopedVec::<u8>::new_in(SCOPED));
-        let mut inner = Tracked::new(b.clone(), |_| ScopedVec::<u8>::new_in(SCOPED));
+        let mut outer = Tracked::new(a.clone(), vec::<u8>);
+        let mut inner = Tracked::new(b.clone(), vec::<u8>);
         outer.with_mut(|v| {
             v.reserve_exact(16);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -256,14 +272,14 @@ mod tests {
                 });
             }));
             assert!(result.is_err());
-            assert_eq!(b.requested(), 32);
-            assert_eq!(a.requested(), 0);
+            assert_eq!(b.net_bytes(), 32);
+            assert_eq!(a.net_bytes(), 0);
             v.reserve_exact(64);
         });
-        assert_eq!(a.requested(), 64);
+        assert_eq!(a.net_bytes(), 64);
         std::thread::spawn(move || drop(outer)).join().unwrap();
-        assert_eq!(a.requested(), 0);
+        assert_eq!(a.net_bytes(), 0);
         drop(inner);
-        assert_eq!(b.requested(), 0);
+        assert_eq!(b.net_bytes(), 0);
     }
 }

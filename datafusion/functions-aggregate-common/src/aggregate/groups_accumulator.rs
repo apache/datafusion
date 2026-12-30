@@ -21,7 +21,7 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
-use datafusion_common::memory_tracking::prelude::*;
+use datafusion_common::memory_tracking::{self as mem, MemoryAccount, Tracked};
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
@@ -87,7 +87,7 @@ pub struct GroupsAccumulatorAdapter {
 
 struct AdapterState {
     /// state for each group, stored in group_index order
-    states: ScopedVec<AccumulatorState>,
+    states: mem::Vec<AccumulatorState>,
 
     /// Incrementally maintained part of `size()`: the memory the group
     /// accumulators report for their own state.
@@ -115,14 +115,14 @@ struct AdapterState {
 struct Scratch {
     /// Group indexes that have rows in the batch, in order of first
     /// appearance in the batch
-    groups_with_rows: ScopedVec<usize>,
+    groups_with_rows: mem::Vec<usize>,
 
     /// `offsets[i]` is the index into `batch_indices` where the rows for
     /// `groups_with_rows[i]` start
-    offsets: ScopedVec<usize>,
+    offsets: mem::Vec<usize>,
 
     /// Indices into the batch rows, with the rows of each group contiguous
-    batch_indices: TrackedVec<u32>,
+    batch_indices: mem::Vec<u32>,
 }
 
 /// A scratch buffer keeps its capacity after a batch unless that capacity is
@@ -135,11 +135,11 @@ const MAX_RETAINED_SCRATCH_ENTRIES: usize = 64 * 1024;
 const SCRATCH_RETAIN_RATIO: usize = 4;
 
 impl Scratch {
-    fn new(allocator: TrackAlloc) -> Self {
+    fn new() -> Self {
         Self {
-            groups_with_rows: ScopedVec::new_in(SCOPED),
-            offsets: ScopedVec::new_in(SCOPED),
-            batch_indices: TrackedVec::new_in(allocator),
+            groups_with_rows: mem::vec(),
+            offsets: mem::vec(),
+            batch_indices: mem::vec(),
         }
     }
 
@@ -174,7 +174,7 @@ struct AccumulatorState {
     /// scratch space: indexes in the input array that will be fed to
     /// this accumulator. Stores indexes as `u32` to match the arrow
     /// `take` kernel input.
-    indices: ScopedVec<u32>,
+    indices: mem::Vec<u32>,
 
     /// [`Accumulator`] that stores the per-group state
     accumulator: Box<dyn Accumulator>,
@@ -184,7 +184,7 @@ impl AccumulatorState {
     fn new(accumulator: Box<dyn Accumulator>) -> Self {
         Self {
             accumulator,
-            indices: ScopedVec::new_in(SCOPED),
+            indices: mem::vec(),
         }
     }
 
@@ -214,13 +214,13 @@ impl GroupsAccumulatorAdapter {
         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
     {
         Self {
-            inner: Tracked::new(account, |allocator| AdapterState {
+            inner: Tracked::new(account, || AdapterState {
                 factory: Box::new(factory),
-                states: ScopedVec::new_in(SCOPED),
+                states: mem::vec(),
                 allocation_bytes: 0,
                 metrics: None,
                 grouped_update_metric: OnceLock::new(),
-                scratch: Scratch::new(allocator),
+                scratch: Scratch::new(),
             }),
         }
     }
@@ -345,15 +345,14 @@ impl AdapterState {
 
         for &group_index in groups_with_rows.iter() {
             let indices = &mut states[group_index].indices;
-            batch_indices.extend_from_slice(indices);
-            indices.clear();
+            batch_indices.append(indices);
             offsets.push(batch_indices.len());
         }
 
         // Move the buffer into an array without a copy, for the take kernels.
         // The kernels only borrow it, so it comes back at the end of the batch
         // and the next batch reuses its capacity.
-        let empty = TrackedVec::new_in(batch_indices.allocator().clone());
+        let empty = mem::vec();
         let indices_buffer =
             ScalarBuffer::<u32>::from_owner(std::mem::replace(batch_indices, empty));
         let indices_array = PrimitiveArray::<UInt32Type>::new(indices_buffer, None);
@@ -371,9 +370,9 @@ impl AdapterState {
         // Take the buffer back before an error propagates, so the scratch
         // keeps the capacity it already owns
         let (_, indices_buffer, _) = indices_array.into_parts();
-        if let Ok(indices) = indices_buffer.try_into_owner::<TrackedVec<u32>>() {
-            *batch_indices = indices;
-        }
+        *batch_indices = indices_buffer
+            .try_into_owner::<mem::Vec<u32>>()
+            .expect("take kernels only borrow the complete indices buffer");
 
         let mut sizes_pre = 0;
         let mut sizes_post = 0;
@@ -480,11 +479,11 @@ impl AdapterState {
     ///
     /// All taken states are dropped by the caller, even if the emit fails, so
     /// their whole charge is released here.
-    fn take_states(&mut self, emit_to: EmitTo) -> ScopedVec<AccumulatorState> {
+    fn take_states(&mut self, emit_to: EmitTo) -> mem::Vec<AccumulatorState> {
         let states = match emit_to {
-            EmitTo::All => std::mem::replace(&mut self.states, ScopedVec::new_in(SCOPED)),
+            EmitTo::All => std::mem::replace(&mut self.states, mem::vec()),
             EmitTo::First(n) if n <= self.states.len() / 2 => {
-                let mut taken = ScopedVec::with_capacity_in(n, SCOPED);
+                let mut taken = mem::vec_with_capacity(n);
                 taken.extend(self.states.drain(..n));
                 taken
             }
@@ -504,7 +503,7 @@ impl AdapterState {
 
     /// Release the scratch buffers. The next batch allocates them again.
     fn free_scratch(&mut self) {
-        self.scratch = Scratch::new(self.scratch.batch_indices.allocator().clone());
+        self.scratch = Scratch::new();
     }
 
     /// Adjusts the allocation for something that started with
@@ -732,7 +731,9 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
     }
 
     fn size(&self) -> usize {
-        self.inner.get().allocation_bytes + self.inner.requested()
+        self.inner.get().allocation_bytes
+            + usize::try_from(self.inner.net_bytes())
+                .expect("adapter collection buffers never cross execution boundaries")
     }
 
     fn shrink_to_fit(&mut self) {
@@ -1504,42 +1505,16 @@ mod tests {
         assert_eq!(a.size(), expected_size(&a));
         assert_eq!(b.size(), expected_size(&b));
         assert_eq!(
-            account.requested(),
-            a.inner.requested() + b.inner.requested()
+            account.net_bytes(),
+            a.inner.net_bytes() + b.inner.net_bytes()
         );
         std::thread::spawn(move || drop(a)).join().unwrap();
-        assert_eq!(account.requested(), b.inner.requested());
+        assert_eq!(account.net_bytes(), b.inner.net_bytes());
         b.evaluate(EmitTo::First(2))?;
         assert_eq!(b.size(), expected_size(&b));
-        assert_eq!(account.requested(), b.inner.requested());
+        assert_eq!(account.net_bytes(), b.inner.net_bytes());
         drop(b);
-        assert_eq!(account.requested(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn retained_arrow_indices_outlive_the_adapter() -> Result<()> {
-        let account = MemoryAccount::default();
-        let mut adapter = GroupsAccumulatorAdapter::new_with_account(
-            || Ok(Box::new(MaxAccumulator::try_new(&DataType::Int64)?)),
-            account.clone(),
-        );
-        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
-        adapter.update_batch(&[values], &[0, 1, 0], None, 2)?;
-        let owner = adapter.inner.with_mut(|state| {
-            let batch = &mut state.scratch.batch_indices;
-            let empty = TrackedVec::new_in(batch.allocator().clone());
-            std::mem::replace(batch, empty)
-        });
-        let retained = owner.capacity() * size_of::<u32>();
-        let indices = ScalarBuffer::<u32>::from_owner(owner);
-        let shared = indices.clone();
-        assert!(indices.try_into_owner::<TrackedVec<u32>>().is_err());
-        drop(adapter);
-        assert!(retained > 0);
-        assert_eq!(account.requested(), retained);
-        std::thread::spawn(move || drop(shared)).join().unwrap();
-        assert_eq!(account.requested(), 0);
+        assert_eq!(account.net_bytes(), 0);
         Ok(())
     }
 }

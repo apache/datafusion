@@ -25,7 +25,7 @@ use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef};
-use datafusion_common::memory_tracking::prelude::*;
+use datafusion_common::memory_tracking as mem;
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
     HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
@@ -2637,21 +2637,19 @@ impl PartitionedTopKRank {
 /// every partition and ob group it touches.
 #[derive(Debug)]
 struct GroupEntry {
-    row_indices: ScopedVec<u32>,
+    row_indices: mem::Vec<u32>,
     batch_id: u32,
 }
 
-type RankKey = ScopedBox<[u8]>;
-type RankRuns = ScopedHashMap<RankKey, ScopedVec<u32>>;
+type RankKey = mem::Box<[u8]>;
+type RankRuns = mem::HashMap<RankKey, mem::Vec<u32>>;
 
 fn add_row(runs: &mut RankRuns, key: &[u8], row: u32) {
     use hashbrown::hash_map::EntryRef;
     let indices = match runs.entry_ref(key) {
         EntryRef::Occupied(entry) => entry.into_mut(),
         EntryRef::Vacant(entry) => {
-            let mut bytes = ScopedVec::with_capacity_in(key.len(), SCOPED);
-            bytes.extend_from_slice(key);
-            entry.insert_with_key(bytes.into_boxed_slice(), ScopedVec::new_in(SCOPED))
+            entry.insert_with_key(mem::boxed_slice(key), mem::vec())
         }
     };
     indices.push(row);
@@ -2659,7 +2657,7 @@ fn add_row(runs: &mut RankRuns, key: &[u8], row: u32) {
 
 #[derive(Default)]
 struct DenseRankPartitionState {
-    groups: ScopedHashMap<RankKey, ScopedVec<GroupEntry>>,
+    groups: mem::HashMap<RankKey, mem::Vec<GroupEntry>>,
     /// Mirrors the keys in `groups` so admission only needs a peek.
     keys: BinaryHeap<RankKey>,
 }
@@ -2668,11 +2666,11 @@ impl DenseRankPartitionState {
     fn insert_new_group(
         &mut self,
         key: RankKey,
-        row_indices: ScopedVec<u32>,
+        row_indices: mem::Vec<u32>,
         batch_id: u32,
     ) {
         self.keys.push(key.clone());
-        let mut entries = ScopedVec::with_capacity_in(1, SCOPED);
+        let mut entries = mem::vec_with_capacity(1);
         entries.push(GroupEntry {
             row_indices,
             batch_id,
@@ -2683,7 +2681,7 @@ impl DenseRankPartitionState {
 
 #[derive(Default)]
 struct DenseRankGroups {
-    states: ScopedHashMap<RankKey, DenseRankPartitionState>,
+    states: mem::HashMap<RankKey, DenseRankPartitionState>,
     partition_groups: RankRuns,
     ob_runs: RankRuns,
     /// BinaryHeap's own backing allocation uses the system allocator.
@@ -2742,7 +2740,7 @@ pub(crate) struct PartitionedTopKDenseRank {
     /// Scratch row buffer for partition-key encoding. Reused across
     /// `insert_batch` calls (cleared + appended each batch).
     partition_scratch_rows: Rows,
-    groups: Tracked<DenseRankGroups>,
+    groups: mem::Tracked<DenseRankGroups>,
     /// Source batches referenced by the retained `GroupEntry`s, held once
     /// for the whole operator with a use count per batch. This is what
     /// keeps the reservation proportional to the batches actually pinned
@@ -2760,6 +2758,7 @@ pub(crate) struct PartitionedTopKDenseRank {
 }
 
 impl PartitionedTopKDenseRank {
+    #[cfg(test)]
     /// `ranked_schema` is as for [`PartitionedTopKCore::try_new`].
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn try_new(
@@ -2773,6 +2772,36 @@ impl PartitionedTopKDenseRank {
         runtime: &Arc<RuntimeEnv>,
         metrics: &ExecutionPlanMetricsSet,
         ranked_schema: Option<SchemaRef>,
+    ) -> Result<Self> {
+        Self::try_new_with_account(
+            partition_id,
+            schema,
+            partition_exprs,
+            partition_sort_fields,
+            order_expr,
+            k,
+            batch_size,
+            runtime,
+            metrics,
+            ranked_schema,
+            mem::MemoryAccount::default(),
+        )
+    }
+
+    /// `ranked_schema` is as for [`PartitionedTopKCore::try_new`].
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_account(
+        partition_id: usize,
+        schema: &SchemaRef,
+        partition_exprs: Vec<Arc<dyn PhysicalExpr>>,
+        partition_sort_fields: Vec<SortField>,
+        order_expr: LexOrdering,
+        k: usize,
+        batch_size: usize,
+        runtime: &Arc<RuntimeEnv>,
+        metrics: &ExecutionPlanMetricsSet,
+        ranked_schema: Option<SchemaRef>,
+        memory_account: mem::MemoryAccount,
     ) -> Result<Self> {
         assert!(k > 0, "PartitionedTopKDenseRank requires k > 0");
         let reservation =
@@ -2799,9 +2828,7 @@ impl PartitionedTopKDenseRank {
             partition_exprs,
             partition_converter,
             partition_scratch_rows,
-            groups: Tracked::new(MemoryAccount::default(), |_| {
-                DenseRankGroups::default()
-            }),
+            groups: mem::Tracked::new(memory_account, DenseRankGroups::default),
             store: RecordBatchStore::new(),
             k,
             batch_size,
@@ -3009,7 +3036,7 @@ impl PartitionedTopKDenseRank {
             let mut batch_refs: Vec<&RecordBatch> = Vec::new();
             let mut batch_id_pos: HashMap<u32, usize> = HashMap::new();
             let mut indices: Vec<(usize, usize)> = Vec::with_capacity(batch_size);
-            let mut sorted_obs: Vec<(RankKey, ScopedVec<GroupEntry>)> = Vec::new();
+            let mut sorted_obs: Vec<(RankKey, mem::Vec<GroupEntry>)> = Vec::new();
             // Parallel to `indices`: each row's `DENSE_RANK()`, when emitted.
             let mut ranks: Option<Vec<u64>> =
                 emit_ranks.then(|| Vec::with_capacity(batch_size));
@@ -3084,7 +3111,8 @@ impl PartitionedTopKDenseRank {
             + self.partition_converter.size()
             + self.scratch_rows.size()
             + self.partition_scratch_rows.size()
-            + self.groups.requested()
+            + usize::try_from(self.groups.net_bytes())
+                .expect("dense-rank tracked allocations must be non-negative")
             + self.groups.get().heap_slots * size_of::<RankKey>()
             + self.store.size()
     }
@@ -5732,7 +5760,8 @@ mod tests {
                 // survive an end-only assertion.
                 let data = state.groups.get();
                 assert_eq!(
-                    state.groups.requested(),
+                    usize::try_from(state.groups.net_bytes())
+                        .expect("dense-rank tracked allocations must be non-negative"),
                     rank_group_bytes(data),
                     "seed {seed}: {shape}"
                 );

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
+use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo};
 
@@ -174,6 +175,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         aggregate_mode: &AggregateMode,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
         metrics: ClusteredAggregateTableMetrics,
+        memory_account: &MemoryAccount,
     ) -> Result<Self> {
         let group_clustering = GroupClustering::try_new(group_clustering_mode)?;
         let group_schema = agg.group_by().group_schema(input_schema)?;
@@ -193,7 +195,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                 let accumulator = create_group_accumulator(
                     agg_expr,
                     Arc::clone(submetrics),
-                    &agg.memory_account,
+                    memory_account,
                 )?;
                 let arguments = arguments
                     .into_iter()
@@ -205,7 +207,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
-                    agg.memory_account.clone(),
+                    memory_account.clone(),
                 ))
             })
             .collect::<Result<_>>()?;

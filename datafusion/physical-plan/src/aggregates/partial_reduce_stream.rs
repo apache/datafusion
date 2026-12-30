@@ -108,12 +108,14 @@ impl PartialReduceHashAggregateStream {
         let _spill_metrics = SpillMetrics::new(&agg.metrics, partition);
         let early_emit_count =
             MetricBuilder::new(&agg.metrics).counter("early_emit_count", partition);
+        let memory_account = agg.track_memory(context, partition);
 
         let hash_table = AggregateHashTable::<PartialReduceMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             batch_size,
+            &memory_account,
         )?;
 
         let reservation =

@@ -144,6 +144,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         state_schema: SchemaRef,
         batch_size: usize,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+        memory_account: &MemoryAccount,
     ) -> Result<Self> {
         if batch_size == 0 {
             return internal_err!("AggregateHashTable requires config batch_size >= 1");
@@ -166,7 +167,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 let accumulator = create_group_accumulator(
                     agg_expr,
                     Arc::clone(submetrics),
-                    &agg.memory_account,
+                    memory_account,
                 )?;
                 let arguments = arguments
                     .into_iter()
@@ -178,7 +179,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
-                    agg.memory_account.clone(),
+                    memory_account.clone(),
                 ))
             })
             .collect::<Result<_>>()?;

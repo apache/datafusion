@@ -13,6 +13,36 @@ use datafusion::physical_plan::metrics::Timestamp;
 use datafusion_common::format::{ExplainAnalyzeCategories, MetricCategory, MetricType};
 use object_store::path::Path;
 
+#[rstest]
+#[case(
+    "SELECT pk, val FROM (
+    SELECT *, DENSE_RANK() OVER (PARTITION BY pk ORDER BY val) AS rk FROM t
+) WHERE rk <= 2"
+)]
+#[case("SELECT pk, approx_percentile_cont(val, 0.5) FROM t GROUP BY pk")]
+#[tokio::test]
+async fn tracked_memory_reports_traffic_after_state_release(#[case] query: &str) {
+    let mut config = SessionConfig::new().with_target_partitions(2);
+    config.options_mut().optimizer.enable_window_topn = true;
+    config.options_mut().explain.analyze_categories =
+        ExplainAnalyzeCategories::Only(vec![MetricCategory::Bytes]);
+    let ctx = SessionContext::new_with_config(config);
+    execute_to_batches(&ctx, "CREATE TABLE t AS SELECT v % 5 AS pk, CAST(v AS DOUBLE) AS val FROM (SELECT unnest(range(0, 60)) AS v)").await;
+    let plan = collect_plan_with_context(
+        &format!("EXPLAIN ANALYZE {query}"),
+        &ctx,
+        MetricType::Dev,
+    )
+    .await;
+    let (_, stats) = plan
+        .split_once("tracked_memory=[allocated_bytes=")
+        .unwrap_or_else(|| panic!("missing tracked memory: {plan}"));
+    let (allocated, stats) = stats.split_once(", freed_bytes=").unwrap();
+    let (freed, _) = stats.split_once(", net_bytes=0]").unwrap();
+    assert_ne!(allocated, "0");
+    assert_eq!(allocated, freed);
+}
+
 #[tokio::test]
 async fn explain_analyze_baseline_metrics() {
     // This test uses the execute function to run an actual plan under EXPLAIN ANALYZE

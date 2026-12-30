@@ -158,7 +158,6 @@ use crate::{
     Partitioning, SendableRecordBatchStream, Statistics,
 };
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::memory_tracking::MemoryAccount;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
@@ -894,7 +893,6 @@ pub struct AggregateExec {
     pub input_schema: SchemaRef,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
-    memory_account: MemoryAccount,
     required_input_ordering: Option<OrderingRequirements>,
     /// Describes how input rows are clustered by grouping expressions.
     ///
@@ -913,6 +911,27 @@ pub struct AggregateExec {
 }
 
 impl AggregateExec {
+    fn track_memory(
+        &self,
+        context: &TaskContext,
+        partition: usize,
+    ) -> datafusion_common::memory_tracking::MemoryAccount {
+        if self
+            .aggr_expr()
+            .iter()
+            .any(|expr| !expr.groups_accumulator_supported())
+        {
+            crate::metrics::track_memory(
+                context,
+                &self.metrics,
+                "AggregateExec",
+                partition,
+            )
+        } else {
+            Default::default()
+        }
+    }
+
     /// Clone with a validated legacy limit hint, falling back to ordinary
     /// aggregation when the request is unsupported.
     #[deprecated(
@@ -926,7 +945,6 @@ impl AggregateExec {
             .restore_limit_options(limit_options)
             .unwrap_or(new);
         new.metrics = ExecutionPlanMetricsSet::new();
-        new.memory_account = MemoryAccount::default();
         new
     }
 
@@ -1091,7 +1109,6 @@ impl AggregateExec {
             schema,
             input_schema,
             metrics: ExecutionPlanMetricsSet::new(),
-            memory_account: MemoryAccount::default(),
             required_input_ordering,
             group_clustering_mode,
             cache: Arc::new(cache),
@@ -2262,7 +2279,6 @@ impl ExecutionPlan for AggregateExec {
             ChildrenPropertiesMode::Keep => Ok(Arc::new(Self {
                 input: children.swap_remove(0),
                 metrics: ExecutionPlanMetricsSet::new(),
-                memory_account: MemoryAccount::default(),
                 ..Self::clone(&*self)
             })),
             ChildrenPropertiesMode::Recompute => {
@@ -2382,7 +2398,6 @@ impl ExecutionPlan for AggregateExec {
 
         let mut aggregate = (*self).clone();
         aggregate.metrics = ExecutionPlanMetricsSet::new();
-        aggregate.memory_account = MemoryAccount::default();
         Ok(Arc::new(aggregate))
     }
 
@@ -2546,7 +2561,6 @@ impl ExecutionPlan for AggregateExec {
             input_schema,
             // Runtime execution state, rebuilt empty on decode.
             metrics: _,
-            memory_account: _,
             // Derived at construction from the input ordering and `group_by`.
             required_input_ordering: _,
             // Derived at construction from the input properties and `group_by`.
