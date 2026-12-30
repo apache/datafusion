@@ -1773,16 +1773,18 @@ async fn test_final_spilled_merge_leaves_headroom(#[case] siblings: bool) -> Res
 enum Sibling {
     /// Never executed, so it still counts as active.
     Idle,
-    /// Read all its (empty) input.
+    /// Read and emitted its only row.
     Finished,
+    /// Emitted its only batch and holds nothing, but its stream is still open.
+    Emitting,
     /// Executed, then its stream dropped without being polled.
     Dropped,
 }
 
 /// Partition 0 runs alone. With two partitions, using one read buffer per run
 /// fits all runs in one pass. With three, even one read buffer per run exceeds
-/// the share, so an idle sibling forces a rewrite. Once every sibling finishes
-/// or drops, partition 0 can use the whole pool.
+/// the share, so an idle sibling forces a rewrite. Once every sibling emits,
+/// finishes or drops, partition 0 can use the whole pool.
 #[rstest::rstest]
 #[case::lone_partition(1, Sibling::Idle, false)]
 #[case::idle_sibling(2, Sibling::Idle, false)]
@@ -1790,6 +1792,7 @@ enum Sibling {
 #[case::dropped_sibling(2, Sibling::Dropped, false)]
 #[case::idle_siblings(3, Sibling::Idle, true)]
 #[case::finished_siblings(3, Sibling::Finished, false)]
+#[case::emitting_siblings(3, Sibling::Emitting, false)]
 #[case::dropped_siblings(3, Sibling::Dropped, false)]
 #[tokio::test]
 async fn test_sort_exec_keeps_headroom_only_while_siblings_are_active(
@@ -1798,13 +1801,18 @@ async fn test_sort_exec_keeps_headroom_only_while_siblings_are_active(
     #[case] rewrites_rows: bool,
 ) -> Result<()> {
     let (sort, context, total_rows) = headroom_sort_exec(input_partitions)?;
+    let mut open_streams = vec![];
     for p in 1..input_partitions {
         match sibling {
             Sibling::Idle => {}
             Sibling::Finished => {
-                let output: Vec<RecordBatch> =
+                let _: Vec<RecordBatch> =
                     sort.execute(p, Arc::clone(&context))?.try_collect().await?;
-                assert!(output.is_empty());
+            }
+            Sibling::Emitting => {
+                let mut stream = sort.execute(p, Arc::clone(&context))?;
+                stream.try_next().await?.unwrap();
+                open_streams.push(stream);
             }
             Sibling::Dropped => drop(sort.execute(p, Arc::clone(&context))?),
         }
@@ -2042,85 +2050,55 @@ async fn test_sort_exec_emitting_siblings_with_upper_consumer_memory() -> Result
     Ok(())
 }
 
-/// Single-batch in-memory siblings release their reservation as soon as their
-/// first batch is emitted. While those streams remain paused before EOF, the
-/// tracker must reflect their released bytes so the remaining partition can
-/// still use the freed pool memory without an extra merge pass.
+/// What `ActivePartitions` counts for an emitting partition is withheld from
+/// its siblings' merges, so it must follow the pool as batches are emitted.
+/// Several sorted runs keep counting their size from before the sort.
+#[rstest::rstest]
+#[case::one_batch(1, 1024 * 1024, true)]
+#[case::concatenated(4, 1024 * 1024, true)]
+#[case::several_runs(4, 0, false)]
 #[tokio::test]
-async fn test_sort_exec_single_batch_emitting_siblings_release_tracked_bytes()
--> Result<()> {
-    let partitions = 16;
-    let rows = 1024;
-    let kb = 1024;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Int64, false),
-        Field::new("payload", DataType::Utf8, false),
-    ]));
-    let make_batch = |b: usize| -> Result<RecordBatch> {
-        let keys =
-            (0..rows).map(|row| (((b * rows + row) * 2654435761) % 1000003) as i64);
-        let payload = (0..rows).map(|row| format!("{row:0120}"));
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from_iter_values(keys)),
-            Arc::new(StringArray::from_iter_values(payload)),
-        ];
-        Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
-    };
-    let p0_batches: Vec<_> = (0..64).map(make_batch).collect::<Result<_>>()?;
-    let mut inputs = vec![p0_batches];
-    for _ in 1..partitions {
-        inputs.push(vec![make_batch(0)?]);
-    }
-    let input = TestMemoryExec::try_new_exec(&inputs, Arc::clone(&schema), None)?;
-    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
-        "key", 0,
-    )))]
-    .into();
-    let sort = SortExec::new(ordering, input).with_preserve_partitioning(true);
-    let pool = AdjustablePool::new(16 * 1024 * kb);
+async fn test_sort_exec_tracks_bytes_held_by_emitting_partitions(
+    #[case] input_batches: usize,
+    #[case] sort_in_place_threshold_bytes: usize,
+    #[case] exact: bool,
+) -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+    let keys = Int64Array::from_iter_values((0..4096 / input_batches as i64).rev());
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)])?;
+    let input = [vec![batch; input_batches], vec![]];
+    let input = TestMemoryExec::try_new_exec(&input, schema, None)?;
+    let key = PhysicalSortExpr::new_default(Arc::new(Column::new("key", 0)));
+    let sort = SortExec::new([key].into(), input).with_preserve_partitioning(true);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool) as _)
+        .with_memory_pool(Arc::clone(&pool))
         .build_arc()?;
-    let context = Arc::new(
-        TaskContext::default()
-            .with_session_config(
-                SessionConfig::new()
-                    .with_batch_size(rows)
-                    .with_sort_spill_reservation_bytes(128 * kb),
-            )
-            .with_runtime(runtime),
-    );
-    let mut siblings = Vec::new();
-    for p in 1..partitions {
-        let mut stream = sort.execute(p, Arc::clone(&context))?;
-        let batch = stream.try_next().await?.unwrap();
-        assert_eq!(batch.num_rows(), rows);
-        siblings.push(stream);
+    let config = SessionConfig::new()
+        .with_batch_size(1024)
+        .with_sort_spill_reservation_bytes(64 * 1024)
+        .with_sort_in_place_threshold_bytes(sort_in_place_threshold_bytes);
+    let context = TaskContext::default()
+        .with_session_config(config)
+        .with_runtime(runtime);
+
+    let mut stream = sort.execute(0, Arc::new(context))?;
+    for _ in 0..4 {
+        stream.try_next().await?.unwrap();
+        let (active, emitting, held) = sort.active_partitions.get().unwrap().snapshot();
+        assert_eq!((active, emitting), (2, 1));
+        assert!(held >= pool.reserved());
+        assert!(!exact || held == pool.reserved());
     }
-    // All 15 single-batch siblings have already returned their reservations
-    // (~3.9 MB combined pre-emission) while paused before EOF. Give partition
-    // 0 enough room for one merge pass with fan-in headroom active (5 MB,
-    // matching `test_sort_exec_unrelated_consumer_does_not_cap_sole_remaining_partition`),
-    // where stale pre-emission tracking would push the cap down to ~1.1 MB
-    // and force a rewrite.
-    assert_eq!(pool.reserved(), 0);
-    pool.set_limit(5000 * kb);
-    let output: Vec<RecordBatch> =
-        sort.execute(0, Arc::clone(&context))?.try_collect().await?;
-    assert_eq!(
-        output.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        64 * rows
-    );
-    let spilled = sort.metrics().unwrap().spilled_rows().unwrap();
-    assert_eq!(spilled, 64 * rows, "spilled={spilled}");
-    drop(siblings);
-    assert_eq!(pool.reserved(), 0);
+    assert!(stream.try_next().await?.is_none());
+    assert_eq!(sort.active_partitions.get().unwrap().snapshot(), (1, 0, 0));
     Ok(())
 }
 
-/// A `SortExec` over `input_partitions` partitions with all rows in partition
-/// 0, and a context whose pool fits every run's buffers but not the headroom
-/// on top. Returns the sort, the context, and the number of rows.
+/// A `SortExec` over `input_partitions` partitions with one row in each
+/// partition except partition 0, and a context whose pool fits every run's
+/// buffers but not the headroom on top. Returns the sort, the context, and the
+/// number of rows.
 fn headroom_sort_exec(
     input_partitions: usize,
 ) -> Result<(SortExec, Arc<TaskContext>, usize)> {
@@ -2141,8 +2119,9 @@ fn headroom_sort_exec(
         })
         .collect::<Result<Vec<_>>>()?;
     let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let sibling = vec![batches[0].slice(0, 1)];
     let mut partitions = vec![batches];
-    partitions.resize(input_partitions, vec![]);
+    partitions.resize(input_partitions, sibling);
     let input = TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
     let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
         "key", 0,

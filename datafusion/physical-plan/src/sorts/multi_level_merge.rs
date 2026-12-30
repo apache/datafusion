@@ -60,7 +60,7 @@ impl ActivePartitions {
         }
     }
 
-    fn snapshot(&self) -> (usize, usize, usize) {
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize) {
         let state = self.state.lock();
         (state.active, state.emitting, state.emitting_held)
     }
@@ -131,21 +131,17 @@ pub(crate) struct FanInHeadroom {
 }
 
 impl FanInHeadroom {
-    /// Whether another consumer may need the pool: another active sibling
-    /// partition exists, or the pool holds more than the `owned` bytes this
-    /// merge holds in it.
+    /// Whether another consumer may need the pool: a sibling partition has yet
+    /// to merge, or the pool holds more than the `owned` bytes this merge holds
+    /// in it.
     fn is_contended(&self, owned: usize) -> bool {
-        self.active_partitions.snapshot().0 > 1 || self.pool.reserved() > owned
+        let (active, emitting, _) = self.active_partitions.snapshot();
+        active.saturating_sub(emitting) > 1 || self.pool.reserved() > owned
     }
 
-    /// Cap extra read buffers and runs at this partition's share of a finite
-    /// pool plus an equal slice (across waiting siblings) of any part of the
-    /// emitting siblings' shares they do not hold, or `owned` if larger.
-    /// Emitting siblings already have their final buffers, so only siblings
-    /// that have not merged yet need their full `limit / active` share;
-    /// dividing the unused remainder by `waiting = active - emitting` prevents
-    /// concurrent pending merges from double-borrowing it while still letting
-    /// the last waiting partition use the full remainder.
+    /// Cap extra read buffers and runs at an even share of a finite pool, or
+    /// `owned` if larger. Siblings that emit already have their final buffers,
+    /// so what they don't hold is split among the partitions still to merge.
     fn per_partition_cap(&self, owned: usize) -> Option<usize> {
         let MemoryLimit::Finite(limit) = self.pool.memory_limit() else {
             return None;
@@ -154,10 +150,9 @@ impl FanInHeadroom {
         if active <= 1 {
             return None;
         }
-        let share = limit / active;
         let waiting = active.saturating_sub(emitting).max(1);
-        let unused = emitting.saturating_mul(share).saturating_sub(emitting_held);
-        Some(share.saturating_add(unused / waiting).max(owned))
+        let left = limit.saturating_sub(emitting_held) / waiting;
+        Some(left.max(limit / active).max(owned))
     }
 }
 
@@ -409,14 +404,13 @@ impl MultiLevelMergeBuilder {
     async fn create_stream(mut self) -> Result<SendableRecordBatchStream> {
         let mut allow_minimum_without_headroom = false;
         loop {
-            let (mut stream, batch_size_limit, reserved_bytes) = match self
+            let (mut stream, batch_size_limit) = match self
                 .merge_sorted_runs_within_mem_limit(allow_minimum_without_headroom)?
             {
                 MergeStep::Stream {
                     stream,
                     batch_size_limit,
-                    reserved_bytes,
-                } => (stream, batch_size_limit, reserved_bytes),
+                } => (stream, batch_size_limit),
                 MergeStep::SplitThenRetry(index) => {
                     // Couldn't reserve memory for the minimum of 2 streams. Re-spill
                     // the larger of the two we're trying to merge with half its batch
@@ -456,7 +450,7 @@ impl MultiLevelMergeBuilder {
                 }
 
                 if let Some(mut guard) = self.active_partition.take() {
-                    guard.mark_emitting(reserved_bytes);
+                    guard.mark_emitting(0);
                     stream = Box::pin(RecordBatchStreamAdapter::new(
                         Arc::clone(&self.schema),
                         stream.inspect(move |_| {
@@ -512,7 +506,6 @@ impl MultiLevelMergeBuilder {
                 Ok(MergeStep::Stream {
                     stream: self.observe_output(empty_stream),
                     batch_size_limit: self.batch_size,
-                    reserved_bytes: 0,
                 })
             }
 
@@ -522,7 +515,6 @@ impl MultiLevelMergeBuilder {
                 Ok(MergeStep::Stream {
                     stream: self.observe_output(output_stream),
                     batch_size_limit: self.batch_size,
-                    reserved_bytes: 0,
                 })
             }
 
@@ -538,7 +530,6 @@ impl MultiLevelMergeBuilder {
                 Ok(MergeStep::Stream {
                     stream: self.observe_output(output_stream),
                     batch_size_limit: batch_size,
-                    reserved_bytes: 0,
                 })
             }
 
@@ -546,7 +537,6 @@ impl MultiLevelMergeBuilder {
             // runs are never shrunk for skew, so this merge runs at the full batch
             // size and its output carries no limit.
             (0, _) => {
-                let reserved_bytes = self.reservation.size();
                 let sorted_stream = mem::take(&mut self.sorted_streams);
                 // No need to wrap with observed stream since merge sort will update the observed metrics
                 Ok(MergeStep::Stream {
@@ -558,7 +548,6 @@ impl MultiLevelMergeBuilder {
                         self.batch_size,
                     )?,
                     batch_size_limit: self.batch_size,
-                    reserved_bytes,
                 })
             }
 
@@ -687,20 +676,17 @@ impl MultiLevelMergeBuilder {
                         0,
                         "when only merging memory streams, we should not have any memory reservation and let the merge sort handle the memory"
                     );
-                    let reserved_bytes = self.reservation.size();
                     Ok(MergeStep::Stream {
                         stream: merge_sort_stream,
                         batch_size_limit: output_batch_size,
-                        reserved_bytes,
                     })
                 } else {
-                    let reserved_bytes = memory_reservation.size();
                     let active_partition = if self.sorted_spill_files.is_empty() {
                         if let Some(pool) = &self.merge_pool {
                             pool.release_unused();
                         }
                         self.active_partition.take().map(|mut guard| {
-                            guard.mark_emitting(reserved_bytes);
+                            guard.mark_emitting(memory_reservation.size());
                             guard
                         })
                     } else {
@@ -715,7 +701,6 @@ impl MultiLevelMergeBuilder {
                             active_partition,
                         )),
                         batch_size_limit: output_batch_size,
-                        reserved_bytes,
                     })
                 }
             }
@@ -1109,8 +1094,6 @@ enum MergeStep {
         /// case it is that run's smaller limit so the re-spilled result stays capped
         /// and can't rebuild an oversized batch.
         batch_size_limit: usize,
-        /// Bytes held by this stream's reservation in the execution pool.
-        reserved_bytes: usize,
     },
     /// Re-spill the spill file at this index smaller, then retry the merge step.
     SplitThenRetry(usize),
