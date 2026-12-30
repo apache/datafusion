@@ -197,6 +197,14 @@ INSERT INTO d VALUES (1,10),(1,11);
 query error A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
 SELECT k, (SELECT max(v) FROM d d2 WHERE d2.k = d.k GROUP BY d2.k, d2.v) FROM d ORDER BY 1,2;
 
+# correlated_scalar_subquery_group_by_key_of_inner_aggregate
+# No constraint is declared: the inner GROUP BY makes k determine v
+query II
+SELECT k, (SELECT max(v) FROM (SELECT k, sum(v) AS v FROM d GROUP BY k) AS i WHERE i.k = d.k GROUP BY i.k) FROM d;
+----
+1 21
+1 21
+
 statement ok
 DROP TABLE d;
 
@@ -209,6 +217,11 @@ query I
 SELECT (SELECT max(v) FROM pk AS i WHERE i.k = pk.k GROUP BY i.k) FROM pk;
 ----
 10
+
+# correlated_scalar_subquery_group_by_primary_key_and_grouping_sets
+# i.k determines i.v, but the sets (i.k, i.v) and (i.k) are two groups per outer row
+query error A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
+SELECT (SELECT max(v) FROM pk AS i WHERE i.k = pk.k GROUP BY i.k, ROLLUP(i.v)) FROM pk;
 
 statement ok
 DROP TABLE pk;

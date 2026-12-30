@@ -404,9 +404,17 @@ fn check_aggregation_in_scalar_subquery(
             .filter(|col| inner_subquery_cols.contains(*col))
             .map(|col| input_schema.maybe_index_of_column(col))
             .collect::<Vec<_>>();
-        let determined_indices =
+        // Not for grouping sets: `i.k, ROLLUP(i.v)` returns two groups per `i.k`
+        let has_grouping_set = agg
+            .group_expr
+            .iter()
+            .any(|group| matches!(group, Expr::GroupingSet(_)));
+        let determined_indices = if has_grouping_set {
+            vec![]
+        } else {
             get_target_functional_dependencies(input_schema, &correlated_group_indices)
-                .unwrap_or_default();
+                .unwrap_or_default()
+        };
 
         let is_allowed = |col: &Column| {
             inner_subquery_cols.contains(col)
