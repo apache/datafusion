@@ -36,6 +36,97 @@ SELECT count(*) FROM t WHERE column1 LIKE 'nu%' AND 100 / column3 = 50;
 ----
 1
 
+# Case 2: by default, a fallible predicate is pushed below the join, so it can fail
+# on a row that the join removes.
+query error Cannot cast string 'abc' to value of Int32 type
+SELECT count(*)
+FROM t
+JOIN k_num k ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = 50;
+
+query TT
+EXPLAIN SELECT count(*)
+FROM t
+JOIN k_num k ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = 50;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: CAST(t.column1 AS Utf8View) = k.kind
+05)--------Projection: t.column1
+06)----------Filter: CAST(t.column2 AS Int32) = Int32(50)
+07)------------TableScan: t projection=[column1, column2]
+08)--------SubqueryAlias: k
+09)----------TableScan: k_num projection=[kind]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(kind@0, CAST(t.column1 AS Utf8View)@1)], projection=[]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------ProjectionExec: expr=[column1@0 as column1, CAST(column1@0 AS Utf8View) as CAST(t.column1 AS Utf8View)]
+08)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+09)--------------FilterExec: CAST(column2@1 AS Int32) = 50, projection=[column1@0]
+10)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# By default, a fallible equality is a hash join key even after an earlier key.
+# The physical plan is left out: its order of computed key columns is not stable.
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT count(*)
+FROM t
+JOIN k_target k ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = k.target;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: CAST(t.column1 AS Utf8View) = k.kind, CAST(t.column2 AS Int32) = k.target
+05)--------TableScan: t projection=[column1, column2]
+06)--------SubqueryAlias: k
+07)----------TableScan: k_target projection=[kind, target]
+
+statement ok
+RESET datafusion.explain.logical_plan_only;
+
+# The other Case 2 join queries need the option to be off.
+statement ok
+SET datafusion.optimizer.allow_fallible_filter_pushdown = false;
+
+query TT
+EXPLAIN SELECT count(*)
+FROM t
+JOIN k_num k ON t.column1 = k.kind
+WHERE CAST(t.column2 AS INT) = 50;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: CAST(t.column2 AS Int32) = Int32(50)
+05)--------Projection: t.column2
+06)----------Inner Join: CAST(t.column1 AS Utf8View) = k.kind
+07)------------TableScan: t projection=[column1, column2]
+08)------------SubqueryAlias: k
+09)--------------TableScan: k_num projection=[kind]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------FilterExec: CAST(column2@0 AS Int32) = 50, projection=[]
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(kind@0, CAST(t.column1 AS Utf8View)@2)], projection=[column2@2]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)--------------ProjectionExec: expr=[column1@0 as column1, column2@1 as column2, CAST(column1@0 AS Utf8View) as CAST(t.column1 AS Utf8View)]
+10)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+
 # Case 2: PushDownFilter must keep a fallible WHERE predicate above the join.
 query I
 SELECT count(*)
@@ -170,6 +261,10 @@ WHERE substr(s.val, 1, s.n) = 'he';
 ----
 1
 
+# The aggregate, window, and projection guards do not depend on the option.
+statement ok
+RESET datafusion.optimizer.allow_fallible_filter_pushdown;
+
 # Case 2: Aggregate HAVING guard before a fallible group-key predicate.
 statement ok
 CREATE TABLE t_agg AS VALUES ('50'), ('50'), ('abc');
@@ -288,6 +383,9 @@ logical_plan
 statement ok
 RESET datafusion.explain.logical_plan_only;
 
+statement ok
+SET datafusion.optimizer.allow_fallible_filter_pushdown = false;
+
 # Case 2: Expression shapes (abs(INT_MIN), negation, modulo, COALESCE/NOT/TRY_CAST wrapping fallible children).
 statement ok
 CREATE TABLE t_nums (id INT, x INT) AS VALUES (1, 5), (2, -2147483648);
@@ -366,6 +464,9 @@ physical_plan
 08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
 09)------------ProjectionExec: expr=[id@0 as id, x@1 as x, CAST(x@1 AS Int64) + 1 as b.x + Int64(1)]
 10)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.allow_fallible_filter_pushdown;
 
 # Case 3: Parquet row filter reordering must keep fallible conjuncts after guards.
 query I

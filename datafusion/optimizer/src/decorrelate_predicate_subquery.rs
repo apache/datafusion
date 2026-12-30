@@ -15,7 +15,6 @@ use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
-use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -116,8 +115,7 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
             match extract_subquery_info(subquery_expr) {
                 // The subquery expression is at the top level of the filter
                 SubqueryPredicate::Top(subquery) => {
-                    match build_join_top(&subquery, &cur_input, config.alias_generator())?
-                    {
+                    match build_join_top(&subquery, &cur_input, config)? {
                         Some(plan) => cur_input = plan,
                         // The subquery cannot become a semi or anti join. A
                         // `NOT IN` may still become mark joins that
@@ -229,7 +227,6 @@ fn rewrite_inner_subqueries(
     needs_null_aware_mark: bool,
 ) -> Result<(LogicalPlan, Expr)> {
     let mut cur_input = outer;
-    let alias = config.alias_generator();
     let expr_without_subqueries = expr.transform(|e| match e {
         Expr::Exists(Exists {
             subquery: Subquery { subquery, .. },
@@ -239,7 +236,7 @@ fn rewrite_inner_subqueries(
             &subquery,
             None,
             negated,
-            alias,
+            config,
             needs_null_aware_mark,
         )? {
             Some(MarkJoin {
@@ -264,7 +261,7 @@ fn rewrite_inner_subqueries(
                     &subquery,
                     *expr.clone(),
                     negated,
-                    alias,
+                    config,
                 )?
             } else {
                 let in_predicate = subquery
@@ -277,7 +274,7 @@ fn rewrite_inner_subqueries(
                     &subquery,
                     Some(&in_predicate),
                     negated,
-                    alias,
+                    config,
                     needs_null_aware_mark,
                 )?
                 .map(|join| (join.plan, join.mark))
@@ -316,7 +313,7 @@ fn in_subquery_value_mark_join(
     subquery: &LogicalPlan,
     expr: Expr,
     negated: bool,
-    alias: &Arc<AliasGenerator>,
+    config: &dyn OptimizerConfig,
 ) -> Result<Option<(LogicalPlan, Expr)>> {
     let output_expr = subquery
         .head_output_expr()?
@@ -326,7 +323,7 @@ fn in_subquery_value_mark_join(
         plan: matched_plan,
         mark: matched,
         three_valued_exact,
-    }) = mark_join(left, subquery, Some(&in_predicate), false, alias, true)?
+    }) = mark_join(left, subquery, Some(&in_predicate), false, config, true)?
     else {
         return Ok(None);
     };
@@ -356,7 +353,7 @@ fn in_subquery_value_mark_join(
         plan: null_plan,
         mark: subquery_has_null,
         ..
-    }) = mark_join(&matched_plan, &null_subquery, None, false, alias, true)?
+    }) = mark_join(&matched_plan, &null_subquery, None, false, config, true)?
     else {
         return Ok(None);
     };
@@ -364,7 +361,7 @@ fn in_subquery_value_mark_join(
         plan: final_plan,
         mark: subquery_non_empty,
         ..
-    }) = mark_join(&null_plan, subquery, None, false, alias, true)?
+    }) = mark_join(&null_plan, subquery, None, false, config, true)?
     else {
         return Ok(None);
     };
@@ -458,7 +455,7 @@ fn has_subquery(expr: &Expr) -> bool {
 fn build_join_top(
     query_info: &SubqueryInfo,
     left: &LogicalPlan,
-    alias: &Arc<AliasGenerator>,
+    config: &dyn OptimizerConfig,
 ) -> Result<Option<LogicalPlan>> {
     let where_in_expr_opt = &query_info.where_in_expr;
     let in_predicate_opt = where_in_expr_opt
@@ -479,7 +476,7 @@ fn build_join_top(
         false => JoinType::LeftSemi,
     };
     let subquery = query_info.query.subquery.as_ref();
-    let subquery_alias = alias.next("__correlated_sq");
+    let subquery_alias = config.alias_generator().next("__correlated_sq");
     Ok(build_join(
         left,
         subquery,
@@ -487,6 +484,7 @@ fn build_join_top(
         join_type,
         &subquery_alias,
         true,
+        !config.options().optimizer.allow_fallible_filter_pushdown,
     )?
     .map(|join| join.plan))
 }
@@ -511,10 +509,10 @@ fn mark_join(
     subquery: &LogicalPlan,
     in_predicate_opt: Option<&Expr>,
     negated: bool,
-    alias_generator: &Arc<AliasGenerator>,
+    config: &dyn OptimizerConfig,
     needs_null_aware_mark: bool,
 ) -> Result<Option<MarkJoin>> {
-    let alias = alias_generator.next("__correlated_sq");
+    let alias = config.alias_generator().next("__correlated_sq");
 
     let exists_col = Expr::Column(Column::new(Some(alias.clone()), "mark"));
     let exists_expr = if negated { !exists_col } else { exists_col };
@@ -526,6 +524,7 @@ fn mark_join(
         JoinType::LeftMark,
         &alias,
         needs_null_aware_mark,
+        !config.options().optimizer.allow_fallible_filter_pushdown,
     )?
     .map(|join| MarkJoin {
         plan: join.plan,
@@ -563,11 +562,13 @@ fn values_are_first_keys(
     join_filter: &Expr,
     left_schema: &DFSchema,
     right_schema: &DFSchema,
+    keep_fallible: bool,
 ) -> Result<bool> {
     let (equijoin_keys, _) = split_eq_and_noneq_join_predicate(
         join_filter.clone(),
         left_schema,
         right_schema,
+        keep_fallible,
     )?;
     Ok(equijoin_keys.len() >= in_values.len()
         && equijoin_keys
@@ -874,6 +875,7 @@ fn build_join(
     join_type: JoinType,
     alias: &str,
     needs_null_aware_mark: bool,
+    keep_fallible: bool,
 ) -> Result<Option<BuiltJoin>> {
     let exists_sub_query = in_predicate_opt.is_none();
     let rewrite =
@@ -1167,6 +1169,7 @@ fn build_join(
             &join_filter,
             left.schema(),
             sub_query_alias.schema(),
+            keep_fallible,
         )?;
 
     // A multi-column `IN` has no fallback that materializes the UNKNOWN rows

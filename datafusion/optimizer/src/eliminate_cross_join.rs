@@ -161,6 +161,7 @@ impl OptimizerRule for EliminateCrossJoin {
                 &null_equal_join_keys,
                 &mut all_join_keys,
                 &mut all_null_equal_join_keys,
+                !config.options().optimizer.allow_fallible_filter_pushdown,
             )?
             // Join keys may contain uncorrelated subqueries to rewrite
             .map_uncorrelated_subqueries(|input| self.rewrite(input, config))?
@@ -304,6 +305,7 @@ fn find_inner_join(
     null_equal_join_keys: &JoinKeySet,
     all_join_keys: &mut JoinKeySet,
     all_null_equal_join_keys: &mut JoinKeySet,
+    keep_fallible: bool,
 ) -> Result<LogicalPlan> {
     for (i, right_input) in rights.iter().enumerate() {
         let mut join_keys = vec![];
@@ -331,12 +333,13 @@ fn find_inner_join(
                     right_input.schema(),
                 )?;
 
-                // Save join keys. Do not promote a fallible equality into `on`
-                // once an earlier join key already guards it.
+                // Save join keys. With `keep_fallible`, do not promote a fallible
+                // equality into `on` once an earlier join key already guards it.
                 if let Some((valid_l, valid_r)) = key_pair
                     && can_hash(&valid_l.get_type(left_input.schema())?)
                 {
-                    let guarded_fallible = !join_keys.is_empty()
+                    let guarded_fallible = keep_fallible
+                        && !join_keys.is_empty()
                         && (valid_l.is_fallible(left_input.schema().as_ref())
                             || valid_r.is_fallible(right_input.schema().as_ref()));
                     if !guarded_fallible {

@@ -1720,6 +1720,13 @@ config_namespace! {
         /// predicate push down.
         pub filter_null_join_keys: bool, default = false
 
+        /// When set to true, the optimizer can move a filter that can fail, such as a
+        /// cast or a division, below a join or an unnest, and can use an equality that
+        /// can fail as a hash join key. This often reads fewer rows, but the filter can
+        /// then fail on a row that the join or unnest removes. When set to false, such a
+        /// filter runs after the join or unnest, which can be slower.
+        pub allow_fallible_filter_pushdown: bool, default = true
+
         /// Should DataFusion repartition data using the aggregate keys to execute aggregates
         /// in parallel using the provided `target_partitions` level
         pub repartition_aggregations: bool, default = true

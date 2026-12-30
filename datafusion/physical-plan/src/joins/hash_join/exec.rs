@@ -2200,13 +2200,15 @@ impl ExecutionPlan for HashJoinExec {
             Default::default()
         };
         let join_schema = self.schema();
+        let keep_fallible = !config.optimizer.allow_fallible_filter_pushdown;
         let fallible_parents: Vec<bool> = parent_filters
             .iter()
             .map(|f| {
-                datafusion_physical_expr_common::physical_expr::is_fallible(
-                    f,
-                    join_schema.as_ref(),
-                )
+                keep_fallible
+                    && datafusion_physical_expr_common::physical_expr::is_fallible(
+                        f,
+                        join_schema.as_ref(),
+                    )
             })
             .collect();
         let describe_child = |preserved: bool,
