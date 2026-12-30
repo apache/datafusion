@@ -12,7 +12,7 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, BooleanBufferBuilder,
     PrimitiveArray, UInt64Array, downcast_dictionary_array, downcast_primitive,
-    new_null_array,
+    new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::{self, LexicographicalComparator, SortColumn, SortOptions};
@@ -31,8 +31,8 @@ use datafusion_common::utils::{
     extract_row_at_idx_to_buf, get_row_at_idx,
 };
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, arrow_datafusion_err, internal_datafusion_err,
-    internal_err,
+    DataFusionError, HashMap, Result, ScalarValue, arrow_datafusion_err,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{
@@ -40,7 +40,7 @@ use datafusion_expr::utils::{
 };
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Documentation, EmitTo, Expr, ExprFunctionExt,
-    GroupsAccumulator, ReversedUDAF, Signature, SortExpr, Volatility,
+    GroupSelection, GroupsAccumulator, ReversedUDAF, Signature, SortExpr, Volatility,
     udaf_return_field_preserving_arg_metadata,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
@@ -789,6 +789,14 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         Ok(self.take_state(emit_to, false)?.0)
     }
 
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        self.state.build_preserving(selection)
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let (val_arr, orderings, is_sets) = self.take_state(emit_to, true)?;
         let mut result = Vec::with_capacity(self.ordering_req.len() + 2);
@@ -799,6 +807,22 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         result.push(Arc::new(BooleanArray::new(is_sets, None)));
 
         Ok(result)
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        let mut result = Vec::with_capacity(self.ordering_req.len() + 2);
+        result.push(self.state.build_preserving(selection)?);
+        result.extend(self.orderings()?.select(selection)?);
+        let is_sets = state::select_bits(&self.is_sets, selection)?;
+        result.push(Arc::new(BooleanArray::new(is_sets, None)));
+        Ok(result)
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn merge_batch(
@@ -997,6 +1021,40 @@ impl GroupOrderings {
         }
     }
 
+    /// Decodes the orderings of the selected groups, one array per ORDER BY
+    /// expression, typed as [`Self::take`] types them.
+    fn select(&self, selection: GroupSelection<'_>) -> Result<Vec<ArrayRef>> {
+        selection.validate_num_groups(match self {
+            Self::Rows(r) => r.len(),
+            Self::Scalars(s) => s.rows.len(),
+        })?;
+        match self {
+            Self::Rows(r) => decode_rows(
+                &r.converter,
+                &r.dtypes,
+                selection.iter().map(|group_idx| r.get(group_idx)),
+            ),
+            Self::Scalars(s) => s
+                .default
+                .iter()
+                .enumerate()
+                .map(|(col, default)| {
+                    if selection.is_empty() {
+                        return Ok(new_empty_array(&default.data_type()));
+                    }
+                    if matches!(default, ScalarValue::Dictionary(..)) {
+                        return s.select_dictionary(col, selection);
+                    }
+                    ScalarValue::iter_to_array(
+                        selection
+                            .iter()
+                            .map(|group_idx| s.rows[group_idx][col].clone()),
+                    )
+                })
+                .collect(),
+        }
+    }
+
     fn size(&self) -> usize {
         match self {
             Self::Rows(r) => r.size(),
@@ -1053,6 +1111,36 @@ impl ScalarOrderings {
         row.clear();
         row.extend_from_slice(ordering);
         self.heap = self.heap - old + ScalarValue::size_of_vec(row);
+    }
+
+    fn select_dictionary(
+        &self,
+        col: usize,
+        selection: GroupSelection<'_>,
+    ) -> Result<ArrayRef> {
+        // iter_to_array assigns one key per row. Only distinct non-null values
+        // need to fit in the key type, not the number of selected rows.
+        let mut keys = HashMap::new();
+        let mut distinct = Vec::new();
+        let indices = UInt64Array::from_iter(selection.iter().map(|i| {
+            let value = &self.rows[i][col];
+            if value.is_null() {
+                return None;
+            }
+            Some(*keys.entry(value).or_insert_with(|| {
+                let key = distinct.len() as u64;
+                distinct.push(value.clone());
+                key
+            }))
+        }));
+        if distinct.is_empty() {
+            return Ok(new_null_array(
+                &self.default[col].data_type(),
+                indices.len(),
+            ));
+        }
+        let dictionary = ScalarValue::iter_to_array(distinct)?;
+        Ok(compute::take(&dictionary, &indices, None)?)
     }
 
     fn take(&mut self, emit_to: EmitTo, decode: bool) -> Result<Vec<ArrayRef>> {
@@ -1689,6 +1777,14 @@ impl<K: ArrowPrimitiveType> GroupsAccumulator
         Ok(self.take(emit_to)?.0)
     }
 
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        self.state.build_preserving(selection)
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let (vals, orderings, is_sets) = self.take(emit_to)?;
         Ok(vec![
@@ -1696,6 +1792,29 @@ impl<K: ArrowPrimitiveType> GroupsAccumulator
             orderings,
             Arc::new(BooleanArray::new(is_sets, None)),
         ])
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        let values = self.state.build_preserving(selection)?;
+        let orderings = state::select_primitive::<K>(
+            &self.orderings,
+            &self.ordering_nulls,
+            &self.ordering_dtype,
+            selection,
+        )?;
+        let is_sets = state::select_bits(&self.is_sets, selection)?;
+        Ok(vec![
+            values,
+            orderings,
+            Arc::new(BooleanArray::new(is_sets, None)),
+        ])
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn merge_batch(
@@ -1820,10 +1939,31 @@ impl<S: ValueState + 'static> GroupsAccumulator
         Ok(values)
     }
 
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        self.state.build_preserving(selection)
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let values = self.state.take(emit_to)?;
         let is_sets = state::take_need(&mut self.is_sets, emit_to);
         Ok(vec![values, Arc::new(BooleanArray::new(is_sets, None))])
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        let values = self.state.build_preserving(selection)?;
+        let is_sets = state::select_bits(&self.is_sets, selection)?;
+        Ok(vec![values, Arc::new(BooleanArray::new(is_sets, None))])
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn merge_batch(
@@ -2671,6 +2811,133 @@ mod tests {
 
         acc.merge_batch(&states)?;
         assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
+        Ok(())
+    }
+
+    // All first/last states are [value, ordering columns..., is_set].
+    fn check_preserving_then_drain(
+        acc: &mut dyn GroupsAccumulator,
+        num_groups: usize,
+        indices: &[usize],
+    ) -> Result<Vec<ArrayRef>> {
+        assert!(acc.supports_evaluate_preserving());
+        assert!(acc.supports_state_preserving());
+        let selection = GroupSelection::try_from_indices(indices, num_groups)?;
+        let state = acc.state_preserving(selection)?;
+        assert_eq!(&acc.evaluate_preserving(selection)?, &state[0]);
+        assert_eq!(acc.state_preserving(selection)?, state);
+
+        let empty = GroupSelection::try_from_indices(&[], num_groups)?;
+        let empty_state = acc.state_preserving(empty)?;
+        assert_eq!(&acc.evaluate_preserving(empty)?, &empty_state[0]);
+
+        let full = acc.state(EmitTo::All)?;
+        let take = UInt64Array::from_iter_values(indices.iter().map(|&i| i as u64));
+        assert_eq!(state.len(), full.len());
+        assert_eq!(empty_state.len(), full.len());
+        for (i, column) in full.iter().enumerate() {
+            assert_eq!(&state[i], &compute::take(column.as_ref(), &take, None)?);
+            assert!(empty_state[i].is_empty());
+            assert_eq!(empty_state[i].data_type(), column.data_type());
+        }
+        Ok(full)
+    }
+
+    #[test]
+    fn preserving_reads_with_different_orderings() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int8Array, Int32Array, RunArray};
+
+        let keys = Int64Array::from(vec![Some(5), Some(1), Some(3), None, Some(2)]);
+        let list_keys = ListArray::from_iter_primitive::<Int32Type, _, _>(
+            keys.iter().map(|k| k.map(|k| vec![Some(k as i32)])),
+        );
+        let dict_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let cases: [ArrayRef; 6] = [
+            Arc::new(keys.clone()),
+            compute::cast(&keys, &DataType::Utf8)?,
+            compute::cast(&keys, &dict_type)?,
+            Arc::new(DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(0), Some(0), None, None, Some(1)]),
+                Arc::new(BooleanArray::from(vec![true, false])),
+            )?),
+            Arc::new(list_keys),
+            Arc::new(RunArray::<Int32Type>::try_new(
+                &Int32Array::from(vec![2, 4, 5]),
+                &Int32Array::from(vec![Some(5), None, Some(2)]),
+            )?),
+        ];
+
+        // Group 1 has a winner with a null key; group 3 has no winner.
+        let groups = [0, 0, 1, 1, 2];
+        // Repeating a group must not exhaust the Int8 dictionary key space.
+        let mut indices = vec![2; 129];
+        indices.extend([0, 2, 3, 1]);
+        for key_col in cases {
+            let key_type = key_col.data_type().clone();
+            let schema = Schema::new(vec![Field::new("k", key_type.clone(), true)]);
+            let mut acc = FirstLastGroupsAccumulator::try_new(
+                BytesValueState::try_new(DataType::Utf8)?,
+                sort_exprs(&schema, &[("k", SortOptions::default())]),
+                false,
+                &[key_type],
+                true,
+                false,
+            )?;
+            let vals = StringArray::from(vec!["a", "b", "c", "d", "e"]);
+            acc.update_batch(&[Arc::new(vals), key_col], &groups, None, 4)?;
+            let nulls =
+                acc.state_preserving(GroupSelection::try_from_indices(&[1, 3], 4)?)?;
+            assert_eq!(nulls[1].logical_null_count(), 2);
+            check_preserving_then_drain(&mut acc, 4, &indices)?;
+        }
+
+        let mut typed = FirstLastPrimitiveKeyGroupsAccumulator::<Int64Type>::new(
+            Box::new(PrimitiveValueState::<Int64Type>::new(DataType::Int64)),
+            SortOptions::default(),
+            DataType::Int64,
+            false,
+            true,
+            false,
+        );
+        let vals = Int64Array::from(vec![10, 11, 20, 21, 30]);
+        typed.update_batch(&[Arc::new(vals), Arc::new(keys)], &groups, None, 4)?;
+        let full = check_preserving_then_drain(&mut typed, 4, &indices)?;
+        assert_eq!(
+            int64_values(&full[0]),
+            vec![Some(11), Some(21), Some(30), None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn last_preserving_after_partial_emit() -> Result<()> {
+        let mut acc = grouped_acc(false, false, false, false)?;
+        let batch = vo_batch(&[Some(10), Some(20), Some(30)], &[1, 2, 3], &[4, 5, 6]);
+        acc.update_batch(&batch, &[0, 1, 2], None, 4)?;
+        let stale = GroupSelection::try_from_indices(&[0], 4)?;
+        acc.state(EmitTo::First(1))?;
+        assert!(acc.evaluate_preserving(stale).is_err());
+        assert!(acc.state_preserving(stale).is_err());
+
+        let selection = GroupSelection::try_from_indices(&[1, 0, 1, 2], 3)?;
+        let state = acc.state_preserving(selection)?;
+        let mut merged = grouped_acc(false, false, false, false)?;
+        merged.merge_batch(&state, &[0, 1, 2, 3], 4)?;
+        assert_eq!(
+            int64_values(&merged.evaluate(EmitTo::All)?),
+            vec![Some(30), Some(20), Some(30), None]
+        );
+
+        // Ties on the first key still use the original second key.
+        acc.update_batch(
+            &vo_batch(&[Some(21), Some(31)], &[2, 3], &[6, 5]),
+            &[0, 1],
+            None,
+            3,
+        )?;
+        let full = check_preserving_then_drain(&mut acc, 3, &[1, 0, 1, 2])?;
+        assert_eq!(int64_values(&full[0]), vec![Some(21), Some(30), None]);
         Ok(())
     }
 
@@ -3937,7 +4204,7 @@ mod tests {
 
         // RESPECT NULLS keeps the leading null as group 0's first value.
         // Groups 0 and 1 already have a first value, so only group 2 changes.
-        let state = group_acc.state(EmitTo::All)?;
+        let state = check_preserving_then_drain(&mut group_acc, 4, &[2, 0, 2, 3, 1])?;
         let expected_state: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from(vec![None, Some(2), Some(7), None])),
             Arc::new(BooleanArray::from(vec![true, true, true, false])),
@@ -4118,7 +4385,7 @@ mod tests {
         ]));
         group_acc.update_batch(&[values], &[0, 0, 1, 2], None, 4)?;
 
-        let state = group_acc.state(EmitTo::All)?;
+        let state = check_preserving_then_drain(&mut group_acc, 4, &[2, 0, 2, 3, 1])?;
         assert_eq!(state.len(), 2);
         assert_eq!(
             state[0].as_string::<i32>(),
@@ -4154,7 +4421,7 @@ mod tests {
         ]);
         group_acc.update_batch(&[Arc::new(values)], &[0, 0, 1, 2], None, 4)?;
 
-        let state = group_acc.state(EmitTo::All)?;
+        let state = check_preserving_then_drain(&mut group_acc, 4, &[2, 0, 2, 3, 1])?;
         assert_eq!(state.len(), 2);
         assert_eq!(
             state[0].as_list::<i32>(),
