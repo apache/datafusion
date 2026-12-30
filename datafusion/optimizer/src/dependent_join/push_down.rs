@@ -817,12 +817,13 @@ impl<'a> Domain<'a> {
                 (left_gets && returns_left).then(|| column_at(left_width + index));
             let from_right = (right_gets && returns_right)
                 .then(|| column_at(right_offset + right_width + index));
+            // A row of an outer join without a match has NULL in the columns
+            // of D of the input without the row.
             let column = match (from_left, from_right) {
-                // A row of a full join without a match has NULL in the
-                // columns of D of the input without the row.
                 (Some(left), Some(right)) if join_type == JoinType::Full => {
                     when(left.clone().is_null(), right).otherwise(left)?
                 }
+                (Some(_), Some(right)) if join_type == JoinType::Right => right,
                 (Some(left), _) => left,
                 (None, Some(right)) => right,
                 (None, None) => {
