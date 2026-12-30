@@ -345,7 +345,14 @@ fn is_precomputable(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
 
 /// Returns true if `expr` may contain a field access path that reaches into a `Map`
 /// value, including when the types along the path cannot be determined.
-fn may_cross_map(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn may_cross_map(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     expr.exists(|e| {
         let Some(func) = e.downcast_ref::<ScalarFunctionExpr>() else {
             return Ok(false);

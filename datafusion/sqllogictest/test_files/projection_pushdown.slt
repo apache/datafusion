@@ -3263,10 +3263,29 @@ RESET datafusion.execution.batch_size;
 statement ok
 DROP TABLE swap_leaf;
 
+# A lookup with a key of the wrong type fails, so it must not run on the rows that the
+# filter removes.
+query I
+COPY (SELECT 1 AS a, 2 AS b, MAP {'k': 10} AS m)
+TO 'test_files/scratch/projection_pushdown/swap_map.parquet' STORED AS PARQUET;
+----
+1
+
+statement ok
+CREATE EXTERNAL TABLE swap_map STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/swap_map.parquet';
+
+query I
+SELECT get_field(m, 1) + b FROM swap_map WHERE a + random() > 100;
+----
+
+statement ok
+DROP TABLE swap_map;
+
 # The predicate captures a column, and its lambda variable is indexed after the
 # columns of the input that the split widens.
 query I
-COPY (SELECT 1 AS u, [1, 2] AS arr UNION ALL SELECT 7, [9])
+COPY (SELECT 1 AS u, [1, 2] AS arr UNION ALL SELECT 7, [9] ORDER BY u)
 TO 'test_files/scratch/projection_pushdown/swap_lambda.parquet' STORED AS PARQUET;
 ----
 2
@@ -3290,6 +3309,52 @@ RESET datafusion.sql_parser.dialect;
 
 statement ok
 DROP TABLE swap_lambda;
+
+# The table is sorted by `d`, so no sort runs and the filter does not have to output `d`.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE swap_sorted(a INT, b INT, c INT, d INT) AS VALUES (1, 2, 1, 1), (3, 4, 0, 2);
+
+query I
+COPY (SELECT * FROM swap_sorted ORDER BY d)
+TO 'test_files/scratch/projection_pushdown/swap_sorted.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+DROP TABLE swap_sorted;
+
+statement ok
+CREATE EXTERNAL TABLE swap_sorted STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/swap_sorted.parquet'
+WITH ORDER (d ASC);
+
+query TT
+EXPLAIN SELECT a + b FROM swap_sorted WHERE c > 0 ORDER BY d;
+----
+logical_plan
+01)Projection: swap_sorted.a + swap_sorted.b
+02)--Sort: swap_sorted.d ASC NULLS LAST
+03)----Projection: swap_sorted.a + swap_sorted.b, swap_sorted.d
+04)------Filter: swap_sorted.c > Int32(0)
+05)--------TableScan: swap_sorted projection=[a, b, c, d], partial_filters=[swap_sorted.c > Int32(0)]
+physical_plan
+01)ProjectionExec: expr=[a@0 + b@1 as swap_sorted.a + swap_sorted.b]
+02)--FilterExec: c@2 > 0, projection=[a@0, b@1]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/swap_sorted.parquet]]}, projection=[a, b, c, d], output_ordering=[d@3 ASC NULLS LAST], file_type=parquet, predicate=c@2 > 0, pruning_predicate=c_null_count@1 != row_count@2 AND c_max@0 > 0, required_guarantees=[]
+
+query I
+SELECT a + b FROM swap_sorted WHERE c > 0 ORDER BY d;
+----
+3
+
+statement ok
+DROP TABLE swap_sorted;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
 
 # The scan absorbs `c = a + b`, so only `c` shows that `k` is sorted. The merge
 # needs that order, so `c` cannot be dropped.
@@ -3334,8 +3399,8 @@ WHERE c = a + b AND w + random() > 0 ORDER BY k LIMIT 3;
 statement ok
 DROP TABLE swap_ordered;
 
-# The scan absorbs `p = a`, so only `p` shows that the files are partitioned by `a`.
-# The aggregate needs that partitioning, so `p` cannot be dropped.
+# The scan absorbs `p = a`, so it stays partitioned by `a` when the projection drops
+# `p`. The aggregates need that partitioning.
 statement ok
 SET datafusion.execution.target_partitions = 3;
 
@@ -3373,6 +3438,22 @@ SELECT a, max(y) FROM (
 1 11
 2 21
 3 31
+
+# The scan must absorb `file_row_index()` even though it drops `p`
+query II rowsort
+SELECT a, file_row_index() + w FROM swap_part WHERE p = a AND a + random() > 0;
+----
+1 10
+2 20
+3 30
+
+# The same with plain columns, which the filter moves into the scan
+query II rowsort
+SELECT a, max(w) FROM swap_part WHERE p = a AND w + random() > 0 GROUP BY a;
+----
+1 10
+2 20
+3 30
 
 statement ok
 DROP TABLE swap_part;

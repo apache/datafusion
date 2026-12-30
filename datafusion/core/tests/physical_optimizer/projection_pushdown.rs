@@ -1917,6 +1917,56 @@ fn test_filter_with_reordering_embedded_projection_after_projection() -> Result<
     Ok(())
 }
 
+/// The positions of a computed projection must be right after it moves columns below a
+/// filter, or into a projection that the filter already has.
+#[test]
+fn test_computed_projection_above_filter_remaps_columns() -> Result<()> {
+    let optimize = |filter: Arc<dyn ExecutionPlan>| -> Result<String> {
+        let schema = filter.schema();
+        let c_plus_b = binary(
+            col("c", &schema)?,
+            Operator::Plus,
+            col("b", &schema)?,
+            &schema,
+        )?;
+        let projection = Arc::new(ProjectionExec::try_new(
+            vec![ProjectionExpr::new(c_plus_b, "x")],
+            filter,
+        )?);
+        let plan =
+            ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+        Ok(displayable(plan.as_ref()).indent(true).to_string())
+    };
+
+    // The scan outputs [a, b, c, d, e]. Only `b`, `c` and `d` are read.
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("d", 3)),
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+    ));
+    let filter = FilterExec::try_new(predicate, create_simple_csv_exec())?;
+    assert_snapshot!(
+        optimize(Arc::new(filter))?,
+        @r"
+    ProjectionExec: expr=[c@0 + b@1 as x]
+      FilterExec: d@2 > 10, projection=[c@1, b@0]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[b, c, d], file_type=csv, has_header=false
+    "
+    );
+
+    // The filter outputs [a, c, b]
+    assert_snapshot!(
+        optimize(filter_with_reordering_projection(create_simple_csv_exec())?)?,
+        @r"
+    ProjectionExec: expr=[c@0 + b@1 as x]
+      FilterExec: b@1 > 10, projection=[c@2, b@1]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
 /// Repeated column names must not let the pushed projection or the predicate pick
 /// the wrong input column.
 #[tokio::test]
@@ -1994,7 +2044,7 @@ async fn test_filter_embedded_projection_with_duplicate_names() -> Result<()> {
 /// even though the computation itself stays above the filter.
 #[test]
 fn test_computed_projection_above_filter_narrows_join() -> Result<()> {
-    let optimize = |predicate_column: Column| -> Result<String> {
+    let optimize = |projected: Column, predicate_column: Column| -> Result<String> {
         let join = Arc::new(HashJoinExec::try_new(
             create_simple_csv_exec(),
             create_simple_csv_exec(),
@@ -2002,7 +2052,7 @@ fn test_computed_projection_above_filter_narrows_join() -> Result<()> {
             None,
             &JoinType::Inner,
             None,
-            PartitionMode::CollectLeft,
+            PartitionMode::Partitioned,
             NullEquality::NullEqualsNothing,
             false,
         )?);
@@ -2012,16 +2062,16 @@ fn test_computed_projection_above_filter_narrows_join() -> Result<()> {
             Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
         ));
         let filter = Arc::new(FilterExec::try_new(predicate, join)?);
-        let a = Arc::new(Column::new("a", 0));
-        let a_plus_one = Arc::new(BinaryExpr::new(
-            Arc::clone(&a) as _,
+        let projected = Arc::new(projected);
+        let plus_one = Arc::new(BinaryExpr::new(
+            Arc::clone(&projected) as _,
             Operator::Plus,
             Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
         ));
         let projection = Arc::new(ProjectionExec::try_new(
             vec![
-                ProjectionExpr::new(a, "a"),
-                ProjectionExpr::new(a_plus_one, "a1"),
+                ProjectionExpr::new(projected, "x"),
+                ProjectionExpr::new(plus_one, "x1"),
             ],
             filter,
         )?);
@@ -2031,23 +2081,23 @@ fn test_computed_projection_above_filter_narrows_join() -> Result<()> {
     };
 
     assert_snapshot!(
-        optimize(Column::new("a", 0))?,
+        optimize(Column::new("a", 0), Column::new("a", 0))?,
         @r"
-    ProjectionExec: expr=[a@0 as a, a@0 + 1 as a1]
+    ProjectionExec: expr=[a@0 as x, a@0 + 1 as x1]
       FilterExec: a@0 > 0
-        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)], projection=[a@0]
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)], projection=[a@0]
           DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
           DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
     "
     );
 
-    // The filter drops a column that only its predicate reads.
+    // Only the predicate reads the join key `a`, so the filter drops it.
     assert_snapshot!(
-        optimize(Column::new("b", 1))?,
+        optimize(Column::new("b", 1), Column::new("a", 0))?,
         @r"
-    ProjectionExec: expr=[a@0 as a, a@0 + 1 as a1]
-      FilterExec: b@1 > 0, projection=[a@0]
-        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)], projection=[a@0, b@1]
+    ProjectionExec: expr=[b@0 as x, b@0 + 1 as x1]
+      FilterExec: a@0 > 0, projection=[b@1]
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)], projection=[a@0, b@1]
           DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
           DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
     "

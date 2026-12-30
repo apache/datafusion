@@ -36,9 +36,7 @@ use crate::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use crate::physical_plan::materialized_cte::{
     MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
 };
-use crate::physical_plan::projection::{
-    ProjectionExec, ProjectionExpr, remove_unnecessary_projections,
-};
+use crate::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use crate::physical_plan::repartition::RepartitionExec;
 use crate::physical_plan::sorts::sort::SortExec;
 use crate::physical_plan::union::UnionExec;
@@ -100,6 +98,7 @@ use datafusion_physical_expr::{
 };
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion_physical_optimizer::projection_pushdown::ProjectionPushdown;
 use datafusion_physical_optimizer::sanity_checker::{
     check_plan_tree_sanity, input_requirements_hold,
 };
@@ -3489,7 +3488,8 @@ impl DefaultPhysicalPlanner {
         // `OutputRequirementExec` holds the query's output requirements, so it
         // stays until the check above, which is the only one to see them after
         // the last rule.
-        let new_plan = remove_output_requirements(new_plan)?;
+        let new_plan =
+            remove_output_requirements(new_plan, session_state.config_options())?;
 
         debug!(
             "Optimized physical plan:\n{}\n",
@@ -3701,14 +3701,14 @@ fn tuple_err<T, R>(value: (Result<T>, Result<R>)) -> Result<(T, R)> {
 
 /// Removes every [`OutputRequirementExec`]. A projection right above one could
 /// not move below it if it drops a column the marker's requirement names, so
-/// it is pushed down now, as `ProjectionPushdown` would have pushed it without
-/// the marker. The rest of the plan is left as the rules produced it.
+/// [`ProjectionPushdown`] runs again on that projection without the marker.
 ///
 /// This runs after the final check, which needs the marker, so its result is not
 /// checked again. It is not a rule, so `EXPLAIN VERBOSE` shows its effect only in
 /// the final plan.
 fn remove_output_requirements(
     plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_down(|plan| {
         if let Some(marker) = plan.downcast_ref::<OutputRequirementExec>() {
@@ -3724,15 +3724,7 @@ fn remove_output_requirements(
         let marker_input = marker.input();
         let unblocked =
             replace_children_if_necessary(Arc::clone(&plan), vec![marker_input])?;
-        let pushed = unblocked
-            .transform_down(|plan| {
-                let mut pushed = remove_unnecessary_projections(plan)?;
-                if !pushed.transformed {
-                    pushed.tnr = TreeNodeRecursion::Jump;
-                }
-                Ok(pushed)
-            })
-            .data()?;
+        let pushed = ProjectionPushdown::new().optimize(unblocked, config)?;
         Ok(Transformed::yes(pushed))
     })
     .data()
