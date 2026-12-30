@@ -172,6 +172,33 @@ struct AccumulatorState {
     indices: IndexVec<u32>,
 }
 
+/// Index this batch by group and return the increase in retained index bytes.
+// Keep the per-row loop out of the generic accumulator dispatch so its hot
+// path can keep the group pointers and index lengths in registers.
+#[inline(never)]
+fn index_rows(
+    states: &mut [AccumulatorState],
+    group_indices: &[usize],
+    groups_with_rows: &mut Vec<usize>,
+) -> usize {
+    let mut indices_allocation_delta = 0;
+    for (idx, group_index) in group_indices.iter().enumerate() {
+        let indices = &mut states[*group_index].indices;
+        // Indices are cleared after each batch, so this is the first row for this group.
+        if indices.is_empty() {
+            groups_with_rows.push(*group_index);
+        }
+        if indices.len() < indices.capacity() {
+            indices.push(idx as u32);
+        } else {
+            let size_pre = indices.allocated_size();
+            indices.push(idx as u32);
+            indices_allocation_delta += indices.allocated_size() - size_pre;
+        }
+    }
+    indices_allocation_delta
+}
+
 impl AccumulatorState {
     fn new(accumulator: Box<dyn Accumulator>) -> Self {
         Self {
@@ -321,26 +348,8 @@ impl GroupsAccumulatorAdapter {
         // this batch
         groups_with_rows.clear();
 
-        // figure out which input rows correspond to which groups.
-        // Note that self.state.indices starts empty for all groups (it is
-        // cleared out below), so an empty one is exactly a group that this
-        // batch has not reached yet.
-        // Charge retained scratch capacity only when a push grows a vector,
-        // avoiding another pass over every group after indexing.
-        let mut indices_allocation_delta = 0;
-        for (idx, group_index) in group_indices.iter().enumerate() {
-            let indices = &mut self.states[*group_index].indices;
-            if indices.is_empty() {
-                groups_with_rows.push(*group_index);
-            }
-            if indices.len() < indices.capacity() {
-                indices.push(idx as u32);
-            } else {
-                let size_pre = indices.allocated_size();
-                indices.push(idx as u32);
-                indices_allocation_delta += indices.allocated_size() - size_pre;
-            }
-        }
+        let indices_allocation_delta =
+            index_rows(&mut self.states, group_indices, groups_with_rows);
         self.add_allocation(indices_allocation_delta);
 
         // batch_indices holds indices into values, each group is contiguous
