@@ -698,9 +698,9 @@ impl PhysicalExpr for CastExpr {
         if !can_propagate_cast_constraints(&source_type, target_type) {
             return Ok(Some(vec![]));
         }
-        Ok(Some(vec![
-            interval.cast_to(&source_type, &DEFAULT_SAFE_CAST_OPTIONS)?,
-        ]))
+        Ok(children[0]
+            .intersect(interval.cast_to(&source_type, &DEFAULT_SAFE_CAST_OPTIONS)?)?
+            .map(|interval| vec![interval]))
     }
 
     /// Propagate ordering only for supported order-preserving conversions.
