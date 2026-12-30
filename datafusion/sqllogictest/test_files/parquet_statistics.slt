@@ -549,7 +549,8 @@ RESET datafusion.explain.show_statistics;
 query I
 COPY (SELECT arrow_cast(column1, 'Int32') AS x FROM (VALUES (-2147483648), (5)))
 TO 'test_files/scratch/parquet_statistics/negate_min/0.parquet'
-STORED AS PARQUET;
+STORED AS PARQUET
+OPTIONS ('format.statistics_enabled' 'chunk');
 ----
 2
 
