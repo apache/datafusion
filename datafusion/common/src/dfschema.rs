@@ -5,7 +5,7 @@
 //! DFSchema is an extended schema struct that DataFusion uses to provide support for
 //! fields with optional relation names.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fmt::{Display, Formatter};
 use std::hash::{BuildHasher, Hash};
@@ -241,28 +241,36 @@ impl DFSchema {
 
     /// Check if the schema have some fields with the same name
     pub fn check_names(&self) -> Result<()> {
-        let mut qualified_names = BTreeSet::new();
-        let mut unqualified_names = BTreeSet::new();
+        let len = self.fields().len();
+        let mut qualified_names = HashSet::with_capacity(len);
+        let mut unqualified_names = HashSet::with_capacity(len);
 
-        for (field, qualifier) in self.inner.fields().iter().zip(&self.field_qualifiers) {
+        for (qualifier, field) in self.iter() {
+            let name = field.name().as_str();
             if let Some(qualifier) = qualifier {
-                if !qualified_names.insert((qualifier, field.name())) {
+                if !qualified_names.insert((name, qualifier)) {
                     return _schema_err!(SchemaError::DuplicateQualifiedField {
                         qualifier: Box::new(qualifier.clone()),
-                        name: field.name().to_string(),
+                        name: name.to_string(),
                     });
                 }
-            } else if !unqualified_names.insert(field.name()) {
+            } else if !unqualified_names.insert(name) {
                 return _schema_err!(SchemaError::DuplicateUnqualifiedField {
-                    name: field.name().to_string()
+                    name: name.to_string()
                 });
             }
         }
 
-        for (qualifier, name) in qualified_names {
-            if unqualified_names.contains(name) {
+        if qualified_names.is_empty() || unqualified_names.is_empty() {
+            return Ok(());
+        }
+        // in field order, so that the error is always the same one
+        for (qualifier, field) in self.iter() {
+            if let Some(qualifier) = qualifier
+                && unqualified_names.contains(field.name().as_str())
+            {
                 return _schema_err!(SchemaError::AmbiguousReference {
-                    field: Box::new(Column::new(Some(qualifier.clone()), name))
+                    field: Box::new(Column::new(Some(qualifier.clone()), field.name()))
                 });
             }
         }
@@ -1761,6 +1769,31 @@ mod tests {
         assert!(
             join.field_with_qualified_name(&TableReference::bare(""), "c100")
                 .is_err()
+        );
+        Ok(())
+    }
+
+    /// The error names the first clash in field order, whichever order the
+    /// names sort in
+    #[test]
+    fn check_names_reports_first_ambiguous_field() -> Result<()> {
+        let field = |name: &str| Arc::new(Field::new(name, DataType::Int32, true));
+        let t = || Some(TableReference::bare("t"));
+        let err = DFSchema::new_with_metadata(
+            vec![
+                (t(), field("c")),
+                (t(), field("b")),
+                (t(), field("a")),
+                (None, field("a")),
+                (None, field("b")),
+            ],
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Schema error: Schema contains qualified field name t.b and \
+             unqualified field name b which would be ambiguous"
         );
         Ok(())
     }
