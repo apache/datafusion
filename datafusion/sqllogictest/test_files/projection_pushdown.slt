@@ -3133,6 +3133,44 @@ DROP TABLE swap_b;
 statement ok
 DROP TABLE swap_t;
 
+# The projection drops the hash key `k`, which must not stop the filter from dropping
+# the columns that only it reads.
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+CREATE TABLE swap_having(k INT, v INT, w INT) AS VALUES (1, 10, 1), (2, 20, 0), (3, 30, 1);
+
+query TT
+EXPLAIN SELECT sum(v) + 1 FROM swap_having GROUP BY k HAVING sum(w) > 0;
+----
+logical_plan
+01)Projection: sum(swap_having.v) + Int64(1)
+02)--Filter: sum(swap_having.w) > Int64(0)
+03)----Projection: sum(swap_having.v), sum(swap_having.w)
+04)------Aggregate: groupBy=[[swap_having.k]], aggr=[[sum(CAST(swap_having.v AS Int64)), sum(CAST(swap_having.w AS Int64))]]
+05)--------TableScan: swap_having projection=[k, v, w]
+physical_plan
+01)ProjectionExec: expr=[sum(swap_having.v)@0 + 1 as sum(swap_having.v) + Int64(1)]
+02)--FilterExec: sum(swap_having.w)@1 > 0, projection=[sum(swap_having.v)@0]
+03)----ProjectionExec: expr=[sum(swap_having.v)@1 as sum(swap_having.v), sum(swap_having.w)@2 as sum(swap_having.w)]
+04)------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(swap_having.v), sum(swap_having.w)]
+05)--------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(swap_having.v), sum(swap_having.w)]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I rowsort
+SELECT sum(v) + 1 FROM swap_having GROUP BY k HAVING sum(w) > 0;
+----
+11
+31
+
+statement ok
+DROP TABLE swap_having;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
 # `file_row_index()` and `input_file_name()` can only be evaluated by the scan, so
 # they move below the filter while the arithmetic stays above. The logical rewrite
 # would extract them earlier, so these queries disable it.

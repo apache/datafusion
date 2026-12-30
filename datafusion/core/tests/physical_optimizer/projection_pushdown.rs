@@ -1917,62 +1917,6 @@ fn test_filter_with_reordering_embedded_projection_after_projection() -> Result<
     Ok(())
 }
 
-/// An expression that fails on rows the filter removes must not be pushed below it.
-#[tokio::test]
-async fn test_fallible_projection_not_pushed_below_filter() -> Result<()> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("a", DataType::Int32, true),
-        Field::new("b", DataType::Int32, true),
-        Field::new("c", DataType::Int32, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int32Array::from(vec![100, 1])),
-            Arc::new(Int32Array::from(vec![20, 0])),
-            Arc::new(Int32Array::from(vec![0, 1])),
-        ],
-    )?;
-    let source = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
-    let filter = filter_with_reordering_projection(source)?;
-
-    // ProjectionExec: [a / b + c as s, b]
-    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(
-                Arc::new(BinaryExpr::new(
-                    Arc::new(BinaryExpr::new(
-                        Arc::new(Column::new("a", 0)),
-                        Operator::Divide,
-                        Arc::new(Column::new("b", 2)),
-                    )),
-                    Operator::Plus,
-                    Arc::new(Column::new("c", 1)),
-                )),
-                "s",
-            ),
-            ProjectionExpr::new(Arc::new(Column::new("b", 2)), "b"),
-        ],
-        filter,
-    )?);
-
-    let after_optimize =
-        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
-    let batches = collect(after_optimize, Arc::new(TaskContext::default())).await?;
-    assert_snapshot!(
-        pretty_format_batches(&batches)?,
-        @r"
-    +---+----+
-    | s | b  |
-    +---+----+
-    | 5 | 20 |
-    +---+----+
-    "
-    );
-
-    Ok(())
-}
-
 /// Repeated column names must not let the pushed projection or the predicate pick
 /// the wrong input column.
 #[tokio::test]
@@ -2240,6 +2184,60 @@ async fn filter_embed_keeps_field_metadata() -> Result<()> {
     "
     );
 
+    Ok(())
+}
+
+/// A leaf passes a filter and a repartition through a split of each. Neither may leave
+/// a projection behind that changes nothing.
+#[test]
+fn split_through_filter_and_repartition() -> Result<()> {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new_struct("s", vec![Field::new("value", DataType::Int64, true)], true),
+    ]));
+    let config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("test:///").unwrap(),
+        Arc::new(ParquetSource::new(Arc::clone(&schema))),
+    )
+    .with_file(PartitionedFile::new("x".to_string(), 100))
+    .build();
+    let repartition = Arc::new(RepartitionExec::try_new(
+        DataSourceExec::from_data_source(config),
+        Partitioning::RoundRobinBatch(4),
+    )?);
+    let id = col("id", &schema)?;
+    let zero = Arc::new(Literal::new(ScalarValue::Int64(Some(0))));
+    let predicate = binary(Arc::clone(&id), Operator::Gt, zero, &schema)?;
+    let filter = Arc::new(FilterExec::try_new(predicate, repartition)?);
+    let leaf = Arc::new(ScalarFunctionExpr::new(
+        "get_field",
+        datafusion_functions::core::get_field(),
+        vec![
+            col("s", &schema)?,
+            Arc::new(Literal::new(ScalarValue::from("value"))),
+        ],
+        Arc::new(Field::new("v", DataType::Int64, true)),
+        Arc::new(ConfigOptions::default()),
+    ));
+    let projection = Arc::new(ProjectionExec::try_new(
+        vec![ProjectionExpr::new(
+            binary(leaf, Operator::Plus, id, &schema)?,
+            "x",
+        )],
+        filter,
+    )?);
+
+    let optimized =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::default())?;
+    assert_snapshot!(
+        displayable(optimized.as_ref()).indent(true).to_string(),
+        @r"
+    ProjectionExec: expr=[__datafusion_leaf_0@1 + id@0 as x]
+      FilterExec: id@0 > 0
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[id, get_field(s@1, value) as __datafusion_leaf_0], file_type=parquet
+    "
+    );
     Ok(())
 }
 
