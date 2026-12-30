@@ -5,7 +5,6 @@
 //! DFSchema is an extended schema struct that DataFusion uses to provide support for
 //! fields with optional relation names.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fmt::{Display, Formatter};
 use std::hash::{BuildHasher, Hash};
@@ -14,8 +13,8 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
 use crate::hash_utils::RandomState;
 use crate::{
-    Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
-    unqualified_field_not_found,
+    Column, FunctionalDependencies, HashSet, SchemaError, TableReference,
+    field_not_found, unqualified_field_not_found,
 };
 
 use arrow::compute::can_cast_types;
@@ -364,6 +363,10 @@ impl DFSchema {
                 qualifiers.push(qualifier.cloned());
             }
         }
+        // these borrow from the fields that are replaced below
+        drop(self_fields);
+        drop(self_unqualified_names);
+
         let mut metadata = self.inner.metadata.clone();
         metadata.extend(other_schema.inner.metadata.clone());
 
