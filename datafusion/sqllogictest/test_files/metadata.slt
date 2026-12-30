@@ -1064,7 +1064,7 @@ drop table table_with_metadata;
 statement error DataFusion error: PhysicalOptimizer rule 'join_selection' failed\. Schema mismatch\.\ncaused by\nInternal error: Schema metadata mismatch: Expected original metadata: \{"metadata_key": "left"\}, got metadata: \{"metadata_key": "right"\}
 select * from larger_table cross join smaller_table;
 
-# CrossJoinExec has to merge conflicting schema metadata the same way the logical
+# The cross join has to merge conflicting schema metadata the same way the logical
 # plan does, or the aggregate's logical-vs-physical schema check rejects the plan.
 # The input with fewer rows is on the left, so `join_selection` keeps the join as
 # written. See https://github.com/apache/datafusion/issues/23434

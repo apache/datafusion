@@ -44,11 +44,22 @@ pub fn encode_physical_window_expr(
         filter,
     ) = if let Some(plain) = expr.downcast_ref::<PlainAggregateWindowExpr>() {
         let aggregate_expr = plain.get_aggregate_expr();
+        let (window_function, fun_definition) =
+            match ctx.encode_udaf_definition(aggregate_expr.fun())? {
+                crate::proto::EncodedFunction::ByName(fun_definition) => (
+                    physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
+                        aggregate_expr.fun().name().to_string(),
+                    ),
+                    fun_definition,
+                ),
+                crate::proto::EncodedFunction::Extension(ext) => (
+                    physical_window_expr_node::WindowFunction::ExtensionAggrFunction(ext),
+                    None,
+                ),
+            };
         (
-            physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
-                aggregate_expr.fun().name().to_string(),
-            ),
-            ctx.encode_udaf(aggregate_expr.fun())?,
+            window_function,
+            fun_definition,
             aggregate_expr.ignore_nulls(),
             aggregate_expr.is_distinct(),
             aggregate_expr.is_reversed(),
@@ -57,11 +68,22 @@ pub fn encode_physical_window_expr(
         )
     } else if let Some(sliding) = expr.downcast_ref::<SlidingAggregateWindowExpr>() {
         let aggregate_expr = sliding.get_aggregate_expr();
+        let (window_function, fun_definition) =
+            match ctx.encode_udaf_definition(aggregate_expr.fun())? {
+                crate::proto::EncodedFunction::ByName(fun_definition) => (
+                    physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
+                        aggregate_expr.fun().name().to_string(),
+                    ),
+                    fun_definition,
+                ),
+                crate::proto::EncodedFunction::Extension(ext) => (
+                    physical_window_expr_node::WindowFunction::ExtensionAggrFunction(ext),
+                    None,
+                ),
+            };
         (
-            physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
-                aggregate_expr.fun().name().to_string(),
-            ),
-            ctx.encode_udaf(aggregate_expr.fun())?,
+            window_function,
+            fun_definition,
             aggregate_expr.ignore_nulls(),
             aggregate_expr.is_distinct(),
             aggregate_expr.is_reversed(),
@@ -77,11 +99,25 @@ pub fn encode_physical_window_expr(
             // `WindowUDFExpr::args` returns the full, unfiltered argument list so
             // every argument survives the round-trip.
             args = window_udf.args().to_vec();
-            (
-                physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(
-                    window_udf.fun().name().to_string(),
+            let (window_function, fun_definition) = match ctx
+                .encode_udwf_definition(window_udf.fun().as_ref())?
+            {
+                crate::proto::EncodedFunction::ByName(fun_definition) => (
+                    physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(
+                        window_udf.fun().name().to_string(),
+                    ),
+                    fun_definition,
                 ),
-                ctx.encode_udwf(window_udf.fun().as_ref())?,
+                crate::proto::EncodedFunction::Extension(ext) => (
+                    physical_window_expr_node::WindowFunction::ExtensionWindowFunction(
+                        ext,
+                    ),
+                    None,
+                ),
+            };
+            (
+                window_function,
+                fun_definition,
                 window_udf.ignore_nulls(),
                 false,
                 window_udf.is_reversed(),
@@ -147,18 +183,49 @@ pub fn decode_physical_window_expr(
         .ok_or_else(|| {
             internal_datafusion_err!("Missing required field 'window_frame' in protobuf")
         })?;
-    let function = match proto.window_function.as_ref() {
-        Some(physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
-            name,
-        )) => WindowFunctionDefinition::AggregateUDF(
-            ctx.decode_udaf(name, proto.fun_definition.as_deref())?,
+    let function = match (
+        proto.window_function.as_ref(),
+        proto.fun_definition.as_deref(),
+    ) {
+        (
+            Some(physical_window_expr_node::WindowFunction::UserDefinedAggrFunction(
+                name,
+            )),
+            payload,
+        ) => WindowFunctionDefinition::AggregateUDF(ctx.decode_udaf(name, payload)?),
+        (
+            Some(physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(
+                name,
+            )),
+            payload,
+        ) => WindowFunctionDefinition::WindowUDF(ctx.decode_udwf(name, payload)?),
+        (
+            Some(physical_window_expr_node::WindowFunction::ExtensionAggrFunction(ext)),
+            None,
+        ) => WindowFunctionDefinition::AggregateUDF(
+            datafusion_execution::proto::FunctionDecodeCtx::new(ctx.task_ctx())
+                .decode_aggregate_udf(&ext.name, &ext.payload)?,
         ),
-        Some(physical_window_expr_node::WindowFunction::UserDefinedWindowFunction(
-            name,
-        )) => WindowFunctionDefinition::WindowUDF(
-            ctx.decode_udwf(name, proto.fun_definition.as_deref())?,
+        (
+            Some(physical_window_expr_node::WindowFunction::ExtensionWindowFunction(ext)),
+            None,
+        ) => WindowFunctionDefinition::WindowUDF(
+            datafusion_execution::proto::FunctionDecodeCtx::new(ctx.task_ctx())
+                .decode_window_udf(&ext.name, &ext.payload)?,
         ),
-        None => {
+        (
+            Some(
+                physical_window_expr_node::WindowFunction::ExtensionAggrFunction(ext)
+                | physical_window_expr_node::WindowFunction::ExtensionWindowFunction(ext),
+            ),
+            Some(_),
+        ) => {
+            return internal_err!(
+                "PhysicalWindowExprNode carries both extension '{}' and legacy fun_definition",
+                ext.name
+            );
+        }
+        (None, _) => {
             return internal_err!("Missing required field 'window_function' in protobuf");
         }
     };

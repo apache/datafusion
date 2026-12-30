@@ -50,6 +50,10 @@ def update_docs(path: str, new_version: str):
         content = re.sub(r'datafusion\s*=\s*"(.+?)"', f'datafusion = "{new_version}"', content)
         content = re.sub(r'datafusion\s*=\s*\{\s*version\s*=\s*"(.+?)"', f'datafusion = {{ version = "{new_version}"', content)
         content = re.sub(r'datafusion version \d+\.\d+\.\d+(-\S+)?', f'datafusion version {new_version}', content)
+        # Release paths and file names in download links, such as
+        # `datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz`. Subproject
+        # releases (`datafusion-ballista-56.0.0`) don't match.
+        content = re.sub(r'datafusion-\d+\.\d+\.\d+', f'datafusion-{new_version}', content)
         fd.truncate()
         fd.write(content)
 

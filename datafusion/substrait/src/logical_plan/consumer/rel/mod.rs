@@ -26,7 +26,6 @@ pub use sort_rel::*;
 
 use crate::logical_plan::consumer::utils::NameTracker;
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use async_recursion::async_recursion;
 use datafusion::common::{Column, not_impl_err, substrait_datafusion_err, substrait_err};
 use datafusion::logical_expr::builder::project;
 use datafusion::logical_expr::{Expr, LogicalPlan, Projection};
@@ -36,7 +35,6 @@ use substrait::proto::rel_common::{Emit, EmitKind};
 use substrait::proto::{Rel, RelCommon, rel_common};
 
 /// Convert Substrait Rel to DataFusion DataFrame
-#[async_recursion]
 pub async fn from_substrait_rel(
     consumer: &impl SubstraitConsumer,
     relation: &Rel,

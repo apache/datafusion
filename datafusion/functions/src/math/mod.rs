@@ -25,6 +25,7 @@ pub mod nans;
 pub mod nanvl;
 pub mod pi;
 pub mod power;
+mod preimage;
 pub mod random;
 pub mod round;
 pub mod signum;

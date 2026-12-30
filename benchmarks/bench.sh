@@ -91,6 +91,7 @@ push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-
 external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
 wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
                           (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
+wide_struct:            Read two fields from Parquet structs: narrow evolving, wide evolving, and wide matching schemas
 predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
                           adaptive predicate-ordering system behaves across them (see https://github.com/apache/datafusion/issues/11262)
                           (subgroups via BENCH_SUBGROUP: costsel, cost, selectivity, cardinality, width, scale, neutral, correlation, drift, nulls)
@@ -243,6 +244,7 @@ main() {
                     data_clickbench_partitioned
                     data_imdb
                     data_asof_join
+                    data_wide_struct
                     # nlj uses range() function, no data generation needed
                     ;;
                 tpch*([0-9]))
@@ -262,6 +264,9 @@ main() {
                     ;;
                 wide_schema)
                     data_wide_schema
+                    ;;
+                wide_struct)
+                    data_wide_struct
                     ;;
                 predicate_eval)
                     # Data is generated inline by the suite's load SQL.
@@ -422,6 +427,10 @@ main() {
                     # dict generates in-memory data, no data generation needed
                     echo "DICT benchmark does not require data generation"
                     ;;
+                array_agg_distinct)
+                    # Data is generated inline by the suite's SQL from range().
+                    echo "array_agg_distinct: no external data to generate"
+                    ;;
                 compile_profile)
                     data_tpch "1" "parquet"
                     ;;
@@ -503,6 +512,7 @@ main() {
                     run_smj
                     run_dict 
                     run_null_aware_join
+                    run_wide_struct
                     ;;
                 tpch*([0-9]))
                     scale=${BENCHMARK#tpch}
@@ -521,6 +531,9 @@ main() {
                     ;;
                 wide_schema)
                     run_wide_schema
+                    ;;
+                wide_struct)
+                    run_wide_struct
                     ;;
                 predicate_eval)
                     run_predicate_eval
@@ -936,6 +949,23 @@ data_wide_schema() {
             --num-files ${NUM_FILES} \
             --rows-per-file ${ROWS_PER_FILE}
     fi
+}
+
+data_wide_struct() {
+    local destination="${DATA_DIR}/wide_struct"
+    if [ "$(find "${destination}" -name '*.parquet' 2>/dev/null | wc -l)" -eq 48 ]; then
+        echo "wide_struct data already exists at ${destination}"
+        return
+    fi
+    # generate.py refuses an existing directory, so clear an incomplete one.
+    rm -rf "${destination}"
+    debug_run python3 "${SCRIPT_DIR}/sql_benchmarks/wide_struct/generate.py" "${destination}"
+    debug_run $CARGO_COMMAND --manifest-path "${DATAFUSION_DIR}/Cargo.toml" \
+      -p datafusion-cli --bin datafusion-cli -- -f "${destination}/setup.sql"
+}
+
+run_wide_struct() {
+    run_benchmark_runner wide_struct wide_struct --path "${DATA_DIR}"
 }
 
 # Runs the wide_schema benchmark. Each query has a `subgroup`

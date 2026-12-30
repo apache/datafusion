@@ -396,6 +396,67 @@ Barrr
 statement ok
 DROP TABLE test;
 
+# `\` is the escape character of `LIKE`, so a regex literal containing a
+# backslash must not become a `LIKE` pattern that drops it.
+statement ok
+CREATE TABLE test_regex_backslash(s VARCHAR) AS VALUES
+  ('Kitchen'), ('/Kitchen'), ('\Kitchen'), ('Kitchen\'), ('kitchen\');
+
+query T
+SELECT * FROM test_regex_backslash WHERE s ~ '\\Kitchen'
+----
+\Kitchen
+
+query T
+SELECT * FROM test_regex_backslash WHERE regexp_like(s, '\\Kitchen')
+----
+\Kitchen
+
+query T rowsort
+SELECT * FROM test_regex_backslash WHERE s !~ '\\Kitchen'
+----
+/Kitchen
+Kitchen
+Kitchen\
+kitchen\
+
+query T
+SELECT * FROM test_regex_backslash WHERE s ~ '^\\Kit'
+----
+\Kitchen
+
+query T rowsort
+SELECT * FROM test_regex_backslash WHERE s ~ 'n\\$'
+----
+Kitchen\
+kitchen\
+
+query T
+SELECT * FROM test_regex_backslash WHERE s ~* '\\kitchen'
+----
+\Kitchen
+
+query T rowsort
+SELECT * FROM test_regex_backslash WHERE s ~* '^kitchen\\$'
+----
+Kitchen\
+kitchen\
+
+query T
+SELECT * FROM test_regex_backslash WHERE s ~ '^Kitchen\\$'
+----
+Kitchen\
+
+query T rowsort
+SELECT * FROM test_regex_backslash WHERE s ~ '\\Kitchen|n\\'
+----
+Kitchen\
+\Kitchen
+kitchen\
+
+statement ok
+DROP TABLE test_regex_backslash;
+
 statement ok
 CREATE TABLE IF NOT EXISTS test AS VALUES('foo'),('bar'),('fazzz');
 
@@ -730,20 +791,32 @@ DROP TABLE data_index_bloom_encoding_stats;
 # String coercion
 ########
 
-statement error DataFusion error: SQL error: ParserError\("Expected: a data type name, found: , at Line: 1, Column: 30"\)
+statement error
 CREATE TABLE t(vendor_id_utf8, vendor_id_dict)
 AS VALUES
 (arrow_cast('124', 'Utf8'), arrow_cast('124', 'Dictionary(Int16, Utf8)')),
 (arrow_cast('345', 'Utf8'), arrow_cast('345', 'Dictionary(Int16, Utf8)'));
+----
+DataFusion error: SQL error: ParserError("Expected: a data type name, found: , at Line: 1, Column: 30")
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.t' not found
+
+query error
 SELECT * FROM t WHERE vendor_id_utf8 = 124;
+----
+DataFusion error: Error during planning: table 'datafusion.public.t' not found
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.t' not found
+
+query error
 SELECT * FROM t WHERE vendor_id_dict = 124
+----
+DataFusion error: Error during planning: table 'datafusion.public.t' not found
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.t' not found
+
+query error
 SELECT * FROM t WHERE cast(vendor_id_utf8 as varchar) = 124
+----
+DataFusion error: Error during planning: table 'datafusion.public.t' not found
+
 
 ########
 # Multiple OR predicates

@@ -42,7 +42,7 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, Statistics, exec_err, internal_err, plan_err};
+use datafusion_common::{Result, Statistics, exec_err, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
@@ -773,7 +773,7 @@ impl MaterializedCteExec {
         // bytes can cause this, and so can a decode context that is used for
         // two plans, so it is not an internal error.
         if buffer.body.lock().is_some() {
-            return plan_err!(
+            return datafusion_common::plan_err!(
                 "Two MaterializedCteExec nodes have the id {id} in one decode context. An encoded plan must have one MaterializedCteExec for each id, and each plan must be decoded with a new decode context"
             );
         }

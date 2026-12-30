@@ -11,7 +11,7 @@ use std::cmp::{Ordering, min};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use super::utils::{compute_window_aggregates, create_schema};
 use super::view_buffers::{prune_array_prefix, prune_batch_prefix, view_column_indices};
@@ -68,8 +68,8 @@ use datafusion_physical_expr::window::{
     PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
     StandardWindowFunctionExpr,
 };
+use futures::StreamExt;
 use futures::stream::Stream;
-use futures::{StreamExt, ready};
 use hashbrown::hash_table::HashTable;
 use indexmap::IndexMap;
 use log::debug;
@@ -882,8 +882,8 @@ impl PartitionSearcher for LinearSearch {
         let gathered = take_record_batch(record_batch, &UInt32Array::from(permutation))?;
         Ok(keys
             .into_iter()
-            .zip(bounds.windows(2))
-            .map(|(key, bound)| (key, gathered.slice(bound[0], bound[1] - bound[0])))
+            .zip(bounds.array_windows())
+            .map(|(key, &[start, end])| (key, gathered.slice(start, end - start)))
             .collect())
     }
 
@@ -1456,42 +1456,43 @@ impl BoundedWindowAggStream {
         }
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-        match ready!(self.input.poll_next_unpin(cx)) {
-            Some(Ok(batch)) => {
-                // Start the timer for compute time within this operator. It will be
-                // stopped when dropped.
-                let _timer = elapsed_compute.timer();
+        loop {
+            match ready!(self.input.poll_next_unpin(cx)) {
+                Some(Ok(batch)) => {
+                    // Start the timer for compute time within this operator. It will be
+                    // stopped when dropped.
+                    let _timer = elapsed_compute.timer();
 
-                if self.search_mode.is_mode_linear() && batch.num_rows() > 0 {
-                    self.most_recent_row = Some(get_last_row_batch(&batch)?);
+                    if self.search_mode.is_mode_linear() && batch.num_rows() > 0 {
+                        self.most_recent_row = Some(get_last_row_batch(&batch)?);
+                    }
+                    self.search_mode.update_partition_batch(
+                        &mut self.input_buffer,
+                        batch,
+                        &self.window_expr,
+                        &mut self.partition_buffers,
+                    )?;
+                    if let Some(batch) = self.compute_aggregates()? {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
                 }
-                self.search_mode.update_partition_batch(
-                    &mut self.input_buffer,
-                    batch,
-                    &self.window_expr,
-                    &mut self.partition_buffers,
-                )?;
-                if let Some(batch) = self.compute_aggregates()? {
-                    return Poll::Ready(Some(Ok(batch)));
-                }
-                self.poll_next_inner(cx)
-            }
-            Some(Err(e)) => Poll::Ready(Some(Err(e))),
-            None => {
-                let _timer = elapsed_compute.timer();
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => {
+                    let _timer = elapsed_compute.timer();
 
-                self.finished = true;
-                // Release the input pipeline's resources before computing the
-                // final aggregates.
-                let input_schema = self.input.schema();
-                self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
-                for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
-                    partition_batch_state.is_end = true;
+                    self.finished = true;
+                    // Release the input pipeline's resources before computing the
+                    // final aggregates.
+                    let input_schema = self.input.schema();
+                    self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+                    for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
+                        partition_batch_state.is_end = true;
+                    }
+                    if let Some(batch) = self.compute_aggregates()? {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    return Poll::Ready(None);
                 }
-                if let Some(batch) = self.compute_aggregates()? {
-                    return Poll::Ready(Some(Ok(batch)));
-                }
-                Poll::Ready(None)
             }
         }
     }
@@ -1855,7 +1856,7 @@ fn limit_effect(expr: &Arc<dyn WindowExpr>) -> LimitEffect {
 mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, ready};
     use std::time::Duration;
 
     use crate::common::collect;
@@ -1897,7 +1898,7 @@ mod tests {
     use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
 
     use futures::future::Shared;
-    use futures::{FutureExt, Stream, StreamExt, pin_mut, ready};
+    use futures::{FutureExt, Stream, StreamExt, pin_mut};
     use insta::assert_snapshot;
     use itertools::Itertools;
     use tokio::time::timeout;

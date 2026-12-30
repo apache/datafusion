@@ -192,6 +192,11 @@ pub fn parse_expr(
             let scalar_value: ScalarValue = literal.try_into()?;
             Ok(Expr::Literal(scalar_value, None))
         }
+        ExprType::LiteralWithMetadata(protobuf::LiteralNode { value, metadata }) => {
+            let scalar_value: ScalarValue = value.as_ref().required("value")?;
+            let metadata = (!metadata.is_empty()).then(|| FieldMetadata::from(metadata));
+            Ok(Expr::Literal(scalar_value, metadata))
+        }
         ExprType::WindowExpr(expr) => {
             let window_function = expr
                 .window_function

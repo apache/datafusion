@@ -104,6 +104,7 @@ Modulo (remainder)
 - [~\* (regex case-insensitive match)](#op_re_match_i)
 - [!~ (not regex match)](#op_re_not_match)
 - [!~\* (not regex case-insensitive match)](#op_re_not_match_i)
+- [RLIKE (regex match, alias REGEXP)](#op_rlike)
 
 (op_eq)=
 
@@ -321,6 +322,21 @@ Not Regex Case-Insensitive Match
 +---------------------------------------------------+
 | true                                              |
 +---------------------------------------------------+
+```
+
+(op_rlike)=
+
+### `RLIKE`
+
+Regex Match, the same as `~`. `REGEXP` is an alias, and `NOT RLIKE` and `NOT REGEXP` negate it.
+
+```sql
+> SELECT 'datafusion' RLIKE '^datafusion(-cli)*';
++------------------------------------------------------------+
+| regexp_like(Utf8("datafusion"),Utf8("^datafusion(-cli)*")) |
++------------------------------------------------------------+
+| true                                                       |
++------------------------------------------------------------+
 ```
 
 ### `~~`

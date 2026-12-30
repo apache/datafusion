@@ -153,7 +153,7 @@ impl AggregateUDFImpl for NthValueAgg {
 
         let data_type = acc_args.expr_fields[0].data_type();
         NthValueAccumulator::try_new(n, data_type, &ordering_dtypes, ordering)
-            .map(|acc| Box::new(acc) as _)
+            .map(|acc| Box::new(acc.with_reversed(acc_args.is_reversed)) as _)
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -324,6 +324,8 @@ pub struct NthValueAccumulator {
     datatypes: Vec<DataType>,
     /// Stores the ordering requirement of the `Accumulator`.
     ordering_req: LexOrdering,
+    /// Lists are kept in reversed order; state is not.
+    reversed: bool,
 }
 
 impl NthValueAccumulator {
@@ -348,7 +350,13 @@ impl NthValueAccumulator {
             ordering_values: VecDeque::new(),
             datatypes,
             ordering_req,
+            reversed: false,
         })
+    }
+
+    fn with_reversed(mut self, reversed: bool) -> Self {
+        self.reversed = reversed;
+        self
     }
 
     fn evaluate_orderings(&self) -> Result<ScalarValue> {
@@ -357,11 +365,14 @@ impl NthValueAccumulator {
         let num_columns = fields.len();
         let mut column_wise_ordering_values = Vec::with_capacity(num_columns);
         for i in 0..num_columns {
-            let column_values = self
+            let mut column_values = self
                 .ordering_values
                 .iter()
                 .map(|x| x[i].clone())
                 .collect::<Vec<_>>();
+            if self.reversed {
+                column_values.reverse();
+            }
             let array = if column_values.is_empty() {
                 new_empty_array(fields[i].data_type())
             } else {
@@ -380,6 +391,9 @@ impl NthValueAccumulator {
     fn evaluate_values(&self) -> ScalarValue {
         let mut values_cloned = self.values.clone();
         let values_slice = values_cloned.make_contiguous();
+        if self.reversed {
+            values_slice.reverse();
+        }
         ScalarValue::List(ScalarValue::new_list_nullable(
             values_slice,
             &self.datatypes[0],
@@ -451,7 +465,10 @@ impl Accumulator for NthValueAccumulator {
         let mut partition_values = vec![self.values.clone()];
         // First entry in the state is the aggregation result.
         let array_agg_res = ScalarValue::convert_array_to_scalar_vec(&states[0])?;
-        for v in array_agg_res.into_iter().flatten() {
+        for mut v in array_agg_res.into_iter().flatten() {
+            if self.reversed {
+                v.reverse();
+            }
             partition_values.push(v.into());
         }
         // Stores ordering requirement expression results coming from each partition:
@@ -459,7 +476,7 @@ impl Accumulator for NthValueAccumulator {
         let orderings = ScalarValue::convert_array_to_scalar_vec(agg_orderings)?;
         // Extract value from struct to ordering_rows for each group/partition:
         for partition_ordering_rows in orderings.into_iter().flatten() {
-            let ordering_values = partition_ordering_rows.into_iter().map(|ordering_row| {
+            let mut ordering_values = partition_ordering_rows.into_iter().map(|ordering_row| {
                 let ScalarValue::Struct(s_array) = ordering_row else {
                     return exec_err!(
                         "Expects to receive ScalarValue::Struct(Some(..), _) but got: {:?}",
@@ -472,6 +489,9 @@ impl Accumulator for NthValueAccumulator {
                     .map(|column| ScalarValue::try_from_array(column, 0))
                     .collect()
             }).collect::<Result<VecDeque<_>>>()?;
+            if self.reversed {
+                ordering_values.make_contiguous().reverse();
+            }
             partition_ordering_values.push(ordering_values);
         }
 
