@@ -389,6 +389,15 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
                         rewrite_unqualified: true,
                     });
 
+                // Rewrite before merging table_scan.filters so deduplication
+                // compares alias-qualified predicates.
+                if let Some(ref mut rewriter) = filter_alias_rewriter {
+                    filters = filters
+                        .into_iter()
+                        .map(|expr| expr.rewrite(rewriter).data())
+                        .collect::<Result<IndexSet<_>, DataFusionError>>()?;
+                }
+
                 // rewrite filters to use table alias if present
                 let table_scan_filters = table_scan
                     .filters
