@@ -17,10 +17,10 @@ use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
-use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use log::debug;
 
+use crate::PhysicalExpr;
 use crate::aggregates::aggregate_argument::{
     AggregateArgument, AggregateFilter, AggregateSelection,
 };
@@ -34,7 +34,6 @@ use crate::aggregates::{
     group_id_array, max_duplicate_ordinal,
 };
 use crate::metrics::BaselineMetrics;
-use crate::{ExecutionPlanProperties, PhysicalExpr};
 
 use super::AggregateTableMetrics;
 
@@ -51,11 +50,10 @@ pub(in crate::aggregates) struct FinalMarker;
 
 /// Create an accumulator for `agg_expr` -- a [`GroupsAccumulator`] if
 /// that is supported by the aggregate, or a
-/// [`GroupsAccumulatorAdapter`] if not.
+/// [`GroupsAccumulatorAdapter`](datafusion_physical_expr::GroupsAccumulatorAdapter) if not.
 pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
-    local_return_field: bool,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator_with_metrics(metrics)
@@ -65,14 +63,7 @@ pub(in crate::aggregates) fn create_group_accumulator(
             "Creating GroupsAccumulatorAdapter for {}: {agg_expr:?}",
             agg_expr.name()
         );
-        let mut adapter = if local_return_field {
-            GroupsAccumulatorAdapter::new(
-                agg_expr.create_accumulator_factory_with_local_return_field(),
-            )
-        } else {
-            let agg_expr = Arc::clone(agg_expr);
-            GroupsAccumulatorAdapter::new(move || agg_expr.create_accumulator())
-        };
+        let mut adapter = agg_expr.create_groups_accumulator_adapter();
         adapter.set_metrics(metrics);
         Ok(Box::new(adapter))
     }
@@ -152,7 +143,6 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         }
 
         let input_schema = agg.input().schema();
-        let local_return_field = agg.input().output_partitioning().partition_count() > 1;
         let metrics = AggregateTableMetrics::new(agg, partition);
         let aggregate_arguments = aggregate_expressions(
             agg.aggr_expr(),
@@ -166,11 +156,8 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .zip(filters)
             .zip(metrics.submetrics.iter())
             .map(|(((agg_expr, arguments), filter), submetrics)| {
-                let accumulator = create_group_accumulator(
-                    agg_expr,
-                    Arc::clone(submetrics),
-                    local_return_field,
-                )?;
+                let accumulator =
+                    create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
                 let arguments = arguments
                     .into_iter()
                     .map(|expr| AggregateArgument::try_new(expr, &input_schema))
@@ -181,7 +168,6 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
-                    local_return_field,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -539,7 +525,6 @@ pub(super) struct HashAggregateAccumulator {
     /// Aggregate expression used to create a fresh accumulator for related
     /// hash tables, such as the partial-skip table.
     aggregate_expr: Arc<AggregateFunctionExpr>,
-    local_return_field: bool,
 
     /// Arguments to pass to this accumulator.
     ///
@@ -769,12 +754,10 @@ impl HashAggregateAccumulator {
         filter: Option<Arc<dyn PhysicalExpr>>,
         accumulator: Box<dyn GroupsAccumulator>,
         submetrics: Arc<dyn AggregateMetrics>,
-        local_return_field: bool,
     ) -> Self {
         let filter = filter.map(|predicate| AggregateFilter::new(predicate, &arguments));
         Self {
             aggregate_expr,
-            local_return_field,
             arguments,
             filter,
             accumulator,
@@ -785,11 +768,8 @@ impl HashAggregateAccumulator {
     /// Construct a new accumulator with the same definition, but with empty internal
     /// state buffers (empty [`GroupsAccumulator`]).
     pub(super) fn empty_like(&self) -> Result<Self> {
-        let accumulator = create_group_accumulator(
-            &self.aggregate_expr,
-            Arc::clone(&self.submetrics),
-            self.local_return_field,
-        )?;
+        let accumulator =
+            create_group_accumulator(&self.aggregate_expr, Arc::clone(&self.submetrics))?;
         Ok(Self::new(
             Arc::clone(&self.aggregate_expr),
             self.arguments
@@ -801,7 +781,6 @@ impl HashAggregateAccumulator {
                 .map(|filter| Arc::clone(filter.predicate())),
             accumulator,
             Arc::clone(&self.submetrics),
-            self.local_return_field,
         ))
     }
 
@@ -997,8 +976,8 @@ impl AggregateHashTableState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use arrow::array::{
@@ -1011,157 +990,15 @@ mod tests {
         ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Schema,
         UInt8Type,
     };
-    use datafusion_expr::{
-        Accumulator, AggregateMetric, AggregateUDF, AggregateUDFImpl, Signature,
-        Volatility, function::AccumulatorArgs,
-    };
+    use datafusion_expr::AggregateMetric;
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, sum::sum_udaf};
-    use datafusion_functions_aggregate_common::noop_accumulator::NoopAccumulator;
+    use datafusion_physical_expr::GroupsAccumulatorAdapter;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::{Column, col};
 
     use super::*;
-    use crate::ExecutionPlan;
-    use crate::aggregates::AggregateMode;
-    use crate::aggregates::aggregate_hash_table::common_clustered::{
-        ClusteredAggregateTable, ClusteredAggregateTableMetrics,
-    };
     use crate::aggregates::group_values::aggregate_sub_metrics;
-    use crate::aggregates::order::GroupClusteringMode;
-    use crate::empty::EmptyExec;
     use crate::metrics::ExecutionPlanMetricsSet;
-
-    static RETURN_FIELDS: Mutex<Vec<Arc<Field>>> = Mutex::new(Vec::new());
-
-    #[derive(Debug, PartialEq, Eq, Hash)]
-    struct ReturnFieldUdaf {
-        signature: Signature,
-    }
-
-    impl AggregateUDFImpl for ReturnFieldUdaf {
-        fn name(&self) -> &str {
-            "return_field_udaf"
-        }
-
-        fn signature(&self) -> &Signature {
-            &self.signature
-        }
-
-        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-            Ok(arg_types[0].clone())
-        }
-
-        fn return_field(&self, _arg_fields: &[Arc<Field>]) -> Result<Arc<Field>> {
-            Ok(Arc::new(
-                Field::new("udaf_return", DataType::Int64, false)
-                    .with_metadata(HashMap::from([("key".into(), "value".into())])),
-            ))
-        }
-
-        fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-            RETURN_FIELDS.lock().unwrap().push(args.return_field);
-            Ok(Box::new(NoopAccumulator::default()))
-        }
-    }
-
-    #[test]
-    fn adapter_return_field_tracks_operator_partitions() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "value",
-            DataType::Int64,
-            true,
-        )]));
-        let argument: Arc<dyn PhysicalExpr> = Arc::new(Column::new("value", 0));
-        let expr = Arc::new(
-            AggregateExprBuilder::new(
-                Arc::new(AggregateUDF::from(ReturnFieldUdaf {
-                    signature: Signature::any(1, Volatility::Immutable),
-                })),
-                vec![Arc::clone(&argument)],
-            )
-            .schema(Arc::clone(&schema))
-            .alias("output_alias")
-            .build()?,
-        );
-        assert!(!expr.groups_accumulator_supported());
-        let expected_field = Field::new("udaf_return", DataType::Int64, false)
-            .with_metadata(HashMap::from([("key".into(), "value".into())]));
-        assert_ne!(expr.field().name(), expected_field.name());
-        expr.create_accumulator()?;
-        let original = RETURN_FIELDS.lock().unwrap().pop().unwrap();
-        assert_eq!(original.as_ref(), &expected_field);
-
-        let agg = |partitions| {
-            AggregateExec::try_new(
-                AggregateMode::Partial,
-                PhysicalGroupBy::new_single(vec![(
-                    Arc::clone(&argument),
-                    "value".into(),
-                )]),
-                vec![Arc::clone(&expr)],
-                vec![None],
-                Arc::new(EmptyExec::new(Arc::clone(&schema)).with_partitions(partitions)),
-                Arc::clone(&schema),
-            )
-        };
-        let probe = |acc: &mut HashAggregateAccumulator| -> Result<Vec<Arc<Field>>> {
-            let values = CompactedAccumulatorArgs {
-                arguments: vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-                selection: AggregateSelection::All,
-            };
-            acc.update_batch(&values, &[0, 1, 2], 3)?;
-            Ok(std::mem::take(&mut *RETURN_FIELDS.lock().unwrap()))
-        };
-
-        for partitions in [1, 2] {
-            let agg = agg(partitions)?;
-            let mut first =
-                AggregateHashTable::<PartialMarker>::new(&agg, 0, agg.schema(), 16)?;
-            let mut second =
-                AggregateHashTable::<PartialMarker>::new(&agg, 0, agg.schema(), 16)?;
-            let mut skip = first.partial_skip_table()?;
-            let mut clustered = ClusteredAggregateTable::<PartialMarker>::new_for_mode(
-                &agg,
-                &schema,
-                agg.schema(),
-                agg.schema(),
-                &GroupClusteringMode::Full,
-                &AggregateMode::Partial,
-                vec![None],
-                ClusteredAggregateTableMetrics::new(&agg, 0),
-            )?;
-            let fields = [
-                probe(&mut first.state.building_mut().accumulators[0])?,
-                probe(&mut second.state.building_mut().accumulators[0])?,
-                probe(&mut skip.state.building_mut().accumulators[0])?,
-                probe(&mut clustered.buffer.accumulators[0])?,
-            ];
-            for (i, group_fields) in fields.iter().enumerate() {
-                assert_eq!(group_fields.len(), 3);
-                assert!(
-                    group_fields
-                        .iter()
-                        .all(|field| field.as_ref() == &expected_field)
-                );
-                assert!(
-                    group_fields
-                        .iter()
-                        .all(|field| Arc::ptr_eq(field, &group_fields[0]))
-                );
-                if partitions == 1 {
-                    assert!(Arc::ptr_eq(&group_fields[0], &original));
-                } else {
-                    assert!(!Arc::ptr_eq(&group_fields[0], &original));
-                    assert!(
-                        fields[..i]
-                            .iter()
-                            .all(|other| !Arc::ptr_eq(&other[0], &group_fields[0]))
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
 
     #[derive(Debug)]
     struct CountingMetric(Arc<AtomicUsize>);
@@ -1191,8 +1028,7 @@ mod tests {
         aggregate_expr: Arc<AggregateFunctionExpr>,
         metrics: Arc<dyn AggregateMetrics>,
     ) -> GroupsAccumulatorAdapter {
-        let mut adapter =
-            GroupsAccumulatorAdapter::new(move || aggregate_expr.create_accumulator());
+        let mut adapter = aggregate_expr.create_groups_accumulator_adapter();
         adapter.set_metrics(metrics);
         adapter
     }
@@ -1454,14 +1290,13 @@ mod tests {
                 .build()?,
         );
         let accumulator =
-            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics), false)?;
+            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics))?;
         Ok(HashAggregateAccumulator::new(
             aggregate_expr,
             vec![AggregateArgument::try_new(argument, schema)?],
             Some(Arc::new(Column::new(filter_name, filter_index))),
             accumulator,
             submetrics,
-            false,
         ))
     }
 
