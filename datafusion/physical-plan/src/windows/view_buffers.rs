@@ -218,13 +218,8 @@ fn copy_if_sparse(array: &ArrayRef, copy_budget: &mut usize) -> Result<Option<Ar
         return Ok(None);
     }
     // `get_buffer_memory_size` counts a buffer each time it is listed, and `concat`
-    // lists a Parquet dictionary page once per input. Pruning shortens such a list
-    // only for a view column, so a nested column needs a copy to reset it.
-    let held = if array.data_type().is_nested() {
-        array.get_buffer_memory_size()
-    } else {
-        RecordBatchMemoryCounter::new().count_array(array)
-    };
+    // lists a Parquet dictionary page once per input.
+    let held = RecordBatchMemoryCounter::new().count_array(array);
     if held <= 4096 || held <= used_memory(array)?.saturating_mul(2) {
         return Ok(None);
     }
@@ -626,10 +621,8 @@ mod tests {
         assert!(array.get_buffer_memory_size() > 1_000_000);
         assert!(copy_if_sparse(&array, &mut { usize::MAX })?.is_none());
 
-        // Pruning does not shorten the buffer list of a nested view array
         let nested: ArrayRef = Arc::new(StructArray::try_from(vec![("s", array)])?);
-        let copy = copy_if_sparse(&nested, &mut { usize::MAX })?.unwrap();
-        assert_eq!(view_buffer_count(copy.as_struct().column(0)), 1);
+        assert!(copy_if_sparse(&nested, &mut { usize::MAX })?.is_none());
         Ok(())
     }
 
