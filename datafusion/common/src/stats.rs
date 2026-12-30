@@ -582,16 +582,34 @@ impl Statistics {
                         return Ok(self);
                     }
                     // The estimate may be too low, in which case the fetch drops
-                    // rows. Dropping rows cannot add nulls.
+                    // rows. Dropping rows cannot add nulls, and `fetch >= nr > 0`
+                    // keeps at least one row, so a column with one value in every
+                    // row keeps that value.
                     self.total_byte_size = self.total_byte_size.to_inexact();
                     self.column_statistics = self
                         .column_statistics
                         .into_iter()
                         .map(|cs| {
-                            let null_count = cs.null_count;
+                            if cs.null_count != Precision::Exact(0) {
+                                return cs.to_inexact();
+                            }
+                            let singleton = cs.is_singleton().then(|| {
+                                (
+                                    cs.min_value.clone(),
+                                    cs.max_value.clone(),
+                                    cs.distinct_count,
+                                )
+                            });
                             let mut cs = cs.to_inexact();
-                            if null_count == Precision::Exact(0) {
-                                cs.null_count = null_count;
+                            cs.null_count = Precision::Exact(0);
+                            if let Some((min_value, max_value, distinct_count)) =
+                                singleton
+                            {
+                                cs.min_value = min_value;
+                                cs.max_value = max_value;
+                                if distinct_count == Precision::Exact(1) {
+                                    cs.distinct_count = distinct_count;
+                                }
                             }
                             cs
                         })
@@ -2616,10 +2634,23 @@ mod tests {
             distinct_count: Precision::Exact(100),
             byte_size: Precision::Exact(800),
         };
+        let singleton_column = |null_count| ColumnStatistics {
+            null_count: Precision::Exact(null_count),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+            min_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+            sum_value: Precision::Exact(ScalarValue::Int64(Some(500))),
+            distinct_count: Precision::Exact(1),
+            byte_size: Precision::Exact(800),
+        };
         let stats = |num_rows| Statistics {
             num_rows,
-            total_byte_size: Precision::Exact(1600),
-            column_statistics: vec![exact_column(0), exact_column(5)],
+            total_byte_size: Precision::Exact(3200),
+            column_statistics: vec![
+                exact_column(0),
+                exact_column(5),
+                singleton_column(0),
+                singleton_column(5),
+            ],
         };
 
         // An exact count within the fetch proves that no row is dropped
@@ -2631,7 +2662,7 @@ mod tests {
             .with_fetch(Some(150), 0, 1)
             .unwrap();
         assert_eq!(result.num_rows, Precision::Inexact(100));
-        assert_eq!(result.total_byte_size, Precision::Inexact(1600));
+        assert_eq!(result.total_byte_size, Precision::Inexact(3200));
         assert_eq!(
             result.column_statistics,
             vec![
@@ -2641,6 +2672,16 @@ mod tests {
                     ..exact_column(0).to_inexact()
                 },
                 exact_column(5).to_inexact(),
+                ColumnStatistics {
+                    // At least one row remains, and every row holds 5
+                    null_count: Precision::Exact(0),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+                    max_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+                    distinct_count: Precision::Exact(1),
+                    ..singleton_column(0).to_inexact()
+                },
+                // The nulls may be among the dropped rows
+                singleton_column(5).to_inexact(),
             ]
         );
     }

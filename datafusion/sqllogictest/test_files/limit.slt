@@ -1418,13 +1418,13 @@ statement ok
 set datafusion.execution.parquet.write_row_group_number_distinct_values = true;
 
 query I
-COPY (SELECT value * 2 AS id FROM generate_series(1, 1000))
+COPY (SELECT value * 2 AS id, 5 AS c FROM generate_series(1, 1000))
 TO 'test_files/scratch/limit/fetch_estimate/even.parquet' STORED AS PARQUET;
 ----
 1000
 
 query I
-COPY (SELECT value * 2 - 1 AS id FROM generate_series(1, 1000))
+COPY (SELECT value * 2 - 1 AS id, 5 AS c FROM generate_series(1, 1000))
 TO 'test_files/scratch/limit/fetch_estimate/odd.parquet' STORED AS PARQUET;
 ----
 1000
@@ -1457,6 +1457,15 @@ query I
 SELECT max(id) FROM (SELECT DISTINCT id FROM t_28807 ORDER BY id LIMIT 1500);
 ----
 1500
+
+# A column with one value in every row keeps it under the fetch.
+query TT
+EXPLAIN SELECT DISTINCT id, c FROM t_28807 ORDER BY id LIMIT 2500;
+----
+physical_plan
+01)SortExec: TopK(fetch=2500), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false], statistics=[Rows=Inexact(1001), Bytes=Inexact(16016), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(2000)) Null=Exact(0) Distinct=Inexact(1001)),(Col[1]: Min=Exact(Int64(5)) Max=Exact(Int64(5)) Null=Exact(0) Distinct=Inexact(1))]]
+02)--AggregateExec: mode=Single, gby=[id@0 as id, c@1 as c], aggr=[], statistics=[Rows=Inexact(1001), Bytes=Inexact(16016), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(2000)) Null=Exact(0) Distinct=Inexact(1001)),(Col[1]: Min=Exact(Int64(5)) Max=Exact(Int64(5)) Null=Exact(0) Distinct=Inexact(1))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/limit/fetch_estimate/even.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/limit/fetch_estimate/odd.parquet]]}, projection=[id, c], file_type=parquet, statistics=[Rows=Exact(2000), Bytes=Exact(32000), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(2000)) Null=Exact(0) Distinct=Inexact(1001) ScanBytes=Exact(16000)),(Col[1]: Min=Exact(Int64(5)) Max=Exact(Int64(5)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Exact(16000))]]
 
 statement ok
 set datafusion.explain.show_statistics = false;
