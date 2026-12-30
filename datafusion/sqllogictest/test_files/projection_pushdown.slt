@@ -3220,7 +3220,7 @@ true 3
 true 4
 
 statement ok
-SET datafusion.execution.batch_size = 8192;
+RESET datafusion.execution.batch_size;
 
 statement ok
 DROP TABLE swap_leaf;
@@ -3295,6 +3295,55 @@ WHERE c = a + b AND w + random() > 0 ORDER BY k LIMIT 3;
 
 statement ok
 DROP TABLE swap_ordered;
+
+# The scan absorbs `p = a`, so only `p` shows that the files are partitioned by `a`.
+# The aggregate needs that partitioning, so `p` cannot be dropped.
+statement ok
+SET datafusion.execution.target_partitions = 3;
+
+statement ok
+SET datafusion.optimizer.preserve_file_partitions = 1;
+
+query I
+COPY (SELECT column1 AS a, column2 AS w FROM (VALUES (1, 10), (9, 1)))
+TO 'test_files/scratch/projection_pushdown/swap_part/p=1/1.parquet' STORED AS PARQUET;
+----
+2
+
+query I
+COPY (SELECT column1 AS a, column2 AS w FROM (VALUES (2, 20)))
+TO 'test_files/scratch/projection_pushdown/swap_part/p=2/1.parquet' STORED AS PARQUET;
+----
+1
+
+query I
+COPY (SELECT column1 AS a, column2 AS w FROM (VALUES (3, 30)))
+TO 'test_files/scratch/projection_pushdown/swap_part/p=3/1.parquet' STORED AS PARQUET;
+----
+1
+
+statement ok
+CREATE EXTERNAL TABLE swap_part (a BIGINT, w BIGINT)
+STORED AS PARQUET PARTITIONED BY (p BIGINT)
+LOCATION 'test_files/scratch/projection_pushdown/swap_part/';
+
+query II rowsort
+SELECT a, max(y) FROM (
+  SELECT a, w + 1 AS y FROM swap_part WHERE p = a AND w + random() > 0
+) GROUP BY a;
+----
+1 11
+2 21
+3 31
+
+statement ok
+DROP TABLE swap_part;
+
+statement ok
+RESET datafusion.optimizer.preserve_file_partitions;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
 
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;

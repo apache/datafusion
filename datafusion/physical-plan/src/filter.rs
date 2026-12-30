@@ -25,7 +25,7 @@ use crate::filter_pushdown::{
 use crate::limit::LocalLimitExec;
 use crate::metrics::{MetricBuilder, MetricType};
 use crate::projection::{
-    EmbeddedProjection, ProjectionExec, ProjectionExpr, all_columns,
+    EmbeddedProjection, ProjectionExec, ProjectionExpr, physical_to_column_exprs,
     try_embed_projection, update_expr,
 };
 use crate::sort_pushdown::SortOrderPushdownResult;
@@ -823,20 +823,18 @@ impl ExecutionPlan for FilterExec {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         // An expression could fail on rows the filter removes. The `ProjectionPushdown`
         // rule splits a computed projection instead.
-        if !all_columns(projection.expr()) {
+        let Some(columns) = physical_to_column_exprs(projection.expr()) else {
             return Ok(None);
-        }
+        };
         // Only push down a projection that narrows the schema.
-        if projection.expr().len() < projection.input().schema().fields().len() {
-            let exprs = projection
-                .expr()
-                .iter()
-                .filter_map(|e| {
-                    let column = e.expr.downcast_ref::<Column>()?;
+        if columns.len() < projection.input().schema().fields().len() {
+            let exprs = columns
+                .into_iter()
+                .map(|(column, alias)| {
                     let index = column.index();
                     let index = self.projection.as_ref().map_or(index, |p| p[index]);
                     let column = Column::new(column.name(), index);
-                    Some(ProjectionExpr::new(Arc::new(column), &e.alias))
+                    ProjectionExpr::new(Arc::new(column), alias)
                 })
                 .collect::<Vec<_>>();
             // Each column in the predicate expression must exist after the projection.

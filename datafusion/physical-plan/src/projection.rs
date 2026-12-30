@@ -850,6 +850,10 @@ pub fn try_embed_projection<Exec: EmbeddedProjection + 'static>(
     }
 
     let columns_reduced = projection_index.len() < execution_plan.schema().fields().len();
+    if !columns_reduced && !all_columns(projection.expr()) {
+        // Nothing to drop, and the computed expression needs the projection to stay.
+        return Ok(None);
+    }
 
     let new_execution_plan =
         Arc::new(execution_plan.with_projection(Some(projection_index.to_vec()))?);
@@ -879,9 +883,10 @@ pub fn try_embed_projection<Exec: EmbeddedProjection + 'static>(
         });
     }
     // Old projection may contain some alias or expression such as `a + 1` and `CAST('true' AS BOOLEAN)`, but our projection_exprs in hash join just contain column, so we need to create the new projection to keep the original projection.
-    let new_projection = Arc::new(ProjectionExec::try_new(
+    let new_projection = Arc::new(ProjectionExec::try_new_with_schema_metadata(
         new_projection_exprs,
         Arc::clone(&new_execution_plan) as _,
+        projection.schema().as_ref(),
     )?);
     if is_projection_removable(&new_projection) {
         // Residual is identity — embedding fully absorbed the projection.

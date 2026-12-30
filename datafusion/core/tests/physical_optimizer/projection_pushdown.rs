@@ -13,7 +13,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{CsvSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::config::{ConfigOptions, CsvOptions};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{JoinSide, JoinType, NullEquality, Result, ScalarValue};
@@ -2198,6 +2198,46 @@ async fn split_keeps_field_metadata() -> Result<()> {
     assert_eq!(
         plan.schema().field(0).metadata().get("k"),
         Some(&"v".to_string())
+    );
+
+    Ok(())
+}
+
+/// The projection above a filter must also keep its field metadata when only the
+/// filter absorbs its columns.
+#[tokio::test]
+async fn filter_embed_keeps_field_metadata() -> Result<()> {
+    // One partition, so that no RepartitionExec separates the projection and filter
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.sql("CREATE TABLE t(a INT, b INT) AS VALUES (1, 2), (3, 0)")
+        .await?
+        .collect()
+        .await?;
+
+    let metadata =
+        FieldMetadata::from(HashMap::from([("k".to_string(), "v".to_string())]));
+    let plan = ctx
+        .table("t")
+        .await?
+        .filter(datafusion_expr::col("b").not_eq(datafusion_expr::lit(0)))?
+        .select(vec![
+            (datafusion_expr::col("a") + datafusion_expr::lit(1))
+                .alias_with_metadata("s", Some(metadata)),
+        ])?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(
+        plan.schema().field(0).metadata().get("k"),
+        Some(&"v".to_string())
+    );
+    assert_snapshot!(
+        displayable(plan.as_ref()).indent(true).to_string(),
+        @r"
+    ProjectionExec: expr=[a@0 + 1 as s]
+      FilterExec: b@1 != 0, projection=[a@0]
+        DataSourceExec: partitions=1, partition_sizes=[1]
+    "
     );
 
     Ok(())
