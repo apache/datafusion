@@ -16,8 +16,8 @@ use datafusion::execution::context::SessionState;
 use datafusion::execution::session_state::SessionStateBuilder;
 
 use async_trait::async_trait;
-use dirs::home_dir;
 use parking_lot::RwLock;
+use std::env::home_dir;
 
 /// Wraps another catalog, automatically register require object stores for the file locations
 #[derive(Debug)]

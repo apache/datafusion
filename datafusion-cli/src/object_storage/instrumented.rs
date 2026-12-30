@@ -802,6 +802,19 @@ impl ObjectStoreRegistry for InstrumentedObjectStoreRegistry {
         url: &Url,
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
+        // The CLI registers the store it got back from `get_store` again for every
+        // statement that names a location (e.g. `CREATE EXTERNAL TABLE`), so `store`
+        // may already be one of ours. Wrapping it again would record each request
+        // once per wrapper.
+        let already_instrumented = self
+            .stores
+            .read()
+            .iter()
+            .any(|s| std::ptr::addr_eq(Arc::as_ptr(s), Arc::as_ptr(&store)));
+        if already_instrumented {
+            return self.inner.register_store(url, store);
+        }
+
         let mode = self.instrument_mode.load(Ordering::Relaxed);
         let instrumented =
             Arc::new(InstrumentedObjectStore::new(store, AtomicU8::new(mode)));

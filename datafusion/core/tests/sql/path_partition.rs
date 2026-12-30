@@ -701,9 +701,12 @@ impl ObjectStore for MirroringObjectStore {
             version: None,
         };
 
-        let payload = if options.head {
+        let (payload, range) = if options.head {
             // no content for head requests
-            GetResultPayload::Stream(stream::empty().boxed())
+            (
+                GetResultPayload::Stream(stream::empty().boxed()),
+                0..meta.size,
+            )
         } else if let Some(range) = options.range {
             let GetRange::Bounded(range) = range else {
                 unimplemented!("Unbounded range not supported in MirroringObjectStore");
@@ -717,13 +720,13 @@ impl ObjectStore for MirroringObjectStore {
             let read = file.take(to_read as u64).read_to_end(&mut data).unwrap();
             assert_eq!(read, to_read);
             let stream = stream::once(async move { Ok(Bytes::from(data)) }).boxed();
-            GetResultPayload::Stream(stream)
+            (GetResultPayload::Stream(stream), range)
         } else {
-            GetResultPayload::File(file, path)
+            (GetResultPayload::File(file, path), 0..meta.size)
         };
 
         Ok(GetResult {
-            range: 0..meta.size,
+            range,
             payload,
             meta,
             attributes: Attributes::default(),

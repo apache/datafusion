@@ -588,10 +588,6 @@ pub struct ArrayValues<T: CursorValues> {
     /// `compare` / `eq` paths skip the two `is_null(idx)` checks entirely
     /// (sort keys are usually null-free, so this branch is common).
     has_nulls: bool,
-
-    /// Tracks the memory used by the values array,
-    /// freed on drop.
-    _reservation: MemoryReservation,
 }
 
 impl<T: CursorValues> ArrayValues<T> {
@@ -599,11 +595,7 @@ impl<T: CursorValues> ArrayValues<T> {
     /// to `options`.
     ///
     /// Panics if the array is empty
-    pub fn new<A: CursorArray<Values = T>>(
-        options: SortOptions,
-        array: &A,
-        reservation: MemoryReservation,
-    ) -> Self {
+    pub fn new<A: CursorArray<Values = T>>(options: SortOptions, array: &A) -> Self {
         assert!(array.len() > 0, "Empty array passed to FieldCursor");
         let null_count = array.null_count();
         let null_threshold = match options.nulls_first {
@@ -616,7 +608,6 @@ impl<T: CursorValues> ArrayValues<T> {
             null_threshold,
             options,
             has_nulls: null_count > 0,
-            _reservation: reservation,
         }
     }
 
@@ -737,16 +728,11 @@ mod tests {
             false => values.len() - null_count,
         };
 
-        let memory_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10000));
-        let consumer = MemoryConsumer::new("test");
-        let reservation = consumer.register(&memory_pool);
-
         let values = ArrayValues {
             values: PrimitiveValues::new(values),
             null_threshold,
             options,
             has_nulls: null_count > 0,
-            _reservation: reservation,
         };
 
         Cursor::new(values)

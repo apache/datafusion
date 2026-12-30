@@ -59,7 +59,7 @@ impl OptimizerRule for DecorrelateLateralJoin {
 
 // Build the decorrelated join based on the original lateral join query.
 // Supports INNER and LEFT lateral joins.
-fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
+fn rewrite_internal(mut join: Join) -> Result<Transformed<LogicalPlan>> {
     if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
@@ -179,6 +179,13 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
             return Ok(Transformed::no(LogicalPlan::Join(join)));
         }
     }
+
+    // Reconstruct the full predicate after `requalify_filter`: `join.on` keys
+    // (e.g. from USING or NATURAL JOIN) are already bound against the left and
+    // aliased right schemas, so requalifying them would rewrite left columns
+    // sharing an inner table name.
+    join.filter = original_join_filter;
+    let original_join_filter = join.predicate();
 
     // Use a left join when the user wrote LEFT LATERAL or when a scalar
     // aggregation was pulled up (preserves outer rows with no matches).
@@ -408,4 +415,67 @@ fn requalify_filter(
             Ok(Transformed::no(expr))
         })
         .data()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::scan_empty;
+    use crate::{OptimizerContext, assert_optimized_plan_eq_snapshot};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::{NullEquality, Spans};
+    use datafusion_expr::{col, lit, out_ref_col};
+
+    // SQL cannot produce a lateral join with `NullEqualsNull` in `join.on`
+    // before this rule runs (it runs before `ExtractEquijoinPredicate`).
+    #[test]
+    fn preserves_join_on_null_equals_null_inner_with_filter() -> Result<()> {
+        let left_schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let right_schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let outer = out_ref_col(DataType::Int32, "t1.id");
+        let inner = scan_empty(Some("t2"), &right_schema, None)?
+            .filter(col("t2.id").eq(outer.clone()))?
+            .project(vec![col("t2.a"), col("t2.b")])?
+            .build()?;
+        let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::new(LogicalPlan::Subquery(Subquery {
+                subquery: Arc::new(inner),
+                outer_ref_columns: vec![outer],
+                spans: Spans::new(),
+            })),
+            "sub",
+        )?);
+        let plan = scan_empty(Some("t1"), &left_schema, None)?
+            .join_detailed(
+                right,
+                JoinType::Inner,
+                (vec!["a"], vec!["a"]),
+                Some(col("sub.b").gt(lit(0_i32))),
+                NullEquality::NullEqualsNull,
+            )?
+            .project(vec![col("t1.id"), col("sub.a")])?
+            .build()?;
+
+        assert_optimized_plan_eq_snapshot!(
+            OptimizerContext::new(),
+            vec![Arc::new(DecorrelateLateralJoin::new())],
+            plan,
+            @"
+        Projection: t1.id, sub.a
+          Filter: t1.a IS NOT DISTINCT FROM sub.a AND sub.b > Int32(0)
+            Inner Join:  Filter: sub.id = t1.id
+              TableScan: t1
+              SubqueryAlias: sub
+                Projection: t2.a, t2.b, t2.id
+                  TableScan: t2
+        "
+        )
+    }
 }

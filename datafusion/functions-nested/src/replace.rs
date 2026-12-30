@@ -455,7 +455,7 @@ fn general_replace<O: OffsetSizeTrait>(
 
     let mut valid = NullBufferBuilder::new(list_array.len());
 
-    for (row_index, offset_window) in list_array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         if list_array.is_null(row_index) {
             offsets.push(offsets[row_index]);
             valid.append_null();
@@ -472,9 +472,6 @@ fn general_replace<O: OffsetSizeTrait>(
             valid.append_null();
             continue;
         };
-
-        let start = offset_window[0];
-        let end = offset_window[1];
 
         let list_array_row = list_array.value(row_index);
 
@@ -602,10 +599,10 @@ fn general_replace_with_scalar<O: OffsetSizeTrait>(
     let match_bitmap = arrow_ord::cmp::not_distinct(&visible_values, needle)?;
     let match_bits = match_bitmap.values();
 
-    for (row_index, offset_window) in list_array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         // Offsets relative to visible_values (subtract first_offset).
-        let start = offset_window[0].to_usize().unwrap() - first_offset;
-        let end = offset_window[1].to_usize().unwrap() - first_offset;
+        let start = start.to_usize().unwrap() - first_offset;
+        let end = end.to_usize().unwrap() - first_offset;
         let row_len = end - start;
 
         if list_array.is_null(row_index) {

@@ -1,0 +1,518 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Regression test for #27415. File statistics replace an all-NULL column with a
+# NULL literal. That literal must not disable pruning on the other predicates.
+
+statement ok
+COPY (
+  SELECT CAST(NULL AS VARCHAR) AS body,
+         CAST(1 AS BIGINT) AS tid,
+         make_array('', '') AS seps
+)
+TO 'test_files/scratch/parquet_mixed_predicate_pruning/matches.parquet'
+STORED AS PARQUET;
+
+statement ok
+COPY (
+  SELECT CAST(NULL AS VARCHAR) AS body,
+         CAST(1 AS BIGINT) AS tid,
+         make_array('not-a-match', '') AS seps
+)
+TO 'test_files/scratch/parquet_mixed_predicate_pruning/unsupported_does_not_match.parquet'
+STORED AS PARQUET;
+
+statement ok
+COPY (
+  SELECT CAST(NULL AS VARCHAR) AS body,
+         CAST(9 AS BIGINT) AS tid,
+         make_array('', '') AS seps
+)
+TO 'test_files/scratch/parquet_mixed_predicate_pruning/cannot_match.parquet'
+STORED AS PARQUET;
+
+# One file with two row groups prevents file-level statistics from deciding the
+# predicate. Row-group statistics must retain tid = 1 and prune tid = 9.
+statement ok
+COPY (
+  SELECT * FROM (VALUES
+    (CAST(NULL AS VARCHAR), CAST(1 AS BIGINT), make_array('', '')),
+    (CAST(NULL AS VARCHAR), CAST(9 AS BIGINT), make_array('', ''))
+  ) AS t(body, tid, seps) ORDER BY tid
+)
+TO 'test_files/scratch/parquet_mixed_predicate_pruning/multiple_row_groups.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '1');
+
+# Run the same scenarios with and without collected file statistics. External
+# tables are recreated after changing the setting because their statistics are
+# gathered when the table is created.
+
+statement ok
+SET datafusion.execution.collect_statistics = false;
+
+statement ok
+CREATE EXTERNAL TABLE t_all STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning';
+
+statement ok
+CREATE EXTERNAL TABLE t_matches STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/matches.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE t_unsupported_does_not_match STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/unsupported_does_not_match.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE t_cannot_match STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/cannot_match.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE t_multiple_row_groups STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/multiple_row_groups.parquet';
+
+# The three scenarios have distinct outcomes:
+# * a matching row is retained and returned;
+# * a row whose unsupported expression is false is retained, then filtered;
+# * a row disproved by supported statistics is pruned.
+
+query I
+SELECT tid FROM t_all
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+1
+1
+
+query I
+SELECT tid FROM t_matches
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+1
+
+query I
+SELECT tid FROM t_unsupported_does_not_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+
+query I
+SELECT tid FROM t_cannot_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+
+query I
+SELECT tid FROM t_multiple_row_groups
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+1
+
+# Without collected file statistics, all four files open. Footer statistics
+# retain three row groups and prune the two impossible row groups.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_all
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+02)--DataSourceExec: <slt:ignore>row_groups_pruned_statistics=5 total → 3 matched<slt:ignore>files_opened=4<slt:ignore>
+
+# The mixed predicate retains the matching row group and prunes the tid = 9
+# row group, even though array_element cannot be evaluated from statistics.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_multiple_row_groups
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>files_opened=1<slt:ignore>
+
+# Statistics cannot evaluate array_element, so this row group must be retained
+# even though normal row filtering eventually rejects its row.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_unsupported_does_not_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=1 total → 1 matched<slt:ignore>files_opened=1<slt:ignore>
+
+# Supported statistics prove tid = 1 cannot match, so the row group is pruned
+# even though the unsupported array_element expression is true.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_cannot_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=1 total → 0 matched<slt:ignore>files_opened=1<slt:ignore>
+
+statement ok
+DROP TABLE t_all;
+
+statement ok
+DROP TABLE t_matches;
+
+statement ok
+DROP TABLE t_unsupported_does_not_match;
+
+statement ok
+DROP TABLE t_cannot_match;
+
+statement ok
+DROP TABLE t_multiple_row_groups;
+
+statement ok
+SET datafusion.execution.collect_statistics = true;
+
+statement ok
+CREATE EXTERNAL TABLE t_all STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning';
+
+statement ok
+CREATE EXTERNAL TABLE t_matches STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/matches.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE t_unsupported_does_not_match STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/unsupported_does_not_match.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE t_cannot_match STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/cannot_match.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE t_multiple_row_groups STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/multiple_row_groups.parquet';
+
+query I
+SELECT tid FROM t_all
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+1
+1
+
+query I
+SELECT tid FROM t_matches
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+1
+
+query I
+SELECT tid FROM t_unsupported_does_not_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+
+query I
+SELECT tid FROM t_cannot_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+
+query I
+SELECT tid FROM t_multiple_row_groups
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+1
+
+# Collected file statistics remove the impossible file before its Parquet
+# opener runs. Row-group statistics then prune tid = 9 from the multi-group
+# file, retaining three of the four row groups that reach the opener.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_all
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=4 total → 3 matched<slt:ignore>files_opened=3<slt:ignore>
+
+# File-level statistics know body is always NULL but cannot decide tid = 1 for
+# the whole file. The rewritten predicate is `NULL OR (tid = 1 AND ...)`, and
+# the NULL literal must not stop row-group pruning on tid.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_multiple_row_groups
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>files_opened=1<slt:ignore>
+
+# The file-statistics rewrite must also preserve row-group pruning when every
+# expression is supported by statistics.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_multiple_row_groups
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1);
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>files_opened=1<slt:ignore>
+
+# The unsupported-false scenario is still retained and filtered normally.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_unsupported_does_not_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=1 total → 1 matched<slt:ignore>files_opened=1<slt:ignore>
+
+# The impossible single-file table is removed during planning, leaving no
+# Parquet scan at execution time.
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_cannot_match
+WHERE body = 'x'
+   OR (body IS NULL AND tid = 1 AND array_element(seps, 1) = '');
+----
+Plan with Metrics
+<slt:ignore>
+02)--EmptyExec, metrics=[]
+
+statement ok
+DROP TABLE t_all;
+
+statement ok
+DROP TABLE t_matches;
+
+statement ok
+DROP TABLE t_unsupported_does_not_match;
+
+statement ok
+DROP TABLE t_cannot_match;
+
+statement ok
+DROP TABLE t_multiple_row_groups;
+
+# Constants from file statistics must stay in the pruning predicate. `a` is 5 in
+# the whole file, so `a = b` becomes `5 = b`, which row-group statistics of `b`
+# can evaluate. The four row groups hold b = 0..9, 10..19, 20..29 and 30..39.
+statement ok
+COPY (
+  SELECT CAST(5 AS BIGINT) AS a, CAST(value AS BIGINT) AS b
+  FROM range(0, 40) ORDER BY b
+)
+TO 'test_files/scratch/parquet_mixed_predicate_pruning/constant_column.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '10');
+
+statement ok
+CREATE EXTERNAL TABLE t_constant_column STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/constant_column.parquet';
+
+query I rowsort
+SELECT b FROM t_constant_column WHERE a = b;
+----
+5
+
+query TT
+EXPLAIN ANALYZE SELECT b FROM t_constant_column WHERE a = b;
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=4 total → 1 matched<slt:ignore>
+
+query I rowsort
+SELECT b FROM t_constant_column WHERE b < a;
+----
+0
+1
+2
+3
+4
+
+query TT
+EXPLAIN ANALYZE SELECT b FROM t_constant_column WHERE b < a;
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=4 total → 1 matched<slt:ignore>
+
+statement ok
+DROP TABLE t_constant_column;
+
+# Page-index pruning uses the same builder. One row group with four pages:
+# row-group statistics cannot prune it, page statistics keep one page.
+statement ok
+COPY (
+  SELECT CAST(NULL AS VARCHAR) AS body, CAST(value AS BIGINT) AS tid
+  FROM range(0, 40) ORDER BY tid
+)
+TO 'test_files/scratch/parquet_mixed_predicate_pruning/pages.parquet'
+STORED AS PARQUET
+OPTIONS (
+  'format.data_page_row_count_limit' '10',
+  'format.write_batch_size' '10',
+  'format.dictionary_enabled' 'false'
+);
+
+statement ok
+CREATE EXTERNAL TABLE t_pages STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/pages.parquet';
+
+query I rowsort
+SELECT tid FROM t_pages WHERE body = 'x' OR (body IS NULL AND tid = 5);
+----
+5
+
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_pages WHERE body = 'x' OR (body IS NULL AND tid = 5);
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=1 total → 1 matched<slt:ignore>page_index_pages_pruned=4 total → 1 matched<slt:ignore>
+
+statement ok
+DROP TABLE t_pages;
+
+# NULL is false only where it feeds the AND/OR tree of the filter. Below NOT,
+# IS NULL, IS DISTINCT FROM, coalesce or CASE WHEN it can make a row match, so
+# that row's group must be kept. `body` is NULL in both row groups. Run the same
+# queries with and without collected statistics: the rows must be the same.
+
+statement ok
+SET datafusion.execution.collect_statistics = true;
+
+statement ok
+CREATE EXTERNAL TABLE t_null_body STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/multiple_row_groups.parquet';
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE NOT (body = 'x' AND tid = 1);
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE NOT (body IS NOT NULL OR tid = 9);
+----
+1
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE NOT (body = 'x' OR tid = 1);
+----
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE (body = 'x') IS NULL AND tid = 9;
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE (body = 'x') IS DISTINCT FROM true AND tid = 9;
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE coalesce(body = 'x', true) AND tid = 9;
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE CASE WHEN body = 'x' THEN false ELSE tid = 9 END;
+----
+9
+
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_null_body WHERE NOT (body = 'x' AND tid = 1);
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>
+
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_null_body WHERE NOT (body IS NOT NULL OR tid = 9);
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>
+
+statement ok
+DROP TABLE t_null_body;
+
+statement ok
+SET datafusion.execution.collect_statistics = false;
+
+statement ok
+CREATE EXTERNAL TABLE t_null_body STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_mixed_predicate_pruning/multiple_row_groups.parquet';
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE NOT (body = 'x' AND tid = 1);
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE NOT (body IS NOT NULL OR tid = 9);
+----
+1
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE NOT (body = 'x' OR tid = 1);
+----
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE (body = 'x') IS NULL AND tid = 9;
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE (body = 'x') IS DISTINCT FROM true AND tid = 9;
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE coalesce(body = 'x', true) AND tid = 9;
+----
+9
+
+query I rowsort
+SELECT tid FROM t_null_body WHERE CASE WHEN body = 'x' THEN false ELSE tid = 9 END;
+----
+9
+
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_null_body WHERE NOT (body = 'x' AND tid = 1);
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>
+
+query TT
+EXPLAIN ANALYZE SELECT tid FROM t_null_body WHERE NOT (body IS NOT NULL OR tid = 9);
+----
+Plan with Metrics
+<slt:ignore>
+<slt:ignore>
+03)----DataSourceExec: <slt:ignore>row_groups_pruned_statistics=2 total → 1 matched<slt:ignore>
+
+statement ok
+DROP TABLE t_null_body;
+
+statement ok
+RESET datafusion.execution.collect_statistics;

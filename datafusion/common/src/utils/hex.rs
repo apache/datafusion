@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Hex encoding of bytes and integers.
+//! Hex encoding of bytes and integers, and decoding of bytes.
 //!
 //! [`encode_bytes`] and [`encode_bytes_into`] encode a byte slice into an
 //! owned `String` or an appended `Vec<u8>`, respectively; [`encode_bytes_to_slice`]
 //! writes into a caller-provided, pre-sized buffer. [`encode_u64`] encodes an
 //! integer, trimming leading zeros. All four take a [`HexCase`] to choose
 //! between lowercase and uppercase digits.
+//! [`decode`] and [`decode_to_slice`] accept digits of either case.
 
 use arrow::datatypes::ArrowNativeType;
 
@@ -223,6 +224,69 @@ fn write_digits(v: u64, case: HexCase, buf: &mut [u8; 16]) -> usize {
     }
 
     pos
+}
+
+/// Error returned by [`decode`] and [`decode_to_slice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HexDecodeError {
+    InvalidCharacter { c: char, index: usize },
+    OddLength,
+    InvalidLength,
+}
+
+impl std::fmt::Display for HexDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::InvalidCharacter { c, index } => {
+                write!(f, "Invalid character {c:?} at position {index}")
+            }
+            Self::OddLength => write!(f, "Odd number of digits"),
+            Self::InvalidLength => write!(f, "Invalid string length"),
+        }
+    }
+}
+
+impl std::error::Error for HexDecodeError {}
+
+#[inline]
+fn decode_nibble(c: u8, index: usize) -> std::result::Result<u8, HexDecodeError> {
+    match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(HexDecodeError::InvalidCharacter {
+            c: c as char,
+            index,
+        }),
+    }
+}
+
+/// Decodes hex digits of either case into `out`, which must be exactly
+/// `input.len() / 2` bytes long.
+pub fn decode_to_slice(
+    input: impl AsRef<[u8]>,
+    out: &mut [u8],
+) -> std::result::Result<(), HexDecodeError> {
+    let input = input.as_ref();
+    if input.len() % 2 != 0 {
+        return Err(HexDecodeError::OddLength);
+    }
+    if input.len() / 2 != out.len() {
+        return Err(HexDecodeError::InvalidLength);
+    }
+    for (i, (pair, byte)) in input.as_chunks::<2>().0.iter().zip(out).enumerate() {
+        *byte =
+            (decode_nibble(pair[0], 2 * i)? << 4) | decode_nibble(pair[1], 2 * i + 1)?;
+    }
+    Ok(())
+}
+
+/// Decodes hex digits of either case into a new `Vec<u8>`.
+pub fn decode(input: impl AsRef<[u8]>) -> std::result::Result<Vec<u8>, HexDecodeError> {
+    let input = input.as_ref();
+    let mut out = vec![0; input.len() / 2];
+    decode_to_slice(input, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
