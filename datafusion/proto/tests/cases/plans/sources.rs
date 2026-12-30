@@ -318,7 +318,7 @@ async fn roundtrip_parquet_exec_with_sort_pushdown() -> Result<()> {
         &DefaultPhysicalProtoConverter {},
     )?;
     let after = displayable(roundtripped.as_ref()).indent(true).to_string();
-    pretty_assertions::assert_eq!(before, after);
+    assert_eq!(before, after);
     Ok(())
 }
 
@@ -363,7 +363,7 @@ async fn roundtrip_parquet_exec_with_exact_reverse_scan() -> Result<()> {
         &DefaultPhysicalProtoConverter {},
     )?;
     let after = displayable(roundtripped.as_ref()).indent(true).to_string();
-    pretty_assertions::assert_eq!(before, after);
+    assert_eq!(before, after);
     Ok(())
 }
 

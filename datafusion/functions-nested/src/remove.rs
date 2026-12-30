@@ -465,7 +465,7 @@ fn general_remove<OffsetSize: OffsetSizeTrait>(
     );
     let mut valid = NullBufferBuilder::new(list_array.len());
 
-    for (row_index, offset_window) in list_array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         if list_array.is_null(row_index) || element_array.is_null(row_index) {
             offsets.push(offsets[row_index]);
             valid.append_null();
@@ -483,8 +483,8 @@ fn general_remove<OffsetSize: OffsetSizeTrait>(
             continue;
         };
 
-        let start = offset_window[0].to_usize().unwrap();
-        let end = offset_window[1].to_usize().unwrap();
+        let start = start.to_usize().unwrap();
+        let end = end.to_usize().unwrap();
 
         // compare each element in the list, `false` means the element matches and should be removed
         let eq_array = utils::compare_element_to_list(
@@ -574,14 +574,14 @@ fn general_remove_with_scalar<OffsetSize: OffsetSizeTrait>(
     let remove_mask = arrow_ord::cmp::not_distinct(&values_slice, &Scalar::new(needle))?;
     let remove_bits = remove_mask.values();
 
-    for (row_index, offset_window) in list_offsets.windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_offsets.array_windows().enumerate() {
         if nulls.as_ref().is_some_and(|nulls| nulls.is_null(row_index)) {
             offsets.push(offsets[row_index]);
             continue;
         }
 
-        let start = offset_window[0].to_usize().unwrap() - first_offset;
-        let end = offset_window[1].to_usize().unwrap() - first_offset;
+        let start = start.to_usize().unwrap() - first_offset;
+        let end = end.to_usize().unwrap() - first_offset;
         let row_len = end - start;
 
         let row_remove_bits = remove_bits.slice(start, row_len);

@@ -265,13 +265,12 @@ There are a number of [utility methods][util] provided that take care of some co
 
 The [TreeNode API] provides a convenient way to recursively walk an expression or plan tree.
 
-For example, to find all subquery references in a logical plan, the following code can be used:
+For example, the following code finds `IN` subqueries in an expression.
 
 ```rust
 # use datafusion::prelude::*;
 # use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 # use datafusion::common::Result;
-// Return all subquery references in an expression
 fn extract_subquery_filters(expression: &Expr) -> Result<Vec<&Expr>> {
     let mut extracted = vec![];
     expression.apply(|expr| {
@@ -303,6 +302,121 @@ fn find_joins(overall_plan: &LogicalPlan) -> Result<Vec<&Join>> {
     Ok(extracted)
 }
 ```
+
+### Working with subqueries
+
+When writing an optimizer rule, it is important to remember that subqueries may
+appear in both expressions and as inputs.
+
+For example, when a subquery appears in an `EXISTS` expression, the [`Subquery`]
+is stored in the `Expr` as shown below.
+
+```rust
+# use datafusion::prelude::SessionContext;
+# #[tokio::main]
+# async fn main() -> datafusion::error::Result<()> {
+# let ctx = SessionContext::new();
+# ctx.sql("CREATE TABLE orders (id INT)").await?;
+# ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+let state = ctx.state();
+
+let plan = state.create_logical_plan("
+    SELECT o.id FROM orders o
+    WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)
+").await?;
+
+// The `EXISTS` expression stores the inner plan in a `Subquery` struct, which is
+// not an input of the `Filter`. The plan display prints it as `Subquery:`.
+// outer_ref(o.id) is a reference to a column in the outer query.
+insta::assert_snapshot!(plan.display_indent(), @"
+Projection: o.id
+  Filter: EXISTS (<subquery>)
+    Subquery:
+      Projection: Int64(1)
+        Filter: i.order_id = outer_ref(o.id)
+          SubqueryAlias: i
+            TableScan: items
+    SubqueryAlias: o
+      TableScan: orders
+");
+# Ok(())
+# }
+```
+
+A subquery in the `FROM` clause can also serve as a relation. In the following
+query, the subquery is the right input.
+
+```rust
+# use datafusion::prelude::SessionContext;
+# #[tokio::main]
+# async fn main() -> datafusion::error::Result<()> {
+# let ctx = SessionContext::new();
+# ctx.sql("CREATE TABLE orders (id INT)").await?;
+# ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+let state = ctx.state();
+
+let plan = state.create_logical_plan("
+    SELECT o.id FROM orders o
+    JOIN (SELECT order_id, price FROM items i WHERE price > 100) AS sq
+      ON sq.order_id = o.id
+").await?;
+
+insta::assert_snapshot!(plan.display_indent(), @"
+Projection: o.id
+  Inner Join:  Filter: sq.order_id = o.id
+    SubqueryAlias: o
+      TableScan: orders
+    SubqueryAlias: sq
+      Projection: i.order_id, i.price
+        Filter: i.price > Int64(100)
+          SubqueryAlias: i
+            TableScan: items
+");
+# Ok(())
+# }
+```
+
+A subquery is _correlated_ when it references a column from an outer query.
+The [`LATERAL`](../user-guide/sql/select.md#lateral-join) syntax lets a subquery reference
+columns from earlier relations in the `FROM` clause.
+
+```rust
+# use datafusion::prelude::SessionContext;
+# #[tokio::main]
+# async fn main() -> datafusion::error::Result<()> {
+# let ctx = SessionContext::new();
+# ctx.sql("CREATE TABLE orders (id INT)").await?;
+# ctx.sql("CREATE TABLE items (order_id INT, price INT)").await?;
+let state = ctx.state();
+
+let plan = state.create_logical_plan("
+    SELECT o.id, s.price FROM orders o
+    CROSS JOIN LATERAL (SELECT i.price FROM items i WHERE i.order_id = o.id) s
+").await?;
+
+// Note that outer_ref(o.id) is a reference to a column in the outer relation.
+insta::assert_snapshot!(plan.display_indent(), @"
+Projection: o.id, s.price
+  Cross Join:
+    SubqueryAlias: o
+      TableScan: orders
+    SubqueryAlias: s
+      Subquery:
+        Projection: i.price
+          Filter: i.order_id = outer_ref(o.id)
+            SubqueryAlias: i
+              TableScan: items
+");
+# Ok(())
+# }
+```
+
+When working with subqueries, the optimizer must take care to preserve the correlation during
+rewrites. See [`LogicalPlan::apply_with_subqueries`] to visit all subqueries in a plan.
+
+[`subquery`]: https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/struct.Subquery.html
+[`logicalplan::inputs`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.inputs
+[`logicalplan::apply_with_subqueries`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html#method.apply_with_subqueries
 
 ### Rewriting expressions
 

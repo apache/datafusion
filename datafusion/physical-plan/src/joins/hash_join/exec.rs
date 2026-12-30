@@ -8,13 +8,14 @@ use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 use std::vec;
 
+use crate::byte_view::concat_distinct_buffers;
 use crate::execution_plan::{
     EmissionType, boundedness_from_children, has_same_children_properties,
     plan_contains_expression_id, stub_properties,
 };
 use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
-    FilterPushdownPropagation, PushedDownPredicate,
+    FilterPushdownPropagation, FilterRemapper, PushedDownPredicate,
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
@@ -56,7 +57,7 @@ use crate::{
 use crate::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     InputDistributionRequirements, Partitioning, PlanProperties,
-    SendableRecordBatchStream, Statistics,
+    SendableRecordBatchStream, SortOrderPushdownResult, Statistics,
     common::can_project,
     joins::utils::{
         BuildProbeJoinMetrics, ColumnIndex, JoinFilter, JoinHashMapType,
@@ -69,9 +70,9 @@ use crate::{
 use arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, OffsetSizeTrait,
 };
-use arrow::compute::concat_batches;
-use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
+use arrow::compute::{concat, concat_batches};
+use arrow::datatypes::{BinaryViewType, ByteViewType, SchemaRef, StringViewType};
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow::util::bit_util;
 use arrow_schema::{DataType, Schema};
 use datafusion_common::config::ConfigOptions;
@@ -94,7 +95,7 @@ use datafusion_physical_expr::equivalence::{
 };
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
-use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
+use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr};
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -1401,6 +1402,18 @@ impl HashJoinExec {
         self.projection.is_some()
     }
 
+    /// Map each output column position to its source side and input index,
+    /// accounting for any embedded projection.
+    fn output_column_indices(&self) -> Vec<ColumnIndex> {
+        match self.projection.as_ref() {
+            Some(projection) => projection
+                .iter()
+                .map(|i| self.column_indices[*i].clone())
+                .collect(),
+            None => self.column_indices.clone(),
+        }
+    }
+
     /// Return new instance of [HashJoinExec] with the given projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
         let projection = projection.map(Into::into);
@@ -2158,13 +2171,7 @@ impl ExecutionPlan for HashJoinExec {
 
         // Map each output position to its input position, accounting for the
         // join's projection.
-        let column_indices: Vec<ColumnIndex> = match self.projection.as_ref() {
-            Some(projection) => projection
-                .iter()
-                .map(|i| self.column_indices[*i].clone())
-                .collect(),
-            None => self.column_indices.clone(),
-        };
+        let column_indices = self.output_column_indices();
 
         let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
         for (output_idx, ci) in column_indices.iter().enumerate() {
@@ -2294,6 +2301,75 @@ impl ExecutionPlan for HashJoinExec {
             .build()
             .ok()
             .map(|exec| Arc::new(exec) as _)
+    }
+
+    /// Pushes `order` into the probe (right) side when the join preserves probe
+    /// order (`CollectLeft` mode and a probe-preserving join type) and every
+    /// sort expression references only probe-side output columns.
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        if order.is_empty()
+            || self.fetch.is_some()
+            || self.mode != PartitionMode::CollectLeft
+            || !self.maintains_input_order()[1]
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        let right_mapping: HashMap<usize, usize> = self
+            .output_column_indices()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(output_idx, ci)| {
+                (ci.side == JoinSide::Right).then_some((output_idx, ci.index))
+            })
+            .collect();
+        let remapper =
+            FilterRemapper::with_column_mapping(self.right.schema(), right_mapping);
+
+        let mut right_order = Vec::with_capacity(order.len());
+        for sort_expr in order {
+            let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
+                return Ok(SortOrderPushdownResult::Unsupported);
+            };
+            right_order.push(PhysicalSortExpr {
+                expr,
+                options: sort_expr.options,
+            });
+        }
+
+        let rebuild =
+            |new_right: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                self.builder()
+                    .with_new_children(vec![Arc::clone(&self.left), new_right])?
+                    .build_exec()
+            };
+
+        match self.right.try_pushdown_sort(&right_order)? {
+            SortOrderPushdownResult::Exact { inner } => {
+                let new_join = rebuild(inner)?;
+                if new_join
+                    .equivalence_properties()
+                    .ordering_satisfy(order.iter().cloned())?
+                {
+                    Ok(SortOrderPushdownResult::Exact { inner: new_join })
+                } else {
+                    // Don't keep an Exact rewrite (e.g., a buffered reverse
+                    // scan) if the join itself cannot satisfy the ordering.
+                    Ok(SortOrderPushdownResult::Unsupported)
+                }
+            }
+            SortOrderPushdownResult::Inexact { inner } => {
+                Ok(SortOrderPushdownResult::Inexact {
+                    inner: rebuild(inner)?,
+                })
+            }
+            SortOrderPushdownResult::Unsupported => {
+                Ok(SortOrderPushdownResult::Unsupported)
+            }
+        }
     }
     #[cfg(feature = "proto")]
     fn try_to_proto(
@@ -2983,22 +3059,17 @@ fn transfer_filter_across_keys(
 /// Determines which sides of a join are "preserved" for filter pushdown.
 ///
 /// A preserved side means filters on that side's columns can be safely pushed
-/// below the join. This mostly mirrors the logical optimizer's `lr_is_preserved`;
-/// semi joins additionally allow join-key filters on the non-output side.
+/// below the join. This is [`JoinType::lr_is_preserved`], except that semi joins
+/// additionally allow join-key filters on the non-output side.
 fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
     match join_type {
-        JoinType::Inner => (true, true),
-        JoinType::Left => (true, false),
-        JoinType::Right => (false, true),
-        JoinType::Full => (false, false),
         // A semi join emits only matched rows, so pruning either input by a
         // filter its output satisfies is exact. The non-output side has no
         // output columns, so the column routing sends it nothing but
         // column-free filters; key filters reach it through the transfer in
         // `HashJoinExec::gather_filters_for_pushdown`.
         JoinType::LeftSemi | JoinType::RightSemi => (true, true),
-        JoinType::LeftAnti | JoinType::LeftMark => (true, false),
-        JoinType::RightAnti | JoinType::RightMark => (false, true),
+        _ => join_type.lr_is_preserved(),
     }
 }
 
@@ -3282,7 +3353,11 @@ fn concat_build_batches(
     reservation.try_grow(copy_size)?;
     metrics.build_mem_used.add(copy_size);
 
-    let batch = concat_batches(schema, batches.iter())?;
+    let batch = if batches.len() > 1 {
+        concat_sharing_view_buffers(schema, batches)?
+    } else {
+        concat_batches(schema, batches.iter())?
+    };
     batches.clear();
     batches.push(batch.clone());
 
@@ -3299,6 +3374,52 @@ fn concat_build_batches(
     }
 
     Ok(batch)
+}
+
+/// [`concat_batches`], but each `Utf8View` / `BinaryView` column of the result
+/// lists each distinct data buffer of its inputs once. The views are copied
+/// once, as in `concat_batches`, and no data is copied.
+///
+/// `concat_batches` lists the buffers of every input batch again. Batches that
+/// come from one array, such as the output of another hash join, all list the
+/// same buffers, so the list grows by the number of batches. Every batch this
+/// join emits lists the buffers of the build side again, so in a chain of joins
+/// the list would grow by that factor at each join.
+fn concat_sharing_view_buffers(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<RecordBatch> {
+    /// `None` unless all `arrays` are view arrays of type `T`
+    fn concat_views<'a, T: ByteViewType>(
+        arrays: impl Iterator<Item = &'a ArrayRef>,
+    ) -> Option<ArrayRef> {
+        let arrays: Vec<_> = arrays
+            .map(|array| array.as_byte_view_opt::<T>())
+            .collect::<Option<_>>()?;
+        Some(Arc::new(concat_distinct_buffers(&arrays)))
+    }
+
+    let column = |index: usize| batches.iter().map(move |batch| batch.column(index));
+    let columns = (0..schema.fields().len())
+        .map(|index| {
+            let views = concat_views::<StringViewType>(column(index))
+                .or_else(|| concat_views::<BinaryViewType>(column(index)));
+            match views {
+                Some(array) => Ok(array),
+                None => {
+                    let arrays: Vec<_> = column(index).map(|a| a.as_ref()).collect();
+                    concat(&arrays)
+                }
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &options,
+    )?)
 }
 
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
@@ -9341,6 +9462,81 @@ mod tests {
             &metrics,
         )?;
         assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
+        Ok(())
+    }
+
+    /// Batches that share their data buffers, like the output of another hash
+    /// join, are concatenated into a batch that lists each buffer once.
+    #[rstest]
+    fn concat_build_batches_lists_shared_view_buffers_once(
+        #[values("v", "bv")] column: &str,
+    ) -> Result<()> {
+        fn buffer_count(batch: &RecordBatch) -> usize {
+            let column = batch.column(0);
+            match column.data_type() {
+                DataType::Utf8View => column.as_string_view().data_buffers().len(),
+                _ => column.as_binary_view().data_buffers().len(),
+            }
+        }
+
+        // Slices of two batches, interleaved: A0, B0, A1, B1, ...
+        let sources = concat_test_batches(2, 1000);
+        let column = sources[0].schema().index_of(column)?;
+        let sources = sources
+            .iter()
+            .map(|batch| batch.project(&[column]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut batches: Vec<_> = (0..10)
+            .flat_map(|i| sources.iter().map(move |batch| batch.slice(i * 100, 100)))
+            .collect();
+        let schema = sources[0].schema();
+        let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+        let expected = concat_batches(&schema, batches.iter())?;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let (mut reservation, inputs_reserved) = reserve_inputs(&batches, &pool)?;
+        let concatenated = concat_build_batches(
+            &schema,
+            &mut batches,
+            inputs_reserved,
+            &mut reservation,
+            &metrics,
+        )?;
+        assert_eq!(concatenated, expected);
+        assert_eq!(
+            buffer_count(&concatenated),
+            sources.iter().map(buffer_count).sum::<usize>()
+        );
+        Ok(())
+    }
+
+    /// A column whose arrays are not all of the same view type is left to
+    /// `concat`, and a column of another type than the schema says to
+    /// `RecordBatch`: both return the error `concat_batches` returns.
+    #[test]
+    fn concat_sharing_view_buffers_returns_type_errors() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8View, true)]));
+        let batch_of = |array: ArrayRef| RecordBatch::try_from_iter([("v", array)]);
+        let strings = batch_of(Arc::new(StringViewArray::from(vec![
+            "a long string view value",
+        ])))?;
+        let binary = batch_of(Arc::new(BinaryViewArray::from(vec![
+            b"a long binary view value".as_slice(),
+        ])))?;
+
+        for batches in [[strings.clone(), binary.clone()], [binary.clone(), strings]] {
+            let error = concat_sharing_view_buffers(&schema, &batches).unwrap_err();
+            let expected = concat_batches(&schema, batches.iter()).unwrap_err();
+            assert_eq!(error.strip_backtrace(), format!("Arrow error: {expected}"));
+            assert_contains!(error.to_string(), "different data types");
+        }
+
+        let batches = [binary.clone(), binary];
+        let error = concat_sharing_view_buffers(&schema, &batches).unwrap_err();
+        let expected = concat_batches(&schema, batches.iter()).unwrap_err();
+        assert_eq!(error.strip_backtrace(), format!("Arrow error: {expected}"));
+        assert_contains!(error.to_string(), "column types must match schema types");
         Ok(())
     }
 

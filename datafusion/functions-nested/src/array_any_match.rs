@@ -152,8 +152,7 @@ impl HigherOrderUDFImpl for ArrayAnyMatch {
         let row_offsets = evaluated.row_offsets()?;
 
         let mut values = BooleanBuilder::with_capacity(evaluated.len());
-        for window in row_offsets.windows(2) {
-            let (start, end) = (window[0], window[1]);
+        for &[start, end] in row_offsets.array_windows() {
             // any_match_for_range returns None when nulls poison the result;
             // null rows produce an empty range and return Some(false), but their
             // null bit is preserved by attaching the original null bitmap below.

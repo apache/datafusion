@@ -383,6 +383,15 @@ impl ScalarUDF {
         self.inner.documentation()
     }
 
+    /// See [`ScalarUDFImpl::try_encode_state`].
+    #[cfg(feature = "proto")]
+    pub fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
+    }
+
     /// Return true if this function is an async function
     pub fn as_async(&self) -> Option<&AsyncScalarUDF> {
         self.inner().downcast_ref::<AsyncScalarUDF>()
@@ -608,6 +617,26 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
+    /// Serializes per-instance state for protobuf transmission.
+    ///
+    /// `Ok(None)` (the default) means the function carries no instance state
+    /// and the decoding session resolves it by [`Self::name`]. `Ok(Some(state))`
+    /// causes the decoding session to rebuild the instance from `state.payload`
+    /// with the decoder registered under `state.type_name` (see
+    /// [`ScalarUdfFromProto`]).
+    ///
+    /// Aliases added through [`ScalarUDF::with_aliases`] are not preserved
+    /// across physical plan serialization.
+    ///
+    /// [`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        _ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        Ok(None)
+    }
+
     /// What type will be returned by this function, given the arguments?
     ///
     /// By default, this function calls [`Self::return_type`] with the
@@ -679,6 +708,9 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// NULL, the function result is guaranteed to be NULL. Optimizer rules can
     /// use this property when reasoning about expression nullability and
     /// null-rejecting filters.
+    ///
+    /// The converse does not hold. A strict function can also return NULL when
+    /// no argument is NULL.
     ///
     /// Defaults to `false` because user-defined functions may choose to accept
     /// NULL inputs and produce non-NULL results.
@@ -1186,6 +1218,14 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
         None
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_encode_state(
+        &self,
+        ctx: &crate::proto::FunctionEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::UDFState>> {
+        self.inner.try_encode_state(ctx)
     }
 
     fn aliases(&self) -> &[String] {

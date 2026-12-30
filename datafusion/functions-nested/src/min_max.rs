@@ -240,12 +240,12 @@ fn primitive_array_min_max<O: OffsetSizeTrait, T: ArrowPrimitiveType>(
     let mut result_builder = PrimitiveBuilder::<T>::with_capacity(list_array.len())
         .with_data_type(values_array.data_type().clone());
 
-    for (row, w) in list_array.offsets().windows(2).enumerate() {
+    for (row, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         let row_result = if list_array.is_null(row) {
             None
         } else {
-            let start = w[0].as_usize();
-            let end = w[1].as_usize();
+            let start = start.as_usize();
+            let end = end.as_usize();
             let len = end - start;
 
             match len {
