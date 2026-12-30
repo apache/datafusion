@@ -2642,6 +2642,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_schema_provider_file_names_with_dots() -> Result<()> {
+        let tmp_dir = TempDir::new()?;
+        for (file_name, content) in [
+            ("part.1.csv", "n\n1\n"),
+            ("part.2.csv", "n\n2\n"),
+            ("plain.csv", "n\n3\n"),
+        ] {
+            std::fs::write(tmp_dir.path().join(file_name), content)?;
+        }
+
+        let cfg = SessionConfig::new()
+            .set_str(
+                "datafusion.catalog.location",
+                &format!("file://{}", tmp_dir.path().display()),
+            )
+            .set_str("datafusion.catalog.format", "CSV")
+            .set_str("datafusion.catalog.has_header", "true");
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.refresh_catalogs().await?;
+
+        let result = plan_and_collect(
+            &ctx,
+            r#"
+            SELECT 'part.1' AS table_name, n FROM default."part.1"
+            UNION ALL SELECT 'part.2', n FROM default."part.2"
+            UNION ALL SELECT 'plain', n FROM default.plain
+            ORDER BY table_name
+            "#,
+        )
+        .await?;
+
+        assert_snapshot!(batches_to_string(&result), @r"
+        +------------+---+
+        | table_name | n |
+        +------------+---+
+        | part.1     | 1 |
+        | part.2     | 2 |
+        | plain      | 3 |
+        +------------+---+
+        ");
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_dynamic_file_query() -> Result<()> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let path = path.join("tests/tpch-csv/customer.csv");

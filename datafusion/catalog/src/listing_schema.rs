@@ -18,7 +18,6 @@ use datafusion_expr::CreateExternalTable;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use itertools::Itertools;
 use object_store::ObjectStore;
 
 /// A [`SchemaProvider`] that scans an [`ObjectStore`] to automatically discover tables
@@ -34,6 +33,9 @@ use object_store::ObjectStore;
 /// assuming it contains valid deltalake data, i.e:
 /// - `s3://host.example.com:3000/data/tpch/customer/part-00000-xxxx.snappy.parquet`
 /// - `s3://host.example.com:3000/data/tpch/customer/_delta_log/`
+///
+/// A file directly under `path` is also a table, named after the file without its
+/// last extension: `part.1.parquet` is registered as `part.1`.
 ///
 /// [`ObjectStore`]: object_store::ObjectStore
 #[derive(Debug)]
@@ -94,13 +96,12 @@ impl ListingSchemaProvider {
             }
         }
         for table in tables.iter() {
-            let file_name = table
+            let table_name = table
                 .path
-                .file_name()
+                .file_stem()
                 .ok_or_else(|| internal_datafusion_err!("Cannot parse file name!"))?
                 .to_str()
                 .ok_or_else(|| internal_datafusion_err!("Cannot parse file name!"))?;
-            let table_name = file_name.split('.').collect_vec()[0];
             let table_path = table
                 .to_string()
                 .ok_or_else(|| internal_datafusion_err!("Cannot parse file name!"))?;
