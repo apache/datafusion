@@ -53,6 +53,7 @@ impl MemoryAccount {
     }
 
     /// Merge once per synchronous call or metric aggregation, never per allocation.
+    #[inline]
     pub fn add(&self, stats: AllocationStats) {
         if stats.allocated != 0 {
             self.0
@@ -63,25 +64,35 @@ impl MemoryAccount {
             self.0.freed.fetch_add(stats.freed, Ordering::Relaxed);
         }
     }
+
+    /// Attribute one synchronous call to this account, excluding nested calls.
+    pub fn measure<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _scope = Measurement {
+            account: self,
+            outer: DELTA.take(),
+        };
+        f()
+    }
 }
 
 thread_local! {
-    static DELTA: Cell<Option<AllocationStats>> = const { Cell::new(None) };
+    // Unscoped activity is never published: each measurement starts at zero.
+    static DELTA: Cell<AllocationStats> = const {
+        Cell::new(AllocationStats { allocated: 0, freed: 0 })
+    };
 }
 
-impl MemoryAccount {
-    /// Charge one synchronous execution step. Nested operators publish to their
-    /// own counters, never to the caller. No guard can span a yield.
-    pub fn measure<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct Restore<'a>(&'a MemoryAccount, Option<AllocationStats>);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .add(DELTA.replace(self.1).expect("active tracking scope"));
-            }
-        }
-        let _restore = Restore(self, DELTA.replace(Some(AllocationStats::default())));
-        f()
+struct Measurement<'a> {
+    account: &'a MemoryAccount,
+    outer: AllocationStats,
+}
+
+impl Drop for Measurement<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Restore the caller's counters even if the operator panics.
+        let measured = DELTA.replace(self.outer);
+        self.account.add(measured);
     }
 }
 
@@ -130,56 +141,77 @@ pub mod prelude {
     pub use super::{CollectionInit, HashMap, Vec};
 }
 
-// Standalone collection users (including tests and benchmarks) may run
-// without a stream. Outside a measured call, forward to Global as usual.
-// Never unwind after a successful realloc or during deallocation.
-fn record(delta: isize) {
-    DELTA.set(DELTA.get().map(|mut stats| {
-        if delta >= 0 {
-            stats.allocated = stats.allocated.wrapping_add(delta as usize);
-        } else {
-            stats.freed = stats.freed.wrapping_add(delta.unsigned_abs());
-        }
-        stats
-    }));
+#[inline]
+fn record_allocated(bytes: usize) {
+    let mut stats = DELTA.get();
+    stats.allocated = stats.allocated.wrapping_add(bytes);
+    DELTA.set(stats);
+}
+
+#[inline]
+fn record_freed(bytes: usize) {
+    let mut stats = DELTA.get();
+    stats.freed = stats.freed.wrapping_add(bytes);
+    DELTA.set(stats);
 }
 
 // SAFETY: every request is forwarded to `Global`, so a block is only reported
 // as allocated when `Global` allocated it, and the pointer and layout passed
 // back to each method are the ones `Global` produced.
 unsafe impl Allocator for TrackingAllocator {
+    #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate(layout)?;
-        record(layout.size() as isize);
+        record_allocated(layout.size());
         Ok(ptr)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        unsafe { Global.deallocate(ptr, layout) };
-        record(-(layout.size() as isize));
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = Global.allocate_zeroed(layout)?;
+        record_allocated(layout.size());
+        Ok(ptr)
     }
 
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { Global.deallocate(ptr, layout) };
+        record_freed(layout.size());
+    }
+
+    #[inline]
     unsafe fn grow(
         &self,
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let delta = new_layout.size() as isize - old_layout.size() as isize;
         let ptr = unsafe { Global.grow(ptr, old_layout, new_layout)? };
-        record(delta);
+        record_allocated(new_layout.size() - old_layout.size());
         Ok(ptr)
     }
 
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = unsafe { Global.grow_zeroed(ptr, old_layout, new_layout)? };
+        record_allocated(new_layout.size() - old_layout.size());
+        Ok(ptr)
+    }
+
+    #[inline]
     unsafe fn shrink(
         &self,
         ptr: NonNull<u8>,
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let delta = new_layout.size() as isize - old_layout.size() as isize;
         let ptr = unsafe { Global.shrink(ptr, old_layout, new_layout)? };
-        record(delta);
+        record_freed(old_layout.size() - new_layout.size());
         Ok(ptr)
     }
 }
@@ -203,6 +235,48 @@ mod tests {
         assert_eq!(account.stats().allocated, bytes + groups.allocation_size());
         account.measure(|| drop(groups));
         assert_eq!(account.net_bytes(), 0);
+    }
+
+    #[test]
+    fn unscoped_activity_does_not_leak_into_later_measurements() {
+        let account = MemoryAccount::default();
+        let v = Vec::<u8>::with_capacity(64);
+        account.measure(|| drop(v));
+        let _outside = Vec::<u8>::with_capacity(32);
+        account.measure(|| {});
+        assert_eq!(
+            account.stats(),
+            AllocationStats {
+                allocated: 0,
+                freed: 64
+            }
+        );
+    }
+
+    #[test]
+    fn zeroed_growth_counts_only_the_capacity_increase() {
+        use super::{Allocator, Layout, TrackingAllocator};
+
+        let account = MemoryAccount::default();
+        account.measure(|| {
+            let small = Layout::new::<[u8; 16]>();
+            let large = Layout::new::<[u8; 64]>();
+            let ptr = TrackingAllocator.allocate_zeroed(small).unwrap();
+            // SAFETY: both calls use the live block and its current layout.
+            unsafe {
+                let grown = TrackingAllocator
+                    .grow_zeroed(ptr.cast(), small, large)
+                    .unwrap();
+                TrackingAllocator.deallocate(grown.cast(), large);
+            }
+        });
+        assert_eq!(
+            account.stats(),
+            AllocationStats {
+                allocated: 64,
+                freed: 64
+            }
+        );
     }
 
     #[test]
