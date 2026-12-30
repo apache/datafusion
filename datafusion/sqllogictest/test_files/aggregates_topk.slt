@@ -884,6 +884,34 @@ GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 1;
 ----
 0 3
 
+# A full heap must use the same ordering as ORDER BY for NaN and signed zero.
+query IR
+SELECT k, MIN(v) FROM (VALUES
+  (1, CAST(1 AS DOUBLE)),
+  (2, CAST('NaN' AS DOUBLE))
+) AS t(k, v)
+GROUP BY k ORDER BY MIN(v) LIMIT 1;
+----
+1 1
+
+query IR
+SELECT k, MAX(v) FROM (VALUES
+  (1, CAST('NaN' AS DOUBLE)),
+  (2, CAST(1 AS DOUBLE))
+) AS t(k, v)
+GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 1;
+----
+1 NaN
+
+query IR
+SELECT k, MIN(v) FROM (VALUES
+  (1, CAST('-0.0' AS DOUBLE)),
+  (2, CAST('0.0' AS DOUBLE))
+) AS t(k, v)
+GROUP BY k ORDER BY MIN(v) LIMIT 1;
+----
+1 0
+
 statement ok
 set datafusion.execution.target_partitions = 4;
 
