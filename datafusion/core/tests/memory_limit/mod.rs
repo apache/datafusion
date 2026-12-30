@@ -1834,12 +1834,10 @@ async fn test_list_dictionary_aggregate_spill_bytes_bounded() -> Result<()> {
     )";
 
     // 500,000 rows => 50,001 distinct ~1,005-byte strings (~50 MiB total unique payload).
-    // With 1 partition (Single stage), unique payload is spilled at most once (~50 MiB +
-    // IPC/key overhead). With 2 partitions (Final stage), each partition's unpruned
-    // dictionary can be up to ~2x (~100 MiB + overhead).
-    for (partitions, max_agg_spilled_bytes) in
-        [(1usize, 80 * 1024 * 1024), (2usize, 220 * 1024 * 1024)]
-    {
+    // Both 1-partition and 2-partition runs spill ~50 MiB (+ IPC/key overhead), well under
+    // 80 MiB (whereas uncompacted 2-partition spills ~98 MiB before replay fails).
+    let max_agg_spilled_bytes = 80 * 1024 * 1024;
+    for partitions in [1usize, 2usize] {
         let rt = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(GreedyMemoryPool::new(24 * 1024 * 1024)))
             .build_arc()?;

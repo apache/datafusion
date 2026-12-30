@@ -94,14 +94,16 @@ impl SpilledRowSizes {
     }
 }
 
-/// Estimates the live in-memory bytes referenced by `batch`, suitable for
-/// memory admission accounting (unlike [`SpilledRowSizes`], which estimates
-/// per-row spill chunk size when dictionaries are compacted).
+/// Estimates the live in-memory referenced payload bytes of `batch` for
+/// memory admission accounting, rather than exact retained Arrow allocation
+/// size (for example, `Boolean` value bits and validity bitmaps are excluded).
 ///
-/// For a zero-copy slice of a larger batch whose buffers are still reserved by
-/// its producer, only the slice's own offsets, keys, views, and referenced
-/// values are counted. Each distinct dictionary value referenced by the batch
-/// is counted at most once, even when multiple rows share it.
+/// Unlike [`SpilledRowSizes`], which estimates per-row spill chunk size when
+/// dictionaries are compacted and therefore uses separate traversal logic, this
+/// estimator counts each distinct dictionary value referenced by the batch at
+/// most once—including for top-level shared dictionaries—and for zero-copy
+/// slices counts only the slice's own offsets, keys, views, and referenced
+/// values.
 pub(crate) fn referenced_batch_memory_size(batch: &RecordBatch) -> usize {
     batch
         .columns()
@@ -455,11 +457,15 @@ fn list_column_size(offsets: Offsets, len: usize, values: &dyn Array) -> ColumnS
     }
 }
 
-/// Decides whether a list of dictionary values should be compacted by checking
-/// both distinct row references per value and byte-weighted sharing across rows.
-/// Values that repeat within one list row but are not shared across list rows
-/// are compacted, while values shared across many rows—or dominant large values
-/// whose duplication would amplify spill bytes by 2x or more—stay shared.
+/// Heuristic that decides whether a list of dictionary values should be
+/// compacted by checking both distinct row references per value and a
+/// byte-weighted sharing guard across rows. The byte-weighted guard compares
+/// estimated per-row payload bytes against distinct referenced payload bytes
+/// (rather than measuring serialized IPC bytes or guaranteeing a per-chunk
+/// bound): values that repeat within one list row but are not shared across
+/// list rows are compacted, while values shared across many rows—or dominant
+/// large values whose duplication would amplify estimated payload bytes by 2x
+/// or more—stay shared.
 ///
 /// Returns `Some(ColumnSize::CompactedListDictionary)` when compacting, or
 /// `None` when keeping the dictionary shared.
@@ -527,7 +533,9 @@ fn list_dictionary_column_size(
         },
         data_type => unreachable!("dictionary keys of type {data_type}")
     );
-    if compacted_value_bytes >= 2usize.saturating_mul(referenced_value_bytes) {
+    if referenced_value_bytes > 0
+        && compacted_value_bytes >= 2usize.saturating_mul(referenced_value_bytes)
+    {
         return None;
     }
     Some(ColumnSize::CompactedListDictionary(prefix, max_row))
@@ -1016,5 +1024,104 @@ mod tests {
         let sliced = full.slice(10, 1);
         let expected_slice = 4 + 4 + (4 + value_len);
         assert_eq!(referenced_batch_memory_size(&sliced), expected_slice);
+    }
+
+    #[test]
+    fn nested_dictionary_all_null_keys_compacts_unused_values() {
+        // 128 rows with null dictionary keys and 128 unused 192 KiB values (~24 MiB).
+        // When both referenced_value_bytes and compacted_value_bytes are 0, the
+        // column must still be compacted so unused dictionary values are dropped.
+        let num_rows = 128usize;
+        let dict_values: Vec<String> = (0..num_rows)
+            .map(|i| format!("{i:04}{}", "x".repeat(192 * 1024 - 4)))
+            .collect();
+        let keys = Int32Array::from(vec![None; num_rows]);
+        let offsets: Vec<i32> = (0..=num_rows as i32).collect();
+        let values = DictionaryArray::new(keys, Arc::new(StringArray::from(dict_values)));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(values),
+            None,
+        ));
+        let b = batch(vec![list]);
+        let sizes = SpilledRowSizes::new(&b);
+        assert_eq!(sizes.compacted_columns(), [0]);
+        assert_eq!(sizes.row(0), 4 + 4);
+
+        let compacted = crate::spill::gc_columns(&b, sizes.compacted_columns()).unwrap();
+        let compacted_list = compacted
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let compacted_dict = compacted_list.values().as_any_dictionary();
+        assert_eq!(compacted_dict.keys().null_count(), num_rows);
+        assert_eq!(compacted_dict.values().len(), 0);
+        assert!(
+            datafusion_common::utils::memory::get_record_batch_memory_size(&compacted)
+                < 16 * 1024
+        );
+    }
+
+    #[test]
+    fn nested_dictionary_byte_weighted_threshold_boundary() {
+        // 4 rows over 3 dictionary values (row_value_refs = 4 < 2 * 3 = 6):
+        // rows 0..3 share value 0 (size S), row 3 uses value 1 (size U).
+        // referenced_value_bytes = S + U, compacted_value_bytes = 3 * S + U.
+        // Guard triggers iff 3 * S + U >= 2 * (S + U) <=> S >= U.
+        let make_list = |shared_len: usize, unique_len: usize| -> RecordBatch {
+            let dict_values = StringArray::from(vec![
+                "s".repeat(shared_len),
+                "u".repeat(unique_len),
+                "z".to_string(),
+            ]);
+            let values = DictionaryArray::new(
+                Int32Array::from(vec![0, 0, 0, 1]),
+                Arc::new(dict_values),
+            );
+            let list: ArrayRef = Arc::new(ListArray::new(
+                Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 1, 2, 3, 4].into()),
+                Arc::new(values),
+                None,
+            ));
+            batch(vec![list])
+        };
+
+        // Just below 2x: S = 100 (val_bytes = 104), U = 101 (val_bytes = 105)
+        // referenced = 209, compacted = 417 < 418 -> compacted.
+        assert_eq!(
+            SpilledRowSizes::new(&make_list(100, 101)).compacted_columns(),
+            [0]
+        );
+        // Exactly at 2x: S = 100 (val_bytes = 104), U = 100 (val_bytes = 104)
+        // referenced = 208, compacted = 416 == 2 * 208 -> stays shared.
+        assert!(
+            SpilledRowSizes::new(&make_list(100, 100))
+                .compacted_columns()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn referenced_batch_memory_size_top_level_and_sliced_dictionary() {
+        // Top-level shared dictionary: 4 rows referencing 2 values of 100 and 200 bytes.
+        // Unused value 2 (1000 bytes) must not be charged.
+        let dict_values =
+            StringArray::from(vec!["a".repeat(100), "b".repeat(200), "c".repeat(1000)]);
+        let dict: ArrayRef = Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![Some(0), Some(1), Some(0), None]),
+            Arc::new(dict_values),
+        ));
+        let full = batch(vec![dict]);
+        // 4 * 4-byte keys + distinct referenced values (4 + 100) + (4 + 200)
+        assert_eq!(
+            referenced_batch_memory_size(&full),
+            4 * 4 + (4 + 100) + (4 + 200)
+        );
+        // Slice [2..4] references only value 0 and a null key.
+        let sliced = full.slice(2, 2);
+        assert_eq!(referenced_batch_memory_size(&sliced), 2 * 4 + (4 + 100));
     }
 }

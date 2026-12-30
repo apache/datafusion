@@ -2030,6 +2030,9 @@ mod tests {
         let output = collect(final_aggregate.execute(0, context)?).await?;
         let total_rows: usize = output.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, num_rows);
+        let metrics = final_aggregate.metrics().unwrap();
+        assert_eq!(metrics.spill_count().unwrap_or_default(), 0);
+        assert_eq!(metrics.spilled_bytes().unwrap_or_default(), 0);
         Ok(())
     }
 
