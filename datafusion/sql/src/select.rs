@@ -45,9 +45,9 @@ use datafusion_expr::{
 
 use indexmap::IndexMap;
 use sqlparser::ast::{
-    Distinct, Expr as SQLExpr, GroupByExpr, Ident, NamedWindowExpr, OrderBy, Query,
-    SelectItemQualifiedWildcardKind, VisitMut, VisitorMut, WildcardAdditionalOptions,
-    WindowSpec, WindowType,
+    Distinct, Expr as SQLExpr, GroupByExpr, GroupByWithModifier, Ident, NamedWindowExpr,
+    OrderBy, Query, SelectItemQualifiedWildcardKind, VisitMut, VisitorMut,
+    WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
 
@@ -120,6 +120,29 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
         if !select.sort_by.is_empty() {
             return not_impl_err!("SORT BY");
+        }
+        if select.prewhere.is_some() {
+            return not_impl_err!("PREWHERE");
+        }
+        if !select.connect_by.is_empty() {
+            return not_impl_err!("CONNECT BY");
+        }
+        // Standard `GROUP BY ROLLUP(...)` / `CUBE(...)` are parsed as expressions
+        // inside `GroupByExpr::Expressions`. Non-empty modifiers here are trailing
+        // syntax like `WITH ROLLUP`, `WITH CUBE`, `WITH TOTALS`, or Hive `GROUPING SETS`.
+        let group_by_modifiers = match &select.group_by {
+            GroupByExpr::All(modifiers) | GroupByExpr::Expressions(_, modifiers) => {
+                modifiers
+            }
+        };
+        if let Some(modifier) = group_by_modifiers.first() {
+            let modifier_name = match modifier {
+                GroupByWithModifier::Rollup => "WITH ROLLUP",
+                GroupByWithModifier::Cube => "WITH CUBE",
+                GroupByWithModifier::Totals => "WITH TOTALS",
+                GroupByWithModifier::GroupingSets(_) => "GROUPING SETS",
+            };
+            return not_impl_err!("GROUP BY ... {modifier_name}");
         }
 
         // Capture and clear set expression schema so it doesn't leak

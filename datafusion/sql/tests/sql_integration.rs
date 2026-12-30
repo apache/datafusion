@@ -5313,6 +5313,38 @@ fn test_select_qualify_complex_condition() {
     "SELECT * FROM person SORT BY id",
     "This feature is not implemented: SORT BY"
 )]
+#[case::select_prewhere_unsupported(
+    "SELECT count(*) FROM person PREWHERE id = 1",
+    "This feature is not implemented: PREWHERE"
+)]
+#[case::select_prewhere_in_subquery_unsupported(
+    "SELECT * FROM (SELECT id FROM person PREWHERE id = 1) AS t",
+    "This feature is not implemented: PREWHERE"
+)]
+#[case::select_connect_by_unsupported(
+    "SELECT id FROM person WHERE id < 4 START WITH id = 1 CONNECT BY PRIOR id = age",
+    "This feature is not implemented: CONNECT BY"
+)]
+#[case::select_connect_by_without_start_with_unsupported(
+    "SELECT id FROM person CONNECT BY PRIOR id = age",
+    "This feature is not implemented: CONNECT BY"
+)]
+#[case::select_group_by_with_rollup_unsupported(
+    "SELECT state, count(*) FROM person GROUP BY state WITH ROLLUP",
+    "This feature is not implemented: GROUP BY ... WITH ROLLUP"
+)]
+#[case::select_group_by_with_cube_unsupported(
+    "SELECT state, count(*) FROM person GROUP BY state WITH CUBE",
+    "This feature is not implemented: GROUP BY ... WITH CUBE"
+)]
+#[case::select_group_by_with_totals_unsupported(
+    "SELECT state, count(*) FROM person GROUP BY state WITH TOTALS",
+    "This feature is not implemented: GROUP BY ... WITH TOTALS"
+)]
+#[case::select_group_by_all_with_rollup_unsupported(
+    "SELECT state, count(*) FROM person GROUP BY ALL WITH ROLLUP",
+    "This feature is not implemented: GROUP BY ... WITH ROLLUP"
+)]
 #[test]
 fn test_select_unsupported_syntax_errors(#[case] sql: &str, #[case] error: &str) {
     let err = logical_plan(sql).unwrap_err();
