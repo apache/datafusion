@@ -194,7 +194,8 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 [[package]]
 name = "arrow"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c6778ab19619c2a6cf80281a43098e62df63f7f8548afe7f4f97653083baab"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -216,7 +217,8 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6f3b1f14ce838a1974356d47b220cbe1c0b700c1c6b1f4451e99202cc29c0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -229,7 +231,8 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "617229e31cd7297c2f2f3a978cf065abbae894b879f8cadaf510dac6446e38c3"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -248,7 +251,8 @@ dependencies = [
 [[package]]
 name = "arrow-avro"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aea8b2857a9adc79a8ecb41fa0166158474fecad256bc00ef16bd69da4fffe20"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -271,12 +275,14 @@ dependencies = [
 [[package]]
 name = "arrow-bit-utils"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91a5c54f45d166a778c736babd16f39200d0a738ac62c6dc301e0fef15e1ee5c"
 
 [[package]]
 name = "arrow-buffer"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b86a4f24df7717062ac93e35d08fa1c05abeab3e36c4b19212466ef223a37ea"
 dependencies = [
  "arrow-bit-utils",
  "bytes",
@@ -288,7 +294,8 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d593e15b74a28c3ee33cd9db441b563bc117388e81bd1d96d4fb1afbc664baef"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -309,7 +316,8 @@ dependencies = [
 [[package]]
 name = "arrow-cmp"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a1e79782d1f6549e80a63ff41967d6d16bc6b0449b0f3ee8f59b3f9aeeae77c"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -319,7 +327,8 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d23e91f4b038a23be0b60a14ce3b34a7b573972d592268fb44eb76d1b5f40bf"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -333,7 +342,8 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2b355948b7f221eb92baa7e13e16b1735434fccf3abde7e59dad0c313818129"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -345,7 +355,8 @@ dependencies = [
 [[package]]
 name = "arrow-flight"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "deb2793811f8f55624f51f34403a13fd08ce63289abb9151ba2c61735ebceb60"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -370,7 +381,8 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a7217218ea4024f263eda3a276ec53a752ee3a9ba5f99014ff1c42f4bd77568"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -385,7 +397,8 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "078eab152c980246a1e32ec3f4809fb4199bf0c7e66d7c14086405fcab105091"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -409,7 +422,8 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0a82540ec9a64212d0f1998add9046230f0f64331936e842d863c3e647e05af"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -422,7 +436,8 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a82cf57c6c7bc573d7743f470e565c7efd1ee5e43a3c505985675d7453e8f191"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -434,7 +449,8 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b82b7b940f16b6ff80919f5c029847a4cb2b42fbceddf1cc121563e300509b63"
 dependencies = [
  "bitflags",
  "serde",
@@ -445,7 +461,8 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "429c215c4d78816600f01f7eb3418fe4ed5b210df6a55a20a83a3789236de818"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -459,7 +476,8 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d50d80a35f35a6b9ada986a143a2991b66d4e9df0d9bb01724f445a0a937a971"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4735,7 +4753,8 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "60.3.0"
-source = "git+https://github.com/apache/arrow-rs.git?tag=60.3.0-rc1#f48bc8391a522ed95407f84bae34abffa0dc5cb9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe4ce4d87b2083aa44267f17c3256bc447de565459f2676d7d2d2755f794c9f2"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -5131,7 +5150,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "petgraph",
@@ -5150,7 +5169,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
