@@ -682,32 +682,38 @@ mod tests {
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Utf8, false),
         ]));
-        let batch1 = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from_iter_values(0..8192)),
-                Arc::new(StringArray::from(vec!["m"; 8192])),
-            ],
-        )?;
-        // Repeat the boundary key 8191 with both a smaller ("a") and larger ("z")
-        // value so the surviving group is updated for both MIN and MAX, then add
-        // key 8192.
+        // Repeat the boundary key 8191 with "m" so key 8191 keeps its batch 1
+        // winning value ("a" for MIN, "z" for MAX), detecting any accidental loss
+        // of the surviving group's accumulated value during memory reclamation.
         let batch2 = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Int64Array::from(vec![8191, 8191, 8192])),
-                Arc::new(StringArray::from(vec!["a", "z", "k"])),
+                Arc::new(Int64Array::from(vec![8191, 8192])),
+                Arc::new(StringArray::from(vec!["m", "k"])),
             ],
         )?;
         let ordering =
             LexOrdering::new([PhysicalSortExpr::new_default(col("k", &schema)?)])
                 .unwrap();
-        let input =
-            TestMemoryExec::try_new(&[vec![batch1, batch2]], Arc::clone(&schema), None)?
-                .try_with_sort_information(vec![ordering])?;
-        let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
 
         for (udaf, expected_boundary) in [(min_udaf(), "a"), (max_udaf(), "z")] {
+            let mut batch1_vals = vec!["m"; 8192];
+            batch1_vals[8191] = expected_boundary;
+            let batch1 = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..8192)),
+                    Arc::new(StringArray::from(batch1_vals)),
+                ],
+            )?;
+            let input = TestMemoryExec::try_new(
+                &[vec![batch1, batch2.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering.clone()])?;
+            let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+
             let plan = AggregateExec::try_new(
                 AggregateMode::Partial,
                 PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]),
