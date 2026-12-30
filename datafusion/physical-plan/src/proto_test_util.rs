@@ -104,6 +104,7 @@ pub(crate) fn encoded_child_node() -> PhysicalPlanNode {
             protobuf::EmptyExecNode {
                 schema: None,
                 partitions: 0,
+                sort_information: vec![],
             },
         )),
     }

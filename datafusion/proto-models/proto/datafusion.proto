@@ -1512,6 +1512,7 @@ message EmptyExecNode {
   // Number of output partitions. Absent (0) means a single partition, so that
   // plans encoded before this field existed decode to the previous default.
   uint32 partitions = 2;
+  repeated PhysicalSortExprNodeCollection sort_information = 3;
 }
 
 message PlaceholderRowExecNode {
