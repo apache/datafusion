@@ -298,6 +298,14 @@ impl WindowUDFImpl for WindowShift {
     }
 
     fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
+        self.limit_effect_with_order(args, false)
+    }
+
+    fn limit_effect_with_order(
+        &self,
+        args: &[Arc<dyn PhysicalExpr>],
+        reversed: bool,
+    ) -> LimitEffect {
         let amount = match args {
             [_, expr, ..] => {
                 let Some(lit) = expr.downcast_ref::<expressions::Literal>() else {
@@ -311,7 +319,12 @@ impl WindowUDFImpl for WindowShift {
             [_] => 1,                         // default value
             _ => return LimitEffect::Unknown, // invalid arguments
         };
-        let shift_offset = self.kind.shift_offset(Some(amount));
+        let mut shift_offset = self.kind.shift_offset(Some(amount));
+        // Reversal negates the offset in `partition_evaluator`, so a lag that
+        // looked backward now reads rows that follow it in the input.
+        if reversed {
+            shift_offset = shift_offset.wrapping_neg();
+        }
         if shift_offset < 0 {
             LimitEffect::Relative(offset_magnitude(shift_offset))
         } else {
@@ -722,6 +735,7 @@ mod tests {
     use arrow::array::*;
     use arrow::datatypes::Int8Type;
     use datafusion_common::cast::{as_dictionary_array, as_int32_array, as_string_array};
+    use datafusion_expr::{LimitEffect, WindowUDFImpl};
     use datafusion_physical_expr::expressions::{Column, Literal};
 
     fn test_i32_result(
@@ -1002,5 +1016,58 @@ mod tests {
             assert_eq!(expected, *as_int32_array(&actual)?);
         }
         Ok(())
+    }
+
+    fn shift_effect(
+        kind: WindowShift,
+        offset: Option<i64>,
+        reversed: bool,
+    ) -> LimitEffect {
+        let expr = Arc::new(Column::new("c", 0)) as Arc<dyn PhysicalExpr>;
+        let args = match offset {
+            Some(offset) => {
+                let literal = Arc::new(Literal::new(ScalarValue::Int64(Some(offset))))
+                    as Arc<dyn PhysicalExpr>;
+                vec![expr, literal]
+            }
+            None => vec![expr],
+        };
+        kind.limit_effect_with_order(&args, reversed)
+    }
+
+    #[test]
+    fn reversed_lag_limit_effect_needs_rows_ahead() {
+        assert!(matches!(
+            shift_effect(WindowShift::lag(), None, false),
+            LimitEffect::None
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lag(), None, true),
+            LimitEffect::Relative(1)
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lag(), Some(5), true),
+            LimitEffect::Relative(5)
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lag(), Some(-4), false),
+            LimitEffect::Relative(4)
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lag(), Some(-4), true),
+            LimitEffect::None
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lead(), Some(5), false),
+            LimitEffect::Relative(5)
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lead(), Some(5), true),
+            LimitEffect::None
+        ));
+        assert!(matches!(
+            shift_effect(WindowShift::lead(), Some(-4), true),
+            LimitEffect::Relative(4)
+        ));
     }
 }
