@@ -13,7 +13,6 @@ use arrow::compute::prep_null_mask_filter;
 use arrow::datatypes::SchemaRef;
 use arrow::downcast_dictionary_array;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -56,7 +55,6 @@ pub(in crate::aggregates) struct FinalMarker;
 pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
-    account: &MemoryAccount,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator_with_metrics(metrics)
@@ -67,10 +65,8 @@ pub(in crate::aggregates) fn create_group_accumulator(
             agg_expr.name()
         );
         let agg_expr = Arc::clone(agg_expr);
-        let mut adapter = GroupsAccumulatorAdapter::new_with_account(
-            move || agg_expr.create_accumulator(),
-            account.clone(),
-        );
+        let mut adapter =
+            GroupsAccumulatorAdapter::new(move || agg_expr.create_accumulator());
         adapter.set_metrics(metrics);
         Ok(Box::new(adapter))
     }
@@ -144,7 +140,6 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         state_schema: SchemaRef,
         batch_size: usize,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
-        memory_account: &MemoryAccount,
     ) -> Result<Self> {
         if batch_size == 0 {
             return internal_err!("AggregateHashTable requires config batch_size >= 1");
@@ -164,11 +159,8 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .zip(filters)
             .zip(metrics.submetrics.iter())
             .map(|(((agg_expr, arguments), filter), submetrics)| {
-                let accumulator = create_group_accumulator(
-                    agg_expr,
-                    Arc::clone(submetrics),
-                    memory_account,
-                )?;
+                let accumulator =
+                    create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
                 let arguments = arguments
                     .into_iter()
                     .map(|expr| AggregateArgument::try_new(expr, &input_schema))
@@ -179,7 +171,6 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     filter,
                     accumulator,
                     Arc::clone(submetrics),
-                    memory_account.clone(),
                 ))
             })
             .collect::<Result<_>>()?;
@@ -553,8 +544,6 @@ pub(super) struct HashAggregateAccumulator {
 
     /// Optional internal metrics owned by this aggregate expression.
     submetrics: Arc<dyn AggregateMetrics>,
-
-    account: MemoryAccount,
 }
 
 pub(super) type AggregateAccumulator = HashAggregateAccumulator;
@@ -768,7 +757,6 @@ impl HashAggregateAccumulator {
         filter: Option<Arc<dyn PhysicalExpr>>,
         accumulator: Box<dyn GroupsAccumulator>,
         submetrics: Arc<dyn AggregateMetrics>,
-        account: MemoryAccount,
     ) -> Self {
         let filter = filter.map(|predicate| AggregateFilter::new(predicate, &arguments));
         Self {
@@ -777,18 +765,14 @@ impl HashAggregateAccumulator {
             filter,
             accumulator,
             submetrics,
-            account,
         }
     }
 
     /// Construct a new accumulator with the same definition, but with empty internal
     /// state buffers (empty [`GroupsAccumulator`]).
     pub(super) fn empty_like(&self) -> Result<Self> {
-        let accumulator = create_group_accumulator(
-            &self.aggregate_expr,
-            Arc::clone(&self.submetrics),
-            &self.account,
-        )?;
+        let accumulator =
+            create_group_accumulator(&self.aggregate_expr, Arc::clone(&self.submetrics))?;
         Ok(Self::new(
             Arc::clone(&self.aggregate_expr),
             self.arguments
@@ -800,7 +784,6 @@ impl HashAggregateAccumulator {
                 .map(|filter| Arc::clone(filter.predicate())),
             accumulator,
             Arc::clone(&self.submetrics),
-            self.account.clone(),
         ))
     }
 
@@ -1309,16 +1292,14 @@ mod tests {
                 .alias("SUM(value)")
                 .build()?,
         );
-        let account = MemoryAccount::default();
         let accumulator =
-            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics), &account)?;
+            create_group_accumulator(&aggregate_expr, Arc::clone(&submetrics))?;
         Ok(HashAggregateAccumulator::new(
             aggregate_expr,
             vec![AggregateArgument::try_new(argument, schema)?],
             Some(Arc::new(Column::new(filter_name, filter_index))),
             accumulator,
             submetrics,
-            account,
         ))
     }
 

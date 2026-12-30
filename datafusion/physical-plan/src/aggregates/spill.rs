@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -122,8 +121,6 @@ pub(super) struct AggregateSpill {
     min_spill_batch_rows: usize,
     /// Describes this stream's spill requests, and prefixes its internal errors.
     label: &'static str,
-    /// Operator account reused by the replay accumulators.
-    memory_account: MemoryAccount,
 }
 
 impl AggregateSpill {
@@ -147,7 +144,6 @@ impl AggregateSpill {
         group_clustering_mode: &GroupClusteringMode,
         spill_schema: &SchemaRef,
         spill_metrics: SpillMetrics,
-        memory_account: MemoryAccount,
     ) -> Result<Self> {
         let mut replay_agg = agg.clone();
         replay_agg.group_clustering_mode = GroupClusteringMode::Full;
@@ -209,7 +205,6 @@ impl AggregateSpill {
             spills: vec![],
             min_spill_batch_rows: batch_size,
             label,
-            memory_account,
         })
     }
 
@@ -299,7 +294,6 @@ impl AggregateSpill {
             spills,
             min_spill_batch_rows,
             label: _,
-            memory_account,
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
@@ -338,7 +332,6 @@ impl AggregateSpill {
             metrics,
             None,
             reservation,
-            &memory_account,
         )?;
         Ok(replay.into_stream())
     }

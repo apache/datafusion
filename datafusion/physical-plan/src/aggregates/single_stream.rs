@@ -164,7 +164,6 @@ impl SingleHashAggregateStream {
             agg.aggr_expr(),
             AggregateMode::Partial,
         )?);
-        let memory_account = agg.track_memory(context, partition);
 
         let hash_table = AggregateHashTable::<SingleMarker>::new(
             agg,
@@ -172,7 +171,6 @@ impl SingleHashAggregateStream {
             Arc::clone(&schema),
             Arc::clone(&state_schema),
             batch_size,
-            &memory_account,
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
@@ -186,7 +184,6 @@ impl SingleHashAggregateStream {
                 &GroupClusteringMode::None,
                 &state_schema,
                 spill_metrics,
-                memory_account,
             )?))
         } else {
             None

@@ -149,13 +149,11 @@ impl ClusteredPartialAggregateStream {
         let reduction_factor = MetricBuilder::new(&agg.metrics)
             .with_type(metrics::MetricType::Summary)
             .ratio_metrics("reduction_factor", partition);
-        let memory_account = agg.track_memory(context, partition);
 
         let table = ClusteredAggregateTable::<PartialMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
-            &memory_account,
         )?;
         let reservation =
             MemoryConsumer::new(format!("ClusteredPartialAggregateStream[{partition}]"))

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
@@ -105,7 +104,6 @@ impl ClusteredFinalAggregateStream {
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let metrics = ClusteredAggregateTableMetrics::new(agg, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
-        let memory_account = agg.track_memory(context, partition);
         let reservation =
             MemoryConsumer::new(format!("ClusteredFinalAggregateStream[{partition}]"))
                 // HACK: Full group clustering uses a non-spilling execution
@@ -125,7 +123,6 @@ impl ClusteredFinalAggregateStream {
             metrics,
             Some(spill_metrics),
             reservation,
-            &memory_account,
         )
     }
 
@@ -146,7 +143,6 @@ impl ClusteredFinalAggregateStream {
         metrics: ClusteredAggregateTableMetrics,
         spill_metrics: Option<SpillMetrics>,
         reservation: MemoryReservation,
-        memory_account: &MemoryAccount,
     ) -> Result<Self> {
         debug_assert!(matches!(
             agg.mode,
@@ -175,7 +171,6 @@ impl ClusteredFinalAggregateStream {
                 group_clustering_mode,
                 &input_schema,
                 spill_metrics,
-                memory_account.clone(),
             )?))
         } else {
             None
@@ -187,7 +182,6 @@ impl ClusteredFinalAggregateStream {
             Arc::clone(&schema),
             group_clustering_mode,
             metrics,
-            memory_account,
         )?;
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.

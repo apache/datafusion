@@ -162,14 +162,12 @@ impl ClusteredSingleAggregateStream {
             agg.aggr_expr(),
             AggregateMode::Partial,
         )?);
-        let memory_account = agg.track_memory(context, partition);
 
         let table = ClusteredAggregateTable::<SingleMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             Arc::clone(&state_schema),
-            &memory_account,
         )?;
 
         let can_spill =
@@ -185,7 +183,6 @@ impl ClusteredSingleAggregateStream {
                 &agg.group_clustering_mode,
                 &state_schema,
                 spill_metrics,
-                memory_account,
             )?))
         } else {
             None

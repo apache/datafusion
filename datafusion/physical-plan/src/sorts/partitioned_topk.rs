@@ -27,6 +27,7 @@ use arrow::row::SortField;
 use datafusion_common::Result;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_execution::TaskContext;
+use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::equivalence::EquivalenceProperties;
 use datafusion_physical_expr::expressions::Column;
@@ -35,7 +36,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 
 use crate::execution_plan::{Boundedness, EmissionType};
-use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet, track_memory};
+use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::topk::{
     PartitionedTopK, PartitionedTopKDenseRank, PartitionedTopKRank, build_sort_fields,
     partitioned_topk_output_schema,
@@ -521,6 +522,7 @@ impl ExecutionPlan for PartitionedTopKExec {
         let fetch = self.fetch;
         let fn_kind = self.fn_kind;
         let batch_size = context.session_config().batch_size();
+        let runtime = Arc::clone(&context.runtime_env());
         let metrics_set = self.metrics_set.clone();
         let output_schema = self.schema();
         let ranked_schema = self
@@ -539,18 +541,32 @@ impl ExecutionPlan for PartitionedTopKExec {
                 fetch,
                 fn_kind,
                 batch_size,
+                runtime,
                 metrics_set,
                 ranked_schema,
-                context,
             )
             .await
         })
         .try_flatten();
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            output_schema,
-            stream,
-        )))
+        // The dense-rank state is constructed lazily on the first poll.
+        let build = || -> Result<SendableRecordBatchStream> {
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                output_schema,
+                stream,
+            )))
+        };
+        if matches!(self.fn_kind, WindowFnKind::DenseRank) {
+            crate::stream::track_stream(
+                &context,
+                &self.metrics_set,
+                Self::static_name(),
+                partition,
+                build,
+            )
+        } else {
+            build()
+        }
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -597,11 +613,10 @@ async fn do_partitioned_topk(
     fetch: usize,
     fn_kind: WindowFnKind,
     batch_size: usize,
+    runtime: Arc<RuntimeEnv>,
     metrics_set: ExecutionPlanMetricsSet,
     ranked_schema: Option<SchemaRef>,
-    task_context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream> {
-    let runtime = task_context.runtime_env();
     match fn_kind {
         WindowFnKind::RowNumber => {
             let mut state = PartitionedTopK::try_new(
@@ -642,13 +657,7 @@ async fn do_partitioned_topk(
             state.emit()
         }
         WindowFnKind::DenseRank => {
-            let memory_account = track_memory(
-                task_context.as_ref(),
-                &metrics_set,
-                "PartitionedTopKExec",
-                partition_id,
-            );
-            let mut state = PartitionedTopKDenseRank::try_new_with_account(
+            let mut state = PartitionedTopKDenseRank::try_new(
                 partition_id,
                 &schema,
                 partition_exprs,
@@ -659,7 +668,6 @@ async fn do_partitioned_topk(
                 &runtime,
                 &metrics_set,
                 ranked_schema,
-                memory_account,
             )?;
             while let Some(batch) = input.next().await {
                 state.insert_batch(&batch?)?;
@@ -674,8 +682,6 @@ async fn do_partitioned_topk(
 mod tests {
     use super::*;
     use crate::placeholder_row::PlaceholderRowExec;
-    use crate::test::exec::BarrierExec;
-    use arrow::array::{Int32Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_physical_expr::expressions::col;
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
@@ -814,78 +820,6 @@ mod tests {
                     PhysicalSortExpr::new(rn, asc_nulls_last),
                 ])?
         );
-        Ok(())
-    }
-
-    /// The operator charges its retained state to the executing task's memory
-    /// account: the account is live and nonzero while the operator state is
-    /// held, and returns to zero with nonzero allocated/freed totals once the
-    /// stream is dropped.
-    #[tokio::test]
-    async fn test_partitioned_topk_exec_accounts_to_task() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("pk", DataType::Int32, false),
-            Field::new("val", DataType::Int32, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int32Array::from(vec![1, 1, 2])),
-                Arc::new(Int32Array::from(vec![2, 1, 1])),
-            ],
-        )?;
-        let barrier_exec = Arc::new(
-            BarrierExec::new(vec![vec![batch]], Arc::clone(&schema))
-                .without_start_barrier()
-                .with_batch_barrier()
-                .with_finish_barrier()
-                .with_log(false),
-        );
-        let input: Arc<dyn ExecutionPlan> = Arc::clone(&barrier_exec) as _;
-        let exec = PartitionedTopKExec::try_new(
-            input,
-            pk_then_val(&schema)?,
-            1,
-            2,
-            WindowFnKind::DenseRank,
-        )?;
-        let task_ctx = Arc::new(TaskContext::default());
-        let mut stream = exec.execute(0, Arc::clone(&task_ctx))?;
-
-        barrier_exec.wait_batch().await;
-        let waker = futures::task::noop_waker();
-        let mut cx = std::task::Context::from_waker(&waker);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                assert!(
-                    stream.poll_next_unpin(&mut cx).is_pending(),
-                    "operator completed before the input barrier was released"
-                );
-                if task_ctx.tracked_net_bytes() > 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("operator never charged its dense-rank state");
-
-        let account = task_ctx
-            .tracked_memory()
-            .into_iter()
-            .find_map(|(name, partition, account)| {
-                (name == "PartitionedTopKExec" && partition == 0).then_some(account)
-            })
-            .expect("PartitionedTopKExec account is registered");
-        assert!(account.net_bytes() > 0);
-        assert!(account.stats().allocated > 0);
-
-        drop(stream);
-        assert_eq!(task_ctx.tracked_net_bytes(), 0);
-        assert_eq!(account.net_bytes(), 0);
-        let stats = account.stats();
-        assert!(stats.allocated > 0);
-        assert!(stats.freed > 0);
         Ok(())
     }
 }

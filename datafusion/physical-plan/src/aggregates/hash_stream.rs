@@ -206,7 +206,6 @@ impl PartialHashAggregateStream {
 
         let schema = Arc::clone(&agg.schema);
         let input = agg.input.execute(partition, Arc::clone(context))?;
-        let memory_account = agg.track_memory(context, partition);
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
 
@@ -223,7 +222,6 @@ impl PartialHashAggregateStream {
             partition,
             Arc::clone(&schema),
             batch_size,
-            &memory_account,
         )?;
         let skip_aggregation_probe = if agg.group_by().is_single() {
             let options = &context.session_config().options().execution;
@@ -557,14 +555,12 @@ impl FinalHashAggregateStream {
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
-        let memory_account = agg.track_memory(context, partition);
 
         let hash_table = AggregateHashTable::<FinalMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             batch_size,
-            &memory_account,
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
@@ -578,7 +574,6 @@ impl FinalHashAggregateStream {
                 &GroupClusteringMode::None,
                 &input_schema,
                 spill_metrics,
-                memory_account,
             )?))
         } else {
             None

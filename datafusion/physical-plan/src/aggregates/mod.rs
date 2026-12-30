@@ -911,27 +911,6 @@ pub struct AggregateExec {
 }
 
 impl AggregateExec {
-    fn track_memory(
-        &self,
-        context: &TaskContext,
-        partition: usize,
-    ) -> datafusion_common::memory_tracking::MemoryAccount {
-        if self
-            .aggr_expr()
-            .iter()
-            .any(|expr| !expr.groups_accumulator_supported())
-        {
-            crate::metrics::track_memory(
-                context,
-                &self.metrics,
-                "AggregateExec",
-                partition,
-            )
-        } else {
-            Default::default()
-        }
-    }
-
     /// Clone with a validated legacy limit hint, falling back to ordinary
     /// aggregation when the request is unsupported.
     #[deprecated(
@@ -2406,8 +2385,23 @@ impl ExecutionPlan for AggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_typed(partition, &context)
-            .map(|stream| stream.into())
+        let build = || self.execute_typed(partition, &context).map(Into::into);
+        if !self.group_by().is_true_no_grouping()
+            && self
+                .aggr_expr()
+                .iter()
+                .any(|expr| !expr.groups_accumulator_supported())
+        {
+            crate::stream::track_stream(
+                &context,
+                &self.metrics,
+                Self::static_name(),
+                partition,
+                build,
+            )
+        } else {
+            build()
+        }
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

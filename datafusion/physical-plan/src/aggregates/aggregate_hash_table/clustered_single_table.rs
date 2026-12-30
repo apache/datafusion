@@ -9,7 +9,6 @@
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::memory_tracking::MemoryAccount;
 
 use crate::aggregates::aggregate_hash_table::SingleMarker;
 use crate::aggregates::{AggregateExec, AggregateMode, group_values::AccumulatorPhase};
@@ -32,7 +31,6 @@ impl ClusteredAggregateTable<SingleMarker> {
         partition: usize,
         output_schema: SchemaRef,
         state_schema: SchemaRef,
-        memory_account: &MemoryAccount,
     ) -> Result<Self> {
         debug_assert!(matches!(
             agg.mode,
@@ -50,7 +48,6 @@ impl ClusteredAggregateTable<SingleMarker> {
             &agg.mode,
             agg.filter_expr().to_vec(),
             metrics,
-            memory_account,
         )
     }
 

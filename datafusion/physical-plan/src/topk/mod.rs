@@ -2637,55 +2637,99 @@ impl PartitionedTopKRank {
 /// every partition and ob group it touches.
 #[derive(Debug)]
 struct GroupEntry {
-    row_indices: mem::Vec<u32>,
+    /// Indices into the batch identified by `batch_id`. Always non-empty
+    /// by construction.
+    row_indices: Vec<u32>,
+    /// Key into `PartitionedTopKDenseRank::store`.
     batch_id: u32,
 }
 
-type RankKey = mem::Box<[u8]>;
-type RankRuns = mem::HashMap<RankKey, mem::Vec<u32>>;
-
-fn add_row(runs: &mut RankRuns, key: &[u8], row: u32) {
-    use hashbrown::hash_map::EntryRef;
-    let indices = match runs.entry_ref(key) {
-        EntryRef::Occupied(entry) => entry.into_mut(),
-        EntryRef::Vacant(entry) => {
-            entry.insert_with_key(mem::boxed_slice(key), mem::vec())
-        }
-    };
-    indices.push(row);
-}
-
+/// Per-partition state for `DENSE_RANK()` semantics.
+///
+/// A `HashMap<Vec<u8>, Vec<GroupEntry>>` keyed by the row-encoded ORDER
+/// BY bytes, capped at `k` distinct keys. Each key's `Vec<GroupEntry>`
+/// holds every row seen at that ob value, one entry per contributing
+/// source `RecordBatch`.
 #[derive(Default)]
 struct DenseRankPartitionState {
-    groups: mem::HashMap<RankKey, mem::Vec<GroupEntry>>,
-    /// Mirrors the keys in `groups` so admission only needs a peek.
-    keys: BinaryHeap<RankKey>,
+    groups: mem::HashMap<Vec<u8>, Vec<GroupEntry>>,
+    /// The same keys as `groups`, in a max-heap: the admission boundary
+    /// (the largest tracked ob value) is an O(1) `peek()` check, and
+    /// admission / removal are O(log K).
+    ///
+    /// INVARIANT: `keys` and `groups.keys()` hold the same set. Every
+    /// insertion into / removal from `groups` must mirror into `keys`.
+    keys: BinaryHeap<Vec<u8>>,
+    /// Running total of the heap allocations owned by the *contents* of
+    /// `groups` and `keys`: the key bytes, the per-key `Vec<GroupEntry>`
+    /// buffers, and each entry's `row_indices`. Excludes the two
+    /// containers' own tables, which `capacity()` reports in O(1).
+    ///
+    /// INVARIANT: equals `recompute_contents_bytes` (test-only, so not
+    /// linkable from rustdoc). Every mutation of `groups` or `keys` must
+    /// adjust it; the
+    /// `test_partitioned_topk_dense_rank_contents_bytes_tracks_recompute`
+    /// test checks this against a full recompute after a randomized
+    /// workload.
+    contents_bytes: usize,
 }
 
 impl DenseRankPartitionState {
+    fn size(&self) -> usize {
+        let table_overhead = self.groups.capacity()
+            * (size_of::<Vec<u8>>() + size_of::<Vec<GroupEntry>>());
+        // The heap's backing Vec: one `Vec<u8>` slot per reserved element.
+        let keys_overhead = self.keys.capacity() * size_of::<Vec<u8>>();
+        table_overhead + self.contents_bytes + keys_overhead
+    }
+
+    /// Bytes owned by one entry's `row_indices` buffer.
+    fn entry_bytes(entry: &GroupEntry) -> usize {
+        entry.row_indices.capacity() * size_of::<u32>()
+    }
+
+    /// Track a previously unseen ob value, holding `run_indices` as its
+    /// first (and so far only) entry, and charge everything it allocates.
+    ///
+    /// `keys` and `groups` each own a copy of the key bytes; the clone's
+    /// capacity is read after the fact rather than assumed equal to the
+    /// original's, so the charge matches what was really allocated.
     fn insert_new_group(
         &mut self,
-        key: RankKey,
-        row_indices: mem::Vec<u32>,
+        ob_key: Vec<u8>,
+        run_indices: Vec<u32>,
         batch_id: u32,
     ) {
-        self.keys.push(key.clone());
-        let mut entries = mem::vec_with_capacity(1);
-        entries.push(GroupEntry {
-            row_indices,
-            batch_id,
-        });
-        self.groups.insert(key, entries);
-    }
-}
+        let key_copy = ob_key.clone();
+        self.contents_bytes += key_copy.capacity() + ob_key.capacity();
+        self.keys.push(key_copy);
 
-#[derive(Default)]
-struct DenseRankGroups {
-    states: mem::HashMap<RankKey, DenseRankPartitionState>,
-    partition_groups: RankRuns,
-    ob_runs: RankRuns,
-    /// BinaryHeap's own backing allocation uses the system allocator.
-    heap_slots: usize,
+        let entry = GroupEntry {
+            row_indices: run_indices,
+            batch_id,
+        };
+        self.contents_bytes += Self::entry_bytes(&entry);
+        let entries = vec![entry];
+        self.contents_bytes += entries.capacity() * size_of::<GroupEntry>();
+        self.groups.insert(ob_key, entries);
+    }
+
+    /// The value [`Self::contents_bytes`] must hold, computed the slow
+    /// way. Used to assert the incremental accounting in tests.
+    #[cfg(test)]
+    fn recompute_contents_bytes(&self) -> usize {
+        let groups: usize = self
+            .groups
+            .iter()
+            .map(|(key, entries)| {
+                key.capacity()
+                    + entries.capacity() * size_of::<GroupEntry>()
+                    + entries.iter().map(Self::entry_bytes).sum::<usize>()
+            })
+            .sum();
+        // `keys` duplicates every key's bytes.
+        groups + self.keys.iter().map(|k| k.capacity()).sum::<usize>()
+    }
 }
 
 /// Sibling to [`PartitionedTopK`] / [`PartitionedTopKRank`] implementing
@@ -2740,7 +2784,22 @@ pub(crate) struct PartitionedTopKDenseRank {
     /// Scratch row buffer for partition-key encoding. Reused across
     /// `insert_batch` calls (cleared + appended each batch).
     partition_scratch_rows: Rows,
-    groups: mem::Tracked<DenseRankGroups>,
+    /// One state per distinct partition key seen so far. Keyed by the
+    /// row-encoded PARTITION BY bytes (byte-comparable encoding, so the
+    /// `Vec<u8>` hashes, compares, and sorts identically to an
+    /// `OwnedRow`) which lets `insert_batch` look partitions up with
+    /// `entry_ref` — allocating a key only on first sight of a partition
+    /// rather than once per row.
+    states: mem::HashMap<Vec<u8>, DenseRankPartitionState>,
+    /// Scratch map reused across `insert_batch` calls to group a batch's
+    /// row indices by partition key. Drained (not reallocated) each batch
+    /// so its backing table is allocated once, not per batch.
+    partition_groups: mem::HashMap<Vec<u8>, Vec<u32>>,
+    /// Scratch map reused across partitions within a batch to bucket a
+    /// partition's rows by distinct ORDER BY value. Drained (not
+    /// reallocated) per partition so its backing table is allocated once,
+    /// not once per distinct partition key.
+    ob_runs: mem::HashMap<Vec<u8>, Vec<u32>>,
     /// Source batches referenced by the retained `GroupEntry`s, held once
     /// for the whole operator with a use count per batch. This is what
     /// keeps the reservation proportional to the batches actually pinned
@@ -2758,7 +2817,6 @@ pub(crate) struct PartitionedTopKDenseRank {
 }
 
 impl PartitionedTopKDenseRank {
-    #[cfg(test)]
     /// `ranked_schema` is as for [`PartitionedTopKCore::try_new`].
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn try_new(
@@ -2772,36 +2830,6 @@ impl PartitionedTopKDenseRank {
         runtime: &Arc<RuntimeEnv>,
         metrics: &ExecutionPlanMetricsSet,
         ranked_schema: Option<SchemaRef>,
-    ) -> Result<Self> {
-        Self::try_new_with_account(
-            partition_id,
-            schema,
-            partition_exprs,
-            partition_sort_fields,
-            order_expr,
-            k,
-            batch_size,
-            runtime,
-            metrics,
-            ranked_schema,
-            mem::MemoryAccount::default(),
-        )
-    }
-
-    /// `ranked_schema` is as for [`PartitionedTopKCore::try_new`].
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn try_new_with_account(
-        partition_id: usize,
-        schema: &SchemaRef,
-        partition_exprs: Vec<Arc<dyn PhysicalExpr>>,
-        partition_sort_fields: Vec<SortField>,
-        order_expr: LexOrdering,
-        k: usize,
-        batch_size: usize,
-        runtime: &Arc<RuntimeEnv>,
-        metrics: &ExecutionPlanMetricsSet,
-        ranked_schema: Option<SchemaRef>,
-        memory_account: mem::MemoryAccount,
     ) -> Result<Self> {
         assert!(k > 0, "PartitionedTopKDenseRank requires k > 0");
         let reservation =
@@ -2828,7 +2856,9 @@ impl PartitionedTopKDenseRank {
             partition_exprs,
             partition_converter,
             partition_scratch_rows,
-            groups: mem::Tracked::new(memory_account, DenseRankGroups::default),
+            states: mem::HashMap::default(),
+            partition_groups: mem::HashMap::default(),
+            ob_runs: mem::HashMap::default(),
             store: RecordBatchStore::new(),
             k,
             batch_size,
@@ -2866,7 +2896,25 @@ impl PartitionedTopKDenseRank {
         self.partition_converter
             .append(&mut self.partition_scratch_rows, &pk_arrays)?;
 
-        // 2. Evaluate ORDER BY columns and encode ONCE.
+        // 2. Group this batch's row indices by partition key.
+        //    `partition_groups` is a reused scratch map: taken out here
+        //    and drained below, so its backing table is allocated once
+        //    for the operator, not once per batch. `entry_ref` owns the
+        //    key only on Vacant, so it allocates one `Vec<u8>` per
+        //    distinct partition rather than one per row.
+        let mut groups = std::mem::take(&mut self.partition_groups);
+        groups.clear();
+        {
+            let pk_rows = &self.partition_scratch_rows;
+            for i in 0..num_rows {
+                groups
+                    .entry_ref(pk_rows.row(i).as_ref())
+                    .or_default()
+                    .push(i as u32);
+            }
+        }
+
+        // 3. Evaluate ORDER BY columns and encode ONCE.
         let ob_arrays: Vec<ArrayRef> = self
             .expr
             .iter()
@@ -2879,97 +2927,118 @@ impl PartitionedTopKDenseRank {
         let k = self.k;
         let mut replacements: usize = 0;
 
-        self.groups.with_mut(|data| {
-            // 3. Group this batch by partition, copying only distinct keys.
-            let groups = &mut data.partition_groups;
-            for i in 0..num_rows {
-                add_row(
-                    groups,
-                    self.partition_scratch_rows.row(i).as_ref(),
-                    i as u32,
-                );
-            }
-            // 4. Per-partition: bucket this batch's rows by distinct ob value
-            //    (within-call accumulation), then merge each bucket into the
-            //    partition state as a single `GroupEntry`.
-            for (pk, indices) in groups.drain() {
-                let state = data.states.entry(pk).or_default();
-                let previous_slots = state.keys.capacity();
+        // 4. Per-partition: bucket this batch's rows by distinct ob value
+        //    (within-call accumulation), then merge each bucket into the
+        //    partition state as a single `GroupEntry`.
+        for (pk, indices) in groups.drain() {
+            let state = self
+                .states
+                .entry(pk)
+                .or_insert_with(DenseRankPartitionState::default);
 
-                let runs = &mut data.ob_runs;
-                // Once the partition holds its full K distinct ob values, the
-                // largest of them is the bar a new value must beat, and that bar
-                // only ever gets stricter: with K values held there is no free
-                // slot left for a new (possibly larger) one, and the only way in
-                // from here is to evict that largest and put something strictly
-                // smaller in its place. So a row worse than today's bar is worse
-                // than every later bar too — it is not held now and can never be
-                // admitted — and can be dropped before it costs a bucket. Rows
-                // *equal* to the bar must still go through: that value is one of
-                // the K being held, so its rows belong to a live group.
-                let boundary: Option<&[u8]> = if state.groups.len() == k {
-                    state.keys.peek().map(AsRef::as_ref)
-                } else {
-                    None
-                };
-                for &orig_idx in &indices {
-                    let ob_row = self.scratch_rows.row(orig_idx as usize);
-                    if boundary.is_some_and(|b| ob_row.as_ref() > b) {
-                        continue;
-                    }
-                    add_row(runs, ob_row.as_ref(), orig_idx);
+            // Bucket by ob key. `ob_runs` is a reused scratch map (taken
+            // out and drained below) so its backing table is allocated
+            // once, not once per distinct partition key. `entry_ref` owns
+            // the key only on Vacant, so repeated rows of the same ob
+            // value don't re-allocate.
+            let mut runs = std::mem::take(&mut self.ob_runs);
+            runs.clear();
+            // Once the partition holds its full K distinct ob values, the
+            // largest of them is the bar a new value must beat, and that bar
+            // only ever gets stricter: with K values held there is no free
+            // slot left for a new (possibly larger) one, and the only way in
+            // from here is to evict that largest and put something strictly
+            // smaller in its place. So a row worse than today's bar is worse
+            // than every later bar too — it is not held now and can never be
+            // admitted — and can be dropped before it costs a bucket. Rows
+            // *equal* to the bar must still go through: that value is one of
+            // the K being held, so its rows belong to a live group.
+            let boundary: Option<&[u8]> = if state.groups.len() == k {
+                state.keys.peek().map(Vec::as_slice)
+            } else {
+                None
+            };
+            for &orig_idx in &indices {
+                let ob_row = self.scratch_rows.row(orig_idx as usize);
+                if boundary.is_some_and(|b| ob_row.as_ref() > b) {
+                    continue;
+                }
+                runs.entry_ref(ob_row.as_ref()).or_default().push(orig_idx);
+            }
+
+            for (ob_key, run_indices) in runs.drain() {
+                // Case A: ob already tracked — push this batch's run as a
+                // new `GroupEntry` (one entry per contributing batch).
+                if let Some(entries) = state.groups.get_mut(&ob_key) {
+                    batch_entry.uses += 1;
+                    let before = entries.capacity() * size_of::<GroupEntry>();
+                    let entry = GroupEntry {
+                        row_indices: run_indices,
+                        batch_id,
+                    };
+                    state.contents_bytes += DenseRankPartitionState::entry_bytes(&entry);
+                    entries.push(entry);
+                    // The push may have grown the buffer.
+                    state.contents_bytes +=
+                        entries.capacity() * size_of::<GroupEntry>() - before;
+                    continue;
                 }
 
-                for (ob_key, run_indices) in runs.drain() {
-                    // Case A: ob already tracked — push this batch's run as a
-                    // new `GroupEntry` (one entry per contributing batch).
-                    if let Some(entries) = state.groups.get_mut(&ob_key) {
-                        batch_entry.uses += 1;
-                        entries.push(GroupEntry {
-                            row_indices: run_indices,
-                            batch_id,
-                        });
-                        continue;
-                    }
+                // Case B: new ob, room available.
+                if state.groups.len() < k {
+                    batch_entry.uses += 1;
+                    state.insert_new_group(ob_key, run_indices, batch_id);
+                    continue;
+                }
 
-                    // Case B: new ob, room available.
-                    if state.groups.len() < k {
-                        batch_entry.uses += 1;
-                        state.insert_new_group(ob_key, run_indices, batch_id);
-                        continue;
-                    }
-
-                    // Case C: new ob, at K distinct keys. The largest tracked
-                    // ob value is the admission boundary.
-                    let max_key =
-                        state.keys.peek().expect("state.groups has k >= 1 keys");
-                    if ob_key < *max_key {
-                        let evicted_key = state.keys.pop().expect("max key present");
-                        let evicted = state
-                            .groups
-                            .remove(&evicted_key)
-                            .expect("keys mirrors groups");
-                        for e in &evicted {
-                            replacements += e.row_indices.len();
-                            if e.batch_id == batch_id {
-                                // Admitted earlier in this same call, so the
-                                // store has not seen `batch_entry` yet — drop
-                                // the pending use rather than calling `unuse`,
-                                // which panics on an unregistered id.
-                                batch_entry.uses -= 1;
-                            } else {
-                                self.store.unuse(e.batch_id);
-                            }
+                // Case C: new ob, at K distinct keys. The largest tracked
+                // ob value is the admission boundary.
+                let max_key = state.keys.peek().expect("state.groups has k >= 1 keys");
+                if ob_key.as_slice() < max_key.as_slice() {
+                    // Evict the entire max-key group, from both the map
+                    // and its ordered mirror. `keys` and `groups` own
+                    // separate copies of the key bytes, so both are
+                    // uncharged — with their own capacities, which is why
+                    // `remove_entry` is used to recover the map's copy
+                    // rather than assuming it matches the popped one.
+                    let evicted_key = state.keys.pop().expect("max key present");
+                    let (map_key, evicted) = state
+                        .groups
+                        .remove_entry(&evicted_key)
+                        .expect("keys mirrors groups");
+                    state.contents_bytes -= evicted_key.capacity()
+                        + map_key.capacity()
+                        + evicted.capacity() * size_of::<GroupEntry>()
+                        + evicted
+                            .iter()
+                            .map(DenseRankPartitionState::entry_bytes)
+                            .sum::<usize>();
+                    for e in &evicted {
+                        replacements += e.row_indices.len();
+                        if e.batch_id == batch_id {
+                            // Admitted earlier in this same call, so the
+                            // store has not seen `batch_entry` yet — drop
+                            // the pending use rather than calling `unuse`,
+                            // which panics on an unregistered id.
+                            batch_entry.uses -= 1;
+                        } else {
+                            self.store.unuse(e.batch_id);
                         }
-                        batch_entry.uses += 1;
-                        state.insert_new_group(ob_key, run_indices, batch_id);
                     }
-                    // else: ob >= max — drop the whole run.
+                    batch_entry.uses += 1;
+                    state.insert_new_group(ob_key, run_indices, batch_id);
                 }
-
-                data.heap_slots += state.keys.capacity() - previous_slots;
+                // else: ob >= max — drop the whole run.
             }
-        });
+
+            // Return the drained scratch map (capacity retained) for the
+            // next partition to reuse.
+            self.ob_runs = runs;
+        }
+
+        // Return the drained scratch map (capacity retained) for the next
+        // batch to reuse.
+        self.partition_groups = groups;
 
         // Charges `batch` once if any group retained rows from it.
         self.store.insert(batch_entry);
@@ -2998,122 +3067,142 @@ impl PartitionedTopKDenseRank {
             partition_exprs: _,
             partition_converter: _,
             partition_scratch_rows: _,
-            mut groups,
+            mut states,
+            partition_groups: _,
+            ob_runs: _,
             store,
             k: _,
             batch_size,
         } = self;
         let _timer = metrics.baseline.elapsed_compute().timer();
 
-        groups.with_mut(|data| -> Result<SendableRecordBatchStream> {
-            let states = &mut data.states;
-            let mut sorted_pks: Vec<RankKey> = states.keys().cloned().collect();
-            sorted_pks.sort();
+        let mut sorted_pks: Vec<Vec<u8>> = states.keys().cloned().collect();
+        sorted_pks.sort();
 
-            let mut out: Vec<Result<RecordBatch>> = Vec::new();
+        let mut out: Vec<Result<RecordBatch>> = Vec::new();
 
-            // Gather every retained row with a single `interleave_record_batch`
-            // per output batch rather than one `take_record_batch` per
-            // `GroupEntry`. A group entry holds only the rows one source batch
-            // contributed at one ob value, so entries are numerous and tiny —
-            // with P partitions, K distinct ob values and B contributing
-            // batches there are up to P × K × B of them, and gathering each
-            // one separately builds and tears down that many `RecordBatch`es.
-            // `interleave` takes `(batch_pos, row)` pairs across *different*
-            // source batches in one call, which is exactly the shape here.
-            //
-            // The pairs are pushed in emit order — partitions in sorted key
-            // order, ob values ascending within a partition, entries in
-            // insertion order within an ob value — so the interleaved output
-            // is already ordered and needs no post-sort.
-            //
-            // `batch_refs` holds only the batches the current chunk references
-            // and is rebuilt per chunk: for Dictionary columns `interleave`
-            // does work for every input array it is handed, referenced or not,
-            // so passing the whole store to each chunk made emit
-            // O(chunks × store batches). A batch's slot is resolved once per
-            // entry, not per row.
-            let mut batch_refs: Vec<&RecordBatch> = Vec::new();
-            let mut batch_id_pos: HashMap<u32, usize> = HashMap::new();
-            let mut indices: Vec<(usize, usize)> = Vec::with_capacity(batch_size);
-            let mut sorted_obs: Vec<(RankKey, mem::Vec<GroupEntry>)> = Vec::new();
-            // Parallel to `indices`: each row's `DENSE_RANK()`, when emitted.
-            let mut ranks: Option<Vec<u64>> =
-                emit_ranks.then(|| Vec::with_capacity(batch_size));
+        // Gather every retained row with a single `interleave_record_batch`
+        // per output batch rather than one `take_record_batch` per
+        // `GroupEntry`. A group entry holds only the rows one source batch
+        // contributed at one ob value, so entries are numerous and tiny —
+        // with P partitions, K distinct ob values and B contributing
+        // batches there are up to P × K × B of them, and gathering each
+        // one separately builds and tears down that many `RecordBatch`es.
+        // `interleave` takes `(batch_pos, row)` pairs across *different*
+        // source batches in one call, which is exactly the shape here.
+        //
+        // The pairs are pushed in emit order — partitions in sorted key
+        // order, ob values ascending within a partition, entries in
+        // insertion order within an ob value — so the interleaved output
+        // is already ordered and needs no post-sort.
+        //
+        // `batch_refs` holds only the batches the current chunk references
+        // and is rebuilt per chunk: for Dictionary columns `interleave`
+        // does work for every input array it is handed, referenced or not,
+        // so passing the whole store to each chunk made emit
+        // O(chunks × store batches). A batch's slot is resolved once per
+        // entry, not per row.
+        let mut batch_refs: Vec<&RecordBatch> = Vec::new();
+        let mut batch_id_pos: HashMap<u32, usize> = HashMap::new();
+        let mut indices: Vec<(usize, usize)> = Vec::with_capacity(batch_size);
+        let mut sorted_obs: Vec<(Vec<u8>, Vec<GroupEntry>)> = Vec::new();
+        // Parallel to `indices`: each row's `DENSE_RANK()`, when emitted.
+        let mut ranks: Option<Vec<u64>> =
+            emit_ranks.then(|| Vec::with_capacity(batch_size));
 
-            // Chunk at `batch_size` so the operator emits the same batch sizes
-            // as before and no single `interleave` output exceeds `batch_size`.
-            for pk in sorted_pks {
-                let DenseRankPartitionState { groups, keys: _ } =
-                    states.remove(&pk).expect("key from states.keys()");
-                // Sort the <= K distinct ob keys so rows emit ascending
-                // (byte-comparable encoding == sort order).
-                sorted_obs.extend(groups);
-                sorted_obs.sort_by(|a, b| a.0.cmp(&b.0));
-                // `DENSE_RANK` is the 1-based index of a row's distinct ob value
-                // within its partition, and the state holds exactly the K
-                // distinct-smallest values — so the loop counter *is* the rank,
-                // shared by every row of the group.
-                for (dense_rank, (_ob, entries)) in (1u64..).zip(sorted_obs.drain(..)) {
-                    for entry in entries {
-                        let batch = &store
-                            .get(entry.batch_id)
-                            .expect("retained batch_id present in store")
-                            .batch;
-                        // Resolved lazily so a chunk boundary inside the entry
-                        // re-registers its batch in the next chunk's slice.
-                        let mut array_pos = None;
-                        for row in entry.row_indices {
-                            let pos = *array_pos.get_or_insert_with(|| {
-                                *batch_id_pos.entry(entry.batch_id).or_insert_with(|| {
-                                    batch_refs.push(batch);
-                                    batch_refs.len() - 1
-                                })
-                            });
-                            indices.push((pos, row as usize));
-                            if let Some(ranks) = &mut ranks {
-                                ranks.push(dense_rank);
-                            }
-                            if indices.len() == batch_size {
-                                let b = interleave_record_batch(&batch_refs, &indices)?;
-                                let ranks = ranks.as_mut().map(|r| r.drain(..));
-                                out.push(Ok(finish_chunk(
-                                    b,
-                                    ranks,
-                                    &output_schema,
-                                    &metrics,
-                                )?));
-                                indices.clear();
-                                batch_refs.clear();
-                                batch_id_pos.clear();
-                                array_pos = None;
-                            }
+        // Chunk at `batch_size` so the operator emits the same batch sizes
+        // as before and no single `interleave` output exceeds `batch_size`.
+        for pk in sorted_pks {
+            let DenseRankPartitionState {
+                groups,
+                keys: _,
+                contents_bytes: _,
+            } = states.remove(&pk).expect("key from states.keys()");
+            // Sort the <= K distinct ob keys so rows emit ascending
+            // (byte-comparable encoding == sort order).
+            sorted_obs.extend(groups);
+            sorted_obs.sort_by(|a, b| a.0.cmp(&b.0));
+            // `DENSE_RANK` is the 1-based index of a row's distinct ob value
+            // within its partition, and the state holds exactly the K
+            // distinct-smallest values — so the loop counter *is* the rank,
+            // shared by every row of the group.
+            for (dense_rank, (_ob, entries)) in (1u64..).zip(sorted_obs.drain(..)) {
+                for entry in entries {
+                    let batch = &store
+                        .get(entry.batch_id)
+                        .expect("retained batch_id present in store")
+                        .batch;
+                    // Resolved lazily so a chunk boundary inside the entry
+                    // re-registers its batch in the next chunk's slice.
+                    let mut array_pos = None;
+                    for row in entry.row_indices {
+                        let pos = *array_pos.get_or_insert_with(|| {
+                            *batch_id_pos.entry(entry.batch_id).or_insert_with(|| {
+                                batch_refs.push(batch);
+                                batch_refs.len() - 1
+                            })
+                        });
+                        indices.push((pos, row as usize));
+                        if let Some(ranks) = &mut ranks {
+                            ranks.push(dense_rank);
+                        }
+                        if indices.len() == batch_size {
+                            let b = interleave_record_batch(&batch_refs, &indices)?;
+                            let ranks = ranks.as_mut().map(|r| r.drain(..));
+                            out.push(Ok(finish_chunk(
+                                b,
+                                ranks,
+                                &output_schema,
+                                &metrics,
+                            )?));
+                            indices.clear();
+                            batch_refs.clear();
+                            batch_id_pos.clear();
+                            array_pos = None;
                         }
                     }
                 }
             }
-            if !indices.is_empty() {
-                let b = interleave_record_batch(&batch_refs, &indices)?;
-                let ranks = ranks.as_mut().map(|r| r.drain(..));
-                out.push(Ok(finish_chunk(b, ranks, &output_schema, &metrics)?));
-            }
+        }
+        if !indices.is_empty() {
+            let b = interleave_record_batch(&batch_refs, &indices)?;
+            let ranks = ranks.as_mut().map(|r| r.drain(..));
+            out.push(Ok(finish_chunk(b, ranks, &output_schema, &metrics)?));
+        }
 
-            Ok(Box::pin(RecordBatchStreamAdapter::new(
-                output_schema,
-                futures::stream::iter(out),
-            )))
-        })
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output_schema,
+            futures::stream::iter(out),
+        )))
     }
 
+    /// Total memory currently held, including all per-partition states.
     fn size(&self) -> usize {
+        // Per partition: the state itself plus the encoded partition key
+        // owned by the map. The key bytes are a heap allocation the table
+        // slot doesn't cover, and with wide or numerous partition keys
+        // they dominate the fixed-size slots.
+        let states_contents: usize = self
+            .states
+            .iter()
+            .map(|(pk, state)| pk.capacity() + state.size())
+            .sum();
+        // `partition_groups` and `ob_runs` are drained, not dropped, so
+        // their backing tables outlive every `insert_batch` call. Both are
+        // empty by the time `size()` runs (drained above), so only the
+        // retained capacity is charged.
+        let scratch_tables = self.partition_groups.capacity()
+            * (size_of::<Vec<u8>>() + size_of::<Vec<u32>>())
+            + self.ob_runs.capacity() * (size_of::<Vec<u8>>() + size_of::<Vec<u32>>());
         size_of::<Self>()
             + self.row_converter.size()
             + self.partition_converter.size()
             + self.scratch_rows.size()
             + self.partition_scratch_rows.size()
-            + usize::try_from(self.groups.net_bytes())
-                .expect("dense-rank tracked allocations must be non-negative")
-            + self.groups.get().heap_slots * size_of::<RankKey>()
+            + states_contents
+            + self.states.capacity()
+                * (size_of::<Vec<u8>>() + size_of::<DenseRankPartitionState>())
+            + scratch_tables
             + self.store.size()
     }
 }
@@ -5728,27 +5817,17 @@ mod tests {
         Ok(())
     }
 
-    fn rank_group_bytes(data: &DenseRankGroups) -> usize {
-        assert!(data.partition_groups.is_empty() && data.ob_runs.is_empty());
-        let mut bytes = data.partition_groups.allocation_size()
-            + data.ob_runs.allocation_size()
-            + data.states.allocation_size();
-        for (pk, state) in &data.states {
-            bytes += pk.len() + state.groups.allocation_size();
-            bytes += state.keys.iter().map(|key| key.len()).sum::<usize>();
-            for (key, entries) in &state.groups {
-                bytes += key.len() + entries.capacity() * size_of::<GroupEntry>();
-                for entry in entries {
-                    bytes += entry.row_indices.capacity() * size_of::<u32>();
-                }
-            }
-        }
-        bytes
-    }
-
+    /// `DenseRankPartitionState::contents_bytes` is maintained
+    /// incrementally at four mutation sites (append to an existing ob
+    /// group, insert a new one with room, evict-then-insert, and the
+    /// key/entry buffer growth each can trigger). Drift there would
+    /// silently give the reservation a wrong total, so check it against a
+    /// recompute over the same randomized workload the correctness
+    /// differential test uses — its shapes are tuned to exercise
+    /// eviction, which is the case with the most bookkeeping.
     #[tokio::test]
-    async fn test_partitioned_topk_dense_rank_allocations_match_recompute() -> Result<()>
-    {
+    async fn test_partitioned_topk_dense_rank_contents_bytes_tracks_recompute()
+    -> Result<()> {
         let mut saw_eviction = false;
         for seed in 0..64u64 {
             let shape = DiffShape::new(seed, 8);
@@ -5758,20 +5837,13 @@ mod tests {
                 // Check after every batch, not just at the end: a
                 // compensating pair of errors within one batch would
                 // survive an end-only assertion.
-                let data = state.groups.get();
-                assert_eq!(
-                    usize::try_from(state.groups.net_bytes())
-                        .expect("dense-rank tracked allocations must be non-negative"),
-                    rank_group_bytes(data),
-                    "seed {seed}: {shape}"
-                );
-                assert_eq!(
-                    data.heap_slots,
-                    data.states
-                        .values()
-                        .map(|s| s.keys.capacity())
-                        .sum::<usize>()
-                );
+                for (pk, partition) in &state.states {
+                    assert_eq!(
+                        partition.contents_bytes,
+                        partition.recompute_contents_bytes(),
+                        "seed {seed}, partition {pk:?}: {shape}"
+                    );
+                }
             }
             saw_eviction |= state.metrics.row_replacements.value() > 0;
         }
@@ -7855,8 +7927,6 @@ mod tests {
     /// Total `GroupEntry` count across all partitions.
     fn dense_rank_entry_count(state: &PartitionedTopKDenseRank) -> usize {
         state
-            .groups
-            .get()
             .states
             .values()
             .flat_map(|s| s.groups.values())
@@ -7968,14 +8038,8 @@ mod tests {
         let vals = pks.clone();
         state.insert_batch(&pk_val_batch(&schema, pks, vals)?)?;
 
-        assert_eq!(state.groups.get().states.len(), PARTITIONS);
-        let heap_slots: usize = state
-            .groups
-            .get()
-            .states
-            .values()
-            .map(|s| s.keys.capacity())
-            .sum();
+        assert_eq!(state.states.len(), PARTITIONS);
+        let heap_slots: usize = state.states.values().map(|s| s.keys.capacity()).sum();
         // Eager `with_capacity(K)` would reserve PARTITIONS * K = 32768.
         assert!(
             heap_slots <= PARTITIONS * 8,
@@ -8037,12 +8101,12 @@ mod tests {
                 Arc::new(Int32Array::from(vals)),
             ],
         )?)?;
-        assert_eq!(state.groups.get().states.len(), PARTITIONS);
+        assert_eq!(state.states.len(), PARTITIONS);
 
-        let data = state.groups.get();
-        let key_bytes: usize = data.states.keys().map(|pk| pk.len()).sum();
-        let scratch_bytes =
-            data.partition_groups.allocation_size() + data.ob_runs.allocation_size();
+        let key_bytes: usize = state.states.keys().map(|pk| pk.capacity()).sum();
+        let scratch_bytes = state.partition_groups.capacity()
+            * (size_of::<Vec<u8>>() + size_of::<Vec<u32>>())
+            + state.ob_runs.capacity() * (size_of::<Vec<u8>>() + size_of::<Vec<u32>>());
         assert!(key_bytes >= PARTITIONS * KEY_WIDTH, "key bytes {key_bytes}");
         assert!(scratch_bytes > 0, "scratch tables never allocated");
 
@@ -8055,12 +8119,11 @@ mod tests {
             + state.partition_converter.size()
             + state.scratch_rows.size()
             + state.partition_scratch_rows.size()
-            + rank_group_bytes(data)
-            + data
-                .states
-                .values()
-                .map(|s| s.keys.capacity() * size_of::<RankKey>())
-                .sum::<usize>()
+            + key_bytes
+            + state.states.values().map(|s| s.size()).sum::<usize>()
+            + state.states.capacity()
+                * (size_of::<Vec<u8>>() + size_of::<DenseRankPartitionState>())
+            + scratch_bytes
             + state.store.size();
         assert_eq!(state.size(), expected);
         Ok(())
