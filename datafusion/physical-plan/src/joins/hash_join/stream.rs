@@ -31,7 +31,7 @@ use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
 use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
-    PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
+    PartitionBounds, PartitionBuildData, PartitionData, SharedBuildAccumulator,
 };
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::AtRow;
@@ -665,31 +665,27 @@ impl HashJoinStream {
             return Self::state_after_build_ready(self.join_type, left_data.as_ref());
         }
 
-        let pushdown = left_data.membership().clone();
-        let bounds = left_data
-            .bounds()
-            .cloned()
-            .unwrap_or_else(|| PartitionBounds::new(vec![]));
-        // Use the logical null count: a dictionary key whose entry points at a
-        // NULL dictionary value is a NULL key even though the key bitmap has no
-        // physical nulls (`null_count() == 0` but `logical_null_count() > 0`).
-        let keys_have_null = left_data
-            .values()
-            .iter()
-            .any(|array| array.logical_null_count() > 0);
+        let data = PartitionData {
+            pushdown: left_data.membership().clone(),
+            bounds: left_data
+                .bounds()
+                .cloned()
+                .unwrap_or_else(|| PartitionBounds::new(vec![])),
+            // Use the logical null count: a dictionary key whose entry points at a
+            // NULL dictionary value is a NULL key even though the key bitmap has no
+            // physical nulls (`null_count() == 0` but `logical_null_count() > 0`).
+            keys_have_null: left_data
+                .values()
+                .iter()
+                .any(|array| array.logical_null_count() > 0),
+        };
 
         let build_data = match self.mode {
             PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                 partition_id: self.partition,
-                pushdown,
-                bounds,
-                keys_have_null,
+                data,
             },
-            PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
-                pushdown,
-                bounds,
-                keys_have_null,
-            },
+            PartitionMode::CollectLeft => PartitionBuildData::CollectLeft(data),
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
             ),
@@ -1280,9 +1276,11 @@ mod tests {
     fn empty_build_data(partition_id: usize) -> PartitionBuildData {
         PartitionBuildData::Partitioned {
             partition_id,
-            pushdown: PushdownStrategy::Empty,
-            bounds: PartitionBounds::new(vec![]),
-            keys_have_null: false,
+            data: PartitionData {
+                pushdown: PushdownStrategy::Empty,
+                bounds: PartitionBounds::new(vec![]),
+                keys_have_null: false,
+            },
         }
     }
 
