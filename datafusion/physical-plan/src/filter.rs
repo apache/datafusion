@@ -2997,11 +2997,9 @@ mod tests {
             Arc::new(FilterExec::try_new(predicate, input)?);
         let statistics =
             StatisticsContext::new().compute(filter.as_ref(), &StatisticsArgs::new())?;
-        // 0.5 (from a) * 0.333333... (from b) * 0.798387... (from c) ≈ 0.1330...
-        // num_rows after ceil => 133.0... => 134
-        // total_byte_size after ceil => 532.0... => 533
-        assert_eq!(statistics.num_rows, Precision::Inexact(134));
-        assert_eq!(statistics.total_byte_size, Precision::Inexact(533));
+        // 0.5 (from a) * 0.333333... (from b) * 0.75 (from c) = 0.125
+        assert_eq!(statistics.num_rows, Precision::Inexact(125));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(500));
         let exp_col_stats = vec![
             ColumnStatistics {
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(4))),

@@ -1939,13 +1939,39 @@ fn div_helper_zero_exclusive(
 /// cardinality ratio of the given input/output intervals. If this can not be
 /// calculated for some reason, it returns `1.0` meaning fully selective (no
 /// filtering).
+///
+/// For floating-point intervals of non-zero width, the ratio of the widths is
+/// used instead: values spread evenly over a range fill it in proportion to its
+/// width, while the number of representable values in a range of a given width
+/// shrinks as the range moves away from zero.
 pub fn cardinality_ratio(initial_interval: &Interval, final_interval: &Interval) -> f64 {
+    if let (Some(initial_width), Some(final_width)) =
+        (float_width(initial_interval), float_width(final_interval))
+        && initial_width > 0.0
+        && final_width > 0.0
+    {
+        return final_width / initial_width;
+    }
     match (final_interval.cardinality(), initial_interval.cardinality()) {
         (Some(final_interval), Some(initial_interval)) => {
             (final_interval as f64) / (initial_interval as f64)
         }
         _ => 1.0,
     }
+}
+
+/// The width of an interval with finite floating-point bounds.
+fn float_width(interval: &Interval) -> Option<f64> {
+    let width = match (interval.lower(), interval.upper()) {
+        (ScalarValue::Float32(Some(lower)), ScalarValue::Float32(Some(upper))) => {
+            f64::from(*upper) - f64::from(*lower)
+        }
+        (ScalarValue::Float64(Some(lower)), ScalarValue::Float64(Some(upper))) => {
+            upper - lower
+        }
+        _ => return None,
+    };
+    width.is_finite().then_some(width)
 }
 
 /// Estimates the selectivity of a comparison between two independent, uniformly
