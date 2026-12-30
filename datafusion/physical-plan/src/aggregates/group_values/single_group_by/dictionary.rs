@@ -28,12 +28,10 @@ use crate::aggregates::order::GroupClustering;
 
 const UNRESOLVED: usize = usize::MAX;
 const PENDING: usize = usize::MAX - 1;
+const PENDING_NULL: usize = usize::MAX - 2;
 // Sparse entries store both the dictionary index and group id plus hash-table
 // metadata, so prefer the faster dense cache until it would be over 4x larger.
 const SPARSE_CACHE_RATIO: usize = 4;
-// Arrow arrays are bounded by `isize::MAX`, leaving the high bit available to
-// tag unresolved row entries without allocating another row-sized buffer.
-const PENDING_VALUE_BIT: usize = 1 << (usize::BITS - 1);
 
 fn restore_data_type(data: ArrayData, data_type: &DataType) -> Result<ArrayData> {
     if matches!(data_type, DataType::Dictionary(_, _)) {
@@ -81,7 +79,7 @@ fn restore_data_type(data: ArrayData, data_type: &DataType) -> Result<ArrayData>
 }
 
 enum ValueToGroup {
-    Dense(Vec<usize>),
+    Dense { groups: Vec<usize>, offset: usize },
     Sparse(HashMap<usize, usize>),
 }
 
@@ -91,7 +89,10 @@ impl ValueToGroup {
         // entry. Use a sparse cache only when initializing the dense cache would
         // touch substantially more entries than this batch can reference.
         if num_values <= num_keys.saturating_mul(SPARSE_CACHE_RATIO) {
-            Self::Dense(vec![UNRESOLVED; num_values])
+            Self::Dense {
+                groups: vec![UNRESOLVED; num_values],
+                offset: 0,
+            }
         } else {
             Self::Sparse(HashMap::new())
         }
@@ -105,16 +106,21 @@ impl ValueToGroup {
             return;
         }
 
-        let mut dense = vec![UNRESOLVED; num_values];
+        let mut groups = vec![UNRESOLVED; num_values];
         for (&value_index, &group_index) in values.iter() {
-            dense[value_index] = group_index;
+            groups[value_index] = group_index;
         }
-        *self = Self::Dense(dense);
+        *self = Self::Dense { groups, offset: 0 };
     }
     #[inline]
     fn get(&self, value_index: usize) -> usize {
         match self {
-            Self::Dense(values) => values[value_index],
+            Self::Dense { groups, offset } => match groups[value_index] {
+                UNRESOLVED => UNRESOLVED,
+                PENDING => PENDING,
+                group if group < *offset => UNRESOLVED,
+                group => group - *offset,
+            },
             Self::Sparse(values) => {
                 values.get(&value_index).copied().unwrap_or(UNRESOLVED)
             }
@@ -124,7 +130,24 @@ impl ValueToGroup {
     #[inline]
     fn insert(&mut self, value_index: usize, group_index: usize) {
         match self {
-            Self::Dense(values) => values[value_index] = group_index,
+            Self::Dense { groups, offset } => {
+                if group_index >= PENDING {
+                    groups[value_index] = group_index;
+                    return;
+                }
+                if offset
+                    .checked_add(group_index)
+                    .is_none_or(|group| group >= PENDING_NULL)
+                {
+                    for group in groups.iter_mut() {
+                        if *group < PENDING_NULL {
+                            *group = group.checked_sub(*offset).unwrap_or(UNRESOLVED);
+                        }
+                    }
+                    *offset = 0;
+                }
+                groups[value_index] = *offset + group_index;
+            }
             Self::Sparse(values) => {
                 values.insert(value_index, group_index);
             }
@@ -133,7 +156,7 @@ impl ValueToGroup {
 
     fn reset(&mut self, value_index: usize) {
         match self {
-            Self::Dense(values) => values[value_index] = UNRESOLVED,
+            Self::Dense { groups, .. } => groups[value_index] = UNRESOLVED,
             Self::Sparse(values) => {
                 values.remove(&value_index);
             }
@@ -142,24 +165,26 @@ impl ValueToGroup {
 
     fn allocation_size(&self) -> usize {
         match self {
-            Self::Dense(values) => values.capacity() * size_of::<usize>(),
+            Self::Dense { groups, .. } => groups.capacity() * size_of::<usize>(),
             Self::Sparse(values) => values.allocation_size(),
         }
     }
 
     fn remove_groups(&mut self, n: usize) {
         match self {
-            Self::Dense(values) => {
-                for group in values {
-                    if *group == UNRESOLVED || *group == PENDING {
-                        continue;
+            Self::Dense { groups, offset } => {
+                if offset
+                    .checked_add(n)
+                    .is_none_or(|group| group >= PENDING_NULL)
+                {
+                    for group in groups.iter_mut() {
+                        if *group < PENDING_NULL {
+                            *group = group.checked_sub(*offset).unwrap_or(UNRESOLVED);
+                        }
                     }
-                    if *group < n {
-                        *group = UNRESOLVED;
-                    } else {
-                        *group -= n;
-                    }
+                    *offset = 0;
                 }
+                *offset += n;
             }
             Self::Sparse(values) => {
                 values.retain(|_, group| {
@@ -177,7 +202,10 @@ impl ValueToGroup {
 
 impl Default for ValueToGroup {
     fn default() -> Self {
-        Self::Dense(vec![])
+        Self::Dense {
+            groups: vec![],
+            offset: 0,
+        }
     }
 }
 
@@ -289,9 +317,9 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
             UNRESOLVED => {
                 self.value_to_group.insert(value_index, PENDING);
                 pending.push(PendingValue::Value(value_index));
-                PENDING_VALUE_BIT | value_index
+                PENDING
             }
-            PENDING => PENDING_VALUE_BIT | value_index,
+            PENDING => PENDING,
             group_index => group_index,
         }
     }
@@ -328,7 +356,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         self.sync_cache(values, keys.len() - keys.null_count());
 
         groups.clear();
-        groups.resize(dictionary.len(), PENDING);
+        groups.resize(dictionary.len(), PENDING_NULL);
         let mut pending = vec![];
         let mut null_key_pending = false;
         let raw_keys = keys.values();
@@ -461,12 +489,11 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             }
             self.value_to_group.maybe_promote(values.len());
 
-            for group in groups.iter_mut() {
-                if *group == PENDING {
+            for (row, group) in groups.iter_mut().enumerate() {
+                if *group == PENDING_NULL {
                     *group = self.null_group.expect("null key was resolved");
-                } else if *group & PENDING_VALUE_BIT != 0 {
-                    let value_index = *group & !PENDING_VALUE_BIT;
-                    *group = self.value_to_group.get(value_index);
+                } else if *group == PENDING {
+                    *group = self.value_to_group.get(raw_keys[row].as_usize());
                 }
             }
         }
@@ -474,7 +501,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         debug_assert!(
             groups
                 .iter()
-                .all(|&group| group != PENDING && group & PENDING_VALUE_BIT == 0)
+                .all(|&group| group != PENDING && group != PENDING_NULL)
         );
         self.check_key_overflow()
     }
@@ -577,10 +604,9 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
                 }
             }
 
-            for group in groups.iter_mut() {
-                if *group != MISSING_GROUP && *group & PENDING_VALUE_BIT != 0 {
-                    let value_index = *group & !PENDING_VALUE_BIT;
-                    *group = self.value_to_group.get(value_index);
+            for (row, group) in groups.iter_mut().enumerate() {
+                if *group == PENDING {
+                    *group = self.value_to_group.get(raw_keys[row].as_usize());
                 }
             }
         }
@@ -738,12 +764,12 @@ pub(in crate::aggregates::group_values) fn new_group_values(
 #[cfg(test)]
 mod tests {
     use arrow::array::{
-        ArrayRef, BooleanArray, DictionaryArray, Int8Array, Int32Array, RunArray,
-        StringArray, UnionArray,
+        ArrayRef, BooleanArray, DictionaryArray, Int8Array, Int32Array, Int64Array,
+        RunArray, StringArray, UnionArray,
     };
     use arrow::buffer::ScalarBuffer;
     use arrow::compute::cast;
-    use arrow::datatypes::{Int8Type, Int32Type, UnionFields};
+    use arrow::datatypes::{Int8Type, Int32Type, Int64Type, UnionFields};
 
     use super::*;
 
@@ -902,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_emit_reuses_shifted_cache() {
+    fn partial_emit_reuses_lazy_shifted_cache() {
         let value_field = Field::new("", DataType::Utf8, true);
         let mut group_values = GroupValuesDictionary::<Int32Type>::try_new(
             value_field,
@@ -919,10 +945,18 @@ mod tests {
 
         let emitted = group_values.emit(EmitTo::First(1)).unwrap();
         assert_eq!(str_values(&emitted[0]), vec![Some("a".into())]);
-        let ValueToGroup::Dense(cache) = &group_values.value_to_group else {
+        let ValueToGroup::Dense {
+            groups: cache,
+            offset,
+        } = &group_values.value_to_group
+        else {
             panic!("small dictionaries use the dense cache");
         };
-        assert_eq!(cache, &[UNRESOLVED, 0, 1]);
+        assert_eq!(*offset, 1);
+        assert_eq!(cache, &[0, 1, 2]);
+        assert_eq!(group_values.value_to_group.get(0), UNRESOLVED);
+        assert_eq!(group_values.value_to_group.get(1), 0);
+        assert_eq!(group_values.value_to_group.get(2), 1);
 
         let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
             Int32Array::from(vec![1, 2]),
@@ -967,7 +1001,7 @@ mod tests {
         group_values.intern(&[dictionary], &mut groups).unwrap();
         assert!(matches!(
             group_values.value_to_group,
-            ValueToGroup::Dense(_)
+            ValueToGroup::Dense { .. }
         ));
         assert_eq!(groups, (1..250).collect::<Vec<_>>());
     }
@@ -1029,6 +1063,34 @@ mod tests {
         assert_eq!(groups, vec![0]);
         let emitted = group_values.emit(EmitTo::All).unwrap();
         assert_eq!(emitted[0].logical_null_count(), 1);
+    }
+
+    #[test]
+    fn maximum_run_end_dictionary_index_does_not_alias_pending_rows() -> Result<()> {
+        let run_ends = Int64Array::from(vec![i64::MAX]);
+        let run_values = Int32Array::from(vec![42]);
+        let values: ArrayRef =
+            Arc::new(RunArray::<Int64Type>::try_new(&run_ends, &run_values)?);
+
+        for (keys, expected) in [
+            (vec![Some(i64::MAX - 1)], vec![0]),
+            (vec![Some(i64::MAX - 1), None], vec![0, 1]),
+        ] {
+            let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int64Type>::try_new(
+                Int64Array::from(keys),
+                Arc::clone(&values),
+            )?);
+            dictionary.to_data().validate_full()?;
+            let field = Field::new("group", dictionary.data_type().clone(), true);
+            let mut group_values =
+                new_group_values(&field, &GroupClustering::None).unwrap();
+            let mut groups = vec![];
+
+            group_values.intern(&[dictionary], &mut groups)?;
+
+            assert_eq!(groups, expected);
+        }
+        Ok(())
     }
 
     #[test]
