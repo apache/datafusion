@@ -287,10 +287,11 @@ impl MinMaxStatistics {
         })
     }
 
-    /// Return a sorted list of the min statistics together with the original indices
+    /// Return the min statistics with their original indices, preserving
+    /// input order for ties.
     pub fn min_values_sorted(&self) -> Vec<(usize, Row<'_>)> {
         let mut sort: Vec<_> = self.min_by_sort_order.iter().enumerate().collect();
-        sort.sort_unstable_by_key(|(_, row)| *row);
+        sort.sort_by_key(|(_, row)| *row);
         sort
     }
 

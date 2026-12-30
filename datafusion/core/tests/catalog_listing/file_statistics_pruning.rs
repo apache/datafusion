@@ -16,6 +16,7 @@ use datafusion_expr::{Expr, Partitioning, col, lit};
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_plan::{ExecutionPlan, empty::EmptyExec};
 use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use std::fs::File;
 use std::sync::Arc;
@@ -425,5 +426,56 @@ async fn declared_range_partitioning_preserves_groups() -> Result<()> {
         names(scan_config(&plan)),
         vec![vec!["f0.parquet"], vec!["f1.parquet"], vec![], vec![]]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn declared_partitioning_ignores_excluded_files_for_ordering() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Int64, true)]));
+    // Only the file in p=0 declares `sorting_columns`.
+    for (p, sorted) in [(0, true), (1, false)] {
+        let parent = dir.path().join(format!("p={p}"));
+        std::fs::create_dir_all(&parent).unwrap();
+        let props = WriterProperties::builder()
+            .set_sorting_columns(sorted.then(|| {
+                vec![SortingColumn {
+                    column_idx: 0,
+                    descending: false,
+                    nulls_first: false,
+                }]
+            }))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            File::create(parent.join("f.parquet")).unwrap(),
+            Arc::clone(&schema),
+            Some(props),
+        )
+        .unwrap();
+        let values = Arc::new(Int64Array::from(vec![1, 2]));
+        writer
+            .write(&RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap())
+            .unwrap();
+        writer.close().unwrap();
+    }
+    let ctx = context(true);
+    let table = table(
+        &dir,
+        Some(Partitioning::Hash(vec![col("p")], 2)),
+        true,
+        false,
+    );
+
+    let unfiltered = table.scan(&ctx.state(), None, &[], None).await?;
+    assert!(scan_config(&unfiltered).output_ordering.is_empty());
+
+    let filter = col("p").eq(lit(0_i64));
+    let filtered = table.scan(&ctx.state(), None, &[filter], None).await?;
+    let ordering: Vec<_> = scan_config(&filtered)
+        .output_ordering
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(ordering, ["d@0 ASC NULLS LAST"]);
     Ok(())
 }

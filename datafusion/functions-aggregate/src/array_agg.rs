@@ -1173,8 +1173,8 @@ impl GroupsAccumulator for DistinctArrayAggGroupsAccumulator {
                 if self.sort_options.is_some() {
                     // The sort direction is encoded in the row bytes, so
                     // comparing rows gives the requested order.
-                    for window in offsets.windows(2) {
-                        ordered[window[0] as usize..window[1] as usize].sort_unstable_by(
+                    for &[start, end] in offsets.array_windows() {
+                        ordered[start as usize..end as usize].sort_unstable_by(
                             |&a, &b| values.row(a as usize).cmp(&values.row(b as usize)),
                         );
                     }

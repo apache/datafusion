@@ -1250,10 +1250,8 @@ mod tests {
         Ok(())
     }
 
-    /// Views of one shared value count it once per row, so only the buffers
-    /// the batch holds decide whether it is charged.
     #[tokio::test]
-    async fn final_aggregate_does_not_charge_shared_view_bytes() -> Result<()> {
+    async fn final_aggregate_charges_shared_view_bytes_once() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "v",
             DataType::Utf8View,
@@ -1275,10 +1273,11 @@ mod tests {
             Arc::clone(&schema),
         )?
         .schema();
-        // 8192 views of one 2 KB value: 130 KB of buffers, 16 MB counted per row.
-        let value = "a".repeat(2 * 1024);
+        // The backing buffers exceed the 64 KiB cutoff but fit in the pool.
+        // Charging the 128 KiB value for each view would require 8 MiB.
+        let value = "a".repeat(128 * 1024);
         let mut builder = StringViewBuilder::new().with_deduplicate_strings();
-        for _ in 0..8192 {
+        for _ in 0..64 {
             builder.append_value(&value);
         }
         let values: ArrayRef = Arc::new(builder.finish());
@@ -1294,10 +1293,11 @@ mod tests {
             state,
         )?);
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024)))
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(512 * 1024)))
             .build_arc()?;
         let context = Arc::new(TaskContext::default().with_runtime(runtime));
-        collect(plan, context).await?;
+        let output = collect(plan, context).await?;
+        assert_eq!(output[0].column(0).as_string_view().value(0), value);
         Ok(())
     }
 }
