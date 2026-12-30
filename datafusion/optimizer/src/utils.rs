@@ -18,7 +18,7 @@ use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
+    ColumnarValue, DistinctHandling, Expr, GroupingSet, Subquery, WriteOp,
     logical_plan::LogicalPlan,
 };
 use datafusion_physical_expr::create_physical_expr;
@@ -144,18 +144,134 @@ fn visit_referenced_indices(
     Ok(())
 }
 
-/// Returns true if `expr` contains all columns in `schema_cols`
+fn expr_subquery(expr: &Expr) -> Option<&Subquery> {
+    match expr {
+        Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. })
+        | Expr::ScalarSubquery(subquery) => Some(subquery),
+        _ => None,
+    }
+}
+
+/// Returns `true` if every outer-reference column escaping `plan` into the
+/// caller's scope satisfies `predicate`.
+///
+/// `lateral_scope` holds columns from enclosing `Join` left inputs that become
+/// visible only when entering a relational [`LogicalPlan::Subquery`] (`LATERAL`).
+/// Walks the plan directly rather than reading `Subquery::outer_ref_columns`,
+/// because `LogicalPlan::all_out_ref_exprs` misses nested expression
+/// subqueries, includes references bound by an internal `LATERAL` join, and is
+/// not refreshed after inner decorrelation rules rewrite the plan.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn plan_outer_refs_satisfy(
+    plan: &LogicalPlan,
+    predicate: &dyn Fn(&Column) -> bool,
+    lateral_scope: &dyn Fn(&Column) -> bool,
+) -> bool {
+    if let LogicalPlan::Subquery(subquery) = plan {
+        let in_lateral_scope = |c: &Column| lateral_scope(c) || predicate(c);
+        return plan_outer_refs_satisfy(&subquery.subquery, &in_lateral_scope, &|_| {
+            false
+        });
+    }
+
+    let exprs_ok = plan
+        .apply_expressions(|expr| {
+            let missing = expr
+                .exists(|e| {
+                    Ok(match e {
+                        Expr::OuterReferenceColumn(_, c) => !predicate(c),
+                        _ => expr_subquery(e).is_some_and(|nested| {
+                            let inputs = plan.inputs();
+                            let in_child_scope = |c: &Column| {
+                                let in_node = if inputs.is_empty() {
+                                    plan.schema().is_column_from_schema(c)
+                                } else {
+                                    inputs
+                                        .iter()
+                                        .any(|i| i.schema().is_column_from_schema(c))
+                                };
+                                in_node || predicate(c)
+                            };
+                            !plan_outer_refs_satisfy(
+                                &nested.subquery,
+                                &in_child_scope,
+                                &|_| false,
+                            )
+                        }),
+                    })
+                })
+                .expect("traversal is infallible");
+            Ok(if missing {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })
+        .expect("traversal is infallible")
+        != TreeNodeRecursion::Stop;
+
+    if !exprs_ok {
+        return false;
+    }
+
+    match plan {
+        LogicalPlan::Join(join) => {
+            if !plan_outer_refs_satisfy(&join.left, predicate, lateral_scope) {
+                return false;
+            }
+            let right_lateral = |c: &Column| {
+                join.left.schema().is_column_from_schema(c) || lateral_scope(c)
+            };
+            plan_outer_refs_satisfy(&join.right, predicate, &right_lateral)
+        }
+        LogicalPlan::SubqueryAlias(alias)
+            if matches!(alias.input.as_ref(), LogicalPlan::Subquery(_)) =>
+        {
+            plan_outer_refs_satisfy(&alias.input, predicate, lateral_scope)
+        }
+        _ => plan
+            .inputs()
+            .into_iter()
+            .all(|child| plan_outer_refs_satisfy(child, predicate, &|_| false)),
+    }
+}
+
+/// Returns true if every column referenced by `expr` in the current scope is in
+/// `schema_cols`, including outer references escaping embedded subqueries
+/// (respecting nested expression subqueries and internal `LATERAL` scopes).
+///
+/// Top-level `Expr::OuterReferenceColumn` nodes are ignored because they bind to
+/// an enclosing query, whereas outer references escaping an embedded subquery
+/// bind to the current scope (grandparent references there are conservatively
+/// rejected).
 pub(crate) fn has_all_column_refs(
     expr: &Expr,
     schema_cols: &HashSet<ColumnReference>,
 ) -> bool {
-    let column_refs = expr.column_refs();
-    // note can't use HashSet::intersect because of different types (owned vs References)
-    column_refs
-        .iter()
-        .filter(|c| is_column_from_schema(c, schema_cols))
-        .count()
-        == column_refs.len()
+    let in_schema = |c: &Column| is_column_from_schema(c, schema_cols);
+    !expr
+        .exists(|e| {
+            Ok(match e {
+                Expr::Column(c) => !in_schema(c),
+                _ => expr_subquery(e).is_some_and(|subquery| {
+                    !plan_outer_refs_satisfy(&subquery.subquery, &in_schema, &|_| false)
+                }),
+            })
+        })
+        .expect("traversal is infallible")
+}
+
+/// Returns true if `expr` contains a subquery with any outer reference escaping
+/// that subquery into the enclosing scope (including through nested subqueries).
+pub(crate) fn has_correlated_subquery(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(expr_subquery(e).is_some_and(|subquery| {
+            !plan_outer_refs_satisfy(&subquery.subquery, &|_| false, &|_| false)
+        }))
+    })
+    .expect("traversal is infallible")
 }
 
 /// Returns true if `column` is in `schema_cols`
@@ -324,7 +440,8 @@ mod tests {
     use datafusion_expr::expr::SetQuantifier;
     use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
     use datafusion_expr::{
-        Operator, Subquery, binary_expr, case, col, in_list, is_null, lit,
+        Operator, binary_expr, case, col, exists, in_list, is_null, lit, out_ref_col,
+        scalar_subquery,
     };
 
     #[test]
@@ -447,6 +564,217 @@ mod tests {
                 is_restrict_null_predicate(predicate.clone(), join_cols_of_predicate)?;
             assert_eq!(actual, expected, "{predicate}");
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn has_all_column_refs_checks_subquery_outer_refs_and_ignores_top_level_outer_refs()
+    -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t1_cols = schema_columns(t1.schema());
+
+        let make_subquery = |outer_refs: Vec<Expr>| -> Result<Subquery> {
+            let mut builder = LogicalPlanBuilder::from(test_table_scan_with_name("t2")?);
+            if let Some(pred) = outer_refs
+                .into_iter()
+                .map(|r| col("t2.a").eq(r))
+                .reduce(Expr::and)
+            {
+                builder = builder.filter(pred)?;
+            }
+            let plan = builder.project(vec![col("t2.a")])?.build()?;
+            let outer_ref_columns = plan.all_out_ref_exprs();
+            Ok(Subquery {
+                subquery: Arc::new(plan),
+                outer_ref_columns,
+                spans: Spans::new(),
+            })
+        };
+
+        let in_t1 = out_ref_col(DataType::UInt32, "t1.a");
+        let outside_t1 = out_ref_col(DataType::UInt32, "t0.a");
+
+        // Top-level OuterReferenceColumn is ignored (plain comparison and subquery LHS).
+        assert!(has_all_column_refs(
+            &col("t1.a").eq(outside_t1.clone()),
+            &t1_cols
+        ));
+        assert!(has_all_column_refs(
+            &Expr::InSubquery(InSubquery::new(
+                Box::new(outside_t1.clone()),
+                make_subquery(vec![in_t1.clone()])?,
+                false,
+            )),
+            &t1_cols,
+        ));
+        assert!(has_all_column_refs(
+            &Expr::SetComparison(SetComparison::new(
+                Box::new(outside_t1.clone()),
+                make_subquery(vec![in_t1.clone()])?,
+                Operator::Eq,
+                SetQuantifier::Any,
+            )),
+            &t1_cols,
+        ));
+
+        // Regular Column on subquery LHS outside schema_cols is rejected.
+        assert!(!has_all_column_refs(
+            &Expr::InSubquery(InSubquery::new(
+                Box::new(col("t2.a")),
+                make_subquery(vec![in_t1.clone()])?,
+                false,
+            )),
+            &t1_cols,
+        ));
+        assert!(!has_all_column_refs(
+            &Expr::SetComparison(SetComparison::new(
+                Box::new(col("t2.a")),
+                make_subquery(vec![in_t1.clone()])?,
+                Operator::Eq,
+                SetQuantifier::Any,
+            )),
+            &t1_cols,
+        ));
+
+        // Embedded subquery outer references are checked for all four subquery forms.
+        let make_variants = |outer_refs: Vec<Expr>| -> Result<Vec<Expr>> {
+            let sq = make_subquery(outer_refs)?;
+            Ok(vec![
+                Expr::Exists(Exists::new(sq.clone(), false)),
+                Expr::InSubquery(InSubquery::new(
+                    Box::new(col("t1.a")),
+                    sq.clone(),
+                    false,
+                )),
+                Expr::SetComparison(SetComparison::new(
+                    Box::new(col("t1.a")),
+                    sq.clone(),
+                    Operator::Gt,
+                    SetQuantifier::Any,
+                )),
+                Expr::ScalarSubquery(sq),
+            ])
+        };
+
+        for (outer_refs, expected) in [
+            (vec![in_t1.clone()], true),
+            (vec![outside_t1.clone()], false),
+            (vec![in_t1, outside_t1], false),
+        ] {
+            for expr in make_variants(outer_refs)? {
+                assert_eq!(
+                    has_all_column_refs(&expr, &t1_cols),
+                    expected,
+                    "unexpected result for {expr}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn has_all_column_refs_tracks_nested_subquery_scopes() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let t1_cols = schema_columns(t1.schema());
+        let t2_cols = schema_columns(t2.schema());
+
+        let nested_exists = |inner_ref: &str, outer_ref: Option<&str>| -> Result<Expr> {
+            let inner = LogicalPlanBuilder::from(test_table_scan_with_name("t4")?)
+                .filter(col("t4.a").gt(out_ref_col(DataType::UInt32, inner_ref)))?
+                .project(vec![col("t4.a")])?
+                .build()?;
+            let inner_pred = scalar_subquery(Arc::new(inner)).gt(lit(0u32));
+            let filter = match outer_ref {
+                Some(outer_col) => col("t3.a")
+                    .eq(out_ref_col(DataType::UInt32, outer_col))
+                    .and(inner_pred),
+                None => inner_pred,
+            };
+            let outer = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+                .filter(filter)?
+                .project(vec![col("t3.a")])?
+                .build()?;
+            Ok(exists(Arc::new(outer)))
+        };
+
+        for (inner_ref, outer_ref, in_t1, in_t2, correlated) in [
+            ("t3.b", Some("t1.a"), true, false, true),
+            ("t3.b", None, true, true, false),
+            ("t2.a", Some("t1.a"), false, false, true),
+            ("t2.a", None, false, true, true),
+        ] {
+            let expr = nested_exists(inner_ref, outer_ref)?;
+            assert_eq!(has_all_column_refs(&expr, &t1_cols), in_t1);
+            assert_eq!(has_all_column_refs(&expr, &t2_cols), in_t2);
+            assert_eq!(has_correlated_subquery(&expr), correlated);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn has_all_column_refs_tracks_lateral_subquery_scope_and_ignores_stale_outer_refs()
+    -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        let t1_cols = schema_columns(t1.schema());
+        let t2_cols = schema_columns(t2.schema());
+
+        let make_lateral_exists = |extra_outer: Option<&str>| -> Result<Expr> {
+            let mut pred = col("t4.a").eq(out_ref_col(DataType::UInt32, "t3.a"));
+            if let Some(outer) = extra_outer {
+                pred = pred.and(col("t4.b").eq(out_ref_col(DataType::UInt32, outer)));
+            }
+            let lateral_body = LogicalPlanBuilder::from(test_table_scan_with_name("t4")?)
+                .filter(pred)?
+                .project(vec![col("t4.a")])?
+                .build()?;
+            let lateral_rel = LogicalPlanBuilder::from(LogicalPlan::Subquery(Subquery {
+                outer_ref_columns: lateral_body.all_out_ref_exprs(),
+                subquery: Arc::new(lateral_body),
+                spans: Spans::new(),
+            }))
+            .alias("l")?
+            .build()?;
+            let exists_plan = LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+                .cross_join(lateral_rel)?
+                .project(vec![lit(1i64)])?
+                .build()?;
+            Ok(exists(Arc::new(exists_plan)))
+        };
+
+        // Internal LATERAL ref (`t3.a`) is bound by `t3`, even though `all_out_ref_exprs`
+        // records it on the outer `EXISTS`.
+        let self_contained = make_lateral_exists(None)?;
+        assert!(!has_correlated_subquery(&self_contained));
+        assert!(has_all_column_refs(&self_contained, &t1_cols));
+        assert!(has_all_column_refs(&self_contained, &t2_cols));
+
+        // After `DecorrelateLateralJoin`, the plan has no outer refs even if
+        // `outer_ref_columns` retains stale `t3.a`.
+        let decorrelated_plan =
+            LogicalPlanBuilder::from(test_table_scan_with_name("t3")?)
+                .project(vec![lit(1i64)])?
+                .build()?;
+        let stale_exists = Expr::Exists(Exists::new(
+            Subquery {
+                subquery: Arc::new(decorrelated_plan),
+                outer_ref_columns: vec![out_ref_col(DataType::UInt32, "t3.a")],
+                spans: Spans::new(),
+            },
+            false,
+        ));
+        assert!(!has_correlated_subquery(&stale_exists));
+        assert!(has_all_column_refs(&stale_exists, &t2_cols));
+
+        // Escaping ref `t2.b` inside LATERAL still counts as correlated to `t2` only.
+        let correlated_to_t2 = make_lateral_exists(Some("t2.b"))?;
+        assert!(has_correlated_subquery(&correlated_to_t2));
+        assert!(!has_all_column_refs(&correlated_to_t2, &t1_cols));
+        assert!(has_all_column_refs(&correlated_to_t2, &t2_cols));
 
         Ok(())
     }
