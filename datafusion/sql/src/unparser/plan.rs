@@ -160,6 +160,10 @@ struct DerivedInputScope<'a> {
 
 impl Unparser<'_> {
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
+        crate::stack::maybe_grow(|| self.plan_to_sql_inner(plan))
+    }
+
+    fn plan_to_sql_inner(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
         let mut plan = normalize_union_schema(plan)?;
         if !self.dialect.supports_qualify() {
             plan = rewrite_qualify(plan)?;
@@ -833,8 +837,21 @@ impl Unparser<'_> {
         }
     }
 
-    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn select_to_sql_recursively(
+        &self,
+        plan: &LogicalPlan,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // A level costs more stack than the default `recursive` red zone in
+        // debug builds.
+        crate::stack::maybe_grow(|| {
+            self.select_to_sql_recursively_inner(plan, query, select, relation)
+        })
+    }
+
+    fn select_to_sql_recursively_inner(
         &self,
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,

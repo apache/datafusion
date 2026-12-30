@@ -4976,3 +4976,35 @@ fn test_table_scan_with_skip() -> Result<()> {
     assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
     Ok(())
 }
+
+/// Regression test for <https://github.com/apache/datafusion/issues/28957>
+#[cfg(feature = "recursive_protection")]
+#[test]
+fn test_nested_derived_tables_do_not_overflow_stack() {
+    let mut sql = "SELECT person.id AS k FROM person".to_string();
+    for i in 0..10 {
+        sql = format!(
+            "SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS rn{i} FROM ({sql}) AS t{i}"
+        );
+    }
+    let statement = Parser::new(&GenericDialect {})
+        .try_with_sql(&sql)
+        .unwrap()
+        .parse_statement()
+        .unwrap();
+    let state = MockSessionState::default()
+        .with_window_function(row_number_udwf())
+        .with_expr_planner(Arc::new(CoreFunctionPlanner::default()));
+    let context = MockContextProvider { state };
+    let plan = SqlToRel::new(&context)
+        .sql_statement_to_plan(statement)
+        .unwrap();
+
+    // The size of a worker thread's stack. An overflow aborts the process.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || plan_to_sql(&plan).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+}
