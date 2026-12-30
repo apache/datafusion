@@ -1478,6 +1478,150 @@ fn partition_bloated_predicates<'a>(
     )
 }
 
+fn contains_subquery_or_outer_ref(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(matches!(
+            e,
+            Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_)
+                | Expr::OuterReferenceColumn(_, _)
+        ))
+    })
+    .unwrap_or(false)
+}
+
+/// Splits `projection` around `split_predicates` when unreferenced computed
+/// expressions exist, so filter-referenced expressions run once below the
+/// filter and unreferenced expressions run only on surviving rows.
+///
+/// Returns `Ok(Some(plan))` when split, or `Ok(None)` when splitting would be
+/// a no-op or unsafe (in which case the caller keeps `split_predicates` above
+/// `projection`).
+fn try_split_projection(
+    split_predicates: &[Expr],
+    projection: &Projection,
+) -> Result<Option<LogicalPlan>> {
+    let mut referenced_indices: HashSet<usize> = HashSet::new();
+    for pred in split_predicates {
+        let mut cols = HashSet::new();
+        expr_to_columns(pred, &mut cols)?;
+        for c in cols {
+            if let Ok(idx) = projection.schema.index_of_column(&c) {
+                referenced_indices.insert(idx);
+            }
+        }
+    }
+
+    // Only split when at least one unreferenced output computes a non-column
+    // expression. Splitting purely pass-through columns creates a no-op upper
+    // projection and would loop on subsequent optimizer passes.
+    let has_unreferenced_computed =
+        projection.expr.iter().enumerate().any(|(i, expr)| {
+            !referenced_indices.contains(&i) && !matches!(unalias(expr), Expr::Column(_))
+        });
+    if !has_unreferenced_computed {
+        return Ok(None);
+    }
+
+    // Skip splitting if any unreferenced expression contains subqueries or
+    // outer references that cannot be tracked via `expr_to_columns`.
+    if projection.expr.iter().enumerate().any(|(i, expr)| {
+        !referenced_indices.contains(&i) && contains_subquery_or_outer_ref(expr)
+    }) {
+        return Ok(None);
+    }
+
+    let input_schema = projection.input.schema();
+    let mut lower_exprs = Vec::new();
+    let mut lower_passthrough_cols: HashSet<Column> = HashSet::new();
+    let mut lower_field_names: HashSet<String> = HashSet::new();
+
+    for (i, expr) in projection.expr.iter().enumerate() {
+        if referenced_indices.contains(&i) {
+            lower_exprs.push(expr.clone());
+            lower_field_names.insert(projection.schema.field(i).name().clone());
+            if let Expr::Column(c) = expr
+                && let Ok((q, f)) = input_schema.qualified_field_from_column(c)
+            {
+                lower_passthrough_cols.insert(Column::new(q.cloned(), f.name()));
+            }
+        }
+    }
+
+    let mut needed_passthroughs: IndexSet<Column> = IndexSet::new();
+    for (i, expr) in projection.expr.iter().enumerate() {
+        if !referenced_indices.contains(&i) {
+            let mut cols = HashSet::new();
+            expr_to_columns(expr, &mut cols)?;
+            let mut sorted_cols: Vec<Column> = cols.into_iter().collect();
+            sorted_cols.sort();
+            for c in sorted_cols {
+                let Ok((q, f)) = input_schema.qualified_field_from_column(&c) else {
+                    return Ok(None);
+                };
+                needed_passthroughs.insert(Column::new(q.cloned(), f.name()));
+            }
+        }
+    }
+
+    for c in needed_passthroughs {
+        if lower_passthrough_cols.contains(&c) {
+            continue;
+        }
+        if lower_field_names.contains(&c.name) {
+            // An expression computed in the lower projection shadows this input
+            // column's unqualified name; fall back to keeping the filter above.
+            return Ok(None);
+        }
+        lower_field_names.insert(c.name.clone());
+        lower_passthrough_cols.insert(c.clone());
+        lower_exprs.push(Expr::Column(c));
+    }
+
+    let Ok(lower_proj) = Projection::try_new(lower_exprs, Arc::clone(&projection.input))
+    else {
+        return Ok(None);
+    };
+
+    let Some(split_predicate) = conjunction(split_predicates.iter().cloned()) else {
+        return Ok(None);
+    };
+    let Ok(split_filter) = Filter::try_new(
+        split_predicate,
+        Arc::new(LogicalPlan::Projection(lower_proj)),
+    ) else {
+        return Ok(None);
+    };
+
+    let upper_exprs: Vec<Expr> = projection
+        .expr
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| {
+            if referenced_indices.contains(&i) {
+                let (qualifier, field) = projection.schema.qualified_field(i);
+                Expr::Column(Column::new(qualifier.cloned(), field.name()))
+            } else {
+                expr.clone()
+            }
+        })
+        .collect();
+
+    let Ok(upper_proj) =
+        Projection::try_new(upper_exprs, Arc::new(LogicalPlan::Filter(split_filter)))
+    else {
+        return Ok(None);
+    };
+
+    if upper_proj.schema != projection.schema {
+        return Ok(None);
+    }
+
+    Ok(Some(LogicalPlan::Projection(upper_proj)))
+}
+
 /// Attempts to push `predicate` into a `FilterExec` below `projection
 ///
 /// # Returns
@@ -1575,19 +1719,31 @@ fn rewrite_projection(
         &projection,
         &pushable_map,
     )?);
-    keep_predicates.extend(bloated);
+    let rewritten = conjunction(push_predicates)
+        .map(|expr| replace_cols_by_column(expr, &pushable_map))
+        .transpose()?;
 
-    let projection = if let Some(expr) = conjunction(push_predicates) {
+    let mut transformed = false;
+    if let Some(expr) = rewritten {
         // re-write all filters based on this projection
         // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
-        projection.input = Arc::new(LogicalPlan::Filter(Filter::new(
-            replace_cols_by_column(expr, &pushable_map)?,
-            projection.input,
-        )));
+        projection.input =
+            Arc::new(LogicalPlan::Filter(Filter::new(expr, projection.input)));
+        transformed = true;
+    }
 
-        Transformed::yes(LogicalPlan::Projection(projection))
+    if !bloated.is_empty() {
+        if let Some(split_plan) = try_split_projection(&bloated, &projection)? {
+            return Ok((Transformed::yes(split_plan), keep_predicates));
+        }
+        keep_predicates.extend(bloated);
+    }
+
+    let projection = LogicalPlan::Projection(projection);
+    let projection = if transformed {
+        Transformed::yes(projection)
     } else {
-        Transformed::no(LogicalPlan::Projection(projection))
+        Transformed::no(projection)
     };
 
     Ok((projection, keep_predicates))
@@ -6135,9 +6291,13 @@ mod tests {
             .filter(u_conjuncts.and(v_conjuncts))?
             .build()?;
 
+        // `v` is not used by the filter that stays above, so the projection splits.
         let optimized = optimize_push_down_filter(plan.clone())?;
+        let LogicalPlan::Projection(upper) = &optimized else {
+            panic!("expected a split projection, got:\n{optimized}");
+        };
         assert_filter_over_projection_scan(
-            &optimized,
+            &upper.input,
             &[
                 (col("test.b") + lit(1u32)).gt(lit(0u32)),
                 (col("test.b") + lit(1u32)).lt(lit(10u32)),
@@ -6152,60 +6312,46 @@ mod tests {
         Ok(())
     }
 
-    /// Optimizes `other AND v != 0 AND v != 1 AND ...` over a projection with
-    /// `u = a + 1`, `v = b + 1` and a volatile `r`, and returns how many
-    /// conjuncts reach the scan.
-    fn pushed_filters_with_v_conjuncts(other: Expr, v_conjuncts: u32) -> Result<usize> {
-        let volatile = ScalarUDF::new_from_impl(TestScalarUDF {
-            signature: Signature::exact(vec![], Volatility::Volatile),
-        });
-        let predicate = (0..v_conjuncts)
-            .map(|i| col("v").not_eq(lit(i)))
-            .fold(other, and);
-        let plan = LogicalPlanBuilder::from(test_table_scan()?)
-            .project(vec![
-                (col("a") + lit(1u32)).alias("u"),
-                (col("b") + lit(1u32)).alias("v"),
-                volatile.call(vec![]).alias("r"),
-            ])?
-            .filter(predicate)?
-            .build()?;
-
-        let optimized = optimize_push_down_filter(plan)?;
-        let LogicalPlan::Filter(filter) = &optimized else {
-            panic!("expected outer Filter above Projection, got:\n{optimized}");
-        };
-        let LogicalPlan::Projection(projection) = filter.input.as_ref() else {
-            panic!("expected Projection under outer Filter, got:\n{optimized}");
-        };
-        let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
-            panic!("expected TableScan under Projection, got:\n{optimized}");
-        };
-        Ok(scan.filters.len())
+    /// Partitions `candidate AND v != 0 AND v != 1 AND ...` over `u = a + 1` and
+    /// `v = b + 1`, with `kept` already above the projection, and returns how many
+    /// conjuncts can move below it.
+    fn pushable_with_v_conjuncts(
+        candidate: Option<Expr>,
+        kept: &[Expr],
+        v_conjuncts: u32,
+    ) -> usize {
+        let (u, v) = (col("a") + lit(1u32), col("b") + lit(1u32));
+        let pushable_map =
+            HashMap::from([(Column::from_name("u"), &u), (Column::from_name("v"), &v)]);
+        let predicates = candidate
+            .into_iter()
+            .chain((0..v_conjuncts).map(|i| col("v").not_eq(lit(i))))
+            .collect();
+        partition_bloated_predicates(predicates, &pushable_map, kept)
+            .0
+            .len()
     }
 
     #[test]
-    fn filter_bloat_counts_columns_of_non_pushable_predicates() -> Result<()> {
-        // `r > v` stays above because `r` is volatile, so the projection still
+    fn filter_bloat_counts_columns_of_non_pushable_predicates() {
+        // `r > v` stays above, for example because `r` is volatile, so the
+        // projection still evaluates `v` (3 nodes) and every pushed reference
+        // adds 2 nodes.
+        let kept = [col("r").gt(col("v"))];
+        assert_eq!(pushable_with_v_conjuncts(None, &kept, 50), 50);
+        assert_eq!(pushable_with_v_conjuncts(None, &kept, 51), 0);
+    }
+
+    #[test]
+    fn filter_bloat_counts_columns_of_bloated_predicates() {
+        // The `OR` is over the limit and stays above, so the projection still
         // evaluates `v` (3 nodes) and every pushed reference adds 2 nodes.
-        let kept = || col("r").gt(col("v"));
-        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 50)?, 50);
-        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 51)?, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn filter_bloat_counts_columns_of_bloated_predicates() -> Result<()> {
-        // `u > v` stays above because `u` exceeds the limit, so the projection
-        // still evaluates `v` (3 nodes) and every pushed reference adds 2 nodes.
-        let kept = || {
-            (0..60u32)
-                .map(|i| col("u").not_eq(lit(i)))
-                .fold(col("u").gt(col("v")), and)
+        let bloated = || {
+            balanced_or((0..60u32).map(|i| col("u").eq(lit(i))).collect())
+                .or(col("u").gt(col("v")))
         };
-        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 50)?, 50);
-        assert_eq!(pushed_filters_with_v_conjuncts(kept(), 51)?, 0);
-        Ok(())
+        assert_eq!(pushable_with_v_conjuncts(Some(bloated()), &[], 50), 50);
+        assert_eq!(pushable_with_v_conjuncts(Some(bloated()), &[], 51), 0);
     }
 
     #[test]
@@ -6231,6 +6377,288 @@ mod tests {
                 u_in_scan().in_list(values.clone(), false),
                 (col("test.b") + lit(1u32)).in_list(values, false),
             ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_on_bloated_or_chain() -> Result<()> {
+        // #27631 shape: a computed expression referenced many times in an OR
+        // chain exceeds MAX_PROJECTION_INLINING_BLOAT. PushDownFilter splits
+        // the projection so the filter column is computed once below the filter
+        // while the unreferenced expensive column stays above the filter.
+        let table_scan = test_table_scan()?;
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let unreferenced_expensive = col("b") * lit(2u32) + col("c");
+
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![computed.alias("x"), unreferenced_expensive.alias("y")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+
+        // Expected structure:
+        //   Projection: x, test.b * UInt32(2) + test.c AS y
+        //     Filter: x = UInt32(0) OR ...
+        //       Projection: test.a + ... AS x, test.b, test.c
+        //         TableScan: test
+        let lines: Vec<&str> = display.lines().collect();
+        assert_eq!(lines.len(), 4, "unexpected plan:\n{display}");
+        assert!(
+            lines[0].starts_with("Projection: x, test.b * UInt32(2) + test.c AS y"),
+            "upper projection should keep unreferenced expr above filter:\n{display}"
+        );
+        assert!(
+            lines[1].trim_start().starts_with("Filter: x = UInt32(0)"),
+            "filter should reference x without inlining:\n{display}"
+        );
+        assert!(
+            lines[2].trim_start().starts_with("Projection: ")
+                && lines[2].contains("AS x")
+                && lines[2].contains("test.b")
+                && lines[2].contains("test.c")
+                && !lines[2].contains("AS y"),
+            "lower projection should compute x once and pass through b, c:\n{display}"
+        );
+        assert!(
+            lines[3].trim_start().starts_with("TableScan: test"),
+            "scan should be at the bottom:\n{display}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deep_projection_chain_does_not_blow_up_ast() -> Result<()> {
+        // #28035 shape: 15 stacked projections where each layer duplicates its
+        // input expression (x_i = x_{i-1} + x_{i-1}). Without the bloat cap,
+        // inlining through all 15 layers creates 2^15+ AST nodes.
+        let mut builder = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a").alias("x0"), col("b")])?;
+        for i in 1..=15 {
+            let prev = format!("x{}", i - 1);
+            let cur = format!("x{i}");
+            builder =
+                builder.project(vec![(col(&prev) + col(&prev)).alias(&cur), col("b")])?;
+        }
+        let plan = builder.filter(col("x15").gt(lit(0u32)))?.build()?;
+
+        let start = Instant::now();
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed.as_secs() < 2,
+            "deep projection chain took too long: {elapsed:?}"
+        );
+
+        let mut max_filter_nodes = 0usize;
+        optimized.apply(|node| {
+            if let LogicalPlan::Filter(f) = node {
+                max_filter_nodes = max_filter_nodes.max(expr_node_count(&f.predicate));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(
+            max_filter_nodes <= MAX_PROJECTION_INLINING_BLOAT * 4,
+            "filter AST blew up to {max_filter_nodes} nodes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn small_single_use_projection_expr_still_pushes_to_scan() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                (col("a") + lit(1u32)).alias("a_plus_1"),
+                datafusion_expr::cast(col("b"), DataType::Int64).alias("b_i64"),
+                col("c"),
+            ])?
+            .filter(
+                col("a_plus_1")
+                    .gt(lit(10u32))
+                    .and(col("b_i64").eq(lit(5i64))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a + UInt32(1) AS a_plus_1, CAST(test.b AS Int64) AS b_i64, test.c
+          TableScan: test, full_filters=[test.a + UInt32(1) > UInt32(10), CAST(test.b AS Int64) = Int64(5)]
+        "
+        )
+    }
+
+    #[test]
+    fn large_single_use_projection_expr_still_pushes_to_scan() -> Result<()> {
+        // `x` has 121 nodes, but the filter uses it one time. So the push down
+        // makes no extra copy.
+        let large = (0..60u32).fold(col("a"), |acc, i| acc + lit(i));
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![large.clone().alias("x")])?
+            .filter(col("x").gt(lit(10u32)))?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let LogicalPlan::Projection(projection) = &optimized else {
+            panic!("expected a Projection at the top:\n{optimized}");
+        };
+        let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
+            panic!("expected a TableScan below the Projection:\n{optimized}");
+        };
+        // The test table qualifies `a` as `test.a`.
+        assert_eq!(scan.filters.len(), 1);
+        assert_eq!(expr_node_count(&scan.filters[0]), 123);
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_skips_when_all_outputs_referenced() -> Result<()> {
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![computed.alias("x")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        let lines: Vec<&str> = display.lines().collect();
+        // No unreferenced output -> no split; Filter stays directly above Projection.
+        assert_eq!(lines.len(), 3, "unexpected split:\n{display}");
+        assert!(lines[0].starts_with("Filter: x = UInt32(0)"));
+        assert!(lines[1].trim_start().starts_with("Projection: "));
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_skips_when_unreferenced_outputs_are_bare_columns() -> Result<()> {
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![computed.alias("x"), col("b"), col("c")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        let lines: Vec<&str> = display.lines().collect();
+        // Unreferenced outputs are bare columns -> fixed-point guard skips splitting.
+        assert_eq!(lines.len(), 3, "unexpected split:\n{display}");
+        assert!(lines[0].starts_with("Filter: x = UInt32(0)"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_skips_on_unqualified_name_shadowing() -> Result<()> {
+        // Lower projection computes an expression aliased as `b`, which shadows
+        // the input column `test.b` needed by the unreferenced expression `b + c`.
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("b").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![computed.alias("b"), (col("b") + col("c")).alias("y")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        let lines: Vec<&str> = display.lines().collect();
+        // Name shadowing guard falls back safely to keeping Filter above Projection.
+        assert_eq!(lines.len(), 3, "unexpected split:\n{display}");
+        assert!(lines[0].starts_with("Filter: b = UInt32(0)"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_mixes_pushable_bloated_and_volatile_conjuncts() -> Result<()> {
+        use datafusion_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+            Volatility,
+        };
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct VolatileUdf {
+            sig: Signature,
+        }
+        impl ScalarUDFImpl for VolatileUdf {
+            fn name(&self) -> &str {
+                "vol_udf"
+            }
+            fn signature(&self) -> &Signature {
+                &self.sig
+            }
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+                Ok(DataType::UInt32)
+            }
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                unreachable!()
+            }
+        }
+        let vol = ScalarUDF::new_from_impl(VolatileUdf {
+            sig: Signature::exact(vec![DataType::UInt32], Volatility::Volatile),
+        });
+
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let predicate = col("c")
+            .gt(lit(5u32))
+            .and(or_chain)
+            .and(col("v").gt(lit(0u32)));
+
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                computed.alias("x"),
+                (col("b") * lit(2u32)).alias("y"),
+                col("c"),
+                vol.call(vec![col("a")]).alias("v"),
+            ])?
+            .filter(predicate)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        // Volatile conjunct stays above upper Projection; bloated OR-chain splits
+        // between upper and lower Projection; small `c > 5` and the weaker filter
+        // `x IN (..)` push down to TableScan.
+        assert!(
+            display.contains("Filter: v > UInt32(0)"),
+            "volatile conjunct must remain above upper projection:\n{display}"
+        );
+        assert!(
+            display.contains("Filter: x = UInt32(0)"),
+            "bloated OR-chain must sit between split projections:\n{display}"
+        );
+        assert!(
+            display.contains("full_filters=[test.c > UInt32(5), test.a + UInt32(0)")
+                && display.contains("UInt32(9) IN ([UInt32(0), UInt32(1)"),
+            "small pushable conjunct and the weaker filter must reach TableScan:\n{display}"
         );
         Ok(())
     }
