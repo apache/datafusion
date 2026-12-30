@@ -25,10 +25,9 @@ use datafusion_execution::{memory_pool::FairSpillPool, runtime_env::RuntimeEnvBu
 /// # Returns
 ///
 /// A tuple containing the result of the async task and the maximum RSS observed.
-async fn measure_max_rss<F, Fut, T>(f: F) -> (T, usize)
+async fn measure_max_rss<F, T>(f: F) -> (T, usize)
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = T>,
+    F: AsyncFnOnce() -> T,
 {
     // Get the current process ID
     let pid = sysinfo::get_current_pid().expect("Failed to get current PID");

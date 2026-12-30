@@ -2352,17 +2352,7 @@ mod tests {
         use pushdown_sort_helpers::*;
 
         // `std::fmt::Formatter` can't be constructed outside core fmt
-        // machinery, so we drive `fmt_extra` through a Display adapter
-        // and read the rendered string back with `format!`.
-        struct DisplayHelper<'a> {
-            source: &'a ParquetSource,
-            mode: DisplayFormatType,
-        }
-        impl std::fmt::Display for DisplayHelper<'_> {
-            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-                self.source.fmt_extra(self.mode, f)
-            }
-        }
+        // machinery, so we drive `fmt_extra` through a Display adapter.
 
         let schema = schema_with_a_int();
         let mut source = ParquetSource::new(Arc::clone(&schema));
@@ -2370,13 +2360,7 @@ mod tests {
         source.sort_order_for_reorder = Some(order);
 
         for mode in [DisplayFormatType::Default, DisplayFormatType::Verbose] {
-            let out = format!(
-                "{}",
-                DisplayHelper {
-                    source: &source,
-                    mode,
-                },
-            );
+            let out = std::fmt::from_fn(|f| source.fmt_extra(mode, f)).to_string();
             assert!(
                 out.contains("sort_order_for_reorder=[a@0 ASC]"),
                 "{mode:?} display must surface sort_order_for_reorder, got: {out}",

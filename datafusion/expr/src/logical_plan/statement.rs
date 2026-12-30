@@ -73,53 +73,47 @@ impl Statement {
     ///
     /// See [crate::LogicalPlan::display] for an example
     pub fn display(&self) -> impl Display + '_ {
-        struct Wrapper<'a>(&'a Statement);
-        impl Display for Wrapper<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                match self.0 {
-                    Statement::TransactionStart(TransactionStart {
-                        access_mode,
-                        isolation_level,
-                    }) => {
-                        write!(f, "TransactionStart: {access_mode:?} {isolation_level:?}")
-                    }
-                    Statement::TransactionEnd(TransactionEnd { conclusion, chain }) => {
-                        write!(f, "TransactionEnd: {conclusion:?} chain:={chain}")
-                    }
-                    Statement::SetVariable(SetVariable { variable, value }) => {
-                        write!(f, "SetVariable: set {variable:?} to {value:?}")
-                    }
-                    Statement::ResetVariable(ResetVariable { variable }) => {
-                        write!(f, "ResetVariable: reset {variable:?}")
-                    }
-                    Statement::Prepare(Prepare { name, fields, .. }) => {
-                        write!(
-                            f,
-                            "Prepare: {name:?} [{}]",
-                            fields
-                                .iter()
-                                .map(|f| format_type_and_metadata(
-                                    f.data_type(),
-                                    Some(f.metadata())
-                                ))
-                                .join(", ")
-                        )
-                    }
-                    Statement::Execute(Execute { name, parameters }) => {
-                        write!(
-                            f,
-                            "Execute: {} params=[{}]",
-                            name,
-                            expr_vec_fmt!(parameters)
-                        )
-                    }
-                    Statement::Deallocate(Deallocate { name }) => {
-                        write!(f, "Deallocate: {name}")
-                    }
-                }
+        fmt::from_fn(move |f| match self {
+            Statement::TransactionStart(TransactionStart {
+                access_mode,
+                isolation_level,
+            }) => {
+                write!(f, "TransactionStart: {access_mode:?} {isolation_level:?}")
             }
-        }
-        Wrapper(self)
+            Statement::TransactionEnd(TransactionEnd { conclusion, chain }) => {
+                write!(f, "TransactionEnd: {conclusion:?} chain:={chain}")
+            }
+            Statement::SetVariable(SetVariable { variable, value }) => {
+                write!(f, "SetVariable: set {variable:?} to {value:?}")
+            }
+            Statement::ResetVariable(ResetVariable { variable }) => {
+                write!(f, "ResetVariable: reset {variable:?}")
+            }
+            Statement::Prepare(Prepare { name, fields, .. }) => {
+                write!(
+                    f,
+                    "Prepare: {name:?} [{}]",
+                    fields
+                        .iter()
+                        .map(|f| format_type_and_metadata(
+                            f.data_type(),
+                            Some(f.metadata())
+                        ))
+                        .join(", ")
+                )
+            }
+            Statement::Execute(Execute { name, parameters }) => {
+                write!(
+                    f,
+                    "Execute: {} params=[{}]",
+                    name,
+                    expr_vec_fmt!(parameters)
+                )
+            }
+            Statement::Deallocate(Deallocate { name }) => {
+                write!(f, "Deallocate: {name}")
+            }
+        })
     }
 }
 

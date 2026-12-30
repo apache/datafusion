@@ -846,6 +846,13 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     }
 
     /// Returns the reverse expression of the aggregate function.
+    ///
+    /// A reversed accumulator must emit [`Accumulator::state`] in the original
+    /// direction, and expect that direction in [`Accumulator::merge_batch`]:
+    /// either aggregate can be reversed without the other.
+    ///
+    /// [`Accumulator::state`]: crate::Accumulator::state
+    /// [`Accumulator::merge_batch`]: crate::Accumulator::merge_batch
     fn reverse_expr(&self) -> ReversedUDAF {
         ReversedUDAF::NotSupported
     }

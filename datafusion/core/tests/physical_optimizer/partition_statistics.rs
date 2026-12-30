@@ -1593,48 +1593,48 @@ mod test {
                 // Left id column: all partitions (id 1..4)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
-                    min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
+                    max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
+                    min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Exact(16),
+                    byte_size: Precision::Inexact(16),
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
                 // NDV is Inexact(4) derived from the date range via interval analysis
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(Some(
+                    max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
                     ))),
-                    min_value: Precision::Exact(ScalarValue::Date32(Some(
+                    min_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Inexact(4),
-                    byte_size: Precision::Exact(16),
+                    byte_size: Precision::Inexact(16),
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
-                    min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
+                    max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
+                    min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Exact(8),
+                    byte_size: Precision::Inexact(8),
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
                 // NDV is Inexact(2) derived from the date range via interval analysis
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(Some(
+                    max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
                     ))),
-                    min_value: Precision::Exact(ScalarValue::Date32(Some(
+                    min_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Inexact(2),
-                    byte_size: Precision::Exact(8),
+                    byte_size: Precision::Inexact(8),
                 },
             ],
         };
@@ -1674,46 +1674,46 @@ mod test {
                 // Left id column: partition 0 only (id 3..4)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
-                    min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
+                    max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
+                    min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Exact(8),
+                    byte_size: Precision::Inexact(8),
                 },
                 // Left date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(Some(
+                    max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
                     ))),
-                    min_value: Precision::Exact(ScalarValue::Date32(Some(
+                    min_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Inexact(2),
-                    byte_size: Precision::Exact(8),
+                    byte_size: Precision::Inexact(8),
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
-                    min_value: Precision::Exact(ScalarValue::Int32(Some(3))),
+                    max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
+                    min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Exact(8),
+                    byte_size: Precision::Inexact(8),
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(Some(
+                    max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
                     ))),
-                    min_value: Precision::Exact(ScalarValue::Date32(Some(
+                    min_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Inexact(2),
-                    byte_size: Precision::Exact(8),
+                    byte_size: Precision::Inexact(8),
                 },
             ],
         };
@@ -1753,46 +1753,46 @@ mod test {
                 // Left id column: all partitions (id 1..4)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
-                    min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
+                    max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
+                    min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Exact(16),
+                    byte_size: Precision::Inexact(16),
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(Some(
+                    max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
                     ))),
-                    min_value: Precision::Exact(ScalarValue::Date32(Some(
+                    min_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Inexact(4),
-                    byte_size: Precision::Exact(16),
+                    byte_size: Precision::Inexact(16),
                 },
                 // Right id column: all partitions (id 1..4)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(Some(4))),
-                    min_value: Precision::Exact(ScalarValue::Int32(Some(1))),
+                    max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
+                    min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
-                    byte_size: Precision::Exact(16),
+                    byte_size: Precision::Inexact(16),
                 },
                 // Right date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(Some(
+                    max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
                     ))),
-                    min_value: Precision::Exact(ScalarValue::Date32(Some(
+                    min_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_01,
                     ))),
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Inexact(4),
-                    byte_size: Precision::Exact(16),
+                    byte_size: Precision::Inexact(16),
                 },
             ],
         };

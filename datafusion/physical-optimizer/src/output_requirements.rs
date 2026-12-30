@@ -20,6 +20,7 @@ use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion_physical_plan::execution_plan::{
     Boundedness, replace_children_if_necessary,
 };
+use datafusion_physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion_physical_plan::projection::{
     ProjectionExec, make_with_child, update_expr, update_ordering_requirement,
 };
@@ -28,7 +29,7 @@ use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
-    ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
+    ExecutionPlanProperties, LimitBehavior, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream, StatisticsArgs,
 };
 
@@ -84,10 +85,15 @@ use datafusion_physical_plan::{
 /// `SortPreservingMergeExec` to take the requirements from, it is placed at the
 /// root with no ordering requirement and an unspecified distribution.
 ///
-/// After [`EnsureRequirements`] has made the plan satisfy the requirements, the
-/// rule runs in **remove** mode to take the [`OutputRequirementExec`] out. Rules
-/// that run after remove mode can no longer see the requirements, so they must
-/// keep the plan's output ordering and partitioning themselves.
+/// The node stays in the plan for all later rules. After the last one, the
+/// physical planner checks that the plan satisfies the requirements and then
+/// removes the node.
+///
+/// **Remove** mode is for running the rules without the physical planner. Run it
+/// after the last rule that must keep the requirements, then run
+/// [`ProjectionPushdown`] to push down projections that the node was blocking.
+///
+/// [`ProjectionPushdown`]: crate::projection_pushdown::ProjectionPushdown
 #[derive(Debug)]
 pub struct OutputRequirements {
     mode: RuleMode,
@@ -120,8 +126,9 @@ enum RuleMode {
 
 /// A temporary [`ExecutionPlan`] that encodes a query's output requirements
 ///
-/// See [`OutputRequirements`] for details. This operator is only used during
-/// optimization and is removed before execution.
+/// See [`OutputRequirements`] for details. The physical planner removes this
+/// operator after its final check. In a plan optimized without the planner, it
+/// can remain, and then it passes its input's rows through.
 #[derive(Debug)]
 pub struct OutputRequirementExec {
     input: Arc<dyn ExecutionPlan>,
@@ -284,10 +291,10 @@ impl ExecutionPlan for OutputRequirementExec {
 
     fn execute(
         &self,
-        _partition: usize,
-        _context: Arc<TaskContext>,
+        partition: usize,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        unreachable!();
+        self.input.execute(partition, context)
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
@@ -362,6 +369,13 @@ impl ExecutionPlan for OutputRequirementExec {
 
     fn fetch(&self) -> Option<usize> {
         self.fetch
+    }
+
+    /// This node outputs exactly its input's rows: `fetch` records the limit of
+    /// the sort or merge below, which applies it. `EnsureRequirements` reads this
+    /// too, to decide whether a sort's fetch can move below this node.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::MoveToInput
     }
 
     fn apply_expressions(
@@ -440,6 +454,9 @@ fn output_requirement_child(plan: &dyn ExecutionPlan) -> Option<usize> {
         // affect output ordering, so descend into child 0. Without this the
         // search stops here and loses the query's global ORDER BY.
         Some(0)
+    } else if plan.downcast_ref::<MaterializedCteExec>().is_some() {
+        // Its output is the output of its continuation (child 1).
+        Some(1)
     } else {
         None
     }

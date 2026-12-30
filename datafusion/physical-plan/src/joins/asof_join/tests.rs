@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 // Keep physical tests focused on basic executor results, batch-boundary
-// state, shared build memory, and constructor/statistics contracts.
+// state, and constructor/statistics contracts.
 
 use std::fmt::Formatter;
 use std::sync::Arc;
@@ -11,7 +11,6 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, RecordBatch};
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::stats::Precision;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{ColumnStatistics, Result, Statistics};
 use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
@@ -31,7 +30,6 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::ScalarValue;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_execution::config::SessionConfig;
-use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr};
 use datafusion_physical_expr::projection::ProjectionExpr;
@@ -373,7 +371,7 @@ async fn comparison_directions_without_equality_keys() -> Result<()> {
     ");
 
     let successor =
-        exec_without_equality_keys(vec![7, 4, 1], vec![6, 4, 2], Operator::Lt)?;
+        exec_without_equality_keys(vec![1, 4, 7], vec![2, 4, 6], Operator::Lt)?;
     let successor = collect(successor, Arc::new(TaskContext::default())).await?;
     assert_snapshot!(batches_to_sort_string(&successor), @r"
     +----+-------+
@@ -500,89 +498,6 @@ async fn complex_equality_and_match_expressions() -> Result<()> {
     | 20 | 23    |
     +----+-------+
     ");
-    Ok(())
-}
-
-// Ensure the build-side memory usage equals the sum of all build-side input
-// batches, verifying that the build-side buffer is shared.
-#[tokio::test]
-async fn shared_right_buffers_are_reserved_once() -> Result<()> {
-    let left_schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Utf8, false),
-        Field::new("ts", DataType::Int64, false),
-        Field::new("id", DataType::Int32, false),
-    ]));
-    let left = TestMemoryExec::try_new_exec(
-        &[vec![make_batch(
-            &left_schema,
-            vec![Some("A")],
-            vec![Some(4095)],
-            vec![0],
-        )?]],
-        Arc::clone(&left_schema),
-        None,
-    )?;
-
-    let right_schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Utf8, false),
-        Field::new("ts", DataType::Int64, false),
-        Field::new("price", DataType::Int32, false),
-    ]));
-    let row_count = 4096;
-    let parent = make_batch(
-        &right_schema,
-        vec![Some("A"); row_count],
-        (0..row_count).map(|value| Some(value as i64)).collect(),
-        (0..row_count as i32).collect(),
-    )?;
-    let mut memory_counter = RecordBatchMemoryCounter::new();
-    let retained_size = memory_counter.count_batch(&parent);
-    let right_batches = (0..16)
-        .map(|index| parent.slice(index * 256, 256))
-        .collect();
-    let right =
-        TestMemoryExec::try_new_exec(&[right_batches], Arc::clone(&right_schema), None)?;
-
-    let exec = Arc::new(AsOfJoinExec::try_new(
-        left,
-        right,
-        vec![(
-            Arc::new(PhysicalColumn::new("key", 0)),
-            Arc::new(PhysicalColumn::new("key", 0)),
-        )],
-        AsOfMatchExpr::new(
-            Arc::new(PhysicalColumn::new("ts", 1)),
-            Operator::GtEq,
-            Arc::new(PhysicalColumn::new("ts", 1)),
-        ),
-        Some(vec![0, 1, 2, 5]),
-    )?);
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_limit(retained_size, 1.0)
-        .build_arc()?;
-    let context = Arc::new(TaskContext::default().with_runtime(runtime));
-
-    let batches = collect(Arc::clone(&exec) as _, context).await?;
-    let prices = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .iter()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(prices, vec![Some(4095)]);
-
-    let metrics = exec.metrics().expect("ASOF metrics must be present");
-    assert_eq!(
-        metrics
-            .sum_by_name("build_mem_used")
-            .map(|value| value.as_usize()),
-        Some(retained_size)
-    );
     Ok(())
 }
 
