@@ -388,3 +388,53 @@ fn validate_unchanged_cases(guarantees: &[(Expr, NullableInterval)], cases: &[Ex
         );
     }
 }
+
+#[tokio::test]
+async fn deep_case_cte_chain_28035_plans_and_executes_fast() -> Result<()> {
+    use arrow::array::{Int32Array, RecordBatch};
+    use datafusion::prelude::SessionContext;
+    use datafusion_common::instant::Instant;
+
+    let ctx = SessionContext::new();
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from(vec![-10, -3, 0, 4, 6, 12]))],
+    )?;
+    ctx.register_batch("t", batch)?;
+
+    let mut ctes = vec!["w0 AS (SELECT a AS c FROM t)".to_string()];
+    for i in 1..=15 {
+        ctes.push(format!(
+            "w{i} AS (SELECT CASE WHEN c > 0 THEN c ELSE -c END AS c FROM w{})",
+            i - 1
+        ));
+    }
+    let sql = format!(
+        "WITH {} SELECT c FROM w15 WHERE c > 5 ORDER BY c",
+        ctes.join(", ")
+    );
+
+    let start = Instant::now();
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    let elapsed = start.elapsed();
+
+    let values: Vec<i32> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(values, vec![6, 10, 12]);
+    assert!(
+        elapsed.as_secs() < 5,
+        "15-deep CASE CTE chain took too long: {elapsed:?}"
+    );
+    Ok(())
+}
