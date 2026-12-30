@@ -96,6 +96,19 @@ impl Drop for Measurement<'_> {
     }
 }
 
+/// Update retained capacity without consuming the enclosing stream's metrics.
+/// The closure must only change tracked buffers owned by this counter. In
+/// particular, do not call into a user accumulator inside it.
+#[inline]
+pub fn update_capacity(bytes: &mut usize, f: impl FnOnce()) {
+    let before = DELTA.get().net_bytes();
+    f();
+    let delta = DELTA.get().net_bytes().wrapping_sub(before);
+    *bytes = bytes
+        .checked_add_signed(delta)
+        .expect("unbalanced tracked capacity");
+}
+
 /// Stateless allocator for collections used inside tracked calls.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TrackingAllocator;
