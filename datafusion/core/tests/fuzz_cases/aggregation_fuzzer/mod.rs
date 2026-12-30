@@ -26,6 +26,7 @@ use arrow::array::RecordBatch;
 use arrow::util::pretty::pretty_format_batches;
 use datafusion::prelude::SessionContext;
 use datafusion_common::error::Result;
+use itertools::Itertools;
 
 mod context_generator;
 mod data_generator;
@@ -56,11 +57,12 @@ pub(crate) fn check_equality_of_batches(
         rhs_formatted_batches.trim().lines().collect();
     rhs_formatted_batches_sorted.sort_unstable();
 
-    for (row_idx, (lhs_row, rhs_row)) in lhs_formatted_batches_sorted
+    for (row_idx, row_pair) in lhs_formatted_batches_sorted
         .iter()
-        .zip(&rhs_formatted_batches_sorted)
+        .zip_longest(&rhs_formatted_batches_sorted)
         .enumerate()
     {
+        let (lhs_row, rhs_row) = row_pair.or(&"<missing>", &"<missing>");
         if lhs_row != rhs_row {
             return Err(InconsistentResult {
                 row_idx,
@@ -75,4 +77,28 @@ pub(crate) fn check_equality_of_batches(
 
 pub(crate) async fn run_sql(sql: &str, ctx: &SessionContext) -> Result<Vec<RecordBatch>> {
     ctx.sql(sql).await?.collect().await
+}
+
+#[cfg(test)]
+mod test {
+    use arrow::array::record_batch;
+
+    use super::*;
+
+    #[test]
+    fn test_check_equality_of_batches_missing_row() {
+        // "z" sorts after every other line of the formatted table, including the header
+        let full = [record_batch!(("a", Utf8, ["x", "y", "z"])).unwrap()];
+        let short = [record_batch!(("a", Utf8, ["x", "y"])).unwrap()];
+
+        check_equality_of_batches(&full, &full).unwrap();
+
+        let err = check_equality_of_batches(&full, &short).unwrap_err();
+        assert_eq!(err.lhs_row, "| z |");
+        assert_eq!(err.rhs_row, "<missing>");
+
+        let err = check_equality_of_batches(&short, &full).unwrap_err();
+        assert_eq!(err.lhs_row, "<missing>");
+        assert_eq!(err.rhs_row, "| z |");
+    }
 }
