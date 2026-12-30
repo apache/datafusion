@@ -625,7 +625,17 @@ impl EquivalenceProperties {
             .collect()
     }
 
-    /// Returns the output ordering of the properties.
+    /// Returns the normalized output ordering of the properties.
+    ///
+    /// This concatenates all orderings in [`Self::oeq_class`] and normalizes
+    /// each expression through [`Self::eq_group`] (dropping uniform constants
+    /// and replacing expressions with the canonical representative of their
+    /// equivalence class).
+    ///
+    /// Use this as a read-only proof for ordering satisfaction checks, not as
+    /// executable sort keys when constructing a `SortExec`,
+    /// `SortPreservingMergeExec`, or `LexRequirement` where concrete keys
+    /// (`sort.expr()`, `merge.expr()`, or the parent's requirement) exist.
     pub fn output_ordering(&self) -> Option<LexOrdering> {
         let concat = self.oeq_class.iter().flat_map(|o| o.iter().cloned());
         self.normalize_sort_exprs(concat)
