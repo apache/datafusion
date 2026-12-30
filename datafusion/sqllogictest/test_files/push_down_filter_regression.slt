@@ -789,6 +789,94 @@ logical_plan
 11)------------Filter: column2 > Int64(0) OR column2 < Int64(0)
 12)--------------Values: (Int64(1), Int64(1))
 
+statement ok
+create table volatile_join_a(id int) as values (1), (2);
+
+statement ok
+create table volatile_join_b(x int) as values (1), (2);
+
+# Regression for #28932: a volatile predicate is not pushed to a join input,
+# even when it reads no column. Deterministic conjuncts are still pushed.
+query TT
+EXPLAIN SELECT * FROM volatile_join_a CROSS JOIN volatile_join_b WHERE random() < 0.1;
+----
+logical_plan
+01)Inner Join:  Filter: random() < Float64(0.1)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a JOIN volatile_join_b ON true WHERE random() < 0.1;
+----
+logical_plan
+01)Inner Join:  Filter: random() < Float64(0.1)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a JOIN volatile_join_b ON random() < 0.1;
+----
+logical_plan
+01)Inner Join:  Filter: random() < Float64(0.1)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a CROSS JOIN volatile_join_b WHERE random() < id;
+----
+logical_plan
+01)Inner Join:  Filter: random() < CAST(volatile_join_a.id AS Float64)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a CROSS JOIN volatile_join_b WHERE random() < 0.1 AND id > 1;
+----
+logical_plan
+01)Inner Join:  Filter: random() < Float64(0.1)
+02)--Filter: volatile_join_a.id > Int32(1)
+03)----TableScan: volatile_join_a projection=[id]
+04)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a JOIN volatile_join_b ON id = x WHERE random() < 0.1;
+----
+logical_plan
+01)Inner Join: volatile_join_a.id = volatile_join_b.x Filter: random() < Float64(0.1)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a LEFT JOIN volatile_join_b ON random() < 0.1;
+----
+logical_plan
+01)Left Join:  Filter: random() < Float64(0.1)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a RIGHT JOIN volatile_join_b ON random() < 0.1;
+----
+logical_plan
+01)Right Join:  Filter: random() < Float64(0.1)
+02)--TableScan: volatile_join_a projection=[id]
+03)--TableScan: volatile_join_b projection=[x]
+
+query TT
+EXPLAIN SELECT * FROM volatile_join_a LEFT JOIN volatile_join_b ON id = x WHERE random() < 0.1;
+----
+logical_plan
+01)Filter: random() < Float64(0.1)
+02)--Left Join: volatile_join_a.id = volatile_join_b.x
+03)----TableScan: volatile_join_a projection=[id]
+04)----TableScan: volatile_join_b projection=[x]
+
+statement ok
+drop table volatile_join_a;
+
+statement ok
+drop table volatile_join_b;
+
 # Window filter pushdown over expression PARTITION BY keys.
 #
 # A predicate that reads only the partition keys is constant within a partition,
