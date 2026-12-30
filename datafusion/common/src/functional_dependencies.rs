@@ -448,10 +448,6 @@ impl Deref for FunctionalDependencies {
 ///
 /// Every computed GROUP BY expression is treated as not determined by any
 /// determinant.
-#[deprecated(
-    since = "57.0.0",
-    note = "Use `aggregate_functional_dependencies_with_computed_inputs` instead"
-)]
 pub fn aggregate_functional_dependencies(
     aggr_input_schema: &DFSchema,
     group_by_input_indices: &[Option<usize>],
