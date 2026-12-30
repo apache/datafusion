@@ -14,10 +14,11 @@ use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_expr::Distribution;
 use datafusion_physical_expr_common::metrics::MetricsSet;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
+use datafusion_physical_plan::execution_plan::CardinalityEffect;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
-    InputDistributionRequirements, PlanProperties, ReplaceChildrenOptions,
-    StatisticsArgs, StatisticsContext,
+    InputDistributionRequirements, LimitBehavior, PlanProperties, ReplaceChildrenOptions,
+    StatisticsArgs, StatisticsContext, WindowLookahead,
 };
 use stabby::string::String as SString;
 use stabby::vec::Vec as SVec;
@@ -104,6 +105,22 @@ pub struct FFI_ExecutionPlan {
     /// Return whether the plan benefits from partitioning each child. See
     /// [`ExecutionPlan::benefits_from_input_partitioning`].
     pub benefits_from_input_partitioning: unsafe extern "C" fn(plan: &Self) -> SVec<bool>,
+
+    /// Return the plan's row limit. See [`ExecutionPlan::fetch`].
+    pub fetch: unsafe extern "C" fn(plan: &Self) -> FFI_Option<usize>,
+
+    /// Return a variant of the plan with the given row limit, if supported. See
+    /// [`ExecutionPlan::with_fetch`].
+    pub with_fetch:
+        unsafe extern "C" fn(plan: &Self, limit: FFI_Option<usize>) -> FFI_Option<Self>,
+
+    /// Return what a limit above the plan means for its input. See
+    /// [`ExecutionPlan::limit_behavior`].
+    pub limit_behavior: unsafe extern "C" fn(plan: &Self) -> FFI_LimitBehavior,
+
+    /// Return the plan's effect on the number of rows. See
+    /// [`ExecutionPlan::cardinality_effect`].
+    pub cardinality_effect: unsafe extern "C" fn(plan: &Self) -> FFI_CardinalityEffect,
 
     /// Used to create a clone on the provider of the execution plan. This should
     /// only need to be called by the receiver of the plan.
@@ -298,6 +315,32 @@ unsafe extern "C" fn benefits_from_input_partitioning_fn_wrapper(
         .collect()
 }
 
+unsafe extern "C" fn fetch_fn_wrapper(plan: &FFI_ExecutionPlan) -> FFI_Option<usize> {
+    plan.inner().fetch().into()
+}
+
+unsafe extern "C" fn with_fetch_fn_wrapper(
+    plan: &FFI_ExecutionPlan,
+    limit: FFI_Option<usize>,
+) -> FFI_Option<FFI_ExecutionPlan> {
+    plan.inner()
+        .with_fetch(limit.into())
+        .map(|new_plan| FFI_ExecutionPlan::new(new_plan, plan.runtime()))
+        .into()
+}
+
+unsafe extern "C" fn limit_behavior_fn_wrapper(
+    plan: &FFI_ExecutionPlan,
+) -> FFI_LimitBehavior {
+    plan.inner().limit_behavior().into()
+}
+
+unsafe extern "C" fn cardinality_effect_fn_wrapper(
+    plan: &FFI_ExecutionPlan,
+) -> FFI_CardinalityEffect {
+    plan.inner().cardinality_effect().into()
+}
+
 unsafe extern "C" fn release_fn_wrapper(plan: &mut FFI_ExecutionPlan) {
     unsafe {
         debug_assert!(!plan.private_data.is_null());
@@ -415,6 +458,10 @@ impl FFI_ExecutionPlan {
             required_input_ordering: required_input_ordering_fn_wrapper,
             maintains_input_order: maintains_input_order_fn_wrapper,
             benefits_from_input_partitioning: benefits_from_input_partitioning_fn_wrapper,
+            fetch: fetch_fn_wrapper,
+            with_fetch: with_fetch_fn_wrapper,
+            limit_behavior: limit_behavior_fn_wrapper,
+            cardinality_effect: cardinality_effect_fn_wrapper,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: crate::version,
@@ -666,6 +713,131 @@ impl ExecutionPlan for ForeignExecutionPlan {
             (self.plan.partition_statistics)(&self.plan, partition.into())
         })?;
         Ok(Arc::new(deserialize_statistics(bytes.as_slice())?))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        unsafe { (self.plan.fetch)(&self.plan) }.into()
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let plan: Option<FFI_ExecutionPlan> =
+            unsafe { (self.plan.with_fetch)(&self.plan, limit.into()) }.into();
+        // `None` means "not supported", so on a failed conversion the caller
+        // still applies the limit itself.
+        plan.and_then(|plan| (&plan).try_into().ok())
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        unsafe { (self.plan.limit_behavior)(&self.plan) }.into()
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        unsafe { (self.plan.cardinality_effect)(&self.plan) }.into()
+    }
+}
+
+/// FFI safe version of [`LimitBehavior`].
+#[repr(C, u8)]
+#[derive(Debug)]
+pub enum FFI_LimitBehavior {
+    Stops,
+    Limit {
+        skip: usize,
+        fetch: FFI_Option<usize>,
+    },
+    CopyToChildren,
+    MoveToInput,
+    Merge,
+    Window(FFI_Option<FFI_WindowLookahead>),
+}
+
+/// FFI safe version of [`WindowLookahead`].
+#[repr(C)]
+#[derive(Debug)]
+pub struct FFI_WindowLookahead {
+    min_rows: FFI_Option<usize>,
+    frame_end: usize,
+    relative: usize,
+}
+
+impl From<LimitBehavior> for FFI_LimitBehavior {
+    fn from(value: LimitBehavior) -> Self {
+        match value {
+            LimitBehavior::Stops => Self::Stops,
+            LimitBehavior::Limit { skip, fetch } => Self::Limit {
+                skip,
+                fetch: fetch.into(),
+            },
+            LimitBehavior::CopyToChildren => Self::CopyToChildren,
+            LimitBehavior::MoveToInput => Self::MoveToInput,
+            LimitBehavior::Merge => Self::Merge,
+            LimitBehavior::Window(lookahead) => Self::Window(
+                lookahead
+                    .map(|l| FFI_WindowLookahead {
+                        min_rows: l.min_rows.into(),
+                        frame_end: l.frame_end,
+                        relative: l.relative,
+                    })
+                    .into(),
+            ),
+        }
+    }
+}
+
+impl From<FFI_LimitBehavior> for LimitBehavior {
+    fn from(value: FFI_LimitBehavior) -> Self {
+        match value {
+            FFI_LimitBehavior::Stops => Self::Stops,
+            FFI_LimitBehavior::Limit { skip, fetch } => Self::Limit {
+                skip,
+                fetch: fetch.into(),
+            },
+            FFI_LimitBehavior::CopyToChildren => Self::CopyToChildren,
+            FFI_LimitBehavior::MoveToInput => Self::MoveToInput,
+            FFI_LimitBehavior::Merge => Self::Merge,
+            FFI_LimitBehavior::Window(lookahead) => Self::Window(
+                lookahead
+                    .map(|l| WindowLookahead {
+                        min_rows: l.min_rows.into(),
+                        frame_end: l.frame_end,
+                        relative: l.relative,
+                    })
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// FFI safe version of [`CardinalityEffect`].
+#[expect(non_camel_case_types)]
+#[repr(u8)]
+#[derive(Debug)]
+pub enum FFI_CardinalityEffect {
+    Unknown,
+    Equal,
+    LowerEqual,
+    GreaterEqual,
+}
+
+impl From<CardinalityEffect> for FFI_CardinalityEffect {
+    fn from(value: CardinalityEffect) -> Self {
+        match value {
+            CardinalityEffect::Unknown => Self::Unknown,
+            CardinalityEffect::Equal => Self::Equal,
+            CardinalityEffect::LowerEqual => Self::LowerEqual,
+            CardinalityEffect::GreaterEqual => Self::GreaterEqual,
+        }
+    }
+}
+
+impl From<FFI_CardinalityEffect> for CardinalityEffect {
+    fn from(value: FFI_CardinalityEffect) -> Self {
+        match value {
+            FFI_CardinalityEffect::Unknown => Self::Unknown,
+            FFI_CardinalityEffect::Equal => Self::Equal,
+            FFI_CardinalityEffect::LowerEqual => Self::LowerEqual,
+            FFI_CardinalityEffect::GreaterEqual => Self::GreaterEqual,
+        }
     }
 }
 
@@ -1325,6 +1497,108 @@ pub mod tests {
             "expected a hash repartition under the foreign aggregate:\n{display}"
         );
         check_plan_tree_sanity(&optimized, &config.options().optimizer)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_limit_behavior_round_trip() {
+        let lookahead = WindowLookahead {
+            min_rows: Some(1),
+            frame_end: 2,
+            relative: 3,
+        };
+        for behavior in [
+            LimitBehavior::Stops,
+            LimitBehavior::Limit {
+                skip: 1,
+                fetch: Some(2),
+            },
+            LimitBehavior::Limit {
+                skip: 1,
+                fetch: None,
+            },
+            LimitBehavior::CopyToChildren,
+            LimitBehavior::MoveToInput,
+            LimitBehavior::Merge,
+            LimitBehavior::Window(Some(lookahead)),
+            LimitBehavior::Window(None),
+        ] {
+            assert_eq!(behavior, FFI_LimitBehavior::from(behavior).into());
+        }
+    }
+
+    #[test]
+    fn test_ffi_execution_plan_limit_methods() -> Result<()> {
+        use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
+
+        let schema = Arc::new(arrow::datatypes::Schema::empty());
+
+        let leaf = export_empty_exec_over_ffi(&schema, None)?;
+        assert_eq!(leaf.fetch(), None);
+        assert!(leaf.with_fetch(Some(5)).is_none());
+        assert_eq!(leaf.limit_behavior(), LimitBehavior::Stops);
+        assert!(matches!(
+            leaf.cardinality_effect(),
+            CardinalityEffect::Unknown
+        ));
+
+        let merge = Arc::new(CoalescePartitionsExec::new(leaf));
+        let mut ffi = FFI_ExecutionPlan::new(merge, None);
+        ffi.library_marker_id = crate::mock_foreign_marker_id;
+        let merge: Arc<dyn ExecutionPlan> = (&ffi).try_into()?;
+        assert_eq!(merge.fetch(), None);
+        assert_eq!(merge.limit_behavior(), LimitBehavior::Merge);
+        assert!(matches!(
+            merge.cardinality_effect(),
+            CardinalityEffect::Equal
+        ));
+
+        let limited = merge.with_fetch(Some(5)).expect("merge supports fetch");
+        assert_eq!(limited.fetch(), Some(5));
+        assert!(matches!(
+            limited.cardinality_effect(),
+            CardinalityEffect::LowerEqual
+        ));
+
+        Ok(())
+    }
+
+    /// A sort must not move below a foreign limit: that changes which rows the
+    /// limit keeps.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn test_sort_stays_above_foreign_limit() -> Result<()> {
+        use datafusion::arrow::array::record_batch;
+        use datafusion::assert_batches_eq;
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+        use datafusion::prelude::SessionContext;
+        use datafusion_physical_expr::PhysicalSortExpr;
+        use datafusion_physical_expr::expressions::Column;
+        use datafusion_physical_optimizer::PhysicalOptimizerRule;
+        use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
+
+        let ctx = SessionContext::new();
+        let batch = record_batch!(("a", Int32, [5, 4, 3, 2, 1]))?;
+        let scan = ctx.read_batch(batch)?.create_physical_plan().await?;
+
+        // SELECT * FROM (SELECT * FROM t LIMIT 2 OFFSET 1) ORDER BY a
+        let limit = Arc::new(GlobalLimitExec::new(scan, 1, Some(2)));
+        let mut ffi = FFI_ExecutionPlan::new(limit, None);
+        ffi.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign: Arc<dyn ExecutionPlan> = (&ffi).try_into()?;
+        let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
+        let plan = Arc::new(SortExec::new([sort_expr].into(), foreign));
+
+        let plan =
+            EnsureRequirements::new().optimize(plan, ctx.state().config_options())?;
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_batches_eq!(
+            ["+---+", "| a |", "+---+", "| 3 |", "| 4 |", "+---+"],
+            &batches
+        );
 
         Ok(())
     }

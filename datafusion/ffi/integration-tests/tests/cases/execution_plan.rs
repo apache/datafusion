@@ -15,11 +15,11 @@ mod tests {
     use datafusion_ffi::physical_expr::ForeignPhysicalExpr;
     use datafusion_ffi::tests::ForeignLibraryModule;
     use datafusion_ffi::tests::utils::{
-        get_byte_metrics_exec, get_module, get_module_copy,
+        get_byte_metrics_exec, get_module, get_module_copy, get_requirements_exec,
     };
     use datafusion_physical_expr_common::metrics::{MetricCategory, MetricValue};
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-    use datafusion_physical_plan::execution_plan::InvariantLevel;
+    use datafusion_physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
     use datafusion_physical_plan::{
         ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
     };
@@ -140,6 +140,30 @@ mod tests {
                 .any(|s| s == "stream_memory_usage{partition=0}=2.0 KB"),
             "stream_memory_usage should survive the FFI round trip byte-formatted, got: {rendered:?}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_execution_plan_with_fetch_cross_library() -> Result<(), DataFusionError> {
+        let plan = get_requirements_exec(true)?;
+        let plan: Arc<dyn ExecutionPlan> = (&plan).try_into()?;
+        assert!(plan.with_fetch(Some(5)).is_none());
+
+        let sort = plan.children()[0];
+        assert!(sort.is::<ForeignExecutionPlan>());
+        assert_eq!(sort.fetch(), None);
+        assert!(matches!(
+            sort.cardinality_effect(),
+            CardinalityEffect::Equal
+        ));
+
+        let top_k = sort.with_fetch(Some(5)).expect("sort supports fetch");
+        assert_eq!(top_k.fetch(), Some(5));
+        assert!(matches!(
+            top_k.cardinality_effect(),
+            CardinalityEffect::LowerEqual
+        ));
 
         Ok(())
     }
