@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# A streaming join derives pruning bounds from the join filter. A bound that
+# overflows must not prune rows that can still match.
+# https://github.com/apache/datafusion/issues/28703
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.execution.batch_size = 1;
+
+# Timestamp - interval overflows above the maximum timestamp
+
+statement ok
+COPY (VALUES (1, TIMESTAMP '2262-04-11T23:47:16.854775807'),
+             (2, TIMESTAMP '2023-01-01T00:00:00'))
+TO 'test_files/scratch/join_pruning_overflow/desc_left.csv'
+STORED AS CSV;
+
+statement ok
+COPY (VALUES (2, TIMESTAMP '2023-01-01T00:00:00'))
+TO 'test_files/scratch/join_pruning_overflow/desc_right.csv'
+STORED AS CSV;
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE desc_left (column1 INT, column2 TIMESTAMP)
+STORED AS CSV
+WITH ORDER (column2 DESC)
+LOCATION 'test_files/scratch/join_pruning_overflow/desc_left.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE desc_right (column1 INT, column2 TIMESTAMP)
+STORED AS CSV
+WITH ORDER (column2 DESC)
+LOCATION 'test_files/scratch/join_pruning_overflow/desc_right.csv'
+OPTIONS ('format.has_header' 'true');
+
+query TT
+EXPLAIN SELECT l.column1 FROM desc_left l JOIN desc_right r
+ON l.column1 = r.column1 AND l.column2 - INTERVAL '-1 second' >= r.column2;
+----
+<slt:ignore>SymmetricHashJoinExec<slt:ignore>
+
+query I
+SELECT l.column1 FROM desc_left l JOIN desc_right r
+ON l.column1 = r.column1 AND l.column2 - INTERVAL '-1 second' >= r.column2;
+----
+2
+
+# Timestamp + negative interval overflows below the minimum timestamp
+
+statement ok
+COPY (VALUES (1, TIMESTAMP '1970-01-02T00:00:00'),
+             (3, TIMESTAMP '1970-01-03T00:00:00'),
+             (2, TIMESTAMP '2023-01-01T00:00:00'))
+TO 'test_files/scratch/join_pruning_overflow/asc_left.csv'
+STORED AS CSV;
+
+statement ok
+COPY (VALUES (2, TIMESTAMP '1800-01-01T00:00:00'))
+TO 'test_files/scratch/join_pruning_overflow/asc_right.csv'
+STORED AS CSV;
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE asc_left (column1 INT, column2 TIMESTAMP)
+STORED AS CSV
+WITH ORDER (column2 ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/asc_left.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE asc_right (column1 INT, column2 TIMESTAMP)
+STORED AS CSV
+WITH ORDER (column2 ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/asc_right.csv'
+OPTIONS ('format.has_header' 'true');
+
+query I
+SELECT l.column1 FROM asc_left l JOIN asc_right r
+ON l.column1 = r.column1 AND l.column2 + INTERVAL '-109575 days' <= r.column2;
+----
+2
+
+statement ok
+DROP TABLE desc_left;
+
+statement ok
+DROP TABLE desc_right;
+
+statement ok
+DROP TABLE asc_left;
+
+statement ok
+DROP TABLE asc_right;
+
+# Overflow during join pruning can leave timestamp bounds with mismatched time zones.
+# https://github.com/apache/datafusion/issues/28640
+
+statement ok
+SET datafusion.execution.time_zone = 'America/New_York';
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (2, '2023-01-01T00:00:00Z'),
+        (1, '2262-04-11T23:47:16.854775807Z')
+    ) AS t(k, ts)
+)
+TO 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_lhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (2, '2023-01-02T00:00:00Z'),
+        (3, '2262-04-11T23:47:16.854775807Z')
+    ) AS t(k, ts)
+)
+TO 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_overflow_lhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_overflow_rhs (k INT, ts TIMESTAMP WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP
+SELECT l.ts, r.ts
+FROM shj_tz_overflow_lhs l
+JOIN shj_tz_overflow_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 second' <= r.ts;
+----
+2022-12-31T19:00:00-05:00 2023-01-01T19:00:00-05:00
+
+# Mismatched timestamp and duration units can trigger the same
+# time zone mismatch even on ordinary dates.
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_seconds_lhs (k INT, ts TIMESTAMP(0) WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_tz_seconds_rhs (k INT, ts TIMESTAMP(0) WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts ASC)
+LOCATION 'test_files/scratch/join_pruning_overflow/shj_tz_overflow_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+query PP
+SELECT l.ts, r.ts
+FROM shj_tz_seconds_lhs l
+JOIN shj_tz_seconds_rhs r
+  ON l.k = r.k
+ AND l.ts - INTERVAL '1 second' <= r.ts;
+----
+2022-12-31T19:00:00-05:00 2023-01-01T19:00:00-05:00
+
+statement ok
+DROP TABLE shj_tz_seconds_lhs;
+
+statement ok
+DROP TABLE shj_tz_seconds_rhs;
+
+statement ok
+DROP TABLE shj_tz_overflow_lhs;
+
+statement ok
+DROP TABLE shj_tz_overflow_rhs;
+
+statement ok
+RESET datafusion.execution.time_zone;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.batch_size;

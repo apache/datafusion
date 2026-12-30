@@ -222,12 +222,21 @@ const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
 const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
 
 fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+    let buffer_bytes =
+        datafusion_common::utils::memory::get_record_batch_memory_size(batch);
+    in_flight_batch_reservation_bytes(batch, buffer_bytes)
+}
+
+/// Bytes referenced by the rows, capped at the size of the batch's unique buffers.
+/// The coalesce queue also needs the buffer size to identify fully charged batches.
+pub(crate) fn in_flight_batch_reservation_bytes(
+    batch: &RecordBatch,
+    buffer_bytes: usize,
+) -> usize {
     let in_flight_bytes = batch
         .num_rows()
         .saturating_mul(MAX_IN_FLIGHT_STATE_BYTES_PER_ROW)
         .max(MIN_CHARGED_STATE_BATCH_BYTES);
-    let buffer_bytes =
-        datafusion_common::utils::memory::get_record_batch_memory_size(batch);
     if buffer_bytes <= in_flight_bytes {
         return 0;
     }
@@ -236,7 +245,8 @@ fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
     let sizes = crate::spill::spilled_row_sizes::SpilledRowSizes::new(batch);
     let bytes = (0..batch.num_rows())
         .map(|row| sizes.row(row))
-        .fold(0usize, usize::saturating_add);
+        .fold(0usize, usize::saturating_add)
+        .min(buffer_bytes);
     if bytes > in_flight_bytes { bytes } else { 0 }
 }
 
