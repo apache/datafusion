@@ -14,15 +14,15 @@ use datafusion_common::{JoinSide, JoinType, internal_datafusion_err};
 use datafusion_physical_expr::expressions::{Column, LambdaExpr, Literal};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
 use datafusion_physical_plan::filter::FilterExec;
+use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
-use datafusion_physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 use crate::PhysicalOptimizerRule;
 
-/// Rewrites an inner [`NestedLoopJoinExec`] or a [`CrossJoinExec`] whose input
+/// Rewrites an inner [`NestedLoopJoinExec`] whose input
 /// provably produces one row of literals into a [`FilterExec`] over the other
 /// input, with the literals substituted into the join filter, under a
 /// [`ProjectionExec`] that restores the join's output.
@@ -61,8 +61,6 @@ impl PhysicalOptimizerRule for EliminateConstantJoin {
             let rewritten = if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>()
             {
                 eliminate_nested_loop_join(join)?
-            } else if let Some(join) = plan.downcast_ref::<CrossJoinExec>() {
-                eliminate(join.left(), join.right(), None, None, &join.schema())?
             } else {
                 None
             };

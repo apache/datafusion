@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Name-keyed decoding for extension [`DataSource`]s, [`FileSource`]s and
-//! [`DataSink`]s.
+//! Name-keyed decoding for extension [`DataSource`]s, [`FileSource`]s,
+//! [`DataSink`]s and [`FileExtension`]s.
 //!
 //! A data source or file source that DataFusion does not define encodes the
 //! `extension` arm of its node: a name and an opaque payload. The decoder
@@ -17,16 +17,19 @@
 //! input and sort order.
 //!
 //! The registry is the session's shared [`ProtoDecoderRegistry`]. Each kind
-//! has its own name scope, so a plan, a data source, a file source and a sink
-//! can use the same name.
+//! has its own name scope, so for example a plan and a sink can use the same name.
 
 use std::sync::Arc;
 
 use datafusion_common::Result;
 use datafusion_physical_plan::proto::ExecutionPlanDecodeCtx;
 use datafusion_proto_models::ProtoDecoderRegistry;
+use datafusion_proto_models::protobuf::{
+    CustomFileExtensionNode, FileExtensionNode, file_extension_node::ExtensionType,
+};
 
 use crate::file::FileSource;
+use crate::file_extension::FileExtension;
 use crate::sink::DataSink;
 use crate::source::DataSource;
 use crate::table_schema::TableSchema;
@@ -254,6 +257,56 @@ pub trait ExtensionDataSinkFromProto: DataSink + Sized {
     }
 }
 
+/// Lets a custom [`FileExtension`] deserialize itself.
+///
+/// The two traits together carry an extension through protobuf:
+///
+/// - To serialize, [`FileExtension::try_to_proto`] returns
+///   [`Self::custom_node`], which holds [`Self::NAME`] and the payload.
+/// - To deserialize, DataFusion finds the type registered under that name and
+///   calls [`Self::try_from_proto`] with the payload.
+///
+/// The decoding session registers the type once:
+/// `config.update_extension(DeletedRows::register_proto)?`.
+///
+/// See the [`extension_crate` example] for a complete implementation.
+///
+/// [`extension_crate` example]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs
+pub trait FileExtensionFromProto: FileExtension + Sized {
+    /// The name this extension type is written and registered under.
+    ///
+    /// Namespace it with the owning crate, for example `"my_crate.DeletedRows"`.
+    const NAME: &'static str;
+
+    /// Rebuild the extension from the payload of its `custom` arm.
+    fn try_from_proto(
+        payload: &[u8],
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn FileExtension>>;
+
+    /// The message for an extension of this type: the `custom` arm, with
+    /// [`Self::NAME`] and `payload`.
+    fn custom_node(payload: Vec<u8>) -> FileExtensionNode {
+        FileExtensionNode {
+            extension_type: Some(ExtensionType::Custom(CustomFileExtensionNode {
+                name: Self::NAME.to_string(),
+                payload,
+            })),
+        }
+    }
+
+    /// Register this extension's decoder in `registry`, under [`Self::NAME`].
+    ///
+    /// Registering the same type twice is a no-op. A different type under a
+    /// name that is already taken is an error, and so is an empty name.
+    fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
+        registry.register_decoder::<dyn FileExtension, Self, FileExtensionDecoder>(
+            Self::NAME,
+            Self::try_from_proto,
+        )
+    }
+}
+
 // Private, so the stored decoder representation can change without a breaking
 // change. `register_proto` and the hidden `decode_*` functions use the same type.
 type DataSourceDecoder =
@@ -264,6 +317,26 @@ type DataSinkDecoder =
 
 type FileSourceDecoder =
     fn(&[u8], &TableSchema, &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn FileSource>>;
+
+type FileExtensionDecoder =
+    fn(&[u8], &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn FileExtension>>;
+
+/// Decode `payload` with the [`FileExtension`] decoder registered under `name`.
+///
+/// `None` means that no decoder is registered under `name`.
+///
+/// Not intended as public API: `datafusion-proto` is the only intended
+/// caller. It is `pub` only because that call crosses a crate boundary.
+#[doc(hidden)]
+pub fn decode_custom_file_extension(
+    registry: &ProtoDecoderRegistry,
+    name: &str,
+    payload: &[u8],
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Option<Result<Arc<dyn FileExtension>>> {
+    let decoder = registry.decoder::<dyn FileExtension, FileExtensionDecoder>(name)?;
+    Some(decoder(payload, ctx))
+}
 
 /// Decode `payload` with the extension [`DataSource`] decoder registered
 /// under `name`.

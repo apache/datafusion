@@ -687,14 +687,11 @@ where
     let values_index = 0;
     let element_index = 1;
 
-    for (row_index, offset_window) in list_array.offsets().windows(2).enumerate() {
+    for (row_index, &[start, end]) in list_array.offsets().array_windows().enumerate() {
         let (start, end) = if list_array.is_null(row_index) {
             (0, 0)
         } else {
-            (
-                offset_window[0].to_usize().unwrap(),
-                offset_window[1].to_usize().unwrap(),
-            )
+            (start.to_usize().unwrap(), end.to_usize().unwrap())
         };
         if is_append {
             mutable.try_extend(values_index, start, end)?;

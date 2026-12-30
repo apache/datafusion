@@ -1,0 +1,12 @@
+description = "Read two fields from Parquet structs: narrow evolving, wide evolving, and wide matching schemas."
+
+[path_replacements]
+DATA_DIR = "../../data"
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- wide_struct --result-mode validate"
+description = "Run all three cases and validate their results."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- wide_struct --subgroup wide_evolving"
+description = "Run only the wide schema-adaptation case."
