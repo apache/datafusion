@@ -1353,6 +1353,18 @@ impl AggregateExec {
         partition: usize,
         context: &Arc<TaskContext>,
     ) -> Result<StreamType> {
+        // Grouping sets are rejected below for stages consuming partial state
+        if self.mode.input_mode() == AggregateInputMode::Partial
+            && self.group_by().is_single()
+        {
+            validate_input_state_types(
+                self.mode,
+                self.group_by(),
+                self.aggr_expr(),
+                &self.input.schema(),
+            )?;
+        }
+
         if self.group_by().is_true_no_grouping() {
             return Ok(StreamType::AggregateStream(AggregateStream::new(
                 self, context, partition,
@@ -3244,6 +3256,69 @@ pub fn aggregate_expressions(
                 })
                 .collect()
         }
+    }
+}
+
+/// Checks that the state columns of `child_schema` have the array types that
+/// `aggr_expr` expects to merge. Columns are matched by position, as during
+/// execution. Without this check a mismatched type panics in `merge_batch`.
+///
+/// This runs at execution rather than construction: plans whose input does not
+/// carry partial state can still be built and serialized.
+fn validate_input_state_types(
+    mode: AggregateMode,
+    group_by: &PhysicalGroupBy,
+    aggr_expr: &[Arc<AggregateFunctionExpr>],
+    child_schema: &Schema,
+) -> Result<()> {
+    let columns = aggregate_expressions(aggr_expr, &mode, group_by.num_group_exprs())?;
+    for (aggr, columns) in aggr_expr.iter().zip(&columns) {
+        for (field, column) in aggr.state_fields()?.iter().zip(columns) {
+            let actual = column.data_type(child_schema)?;
+            if !same_array_type(field.data_type(), &actual) {
+                return internal_err!(
+                    "AggregateExec state column '{}' expects type {}, but the child produces {actual}",
+                    field.name(),
+                    field.data_type()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether two types are backed by the same Arrow array types. Unlike `==`, this
+/// ignores nested field names, nullability and metadata.
+fn same_array_type(left: &DataType, right: &DataType) -> bool {
+    use DataType::*;
+
+    match (left, right) {
+        (List(a), List(b))
+        | (LargeList(a), LargeList(b))
+        | (ListView(a), ListView(b))
+        | (LargeListView(a), LargeListView(b)) => {
+            same_array_type(a.data_type(), b.data_type())
+        }
+        (FixedSizeList(a, a_len), FixedSizeList(b, b_len)) => {
+            a_len == b_len && same_array_type(a.data_type(), b.data_type())
+        }
+        (Struct(a), Struct(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| same_array_type(a.data_type(), b.data_type()))
+        }
+        (Map(a, a_sorted), Map(b, b_sorted)) => {
+            a_sorted == b_sorted && same_array_type(a.data_type(), b.data_type())
+        }
+        (Dictionary(a_key, a_value), Dictionary(b_key, b_value)) => {
+            same_array_type(a_key, b_key) && same_array_type(a_value, b_value)
+        }
+        (RunEndEncoded(a_ends, a_values), RunEndEncoded(b_ends, b_values)) => {
+            same_array_type(a_ends.data_type(), b_ends.data_type())
+                && same_array_type(a_values.data_type(), b_values.data_type())
+        }
+        _ => left == right,
     }
 }
 
@@ -10750,5 +10825,74 @@ mod tests {
         +-----+
         ");
         Ok(())
+    }
+
+    #[test]
+    fn execute_rejects_state_type_mismatch() -> Result<()> {
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int32, false),
+            Field::new("x", DataType::Int64, false),
+        ]));
+        let aggr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("x", &input_schema)?])
+                .schema(Arc::clone(&input_schema))
+                .alias("sum_x")
+                .build()?,
+        );
+
+        for mode in [
+            AggregateMode::Final,
+            AggregateMode::FinalPartitioned,
+            AggregateMode::PartialReduce,
+        ] {
+            for grouped in [false, true] {
+                let mut group_by = PhysicalGroupBy::default();
+                let mut state_fields = vec![];
+                if grouped {
+                    group_by = PhysicalGroupBy::new_single(vec![(
+                        col("g", &input_schema)?,
+                        "g".to_string(),
+                    )]);
+                    state_fields.push(Field::new("g", DataType::Int32, false));
+                }
+                state_fields.push(Field::new("sum", DataType::UInt64, true));
+                let child = Arc::new(EmptyExec::new(Arc::new(Schema::new(state_fields))));
+
+                // Construction succeeds; only execution needs the state columns
+                let aggregate = AggregateExec::try_new(
+                    mode,
+                    group_by,
+                    vec![Arc::clone(&aggr)],
+                    vec![None],
+                    child,
+                    Arc::clone(&input_schema),
+                )?;
+                let err = aggregate
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .err()
+                    .expect("mismatched state column must be rejected");
+                assert_contains!(err.to_string(), "expects type Int64");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn state_type_check_ignores_nested_names_and_nullability() {
+        let list = |name: &str, data_type, nullable| {
+            DataType::List(Arc::new(Field::new(name, data_type, nullable)))
+        };
+        assert!(same_array_type(
+            &list("item", DataType::Int32, true),
+            &list("element", DataType::Int32, false)
+        ));
+        assert!(!same_array_type(
+            &list("item", DataType::Int32, true),
+            &list("item", DataType::Int64, true)
+        ));
+        assert!(!same_array_type(
+            &DataType::Decimal128(10, 2),
+            &DataType::Decimal128(12, 2)
+        ));
     }
 }
