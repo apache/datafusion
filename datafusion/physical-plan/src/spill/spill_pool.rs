@@ -52,6 +52,8 @@ struct SpillPoolShared {
     /// is greater than zero, readers should assume batches may still be pushed. This prevents
     /// premature EOF signaling.
     remaining_writer_count: usize,
+    /// Whether the single reader has been dropped.
+    reader_dropped: bool,
 }
 
 impl SpillPoolShared {
@@ -63,6 +65,7 @@ impl SpillPoolShared {
             waker: None,
             open_write_files: VecDeque::new(),
             remaining_writer_count: 1,
+            reader_dropped: false,
         }
     }
 
@@ -199,6 +202,9 @@ impl SpillPoolSink {
 
         // Fine-grained locking: Lock shared state briefly for queue access
         let mut shared = self.shared.lock();
+        if shared.reader_dropped {
+            return Ok(());
+        }
 
         // Create new file if there is none available to append to
         let write_file = if !shared.open_write_files.is_empty() {
@@ -225,6 +231,9 @@ impl SpillPoolSink {
 
             // Re-acquire lock and push to shared queue
             shared = self.shared.lock();
+            if shared.reader_dropped {
+                return Ok(());
+            }
             shared.new_files.push_back(Arc::clone(&file_shared));
             shared.wake(); // Wake readers waiting for new files
             file_shared
@@ -268,7 +277,9 @@ impl SpillPoolSink {
             drop(file_shared);
             // Put back the current file for further writing
             let mut shared = self.shared.lock();
-            shared.open_write_files.push_back(write_file);
+            if !shared.reader_dropped {
+                shared.open_write_files.push_back(write_file);
+            }
         }
 
         Ok(())
@@ -715,6 +726,24 @@ impl SpillPoolReader {
             files: VecDeque::new(),
             schema,
         }
+    }
+}
+
+impl Drop for SpillPoolReader {
+    fn drop(&mut self) {
+        let (new_files, open_write_files) = {
+            let mut shared = self.shared.lock();
+            shared.reader_dropped = true;
+            shared.waker = None;
+            (
+                mem::take(&mut shared.new_files),
+                mem::take(&mut shared.open_write_files),
+            )
+        };
+
+        self.files.clear();
+        drop(new_files);
+        drop(open_write_files);
     }
 }
 
@@ -1831,6 +1860,36 @@ mod tests {
                 self.release.wait();
             }
         }
+    }
+
+    #[test]
+    fn dropping_reader_reclaims_in_flight_file() -> Result<()> {
+        let (other_writes_tx, _other_writes) = mpsc::channel();
+        let gate = Arc::new(WriteGate {
+            taken: AtomicBool::new(false),
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            other_writes: other_writes_tx,
+        });
+        let write_hook: WriteHook = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move || gate.hold_if_first())
+        };
+        let (spill_manager, disk_manager) = spill_manager_with_io_hooks(
+            write_hook,
+            Arc::new(|| ReadBehavior::Delay(Duration::ZERO)),
+        )?;
+        let (writer, reader) = spsc_channel(1024 * 1024, spill_manager);
+
+        let writer =
+            std::thread::spawn(move || writer.push_batch(&create_test_batch(0, 10)));
+        gate.entered.wait();
+        drop(reader);
+        gate.release.wait();
+        writer.join().unwrap()?;
+
+        assert_eq!(disk_manager.used_disk_space(), 0);
+        Ok(())
     }
 
     /// Regression test for <https://github.com/apache/datafusion/issues/24883>.

@@ -4754,6 +4754,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_polled_output_releases_spill_quota() -> Result<()> {
+        let batch1 = RecordBatch::try_new(
+            test_schema(false),
+            vec![Arc::new(UInt32Array::from(vec![1; 256]))],
+        )?;
+        let batch2 = batch1.clone();
+        let batch3 = RecordBatch::try_new(
+            test_schema(false),
+            vec![Arc::new(UInt32Array::from(vec![3; 256]))],
+        )?;
+        let schema = batch1.schema();
+        let input = Arc::new(
+            BarrierExec::new(vec![vec![batch1, batch2, batch3]], Arc::clone(&schema))
+                .with_batch_barrier(),
+        );
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(1, 1.0)
+            .with_max_temp_directory_size(2_400)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let exec = RepartitionExec::try_new(
+            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
+            u32_range_partitioning(&schema, SortOptions::default(), vec![2])?,
+        )?
+        .with_batch_size(256)?;
+
+        let mut output0 = exec.execute(0, Arc::clone(&task_ctx))?;
+        let output1 = exec.execute(1, Arc::clone(&task_ctx))?;
+
+        assert!(futures::poll!(output0.next()).is_pending());
+        input.wait().await;
+        input.wait_batch().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while exec.metrics().unwrap().spilled_rows().unwrap_or(0) < 256 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first batch should spill before its output is dropped");
+
+        drop(output0);
+        input.wait_batch().await;
+        input.wait_batch().await;
+
+        let batches = crate::common::collect(output1).await?;
+        assert_eq!(partition_row_count(&batches), 256);
+        assert!(
+            collect_partition_u32_values(&batches)
+                .into_iter()
+                .all(|value| value == Some(3))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn repartition_with_panic_in_stream() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
         let input = Arc::new(PanicExec::new(test_schema(true), 2));
