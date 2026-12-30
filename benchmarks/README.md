@@ -184,6 +184,11 @@ You can also compare two results files directly:
 uv run ./benchmarks/compare.py benchmarks/results/main/tpch_sf1.json benchmarks/results/mybranch/tpch_sf1.json
 ```
 
+Each results file also splits the time of every iteration into planning and
+execution. Pass `--metric plan_elapsed` or `--metric execute_elapsed` to compare
+one of them. A change that makes planning faster and execution slower can look
+like no change in the total time.
+
 The `compare_tpch.sh` and `compare_tpcds.sh` scripts do all of this for you:
 
 ```shell
