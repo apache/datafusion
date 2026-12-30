@@ -6,11 +6,9 @@ use crate::{
     config::SessionConfig, memory_pool::MemoryPool, registry::FunctionRegistry,
     runtime_env::RuntimeEnv,
 };
-use datafusion_common::memory_tracking::MemoryAccount;
 use datafusion_common::{Result, internal_datafusion_err, plan_datafusion_err};
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
-use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::{collections::HashMap, sync::Arc};
 
@@ -39,8 +37,6 @@ use std::{collections::HashMap, sync::Arc};
 /// [`ExecutionProps`]: datafusion_expr::execution_props::ExecutionProps
 #[derive(Debug)]
 pub struct TaskContext {
-    /// Keep completed contributions even after the corresponding stream drops.
-    tracked_memory: Mutex<Vec<(&'static str, usize, MemoryAccount)>>,
     /// Session Id
     session_id: String,
     /// Optional task identity
@@ -65,7 +61,6 @@ impl Default for TaskContext {
 
         // Create a default task context, mostly useful for testing
         Self {
-            tracked_memory: Default::default(),
             session_id: "DEFAULT".to_string(),
             task_id: None,
             session_config: SessionConfig::new(),
@@ -96,7 +91,6 @@ impl TaskContext {
         runtime: Arc<RuntimeEnv>,
     ) -> Self {
         Self {
-            tracked_memory: Default::default(),
             session_id,
             task_id,
             session_config,
@@ -111,35 +105,6 @@ impl TaskContext {
     /// Return the SessionConfig associated with this [TaskContext]
     pub fn session_config(&self) -> &SessionConfig {
         &self.session_config
-    }
-
-    /// Separate executions, including two plan nodes of the same kind and partition,
-    /// must not publish each other's traffic in their metrics.
-    #[doc(hidden)]
-    pub fn operator_memory(&self, name: &'static str, partition: usize) -> MemoryAccount {
-        let account = MemoryAccount::default();
-        self.tracked_memory
-            .lock()
-            .push((name, partition, account.clone()));
-        account
-    }
-
-    /// Contributions of instrumented operations, including completed ones.
-    /// Reusing a context accumulates executions; use a fresh context for each query.
-    #[doc(hidden)]
-    pub fn tracked_memory(&self) -> Vec<(&'static str, usize, MemoryAccount)> {
-        self.tracked_memory.lock().clone()
-    }
-
-    /// Net bytes across tracked collections, not all memory in the query.
-    /// Concurrent updates are not a consistent snapshot until workers quiesce.
-    #[doc(hidden)]
-    pub fn tracked_net_bytes(&self) -> isize {
-        self.tracked_memory
-            .lock()
-            .iter()
-            .map(|(_, _, account)| account.net_bytes())
-            .sum()
     }
 
     /// Return the `session_id` of this [TaskContext]

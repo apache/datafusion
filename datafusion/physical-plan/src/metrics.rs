@@ -8,19 +8,16 @@
 pub use datafusion_physical_expr_common::metrics::*;
 
 use datafusion_common::memory_tracking::MemoryAccount;
-use datafusion_execution::TaskContext;
 use std::any::Any;
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
-/// Register one live view of the counters, not three independent measurements.
+/// Each execution gets its own counters, even when the partition number repeats.
 pub(crate) fn track_memory(
-    context: &TaskContext,
     metrics: &ExecutionPlanMetricsSet,
-    name: &'static str,
     partition: usize,
 ) -> MemoryAccount {
-    let account = context.operator_memory(name, partition);
+    let account = MemoryAccount::default();
     MetricBuilder::new(metrics)
         .with_category(MetricCategory::Bytes)
         .with_partition(partition)
@@ -33,6 +30,26 @@ pub(crate) fn track_memory(
 
 #[derive(Default, Debug)]
 struct AllocationMetric(MemoryAccount);
+
+#[cfg(test)]
+pub(crate) fn allocation_stats(
+    metrics: &MetricsSet,
+) -> Vec<datafusion_common::memory_tracking::AllocationStats> {
+    metrics
+        .iter()
+        .filter_map(|metric| match metric.value() {
+            MetricValue::Custom { name, value } if name == "tracked_memory" => Some(
+                value
+                    .as_any()
+                    .downcast_ref::<AllocationMetric>()
+                    .unwrap()
+                    .0
+                    .stats(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
 
 impl Display for AllocationMetric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

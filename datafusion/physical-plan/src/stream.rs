@@ -29,13 +29,11 @@ use tokio::sync::mpsc::{Receiver, Sender};
 /// worker runs them. An upstream tracked stream temporarily replaces the TLS
 /// counters, so a parent's measurements exclude its inputs.
 pub(crate) fn track_stream(
-    context: &TaskContext,
     metrics: &ExecutionPlanMetricsSet,
-    name: &'static str,
     partition: usize,
     build: impl FnOnce() -> Result<SendableRecordBatchStream>,
 ) -> Result<SendableRecordBatchStream> {
-    let account = super::metrics::track_memory(context, metrics, name, partition);
+    let account = super::metrics::track_memory(metrics, partition);
     let input = account.measure(build)?;
     Ok(Box::pin(TrackedStream {
         account,
@@ -799,11 +797,11 @@ mod test {
     #[tokio::test]
     async fn nested_streams_charge_plain_collections_only_to_the_active_operator()
     -> Result<()> {
+        use crate::metrics::allocation_stats;
         use datafusion_common::memory_tracking::{AllocationStats, prelude::*};
-        let context = TaskContext::default();
         let metrics = ExecutionPlanMetricsSet::new();
-        let mut stream = track_stream(&context, &metrics, "parent", 0, || {
-            let mut child = track_stream(&context, &metrics, "child", 0, || {
+        let mut stream = track_stream(&metrics, 0, || {
+            let mut child = track_stream(&metrics, 0, || {
                 let mut v = Vec::<u8>::with_capacity(16);
                 let source = futures::stream::poll_fn(move |_| {
                     v.reserve_exact(32);
@@ -817,26 +815,13 @@ mod test {
             });
             Ok(Box::pin(RecordBatchStreamAdapter::new(schema(), source)))
         })?;
-        assert_eq!(context.tracked_net_bytes(), 16);
+        let tracked = || allocation_stats(&metrics.clone_inner());
+        let stats = |allocated, freed| AllocationStats { allocated, freed };
+        assert_eq!(tracked(), [stats(0, 0), stats(16, 0)]);
         assert!(futures::poll!(stream.next()).is_pending());
-        assert_eq!(context.tracked_net_bytes(), 32);
+        assert_eq!(tracked(), [stats(8, 8), stats(32, 0)]);
         drop(stream);
-        let accounts = context.tracked_memory();
-        assert_eq!(
-            accounts[0].2.stats(),
-            AllocationStats {
-                allocated: 8,
-                freed: 8
-            }
-        );
-        assert_eq!(
-            accounts[1].2.stats(),
-            AllocationStats {
-                allocated: 32,
-                freed: 32
-            }
-        );
-        assert_eq!(context.tracked_net_bytes(), 0);
+        assert_eq!(tracked(), [stats(8, 8), stats(32, 32)]);
         Ok(())
     }
 

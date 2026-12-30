@@ -557,13 +557,7 @@ impl ExecutionPlan for PartitionedTopKExec {
             )))
         };
         if matches!(self.fn_kind, WindowFnKind::DenseRank) {
-            crate::stream::track_stream(
-                &context,
-                &self.metrics_set,
-                Self::static_name(),
-                partition,
-                build,
-            )
+            crate::stream::track_stream(&self.metrics_set, partition, build)
         } else {
             build()
         }

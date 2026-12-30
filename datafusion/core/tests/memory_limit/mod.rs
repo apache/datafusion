@@ -1364,16 +1364,7 @@ async fn run_adapter_query(
     );
 
     let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
-    let task = ctx.task_ctx();
-    let batches = collect_batches(Arc::clone(&plan), Arc::clone(&task)).await?;
-    let accounts = task.tracked_memory();
-    let [(_, _, account)] = accounts.as_slice() else {
-        panic!(
-            "expected one account for the single aggregate, including spill replay: {accounts:?}"
-        );
-    };
-    assert!(account.stats().allocated >= ADAPTER_RETAINED_BYTES);
-    assert_eq!(task.tracked_net_bytes(), 0);
+    let batches = collect_batches(Arc::clone(&plan), ctx.task_ctx()).await?;
 
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, ADAPTER_GROUPS as usize);
