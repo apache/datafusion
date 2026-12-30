@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS tags_t;
+DROP TABLE IF EXISTS plain_t;
