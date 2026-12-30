@@ -297,6 +297,98 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ordering_carried_and_validated() -> Result<()> {
+        use datafusion_physical_expr::LexOrdering;
+        use datafusion_physical_expr::expressions::{Column, PhysicalSortExpr};
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("a", arrow::datatypes::DataType::Int32, false),
+        ]));
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        )
+            as Arc<dyn PhysicalExpr>)])
+        .unwrap();
+
+        // Default: no ordering reported.
+        let plain = EmptyExec::new(Arc::clone(&schema));
+        assert!(plain.properties().output_ordering().is_none());
+
+        // Declared ordering is reported.
+        let ordered = EmptyExec::new(Arc::clone(&schema))
+            .try_with_sort_information(vec![ordering.clone()])?;
+        assert_eq!(ordered.properties().output_ordering(), Some(&ordering));
+
+        Ok(())
+    }
+
+    #[test]
+    fn union_keeps_ordering_with_declared_empty() -> Result<()> {
+        use crate::execution_plan::ExecutionPlanProperties;
+        use crate::union::UnionExec;
+        use arrow::array::Int32Array;
+        use arrow::record_batch::RecordBatch;
+        use datafusion_physical_expr::LexOrdering;
+        use datafusion_physical_expr::expressions::{Column, PhysicalSortExpr};
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("a", arrow::datatypes::DataType::Int32, false),
+        ]));
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+            Column::new("a", 0),
+        )
+            as Arc<dyn PhysicalExpr>)])
+        .unwrap();
+
+        // Sorted input beside a declared empty: the union keeps the ordering.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )?;
+        let partitions = vec![vec![batch]];
+        let sorted: Arc<dyn ExecutionPlan> = Arc::new(
+            test::TestMemoryExec::try_new(&partitions, Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![ordering.clone()])?,
+        );
+        let ordered_empty: Arc<dyn ExecutionPlan> = Arc::new(
+            EmptyExec::new(Arc::clone(&schema))
+                .try_with_sort_information(vec![ordering.clone()])?,
+        );
+        let union = UnionExec::try_new(vec![Arc::clone(&sorted), ordered_empty])?;
+        assert_eq!(union.output_ordering(), Some(&ordering));
+        assert_eq!(union.pipeline_behavior(), EmissionType::Incremental);
+
+        // Without a declaration the empty input hides the ordering (today).
+        let plain_empty: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let union_plain = UnionExec::try_new(vec![sorted, plain_empty])?;
+        assert!(union_plain.output_ordering().is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_rejects_unknown_column() -> Result<()> {
+        use datafusion_physical_expr::LexOrdering;
+        use datafusion_physical_expr::expressions::{Column, PhysicalSortExpr};
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("a", arrow::datatypes::DataType::Int32, false),
+        ]));
+        let bad = LexOrdering::new([PhysicalSortExpr::new_default(
+            Arc::new(Column::new("nope", 7)) as Arc<dyn PhysicalExpr>,
+        )])
+        .unwrap();
+
+        assert!(
+            EmptyExec::new(schema)
+                .try_with_sort_information(vec![bad])
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn invalid_execute() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
