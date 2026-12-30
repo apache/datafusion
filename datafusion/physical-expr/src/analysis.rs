@@ -941,4 +941,46 @@ mod tests {
         );
         Ok(())
     }
+
+    // `b = 0` satisfies `a * b = 0` for every `a`, so neither range can shrink.
+    #[test]
+    fn test_analyze_integer_mul_zero_product() -> datafusion_common::Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            make_field("a", DataType::Int8),
+            make_field("b", DataType::Int8),
+        ]));
+        let df_schema = DFSchema::try_from(Arc::clone(&schema))?;
+        let a = Interval::make(Some(2_i8), Some(3_i8))?;
+        let b = Interval::make(Some(0_i8), Some(1_i8))?;
+        let boundaries = vec![
+            ExprBoundaries {
+                column: Column::new("a", 0),
+                interval: Some(a.clone()),
+                distinct_count: Precision::Inexact(2),
+            },
+            ExprBoundaries {
+                column: Column::new("b", 1),
+                interval: Some(b.clone()),
+                distinct_count: Precision::Inexact(2),
+            },
+        ];
+
+        let predicate = (col("a") * col("b")).eq(lit(0_i8));
+        let physical_expr = create_physical_expr(
+            &predicate,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        let output = analyze(
+            &physical_expr,
+            AnalysisContext::new(boundaries),
+            df_schema.as_ref(),
+        )?;
+
+        assert_eq!(output.boundaries[0].interval, Some(a));
+        assert_eq!(output.boundaries[1].interval, Some(b));
+        assert_eq!(output.selectivity, Some(1.0));
+        Ok(())
+    }
 }

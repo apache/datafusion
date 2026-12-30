@@ -2361,6 +2361,16 @@ mod tests {
             make_interval(Some(2.0_f64), Some(2.0))
         ))
     )]
+    #[case::float_div(
+        Operator::Divide,
+        make_interval(Some(2.0_f64), Some(2.0)),
+        make_interval(Some(0.0_f64), Some(8.0)),
+        make_interval(Some(2.0_f64), Some(2.0)),
+        Some((
+            make_interval(Some(4.0_f64), Some(4.0)),
+            make_interval(Some(2.0_f64), Some(2.0))
+        ))
+    )]
     fn test_propagate_arithmetic_integer_still_refines(
         #[case] op: Operator,
         #[case] parent: Interval,
