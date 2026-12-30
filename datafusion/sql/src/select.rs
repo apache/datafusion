@@ -20,10 +20,10 @@ use crate::utils::{
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result,
+    internal_datafusion_err, not_impl_err, plan_err,
 };
 use datafusion_common::{NullHandling, RecursionUnnestOption, UnnestOptions};
 use datafusion_expr::ExprSchemable;
@@ -35,12 +35,12 @@ use datafusion_expr::expr_rewriter::{
 };
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    conjunction, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
-    find_window_exprs, split_conjunction_owned,
+    conjunction, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    split_conjunction_owned,
 };
 use datafusion_expr::{
-    Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
-    LogicalPlanBuilderOptions, Partitioning, SortExpr,
+    Aggregate, Expr, Filter, GroupingSet, JoinConstraint, JoinType, LogicalPlan,
+    LogicalPlanBuilder, LogicalPlanBuilderOptions, Partitioning, SortExpr,
 };
 
 use indexmap::IndexMap;
@@ -1063,6 +1063,75 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         Ok((intermediate_plan, intermediate_select_exprs))
     }
 
+    /// Resolve a WHERE column against the current join tree. Leave missing or
+    /// ambiguous names to normal schema lookup for outer scopes and diagnostics.
+    /// Stop at derived tables, which can reuse aliases in unrelated USING clauses.
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn resolve_join_column(
+        &self,
+        plan: &LogicalPlan,
+        name: &str,
+    ) -> Result<Option<Expr>> {
+        let mut fields = plan.schema().iter().filter(|(_, f)| f.name() == name);
+        let Some(first) = fields.next() else {
+            return Ok(None);
+        };
+        if fields.next().is_none() {
+            return Ok(Some(Expr::Column(Column::from(first))));
+        }
+
+        let LogicalPlan::Join(join) = plan else {
+            return Ok(None);
+        };
+        let (left, right) = (&join.left, &join.right);
+        if matches!(
+            join.join_type,
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
+        ) || !right.schema().has_column_with_unqualified_name(name)
+        {
+            return self.resolve_join_column(left, name);
+        }
+        if matches!(
+            join.join_type,
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+        ) || !left.schema().has_column_with_unqualified_name(name)
+        {
+            return self.resolve_join_column(right, name);
+        }
+
+        if join.join_constraint != JoinConstraint::Using
+            || !join
+                .on
+                .iter()
+                .any(|(key, _)| key.get_as_join_column().is_some_and(|c| c.name == name))
+        {
+            return Ok(None);
+        }
+
+        // A child may itself expose a merged key from an earlier USING.
+        match join.join_type {
+            JoinType::Right => self.resolve_join_column(right, name),
+            JoinType::Full => {
+                let (Some(l), Some(r)) = (
+                    self.resolve_join_column(left, name)?,
+                    self.resolve_join_column(right, name)?,
+                ) else {
+                    return Ok(None);
+                };
+                let coalesce = self
+                    .context_provider
+                    .get_function_meta("coalesce")
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Unable to find expected 'coalesce' function"
+                        )
+                    })?;
+                Ok(Some(coalesce.call(vec![l, r])))
+            }
+            _ => self.resolve_join_column(left, name),
+        }
+    }
+
     pub(crate) fn plan_selection(
         &self,
         selection: Option<SQLExpr>,
@@ -1096,23 +1165,30 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     window_span,
                 )?;
 
-                let mut using_columns = HashSet::new();
-                expr_to_columns(&filter_expr, &mut using_columns)?;
                 let mut schema_stack: Vec<Vec<&DFSchema>> =
                     vec![vec![plan.schema()], fallback_schemas];
                 for sc in planner_context.outer_schemas_iter() {
                     schema_stack.push(vec![sc.as_ref()]);
                 }
 
-                let filter_expr = normalize_col_with_schemas_and_ambiguity_check(
-                    filter_expr,
-                    schema_stack
-                        .iter()
-                        .map(|sc| sc.as_slice())
-                        .collect::<Vec<&[&DFSchema]>>()
-                        .as_slice(),
-                    &[using_columns],
-                )?;
+                let schemas = schema_stack.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let filter_expr = filter_expr
+                    .transform(|expr| {
+                        let Expr::Column(col) = expr else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        if col.relation.is_none()
+                            && matches!(plan, LogicalPlan::Join(_))
+                            && let Some(key) =
+                                self.resolve_join_column(&plan, &col.name)?
+                        {
+                            return Ok(Transformed::yes(key));
+                        }
+                        let col = col
+                            .normalize_with_schemas_and_ambiguity_check(&schemas, &[])?;
+                        Ok(Transformed::yes(Expr::Column(col)))
+                    })?
+                    .data;
 
                 Ok(LogicalPlan::Filter(Filter::try_new(
                     filter_expr,
