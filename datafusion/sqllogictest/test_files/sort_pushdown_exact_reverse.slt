@@ -763,6 +763,49 @@ ORDER BY u.id DESC LIMIT 4;
 7 a
 7 a
 
+# Test 23: Ungrouped MAX over a probe-preserving HashJoinExec forwards inexact
+# sort pushdown so the probe scan sets `reverse_row_groups=true` without
+# `reverse_rows=true`.
+statement ok
+CREATE EXTERNAL TABLE single_not_null(id INT NOT NULL, category VARCHAR)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown_exact_reverse/single/'
+WITH ORDER (id ASC);
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+query TT
+EXPLAIN SELECT MAX(single_not_null.id) FROM join_dim RIGHT SEMI JOIN single_not_null
+ON join_dim.category = single_not_null.category;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(single_not_null.id)]]
+02)--Projection: single_not_null.id
+03)----RightSemi Join: join_dim.category = single_not_null.category
+04)------TableScan: join_dim projection=[category]
+05)------TableScan: single_not_null projection=[id, category]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[max(single_not_null.id)]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[max(single_not_null.id)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(category@0, category@1)], projection=[id@0]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC NULLS LAST], reverse_row_groups=true, dynamic_rg_pruning=eligible
+
+query I
+SELECT MAX(single_not_null.id) FROM join_dim RIGHT SEMI JOIN single_not_null
+ON join_dim.category = single_not_null.category;
+----
+9
+
+statement ok
+DROP TABLE single_not_null;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
 # Cleanup
 statement ok
 RESET datafusion.execution.parquet.enable_exact_reverse_scan;
