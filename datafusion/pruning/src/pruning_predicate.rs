@@ -1931,12 +1931,18 @@ fn build_compact_in_list_expr<R: StatisticsResolver>(
     )))
 }
 
-/// Returns whether a scalar has a defined comparison with itself.
+/// Returns whether `value` can safely bound statistics that omit NaN values.
 ///
-/// Using `partial_cmp` avoids a second supported-type list alongside the
-/// compact IN-list path, and rejects unordered values such as NaN.
+/// `ScalarValue` uses a total float ordering, so `partial_cmp` alone accepts
+/// NaN. Parquet statistics do not include NaN in their min/max bounds, so a
+/// range containing NaN could otherwise prune a container that contains it.
 fn is_totally_ordered_scalar(value: &ScalarValue) -> bool {
-    value.partial_cmp(value).is_some()
+    match value {
+        ScalarValue::Float16(Some(value)) => !value.is_nan(),
+        ScalarValue::Float32(Some(value)) => !value.is_nan(),
+        ScalarValue::Float64(Some(value)) => !value.is_nan(),
+        value => value.partial_cmp(value).is_some(),
+    }
 }
 
 /// Builds the statistics predicate for one comparison against an IN-list bound.
@@ -1948,12 +1954,7 @@ fn build_enclosing_range_bound<R: StatisticsResolver>(
     op: Operator,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Key>,
-) -> Option<(
-    Arc<dyn PhysicalExpr>,
-    Arc<dyn PhysicalExpr>,
-    Arc<dyn PhysicalExpr>,
-    Arc<dyn PhysicalExpr>,
-)> {
+) -> Option<Arc<dyn PhysicalExpr>> {
     let left_columns = StatisticsExprCount::from_expression(column_expr, ctx);
     let right_columns = StatisticsExprCount::from_expression(bound, ctx);
     let mut builder = PruningExpressionBuilder::try_new(
@@ -1967,11 +1968,7 @@ fn build_enclosing_range_bound<R: StatisticsResolver>(
     )
     .ok()?;
 
-    let min = builder.min_column_expr().ok()?;
-    let max = builder.max_column_expr().ok()?;
-    let non_null = column_has_non_nulls_expr(&mut builder).ok()?;
-    let predicate = build_statistics_expr(&mut builder).ok()?;
-    Some((predicate, min, max, non_null))
+    build_statistics_expr(&mut builder).ok()
 }
 
 /// Builds a conservative enclosing-range predicate for a large positive
@@ -1984,10 +1981,12 @@ fn build_enclosing_range_in_list_expr<R: StatisticsResolver>(
     properties: &mut PruningExpressionProperties,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     let mut bounds: Option<(&ScalarValue, &ScalarValue)> = None;
+    let mut contains_null = false;
     for item in in_list.list() {
         let literal = item.downcast_ref::<phys_expr::Literal>()?;
         let value = unwrap_scalar(literal.value());
         if value.is_null() {
+            contains_null = true;
             continue;
         }
         if !is_totally_ordered_scalar(value) {
@@ -2022,14 +2021,14 @@ fn build_enclosing_range_in_list_expr<R: StatisticsResolver>(
         let max_literal =
             Arc::new(phys_expr::Literal::new(max_value.clone())) as PhysicalExprRef;
 
-        let (lower_bound, min, max, non_null) = build_enclosing_range_bound(
+        let lower_bound = build_enclosing_range_bound(
             in_list.expr(),
             &min_literal,
             Operator::GtEq,
             ctx,
             required_columns,
         )?;
-        let (upper_bound, _, _, _) = build_enclosing_range_bound(
+        let upper_bound = build_enclosing_range_bound(
             in_list.expr(),
             &max_literal,
             Operator::LtEq,
@@ -2037,25 +2036,10 @@ fn build_enclosing_range_in_list_expr<R: StatisticsResolver>(
             required_columns,
         )?;
 
-        // Inverted statistics are unknown rather than evidence that the
-        // container cannot match. Keep them conservatively.
-        let inverted_bounds =
-            Arc::new(phys_expr::BinaryExpr::new(min, Operator::Gt, max));
-        let overlaps_range = Arc::new(phys_expr::BinaryExpr::new(
+        Some(Arc::new(phys_expr::BinaryExpr::new(
             lower_bound,
             Operator::And,
             upper_bound,
-        ));
-        let may_match = Arc::new(phys_expr::BinaryExpr::new(
-            inverted_bounds,
-            Operator::Or,
-            overlaps_range,
-        ));
-
-        Some(Arc::new(phys_expr::BinaryExpr::new(
-            non_null,
-            Operator::And,
-            may_match,
         )) as Arc<dyn PhysicalExpr>)
     })();
 
@@ -2064,9 +2048,11 @@ fn build_enclosing_range_in_list_expr<R: StatisticsResolver>(
         return None;
     }
 
-    // The enclosing range admits values in gaps between listed literals, so
-    // it cannot be inverted to prove that every row in a container matches.
-    properties.has_filter_semantics_only = true;
+    // A NULL member makes values outside the range UNKNOWN rather than FALSE,
+    // so they cannot support a full-match proof for the inverse predicate.
+    if contains_null {
+        properties.has_filter_semantics_only = true;
+    }
     result
 }
 
@@ -2248,10 +2234,9 @@ fn build_predicate_expression<R: StatisticsResolver>(
         }
     }
     if let Some(in_list) = expr.downcast_ref::<phys_expr::InListExpr>() {
-        // Keep the existing expression shape for lists of at most 20 values.
-        // This lower bound is a scope/compatibility choice, not a measured
-        // performance threshold; compact pruning is opt-in via a raised cap.
-        // The compact form covers both `IN` and `NOT IN`.
+        // Keep the existing per-value rewrite for lists within the configured
+        // cap that do not use the compact representation. Compact pruning is
+        // reserved for lists above the default threshold and covers IN/NOT IN.
         if in_list.list().len() > MAX_IN_LIST_SIZE
             && in_list.list().len() <= max_in_list_size
             && let Some(pruning_expr) =
@@ -5061,10 +5046,9 @@ mod tests {
                     !compact && !uses_enclosing_range,
                     "negated={negated}, limit={limit}"
                 );
-                assert_eq!(
+                assert!(
                     predicate.can_be_inverted_for_full_match(),
-                    !uses_enclosing_range,
-                    "negated={negated}, limit={limit}"
+                    "lists without NULL can be inverted; negated={negated}, limit={limit}"
                 );
                 assert!(
                     PruningPredicateBuilder::new()
@@ -5085,10 +5069,9 @@ mod tests {
                 negated,
                 "negated={negated}"
             );
-            assert_eq!(
+            assert!(
                 default.can_be_inverted_for_full_match(),
-                negated,
-                "negated={negated}"
+                "lists without NULL can be inverted; negated={negated}"
             );
         }
         Ok(())
@@ -5138,14 +5121,21 @@ mod tests {
             let default = PruningPredicateBuilder::new()
                 .with_file_schema(Arc::clone(&schema))
                 .try_build(Arc::clone(&physical))?;
-            assert!(is_always_true(default.predicate_expr()), "{expr}");
-            assert_eq!(default.prune(&stats)?, [true, true]);
-            assert!(default.can_be_inverted_for_full_match());
-            assert!(
+            if negated {
+                assert!(is_always_true(default.predicate_expr()), "{expr}");
+                assert_eq!(default.prune(&stats)?, [true, true]);
+                assert!(default.can_be_inverted_for_full_match());
+            } else {
+                assert!(!is_always_true(default.predicate_expr()), "{expr}");
+                assert_eq!(default.prune(&stats)?, [true, false]);
+                assert!(!default.can_be_inverted_for_full_match());
+            }
+            assert_eq!(
                 PruningPredicateBuilder::new()
                     .with_file_schema(Arc::clone(&schema))
                     .try_build_inverse(Arc::clone(&physical))?
                     .is_some(),
+                negated,
                 "{expr}"
             );
 
@@ -5300,7 +5290,7 @@ mod tests {
             .try_build(expr)?;
 
         assert_eq!(predicate.max_in_list_size(), MAX_IN_LIST_SIZE);
-        assert!(!predicate.can_be_inverted_for_full_match());
+        assert!(predicate.can_be_inverted_for_full_match());
 
         let stats = TestStatistics::new().with(
             "c1",
@@ -5365,7 +5355,7 @@ mod tests {
                 &schema,
             ))?;
         assert!(!is_always_true(predicate.predicate_expr()));
-        assert!(!predicate.can_be_inverted_for_full_match());
+        assert!(predicate.can_be_inverted_for_full_match());
         let stats = TestStatistics::new().with(
             "c1",
             ContainerStats::new_i32(

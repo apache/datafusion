@@ -748,6 +748,51 @@ async fn enclosing_range_parquet_pruning() {
     }
 }
 
+#[tokio::test]
+async fn enclosing_range_parquet_pruning_keeps_nan_rows() {
+    let values = [-5.0_f64, f64::NAN, -0.0, 0.0]
+        .into_iter()
+        .flat_map(|value| std::iter::repeat_n(value, ROWS_PER_UNIT))
+        .collect::<Vec<_>>();
+    let values = Arc::new(Float64Array::from(values)) as ArrayRef;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Float64,
+        false,
+    )]));
+    let mut list = (0..21)
+        .map(|value| ScalarValue::Float64(Some(value as f64)))
+        .collect::<Vec<_>>();
+    list.push(ScalarValue::Float64(Some(f64::NAN)));
+
+    for page_pruning in [false, true] {
+        let file = write_ordered_file(&schema, Arc::clone(&values), page_pruning);
+        let control = scan_ordered(&file, &schema, &list, 0, page_pruning, false).await;
+        let fallback = scan_ordered(&file, &schema, &list, 20, page_pruning, false).await;
+
+        control.assert_no_filter_interference();
+        fallback.assert_no_filter_interference();
+        assert_eq!(
+            pretty_format_batches(&fallback.batches)
+                .unwrap()
+                .to_string(),
+            pretty_format_batches(&control.batches).unwrap().to_string(),
+            "page_pruning={page_pruning}"
+        );
+        assert_eq!(
+            fallback
+                .batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            ROWS_PER_UNIT * 3,
+            "the NaN and signed-zero row groups must remain visible"
+        );
+        assert_eq!(fallback.pruned("row_groups_pruned_statistics"), 0);
+        assert_eq!(fallback.pruned("page_index_rows_pruned"), 0);
+    }
+}
+
 async fn check_in_list_with_null_preserves_filter_semantics(
     name: &str,
     values: ArrayRef,
