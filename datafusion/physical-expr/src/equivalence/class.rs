@@ -187,6 +187,29 @@ fn merge_constant(
     }
 }
 
+/// Returns the constant status of `expr` using only its own AST (no
+/// equivalence group lookup): `Literal`s, `Singleton` leaves, and
+/// non-volatile trees whose leaves are all `Literal` or `Singleton`.
+fn self_contained_constant(expr: &Arc<dyn PhysicalExpr>) -> Option<AcrossPartitions> {
+    if let Some(lit) = expr.downcast_ref::<Literal>() {
+        return Some(AcrossPartitions::Uniform(Some(lit.value().clone())));
+    }
+    if expr.is_volatile_node() {
+        return None;
+    }
+    let children = expr.children();
+    if children.is_empty() {
+        let singleton = expr
+            .get_properties(&[])
+            .is_ok_and(|props| props.sort_properties == SortProperties::Singleton);
+        return singleton.then_some(AcrossPartitions::Uniform(None));
+    }
+    for child in children {
+        self_contained_constant(child)?;
+    }
+    Some(AcrossPartitions::Uniform(None))
+}
+
 impl EquivalenceClass {
     /// Keeps what still holds on a join side whose unmatched rows are padded
     /// with NULLs: padded columns stay equal to each other, but constants and
@@ -222,8 +245,7 @@ impl EquivalenceClass {
     /// Inserts the expression without checking the canonical expression, so
     /// the caller must call `promote_sub_expressions` afterwards.
     fn insert(&mut self, expr: Arc<dyn PhysicalExpr>) {
-        if let Some(lit) = expr.downcast_ref::<Literal>() {
-            let expr_across = AcrossPartitions::Uniform(Some(lit.value().clone()));
+        if let Some(expr_across) = self_contained_constant(&expr) {
             self.constant = Some(merge_constant(self.constant.take(), expr_across));
         }
         self.exprs.insert(expr);
@@ -2025,6 +2047,33 @@ mod tests {
         let seven = AcrossPartitions::Uniform(Some(ScalarValue::Int32(Some(7))));
         group.add_constant(ConstExpr::new(col("a", &schema)?, seven.clone()));
         assert_eq!(group.is_expr_constant(&col("a", &schema)?), Some(seven));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_self_contained_constant_in_equivalence_class() -> Result<()> {
+        let schema = abc_schema();
+        let a = col("a", &schema)?;
+        let six_plus_one = binary(lit(6i32), Operator::Plus, lit(1i32), &schema)?;
+
+        // Both insertion orders record `cls.constant = Some(Uniform(None))`,
+        // keeping `cls.constant` and `is_expr_constant` in sync.
+        for (lhs, rhs) in [
+            (Arc::clone(&a), Arc::clone(&six_plus_one)),
+            (Arc::clone(&six_plus_one), Arc::clone(&a)),
+        ] {
+            let mut group = EquivalenceGroup::default();
+            group.add_equal_conditions(lhs, rhs);
+            assert_eq!(
+                group.is_expr_constant(&a),
+                Some(AcrossPartitions::Uniform(None))
+            );
+            assert_eq!(
+                group.get_equivalence_class(&a).unwrap().constant,
+                Some(AcrossPartitions::Uniform(None))
+            );
+        }
 
         Ok(())
     }
