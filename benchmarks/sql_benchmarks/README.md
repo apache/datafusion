@@ -168,6 +168,7 @@ The SQL benchmarking tool uses the following environment variables:
 | BENCH_PERSIST_RESULTS | true/false to persist benchmark results. Results will be persisted in csv format so be cognizant of the size of the results.                                                                                                                                                                                                                                   |
 | BENCH_VALIDATE        | true/false to validate benchmark results against persisted results or result_query's. If both `BENCH_PERSIST_RESULTS` and `BENCH_VALIDATE` are true, persist mode runs and validation is skipped.                                                                                                                                                              |
 | BENCH_RESULTS_FILE    | Criterion runs only: write a results JSON in the `benchmark_runner` `-o` format to this path. Each query records its peak memory pool reservation (`pool_peak_bytes`, only under a memory limit, including one set with `SET datafusion.runtime.memory_limit`) and no timings, which stay with Criterion. `bench.sh` sets it to `results/<name>/criterion/<file>.json`. |
+| BENCH_PHASES          | Criterion runs only: `true` adds a `<query>/plan` and a `<query>/execute` case next to each query. Each case runs the whole query, so the run takes about three times as long.                                                                                                                                                                                          |
 | DATA_DIR              | Root directory for benchmark data loaded by SQL benchmark files. When unset, uses `data` (relative to the benchmarks/ directory).                                                                                                                                                                                                                              |
 | SIMULATE_LATENCY      | Simulate object store latency to mimic remote storage (e.g. S3). Adds random latency in the range 20-200ms to each object store operation.                                                                                                                                                                                                                     |
 | MEM_POOL_TYPE         | The memory pool type to use, should be one of "fair" or "greedy".                                                                                                                                                                                                                                                                                              |
@@ -204,6 +205,10 @@ Some benchmarks use custom environment variables as outlined below:
 The runner executes SQL benchmarks with its basic runner by default. Pass
 `--criterion` to gather statistics with
 [Criterion](https://docs.rs/criterion/latest/criterion/).
+
+The basic runner prints and saves the planning and execution time of each iteration next to the total. With Criterion,
+set `BENCH_PHASES=true` to measure them as separate cases. Planning covers parsing through physical planning. DataFusion
+executes DDL and `SET` statements while it plans them, so a `run` directive that contains them counts them as planning.
 
 Each individual benchmark is represented by a `<name>.benchmark` file that contains a number of directives instructing
 the tool on how to load data, run initializations, run assertions, run the benchmark, optionally persist and
