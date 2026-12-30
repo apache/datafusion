@@ -30,3 +30,24 @@ SELECT g, MIN(lv), MAX(lv), MIN(llv), MAX(llv) FROM min_max_list_view GROUP BY g
 
 statement ok
 DROP TABLE min_max_list_view;
+
+# Sliding window frame: the third row retracts [1]
+statement ok
+CREATE TABLE min_max_list_view_window AS SELECT
+  i,
+  arrow_cast(l, 'ListView(Int64)') AS lv,
+  arrow_cast(l, 'LargeListView(Int64)') AS llv
+FROM (VALUES (1, [1]), (2, [3]), (3, [2])) AS t(i, l);
+
+query I????
+SELECT i, MIN(lv) OVER w, MAX(lv) OVER w, MIN(llv) OVER w, MAX(llv) OVER w
+FROM min_max_list_view_window
+WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+ORDER BY i;
+----
+1 [1] [1] [1] [1]
+2 [1] [3] [1] [3]
+3 [2] [3] [2] [3]
+
+statement ok
+DROP TABLE min_max_list_view_window;

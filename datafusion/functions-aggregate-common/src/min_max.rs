@@ -82,6 +82,11 @@ fn ensure_decimal_compatibility(
     }
 }
 
+/// Returns an error if `lhs` and `rhs` cannot be compared.
+///
+/// The error depends on which pairs of values an aggregate compares. For a union, the
+/// type id can decide the order without a comparison of the inner values, so the row
+/// order and the batch layout can decide if a query sees the error.
 fn min_max_generic_scalar(
     lhs: &ScalarValue,
     rhs: &ScalarValue,

@@ -49,17 +49,25 @@ SELECT DISTINCT g, MIN(m) OVER (PARTITION BY g), MAX(m) OVER (PARTITION BY g) FR
 
 # The best value moves between batches
 statement ok
+CREATE TABLE min_max_map_batches AS SELECT * FROM (VALUES
+  (MAP {'a': 2}),
+  (MAP {'a': 0}),
+  (MAP {'a': 3})
+) AS t(m);
+
+statement ok
 SET datafusion.execution.batch_size = 1;
 
 query ??
-SELECT MIN(m), MAX(m) FROM (
-  SELECT MAP {'a': abs(value - 3)} AS m FROM generate_series(1, 5)
-);
+SELECT MIN(m), MAX(m) FROM min_max_map_batches;
 ----
-{a: 0} {a: 2}
+{a: 0} {a: 3}
 
 statement ok
 RESET datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE min_max_map_batches;
 
 statement ok
 DROP TABLE min_max_map;
