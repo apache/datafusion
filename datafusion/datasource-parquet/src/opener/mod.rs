@@ -5901,6 +5901,41 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_dynamic_filter_rechecks_fully_matched_row_groups() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let (schema, file) = fully_matched_split_test_file(Arc::clone(&store)).await;
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0))],
+            logical2physical(&col("a").lt(lit(10i32)), &schema),
+        ));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(Arc::clone(&schema))
+            .with_projection_indices(&[0])
+            .with_predicate(Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>)
+            .with_pushdown_filters(true)
+            .with_row_group_stats_pruning(true)
+            .with_reverse_row_groups(true)
+            .with_metrics(metrics.clone())
+            .build();
+
+        let mut stream = open_file(&opener, file).await.unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), 3);
+        // All three groups passed a < 10. Now [4, 5, 6] needs the row
+        // filter, but [1, 2, 3] should still skip it.
+        dynamic
+            .update(logical2physical(&col("a").lt(lit(6i32)), &schema))
+            .unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![4, 5, 1, 2, 3]);
+        assert_eq!(
+            counter_metric_value(&metrics, "row_filter_skipped_fully_matched"),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn test_filter_toggles_preserve_external_row_selection() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         // For a > 5, the groups are fully matched, partially matched, then

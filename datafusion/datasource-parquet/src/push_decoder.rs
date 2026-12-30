@@ -50,6 +50,7 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
+use datafusion_pruning::PruningPredicate;
 
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
@@ -59,6 +60,7 @@ use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
 };
 use crate::row_group_filter::RowGroupPruningStatistics;
+use crate::statistics_expr::ParquetStatisticsKey;
 
 /// Shared options applied to the [`ParquetPushDecoderBuilder`] for a file
 /// scan, and to any later rebuilds performed via
@@ -243,6 +245,22 @@ impl RowGroupPruner {
             return false;
         };
 
+        self.prunes_all(pp.predicate(), row_group_indices)
+    }
+
+    fn fully_matches(&self, row_group_index: usize) -> bool {
+        self.pruning_predicate
+            .as_ref()
+            .and_then(|pp| pp.inverse())
+            .is_some_and(|inverse| self.prunes_all(inverse, &[row_group_index]))
+    }
+
+    fn prunes_all(
+        &self,
+        predicate: &PruningPredicate<ParquetStatisticsKey>,
+        row_group_indices: &[usize],
+    ) -> bool {
+        let file_metadata = self.parquet_metadata.file_metadata();
         let row_group_metadatas = row_group_indices
             .iter()
             .map(|&i| self.parquet_metadata.row_group(i))
@@ -257,13 +275,13 @@ impl RowGroupPruner {
             ),
         };
 
-        match pp.predicate().prune(&stats) {
+        match predicate.prune(&stats) {
             // `prune` returns `false` per container that the predicate proves
             // cannot contain matching rows. We can skip the run only when
             // every requested row group is in that state.
             Ok(values) => values.iter().all(|&keep| !keep),
             Err(e) => {
-                // The predicate was already built successfully (we hold `pp`);
+                // The predicate was already built successfully;
                 // this failure is in *evaluating* it against the row-group
                 // stats, so it belongs in the evaluation-errors counter, not
                 // creation-errors.
@@ -669,6 +687,14 @@ impl PushDecoderStreamState {
             } else {
                 kept.push_back(entry);
             }
+        }
+        // A tighter dynamic filter can invalidate a full match proven at
+        // file open. Only the next group controls the decoder's row filter.
+        if self.row_filter_context.is_some()
+            && let Some(next) = kept.front_mut()
+            && next.fully_matched
+        {
+            next.fully_matched = pruner.fully_matches(next.rg_index);
         }
         self.rg_plan = kept;
         pruned_count
