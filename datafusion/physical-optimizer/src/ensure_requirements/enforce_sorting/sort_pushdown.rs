@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
 
+use arrow::compute::SortOptions;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{HashSet, JoinSide, Result, internal_err};
+use datafusion_common::{HashSet, JoinSide, Result};
 use datafusion_expr::JoinType;
+use datafusion_expr::sort_properties::SortProperties;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionMapping;
 use datafusion_physical_expr::utils::collect_columns;
@@ -243,6 +245,36 @@ fn minimal_sort_keys(sort: &SortExec) -> LexOrdering {
     LexOrdering::new(keys).unwrap_or_else(|| sort.expr().clone())
 }
 
+/// Resolves `requirement` into a concrete [`LexOrdering`] keeping each
+/// requested expression as written, filling in any unspecified sort options
+/// from `plan`'s equivalence properties.
+///
+/// Do not use [`ExecutionPlanProperties::output_ordering`] here: it can
+/// replace a requested expression with an equivalent expression that depends
+/// on the current input's equalities.
+fn resolve_requirement_ordering(
+    plan: &dyn ExecutionPlan,
+    requirement: LexRequirement,
+) -> LexOrdering {
+    let eqp = plan.equivalence_properties();
+    let exprs = requirement
+        .into_iter()
+        .map(|req| {
+            let options = req.options.unwrap_or_else(|| {
+                match eqp
+                    .get_expr_properties(Arc::clone(&req.expr))
+                    .sort_properties
+                {
+                    SortProperties::Ordered(opts) => opts,
+                    _ => SortOptions::default(),
+                }
+            });
+            PhysicalSortExpr::new(req.expr, options)
+        })
+        .collect::<Vec<_>>();
+    LexOrdering::new(exprs).expect("LexRequirement is non-empty")
+}
+
 fn pushdown_sorts_helper(
     mut sort_push_down: SortPushDown,
 ) -> Result<Transformed<SortPushDown>> {
@@ -430,14 +462,10 @@ fn pushdown_sorts_helper(
         }
         sort_push_down.data.ordering_requirement = None;
     } else if satisfy_parent && let Some(fetch) = parent_fetch {
-        // Use the plan's concrete ordering when the requirement leaves sort
-        // options unspecified. If there is none, the requirement is satisfied
-        // by constants, so either direction is valid.
-        let ordering = sort_push_down
-            .plan
-            .output_ordering()
-            .cloned()
-            .unwrap_or_else(|| parent_requirement.into_single().into());
+        let ordering = resolve_requirement_ordering(
+            sort_push_down.plan.as_ref(),
+            parent_requirement.into_single(),
+        );
         sort_push_down = preserve_fetch_above_ordered_plan(
             sort_push_down,
             ordering,
@@ -519,10 +547,7 @@ fn pushdown_requirement_to_children(
             RequirementsCompatibility::NonCompatible => Ok(None),
         }
     } else if let Some(sort_exec) = plan.downcast_ref::<SortExec>() {
-        let Some(sort_ordering) = sort_exec.properties().output_ordering().cloned()
-        else {
-            return internal_err!("SortExec should have output ordering");
-        };
+        let sort_ordering = minimal_sort_keys(sort_exec);
         sort_exec
             .properties()
             .eq_properties
