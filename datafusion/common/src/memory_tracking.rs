@@ -143,16 +143,20 @@ pub mod prelude {
 
 #[inline]
 fn record_allocated(bytes: usize) {
-    let mut stats = DELTA.get();
-    stats.allocated = stats.allocated.wrapping_add(bytes);
-    DELTA.set(stats);
+    DELTA.with(|delta| {
+        let mut stats = delta.get();
+        stats.allocated = stats.allocated.wrapping_add(bytes);
+        delta.set(stats);
+    });
 }
 
 #[inline]
 fn record_freed(bytes: usize) {
-    let mut stats = DELTA.get();
-    stats.freed = stats.freed.wrapping_add(bytes);
-    DELTA.set(stats);
+    DELTA.with(|delta| {
+        let mut stats = delta.get();
+        stats.freed = stats.freed.wrapping_add(bytes);
+        delta.set(stats);
+    });
 }
 
 // SAFETY: every request is forwarded to `Global`, so a block is only reported
