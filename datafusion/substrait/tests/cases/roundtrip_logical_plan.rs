@@ -3881,15 +3881,17 @@ async fn create_all_type_context() -> Result<SessionContext> {
 
 async fn assert_dictionary_roundtrip(
     ctx: &SessionContext,
-    plan: &LogicalPlan,
+    sql: &str,
     column: usize,
-    dictionary_type: &DataType,
     expected_rows: &str,
 ) -> Result<()> {
-    let plan2 = substrait_roundtrip(plan, ctx).await?;
-    for plan in [plan, &plan2] {
+    let dictionary_type =
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let plan2 = substrait_roundtrip(&plan, ctx).await?;
+    for plan in [plan, plan2] {
         assert_eq!(plan.schema().field(column).data_type(), dictionary_type);
-        let batches = DataFrame::new(ctx.state(), plan.clone()).collect().await?;
+        let batches = DataFrame::new(ctx.state(), plan).collect().await?;
         assert!(
             batches
                 .iter()
@@ -3919,37 +3921,21 @@ async fn roundtrip_dictionary_column_filter() -> Result<()> {
     ])?;
     ctx.register_batch("dict_data", batch)?;
 
-    let plan = ctx
-        .sql("SELECT id, tag FROM dict_data WHERE tag = 'a' ORDER BY id")
-        .await?
-        .into_optimized_plan()?;
-    let dictionary_type =
-        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
     assert_dictionary_roundtrip(
         &ctx,
-        &plan,
+        "SELECT id, tag FROM dict_data WHERE tag = 'a' ORDER BY id",
         1,
-        &dictionary_type,
         "+----+-----+\n| id | tag |\n+----+-----+\n| 10 | a   |\n| 30 | a   |\n+----+-----+",
     )
     .await
 }
 
-async fn assert_dictionary_scalar_projection_roundtrip(
-    sql: &str,
-    expected_rows: &str,
-) -> Result<()> {
-    let dictionary_type =
-        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-    let ctx = SessionContext::new();
-    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
-    assert_dictionary_roundtrip(&ctx, &plan, 0, &dictionary_type, expected_rows).await
-}
-
 #[tokio::test]
 async fn roundtrip_dictionary_scalar_projection() -> Result<()> {
-    assert_dictionary_scalar_projection_roundtrip(
+    assert_dictionary_roundtrip(
+        &SessionContext::new(),
         "SELECT arrow_cast('a', 'Dictionary(Int32, Utf8)') AS tag",
+        0,
         "+-----+\n| tag |\n+-----+\n| a   |\n+-----+",
     )
     .await
@@ -3957,8 +3943,10 @@ async fn roundtrip_dictionary_scalar_projection() -> Result<()> {
 
 #[tokio::test]
 async fn roundtrip_null_dictionary_scalar_projection() -> Result<()> {
-    assert_dictionary_scalar_projection_roundtrip(
+    assert_dictionary_roundtrip(
+        &SessionContext::new(),
         "SELECT arrow_cast(NULL, 'Dictionary(Int32, Utf8)') AS tag",
+        0,
         "+-----+\n| tag |\n+-----+\n|     |\n+-----+",
     )
     .await
@@ -3974,15 +3962,12 @@ async fn roundtrip_dictionary_non_utc_timestamp_projection_is_unsupported() -> R
         Box::new(DataType::Int32),
         Box::new(ScalarValue::TimestampSecond(Some(0), Some("-05:00".into()))),
     );
-    let plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(EmptyRelation {
-        produce_one_row: true,
-        schema: DFSchemaRef::new(DFSchema::empty()),
-    }))
-    .project(vec![Expr::Cast(Cast::new(
-        Box::new(Expr::Literal(literal, None)),
-        DataType::Date32,
-    ))])?
-    .build()?;
+    let plan = LogicalPlanBuilder::empty(true)
+        .project(vec![Expr::Cast(Cast::new(
+            Box::new(Expr::Literal(literal, None)),
+            DataType::Date32,
+        ))])?
+        .build()?;
 
     let err = to_substrait_plan(&plan, &ctx.state()).unwrap_err();
     assert!(matches!(err, DataFusionError::NotImplemented(_)));

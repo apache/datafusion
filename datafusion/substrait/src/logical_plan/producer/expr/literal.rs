@@ -11,9 +11,9 @@ use crate::variation_const::{
     VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
 use datafusion::arrow::array::{Array, GenericListArray, OffsetSizeTrait};
-use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::temporal_conversions::NANOSECONDS;
 use datafusion::common::{ScalarValue, exec_err, not_impl_err};
+use substrait::proto::expression::cast::FailureBehavior;
 use substrait::proto::expression::literal::interval_day_to_second::PrecisionMode;
 use substrait::proto::expression::literal::map::KeyValue;
 use substrait::proto::expression::literal::{
@@ -34,31 +34,17 @@ pub(crate) fn to_substrait_literal_expr(
     producer: &mut impl SubstraitProducer,
     value: &ScalarValue,
 ) -> datafusion::common::Result<Expression> {
-    // Substrait has no dictionary literal, so encode one as a cast of its inner
-    // literal, which only round-trips losslessly for Utf8 values.
-    if !value.is_null()
-        && let ScalarValue::Dictionary(key_type, inner) = value
-        && key_type.is_integer()
-        && matches!(inner.data_type(), DataType::Utf8)
+    // Substrait has no dictionary literal. Only wrap strings: other inner
+    // types (e.g. timestamps with a timezone) can lose information.
+    if let ScalarValue::Dictionary(key, inner) = value
+        && key.is_integer()
+        && matches!(inner.as_ref(), ScalarValue::Utf8(Some(_)))
     {
-        let input = Expression {
-            rex_type: Some(RexType::Literal(to_substrait_literal(producer, inner)?)),
-        };
-        return Ok(Expression {
-            rex_type: Some(RexType::Cast(Box::new(
-                substrait::proto::expression::Cast {
-                    r#type: Some(to_substrait_type(
-                        producer,
-                        &value.data_type(),
-                        false,
-                    )?),
-                    input: Some(Box::new(input)),
-                    failure_behavior:
-                        substrait::proto::expression::cast::FailureBehavior::ThrowException
-                            .into(),
-                },
-            ))),
-        });
+        return Ok(super::cast::cast_expr(
+            to_substrait_type(producer, &value.data_type(), false)?,
+            to_substrait_literal_expr(producer, inner)?,
+            FailureBehavior::ThrowException,
+        ));
     }
     let literal = to_substrait_literal(producer, value)?;
     Ok(Expression {
