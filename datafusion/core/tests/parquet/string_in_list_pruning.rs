@@ -750,9 +750,12 @@ async fn enclosing_range_parquet_pruning() {
 
 #[tokio::test]
 async fn enclosing_range_parquet_pruning_keeps_nan_rows() {
-    let values = [-5.0_f64, f64::NAN, -0.0, 0.0]
-        .into_iter()
-        .flat_map(|value| std::iter::repeat_n(value, ROWS_PER_UNIT))
+    // Keep -5.0 and NaN in the same first row group/page. Parquet omits NaN
+    // from min/max statistics, so that container reports min = max = -5.0.
+    let values = std::iter::repeat_n(-5.0_f64, ROWS_PER_UNIT / 2)
+        .chain(std::iter::repeat_n(f64::NAN, ROWS_PER_UNIT / 2))
+        .chain(std::iter::repeat_n(-0.0_f64, ROWS_PER_UNIT))
+        .chain(std::iter::repeat_n(0.0_f64, ROWS_PER_UNIT * 2))
         .collect::<Vec<_>>();
     let values = Arc::new(Float64Array::from(values)) as ArrayRef;
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -785,8 +788,8 @@ async fn enclosing_range_parquet_pruning_keeps_nan_rows() {
                 .iter()
                 .map(RecordBatch::num_rows)
                 .sum::<usize>(),
-            ROWS_PER_UNIT * 3,
-            "the NaN and signed-zero row groups must remain visible"
+            ROWS_PER_UNIT * 3 + ROWS_PER_UNIT / 2,
+            "the NaN rows sharing bounds with -5.0 and the signed-zero rows must remain visible"
         );
         assert_eq!(fallback.pruned("row_groups_pruned_statistics"), 0);
         assert_eq!(fallback.pruned("page_index_rows_pruned"), 0);
