@@ -11,17 +11,20 @@
 //!
 //! [`ScalarSubqueryExpr`]: datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, Statistics, exec_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 
 use crate::execution_plan::{CardinalityEffect, ExecutionPlan, PlanProperties};
 use crate::joins::utils::{OnceAsync, OnceFut};
+use crate::materialized_cte::MaterializedCteScanExec;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{
@@ -31,6 +34,7 @@ use crate::{
 
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::stream::FuturesUnordered;
 
 /// Links a scalar subquery's execution plan to its index in the shared results
 /// container. The [`ScalarSubqueryExec`] that owns these links populates
@@ -62,7 +66,9 @@ pub struct ScalarSubqueryLink {
 /// hold the same container and read from it by index.
 ///
 /// All subqueries are evaluated eagerly when the first output partition is
-/// requested, before any rows from the main input are produced.
+/// requested, before any rows from the main input are produced. They run in
+/// parallel, except that a subquery that scans a `MATERIALIZED` CTE runs after
+/// the subqueries whose values the CTE body reads.
 ///
 /// TODO: Consider overlapping computation of the subqueries with evaluating the
 /// main query.
@@ -356,26 +362,78 @@ async fn wait_for_subqueries(fut: &mut OnceFut<()>) -> Result<()> {
     Ok(())
 }
 
+/// Evaluate all subqueries and store their values in `results`.
+///
+/// Subqueries are evaluated in parallel, but one that reads the values of
+/// others starts after them. See [`subquery_dependencies`].
 async fn execute_subqueries(
     subqueries: Vec<ScalarSubqueryLink>,
     results: ScalarSubqueryResults,
     context: Arc<TaskContext>,
 ) -> Result<()> {
-    // Evaluate subqueries in parallel; wait for them all to finish evaluation
-    // before returning.
-    let futures = subqueries.iter().map(|sq| {
-        let plan = Arc::clone(&sq.plan);
-        let ctx = Arc::clone(&context);
-        let results = results.clone();
-        let index = sq.index;
-        async move {
-            let value = execute_scalar_subquery(plan, ctx).await?;
-            results.set(index, value)?;
-            Ok(()) as Result<()>
+    let mut waiting = subqueries
+        .into_iter()
+        .map(|sq| Ok((subquery_dependencies(&sq.plan, &results)?, sq)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut running = FuturesUnordered::new();
+    loop {
+        let ready = waiting.extract_if(.., |(dependencies, _)| dependencies.is_empty());
+        running.extend(ready.map(|(_, sq)| {
+            let ctx = Arc::clone(&context);
+            let results = &results;
+            async move {
+                let value = execute_scalar_subquery(sq.plan, ctx).await?;
+                results.set(sq.index, value)?;
+                Ok(sq.index) as Result<SubqueryIndex>
+            }
+        }));
+        let Some(finished) = running.try_next().await? else {
+            break;
+        };
+        for (dependencies, _) in &mut waiting {
+            dependencies.remove(&finished);
         }
-    });
-    futures::future::try_join_all(futures).await?;
+    }
+    if !waiting.is_empty() {
+        return internal_err!("Scalar subqueries depend on each other in a cycle");
+    }
     Ok(())
+}
+
+/// Returns the indexes of the values in `results` that `plan` reads.
+///
+/// `plan` is the plan of a subquery. The subqueries nested in it have their own
+/// results container, but it can scan a materialized CTE that is defined
+/// outside it. The first scan runs the CTE body, which can read `results`. The
+/// body is not a child of the scan, so it is visited here explicitly.
+fn subquery_dependencies(
+    plan: &Arc<dyn ExecutionPlan>,
+    results: &ScalarSubqueryResults,
+) -> Result<HashSet<SubqueryIndex>> {
+    let mut dependencies = HashSet::new();
+    let mut visited_ctes = HashSet::new();
+    let mut plans = vec![Arc::clone(plan)];
+    while let Some(plan) = plans.pop() {
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<MaterializedCteScanExec>()
+                && visited_ctes.insert(scan.id())
+            {
+                plans.extend(scan.body());
+            }
+            node.apply_expressions(&mut |root| {
+                root.apply(|expr| {
+                    if let Some(subquery) = expr.downcast_ref::<ScalarSubqueryExpr>()
+                        && subquery.results() == results
+                    {
+                        dependencies.insert(subquery.index());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(dependencies)
 }
 
 /// Execute a single subquery plan and extract the scalar value.

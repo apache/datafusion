@@ -639,6 +639,22 @@ SELECT (SELECT count(*) FROM (SELECT g FROM c GROUP BY g)), max(n) FROM c
 ----
 10 100
 
+# A scalar subquery reads a CTE whose body has a scalar subquery of its own. The
+# one in the body must finish first.
+query II
+WITH c AS MATERIALIZED (SELECT k FROM p WHERE k <= (SELECT max(g) FROM p))
+SELECT (SELECT count(*) FROM c), (SELECT max(k) FROM c)
+----
+9 9
+
+# The same through a second CTE and through a nested scalar subquery.
+query II
+WITH c AS MATERIALIZED (SELECT k FROM p WHERE k <= (SELECT max(g) FROM p)),
+     d AS MATERIALIZED (SELECT k FROM c WHERE k > (SELECT min(k) FROM c))
+SELECT (SELECT count(*) FROM d), (SELECT 1 + (SELECT max(k) FROM d))
+----
+8 10
+
 # A view is planned on its own, and its plan is then optimized again as a part
 # of the outer plan.
 statement ok
