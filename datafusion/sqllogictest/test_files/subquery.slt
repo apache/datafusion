@@ -4541,6 +4541,19 @@ SELECT o.k FROM nested_agg_outer AS o WHERE o.k IN (SELECT max(n) FROM (SELECT c
 ----
 1
 
+# An uncorrelated scalar aggregate joined to a correlated derived table keeps
+# its one row, so the aggregate above it is still decorrelated.
+query I
+SELECT o.k FROM nested_agg_outer AS o WHERE EXISTS (SELECT max(cc.c) FROM (SELECT i.id FROM nested_agg_inner AS i WHERE i.id = o.k) AS s CROSS JOIN (SELECT count(*) AS c FROM nested_agg_inner) AS cc GROUP BY s.id) ORDER BY o.k;
+----
+1
+
+query II
+SELECT o.k, (SELECT count(*) FROM (SELECT i.id FROM nested_agg_inner AS i WHERE i.id = o.k) AS s CROSS JOIN (SELECT count(*) AS c FROM nested_agg_inner) AS cc) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 0
+
 statement ok
 DROP TABLE nested_agg_outer;
 
