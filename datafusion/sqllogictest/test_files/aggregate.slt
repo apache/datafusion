@@ -2972,6 +2972,17 @@ c 5 122.5
 d 5 124.2
 e 5 115.6
 
+# approx_percentile_cont with each group's values spread over several batches
+query IB
+SELECT count(*), bool_and(abs(approx - exact) <= 200)
+FROM (
+  SELECT approx_percentile_cont(value, 0.5) AS approx, percentile_cont(value, 0.5) AS exact
+  FROM generate_series(1, 20000)
+  GROUP BY value % 100
+)
+----
+100 true
+
 
 # percentile from a projected constant column
 query R
