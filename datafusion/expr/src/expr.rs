@@ -2280,12 +2280,10 @@ impl Expr {
                     scalar_arguments: &scalar_arguments,
                 })
             }
-            // Moving a scalar subquery that reads no outer columns does not
-            // change its input. `is_correlated` approximates this: it misses
-            // outer references inside nested subqueries. See
-            // <https://github.com/apache/datafusion/issues/28879>.
-            Expr::ScalarSubquery(subquery) => subquery.is_correlated(),
-            Expr::Negative(_)
+            // The subquery plan is not inspected. It can contain fallible
+            // expressions or return more than one row.
+            Expr::ScalarSubquery(_)
+            | Expr::Negative(_)
             | Expr::SimilarTo(_)
             | Expr::HigherOrderFunction(_)
             | Expr::AggregateFunction(_)
@@ -4800,5 +4798,17 @@ mod test {
             let result = intersect_metadata_for_union(std::iter::empty::<&Metadata>());
             assert!(result.is_empty());
         }
+    }
+
+    #[test]
+    fn test_scalar_subquery_is_fallible() {
+        let plan = crate::LogicalPlanBuilder::values(vec![vec![lit(1)], vec![lit(2)]])
+            .unwrap()
+            .build()
+            .unwrap();
+        let subquery = crate::scalar_subquery(Arc::new(plan));
+        let schema = DFSchema::empty();
+        assert!(subquery.is_fallible(&schema));
+        assert!(lit(1).eq(subquery).is_fallible(&schema));
     }
 }

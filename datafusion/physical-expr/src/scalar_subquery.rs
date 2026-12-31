@@ -128,6 +128,12 @@ impl PhysicalExpr for ScalarSubqueryExpr {
         Ok(ColumnarValue::Scalar(value))
     }
 
+    /// `ScalarSubqueryExec` runs the subquery and reports its errors before this
+    /// expression is evaluated.
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
         vec![]
     }
@@ -231,6 +237,7 @@ impl ScalarSubqueryExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion_physical_expr_common::physical_expr::is_fallible;
 
     use arrow::array::Int32Array;
     use arrow::datatypes::Field;
@@ -266,6 +273,17 @@ mod tests {
             other => panic!("Expected Scalar(Int32(42)), got {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_is_infallible() {
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int32,
+            false,
+            SubqueryIndex::new(0),
+            make_results(vec![Some(ScalarValue::Int32(Some(42)))]),
+        ));
+        assert!(!is_fallible(&expr, &Schema::empty()));
     }
 
     #[test]
