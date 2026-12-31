@@ -119,10 +119,7 @@ fn with_probe_filter(join: HashJoinExec) -> Result<HashJoinExec> {
     )?);
     join.builder()
         .with_new_children(vec![Arc::clone(join.left()), probe])?
-        .with_dynamic_filter(Some(HashJoinExecDynamicFilter {
-            filter,
-            build_accumulator: OnceLock::new(),
-        }))
+        .with_dynamic_filter(Some(HashJoinExecDynamicFilter::new(filter)))
         .build()
 }
 
