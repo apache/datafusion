@@ -615,6 +615,29 @@ memory limit, a window query that needs more than the limit now fails with
 <code class="docutils literal notranslate"><span class="pre">ResourcesExhausted</span></code>. The results of each <code class="docutils literal notranslate"><span class="pre">PARTITION</span> <span class="pre">BY</span></code> partition, before they
 are concatenated, are not reserved yet.</p>
 </section>
+<section id="formatoptions-datetime-format-is-now-a-validated-datetimeformat">
+<span id="formatoptionsdatetime_format-is-now-a-validated-datetimeformat"></span><h3><code class="docutils literal notranslate"><span class="pre">FormatOptions::datetime_format</span></code> is now a validated <code class="docutils literal notranslate"><span class="pre">DateTimeFormat</span></code><a class="headerlink" href="#formatoptions-datetime-format-is-now-a-validated-datetimeformat" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">FormatOptions::datetime_format</span></code> changed from <code class="docutils literal notranslate"><span class="pre">Option&lt;String&gt;</span></code> to
+<code class="docutils literal notranslate"><span class="pre">Option&lt;DateTimeFormat&gt;</span></code>. Invalid formats are now rejected when set through SQL
+<code class="docutils literal notranslate"><span class="pre">SET</span></code> or <code class="docutils literal notranslate"><span class="pre">ConfigOptions::set</span></code>, rather than later when formatting output. For
+example, <code class="docutils literal notranslate"><span class="pre">%F</span></code> is valid, while <code class="docutils literal notranslate"><span class="pre">%z</span></code> is incompatible with timezone-naive values.</p>
+<p><strong>Who is affected:</strong></p>
+<ul class="simple">
+<li><p>Code that reads or assigns <code class="docutils literal notranslate"><span class="pre">FormatOptions::datetime_format</span></code> directly.</p></li>
+<li><p>SQL <code class="docutils literal notranslate"><span class="pre">SET</span></code> and <code class="docutils literal notranslate"><span class="pre">ConfigOptions::set</span></code> callers that provide invalid formats.</p></li>
+</ul>
+<p><strong>Migration guide:</strong></p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
+<span class="n">options</span><span class="p">.</span><span class="n">format</span><span class="p">.</span><span class="n">datetime_format</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="s">&quot;%F&quot;</span><span class="p">.</span><span class="n">to_string</span><span class="p">());</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">format</span><span class="p">:</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;&amp;</span><span class="kt">str</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">options</span><span class="p">.</span><span class="n">format</span><span class="p">.</span><span class="n">datetime_format</span><span class="p">.</span><span class="n">as_deref</span><span class="p">();</span>
+
+<span class="c1">// After</span>
+<span class="n">options</span><span class="p">.</span><span class="n">format</span><span class="p">.</span><span class="n">datetime_format</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="s">&quot;%F&quot;</span><span class="p">.</span><span class="n">parse</span><span class="p">()</span><span class="o">?</span><span class="p">);</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">format</span><span class="p">:</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;&amp;</span><span class="kt">str</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">options</span><span class="p">.</span><span class="n">format</span><span class="p">.</span><span class="n">datetime_format</span><span class="p">.</span><span class="n">as_deref</span><span class="p">();</span>
+</pre></div>
+</div>
+<p>See <a class="reference external" href="https://github.com/apache/datafusion/pull/27845">#27845</a>.</p>
+</section>
 <section id="removed-temporary-aggregation-migration-flag">
 <h3>Removed temporary aggregation migration flag<a class="headerlink" href="#removed-temporary-aggregation-migration-flag" title="Link to this heading">#</a></h3>
 <p>The <code class="docutils literal notranslate"><span class="pre">datafusion.execution.enable_migration_aggregate</span></code> flag and the old
@@ -1261,6 +1284,7 @@ without the extension, for example because it is a cache.</p></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-coalescebatchesexec-and-the-coalesce-batches-option">Removed <code class="docutils literal notranslate"><span class="pre">CoalesceBatchesExec</span></code> and the <code class="docutils literal notranslate"><span class="pre">coalesce_batches</span></code> option</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#custom-memorypools-should-override-memorypool-transfer">Custom <code class="docutils literal notranslate"><span class="pre">MemoryPool</span></code>s should override <code class="docutils literal notranslate"><span class="pre">MemoryPool::transfer</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#windowaggexec-reserves-memory"><code class="docutils literal notranslate"><span class="pre">WindowAggExec</span></code> reserves memory</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#formatoptions-datetime-format-is-now-a-validated-datetimeformat"><code class="docutils literal notranslate"><span class="pre">FormatOptions::datetime_format</span></code> is now a validated <code class="docutils literal notranslate"><span class="pre">DateTimeFormat</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata"><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#range-partitioning-accepts-equal-split-points">Range partitioning accepts equal split points</a></li>
