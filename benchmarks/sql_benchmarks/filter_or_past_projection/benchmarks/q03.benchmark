@@ -1,0 +1,3 @@
+template sql_benchmarks/filter_or_past_projection/filter_or_past_projection.benchmark.template
+QPAD=03
+NAME=q03_computed_50

@@ -184,6 +184,11 @@ You can also compare two results files directly:
 uv run ./benchmarks/compare.py benchmarks/results/main/tpch_sf1.json benchmarks/results/mybranch/tpch_sf1.json
 ```
 
+Each results file also splits the time of every iteration into planning and
+execution. Pass `--metric plan_elapsed` or `--metric execute_elapsed` to compare
+one of them. A change that makes planning faster and execution slower can look
+like no change in the total time.
+
 The `compare_tpch.sh` and `compare_tpcds.sh` scripts do all of this for you:
 
 ```shell
@@ -790,6 +795,33 @@ The checked-in result files hold the counts for that default, so `--result-mode 
 
 ./bench.sh run projection_subquery
 ```
+
+## Filter With OR Past a Projection
+
+This benchmark measures a filter with many `(a = .. AND b IN (..)) OR ..` branches on columns that a subquery
+projection computes (see <https://github.com/apache/datafusion/issues/27631>).
+If the optimizer pushes the filter below the projection, it copies the computed expressions into every branch.
+
+Each query shape runs with 3, 10 and 50 branches:
+
+| Queries     | Shape                  | What it covers                                                                                                          |
+| ----------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `q01`-`q03` | `computed`             | The `OR` starts with a computed column, so common subexpression elimination can still compute that column once per row. |
+| `q04`-`q06` | `computed_after_plain` | The `OR` starts with a branch on a plain column, so every copy is evaluated.                                            |
+| `q07`-`q09` | `computed_all_match`   | The branches together match every row, so a filter below the projection removes nothing.                                |
+| `q10`-`q12` | `plain`                | The same filter as `computed`, on plain columns. It is the control.                                                     |
+
+A change can make planning faster and execution slower, so compare the two separately.
+The queries take milliseconds, so use more iterations than the default:
+
+```bash
+# No need to generate data: the suite's load SQL builds the two tables inline
+
+ITERATIONS=30 ./bench.sh run filter_or_past_projection
+uv run ./compare.py --metric plan_elapsed results/main/filter_or_past_projection.json results/mybranch/filter_or_past_projection.json
+uv run ./compare.py --metric execute_elapsed results/main/filter_or_past_projection.json results/mybranch/filter_or_past_projection.json
+```
+
 ## Cancellation
 
 Test performance of cancelling queries.

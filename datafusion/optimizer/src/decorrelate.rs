@@ -794,6 +794,19 @@ impl PullUpCorrelatedExpr {
                     Ok(Transformed::no(plan))
                 }
             }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                // The CTE returns its continuation unchanged. Carry through the
+                // values a scalar aggregate would have produced for no matches.
+                if let Some(input_map) = self
+                    .collected_count_expr_map
+                    .get(cte.continuation().as_ref())
+                    .cloned()
+                {
+                    self.collected_count_expr_map
+                        .insert(plan.clone(), input_map);
+                }
+                Ok(Transformed::no(plan))
+            }
             LogicalPlan::Limit(limit) => {
                 if let Some(input_map) =
                     self.collected_count_expr_map.get(&*limit.input).cloned()

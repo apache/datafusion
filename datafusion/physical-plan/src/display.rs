@@ -1496,6 +1496,7 @@ mod tests {
     use std::fmt::Write;
     use std::sync::Arc;
 
+    use arrow::datatypes::{Schema, SchemaRef};
     use datafusion_common::{
         Result, Statistics, internal_datafusion_err, tree_node::TreeNodeRecursion,
     };
@@ -1586,6 +1587,10 @@ mod tests {
             "TestStatsExecPlan"
         }
 
+        fn schema(&self) -> SchemaRef {
+            Arc::new(Schema::empty())
+        }
+
         fn properties(&self) -> &Arc<PlanProperties> {
             unimplemented!()
         }
@@ -1650,7 +1655,14 @@ mod tests {
         let mut buf = String::new();
         write!(&mut buf, "{}", display.one_line()).unwrap();
         let buf = buf.trim();
-        assert_eq!(buf, "TestStatsExecPlan");
+        if show_stats {
+            assert_eq!(
+                buf,
+                "TestStatsExecPlan, statistics=[Rows=Absent, Bytes=Absent, []]"
+            );
+        } else {
+            assert_eq!(buf, "TestStatsExecPlan");
+        }
     }
 
     #[test]
@@ -1682,7 +1694,7 @@ mod tests {
 
     #[test]
     fn test_display_when_stats_ok_with_show_stats() {
-        test_stats_display(TestStatsExecPlan::Ok, false);
+        test_stats_display(TestStatsExecPlan::Ok, true);
     }
 
     mod pgjson {
