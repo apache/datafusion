@@ -5,14 +5,15 @@
 //! [`ScalarUDFImpl`] definitions for flatten function.
 
 use crate::utils::make_scalar_function;
-use arrow::array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, UInt64Array};
+use arrow::array::{Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{
     DataType,
     DataType::{FixedSizeList, LargeList, List, Null},
 };
 use datafusion_common::cast::{as_large_list_array, as_list_array};
-use datafusion_common::{Result, exec_err, utils::take_function_args};
+use datafusion_common::utils::{remove_list_null_values, take_function_args};
+use datafusion_common::{Result, exec_err};
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
     Volatility,
@@ -235,46 +236,13 @@ fn empty_null_ranges<O: OffsetSizeTrait, P: OffsetSizeTrait>(
     let first = outer_offsets[0];
     let last = outer_offsets[outer_offsets.len() - 1];
     let visible = list.slice(first.as_usize(), (last - first).as_usize());
-    let offsets = visible.offsets();
-    let has_hidden_values = visible.nulls().is_some_and(|nulls| {
-        nulls
-            .iter()
-            .zip(offsets.windows(2))
-            .any(|(valid, range)| !valid && range[0] != range[1])
-    });
-    if !has_hidden_values {
+    if !visible.offsets().has_non_empty_nulls(visible.nulls()) {
         return Ok((list.clone(), outer_offsets.clone()));
     }
 
-    let kept = offsets
-        .windows(2)
-        .enumerate()
-        .filter(|(row, _)| visible.is_valid(*row))
-        .map(|(_, range)| (range[1] - range[0]).as_usize())
-        .sum();
-    let mut take_indices = Vec::with_capacity(kept);
-    let mut new_offsets = Vec::with_capacity(offsets.len());
-    new_offsets.push(O::usize_as(0));
-    for (row, range) in offsets.windows(2).enumerate() {
-        if visible.is_valid(row) {
-            take_indices.extend(range[0].as_usize() as u64..range[1].as_usize() as u64);
-        }
-        new_offsets.push(O::usize_as(take_indices.len()));
-    }
-    let values = arrow::compute::take(
-        visible.values(),
-        &UInt64Array::from_iter_values(take_indices),
-        None,
-    )?;
-    let (field, _, _, nulls) = visible.into_parts();
-    let list = GenericListArray::try_new(
-        field,
-        OffsetBuffer::new(new_offsets.into()),
-        values,
-        nulls,
-    )?;
-    let outer_offsets: Vec<P> = outer_offsets.iter().map(|&o| o - first).collect();
-    Ok((list, OffsetBuffer::new(outer_offsets.into())))
+    let visible: ArrayRef = Arc::new(visible);
+    let list = remove_list_null_values(&visible)?.as_list::<O>().clone();
+    Ok((list, outer_offsets.clone().subtract(first)))
 }
 
 fn cast_fsl_to_list(array: ArrayRef) -> Result<ArrayRef> {
@@ -289,7 +257,9 @@ fn cast_fsl_to_list(array: ArrayRef) -> Result<ArrayRef> {
 #[cfg(test)]
 mod tests {
     use super::flatten_inner;
-    use arrow::array::{Array, ArrayRef, AsArray, Int32Array, LargeListArray, ListArray};
+    use arrow::array::{
+        Array, ArrayRef, AsArray, Int32Array, LargeListArray, ListArray, NullArray,
+    };
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Int32Type};
     use datafusion_common::Result;
@@ -380,6 +350,31 @@ mod tests {
             Some(vec![Some(1), None, Some(2)]),
         ]);
         assert_eq!(result.as_list::<i64>(), &expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_flatten_huge_hidden_range() -> Result<()> {
+        let len = isize::MAX as usize / size_of::<u64>() + 2;
+        let inner = LargeListArray::new(
+            Arc::new(Field::new_list_field(DataType::Null, true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 1, 2, len as i64])),
+            Arc::new(NullArray::new(len)),
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let outer = LargeListArray::new(
+            Arc::new(Field::new_list_field(inner.data_type().clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 1, 2, 3])),
+            Arc::new(inner),
+            None,
+        );
+
+        let result = flatten_inner(&[Arc::new(outer.slice(1, 2)) as ArrayRef])?;
+        let result = result.as_list::<i64>();
+        assert_eq!(result.value_offsets(), &[0, 1, 1]);
+        assert_eq!(result.values().len(), 1);
+        assert_eq!(result.null_count(), 0);
 
         Ok(())
     }
