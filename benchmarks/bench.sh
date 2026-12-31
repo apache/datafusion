@@ -1326,7 +1326,8 @@ data_imdb() {
 
         # Extract the dataset
         tar -xzvf "${imdb_temp_gz}" -C "${imdb_dir}"
-        $CARGO_COMMAND --bin imdb -- convert --input ${imdb_dir} --output ${imdb_dir} --format parquet
+        DATAFUSION_CLI="$CARGO_COMMAND -p datafusion-cli --" \
+            "${SCRIPT_DIR}/convert_imdb.sh" "${imdb_dir}" "${imdb_dir}"
         echo "IMDB dataset downloaded and extracted."
 
     else
