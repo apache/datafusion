@@ -1,0 +1,39 @@
+{
+  "relations": [
+    {
+      "root": {
+        "input": {
+          "read": {
+            "baseSchema": {
+              "names": ["id", "v"],
+              "struct": {
+                "types": [
+                  { "i32": { "nullability": "NULLABILITY_REQUIRED" } },
+                  { "i32": { "nullability": "NULLABILITY_REQUIRED" } }
+                ],
+                "nullability": "NULLABILITY_REQUIRED"
+              }
+            },
+            "virtualTable": {
+              "expressions": [
+                {
+                  "fields": [
+                    { "literal": { "i32": 1, "nullable": false } },
+                    { "literal": { "i32": 10, "nullable": false } }
+                  ]
+                },
+                {
+                  "fields": [
+                    { "literal": { "i32": 2, "nullable": false } },
+                    { "literal": { "i32": 20, "nullable": false } }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "names": ["id", "v"]
+      }
+    }
+  ]
+}

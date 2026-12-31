@@ -1,0 +1,23 @@
+{
+  "relations": [
+    {
+      "root": {
+        "input": {
+          "read": {
+            "baseSchema": {
+              "names": ["id"],
+              "struct": {
+                "types": [
+                  { "i32": { "nullability": "NULLABILITY_NULLABLE" } }
+                ],
+                "nullability": "NULLABILITY_REQUIRED"
+              }
+            },
+            "virtualTable": { "expressions": [] }
+          }
+        },
+        "names": ["id"]
+      }
+    }
+  ]
+}
