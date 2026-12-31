@@ -930,6 +930,97 @@ async fn try_cast_decimal_to_string() -> Result<()> {
 }
 
 #[tokio::test]
+async fn timestamp_timezone_casts_reject_unsafe_substrait_serialization() -> Result<()> {
+    let ctx = create_context().await?;
+
+    ctx.sql("SET datafusion.execution.time_zone = 'America/New_York'")
+        .await?
+        .collect()
+        .await?;
+
+    let queries = [
+        // Named timezone with CAST.
+        "SELECT CAST(v AS TIMESTAMP WITH TIME ZONE) AS cast_ts
+         FROM (VALUES ('2024-07-01 12:00:00')) AS t(v)",
+        // Named timezone with TRY_CAST.
+        "SELECT TRY_CAST(v AS TIMESTAMP WITH TIME ZONE) AS cast_ts
+         FROM (VALUES ('2024-07-01 12:00:00')) AS t(v)",
+        // Fixed-offset timezone with a timezone-naive timestamp source.
+        "SELECT arrow_cast(ts, 'Timestamp(Nanosecond, Some(\"+08:00\"))') AS cast_ts
+         FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00')) AS t(ts)",
+        // Fixed-offset timezone with TRY_CAST.
+        "SELECT arrow_try_cast(ts, 'Timestamp(Nanosecond, Some(\"+08:00\"))') AS cast_ts
+         FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00')) AS t(ts)",
+    ];
+
+    for query in queries {
+        let plan = ctx.sql(query).await?.into_optimized_plan()?;
+
+        let error = to_substrait_plan(&plan, &ctx.state())
+            .expect_err("Expected unsafe timezone cast to be rejected");
+
+        assert!(
+            error.to_string().contains("cannot safely preserve"),
+            "Unexpected error for query {query}: {error}"
+        );
+    }
+
+    // An already timezone-aware timestamp represents an instant.
+    // Converting it to another timezone should remain supported.
+    let aware_plan = ctx
+        .sql(
+            "SELECT arrow_cast(
+                arrow_cast(0, 'Timestamp(Nanosecond, Some(\"+08:00\"))'),
+                'Timestamp(Nanosecond, Some(\"-05:00\"))'
+             ) AS cast_ts",
+        )
+        .await?
+        .into_optimized_plan()?;
+
+    assert!(
+        to_substrait_plan(&aware_plan, &ctx.state()).is_ok(),
+        "Conversion from an already timezone-aware timestamp should be supported"
+    );
+
+    // UTC timezone conversions should remain supported.
+    let utc_ctx = create_context().await?;
+    utc_ctx
+        .sql("SET datafusion.execution.time_zone = 'UTC'")
+        .await?
+        .collect()
+        .await?;
+
+    let utc_plan = utc_ctx
+        .sql(
+            "SELECT CAST(v AS TIMESTAMP WITH TIME ZONE) AS cast_ts
+             FROM (VALUES ('2024-07-01 12:00:00')) AS t(v)",
+        )
+        .await?
+        .into_optimized_plan()?;
+
+    assert!(
+        to_substrait_plan(&utc_plan, &utc_ctx.state()).is_ok(),
+        "UTC timestamp cast should be supported by Substrait"
+    );
+
+    // A zero-offset fixed timezone should preserve the UTC instant.
+    let zero_offset_plan = utc_ctx
+        .sql(
+            "SELECT arrow_cast(ts, 'Timestamp(Nanosecond, Some(\"+00:00\"))') AS cast_ts
+             FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00')) AS t(ts)",
+        )
+        .await?
+        .into_optimized_plan()?;
+
+    assert!(
+        to_substrait_plan(&zero_offset_plan, &utc_ctx.state()).is_ok(),
+        "Zero-offset timestamp cast should preserve the instant"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn aggregate_case() -> Result<()> {
     let plan = generate_plan_from_sql(
         "SELECT sum(CASE WHEN a > 0 THEN 1 ELSE NULL END) FROM data",
