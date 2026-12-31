@@ -34,7 +34,7 @@ struct Counters {
     freed: AtomicUsize,
 }
 
-/// A pair of cumulative counters shared by executions of a tracked operator.
+/// Cumulative counters for one execution of an operator partition.
 #[derive(Clone, Default, Debug)]
 pub struct MemoryAccount(Arc<Counters>);
 

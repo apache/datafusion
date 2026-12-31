@@ -549,18 +549,10 @@ impl ExecutionPlan for PartitionedTopKExec {
         })
         .try_flatten();
 
-        // The dense-rank state is constructed lazily on the first poll.
-        let build = || -> Result<SendableRecordBatchStream> {
-            Ok(Box::pin(RecordBatchStreamAdapter::new(
-                output_schema,
-                stream,
-            )))
-        };
-        if matches!(self.fn_kind, WindowFnKind::DenseRank) {
-            crate::stream::track_stream(&self.metrics_set, partition, build)
-        } else {
-            build()
-        }
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output_schema,
+            stream,
+        )))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

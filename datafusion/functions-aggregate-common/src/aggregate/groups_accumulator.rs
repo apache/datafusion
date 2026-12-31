@@ -113,8 +113,7 @@ struct Scratch {
     /// `groups_with_rows[i]` start
     offsets: TrackedVec<usize>,
 
-    /// Indices into the batch rows, with the rows of each group contiguous
-    /// Keep a standard Vec for the zero-copy Arrow round trip.
+    /// Contiguous per-group indices. Arrow can return this standard Vec without copying.
     batch_indices: Vec<u32>,
 }
 
@@ -385,23 +384,15 @@ impl GroupsAccumulatorAdapter {
                 for (&group_idx, offsets) in
                     groups_with_rows.iter().zip(offsets.windows(2))
                 {
-                    sizes_pre += self.states[group_idx].accumulator.size();
-                    let values_to_accumulate = match slice_and_maybe_filter(
+                    let values_to_accumulate = slice_and_maybe_filter(
                         &values,
                         opt_filter.as_ref().map(|f| f.as_boolean()),
                         offsets,
-                    ) {
-                        Ok(values) => values,
-                        Err(error) => {
-                            sizes_post += self.states[group_idx].accumulator.size();
-                            return Err(error);
-                        }
-                    };
-                    let update_result = f(
-                        self.states[group_idx].accumulator.as_mut(),
-                        &values_to_accumulate,
-                    );
+                    )?;
                     let state = &mut self.states[group_idx];
+                    sizes_pre += state.accumulator.size();
+                    let update_result =
+                        f(state.accumulator.as_mut(), &values_to_accumulate);
                     if update_result.is_ok() {
                         state.indices.clear();
                     }

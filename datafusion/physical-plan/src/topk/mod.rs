@@ -32,7 +32,6 @@ use arrow::array::ArrayData;
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
-use datafusion_common::memory_tracking::prelude::HashMap as GroupMap;
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
     HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
@@ -3114,7 +3113,7 @@ struct DenseRankPartitionState {
     /// Keyed by the row-encoded ORDER BY bytes, capped at `k` keys. Each
     /// group's rows are in the order they were admitted, which `emit` keeps:
     /// arrival order, reversed for a batch visited back to front.
-    groups: GroupMap<Vec<u8>, Vec<StoreRef>>,
+    groups: HashMap<Vec<u8>, Vec<StoreRef>>,
     /// The same keys as `groups`, in a max-heap: the admission boundary
     /// (the largest tracked ob value) is an O(1) `peek()` check, and
     /// admission / removal are O(log K).
