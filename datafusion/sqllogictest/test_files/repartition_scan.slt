@@ -306,6 +306,32 @@ physical_plan
 statement ok
 DROP TABLE json_table;
 
+## Use a pre-existing file as JSON array format can not be written yet
+statement ok
+CREATE EXTERNAL TABLE json_array_table
+STORED AS JSON
+OPTIONS ('format.newline_delimited' 'false')
+LOCATION '../core/tests/data/json_array.json';
+
+query IT
+SELECT a, b FROM json_array_table ORDER BY a;
+----
+1 hello
+2 world
+3 test
+
+## A JSON array can not be split at byte offsets, so expect the scan to read
+## the whole file as a single group
+query TT
+EXPLAIN SELECT a, b FROM json_array_table;
+----
+logical_plan TableScan: json_array_table projection=[a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/json_array.json]]}, projection=[a, b], file_type=json
+
+# Cleanup
+statement ok
+DROP TABLE json_array_table;
+
 
 ###################
 ### Arrow File tests

@@ -258,6 +258,12 @@ impl FileSource for JsonSource {
         "json"
     }
 
+    fn supports_repartitioning(&self) -> bool {
+        // A JSON array has to be read from its opening `[`, so only
+        // newline-delimited JSON can be split into byte ranges
+        self.newline_delimited
+    }
+
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(
