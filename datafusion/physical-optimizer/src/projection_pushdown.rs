@@ -8,6 +8,7 @@
 //! projection reaches a source, it can even disappear from the plan entirely.
 
 use crate::PhysicalOptimizerRule;
+use crate::topk_repartition::TopKRepartition;
 use arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion_common::alias::AliasGenerator;
 use std::collections::HashSet;
@@ -20,9 +21,9 @@ use datafusion_common::tree_node::{
 use datafusion_common::{JoinSide, JoinType, Result, internal_datafusion_err};
 use datafusion_expr::ExpressionPlacement;
 use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
-use datafusion_physical_expr::projection::ProjectionExpr;
+use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::utils::collect_columns;
-use datafusion_physical_expr::{conjunction, split_conjunction};
+use datafusion_physical_expr::{LexOrdering, conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
@@ -57,7 +58,7 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let alias_generator = AliasGenerator::new();
         let plan = plan
@@ -77,7 +78,7 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // `OutputRequirementExec` declares the ordering of the query. In a plan
         // without one, an operator that needs a global ordering, such as a sort or a
         // merge, declares it, because the round robin repartition loses it.
-        split_projections(plan, false, false)
+        split_projections(plan, config, SplitRequirements::default())
     }
 
     fn name(&self) -> &str {
@@ -504,29 +505,36 @@ fn leaf_column_name(index: usize) -> String {
     format!("{LEAF_COLUMN_PREFIX}_{index}")
 }
 
+#[derive(Default)]
+struct SplitRequirements<'a> {
+    order_matters: bool,
+    limit_above: bool,
+    sort: Option<&'a LexOrdering>,
+    repartition_sort: Option<&'a LexOrdering>,
+}
+
 /// Splits standalone and embedded projections from the root down.
 ///
 /// The split can drop a column that gives the output its ordering. If an ancestor
 /// relies on that ordering, the query would fail to plan, so this function tracks
 /// whether the order matters.
-///
-/// `order_matters` is true if something above `plan` can rely on its ordering
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn split_projections(
     plan: Arc<dyn ExecutionPlan>,
-    order_matters: bool,
-    limit_above: bool,
+    config: &ConfigOptions,
+    requirements: SplitRequirements<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let order_matters = requirements.order_matters;
     let split = if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         try_prune_filter_input(filter)?
     } else {
-        try_split_projection(&plan, order_matters)?
+        try_split_projection(&plan, &requirements)?
     };
     // An operator that absorbs a projection recomputes its own properties.
     let plan = match split {
         Some(split)
             if keeps_equivalences(&plan, &split)?
-                && (!order_matters || keeps_orderings(&plan, &split)?) =>
+                && requirements.keeps_order(&plan, &split)? =>
         {
             split
         }
@@ -537,11 +545,24 @@ fn split_projections(
     let maintains = plan.maintains_input_order();
     // LimitPushPastWindows and LimitPushdown can turn a sort into Top-K after
     // this pass. Keep its prefix even before the fetch reaches the sort.
-    let may_fetch = limit_above || plan.fetch().is_some();
-    let uses_sort_prefix = may_fetch
-        && plan
-            .downcast_ref::<SortExec>()
-            .is_some_and(SortExec::has_sort_prefix);
+    let may_fetch = requirements.limit_above || plan.fetch().is_some();
+    let sort = plan.downcast_ref::<SortExec>();
+    let topk = sort.filter(|_| may_fetch);
+    let uses_sort_prefix = topk.is_some_and(SortExec::has_sort_prefix);
+    // TopKRepartition can insert a second sort below an order-breaking shuffle.
+    let repartition_sort = topk
+        .filter(|sort| {
+            config.optimizer.enable_topk_repartition
+                && TopKRepartition::pushdown_target(sort).is_some()
+        })
+        .map(SortExec::expr);
+    // A merge needs the projection itself to prove the order. Only a local
+    // sort can be removed on the strength of its input's ordering alone.
+    let pushed_sort = sort
+        .filter(|_| !order_matters)
+        .map(SortExec::expr)
+        .or(requirements.repartition_sort)
+        .filter(|_| config.optimizer.enable_sort_pushdown);
     let limit_below = may_fetch
         && !matches!(
             plan.limit_behavior(),
@@ -554,9 +575,19 @@ fn split_projections(
     {
         let order_matters = required.is_some()
             || uses_sort_prefix
+            || requirements.repartition_sort.is_some()
             || (order_matters
                 && (maintains || child_satisfies_output_ordering(&plan, child)?));
-        let new_child = split_projections(Arc::clone(child), order_matters, limit_below)?;
+        let new_child = split_projections(
+            Arc::clone(child),
+            config,
+            SplitRequirements {
+                order_matters,
+                limit_above: limit_below,
+                sort: pushed_sort,
+                repartition_sort,
+            },
+        )?;
         changed |= !Arc::ptr_eq(child, &new_child);
         children.push(new_child);
     }
@@ -567,6 +598,56 @@ fn split_projections(
         children,
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )
+}
+
+impl SplitRequirements<'_> {
+    fn keeps_order(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        split: &Arc<dyn ExecutionPlan>,
+    ) -> Result<bool> {
+        if self.order_matters && !keeps_orderings(plan, split)? {
+            return Ok(false);
+        }
+        if let Some(sort) = self.sort
+            && input_satisfies_sort(plan, sort)?
+        {
+            return input_satisfies_sort(split, sort);
+        }
+        Ok(true)
+    }
+}
+
+// PushdownSort can eliminate a local sort even when the projection hides
+// the column proving the order (e.g. a = CAST(c), ordered by c).
+fn input_satisfies_sort(
+    plan: &Arc<dyn ExecutionPlan>,
+    sort: &LexOrdering,
+) -> Result<bool> {
+    let (input, projection) = if let Some(exec) = plan.downcast_ref::<ProjectionExec>() {
+        (exec.input(), exec.projection_expr().clone())
+    } else if let Some(filter) = plan.downcast_ref::<FilterExec>()
+        && let Some(indices) = filter.projection()
+    {
+        (
+            filter.input(),
+            ProjectionExprs::from_indices(indices, &filter.input().schema()),
+        )
+    } else {
+        return Ok(false);
+    };
+    if input.output_ordering().is_none() {
+        return Ok(false);
+    }
+    let order = sort
+        .iter()
+        .cloned()
+        .map(|mut key| {
+            key.expr = projection.unproject_expr(&key.expr)?;
+            Ok(key)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    input.equivalence_properties().ordering_satisfy(order)
 }
 
 /// Returns true if `child` has as many columns as `plan` and already satisfies
@@ -744,7 +825,7 @@ fn prune_columns(
 /// ```
 fn try_split_projection(
     plan: &Arc<dyn ExecutionPlan>,
-    order_matters: bool,
+    requirements: &SplitRequirements<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(None);
@@ -755,7 +836,7 @@ fn try_split_projection(
 
     let leaves = collect_leaf_exprs(projection.expr())?;
     let passthrough_indices =
-        choose_passthrough(plan, projection, child, &leaves, order_matters)?;
+        choose_passthrough(plan, projection, child, &leaves, requirements)?;
     let new_child = if leaves.is_empty() {
         if passthrough_indices.len() == child.schema().fields().len() {
             return Ok(None);
@@ -783,7 +864,7 @@ fn choose_passthrough(
     projection: &ProjectionExec,
     child: &Arc<dyn ExecutionPlan>,
     leaves: &[Arc<dyn PhysicalExpr>],
-    order_matters: bool,
+    requirements: &SplitRequirements<'_>,
 ) -> Result<Vec<usize>> {
     // Pass through only the child columns the outer expressions still need. A
     // column used *only* inside an extracted leaf must be dropped, otherwise the
@@ -794,7 +875,9 @@ fn choose_passthrough(
         return Ok(indices);
     }
     let properties = plan.equivalence_properties();
-    let has_ordering = order_matters && !properties.oeq_class().is_empty();
+    let has_ordering = (requirements.order_matters && !properties.oeq_class().is_empty())
+        || (requirements.sort.is_some()
+            && projection.input().output_ordering().is_some());
     if !has_ordering && properties.eq_group().is_empty() {
         return Ok(indices);
     }
@@ -818,7 +901,7 @@ fn choose_passthrough(
             }
         }
     }
-    if order_matters && !keeps_orderings(plan, &split)? {
+    if !requirements.keeps_order(plan, &split)? {
         for ordering in child_properties.oeq_class().iter() {
             for sort_expr in ordering.iter() {
                 add_columns(&sort_expr.expr);

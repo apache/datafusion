@@ -51,6 +51,22 @@ impl TopKRepartition {
     pub fn new() -> Self {
         Self {}
     }
+
+    /// The repartition a sort can cross once it has a fetch limit.
+    pub(crate) fn pushdown_target(sort: &SortExec) -> Option<&RepartitionExec> {
+        let repartition = sort.input().downcast_ref::<RepartitionExec>()?;
+        let Partitioning::Hash(keys, _) = repartition.partitioning() else {
+            return None;
+        };
+        // Hashing ignores the sort direction and null placement.
+        (keys.len() <= sort.expr().len()
+            && keys
+                .iter()
+                .zip(sort.expr())
+                .all(|(key, expr)| key.eq(&expr.expr))
+            && !repartition.input().is::<SortExec>())
+        .then_some(repartition)
+    }
 }
 
 impl PhysicalOptimizerRule for TopKRepartition {
@@ -71,38 +87,12 @@ impl PhysicalOptimizerRule for TopKRepartition {
                 return Ok(Transformed::no(node));
             };
 
-            let Some(repart_exec) = sort_exec.input().downcast_ref::<RepartitionExec>()
-            else {
-                return Ok(Transformed::no(node));
-            };
-
-            // Only handle Hash partitioning
-            let Partitioning::Hash(hash_exprs, num_partitions) =
-                repart_exec.partitioning()
-            else {
+            let Some(repart_exec) = Self::pushdown_target(sort_exec) else {
                 return Ok(Transformed::no(node));
             };
 
             let sort_exprs = sort_exec.expr();
-
-            // Check that hash expressions are a prefix of the sort expressions.
-            // Each hash expression must match the corresponding sort expression
-            // (ignoring sort options like ASC/DESC since hash doesn't care about order).
-            if hash_exprs.len() > sort_exprs.len() {
-                return Ok(Transformed::no(node));
-            }
-            for (hash_expr, sort_expr) in hash_exprs.iter().zip(sort_exprs.iter()) {
-                if !hash_expr.eq(&sort_expr.expr) {
-                    return Ok(Transformed::no(node));
-                }
-            }
-
-            // Don't push if the input to the repartition is already bounded
-            // (e.g., another TopK), as it would be redundant.
             let repart_input = repart_exec.input();
-            if repart_input.is::<SortExec>() {
-                return Ok(Transformed::no(node));
-            }
 
             // Insert a copy of the TopK below the repartition
             let new_sort: Arc<dyn ExecutionPlan> = Arc::new(
@@ -111,8 +101,7 @@ impl PhysicalOptimizerRule for TopKRepartition {
                     .with_preserve_partitioning(sort_exec.preserve_partitioning()),
             );
 
-            let new_partitioning =
-                Partitioning::Hash(hash_exprs.clone(), *num_partitions);
+            let new_partitioning = repart_exec.partitioning().clone();
             let new_repartition: Arc<dyn ExecutionPlan> =
                 Arc::new(RepartitionExec::try_new(new_sort, new_partitioning)?);
 

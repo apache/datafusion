@@ -1140,7 +1140,7 @@ fn is_custom_sort_pushdown_valid(
 }
 
 /// Validate ordering separately so it can be checked before rebuilding a node.
-fn sort_pushdown_input_orderings_satisfied(
+pub(crate) fn sort_pushdown_input_orderings_satisfied(
     plan: &dyn ExecutionPlan,
     children: &[&dyn ExecutionPlan],
 ) -> Result<bool> {

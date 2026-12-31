@@ -1282,7 +1282,7 @@ impl DataSource for PushdownMemorySource {
 
     fn try_pushdown_sort(
         &self,
-        _order: &[PhysicalSortExpr],
+        order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
         let mut source = self.clone();
         if self.exact && self.split {
@@ -1298,6 +1298,11 @@ impl DataSource for PushdownMemorySource {
                 self.inner.original_schema(),
                 self.inner.projection().clone(),
             )?;
+        }
+        if self.exact
+            && let Some(ordering) = LexOrdering::new(order.iter().cloned())
+        {
+            source.inner = source.inner.try_with_sort_information(vec![ordering])?;
         }
         let inner: Arc<dyn DataSource> = Arc::new(source);
         if self.exact {

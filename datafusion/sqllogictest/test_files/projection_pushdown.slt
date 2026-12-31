@@ -3586,7 +3586,8 @@ statement ok
 SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
 
 query I
-COPY (SELECT CAST(value * 2 AS INT) AS c, value AS a, value AS b, named_struct('v', value) AS s
+COPY (SELECT CAST(value * 2 AS INT) AS c, value AS a, value AS b, named_struct('v', value) AS s,
+             CAST(value AS INT) AS d, CAST(value AS INT) AS e
       FROM range(0, 6) ORDER BY c)
 TO 'test_files/scratch/projection_pushdown/leaf_ordered.parquet' STORED AS PARQUET;
 ----
@@ -3617,6 +3618,39 @@ SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b ORDER BY k 
 ----
 1 0
 2 2
+
+# The merge needs the projection to prove the order, not just the scan.
+query II
+SELECT s['v'] + 1 AS l, a FROM leaf_ordered WHERE a = c ORDER BY a LIMIT 2;
+----
+1 0
+
+statement ok
+CREATE EXTERNAL TABLE leaf_multi_order (c INT, a BIGINT, b BIGINT, s STRUCT<v BIGINT>, d INT, e INT)
+STORED AS PARQUET LOCATION 'test_files/scratch/projection_pushdown/leaf_ordered.parquet'
+WITH ORDER (d ASC, e ASC) WITH ORDER (c ASC);
+
+# The scan satisfies (a, b), but the projection only exposes (a) and (k).
+query III
+SELECT a, b, b + b AS k FROM leaf_multi_order WHERE d = a AND b = e AND c = b + b ORDER BY a, b LIMIT 2;
+----
+0 0 0
+1 1 2
+
+# The window pushes a separate Top-K into each union branch below the merge.
+query IIIII
+SELECT l, a, b, k, row_number() OVER (ORDER BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM (
+  SELECT s['v'] + 1 AS l, a, b, b + b AS k FROM leaf_multi_order WHERE d = a AND b = e AND c = b + b
+  UNION ALL
+  SELECT s['v'] + 1 AS l, a, b, b + b AS k FROM leaf_multi_order WHERE d = a AND b = e AND c = b + b
+) LIMIT 2;
+----
+1 0 0 0 1
+1 0 0 0 2
+
+statement ok
+DROP TABLE leaf_multi_order;
 
 # Top-K can stop early because `c` proves the input is sorted on the first key.
 query TT
@@ -3662,6 +3696,29 @@ physical_plan
 07)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
 08)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=CAST(c@0 AS Int64) = a@1 + b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 
+# Only the Top-K inserted below the hash repartition can stop early on k.
+query TT
+EXPLAIN SELECT k, m, row_number() OVER (PARTITION BY k ORDER BY m ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM (SELECT a + b AS k, b % 3 AS m FROM leaf_ordered WHERE c = a + b) ORDER BY k, m LIMIT 2;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST, m ASC NULLS LAST, fetch=2
+02)--Projection: k, m, row_number() PARTITION BY [k] ORDER BY [m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [k] ORDER BY [m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------Projection: leaf_ordered.a + leaf_ordered.b AS k, leaf_ordered.b % Int64(3) AS m
+05)--------Filter: CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b
+06)----------TableScan: leaf_ordered projection=[c, a, b], partial_filters=[CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], fetch=2
+02)--ProjectionExec: expr=[k@0 as k, m@1 as m, row_number() PARTITION BY [k] ORDER BY [m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn]
+03)----BoundedWindowAggExec: wdw=[row_number() PARTITION BY [k] ORDER BY [m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [k] ORDER BY [m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortExec: TopK(fetch=2), expr=[k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], preserve_partitioning=[true]
+05)--------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4
+06)----------SortExec: TopK(fetch=2), expr=[k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], preserve_partitioning=[true], sort_prefix=[k@0 ASC NULLS LAST]
+07)------------ProjectionExec: expr=[a@1 + b@2 as k, b@2 % 3 as m]
+08)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+09)----------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=CAST(c@0 AS Int64) = a@1 + b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
 # The same for an aggregate that the order reaches through.
 query II
 SELECT k, sum(l) FROM (SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b)
@@ -3698,6 +3755,106 @@ WHERE c = a + b AND a = s['v'] ORDER BY k, l LIMIT 2;
 ----
 1 0
 2 2
+
+# The scan needs c to satisfy (b, a) and replace the lower Top-K with a limit.
+query TT
+EXPLAIN SELECT l, a, b, row_number() OVER (PARTITION BY b ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM (SELECT s['v'] + 1 AS l, a, b FROM leaf_ordered_by_two WHERE b = c) ORDER BY b, a LIMIT 2;
+----
+logical_plan
+01)Sort: leaf_ordered_by_two.b ASC NULLS LAST, leaf_ordered_by_two.a ASC NULLS LAST, fetch=2
+02)--Projection: l, leaf_ordered_by_two.a, leaf_ordered_by_two.b, row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------Projection: get_field(leaf_ordered_by_two.s, Utf8("v")) + Int64(1) AS l, leaf_ordered_by_two.a, leaf_ordered_by_two.b
+05)--------Filter: leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64)
+06)----------TableScan: leaf_ordered_by_two projection=[c, a, b, s], partial_filters=[leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64)]
+physical_plan
+01)SortPreservingMergeExec: [b@2 ASC NULLS LAST, a@1 ASC NULLS LAST], fetch=2
+02)--ProjectionExec: expr=[l@0 as l, a@1 as a, b@2 as b, row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as rn]
+03)----BoundedWindowAggExec: wdw=[row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortExec: TopK(fetch=2), expr=[b@2 ASC NULLS LAST, a@1 ASC NULLS LAST], preserve_partitioning=[true]
+05)--------RepartitionExec: partitioning=Hash([b@2], 4), input_partitions=4
+06)----------ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 as a, b@2 as b]
+07)------------LocalLimitExec: fetch=2
+08)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+09)----------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST, a@1 ASC NULLS LAST], file_type=parquet, predicate=b@2 = CAST(c@0 AS Int64)
+
+# With a residual predicate, the filter owns both the projection and the limit.
+query TT
+EXPLAIN SELECT a, b, row_number() OVER (PARTITION BY b ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM leaf_ordered_by_two WHERE b = c AND s IS DISTINCT FROM named_struct('v', 3) ORDER BY b, a LIMIT 2;
+----
+logical_plan
+01)Sort: leaf_ordered_by_two.b ASC NULLS LAST, leaf_ordered_by_two.a ASC NULLS LAST, fetch=2
+02)--Projection: leaf_ordered_by_two.a, leaf_ordered_by_two.b, row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------Projection: leaf_ordered_by_two.a, leaf_ordered_by_two.b
+05)--------Filter: leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64) AND leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})
+06)----------TableScan: leaf_ordered_by_two projection=[c, a, b, s], partial_filters=[leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64), leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})]
+physical_plan
+01)SortPreservingMergeExec: [b@1 ASC NULLS LAST, a@0 ASC NULLS LAST], fetch=2
+02)--ProjectionExec: expr=[a@0 as a, b@1 as b, row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn]
+03)----BoundedWindowAggExec: wdw=[row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [leaf_ordered_by_two.b] ORDER BY [leaf_ordered_by_two.a ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortExec: TopK(fetch=2), expr=[b@1 ASC NULLS LAST, a@0 ASC NULLS LAST], preserve_partitioning=[true]
+05)--------RepartitionExec: partitioning=Hash([b@1], 4), input_partitions=4
+06)----------FilterExec: s@3 IS DISTINCT FROM {v:3}, projection=[a@1, b@2], fetch=2
+07)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+08)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, s], output_ordering=[c@0 ASC NULLS LAST, a@1 ASC NULLS LAST], file_type=parquet, predicate=b@2 = CAST(c@0 AS Int64)
+
+# Without a merge above the union, each branch can stop at the filter.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+query TT
+EXPLAIN
+(SELECT a, b FROM leaf_ordered_by_two WHERE b = c AND s IS DISTINCT FROM named_struct('v', 3) ORDER BY b, a LIMIT 2)
+UNION ALL
+(SELECT a, b FROM leaf_ordered_by_two WHERE b = c AND s IS DISTINCT FROM named_struct('v', 3) ORDER BY b, a LIMIT 2);
+----
+logical_plan
+01)Union
+02)--Sort: leaf_ordered_by_two.b ASC NULLS LAST, leaf_ordered_by_two.a ASC NULLS LAST, fetch=2
+03)----Projection: leaf_ordered_by_two.a, leaf_ordered_by_two.b
+04)------Filter: leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64) AND leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})
+05)--------TableScan: leaf_ordered_by_two projection=[c, a, b, s], partial_filters=[leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64), leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})]
+06)--Sort: leaf_ordered_by_two.b ASC NULLS LAST, leaf_ordered_by_two.a ASC NULLS LAST, fetch=2
+07)----Projection: leaf_ordered_by_two.a, leaf_ordered_by_two.b
+08)------Filter: leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64) AND leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})
+09)--------TableScan: leaf_ordered_by_two projection=[c, a, b, s], partial_filters=[leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64), leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})]
+physical_plan
+01)UnionExec
+02)--FilterExec: s@3 IS DISTINCT FROM {v:3}, projection=[a@1, b@2], fetch=2
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, s], output_ordering=[c@0 ASC NULLS LAST, a@1 ASC NULLS LAST], file_type=parquet, predicate=b@2 = CAST(c@0 AS Int64)
+04)--FilterExec: s@3 IS DISTINCT FROM {v:3}, projection=[a@1, b@2], fetch=2
+05)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, s], output_ordering=[c@0 ASC NULLS LAST, a@1 ASC NULLS LAST], file_type=parquet, predicate=b@2 = CAST(c@0 AS Int64)
+
+# Grouping can use the order but does not require it.
+query TT
+EXPLAIN SELECT sum(n) FROM (
+  SELECT b, count(*) AS n FROM (
+    SELECT a, b FROM leaf_ordered_by_two WHERE b = c AND s IS DISTINCT FROM named_struct('v', 3)
+    ORDER BY b, a LIMIT 2)
+  GROUP BY b);
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[sum(n)]]
+02)--Projection: count(Int64(1)) AS count(*) AS n
+03)----Aggregate: groupBy=[[leaf_ordered_by_two.b]], aggr=[[count(Int64(1))]]
+04)------Projection: leaf_ordered_by_two.b
+05)--------Sort: leaf_ordered_by_two.b ASC NULLS LAST, leaf_ordered_by_two.a ASC NULLS LAST, fetch=2
+06)----------Projection: leaf_ordered_by_two.a, leaf_ordered_by_two.b
+07)------------Filter: leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64) AND leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})
+08)--------------TableScan: leaf_ordered_by_two projection=[c, a, b, s], partial_filters=[leaf_ordered_by_two.b = CAST(leaf_ordered_by_two.c AS Int64), leaf_ordered_by_two.s IS DISTINCT FROM Struct({v:3})]
+physical_plan
+01)AggregateExec: mode=Single, gby=[], aggr=[sum(n)]
+02)--ProjectionExec: expr=[count(Int64(1))@1 as n]
+03)----AggregateExec: mode=Single, gby=[b@0 as b], aggr=[count(Int64(1))]
+04)------ProjectionExec: expr=[b@1 as b]
+05)--------FilterExec: s@3 IS DISTINCT FROM {v:3}, projection=[a@1, b@2], fetch=2
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, s], output_ordering=[c@0 ASC NULLS LAST, a@1 ASC NULLS LAST], file_type=parquet, predicate=b@2 = CAST(c@0 AS Int64)
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
 
 # Nothing needs the order of `k`, so the scan does not read `c`.
 query TT
