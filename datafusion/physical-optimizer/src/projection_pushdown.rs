@@ -633,6 +633,9 @@ fn prune_columns(
     child: &Arc<dyn ExecutionPlan>,
     indices: &[usize],
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(projected) = Arc::clone(child).try_project_columns(indices)? {
+        return Ok(projected);
+    }
     // A sort or window may need its key, but the repartition need not
     // carry it. A column-only projection can stay above that operator.
     let lower: Arc<dyn ExecutionPlan> = Arc::new(lower_projection(child, &[], indices)?);

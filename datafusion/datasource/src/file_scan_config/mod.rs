@@ -2539,6 +2539,20 @@ mod tests {
     }
 
     #[test]
+    fn project_columns_when_source_declines_pushdown() -> Result<()> {
+        let schema = aggr_test_schema();
+        let source = Arc::new(InexactSortPushdownSource::new(TableSchema::from(&schema)));
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .build();
+        let scan = DataSourceExec::from_data_source(config);
+        let projected = scan.try_project_columns(&[1, 3])?.unwrap();
+        assert_eq!(projected.schema().as_ref(), &schema.project(&[1, 3])?);
+        assert_eq!(projected.children()[0].schema(), schema);
+        Ok(())
+    }
+
+    #[test]
     fn equivalence_properties_after_schema_change() {
         let file_schema = aggr_test_schema();
         let object_store_url = ObjectStoreUrl::parse("test:///").unwrap();
