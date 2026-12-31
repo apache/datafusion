@@ -216,7 +216,7 @@ impl RuntimeEnv {
     /// registry. See [`ObjectStoreRegistry::get_store`] for more
     /// details.
     ///
-    /// `url` is typically an [`ObjectStoreUrl`] or a `ListingTableUrl`. A plain
+    /// `url` is typically an [`ObjectStoreUrl`] or a [`ListingTableUrl`]. A plain
     /// [`Url`] can not be passed directly because it does not implement
     /// `AsRef<Url>`.
     ///
@@ -235,6 +235,7 @@ impl RuntimeEnv {
     /// ```
     ///
     /// [`ObjectStoreUrl`]: crate::object_store::ObjectStoreUrl
+    /// [`ListingTableUrl`]: https://docs.rs/datafusion/latest/datafusion/datasource/listing/struct.ListingTableUrl.html
     pub fn object_store(&self, url: impl AsRef<Url>) -> Result<Arc<dyn ObjectStore>> {
         self.object_store_registry.get_store(url.as_ref())
     }
