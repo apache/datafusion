@@ -2276,9 +2276,15 @@ pub enum CardinalityEffect {
     /// The operator is guaranteed to produce exactly one row for
     /// each input row.
     ///
-    /// A node with several children returns this only if its output is the
-    /// output of one of them, the only child for which
-    /// [`ExecutionPlan::maintains_input_order`] is `true`.
+    /// A node with several children qualifies when it outputs exactly the
+    /// rows of one of them, in order. For example, [`ScalarSubqueryExec`]
+    /// outputs the rows of its main input, and its other children only
+    /// compute the subquery values.
+    ///
+    /// [`ExecutionPlan::maintains_input_order`] must be `true` for that child
+    /// only, because optimizer rules use it to tell which child it is.
+    ///
+    /// [`ScalarSubqueryExec`]: crate::scalar_subquery::ScalarSubqueryExec
     Equal,
     /// The operator may produce fewer output rows than it receives input rows
     LowerEqual,
