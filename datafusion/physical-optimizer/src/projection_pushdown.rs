@@ -871,7 +871,8 @@ fn choose_passthrough(
     // source keeps reading it: for `s['a'] + 1` that would read the whole struct
     // alongside the extracted field, which is worse than not splitting at all.
     let mut indices = collect_outer_columns(projection.expr(), leaves)?;
-    if leaves.is_empty() && indices.len() == child.schema().fields().len() {
+    let width = child.schema().fields().len();
+    if leaves.is_empty() && indices.len() == width {
         return Ok(indices);
     }
     let properties = plan.equivalence_properties();
@@ -881,6 +882,25 @@ fn choose_passthrough(
     if !has_ordering && properties.eq_group().is_empty() {
         return Ok(indices);
     }
+    let child_properties = child.equivalence_properties();
+    // CAST(c) = a + b cannot carry the order of c through a column-only
+    // projection. Fall back for output constants (already ordered) and for
+    // column equalities (a retained column could stand in for the key).
+    if leaves.is_empty()
+        && indices.len() + 1 == width
+        && requirements.order_matters
+        && properties.eq_group().is_empty()
+        && !properties.oeq_class().is_empty()
+        && let [ordering] = child_properties.oeq_class().as_ref()
+        && let [sort] = ordering.as_ref()
+        && let Some(key) = sort.expr.downcast_ref::<Column>()
+        && let Err(position) = indices.binary_search(&key.index())
+        && let [class] = child_properties.eq_group().as_ref()
+        && class.iter().all(|expr| !expr.is::<Column>())
+    {
+        indices.insert(position, key.index());
+        return Ok(indices);
+    }
     let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
     let split = rebuild_split(plan, projection, leaves, &indices, lower_projection)?;
 
@@ -888,7 +908,6 @@ fn choose_passthrough(
     // With `CAST(c) = a + b`, input sorted by `c` sorts `a + b`, but the order cannot
     // be expressed without `c`. An ancestor may rely on it, so also pass through the
     // columns that the lost property can come from.
-    let child_properties = child.equivalence_properties();
     let mut add_columns = |expr: &Arc<dyn PhysicalExpr>| {
         indices.extend(collect_columns(expr).iter().map(|column| column.index()));
     };

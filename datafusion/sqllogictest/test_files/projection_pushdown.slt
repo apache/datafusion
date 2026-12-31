@@ -3598,6 +3598,22 @@ CREATE EXTERNAL TABLE leaf_ordered (c INT, a BIGINT, b BIGINT, s STRUCT<v BIGINT
 STORED AS PARQUET LOCATION 'test_files/scratch/projection_pushdown/leaf_ordered.parquet'
 WITH ORDER (c ASC);
 
+# The filter fixes k, so the merge can keep its order without c.
+query TT
+EXPLAIN SELECT a + b > 3 AS k, b FROM leaf_ordered WHERE c = a + b AND a + b = 6 ORDER BY k;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST
+02)--Projection: leaf_ordered.a + leaf_ordered.b > Int64(3) AS k, leaf_ordered.b
+03)----Filter: CAST(leaf_ordered.c AS Int64) = __common_expr_3 AND __common_expr_3 = Int64(6)
+04)------Projection: leaf_ordered.a + leaf_ordered.b AS __common_expr_3, leaf_ordered.c, leaf_ordered.a, leaf_ordered.b
+05)--------TableScan: leaf_ordered projection=[c, a, b], partial_filters=[CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b, leaf_ordered.a + leaf_ordered.b = Int64(6)]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[a@0 + b@1 > 3 as k, b@1 as b]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a, b], file_type=parquet, predicate=CAST(c@0 AS Int64) = a@1 + b@2 AND a@1 + b@2 = 6
+
 # `c = a + b` makes the order of `c` the order of `k`, which the merge needs.
 query TT
 EXPLAIN SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b ORDER BY k LIMIT 2;
