@@ -1,0 +1,7 @@
+template sql_benchmarks/wide_struct/wide_struct.benchmark.template
+QUERY_ID=01
+CASE=narrow_evolving
+WIDTH=16
+PRESENT=152
+TOTAL=4912
+RESULT=evolving

@@ -22,6 +22,7 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 
 const CRITERION_MAX_DIRECTORY_NAME_LEN: usize = 64;
@@ -269,6 +270,32 @@ fn run_criterion_benchmark(
                 });
             });
         });
+        if !criterion_phases_enabled() {
+            return;
+        }
+        for phase in ["plan", "execute"] {
+            group.bench_function(format!("{name}/{phase}"), |b| {
+                // Each iteration runs the whole benchmark, because a later
+                // statement can depend on the execution of an earlier one.
+                b.iter_custom(|iterations| {
+                    rt.block_on(async {
+                        let mut total = Duration::ZERO;
+                        for _ in 0..iterations {
+                            benchmark.run(ctx, false).await.unwrap_or_else(|err| {
+                                panic!("Failed to run benchmark {name}: {err:?}")
+                            });
+                            let timings = benchmark.last_phase_timings();
+                            total += if phase == "plan" {
+                                timings.plan
+                            } else {
+                                timings.execute
+                            };
+                        }
+                        total
+                    })
+                });
+            });
+        }
     }));
 
     match result {
@@ -286,6 +313,12 @@ fn run_criterion_benchmark(
             Err(panic_payload_to_error(payload.as_ref()))
         }
     }
+}
+
+/// Whether `BENCH_PHASES=true` asks Criterion for separate `<query>/plan` and
+/// `<query>/execute` cases next to the whole-query case.
+fn criterion_phases_enabled() -> bool {
+    std::env::var("BENCH_PHASES").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// Extracts a readable message from a panic payload.
@@ -907,8 +940,8 @@ mod tests {
         let results_file = temp.path().join("results.json");
         let criterion_dir = tempfile::tempdir().unwrap();
         let mut criterion = Criterion::default()
-            .warm_up_time(std::time::Duration::from_millis(1))
-            .measurement_time(std::time::Duration::from_millis(10))
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(10))
             .without_plots()
             .output_directory(criterion_dir.path());
         let config = SqlRunConfig {
