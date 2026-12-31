@@ -33,8 +33,8 @@ use datafusion_physical_plan::projection::{
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    ReplaceChildrenOptions,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, LimitBehavior,
+    Partitioning, ReplaceChildrenOptions,
 };
 
 /// This rule inspects `ProjectionExec`'s in the given physical plan and tries to
@@ -77,7 +77,7 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // `OutputRequirementExec` declares the ordering of the query. In a plan
         // without one, an operator that needs a global ordering, such as a sort or a
         // merge, declares it, because the round robin repartition loses it.
-        split_projections(plan, false)
+        split_projections(plan, false, false)
     }
 
     fn name(&self) -> &str {
@@ -515,6 +515,7 @@ fn leaf_column_name(index: usize) -> String {
 fn split_projections(
     plan: Arc<dyn ExecutionPlan>,
     order_matters: bool,
+    limit_above: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let split = if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         try_prune_filter_input(filter)?
@@ -534,9 +535,18 @@ fn split_projections(
 
     let required = plan.required_input_ordering();
     let maintains = plan.maintains_input_order();
-    let uses_sort_prefix = plan
-        .downcast_ref::<SortExec>()
-        .is_some_and(SortExec::uses_sort_prefix);
+    // LimitPushPastWindows and LimitPushdown can turn a sort into Top-K after
+    // this pass. Keep its prefix even before the fetch reaches the sort.
+    let may_fetch = limit_above || plan.fetch().is_some();
+    let uses_sort_prefix = may_fetch
+        && plan
+            .downcast_ref::<SortExec>()
+            .is_some_and(SortExec::has_sort_prefix);
+    let limit_below = may_fetch
+        && !matches!(
+            plan.limit_behavior(),
+            LimitBehavior::Stops | LimitBehavior::Window(None)
+        );
     let mut changed = false;
     let mut children = vec![];
     for ((child, required), maintains) in
@@ -546,7 +556,7 @@ fn split_projections(
             || uses_sort_prefix
             || (order_matters
                 && (maintains || child_satisfies_output_ordering(&plan, child)?));
-        let new_child = split_projections(Arc::clone(child), order_matters)?;
+        let new_child = split_projections(Arc::clone(child), order_matters, limit_below)?;
         changed |= !Arc::ptr_eq(child, &new_child);
         children.push(new_child);
     }

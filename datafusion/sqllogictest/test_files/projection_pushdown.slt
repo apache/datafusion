@@ -3640,6 +3640,28 @@ SELECT a + b AS k, b % 3 AS m FROM leaf_ordered WHERE c = a + b ORDER BY k, m LI
 0 0
 2 1
 
+# The sort gets its fetch only after the first projection pass, through the window.
+query TT
+EXPLAIN SELECT k, m, row_number() OVER (ORDER BY k, m ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+FROM (SELECT a + b AS k, b % 3 AS m FROM leaf_ordered WHERE c = a + b) LIMIT 2;
+----
+logical_plan
+01)Projection: k, m, row_number() ORDER BY [k ASC NULLS LAST, m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS rn
+02)--Limit: skip=0, fetch=2
+03)----WindowAggr: windowExpr=[[row_number() ORDER BY [k ASC NULLS LAST, m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------Projection: leaf_ordered.a + leaf_ordered.b AS k, leaf_ordered.b % Int64(3) AS m
+05)--------Filter: CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b
+06)----------TableScan: leaf_ordered projection=[c, a, b], partial_filters=[CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, m@1 as m, row_number() ORDER BY [k ASC NULLS LAST, m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn]
+02)--GlobalLimitExec: skip=0, fetch=2
+03)----BoundedWindowAggExec: wdw=[row_number() ORDER BY [k ASC NULLS LAST, m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [k ASC NULLS LAST, m ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+04)------SortPreservingMergeExec: [k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], fetch=2
+05)--------SortExec: TopK(fetch=2), expr=[k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], preserve_partitioning=[true], sort_prefix=[k@0 ASC NULLS LAST]
+06)----------ProjectionExec: expr=[a@1 + b@2 as k, b@2 % 3 as m]
+07)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+08)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=CAST(c@0 AS Int64) = a@1 + b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
 # The same for an aggregate that the order reaches through.
 query II
 SELECT k, sum(l) FROM (SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b)
