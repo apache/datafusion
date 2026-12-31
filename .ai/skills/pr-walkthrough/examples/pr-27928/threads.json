@@ -1,0 +1,290 @@
+{
+ "files": [
+  "**/sort_merge_join/materializing_stream.rs",
+  "**/sort_merge_join/tests.rs"
+ ],
+ "threads": {
+  "why-runs": {
+   "title": "Why pairs became runs",
+   "kind": "evidence",
+   "quotes": [
+    {
+     "src": "issue:27910",
+     "excerpt": "1. **Keep pairs as runs until the freeze.** `append_output_range` gets a streamed row and a range of buffered rows, and expands them into indices per pair that the freeze then gathers through. In `inner_1to1000_selective_filtered` (TPC-DS q72's shape), gathering the filter's columns for every pair takes about 23% of the CPU, recording the pairs 13% and evaluating the filter 9%. Materializing from the runs, with range copies for the buffered side and repeats for the streamed side, would cut most of the first two, for every join type."
+    },
+    {
+     "src": "issue:27910",
+     "excerpt": "2. **Size new chunks by what they hold.** `start_chunk` reserves room for the rest of the output batch in every chunk. When a key group spans many small buffered batches, a freeze makes one chunk per batch, and with 64-row buffered batches about 12% of the CPU went to allocating and freeing them."
+    },
+    {
+     "src": "6197974942",
+     "excerpt": "Keeping pairs as runs makes the pairing state much simpler, and the wins reproduce here."
+    },
+    {
+     "src": "6247027672",
+     "excerpt": "Keeping long runs intact avoids a lot of per-pair work."
+    }
+   ]
+  },
+  "representations": {
+   "title": "Three streamed and five buffered representations: are they all worth it?",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "code:head_materializing_stream:MIN_COPIED_RUN_LEN"
+    },
+    {
+     "src": "4844877645"
+    },
+    {
+     "src": "4860605959"
+    }
+   ]
+  },
+  "kernels": {
+   "title": "Hand-written copy kernels (with unsafe) vs. MutableArrayData or Arrow builders",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "4844881475"
+    },
+    {
+     "src": "4845861034"
+    },
+    {
+     "src": "4860606313"
+    }
+   ]
+  },
+  "utf8view": {
+   "title": "Does the byte kernel pay off when Parquet gives Utf8View?",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "4845858815"
+    },
+    {
+     "src": "4860608412"
+    }
+   ]
+  },
+  "null-bytes": {
+   "title": "Bytes hidden behind NULL slots overflowed the copy",
+   "kind": "risk",
+   "quotes": [
+    {
+     "src": "4845777050"
+    },
+    {
+     "src": "4860607513"
+    }
+   ]
+  },
+  "kept-pairs": {
+   "title": "KeptPairs: worth a cross-stream invariant?",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "4844874136"
+    },
+    {
+     "src": "6247135218",
+     "excerpt": "On the `KeptPairs` question: Comet's q72 went from 156s (Dec 2) to 112s after 62ff8d0. How much of that is `KeptPairs`? That number decides whether it's worth waiting for #25515."
+    },
+    {
+     "src": "4860605650"
+    },
+    {
+     "src": "4845858828"
+    },
+    {
+     "src": "4860608848"
+    }
+   ]
+  },
+  "straddle": {
+   "title": "Wrong results: a Full join row whose pairs straddle a freeze",
+   "kind": "risk",
+   "quotes": [
+    {
+     "src": "6197974942",
+     "excerpt": "I found one wrong-results case, in Full joins with a filter. When a streamed row's pairs straddle a freeze and filtering first keeps few of them, the deferred metadata can stay under `batch_size`. Then the flush gate at the top of `join` doesn't fire after the row. If a buffered group that matches nothing comes next, a later `freeze_all` pushes its null-joined rows ahead of the rest of the streamed row's pairs. That splits the row's group in `get_corrected_filter_mask`, so the row comes out joined to NULLs as well as with its match. On `main` every pair reached the metadata, so the gate always fired right after such a row."
+    },
+    {
+     "src": "4806933018"
+    },
+    {
+     "src": "4832844914"
+    }
+   ]
+  },
+  "main-loop": {
+   "title": "Keep the main loop shaped like the textbook algorithm",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "6245918373",
+     "excerpt": "My concern is maintainability. We just refactored this stream in #23976 so that it reads like the textbook algorithm (see #23974), because the old version had become too hard to review and change. Since then `materializing_stream.rs` has grown from 2,000 lines to 2,547 at this PR's base and 3,296 with this PR. I'd like to keep the gains and still keep the operator close to the shape #23976 gave it."
+    },
+    {
+     "src": "4844889459"
+    },
+    {
+     "src": "4860606689"
+    }
+   ]
+  },
+  "placeholder-dict": {
+   "title": "Placeholders carried real dictionary values and overflowed the coalescer",
+   "kind": "risk",
+   "quotes": [
+    {
+     "src": "4845777033"
+    },
+    {
+     "src": "4860607120"
+    }
+   ]
+  },
+  "mutants": {
+   "title": "Branches that no unit test reached (mutation checks)",
+   "kind": "risk",
+   "quotes": [
+    {
+     "src": "4806933039"
+    },
+    {
+     "src": "4832845707"
+    },
+    {
+     "src": "4806933048"
+    },
+    {
+     "src": "4832846082"
+    }
+   ]
+  },
+  "rebase-27346": {
+   "title": "Spill read-back of #27346 meets the projected batches",
+   "kind": "risk",
+   "quotes": [
+    {
+     "src": "4806933028"
+    },
+    {
+     "src": "4832845335"
+    },
+    {
+     "src": "4859820800"
+    },
+    {
+     "src": "4860609302"
+    }
+   ]
+  },
+  "zero-col-spill": {
+   "title": "Spilling batches that have no columns left",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "4845777064"
+    },
+    {
+     "src": "4860608012"
+    }
+   ]
+  },
+  "split-item3": {
+   "title": "Should dropping columns be its own PR?",
+   "kind": "alternative",
+   "quotes": [
+    {
+     "src": "6247135218",
+     "excerpt": "Item 3 (dropping unused buffered columns) doesn't depend on the rest. It has a clear memory win and is the part that interacts with #27346. Could it go in as its own PR first? That would also shrink this one."
+    },
+    {
+     "src": "7559608804",
+     "excerpt": "Item 3 doesn't depend on the rest, and after the rebase it's the only part that touches https://github.com/apache/datafusion/pull/27346. I can move it to its own PR if you still want that."
+    }
+   ]
+  },
+  "item3-evidence": {
+   "title": "Memory numbers for dropped columns",
+   "kind": "evidence",
+   "quotes": [
+    {
+     "src": "pr",
+     "excerpt": "For item 3, in a scratch Inner join whose projection drops the buffered key and a string column, with 50,000 buffered rows per key, the peak reservation fell from 2.99 MB to 1.38 MB. With a 1 MB pool, the spilled bytes fell from 4.71 MB to 0.49 MB."
+    }
+   ]
+  },
+  "bench": {
+   "title": "Benchmarks",
+   "kind": "evidence",
+   "quotes": [
+    {
+     "src": "pr",
+     "from": "Benchmarks:",
+     "to": "For item 3,"
+    },
+    {
+     "src": "6197974942",
+     "excerpt": "I ran 10 alternating rounds on an M3 Max with thin LTO, against the PR's base plus the bench commit: `left_1to1000_selective_filtered` 0.11x, `left_1to100_filtered` 0.50x, `inner_1to100` 0.59x, `inner_group_spans_buffered_batches/8` 0.44x."
+    },
+    {
+     "src": "7524450618"
+    }
+   ]
+  },
+  "q72": {
+   "title": "Why doesn’t DataFusion’s own q72 get faster?",
+   "kind": "evidence",
+   "quotes": [
+    {
+     "src": "6247135218",
+     "excerpt": "The bot's TPC-DS run at b255dd5 shows q72 unchanged at SF1 (1516 vs 1518 ms), though that commit already has the runs and outer filter-first. Do you know why the `inner_1to1000_selective_filtered` gain doesn't show up in DataFusion's own q72 plan? Is the filtered join not the bottleneck there, or does the filter sit on a different join? A TPC-DS run on the current head would also show what `KeptPairs` adds outside Comet."
+    },
+    {
+     "src": "7559608804",
+     "excerpt": "In DataFusion's own q72 at SF1 with `prefer_hash_join = false`, the filtered join (`cs_item_sk = inv_item_sk` with `inv_quantity_on_hand < cs_quantity`) emits 56.2M rows (4.0 GB). `d1.d_week_seq = d2.d_week_seq` applies only five joins later. Those rows first go through the `warehouse`, `item` and `customer_demographics` joins, and the last of these takes as much join time as the filtered join (12.9 s and 12.6 s, summed over 18 partitions). My guess is that the later joins bound the query, but I haven't profiled it."
+    }
+   ]
+  },
+  "tests": {
+   "title": "Testing strategy",
+   "kind": "evidence",
+   "quotes": [
+    {
+     "src": "pr",
+     "from": "The existing sort-merge join tests",
+     "to": "Benchmarks:"
+    },
+    {
+     "src": "6264541718",
+     "excerpt": "I also reran my differential fuzz against `HashJoinExec` over 40,000 random joins, about 7,500 of each join type with a filter, including spilling and projections. All of them match. Against the PR's base, Inner, Left and Right output is the same rows in the same order. Full joins differ only in row order, which Full doesn't promise. So the filtered Inner path from 62ff8d0 looks right to me as well."
+    }
+   ]
+  },
+  "status": {
+   "title": "Where the review stands (latest word from each reviewer)",
+   "kind": "status",
+   "quotes": [
+    {
+     "src": "6264541718",
+     "excerpt": "What's left before I can approve is the rebase onto #27346, which I commented on in the `buffered_schema` thread, and the two regressions @sunchao found. Both of sunchao's reproducers fail for me at ffe627f73 too."
+    },
+    {
+     "src": "6245918373",
+     "excerpt": "Thanks @comphead. Going from 208s to 112s on Comet's 10 TB q72 is a big win. Filtering outer join pairs first is where most of the Left join gain comes from."
+    },
+    {
+     "src": "6247027672"
+    },
+    {
+     "src": "7559608804",
+     "excerpt": "Thanks @mbutrovich, @sunchao, @viirya and @andygrove. I rebased onto `main` and pushed 3ae4e0aae..d6ac7e64d:"
+    }
+   ]
+  }
+ }
+}
