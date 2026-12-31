@@ -46,8 +46,8 @@ use datafusion_expr::{
 use indexmap::IndexMap;
 use sqlparser::ast::{
     Distinct, Expr as SQLExpr, GroupByExpr, Ident, NamedWindowExpr, OrderBy, Query,
-    SelectItemQualifiedWildcardKind, VisitMut, VisitorMut, WildcardAdditionalOptions,
-    WindowSpec, WindowType,
+    SelectFlavor, SelectItemQualifiedWildcardKind, VisitMut, VisitorMut,
+    WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
 
@@ -120,6 +120,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
         if !select.sort_by.is_empty() {
             return not_impl_err!("SORT BY");
+        }
+
+        // `FROM t` means `SELECT * FROM t`. An empty projection alone is not
+        // enough to detect it: `SELECT FROM t` is valid and returns no columns.
+        if select.flavor == SelectFlavor::FromFirstNoSelect {
+            select.projection =
+                vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
         }
 
         // Capture and clear set expression schema so it doesn't leak

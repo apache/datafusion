@@ -220,6 +220,13 @@ Examples:
 SELECT t.a FROM table_name AS t;
 ```
 
+A query can start with `FROM`. If it has no `SELECT`, it returns all columns,
+like `SELECT * FROM table_name`:
+
+```sql
+FROM table_name;
+```
+
 Table aliases can include column aliases:
 
 ```sql
