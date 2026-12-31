@@ -479,6 +479,33 @@ select array_agg(DISTINCT column2 order by column1) from array_agg_order_list_ta
 statement ok
 drop table array_agg_order_list_table;
 
+# array_agg with ORDER BY on a Null typed column (regression test for issue #18344)
+statement ok
+create table array_agg_null_type_table as select null as col union all select null union all select null;
+
+query T
+select arrow_typeof(col) from array_agg_null_type_table limit 1;
+----
+Null
+
+query ?
+select array_agg(distinct col order by col) from array_agg_null_type_table group by all;
+----
+[NULL]
+
+query ?
+select array_agg(distinct col order by col) from array_agg_null_type_table;
+----
+[NULL]
+
+query ?
+select array_agg(col order by col) from array_agg_null_type_table;
+----
+[NULL, NULL, NULL]
+
+statement ok
+drop table array_agg_null_type_table;
+
 #######
 # array_agg with DISTINCT
 #######
