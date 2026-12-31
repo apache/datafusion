@@ -20,7 +20,7 @@ use datafusion_common::{
     plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
-use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::expr_rewriter::{replace_col, strip_outer_reference};
 use datafusion_expr::logical_plan::builder::unique_field_aliases;
 use datafusion_expr::logical_plan::{Join, JoinType};
 use datafusion_expr::simplify::SimplifyContext;
@@ -976,7 +976,7 @@ impl PullUpCorrelatedExpr {
         &mut self,
         exprs: &[Expr],
         correlated_subquery_cols: &BTreeSet<Column>,
-        _subquery_schema: &DFSchemaRef,
+        subquery_schema: &DFSchemaRef,
     ) -> Result<Vec<Expr>> {
         let mut missing_exprs =
             Vec::with_capacity(exprs.len() + correlated_subquery_cols.len());
@@ -991,20 +991,54 @@ impl PullUpCorrelatedExpr {
                 missing_exprs.push(col_expr)
             }
         }
-        if let Some(pull_up_having) = &self.pull_up_having_expr {
-            for col in pull_up_having.column_refs() {
-                let col_expr = Expr::Column(col.clone());
-                // `col` is unqualified but the projection may already have
-                // it as `agg.c`. Check by bare name so that doesn't get
-                // added twice.
-                let already_present = missing_exprs
+        if let Some(pull_up_having) = self.pull_up_having_expr.take() {
+            let having_cols: BTreeSet<Column> =
+                pull_up_having.column_refs().into_iter().cloned().collect();
+            let mut reserved: BTreeSet<String> = having_cols
+                .iter()
+                .map(|c| c.name.clone())
+                .chain(subquery_schema.fields().iter().map(|f| f.name().clone()))
+                .collect();
+            let mut renames: Vec<(Column, Column)> = Vec::new();
+            let mut new_names_by_bare: HashMap<String, String> = HashMap::new();
+            for col in &having_cols {
+                // `col` is unqualified but the projection may already pass
+                // it through as `agg.c` or an identity alias. If another
+                // expression shares its name (e.g. an unaliased `CAST` or
+                // `0 AS "count(*)"`), alias the preserved aggregate to a
+                // fresh name and rewrite `pull_up_having_expr` so neither
+                // the projection nor `expr_result_map_for_count_bug` collides.
+                if missing_exprs
                     .iter()
-                    .any(|expr| matches!(expr, Expr::Column(c) if c.name == col.name))
-                    || collides_with_existing(&missing_exprs, &col_expr);
-                if !already_present {
-                    missing_exprs.push(col_expr)
+                    .any(|expr| is_passthrough_col(expr, &col.name))
+                {
+                    continue;
+                }
+                if !conflicts_with_col_name(&missing_exprs, &col.name) {
+                    missing_exprs.push(Expr::Column(col.clone()));
+                } else {
+                    let fresh_name = match new_names_by_bare.get(&col.name) {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let name = next_having_col_name(&missing_exprs, &reserved);
+                            reserved.insert(name.clone());
+                            new_names_by_bare.insert(col.name.clone(), name.clone());
+                            missing_exprs
+                                .push(Expr::Column(col.clone()).alias(name.clone()));
+                            name
+                        }
+                    };
+                    renames.push((col.clone(), Column::new_unqualified(fresh_name)));
                 }
             }
+            let updated_having = if renames.is_empty() {
+                pull_up_having
+            } else {
+                let replace_map: std::collections::HashMap<&Column, &Column> =
+                    renames.iter().map(|(old, new)| (old, new)).collect();
+                replace_col(pull_up_having, &replace_map)?
+            };
+            self.pull_up_having_expr = Some(updated_having);
         }
         Ok(missing_exprs)
     }
@@ -1177,6 +1211,58 @@ fn partitions_by_all(expr: &Expr, cols: &BTreeSet<Column>) -> bool {
             .iter()
             .any(|expr| matches!(expr, Expr::Column(c) if c == col))
     })
+}
+
+/// True if `expr` passes through a column named `col_name` unchanged
+/// (directly or via a same-named outer `Alias`).
+fn is_passthrough_col(expr: &Expr, col_name: &str) -> bool {
+    match expr {
+        Expr::Column(c) => c.name == col_name,
+        Expr::Alias(Alias { expr, name, .. }) if name == col_name => {
+            let mut inner = expr.as_ref();
+            while let Expr::Alias(alias) = inner {
+                inner = alias.expr.as_ref();
+            }
+            matches!(inner, Expr::Column(c) if c.name == col_name)
+        }
+        _ => false,
+    }
+}
+
+/// True if any expression in `exprs` collides with `col_name` either by
+/// `schema_name` (which `LogicalPlanBuilder::project` checks) or by bare
+/// `Alias::name` (which count-bug empty-batch maps key on).
+fn conflicts_with_col_name(exprs: &[Expr], col_name: &str) -> bool {
+    exprs.iter().any(|expr| {
+        expr.schema_name().to_string() == col_name
+            || matches!(expr, Expr::Alias(Alias { name, .. }) if name == col_name)
+    })
+}
+
+fn next_having_col_name(exprs: &[Expr], reserved: &BTreeSet<String>) -> String {
+    let mut i = 0usize;
+    loop {
+        let candidate = format!("__having_col_{i}");
+        if candidate != UN_MATCHED_ROW_INDICATOR
+            && !reserved.contains(&candidate)
+            && !conflicts_with_col_name(exprs, &candidate)
+        {
+            return candidate;
+        }
+        i += 1;
+    }
+}
+
+/// Qualifies column references in a pulled-up `HAVING` predicate with `alias`.
+pub(crate) fn qualify_having_expr(
+    expr: Option<Expr>,
+    alias: &str,
+) -> Result<Option<Expr>> {
+    expr.map(|f| {
+        let cols: BTreeSet<Column> = f.column_refs().into_iter().cloned().collect();
+        replace_qualified_name(f, &cols, alias)
+    })
+    .transpose()
 }
 
 /// True if `candidate` collides with an existing entry's schema name,
