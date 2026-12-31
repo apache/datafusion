@@ -1702,8 +1702,9 @@ impl EquivalenceProperties {
     ///
     /// [`EquivalenceGroup::project`] is a pure function of the group and the
     /// mapping, so when the group is unchanged the previous result can be handed
-    /// back rather than recomputed. Orderings are still derived here: they are
-    /// precisely what changes when a sort is introduced below this node.
+    /// back rather than recomputed. When pruning only trailing columns from an
+    /// otherwise unordered input, the projected ranges can also be reused if
+    /// all retained bounds agree and there are no other input facts to project.
     ///
     /// Falls back to a full projection when the groups differ, so there is no
     /// precondition to violate. The caller does still have to pass a `cached`
@@ -1717,6 +1718,27 @@ impl EquivalenceProperties {
         previous: &EquivalenceProperties,
         cached: &EquivalenceProperties,
     ) -> Self {
+        let width = self.schema.fields().len();
+        let only_ranges = |p: &Self| {
+            p.eq_group.is_empty()
+                && p.oeq_class.is_empty()
+                && p.geq_class.is_empty()
+                && p.constraints.is_empty()
+                && p.functional_dependencies.is_empty()
+        };
+        if width < previous.schema.fields().len()
+            && Arc::ptr_eq(&output_schema, &cached.schema)
+            && only_ranges(self)
+            && only_ranges(previous)
+            && previous.schema.fields().starts_with(self.schema.fields())
+            && match (&self.column_ranges, &previous.column_ranges) {
+                (Some(new), Some(old)) => (0..width).all(|i| new.get(&i) == old.get(&i)),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return cached.clone();
+        }
         let eq_group = if self.eq_group.has_same_classes(&previous.eq_group) {
             #[cfg(test)]
             eq_group_reuse_probe::record_hit();
@@ -2429,6 +2451,33 @@ mod tests {
         assert_eq!(baseline.constraints(), reused.constraints(), "constraints");
         assert_eq!(baseline.schema(), reused.schema(), "schema");
 
+        Ok(())
+    }
+
+    #[test]
+    fn project_reusing_after_pruning_checks_retained_bounds() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let output = Arc::new(schema.project(&[0])?);
+        let mapping = ProjectionMapping::from_indices(&[0], &schema)?;
+        let stats = |max: i64| {
+            ColumnStatistics::new_unknown()
+                .with_min_value(Precision::Exact(0_i64.into()))
+                .with_max_value(Precision::Exact(max.into()))
+        };
+        let previous = EquivalenceProperties::new(schema)
+            .with_column_statistics(&[stats(7), stats(19)]);
+        let cached = previous.project(&mapping, Arc::clone(&output));
+        for max in [7, i64::MAX] {
+            let input = EquivalenceProperties::new(Arc::clone(&output))
+                .with_column_statistics(&[stats(max)]);
+            let projected =
+                input.project_reusing(&mapping, Arc::clone(&output), &previous, &cached);
+            let range = projected.get_expr_properties(col("a", &output)?).range;
+            assert_eq!(range.upper(), &ScalarValue::from(max));
+        }
         Ok(())
     }
 
