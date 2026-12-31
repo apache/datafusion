@@ -134,9 +134,7 @@ async fn load_table_stats_with_session_level_cache() {
             .compute(exec1.as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        // Byte size is absent because we cannot estimate the output size
-        // of the Arrow data since there are variable length columns.
-        Precision::Absent,
+        Precision::Inexact(513),
     );
     assert_eq!(get_static_cache_size(&state1), 1);
 
@@ -156,8 +154,7 @@ async fn load_table_stats_with_session_level_cache() {
             .compute(exec2.as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        // Absent because the data contains variable length columns
-        Precision::Absent,
+        Precision::Inexact(513),
     );
     assert_eq!(get_static_cache_size(&state2), 1);
 
@@ -177,8 +174,7 @@ async fn load_table_stats_with_session_level_cache() {
             .compute(exec3.as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        // Absent because the data contains variable length columns
-        Precision::Absent,
+        Precision::Inexact(513),
     );
     // List same file no increase
     assert_eq!(get_static_cache_size(&state1), 1);

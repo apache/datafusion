@@ -524,8 +524,8 @@ query TT
 EXPLAIN SELECT size FROM part WHERE size = 15 AND kind LIKE '%BRASS%';
 ----
 physical_plan
-01)FilterExec: size@0 = 15 AND kind@1 LIKE %BRASS%, projection=[size@0], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(16))]]
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size, kind], file_type=parquet, predicate=size@0 = 15 AND kind@1 LIKE %BRASS%, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Absent, [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000)),(Col[1]: Min=Inexact(Utf8View("POLISHED BRASS")) Max=Inexact(Utf8View("STEEL")) Null=Inexact(0) ScanBytes=Inexact(80))]]
+01)FilterExec: size@0 = 15 AND kind@1 LIKE %BRASS%, projection=[size@0], statistics=[Rows=Inexact(4), Bytes=Inexact(17), [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(16))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size, kind], file_type=parquet, predicate=size@0 = 15 AND kind@1 LIKE %BRASS%, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Inexact(4080), [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000)),(Col[1]: Min=Inexact(Utf8View("POLISHED BRASS")) Max=Inexact(Utf8View("STEEL")) Null=Inexact(0) ScanBytes=Inexact(80))]]
 
 statement ok
 DROP TABLE part;

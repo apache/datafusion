@@ -420,31 +420,42 @@ impl Statistics {
         }
     }
 
-    /// Calculates `total_byte_size` based on the schema and `num_rows`.
-    /// If any of the columns has non-primitive width, or `num_rows` is unknown,
-    /// the previous `total_byte_size` is kept but downgraded to inexact rather
-    /// than discarded.
+    /// Calculates `total_byte_size` from the schema, `num_rows`, and per-column
+    /// [`ColumnStatistics::byte_size`].
+    ///
+    /// For fixed-width primitive columns with a known `num_rows`, the column
+    /// size is computed as `primitive_width() * num_rows`. Otherwise (for
+    /// variable-width columns or when `num_rows` is absent), the corresponding
+    /// [`ColumnStatistics::byte_size`] is used when available.
+    ///
+    /// If any column's byte size cannot be determined, the previous
+    /// `total_byte_size` is kept and downgraded to inexact rather than
+    /// discarded.
     pub fn calculate_total_byte_size(&mut self, schema: &Schema) {
-        let mut row_size = Some(0);
-        for field in schema.fields() {
-            match field.data_type().primitive_width() {
-                Some(width) => {
-                    row_size = row_size.map(|s| s + width);
+        let fields = schema.fields();
+        let col_stats = (self.column_statistics.len() == fields.len())
+            .then_some(self.column_statistics.as_slice());
+
+        let mut total = Precision::Exact(0);
+        for (i, field) in fields.iter().enumerate() {
+            let col_byte_size = match (field.data_type().primitive_width(), self.num_rows)
+            {
+                (Some(width), num_rows) if num_rows != Precision::Absent => {
+                    num_rows.multiply(&Precision::Exact(width))
                 }
-                None => {
-                    row_size = None;
-                    break;
-                }
-            }
-        }
-        match (row_size, &self.num_rows) {
-            (None, _) | (Some(_), Precision::Absent) => {
+                _ => col_stats
+                    .map(|stats| stats[i].byte_size)
+                    .unwrap_or(Precision::Absent),
+            };
+
+            total = total.add(&col_byte_size);
+            if total == Precision::Absent {
                 self.total_byte_size = self.total_byte_size.to_inexact();
-            }
-            (Some(size), _) => {
-                self.total_byte_size = self.num_rows.multiply(&Precision::Exact(size));
+                return;
             }
         }
+
+        self.total_byte_size = total;
     }
 
     /// Returns an unbounded `ColumnStatistics` for each field in the schema.
@@ -3421,13 +3432,88 @@ mod tests {
         stats.calculate_total_byte_size(&primitive_schema);
         assert_eq!(stats.total_byte_size, Precision::Inexact(1234));
 
-        // Non-primitive schema always downgrades any existing
+        // Non-primitive schema without column byte_size downgrades any existing
         // `total_byte_size` to inexact, regardless of `num_rows`.
         let mut stats = Statistics::new_unknown(&non_primitive_schema);
         stats.num_rows = Precision::Exact(10);
         stats.total_byte_size = Precision::Exact(999);
         stats.calculate_total_byte_size(&non_primitive_schema);
         assert_eq!(stats.total_byte_size, Precision::Inexact(999));
+
+        // Per-column `byte_size` is summed even for variable-width columns and
+        // replaces a larger prior `total_byte_size` (or `Absent`).
+        let mixed_schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, false),
+        ]);
+        let mut stats = Statistics {
+            num_rows: Precision::Absent,
+            total_byte_size: Precision::Exact(10_000),
+            column_statistics: vec![
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Exact(40)),
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Inexact(120)),
+            ],
+        };
+        stats.calculate_total_byte_size(&mixed_schema);
+        assert_eq!(stats.total_byte_size, Precision::Inexact(160));
+
+        // All-exact column `byte_size` preserves exactness.
+        let mut stats = Statistics {
+            num_rows: Precision::Absent,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Exact(40)),
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Exact(120)),
+            ],
+        };
+        stats.calculate_total_byte_size(&mixed_schema);
+        assert_eq!(stats.total_byte_size, Precision::Exact(160));
+
+        // Mixed: primitive column with absent `byte_size` falls back to
+        // `primitive_width() * num_rows`, combined with variable-width column's
+        // `byte_size`.
+        let mut stats = Statistics {
+            num_rows: Precision::Exact(10),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Inexact(120)),
+            ],
+        };
+        stats.calculate_total_byte_size(&mixed_schema);
+        assert_eq!(stats.total_byte_size, Precision::Inexact(160));
+
+        // Fixed-width primitive column with known `num_rows` uses
+        // `primitive_width() * num_rows` rather than a stale `byte_size`
+        // (e.g. after a join or provider overrides `num_rows`).
+        let mut stats = Statistics {
+            num_rows: Precision::Inexact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Inexact(40)),
+            ],
+        };
+        stats.calculate_total_byte_size(&primitive_schema);
+        assert_eq!(stats.total_byte_size, Precision::Inexact(400));
+
+        // Mismatched `column_statistics` length falls back to `primitive_width()`.
+        let mut stats = Statistics {
+            num_rows: Precision::Exact(10),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![],
+        };
+        stats.calculate_total_byte_size(&primitive_schema);
+        assert_eq!(stats.total_byte_size, Precision::Exact(40));
+
+        // Empty schema produces Exact(0) even when `num_rows` is absent.
+        let empty_schema = Schema::empty();
+        let mut stats = Statistics {
+            num_rows: Precision::Absent,
+            total_byte_size: Precision::Exact(500),
+            column_statistics: vec![],
+        };
+        stats.calculate_total_byte_size(&empty_schema);
+        assert_eq!(stats.total_byte_size, Precision::Exact(0));
     }
 
     #[test]

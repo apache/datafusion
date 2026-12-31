@@ -273,9 +273,11 @@ physical_plan
 02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/join_right.parquet]]}, projection=[id], file_type=parquet
 03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/join_left.parquet]]}, projection=[id, data], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 
-# LEFT SEMI JOIN (physical LeftSemi): reverse table roles so optimizer keeps LeftSemi
-# (right_parquet has 3 rows < left_parquet has 5 rows, so no swap occurs).
+# LEFT SEMI JOIN (physical LeftSemi): disable join reordering so optimizer keeps LeftSemi.
 # Physical LeftSemi generates a self-generated dynamic filter on the probe side.
+statement count 0
+SET datafusion.optimizer.join_reordering = false;
+
 query TT
 EXPLAIN SELECT r.*
 FROM right_parquet r
@@ -302,6 +304,9 @@ WHERE r.id IN (SELECT l.id FROM left_parquet l);
 1 right1
 3 right3
 5 right5
+
+statement count 0
+RESET datafusion.optimizer.join_reordering;
 
 # LEFT SEMI JOIN with ORDER BY: the join preserves probe-side ordering, so the
 # sort is pushed below the join. The join-generated dynamic filter should then
@@ -374,6 +379,9 @@ physical_plan
 
 # LEFT MARK JOIN: the OR prevents decorrelation to LeftSemi, so the optimizer
 # uses LeftMark. Self-generated dynamic filter pushes to the probe side.
+statement count 0
+SET datafusion.optimizer.join_reordering = false;
+
 query TT
 EXPLAIN SELECT r.id, r.info
 FROM right_parquet r
@@ -406,6 +414,9 @@ WHERE EXISTS (SELECT 1 FROM left_parquet l WHERE r.id = l.id)
 1 right1
 3 right3
 5 right5
+
+statement count 0
+RESET datafusion.optimizer.join_reordering;
 
 # Test 2c: Parent dynamic filter (from TopK) pushed through semi/anti joins
 # Sort on the join key (id) so the TopK dynamic filter pushes to BOTH sides.
