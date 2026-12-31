@@ -2280,9 +2280,11 @@ impl Expr {
                     scalar_arguments: &scalar_arguments,
                 })
             }
-            // An uncorrelated scalar subquery does not depend on outer rows, so
-            // moving it past a join or guard does not change its input.
-            Expr::ScalarSubquery(subquery) => !subquery.outer_ref_columns.is_empty(),
+            // Moving a scalar subquery that reads no outer columns does not
+            // change its input. `is_correlated` approximates this: it misses
+            // outer references inside nested subqueries. See
+            // <https://github.com/apache/datafusion/issues/28879>.
+            Expr::ScalarSubquery(subquery) => subquery.is_correlated(),
             Expr::Negative(_)
             | Expr::SimilarTo(_)
             | Expr::HigherOrderFunction(_)
