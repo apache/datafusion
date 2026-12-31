@@ -20,7 +20,7 @@ use arrow::{
     compute::take_arrays,
     datatypes::UInt32Type,
 };
-use datafusion_common::memory_tracking::prelude::{CollectionInit, Vec as IndexVec};
+use datafusion_common::memory_tracking::prelude::{CollectionInit, Vec as TrackedVec};
 use datafusion_common::memory_tracking::update_capacity;
 use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion_expr_common::accumulator::{
@@ -87,10 +87,10 @@ pub struct GroupsAccumulatorAdapter {
     /// state for each group, stored in group_index order
     states: Vec<AccumulatorState>,
 
-    /// The two variable-size components that would otherwise require a
-    /// scan over every group. UDAFs report their own memory independently.
+    /// UDAFs report their own memory independently.
     accumulator_bytes: usize,
-    index_bytes: usize,
+    /// Group indices and the two tracked scratch buffers.
+    tracked_bytes: usize,
 
     /// Metrics supplied by the aggregate execution operator.
     metrics: Option<Arc<dyn AggregateMetrics>>,
@@ -104,17 +104,17 @@ pub struct GroupsAccumulatorAdapter {
 
 /// Per-batch buffers of [`GroupsAccumulatorAdapter`], kept between batches so
 /// that each batch does not allocate them again.
-#[derive(Default)]
 struct Scratch {
     /// Group indexes that have rows in the batch, in order of first
     /// appearance in the batch
-    groups_with_rows: Vec<usize>,
+    groups_with_rows: TrackedVec<usize>,
 
     /// `offsets[i]` is the index into `batch_indices` where the rows for
     /// `groups_with_rows[i]` start
-    offsets: Vec<usize>,
+    offsets: TrackedVec<usize>,
 
     /// Indices into the batch rows, with the rows of each group contiguous
+    /// Keep a standard Vec for the zero-copy Arrow round trip.
     batch_indices: Vec<u32>,
 }
 
@@ -127,7 +127,18 @@ const MAX_RETAINED_SCRATCH_ENTRIES: usize = 64 * 1024;
 /// See [`MAX_RETAINED_SCRATCH_ENTRIES`]
 const SCRATCH_RETAIN_RATIO: usize = 4;
 
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            groups_with_rows: TrackedVec::new(),
+            offsets: TrackedVec::new(),
+            batch_indices: Vec::new(),
+        }
+    }
+}
+
 impl Scratch {
+    #[cfg(test)]
     fn allocated_size(&self) -> usize {
         self.groups_with_rows.allocated_size()
             + self.offsets.allocated_size()
@@ -138,20 +149,22 @@ impl Scratch {
     /// it. Call this after the batch, before the buffers are cleared for the
     /// next batch.
     fn release_oversized(&mut self) {
-        fn release_if_oversized<T>(buffer: &mut Vec<T>) {
-            let keep = SCRATCH_RETAIN_RATIO * buffer.len();
-            if buffer.capacity() > MAX_RETAINED_SCRATCH_ENTRIES
-                && buffer.capacity() > keep
-            {
-                // The batch is done with the contents, so clear them first
-                // and the shrink has nothing to copy
+        fn retain(len: usize, capacity: usize) -> Option<usize> {
+            let keep = SCRATCH_RETAIN_RATIO * len;
+            (capacity > MAX_RETAINED_SCRATCH_ENTRIES && capacity > keep)
+                .then_some(MAX_RETAINED_SCRATCH_ENTRIES.min(keep))
+        }
+        for buffer in [&mut self.groups_with_rows, &mut self.offsets] {
+            if let Some(keep) = retain(buffer.len(), buffer.capacity()) {
                 buffer.clear();
-                buffer.shrink_to(MAX_RETAINED_SCRATCH_ENTRIES.min(keep));
+                buffer.shrink_to(keep);
             }
         }
-        release_if_oversized(&mut self.groups_with_rows);
-        release_if_oversized(&mut self.offsets);
-        release_if_oversized(&mut self.batch_indices);
+        let batch = &mut self.batch_indices;
+        if let Some(keep) = retain(batch.len(), batch.capacity()) {
+            batch.clear();
+            batch.shrink_to(keep);
+        }
     }
 }
 
@@ -166,7 +179,7 @@ struct AccumulatorState {
     /// scratch space: indexes in the input array that will be fed to
     /// this accumulator. Stores indexes as `u32` to match the arrow
     /// `take` kernel input.
-    indices: IndexVec<u32>,
+    indices: TrackedVec<u32>,
 }
 
 /// Index this batch by group.
@@ -176,7 +189,7 @@ struct AccumulatorState {
 fn index_rows(
     states: &mut [AccumulatorState],
     group_indices: &[usize],
-    groups_with_rows: &mut Vec<usize>,
+    groups_with_rows: &mut TrackedVec<usize>,
 ) {
     for (idx, group_index) in group_indices.iter().enumerate() {
         let indices = &mut states[*group_index].indices;
@@ -192,7 +205,7 @@ impl AccumulatorState {
     fn new(accumulator: Box<dyn Accumulator>) -> Self {
         Self {
             accumulator,
-            indices: IndexVec::new(),
+            indices: TrackedVec::new(),
         }
     }
 }
@@ -208,7 +221,7 @@ impl GroupsAccumulatorAdapter {
             factory: Box::new(factory),
             states: vec![],
             accumulator_bytes: 0,
-            index_bytes: 0,
+            tracked_bytes: 0,
             metrics: None,
             grouped_update_metric: OnceLock::new(),
             scratch: Scratch::default(),
@@ -301,7 +314,7 @@ impl GroupsAccumulatorAdapter {
             opt_filter,
             f,
         );
-        scratch.release_oversized();
+        update_capacity(&mut self.tracked_bytes, || scratch.release_oversized());
         self.scratch = scratch;
         result
     }
@@ -324,15 +337,6 @@ impl GroupsAccumulatorAdapter {
             batch_indices,
         } = scratch;
 
-        // groups_with_rows holds a list of group indexes that have any rows
-        // that need to be accumulated, stored in order of first appearance in
-        // this batch
-        groups_with_rows.clear();
-
-        update_capacity(&mut self.index_bytes, || {
-            index_rows(&mut self.states, group_indices, groups_with_rows)
-        });
-
         // batch_indices holds indices into values, each group is contiguous
         batch_indices.clear();
         batch_indices
@@ -343,18 +347,16 @@ impl GroupsAccumulatorAdapter {
                 ))
             })?;
 
-        // offsets[i] is index into batch_indices where the rows for
-        // groups_with_rows[i] start
-        offsets.clear();
-        offsets.push(0);
-
-        let mut offset_so_far = 0;
-        for &group_index in groups_with_rows.iter() {
-            let indices = &self.states[group_index].indices;
-            batch_indices.extend_from_slice(indices);
-            offset_so_far += indices.len();
-            offsets.push(offset_so_far);
-        }
+        update_capacity(&mut self.tracked_bytes, || {
+            groups_with_rows.clear();
+            index_rows(&mut self.states, group_indices, groups_with_rows);
+            offsets.clear();
+            offsets.push(0);
+            for &group_index in groups_with_rows.iter() {
+                batch_indices.extend_from_slice(&self.states[group_index].indices);
+                offsets.push(batch_indices.len());
+            }
+        });
         // Move the buffer into an array without a copy, for the take kernels
         let indices_array =
             PrimitiveArray::<UInt32Type>::from(std::mem::take(batch_indices));
@@ -471,7 +473,7 @@ impl GroupsAccumulatorAdapter {
         let mut states = emit_to.take_needed(&mut self.states);
         if self.states.is_empty() {
             self.scratch = Scratch::default();
-            self.index_bytes = 0;
+            self.tracked_bytes = 0;
             self.accumulator_bytes = 0;
         } else {
             // Release indices before invoking fallible user code. Its allocations
@@ -481,9 +483,9 @@ impl GroupsAccumulatorAdapter {
                     .accumulator_bytes
                     .saturating_sub(state.accumulator.size());
             }
-            update_capacity(&mut self.index_bytes, || {
+            update_capacity(&mut self.tracked_bytes, || {
                 for state in &mut states {
-                    state.indices = IndexVec::new();
+                    state.indices = TrackedVec::new();
                 }
             });
         }
@@ -614,17 +616,17 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
 
     fn size(&self) -> usize {
         self.states.allocated_size()
-            + self.scratch.allocated_size()
-            + self.index_bytes
+            + self.scratch.batch_indices.allocated_size()
+            + self.tracked_bytes
             + self.accumulator_bytes
     }
 
     fn shrink_to_fit(&mut self) {
-        self.scratch = Scratch::default();
-        update_capacity(&mut self.index_bytes, || {
+        update_capacity(&mut self.tracked_bytes, || {
+            self.scratch = Scratch::default();
             for state in &mut self.states {
                 if state.indices.is_empty() {
-                    state.indices = IndexVec::new();
+                    state.indices = TrackedVec::new();
                 }
             }
         });
@@ -725,7 +727,7 @@ impl<T> VecAllocExt for Vec<T> {
     }
 }
 
-impl<T> VecAllocExt for IndexVec<T> {
+impl<T> VecAllocExt for TrackedVec<T> {
     type T = T;
     fn allocated_size(&self) -> usize {
         size_of::<T>() * self.capacity()
@@ -947,7 +949,10 @@ mod tests {
                 .iter()
                 .map(|s| s.indices.allocated_size())
                 .sum();
-            assert_eq!(account.net_bytes(), indices as isize);
+            let tracked = indices
+                + adapter.scratch.groups_with_rows.allocated_size()
+                + adapter.scratch.offsets.allocated_size();
+            assert_eq!(account.net_bytes(), tracked as isize);
             let udafs: usize = adapter.states.iter().map(|s| s.accumulator.size()).sum();
             assert_eq!(
                 adapter.size(),
