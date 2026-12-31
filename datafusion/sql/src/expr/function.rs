@@ -599,6 +599,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 "Aggregate ORDER BY is not implemented for window functions"
             );
         }
+        let function_schema = planner_context.function_input_schema();
+        let schema = function_schema.as_deref().unwrap_or(schema);
         // Then, window function
         if let Some(WindowType::WindowSpec(window)) = over {
             let partition_by = window

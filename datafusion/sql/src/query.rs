@@ -30,6 +30,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
         let planner_context = &mut query_plan_context;
+        // Functions in a subquery read the subquery's own input, not the outer query's.
+        planner_context.set_function_input_schema(None);
 
         let Query {
             with,
