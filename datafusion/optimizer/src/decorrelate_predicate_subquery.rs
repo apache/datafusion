@@ -211,11 +211,11 @@ fn rewrite_filter_subqueries(
                 outer,
                 Expr::InSubquery(in_subquery),
                 config,
-                false,
+                needs_null_aware_mark,
                 needs_null_aware_mark,
             )
         }
-        other => rewrite_inner_subqueries(outer, other, config, false, true),
+        other => rewrite_inner_subqueries(outer, other, config, true, true),
     }
 }
 
