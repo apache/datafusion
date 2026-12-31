@@ -14,6 +14,34 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `PartitionedFile` no longer has `ordering` or `table_reference`
+
+`PartitionedFile` now holds only what a scan reads ([#28859]). `ListingTable`
+used these two fields only while it listed files. Plans do not change.
+
+| If your code                                                                    | Change it to                                                                                                               |
+| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Sets `PartitionedFile::ordering` to compute the ordering of a scan              | Keep the orderings next to your files, and call `LexOrdering::common_prefix` to get the ordering that they share           |
+| Reads the orderings of the files that `ListingTable::list_files_for_scan` lists | Use `ListFilesResult::common_ordering`                                                                                     |
+| Calls `ListingTable::try_create_output_ordering(props, &file_groups)`           | Drop the second argument. The result is now only the declared `file_sort_order`, so use `common_ordering` if that is empty |
+| Sets or reads `PartitionedFile::table_reference`                                | Use `ListingTableUrl::get_table_ref` on the table path that you listed                                                     |
+
+`ListFilesResult` has the new public field `common_ordering`. Code that builds
+it with a struct literal, or destructures it without `..`, must add the field.
+
+For example, to build a scan from files with known orderings:
+
+```rust,ignore
+// Before
+let files = files.map(|(file, ordering)| file.with_ordering(ordering));
+let ordering = my_common_ordering(&files);
+
+// After
+let ordering = LexOrdering::common_prefix(files.iter().map(|(_, ordering)| ordering.as_ref()));
+```
+
+[#28859]: https://github.com/apache/datafusion/pull/28859
+
 ### Stateful function serialization moved to decoder registries
 
 A scalar, aggregate, window, or higher-order function with per-instance state
@@ -33,6 +61,35 @@ trait.
 
 [#28009]: https://github.com/apache/datafusion/pull/28009
 [`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
+
+### `OutputRequirementExec` stays in the plan until the physical planner's final check
+
+`PhysicalOptimizer::new()` no longer includes
+`OutputRequirements::new_remove_mode()`, so that the physical planner can check
+the query's `ORDER BY` after every rule ([#26481]). If you add physical
+optimizer rules or run the rules yourself:
+
+- A rule that matches on the root node must look through
+  `OutputRequirementExec`:
+
+  ```rust,ignore
+  let root = match plan.downcast_ref::<OutputRequirementExec>() {
+      Some(marker) => marker.input(),
+      None => plan,
+  };
+  ```
+
+- A rule that breaks the query's `ORDER BY` now fails planning. If it adds a
+  node above the sort, that node must report the order it keeps in its plan
+  properties.
+- Do not position rules relative to the removal rule, which is gone from the
+  list.
+- If you run the rules without the physical planner, run
+  `OutputRequirements::new_remove_mode()` and then `ProjectionPushdown` after
+  them to get the plan the planner produces. The removal is required before
+  serializing the plan with `datafusion-proto`.
+
+[#26481]: https://github.com/apache/datafusion/issues/26481
 
 ### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 
@@ -725,25 +782,60 @@ See [#28408] for details.
 
 [#28408]: https://github.com/apache/datafusion/pull/28408
 
-### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+### `SessionStateBuilder` function getters return a `HashMap`
 
-`SessionStateBuilder::new_from_existing` now keeps every function registered under the
-same names as in the existing `SessionState`. Previously it registered the functions again
-in a random order, so a built-in function could replace one that had overridden it.
+`SessionStateBuilder::scalar_functions()`, `higher_order_functions()`,
+`aggregate_functions()` and `window_functions()` now return
+`&mut Option<HashMap<String, Arc<_>>>` instead of `&mut Option<Vec<Arc<_>>>` ([#28533]).
+The map has an entry for the name and for each alias of a function, so code that
+iterates over the values can see a function more than once. The `with_*_functions`
+setters still take a `Vec`.
 
-The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
-`window_functions()` no longer return the existing functions, only those added to the
-builder. Read the existing functions from the `SessionState` instead:
+To add a function, register it on the built `SessionState`, which also registers its
+aliases:
 
 ```rust,ignore
 // Before
 let mut builder = SessionStateBuilder::new_from_existing(state);
-let functions = builder.scalar_functions().clone().unwrap_or_default();
+builder.scalar_functions().get_or_insert_default().push(udf);
+let state = builder.build();
 
 // After
-let functions = state.scalar_functions().clone();
-let builder = SessionStateBuilder::new_from_existing(state);
+use datafusion::execution::FunctionRegistry;
+
+let mut state = SessionStateBuilder::new_from_existing(state).build();
+state.register_udf(udf)?;
 ```
+
+[#28533]: https://github.com/apache/datafusion/pull/28533
+
+### `PartitionedFile` extensions implement `FileExtension`
+
+`PartitionedFile::with_extension` and `PartitionedFile::extension` accept only
+types that implement the new `FileExtension` trait. `FileExtensions` is no longer
+an alias of `datafusion_common::extensions::Extensions`. Implement the trait for
+the types that you attach, and wrap a type from another crate:
+
+```rust,ignore
+// Before
+let file = file.with_extension(String::from("my metadata"));
+
+// After
+struct MyMetadata(String);
+impl FileExtension for MyMetadata {}
+
+let file = file.with_extension(MyMetadata("my metadata".into()));
+```
+
+`datafusion-proto` now serializes `ParquetAccessPlan` and `ParquetRowSelection`.
+Any other extension is an error unless it implements `FileExtension::try_to_proto`:
+
+- To send the extension, also implement `FileExtensionFromProto`, and register the
+  type on the session that decodes the plan.
+- To leave it out, return `Ok(None)`. Do this only if the scan returns the same rows
+  without the extension, for example because it is a cache.
+
+See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
 
 ## Past Upgrade Guides
 

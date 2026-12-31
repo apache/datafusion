@@ -27,15 +27,19 @@ benchmarks that compare performance with other engines. For example:
 
 The easiest way to run benchmarks is the [bench.sh](bench.sh) script. It
 creates or downloads the data, runs the benchmarks and compares results
-between branches.
+between branches.  For guidance on profiling benchmark runs, see the
+[profiling cookbook].
 
 Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
 `bench.sh` runs with the `benchmark_runner` binary. See
 [sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
-and how to write a suite.
+and how to write a suite. 
 
 `cancellation` is a Criterion benchmark. `ITERATIONS`, `MAX_TIME`,
 `BENCH_SUBGROUP` and the lockstep variables have no effect on it.
+
+[profiling cookbook]: ../docs/source/library-user-guide/profiling.md
+
 
 ## `bench.sh`
 
@@ -180,6 +184,11 @@ You can also compare two results files directly:
 uv run ./benchmarks/compare.py benchmarks/results/main/tpch_sf1.json benchmarks/results/mybranch/tpch_sf1.json
 ```
 
+Each results file also splits the time of every iteration into planning and
+execution. Pass `--metric plan_elapsed` or `--metric execute_elapsed` to compare
+one of them. A change that makes planning faster and execution slower can look
+like no change in the total time.
+
 The `compare_tpch.sh` and `compare_tpcds.sh` scripts do all of this for you:
 
 ```shell
@@ -288,6 +297,20 @@ To run the suite from [bench.sh](bench.sh):
 # Benchmarks
 
 The sections below describe each benchmark. Run `./bench.sh` to see the name to pass to `bench.sh` for each one.
+
+## Wide structs
+
+The [wide_struct suite](sql_benchmarks/wide_struct/README.md) reads two fields
+from synthetic Parquet structs. Its three cases cover narrow evolving schemas,
+wide evolving schemas, and wide matching schemas. The suite fixes the metadata
+cache at 100 MiB before registration and checks the query results.
+
+```shell
+./benchmarks/bench.sh data wide_struct
+./benchmarks/bench.sh run wide_struct
+```
+
+The suite README also gives a reproducer using only Python 3 and `datafusion-cli`.
 
 ## ClickBench
 
@@ -772,6 +795,33 @@ The checked-in result files hold the counts for that default, so `--result-mode 
 
 ./bench.sh run projection_subquery
 ```
+
+## Filter With OR Past a Projection
+
+This benchmark measures a filter with many `(a = .. AND b IN (..)) OR ..` branches on columns that a subquery
+projection computes (see <https://github.com/apache/datafusion/issues/27631>).
+If the optimizer pushes the filter below the projection, it copies the computed expressions into every branch.
+
+Each query shape runs with 3, 10 and 50 branches:
+
+| Queries     | Shape                  | What it covers                                                                                                          |
+| ----------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `q01`-`q03` | `computed`             | The `OR` starts with a computed column, so common subexpression elimination can still compute that column once per row. |
+| `q04`-`q06` | `computed_after_plain` | The `OR` starts with a branch on a plain column, so every copy is evaluated.                                            |
+| `q07`-`q09` | `computed_all_match`   | The branches together match every row, so a filter below the projection removes nothing.                                |
+| `q10`-`q12` | `plain`                | The same filter as `computed`, on plain columns. It is the control.                                                     |
+
+A change can make planning faster and execution slower, so compare the two separately.
+The queries take milliseconds, so use more iterations than the default:
+
+```bash
+# No need to generate data: the suite's load SQL builds the two tables inline
+
+ITERATIONS=30 ./bench.sh run filter_or_past_projection
+uv run ./compare.py --metric plan_elapsed results/main/filter_or_past_projection.json results/mybranch/filter_or_past_projection.json
+uv run ./compare.py --metric execute_elapsed results/main/filter_or_past_projection.json results/mybranch/filter_or_past_projection.json
+```
+
 ## Cancellation
 
 Test performance of cancelling queries.

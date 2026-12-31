@@ -4,6 +4,8 @@
 
 //! Per-row sizes of a batch once it is written to a spill file.
 
+use std::cell::OnceCell;
+
 use arrow::array::{
     AnyDictionaryArray, Array, ArrayRef, AsArray, RecordBatch, downcast_integer_array,
     make_array,
@@ -30,8 +32,8 @@ pub(crate) struct SpilledRowSizes {
     fixed: usize,
     /// The other columns
     variable: Vec<ColumnSize>,
-    /// See [`Self::max_row`]
-    max_row: usize,
+    /// See [`Self::max_row`], which scans whole child arrays, so only on demand
+    max_row: OnceCell<usize>,
     /// See [`Self::compacted_columns`]
     compacted_columns: Vec<usize>,
 }
@@ -51,13 +53,10 @@ impl SpilledRowSizes {
                 None => variable.push(column),
             }
         }
-        let max_row = variable.iter().fold(fixed, |bytes, column| {
-            bytes.saturating_add(column.max_row())
-        });
         Self {
             fixed,
             variable,
-            max_row,
+            max_row: OnceCell::new(),
             compacted_columns,
         }
     }
@@ -76,7 +75,11 @@ impl SpilledRowSizes {
 
     /// Returns an upper bound on the size in bytes of any row.
     pub(crate) fn max_row(&self) -> usize {
-        self.max_row
+        *self.max_row.get_or_init(|| {
+            self.variable.iter().fold(self.fixed, |bytes, column| {
+                bytes.saturating_add(column.max_row())
+            })
+        })
     }
 
     /// Returns the columns with dictionaries whose values are mostly unique.
@@ -295,12 +298,12 @@ impl Offsets {
     fn max_len(&self) -> usize {
         match self {
             Self::Small(offsets) => offsets
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]) as usize)
+                .array_windows()
+                .map(|&[start, end]| (end - start) as usize)
                 .max(),
             Self::Large(offsets) => offsets
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]) as usize)
+                .array_windows()
+                .map(|&[start, end]| (end - start) as usize)
                 .max(),
         }
         .unwrap_or_default()
@@ -322,6 +325,7 @@ impl From<&OffsetBuffer<i64>> for Offsets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use arrow::array::{
         ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Int32Array,
         Int64Array, ListArray, StringArray, StringViewArray, StructArray,
@@ -520,5 +524,14 @@ mod tests {
             2,
         ));
         assert_eq!(row_sizes(vec![list]), (vec![4, 4], 4));
+    }
+
+    #[test]
+    fn max_row_is_computed_on_demand() {
+        let strings: ArrayRef = Arc::new(StringArray::from(vec!["a", "bcd"]));
+        let sizes = SpilledRowSizes::new(&batch(vec![strings]));
+        assert_eq!((sizes.row(0), sizes.row(1)), (5, 7));
+        assert!(sizes.max_row.get().is_none());
+        assert_eq!(sizes.max_row(), 7);
     }
 }

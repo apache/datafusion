@@ -301,9 +301,7 @@ impl<T: CursorArray> FieldCursorStream<T> {
         let array = value.into_array(batch.num_rows())?;
         // A column key is part of `batch`, so only a computed key needs memory
         // of its own. The merge reserves `batch` until an output batch takes
-        // its last row. When that row fills the output batch, the merge emits
-        // it before dropping this cursor, so one column key is unreserved
-        // during that emit.
+        // its last row.
         // A computed key stays reserved for its partition until the next
         // batch's key replaces it, as `RowCursorStream` keeps its `Rows`, so
         // the merge does not free the key and reserve it again for every batch.

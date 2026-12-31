@@ -33,7 +33,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_catalog::Session;
 use datafusion_catalog::streaming::StreamingTable;
 use datafusion_common::test_util::batches_to_sort_string;
-use datafusion_common::{Result, assert_contains};
+use datafusion_common::{DataFusionError, Result, assert_contains};
 use datafusion_execution::TaskContext;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::memory_pool::{
@@ -686,7 +686,7 @@ async fn cross_join() {
         .with_query("select t1.*, t2.* from t t1 CROSS JOIN t t2")
         .with_expected_errors(vec![
             "Resources exhausted: Additional allocation failed",
-            "with top memory consumers (across reservations) as:\n  CrossJoinExec",
+            "with top memory consumers (across reservations) as:\n  NestedLoopJoinLoad[0]",
         ])
         .with_memory_limit(1_000)
         .run()
@@ -1183,7 +1183,8 @@ async fn test_disk_spill_limit_reached() -> Result<()> {
         .await
         .unwrap();
 
-    let error_message = df.collect().await.unwrap_err().to_string();
+    let error = df.collect().await.unwrap_err();
+    let error_message = error.to_string();
     for expected in [
         "The used disk space during the spilling process has exceeded the allowable limit",
         "datafusion.runtime.max_temp_directory_size",
@@ -1193,6 +1194,10 @@ async fn test_disk_spill_limit_reached() -> Result<()> {
             "'{expected}' is not contained by '{error_message}'"
         );
     }
+    assert!(
+        matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "Expected ResourcesExhausted, got {error:?}"
+    );
 
     Ok(())
 }

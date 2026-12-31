@@ -9,11 +9,9 @@ use std::sync::Arc;
 
 use datafusion_catalog::Session;
 use datafusion_common::{
-    HashMap, Result, ScalarValue, TableReference, assert_or_internal_err, internal_err,
-    plan_err,
+    HashMap, Result, ScalarValue, assert_or_internal_err, internal_err, plan_err,
 };
-use datafusion_datasource::PartitionedFile;
-use datafusion_datasource::{FileExtensions, ListingTableUrl};
+use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use datafusion_expr::{BinaryExpr, Operator, lit, utils};
 
 use arrow::{
@@ -298,10 +296,20 @@ pub fn filter_partitioned_file(
     filters: &[Expr],
     df_schema: &DFSchema,
 ) -> Result<Option<PartitionedFile>> {
-    if pf.partition_values.is_empty() && !filters.is_empty() {
-        return Ok(None);
-    } else if filters.is_empty() {
-        return Ok(Some(pf));
+    Ok(partition_values_match(&pf, filters, df_schema)?.then_some(pf))
+}
+
+/// Returns whether the partition values of `pf` satisfy all `filters`.
+pub(crate) fn partition_values_match(
+    pf: &PartitionedFile,
+    filters: &[Expr],
+    df_schema: &DFSchema,
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    if pf.partition_values.is_empty() {
+        return Ok(false);
     }
 
     let arrays = pf
@@ -326,11 +334,7 @@ pub fn filter_partitioned_file(
     // a null partition value makes that reachable, as `part = 1` is NULL for a null partition.
     let matches = expr.evaluate(&batch)?.into_array(1)?;
     let matches = matches.as_boolean();
-    if matches.is_valid(0) && matches.value(0) {
-        return Ok(Some(pf));
-    }
-
-    Ok(None)
+    Ok(matches.is_valid(0) && matches.value(0))
 }
 
 /// Returns `Ok(None)` when the file is not inside a valid partition path
@@ -373,7 +377,6 @@ fn try_into_partitioned_file(
 
     let mut pf: PartitionedFile = object_meta.into();
     pf.partition_values = partition_values;
-    pf.table_reference.clone_from(table_path.get_table_ref());
 
     Ok(Some(pf))
 }
@@ -424,12 +427,7 @@ pub async fn pruned_partition_list<'a>(
                 } else {
                     Ok(())
                 };
-                futures::future::ready(checked.and_then(|()| {
-                    object_meta_to_partitioned_file(
-                        object_meta,
-                        table_path.get_table_ref().as_ref(),
-                    )
-                }))
+                futures::future::ready(checked.map(|()| Some(object_meta.into())))
             })
             .boxed())
     } else {
@@ -521,23 +519,6 @@ fn strict_partitions_err<T>(
 /// `col` may itself contain `=`, so this must not split `dir` at its first `=`.
 pub(crate) fn partition_dir_value<'a>(dir: &'a str, col: &str) -> Option<&'a str> {
     dir.strip_prefix(col)?.strip_prefix('=')
-}
-
-fn object_meta_to_partitioned_file(
-    object_meta: ObjectMeta,
-    table_ref: Option<&TableReference>,
-) -> Result<Option<PartitionedFile>> {
-    Ok(Some(PartitionedFile {
-        object_meta,
-        arrow_schema: None,
-        partition_values: vec![],
-        range: None,
-        statistics: None,
-        ordering: None,
-        extensions: FileExtensions::new(),
-        metadata_size_hint: None,
-        table_reference: table_ref.cloned(),
-    }))
 }
 
 /// Extract the partition values for the given `file_path` (in the given `table_path`)
