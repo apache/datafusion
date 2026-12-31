@@ -356,13 +356,9 @@ fn simplify_concat_ws(delimiter: &Expr, args: &[Expr]) -> Result<ExprSimplifyRes
 
     // Shortcut for binary delimiters
     if delimiter_type.is_binary() {
-        let mut args = args
-            .iter()
-            .filter(|x| !is_null(x))
-            .cloned()
-            .collect::<Vec<_>>();
-        args.insert(0, delimiter.clone());
-        return Ok(ExprSimplifyResult::Original(args));
+        return Ok(ExprSimplifyResult::Original(remove_null_args(
+            delimiter, args,
+        )));
     }
 
     let typed_lit = |s: String| -> Expr {
@@ -442,6 +438,11 @@ fn simplify_concat_ws(delimiter: &Expr, args: &[Expr]) -> Result<ExprSimplifyRes
                     if let Some(val) = contiguous_scalar {
                         new_args.push(typed_lit(val));
                     }
+                    // `concat_ws` needs at least two arguments, so keep an empty
+                    // string if every argument was removed
+                    if new_args.len() == 1 {
+                        new_args.push(typed_lit(String::new()));
+                    }
 
                     Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
                         ScalarFunction {
@@ -467,16 +468,21 @@ fn simplify_concat_ws(delimiter: &Expr, args: &[Expr]) -> Result<ExprSimplifyRes
         Expr::Literal(d, _) => internal_err!(
             "The scalar {d} should be casted to string type during the type coercion."
         ),
-        _ => {
-            let mut args = args
-                .iter()
-                .filter(|&x| !is_null(x))
-                .cloned()
-                .collect::<Vec<Expr>>();
-            args.insert(0, delimiter.clone());
-            Ok(ExprSimplifyResult::Original(args))
-        }
+        _ => Ok(ExprSimplifyResult::Original(remove_null_args(
+            delimiter, args,
+        ))),
     }
+}
+
+/// Returns the delimiter followed by the non-NULL `args`. Keeps one NULL if
+/// all `args` are NULL, because `concat_ws` needs at least two arguments.
+fn remove_null_args(delimiter: &Expr, args: &[Expr]) -> Vec<Expr> {
+    let mut new_args = vec![delimiter.clone()];
+    new_args.extend(args.iter().filter(|x| !is_null(x)).cloned());
+    if new_args.len() == 1 {
+        new_args.extend(args.first().cloned());
+    }
+    new_args
 }
 
 fn is_null(expr: &Expr) -> bool {
