@@ -1797,6 +1797,127 @@ impl LogicalPlan {
         contains
     }
 
+    /// Returns the columns this plan reads as outer references that no plan
+    /// inside it provides.
+    ///
+    /// These are the columns an enclosing query must supply to evaluate this
+    /// plan. They include the outer references in the expressions of this
+    /// plan's nodes, and those returned by
+    /// [`Self::free_outer_references_in_subqueries`].
+    ///
+    /// An outer reference reads a column of the nearest enclosing plan that
+    /// has it. A subquery in an expression of a node can read the columns of
+    /// that node's inputs, and the subquery on the right of a lateral join can
+    /// read the columns of the join's left input. An outer reference that one
+    /// of those provides is not returned.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::collections::BTreeSet;
+    /// # use std::sync::Arc;
+    /// # use arrow::datatypes::{DataType, Field, Schema};
+    /// # use datafusion_common::{Column, Result};
+    /// # use datafusion_expr::{col, exists, out_ref_col, logical_plan::table_scan};
+    /// # fn main() -> Result<()> {
+    /// let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    /// // SELECT * FROM t2 WHERE t2.a = t1.a, where t1 is an enclosing query
+    /// let subquery = table_scan(Some("t2"), &schema, None)?
+    ///     .filter(col("t2.a").eq(out_ref_col(DataType::Int32, "t1.a")))?
+    ///     .build()?;
+    /// assert_eq!(
+    ///     subquery.free_outer_references()?,
+    ///     BTreeSet::from([Column::from("t1.a")])
+    /// );
+    ///
+    /// // SELECT * FROM t1 WHERE EXISTS (<subquery>): t1 provides t1.a
+    /// let plan = table_scan(Some("t1"), &schema, None)?
+    ///     .filter(exists(Arc::new(subquery)))?
+    ///     .build()?;
+    /// assert!(plan.free_outer_references()?.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn free_outer_references(&self) -> Result<BTreeSet<Column>> {
+        let mut free = BTreeSet::new();
+        self.apply(|node| {
+            // The subquery of a lateral join is visited by
+            // `free_outer_references_in_subqueries`, with its scope.
+            if matches!(node, LogicalPlan::Subquery(_)) {
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            node.apply_expressions(|expr| {
+                expr.apply(|expr| {
+                    if let Expr::OuterReferenceColumn(_, col) = expr {
+                        free.insert(col.clone());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        free.extend(self.free_outer_references_in_subqueries()?);
+        Ok(free)
+    }
+
+    /// Returns the columns that subqueries inside this plan read as outer
+    /// references and that no plan inside this plan provides.
+    ///
+    /// Unlike [`Self::free_outer_references`], this leaves out the outer
+    /// references in the expressions of this plan's nodes. It includes the
+    /// outer references of subqueries nested at any depth, and of the
+    /// subqueries of lateral joins.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::collections::BTreeSet;
+    /// # use std::sync::Arc;
+    /// # use arrow::datatypes::{DataType, Field, Schema};
+    /// # use datafusion_common::{Column, Result};
+    /// # use datafusion_expr::{col, exists, out_ref_col, logical_plan::table_scan};
+    /// # fn main() -> Result<()> {
+    /// let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    /// // SELECT * FROM t2 WHERE t2.a = t0.a, where t0 is an enclosing query
+    /// let inner = table_scan(Some("t2"), &schema, None)?
+    ///     .filter(col("t2.a").eq(out_ref_col(DataType::Int32, "t0.a")))?
+    ///     .build()?;
+    /// assert!(inner.free_outer_references_in_subqueries()?.is_empty());
+    ///
+    /// // SELECT * FROM t1 WHERE EXISTS (<inner>): t1 does not provide t0.a
+    /// let plan = table_scan(Some("t1"), &schema, None)?
+    ///     .filter(exists(Arc::new(inner)))?
+    ///     .build()?;
+    /// assert_eq!(
+    ///     plan.free_outer_references_in_subqueries()?,
+    ///     BTreeSet::from([Column::from("t0.a")])
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn free_outer_references_in_subqueries(&self) -> Result<BTreeSet<Column>> {
+        let mut free = BTreeSet::new();
+        self.apply(|node| {
+            if matches!(node, LogicalPlan::Subquery(_)) {
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            if let LogicalPlan::Join(join) = node
+                && let Some(lateral) = lateral_subquery(&join.right)
+            {
+                let scope = [join.left.schema()];
+                add_unprovided(&mut free, &lateral.subquery, &scope)?;
+            }
+            let scope: Vec<_> =
+                node.inputs().iter().map(|input| input.schema()).collect();
+            node.apply_subqueries(|nested| {
+                if let LogicalPlan::Subquery(nested) = nested {
+                    add_unprovided(&mut free, &nested.subquery, &scope)?;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(free)
+    }
+
     /// Get the output expressions and their corresponding columns.
     ///
     /// The parent node may reference the output columns of the plan by expressions, such as
@@ -1834,6 +1955,34 @@ impl LogicalPlan {
             }
             _ => Ok(vec![]),
         }
+    }
+}
+
+/// Adds to `free` the free outer references of `subquery` that no schema in
+/// `scope` provides.
+fn add_unprovided(
+    free: &mut BTreeSet<Column>,
+    subquery: &LogicalPlan,
+    scope: &[&DFSchemaRef],
+) -> Result<()> {
+    free.extend(
+        subquery
+            .free_outer_references()?
+            .into_iter()
+            .filter(|col| !scope.iter().any(|schema| schema.has_column(col))),
+    );
+    Ok(())
+}
+
+/// Returns the subquery of a lateral join's right input, if it has one.
+fn lateral_subquery(right: &LogicalPlan) -> Option<&Subquery> {
+    match right {
+        LogicalPlan::Subquery(subquery) => Some(subquery),
+        LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
+            LogicalPlan::Subquery(subquery) => Some(subquery),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
