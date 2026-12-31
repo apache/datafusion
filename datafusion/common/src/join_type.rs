@@ -126,6 +126,68 @@ impl JoinType {
         }
     }
 
+    /// Whether each side of the join is preserved for filters applied after the
+    /// join (`WHERE` clause).
+    ///
+    /// It is only correct to push these filters below a join for preserved
+    /// inputs.
+    ///
+    /// # Difference from [`Self::on_lr_is_preserved`]
+    ///
+    /// That method is for filters in the `ON` clause. The same filter can be safe
+    /// to push down from a `WHERE` but not from an `ON`:
+    ///
+    /// ```sql
+    /// -- Only returns EU customers, so customers can be filtered before the join
+    /// SELECT * FROM customers c LEFT JOIN orders o ON o.cid = c.id
+    /// WHERE c.region = 'EU'
+    ///
+    /// -- Returns every customer, with NULLs for the ones outside the EU, so
+    /// -- customers cannot be filtered before the join
+    /// SELECT * FROM customers c LEFT JOIN orders o ON o.cid = c.id AND c.region = 'EU'
+    /// ```
+    ///
+    /// So for a left join this method returns `(true, false)`, and
+    /// [`Self::on_lr_is_preserved`] returns `(false, true)`.
+    ///
+    /// # "Preserved" input definition
+    ///
+    /// A join side is preserved if the join returns all or a subset of the rows
+    /// from that side, such that each output row directly maps to an input row.
+    /// If a side is not preserved, the join can produce extra null rows that
+    /// don't map to any input row.
+    ///
+    /// # Return Value
+    ///
+    /// A tuple of booleans - (left_preserved, right_preserved).
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn lr_is_preserved(&self) -> (bool, bool) {
+        match self {
+            JoinType::Inner => (true, true),
+            JoinType::Left => (true, false),
+            JoinType::Right => (false, true),
+            JoinType::Full => (false, false),
+            // No columns from the right side of the join can be referenced in output
+            // predicates for semi/anti joins. The right side must stay `false`:
+            // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
+            // out of a side that the join does not output.
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (true, false),
+            // No columns from the left side of the join can be referenced in output
+            // predicates for semi/anti joins. The left side must stay `false`:
+            // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
+            // out of a side that the join does not output.
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                (false, true)
+            }
+        }
+    }
+
     /// Whether each side of the join is preserved for ON-clause filter pushdown.
     ///
     /// It is only correct to push ON-clause filters below a join for preserved

@@ -3122,17 +3122,21 @@ fn union_by_name_different_columns() {
 
 #[test]
 fn union_by_name_same_column_names() {
-    let sql = "SELECT order_id from orders UNION SELECT order_id FROM orders";
+    let sql = "SELECT order_id, customer_id FROM orders \
+        UNION BY NAME \
+        SELECT customer_id, order_id FROM orders";
     let plan = logical_plan(sql).unwrap();
     assert_snapshot!(
         plan,
         @r"
     Distinct:
       Union
-        Projection: orders.order_id
-          TableScan: orders
-        Projection: orders.order_id
-          TableScan: orders
+        Projection: order_id, customer_id
+          Projection: orders.order_id, orders.customer_id
+            TableScan: orders
+        Projection: order_id, customer_id
+          Projection: orders.customer_id, orders.order_id
+            TableScan: orders
     "
     );
 }

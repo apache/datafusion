@@ -1107,3 +1107,272 @@ drop table case_key_pushdown;
 
 statement ok
 reset datafusion.execution.parquet.pushdown_filters;
+
+# Regression test for https://github.com/apache/datafusion/issues/27631
+# PushDownFilter must not copy projected expressions into every OR branch when
+# doing so exceeds the projection inlining bloat limit.
+
+statement ok
+CREATE TABLE bloat_t(s VARCHAR) AS VALUES ('a'), ('b'), ('c');
+
+statement ok
+set datafusion.sql_parser.dialect = databricks;
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT u, v FROM (
+  SELECT array_transform(make_array(s), x -> upper(x))[1] AS u,
+         array_transform(make_array(s), x -> lower(x))[1] AS v
+  FROM bloat_t
+)
+WHERE (u = 'A' AND v = 'a')
+   OR (u = 'B' AND v = 'x')
+   OR (u = 'C' AND v = 'y')
+   OR (u = 'D' AND v = 'd')
+   OR (u = 'E' AND v = 'e')
+   OR (u = 'F' AND v = 'f')
+   OR (u = 'G' AND v = 'g')
+   OR (u = 'H' AND v = 'h')
+   OR (u = 'I' AND v = 'i')
+   OR (u = 'J' AND v = 'j');
+----
+logical_plan
+01)Filter: u = Utf8View("A") AND v = Utf8View("a") OR u = Utf8View("B") AND v = Utf8View("x") OR u = Utf8View("C") AND v = Utf8View("y") OR u = Utf8View("D") AND v = Utf8View("d") OR u = Utf8View("E") AND v = Utf8View("e") OR u = Utf8View("F") AND v = Utf8View("f") OR u = Utf8View("G") AND v = Utf8View("g") OR u = Utf8View("H") AND v = Utf8View("h") OR u = Utf8View("I") AND v = Utf8View("i") OR u = Utf8View("J") AND v = Utf8View("j")
+02)--Projection: array_element(array_transform(__common_expr_1, (x) -> upper(x)), Int64(1)) AS u, array_element(array_transform(__common_expr_1, (x) -> lower(x)), Int64(1)) AS v
+03)----Projection: make_array(bloat_t.s) AS __common_expr_1
+04)------TableScan: bloat_t projection=[s]
+
+query TT
+SELECT u, v FROM (
+  SELECT array_transform(make_array(s), x -> upper(x))[1] AS u,
+         array_transform(make_array(s), x -> lower(x))[1] AS v
+  FROM bloat_t
+)
+WHERE (u = 'A' AND v = 'a')
+   OR (u = 'B' AND v = 'x')
+   OR (u = 'C' AND v = 'y')
+   OR (u = 'D' AND v = 'd')
+   OR (u = 'E' AND v = 'e')
+   OR (u = 'F' AND v = 'f')
+   OR (u = 'G' AND v = 'g')
+   OR (u = 'H' AND v = 'h')
+   OR (u = 'I' AND v = 'i')
+   OR (u = 'J' AND v = 'j');
+----
+A a
+
+statement ok
+set datafusion.explain.logical_plan_only = false;
+
+statement ok
+reset datafusion.sql_parser.dialect;
+
+statement ok
+drop table bloat_t;
+
+# A filter that stays above a projection must not move an expression that can
+# fail away from the rest of its branch. Here `x = 1` guards `100 / u`, so
+# `u = 0` never reaches the division.
+
+statement ok
+CREATE TABLE guarded_t AS SELECT value % 6 AS x FROM generate_series(0, 59999);
+
+query I
+SELECT count(*) FROM (SELECT x*2+x*3+x*4+x*5 AS u, x*3+x*4+x*5+x*6 AS v, x FROM guarded_t)
+WHERE (x = 0 AND v = 0 AND u = 0)
+   OR (x = 1 AND v = 18 AND 100 / u = 7)
+   OR (x = 2 AND v = 36 AND 100 / u = 3)
+   OR (x = 3 AND v = 54 AND 100 / u = 2)
+   OR (x = 4 AND v = 72 AND 100 / u = 1)
+   OR (x = 5 AND v = 90 AND 100 / u = 1);
+----
+60000
+
+statement ok
+drop table guarded_t;
+
+# The same holds for a branch without computed columns: the earlier branches
+# match every row, so the original filter never runs `100 / c` with `c = 0`.
+
+statement ok
+CREATE TABLE guarded_plain_t AS SELECT value AS x, 0 AS c, '[' AS pattern FROM generate_series(1, 5);
+
+query I
+SELECT count(*) FROM (SELECT x*2+x*3+x*4+x*5 AS u, x*3+x*4+x*5+x*6 AS v, c FROM guarded_plain_t)
+WHERE (u = 14 AND v = 18) OR (u = 28 AND v = 36) OR (u = 42 AND v = 54)
+   OR (u = 56 AND v = 72) OR (u = 70 AND v = 90) OR 100 / c > 2;
+----
+5
+
+# A regex comparison fails if the pattern does not compile, so the earlier
+# branches must guard it too.
+
+query I
+SELECT count(*) FROM (SELECT x*2+x*3+x*4+x*5 AS u, x*3+x*4+x*5+x*6 AS v, pattern FROM guarded_plain_t)
+WHERE (u = 14 AND v = 18) OR (u = 28 AND v = 36) OR (u = 42 AND v = 54)
+   OR (u = 56 AND v = 72) OR (u = 70 AND v = 90) OR 'abc' ~ pattern;
+----
+5
+
+statement ok
+drop table guarded_plain_t;
+
+# A filter with many `(a = .. AND b IN (..))` branches on computed columns stays
+# above the projection.
+
+statement ok
+CREATE TABLE tags_t(tags VARCHAR) AS VALUES
+  ('env:prod,service:svc-0,topic:topic-0,version:v1'),
+  ('env:prod,service:svc-0,topic:topic-5,version:v1'),
+  ('env:prod,service:svc-1,topic:topic-2,version:v1'),
+  ('env:prod,service:svc-9,topic:topic-10,version:v1'),
+  ('env:prod,service:svc-42,topic:topic-0,version:v1'),
+  ('env:prod,service:svc-3,topic:topic-9,version:v1');
+
+query TT
+EXPLAIN SELECT a, b FROM (
+  SELECT split_part(split_part(tags, 'service:', 2), ',', 1) AS a,
+         split_part(split_part(tags, 'topic:', 2), ',', 1) AS b
+  FROM tags_t
+)
+WHERE (a = 'svc-0' AND b IN ('topic-0', 'topic-1'))
+   OR (a = 'svc-1' AND b IN ('topic-1', 'topic-2'))
+   OR (a = 'svc-2' AND b IN ('topic-2', 'topic-3'))
+   OR (a = 'svc-3' AND b IN ('topic-3', 'topic-4'))
+   OR (a = 'svc-4' AND b IN ('topic-4', 'topic-5'))
+   OR (a = 'svc-5' AND b IN ('topic-5', 'topic-6'))
+   OR (a = 'svc-6' AND b IN ('topic-6', 'topic-7'))
+   OR (a = 'svc-7' AND b IN ('topic-7', 'topic-8'))
+   OR (a = 'svc-8' AND b IN ('topic-8', 'topic-9'))
+   OR (a = 'svc-9' AND b IN ('topic-9', 'topic-10'));
+----
+logical_plan
+01)Filter: a = Utf8View("svc-0") AND (b = Utf8View("topic-0") OR b = Utf8View("topic-1")) OR a = Utf8View("svc-1") AND (b = Utf8View("topic-1") OR b = Utf8View("topic-2")) OR a = Utf8View("svc-2") AND (b = Utf8View("topic-2") OR b = Utf8View("topic-3")) OR a = Utf8View("svc-3") AND (b = Utf8View("topic-3") OR b = Utf8View("topic-4")) OR a = Utf8View("svc-4") AND (b = Utf8View("topic-4") OR b = Utf8View("topic-5")) OR a = Utf8View("svc-5") AND (b = Utf8View("topic-5") OR b = Utf8View("topic-6")) OR a = Utf8View("svc-6") AND (b = Utf8View("topic-6") OR b = Utf8View("topic-7")) OR a = Utf8View("svc-7") AND (b = Utf8View("topic-7") OR b = Utf8View("topic-8")) OR a = Utf8View("svc-8") AND (b = Utf8View("topic-8") OR b = Utf8View("topic-9")) OR a = Utf8View("svc-9") AND (b = Utf8View("topic-9") OR b = Utf8View("topic-10"))
+02)--Projection: split_part(split_part(tags_t.tags, Utf8("service:"), Int64(2)), Utf8(","), Int64(1)) AS a, split_part(split_part(tags_t.tags, Utf8("topic:"), Int64(2)), Utf8(","), Int64(1)) AS b
+03)----TableScan: tags_t projection=[tags]
+physical_plan
+01)FilterExec: a@0 = svc-0 AND (b@1 = topic-0 OR b@1 = topic-1) OR a@0 = svc-1 AND (b@1 = topic-1 OR b@1 = topic-2) OR a@0 = svc-2 AND (b@1 = topic-2 OR b@1 = topic-3) OR a@0 = svc-3 AND (b@1 = topic-3 OR b@1 = topic-4) OR a@0 = svc-4 AND (b@1 = topic-4 OR b@1 = topic-5) OR a@0 = svc-5 AND (b@1 = topic-5 OR b@1 = topic-6) OR a@0 = svc-6 AND (b@1 = topic-6 OR b@1 = topic-7) OR a@0 = svc-7 AND (b@1 = topic-7 OR b@1 = topic-8) OR a@0 = svc-8 AND (b@1 = topic-8 OR b@1 = topic-9) OR a@0 = svc-9 AND (b@1 = topic-9 OR b@1 = topic-10)
+02)--ProjectionExec: expr=[split_part(split_part(tags@0, service:, 2), ,, 1) as a, split_part(split_part(tags@0, topic:, 2), ,, 1) as b]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT rowsort
+SELECT a, b FROM (
+  SELECT split_part(split_part(tags, 'service:', 2), ',', 1) AS a,
+         split_part(split_part(tags, 'topic:', 2), ',', 1) AS b
+  FROM tags_t
+)
+WHERE (a = 'svc-0' AND b IN ('topic-0', 'topic-1'))
+   OR (a = 'svc-1' AND b IN ('topic-1', 'topic-2'))
+   OR (a = 'svc-2' AND b IN ('topic-2', 'topic-3'))
+   OR (a = 'svc-3' AND b IN ('topic-3', 'topic-4'))
+   OR (a = 'svc-4' AND b IN ('topic-4', 'topic-5'))
+   OR (a = 'svc-5' AND b IN ('topic-5', 'topic-6'))
+   OR (a = 'svc-6' AND b IN ('topic-6', 'topic-7'))
+   OR (a = 'svc-7' AND b IN ('topic-7', 'topic-8'))
+   OR (a = 'svc-8' AND b IN ('topic-8', 'topic-9'))
+   OR (a = 'svc-9' AND b IN ('topic-9', 'topic-10'));
+----
+svc-0 topic-0
+svc-1 topic-2
+svc-9 topic-10
+
+statement ok
+drop table tags_t;
+
+# An `OR` that mixes plain and computed columns. Rows (0, 0) and (2, 0) match
+# only `c = 0`, and row (3, 3) matches only the `NOT IN` branch. `u` and `v`
+# share no subexpression, so the projection stays in one piece.
+
+statement ok
+CREATE TABLE weak_t(x BIGINT, c INT) AS VALUES
+  (0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (1, 7), (3, 1), (2, 0);
+
+query TT
+EXPLAIN SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE c = 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+logical_plan
+01)Projection: weak_t.x, weak_t.c
+02)--Filter: weak_t.c = Int32(0) OR weak_t.c = Int32(1) AND u = Int64(14) AND v = Int64(30) OR weak_t.c = Int32(2) AND u = Int64(28) AND v = Int64(60) OR weak_t.c NOT IN ([Int32(1), Int32(2), Int32(4), Int32(5)]) AND u = Int64(42) AND v = Int64(90) OR weak_t.c = Int32(4) AND u = Int64(56) AND v = Int64(120) OR weak_t.c = Int32(5) AND u = Int64(70) AND v = Int64(150)
+03)----Projection: weak_t.x * Int64(2) + weak_t.x * Int64(3) + weak_t.x * Int64(4) + weak_t.x * Int64(5) AS u, weak_t.x * Int64(6) + weak_t.x * Int64(7) + weak_t.x * Int64(8) + weak_t.x * Int64(9) AS v, weak_t.x, weak_t.c
+04)------TableScan: weak_t projection=[x, c]
+physical_plan
+01)FilterExec: c@3 = 0 OR c@3 = 1 AND u@0 = 14 AND v@1 = 30 OR c@3 = 2 AND u@0 = 28 AND v@1 = 60 OR c@3 NOT IN (SET) ([1, 2, 4, 5]) AND u@0 = 42 AND v@1 = 90 OR c@3 = 4 AND u@0 = 56 AND v@1 = 120 OR c@3 = 5 AND u@0 = 70 AND v@1 = 150, projection=[x@2, c@3]
+02)--ProjectionExec: expr=[x@0 * 2 + x@0 * 3 + x@0 * 4 + x@0 * 5 as u, x@0 * 6 + x@0 * 7 + x@0 * 8 + x@0 * 9 as v, x@0 as x, c@1 as c]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE c = 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+0 0
+1 1
+2 0
+2 2
+3 3
+4 4
+5 5
+
+# A volatile branch must run once per row, so no copy of it goes below the
+# projection.
+
+query TT
+EXPLAIN SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE random() >= 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+logical_plan
+01)Projection: weak_t.x, weak_t.c
+02)--Filter: random() >= Float64(0) OR weak_t.c = Int32(1) AND u = Int64(14) AND v = Int64(30) OR weak_t.c = Int32(2) AND u = Int64(28) AND v = Int64(60) OR weak_t.c NOT IN ([Int32(1), Int32(2), Int32(4), Int32(5)]) AND u = Int64(42) AND v = Int64(90) OR weak_t.c = Int32(4) AND u = Int64(56) AND v = Int64(120) OR weak_t.c = Int32(5) AND u = Int64(70) AND v = Int64(150)
+03)----Projection: weak_t.x * Int64(2) + weak_t.x * Int64(3) + weak_t.x * Int64(4) + weak_t.x * Int64(5) AS u, weak_t.x * Int64(6) + weak_t.x * Int64(7) + weak_t.x * Int64(8) + weak_t.x * Int64(9) AS v, weak_t.x, weak_t.c
+04)------TableScan: weak_t projection=[x, c]
+physical_plan
+01)FilterExec: random() >= 0 OR c@3 = 1 AND u@0 = 14 AND v@1 = 30 OR c@3 = 2 AND u@0 = 28 AND v@1 = 60 OR c@3 NOT IN (SET) ([1, 2, 4, 5]) AND u@0 = 42 AND v@1 = 90 OR c@3 = 4 AND u@0 = 56 AND v@1 = 120 OR c@3 = 5 AND u@0 = 70 AND v@1 = 150, projection=[x@2, c@3]
+02)--ProjectionExec: expr=[x@0 * 2 + x@0 * 3 + x@0 * 4 + x@0 * 5 as u, x@0 * 6 + x@0 * 7 + x@0 * 8 + x@0 * 9 as v, x@0 as x, c@1 as c]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II rowsort
+SELECT x, c FROM (
+  SELECT x*2+x*3+x*4+x*5 AS u, x*6+x*7+x*8+x*9 AS v, x, c FROM weak_t
+)
+WHERE random() >= 0
+   OR (c = 1 AND u = 14 AND v = 30)
+   OR (c = 2 AND u = 28 AND v = 60)
+   OR (c NOT IN (1, 2, 4, 5) AND u = 42 AND v = 90)
+   OR (c = 4 AND u = 56 AND v = 120)
+   OR (c = 5 AND u = 70 AND v = 150);
+----
+0 0
+1 1
+1 7
+2 0
+2 2
+3 1
+3 3
+4 4
+5 5
+
+statement ok
+drop table weak_t;

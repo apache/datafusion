@@ -29,8 +29,8 @@ use datafusion_physical_plan::execution_plan::{
 };
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
-    StreamJoinPartitionMode, SymmetricHashJoinExec,
+    HashJoinExec, NestedLoopJoinExec, PartitionMode, StreamJoinPartitionMode,
+    SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::statistics::StatisticsArgs;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -335,14 +335,6 @@ fn statistical_join_selection_subrule(
                     }
                 }
             }
-        }
-    } else if let Some(cross_join) = plan.downcast_ref::<CrossJoinExec>() {
-        let left = cross_join.left();
-        let right = cross_join.right();
-        if should_swap_join_order(left, right, context)? {
-            cross_join.swap_inputs().map(Some)?
-        } else {
-            None
         }
     } else if let Some(nl_join) = plan.downcast_ref::<NestedLoopJoinExec>() {
         let left = nl_join.left();
