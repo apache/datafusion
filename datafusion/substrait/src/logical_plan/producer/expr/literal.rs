@@ -4,7 +4,8 @@
 
 use crate::logical_plan::producer::{SubstraitProducer, to_substrait_type};
 use crate::variation_const::{
-    DATE_32_TYPE_VARIATION_REF, DECIMAL_128_TYPE_VARIATION_REF,
+    DATE_32_TYPE_VARIATION_REF, DECIMAL_32_TYPE_VARIATION_REF,
+    DECIMAL_64_TYPE_VARIATION_REF, DECIMAL_128_TYPE_VARIATION_REF,
     DEFAULT_CONTAINER_TYPE_VARIATION_REF, DEFAULT_TYPE_VARIATION_REF, FLOAT_16_TYPE_NAME,
     LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF,
     TIME_64_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
@@ -245,6 +246,22 @@ pub(crate) fn to_substrait_literal(
         ScalarValue::Utf8View(Some(s)) => (
             LiteralType::String(s.clone()),
             VIEW_CONTAINER_TYPE_VARIATION_REF,
+        ),
+        ScalarValue::Decimal32(v, p, s) if v.is_some() => (
+            LiteralType::Decimal(Decimal {
+                value: (v.unwrap() as i128).to_le_bytes().to_vec(),
+                precision: *p as i32,
+                scale: *s as i32,
+            }),
+            DECIMAL_32_TYPE_VARIATION_REF,
+        ),
+        ScalarValue::Decimal64(v, p, s) if v.is_some() => (
+            LiteralType::Decimal(Decimal {
+                value: (v.unwrap() as i128).to_le_bytes().to_vec(),
+                precision: *p as i32,
+                scale: *s as i32,
+            }),
+            DECIMAL_64_TYPE_VARIATION_REF,
         ),
         ScalarValue::Decimal128(v, p, s) if v.is_some() => (
             LiteralType::Decimal(Decimal {
@@ -533,6 +550,34 @@ mod tests {
             57, 123456,
         ))))?;
 
+        // Test Decimal literals, which are widened to 16 bytes.
+        // Precision and scale are passed through unchanged.
+        let max32 = 999_999_999_i32;
+        let max64 = 10_i64.pow(18) - 1;
+        let max128 = 10_i128.pow(38) - 1;
+
+        round_trip_literal(ScalarValue::Decimal32(Some(0), 9, 0))?;
+        round_trip_literal(ScalarValue::Decimal32(Some(-1), 9, 2))?;
+        round_trip_literal(ScalarValue::Decimal32(Some(max32), 9, 2))?;
+        round_trip_literal(ScalarValue::Decimal32(Some(-max32), 9, 9))?;
+        round_trip_literal(ScalarValue::Decimal32(Some(2), 1, 0))?;
+
+        round_trip_literal(ScalarValue::Decimal64(Some(0), 18, 0))?;
+        round_trip_literal(ScalarValue::Decimal64(Some(-1), 18, 2))?;
+        round_trip_literal(ScalarValue::Decimal64(Some(max64), 18, 2))?;
+        round_trip_literal(ScalarValue::Decimal64(Some(-max64), 18, 18))?;
+        round_trip_literal(ScalarValue::Decimal64(Some(2), 1, 0))?;
+
+        round_trip_literal(ScalarValue::Decimal128(Some(0), 38, 0))?;
+        round_trip_literal(ScalarValue::Decimal128(Some(-1), 38, 2))?;
+        round_trip_literal(ScalarValue::Decimal128(Some(max128), 38, 2))?;
+        round_trip_literal(ScalarValue::Decimal128(Some(-max128), 38, 38))?;
+        round_trip_literal(ScalarValue::Decimal128(Some(2), 1, 0))?;
+
+        round_trip_literal(ScalarValue::Decimal32(None, 1, 0))?;
+        round_trip_literal(ScalarValue::Decimal64(None, 1, 0))?;
+        round_trip_literal(ScalarValue::Decimal128(None, 1, 0))?;
+
         Ok(())
     }
 
@@ -570,6 +615,38 @@ mod tests {
         let roundtrip_scalar =
             from_substrait_literal_without_names(&test_consumer(), &substrait_literal)?;
         assert_eq!(scalar, roundtrip_scalar);
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_literals_use_16_byte_values() -> Result<()> {
+        let state = SessionContext::default().state();
+        let mut producer = DefaultSubstraitProducer::new(&state);
+        for (scalar, expected, variation) in [
+            (
+                ScalarValue::Decimal32(Some(-12345), 9, 2),
+                -12345i128,
+                DECIMAL_32_TYPE_VARIATION_REF,
+            ),
+            (
+                ScalarValue::Decimal64(Some(-1234567890123), 18, 2),
+                -1234567890123i128,
+                DECIMAL_64_TYPE_VARIATION_REF,
+            ),
+            (
+                ScalarValue::Decimal128(Some(-1), 38, 2),
+                -1i128,
+                DECIMAL_128_TYPE_VARIATION_REF,
+            ),
+        ] {
+            let lit = to_substrait_literal(&mut producer, &scalar)?;
+            let Some(LiteralType::Decimal(d)) = &lit.literal_type else {
+                panic!("expected a decimal literal for {scalar:?}");
+            };
+            assert_eq!(d.value.len(), 16);
+            assert_eq!(d.value, expected.to_le_bytes());
+            assert_eq!(lit.type_variation_reference, variation);
+        }
         Ok(())
     }
 }

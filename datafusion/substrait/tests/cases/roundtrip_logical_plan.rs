@@ -2547,6 +2547,8 @@ async fn new_test_grammar() -> Result<()> {
             uint64_col::bigint unsigned,
             float32_col::float,
             float64_col::double,
+            decimal_32_col::decimal(9, 2),
+            decimal_64_col::decimal(10, 2),
             decimal_128_col::decimal(10, 2),
             date32_col::date,
             binary_col::bytea
@@ -3920,6 +3922,8 @@ async fn create_all_type_context() -> Result<SessionContext> {
             Field::new_list_field(DataType::Int64, true),
             true,
         ),
+        Field::new("decimal_32_col", DataType::Decimal32(9, 2), true),
+        Field::new("decimal_64_col", DataType::Decimal64(10, 2), true),
         Field::new("decimal_128_col", DataType::Decimal128(10, 2), true),
         Field::new("decimal_256_col", DataType::Decimal256(10, 2), true),
         Field::new(

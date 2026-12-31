@@ -10,14 +10,15 @@ use crate::logical_plan::consumer::utils::{DEFAULT_TIMEZONE, next_struct_field_n
 use crate::variation_const::FLOAT_16_TYPE_NAME;
 #[expect(deprecated)]
 use crate::variation_const::{
-    DEFAULT_CONTAINER_TYPE_VARIATION_REF, DEFAULT_TYPE_VARIATION_REF,
-    INTERVAL_DAY_TIME_TYPE_REF, INTERVAL_MONTH_DAY_NANO_TYPE_NAME,
-    INTERVAL_MONTH_DAY_NANO_TYPE_REF, INTERVAL_YEAR_MONTH_TYPE_REF,
-    LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF,
-    TIME_64_TYPE_VARIATION_REF, TIMESTAMP_MICRO_TYPE_VARIATION_REF,
-    TIMESTAMP_MILLI_TYPE_VARIATION_REF, TIMESTAMP_NANO_TYPE_VARIATION_REF,
-    TIMESTAMP_SECOND_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
-    VIEW_CONTAINER_TYPE_VARIATION_REF,
+    DECIMAL_32_TYPE_VARIATION_REF, DECIMAL_64_TYPE_VARIATION_REF,
+    DECIMAL_128_TYPE_VARIATION_REF, DEFAULT_CONTAINER_TYPE_VARIATION_REF,
+    DEFAULT_TYPE_VARIATION_REF, INTERVAL_DAY_TIME_TYPE_REF,
+    INTERVAL_MONTH_DAY_NANO_TYPE_NAME, INTERVAL_MONTH_DAY_NANO_TYPE_REF,
+    INTERVAL_YEAR_MONTH_TYPE_REF, LARGE_CONTAINER_TYPE_VARIATION_REF,
+    TIME_32_TYPE_VARIATION_REF, TIME_64_TYPE_VARIATION_REF,
+    TIMESTAMP_MICRO_TYPE_VARIATION_REF, TIMESTAMP_MILLI_TYPE_VARIATION_REF,
+    TIMESTAMP_NANO_TYPE_VARIATION_REF, TIMESTAMP_SECOND_TYPE_VARIATION_REF,
+    UNSIGNED_INTEGER_TYPE_VARIATION_REF, VIEW_CONTAINER_TYPE_VARIATION_REF,
 };
 use datafusion::arrow::array::{
     Array, ArrayData, AsArray, MapArray, make_array, new_empty_array,
@@ -225,7 +226,31 @@ pub(crate) fn from_substrait_literal(
             let s = d.scale.try_into().map_err(|e| {
                 substrait_datafusion_err!("Failed to parse decimal scale: {e}")
             })?;
-            ScalarValue::Decimal128(Some(i128::from_le_bytes(value)), p, s)
+            let raw_i128 = i128::from_le_bytes(value);
+            match lit.type_variation_reference {
+                DECIMAL_32_TYPE_VARIATION_REF => i32::try_from(raw_i128)
+                    .map_err(|_| {
+                        substrait_datafusion_err!(
+                            "Decimal value {raw_i128} does not fit Decimal32"
+                        )
+                    })
+                    .map(|v| ScalarValue::Decimal32(Some(v), p, s))?,
+                DECIMAL_64_TYPE_VARIATION_REF => i64::try_from(raw_i128)
+                    .map_err(|_| {
+                        substrait_datafusion_err!(
+                            "Decimal value {raw_i128} does not fit Decimal64"
+                        )
+                    })
+                    .map(|v| ScalarValue::Decimal64(Some(v), p, s))?,
+                DECIMAL_128_TYPE_VARIATION_REF => {
+                    ScalarValue::Decimal128(Some(raw_i128), p, s)
+                }
+
+                // A Decimal256 value does not fit in 16 bytes, so a literal with that
+                // DECIMAL_256_TYPE_VARIATION_REF variation, or any unknown variation,,
+                // is read as Decimal128, as before.
+                _ => ScalarValue::Decimal128(Some(raw_i128), p, s),
+            }
         }
         Some(LiteralType::List(l)) => {
             // Each element should start the name index from the same value, then we increase it
@@ -832,6 +857,8 @@ mod tests {
     use super::*;
     use crate::logical_plan::consumer::utils::tests::test_consumer;
     use datafusion::arrow::datatypes::Schema;
+    use datafusion::common::assert_contains;
+    use substrait::proto::expression::literal::Decimal;
 
     #[test]
     fn interval_compound_different_precision() -> datafusion::common::Result<()> {
@@ -955,6 +982,143 @@ mod tests {
         assert_eq!(
             renamed_type(literal, &column)?,
             DataType::new_list(struct_type(["a", "b"]), true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_32() -> datafusion::common::Result<()> {
+        let substrait = Literal {
+            nullable: false,
+            type_variation_reference: DECIMAL_32_TYPE_VARIATION_REF,
+            literal_type: Some(LiteralType::Decimal(Decimal {
+                value: i128::from(12345).to_le_bytes().to_vec(),
+                precision: 9,
+                scale: 2,
+            })),
+        };
+
+        let consumer = test_consumer();
+        assert_eq!(
+            from_substrait_literal_without_names(&consumer, &substrait)?,
+            ScalarValue::Decimal32(Some(12345), 9, 2)
+        );
+
+        let substrait_overflows = Literal {
+            nullable: false,
+            type_variation_reference: DECIMAL_32_TYPE_VARIATION_REF,
+            literal_type: Some(LiteralType::Decimal(Decimal {
+                value: (i128::from(i32::MAX) * 2).to_le_bytes().to_vec(),
+                precision: 9,
+                scale: 2,
+            })),
+        };
+        assert_contains!(
+            from_substrait_literal_without_names(&consumer, &substrait_overflows)
+                .unwrap_err()
+                .to_string(),
+            "Decimal value 4294967294 does not fit Decimal32"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_64() -> datafusion::common::Result<()> {
+        let substrait = Literal {
+            nullable: false,
+            type_variation_reference: DECIMAL_64_TYPE_VARIATION_REF,
+            literal_type: Some(LiteralType::Decimal(Decimal {
+                value: i128::from(-12345).to_le_bytes().to_vec(),
+                precision: 18,
+                scale: 6,
+            })),
+        };
+
+        let consumer = test_consumer();
+        assert_eq!(
+            from_substrait_literal_without_names(&consumer, &substrait)?,
+            ScalarValue::Decimal64(Some(i64::from(-12345)), 18, 6)
+        );
+
+        let substrait_overflows = Literal {
+            nullable: false,
+            type_variation_reference: DECIMAL_64_TYPE_VARIATION_REF,
+            literal_type: Some(LiteralType::Decimal(Decimal {
+                value: (i128::from(i64::MAX) * 2).to_le_bytes().to_vec(),
+                precision: 18,
+                scale: 6,
+            })),
+        };
+        assert_contains!(
+            from_substrait_literal_without_names(&consumer, &substrait_overflows)
+                .unwrap_err()
+                .to_string(),
+            "Decimal value 18446744073709551614 does not fit Decimal64"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_wrong_len() -> datafusion::common::Result<()> {
+        let consumer = test_consumer();
+
+        for wrong_len in [4, 14] {
+            let substrait_wrong_len = Literal {
+                nullable: false,
+                type_variation_reference: DECIMAL_64_TYPE_VARIATION_REF,
+                literal_type: Some(LiteralType::Decimal(Decimal {
+                    value: vec![0; wrong_len],
+                    precision: 18,
+                    scale: 6,
+                })),
+            };
+            assert_contains!(
+                from_substrait_literal_without_names(&consumer, &substrait_wrong_len)
+                    .unwrap_err()
+                    .to_string(),
+                "Failed to parse decimal value"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_128() -> datafusion::common::Result<()> {
+        let substrait = Literal {
+            nullable: false,
+            type_variation_reference: DECIMAL_128_TYPE_VARIATION_REF,
+            literal_type: Some(LiteralType::Decimal(Decimal {
+                value: i128::from(12345).to_le_bytes().to_vec(),
+                precision: 38,
+                scale: 10,
+            })),
+        };
+
+        let consumer = test_consumer();
+        assert_eq!(
+            from_substrait_literal_without_names(&consumer, &substrait)?,
+            ScalarValue::Decimal128(Some(i128::from(12345)), 38, 10)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_unknown_ref_as_128() -> datafusion::common::Result<()> {
+        let substrait = Literal {
+            nullable: false,
+            type_variation_reference: 999,
+            literal_type: Some(LiteralType::Decimal(Decimal {
+                value: i128::from(12345).to_le_bytes().to_vec(),
+                precision: 38,
+                scale: 10,
+            })),
+        };
+
+        let consumer = test_consumer();
+        assert_eq!(
+            from_substrait_literal_without_names(&consumer, &substrait)?,
+            ScalarValue::Decimal128(Some(i128::from(12345)), 38, 10)
         );
         Ok(())
     }
