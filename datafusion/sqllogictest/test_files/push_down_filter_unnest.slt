@@ -135,6 +135,50 @@ physical_plan
 statement ok
 drop table d;
 
+# Unnest drops empty-array rows and guards unnest-column filters:
+# do not push a fallible predicate on a non-unnest column below Unnest when
+# `allow_fallible_filter_pushdown` is off.
+statement ok
+SET datafusion.optimizer.allow_fallible_filter_pushdown = false;
+
+statement ok
+CREATE TABLE t_unnest1 (s TEXT, arr INT[]) AS VALUES ('50', [1]), ('abc', []);
+
+query I
+SELECT count(*) FROM (
+  SELECT s, unnest(arr) AS u
+  FROM t_unnest1
+) WHERE CAST(s AS INT) = 50;
+----
+1
+
+statement ok
+CREATE TABLE t_unnest2 (s TEXT, arr INT[]) AS VALUES ('50', [1]), ('abc', [2]);
+
+query I
+SELECT count(*) FROM (
+  SELECT s, unnest(arr) AS u
+  FROM t_unnest2
+) WHERE u = 1 AND CAST(s AS INT) = 50;
+----
+1
+
+statement ok
+RESET datafusion.optimizer.allow_fallible_filter_pushdown;
+
+# By default the predicate is pushed below Unnest.
+query error Cannot cast string 'abc' to value of Int32 type
+SELECT count(*) FROM (
+  SELECT s, unnest(arr) AS u
+  FROM t_unnest1
+) WHERE CAST(s AS INT) = 50;
+
+statement ok
+DROP TABLE t_unnest1;
+
+statement ok
+DROP TABLE t_unnest2;
+
 # Config reset
 statement ok
 RESET datafusion.explain.physical_plan_only;

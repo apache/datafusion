@@ -286,6 +286,8 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
 fn extract_or_clauses_for_join<'a>(
     filters: &'a [Expr],
     schema_cols: &'a HashSet<ColumnReference>,
+    schema: &'a DFSchema,
+    keep_fallible: bool,
 ) -> impl Iterator<Item = Expr> + 'a {
     // new formed OR clauses and their column references
     filters.iter().filter_map(move |expr| {
@@ -295,8 +297,10 @@ fn extract_or_clauses_for_join<'a>(
             right,
         }) = expr
         {
-            let left_expr = extract_or_clause(left.as_ref(), schema_cols);
-            let right_expr = extract_or_clause(right.as_ref(), schema_cols);
+            let left_expr =
+                extract_or_clause(left.as_ref(), schema_cols, schema, keep_fallible);
+            let right_expr =
+                extract_or_clause(right.as_ref(), schema_cols, schema, keep_fallible);
 
             // If nothing can be extracted from any sub clauses, do nothing for this OR clause.
             if let (Some(left_expr), Some(right_expr)) = (left_expr, right_expr) {
@@ -322,6 +326,8 @@ fn extract_or_clauses_for_join<'a>(
 fn extract_or_clause(
     expr: &Expr,
     schema_columns: &HashSet<ColumnReference>,
+    schema: &DFSchema,
+    keep_fallible: bool,
 ) -> Option<Expr> {
     let mut predicate = None;
 
@@ -331,8 +337,8 @@ fn extract_or_clause(
             op: Operator::Or,
             right: r_expr,
         }) => {
-            let l_expr = extract_or_clause(l_expr, schema_columns);
-            let r_expr = extract_or_clause(r_expr, schema_columns);
+            let l_expr = extract_or_clause(l_expr, schema_columns, schema, keep_fallible);
+            let r_expr = extract_or_clause(r_expr, schema_columns, schema, keep_fallible);
 
             if let (Some(l_expr), Some(r_expr)) = (l_expr, r_expr) {
                 predicate = Some(or(l_expr, r_expr));
@@ -343,8 +349,8 @@ fn extract_or_clause(
             op: Operator::And,
             right: r_expr,
         }) => {
-            let l_expr = extract_or_clause(l_expr, schema_columns);
-            let r_expr = extract_or_clause(r_expr, schema_columns);
+            let l_expr = extract_or_clause(l_expr, schema_columns, schema, keep_fallible);
+            let r_expr = extract_or_clause(r_expr, schema_columns, schema, keep_fallible);
 
             match (l_expr, r_expr) {
                 (Some(l_expr), Some(r_expr)) => {
@@ -362,8 +368,9 @@ fn extract_or_clause(
             }
         }
         _ => {
-            // A volatile predicate is not extracted: the original OR stays in the join
-            // and evaluates it again.
+            // The original OR stays in the join. Extracting a volatile predicate would
+            // evaluate it twice, and extracting a fallible one would evaluate it on rows
+            // that the join removes.
             let volatile_or_other_columns = expr
                 .exists(|e| {
                     Ok(match e {
@@ -372,7 +379,9 @@ fn extract_or_clause(
                     })
                 })
                 .expect("exists closure is infallible");
-            if !volatile_or_other_columns {
+            let must_stay =
+                volatile_or_other_columns || (keep_fallible && expr.is_fallible(schema));
+            if !must_stay {
                 predicate = Some(expr.clone());
             }
         }
@@ -387,6 +396,7 @@ fn push_down_all_join(
     inferred_join_predicates: Vec<Expr>,
     mut join: Join,
     on_filter: Vec<Expr>,
+    keep_fallible: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     let is_inner_join = join.join_type == JoinType::Inner;
     // Get pushable predicates from current optimizer state
@@ -427,9 +437,17 @@ fn push_down_all_join(
     let mut checker = ColumnChecker::new(left_schema, right_schema);
     for predicate in predicates {
         if left_preserved && checker.is_left_only(&predicate) {
-            left_push.push(predicate);
+            if keep_fallible && predicate.is_fallible(left_schema.as_ref()) {
+                keep_predicates.push(predicate);
+            } else {
+                left_push.push(predicate);
+            }
         } else if right_preserved && checker.is_right_only(&predicate) {
-            right_push.push(predicate);
+            if keep_fallible && predicate.is_fallible(right_schema.as_ref()) {
+                keep_predicates.push(predicate);
+            } else {
+                right_push.push(predicate);
+            }
         } else if is_inner_join && can_evaluate_as_join_condition(&predicate)? {
             // Here we do not differ it is eq or non-eq predicate, ExtractEquijoinPredicate will extract the eq predicate
             // and convert to the join on condition
@@ -450,9 +468,15 @@ fn push_down_all_join(
 
     let mut on_filter_join_conditions = vec![];
     for on in on_filter {
-        if on_left_preserved && checker.is_left_only(&on) {
+        if on_left_preserved
+            && checker.is_left_only(&on)
+            && !(keep_fallible && on.is_fallible(left_schema.as_ref()))
+        {
             left_push.push(on)
-        } else if on_right_preserved && checker.is_right_only(&on) {
+        } else if on_right_preserved
+            && checker.is_right_only(&on)
+            && !(keep_fallible && on.is_fallible(right_schema.as_ref()))
+        {
             right_push.push(on)
         } else {
             on_filter_join_conditions.push(on)
@@ -465,20 +489,28 @@ fn push_down_all_join(
         left_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &left_schema_columns,
+            left_schema.as_ref(),
+            keep_fallible,
         ));
         left_push.extend(extract_or_clauses_for_join(
             &join_conditions,
             &left_schema_columns,
+            left_schema.as_ref(),
+            keep_fallible,
         ));
     }
     if right_preserved {
         right_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &right_schema_columns,
+            right_schema.as_ref(),
+            keep_fallible,
         ));
         right_push.extend(extract_or_clauses_for_join(
             &join_conditions,
             &right_schema_columns,
+            right_schema.as_ref(),
+            keep_fallible,
         ));
     }
 
@@ -488,19 +520,23 @@ fn push_down_all_join(
         left_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             &left_schema_columns,
+            left_schema.as_ref(),
+            keep_fallible,
         ));
     }
     if on_right_preserved {
         right_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             &right_schema_columns,
+            right_schema.as_ref(),
+            keep_fallible,
         ));
     }
 
-    // Add any new join conditions as the non join predicates
+    // Add any new join conditions after existing ON filters so ON guards run first.
     let join_conditions_empty = join_conditions.is_empty();
-    join_conditions.extend(on_filter_join_conditions);
-    join.filter = conjunction(join_conditions);
+    on_filter_join_conditions.extend(join_conditions);
+    join.filter = conjunction(on_filter_join_conditions);
 
     if join_conditions_empty && left_push.is_empty() && right_push.is_empty() {
         // wrap the join on the filter whose predicates must be kept, if any
@@ -528,6 +564,7 @@ fn push_down_all_join(
 fn push_down_join(
     mut join: Join,
     parent_predicate: Option<Expr>,
+    keep_fallible: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     // Split the parent predicate into individual conjunctive parts.
     let predicates = parent_predicate.map_or_else(Vec::new, split_conjunction_owned);
@@ -540,7 +577,7 @@ fn push_down_join(
 
     // Are there any new join predicates that can be inferred from the filter expressions?
     let inferred_join_predicates = with_debug_timing("infer_join_predicates", || {
-        infer_join_predicates(&join, &predicates, &on_filters)
+        infer_join_predicates(&join, &predicates, &on_filters, keep_fallible)
     })?;
 
     if log_enabled!(Level::Debug) {
@@ -560,7 +597,13 @@ fn push_down_join(
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
-    push_down_all_join(predicates, inferred_join_predicates, join, on_filters)
+    push_down_all_join(
+        predicates,
+        inferred_join_predicates,
+        join,
+        on_filters,
+        keep_fallible,
+    )
 }
 
 /// Extracts any equi-join join predicates from the given filter expressions.
@@ -576,6 +619,7 @@ fn infer_join_predicates(
     join: &Join,
     predicates: &[Expr],
     on_filters: &[Expr],
+    keep_fallible: bool,
 ) -> Result<Vec<Expr>> {
     // Null-aware joins (e.g. `NOT IN` with a nullable subquery) rely on SQL
     // three-valued logic: a NULL join key on the right/subquery side makes the
@@ -606,6 +650,9 @@ fn infer_join_predicates(
     infer_join_predicates_from_predicates(
         &join_col_keys,
         predicates,
+        join.left.schema().as_ref(),
+        join.right.schema().as_ref(),
+        keep_fallible,
         &mut inferred_predicates,
     )?;
 
@@ -613,6 +660,9 @@ fn infer_join_predicates(
         &join_col_keys,
         join_type,
         on_filters,
+        join.left.schema().as_ref(),
+        join.right.schema().as_ref(),
+        keep_fallible,
         &mut inferred_predicates,
     )?;
 
@@ -672,11 +722,17 @@ impl InferredPredicates {
 fn infer_join_predicates_from_predicates(
     join_col_keys: &[(&Column, &Column)],
     predicates: &[Expr],
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
+    keep_fallible: bool,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     infer_join_predicates_impl::<true, true>(
         join_col_keys,
         predicates,
+        left_schema,
+        right_schema,
+        keep_fallible,
         inferred_predicates,
     )
 }
@@ -696,6 +752,9 @@ fn infer_join_predicates_from_on_filters(
     join_col_keys: &[(&Column, &Column)],
     join_type: JoinType,
     on_filters: &[Expr],
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
+    keep_fallible: bool,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     match join_type {
@@ -703,12 +762,18 @@ fn infer_join_predicates_from_on_filters(
         JoinType::Inner => infer_join_predicates_impl::<true, true>(
             join_col_keys,
             on_filters,
+            left_schema,
+            right_schema,
+            keep_fallible,
             inferred_predicates,
         ),
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftMark => {
             infer_join_predicates_impl::<true, false>(
                 join_col_keys,
                 on_filters,
+                left_schema,
+                right_schema,
+                keep_fallible,
                 inferred_predicates,
             )
         }
@@ -716,6 +781,9 @@ fn infer_join_predicates_from_on_filters(
             infer_join_predicates_impl::<false, true>(
                 join_col_keys,
                 on_filters,
+                left_schema,
+                right_schema,
+                keep_fallible,
                 inferred_predicates,
             )
         }
@@ -743,10 +811,19 @@ fn infer_join_predicates_impl<
 >(
     join_col_keys: &[(&Column, &Column)],
     input_predicates: &[Expr],
+    left_schema: &DFSchema,
+    right_schema: &DFSchema,
+    keep_fallible: bool,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     let mut join_cols_to_replace = HashMap::new();
     for predicate in input_predicates {
+        if keep_fallible
+            && predicate.is_fallible(left_schema)
+            && predicate.is_fallible(right_schema)
+        {
+            continue;
+        }
         join_cols_to_replace.clear();
 
         for &col in &predicate.column_refs() {
@@ -826,9 +903,9 @@ impl OptimizerRule for PushDownFilter {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let _ = config;
+        let keep_fallible = !config.options().optimizer.allow_fallible_filter_pushdown;
         if let LogicalPlan::Join(join) = plan {
-            return push_down_join(join, None);
+            return push_down_join(join, None, keep_fallible);
         }
 
         let LogicalPlan::Filter(mut filter) = plan else {
@@ -1014,7 +1091,11 @@ impl OptimizerRule for PushDownFilter {
                     let contains_struct_columns =
                         unnest_struct_columns.iter().any(|c| accum.contains(c));
 
-                    if contains_list_columns || contains_struct_columns {
+                    if contains_list_columns
+                        || contains_struct_columns
+                        || (keep_fallible
+                            && predicate.is_fallible(unnest.schema.as_ref()))
+                    {
                         unnest_predicates.push(predicate);
                     } else {
                         non_unnest_predicates.push(predicate);
@@ -1111,9 +1192,12 @@ impl OptimizerRule for PushDownFilter {
                 for expr in predicates {
                     let cols = expr.column_refs();
                     // A grand total emits a row even when the predicate empties its input.
+                    // Do not push a fallible predicate ahead of an earlier guard that stays above.
                     if !expr.is_volatile()
                         && !emits_on_empty
                         && cols.iter().all(|c| group_expr_columns.contains(c))
+                        && (keep_predicates.is_empty()
+                            || !expr.is_fallible(agg.schema.as_ref()))
                     {
                         push_predicates.push(replace_cols_by_column(expr, &replace_map)?);
                     } else {
@@ -1190,9 +1274,12 @@ impl OptimizerRule for PushDownFilter {
                 let mut push_predicates = vec![];
                 for expr in predicates {
                     // A volatile predicate has to stay above the window: pushing it
-                    // changes which rows the window function sees.
+                    // changes which rows the window function sees. A fallible predicate
+                    // also stays above if an earlier guard stayed above.
                     if !expr.is_volatile()
                         && reads_only_partition_keys(&expr, &potential_partition_keys)?
+                        && (keep_predicates.is_empty()
+                            || !expr.is_fallible(window.schema.as_ref()))
                     {
                         push_predicates.push(expr);
                     } else {
@@ -1220,7 +1307,9 @@ impl OptimizerRule for PushDownFilter {
                 // If there are any remaining predicates we can't push, add them back as a filter
                 result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
             }
-            LogicalPlan::Join(join) => push_down_join(join, Some(filter.predicate)),
+            LogicalPlan::Join(join) => {
+                push_down_join(join, Some(filter.predicate), keep_fallible)
+            }
             // Pushes deterministic left-only predicates below the ASOF join and
             // mirrors eligible equality-key predicates to the right input.
             // Example:
@@ -1241,15 +1330,26 @@ impl OptimizerRule for PushDownFilter {
                 // changing left values, so deterministic left-only predicates
                 // can run before matching. Right or mixed predicates must stay
                 // above the join because unmatched right fields are NULL-padded.
-                let (push_predicates, keep_predicates): (Vec<_>, Vec<_>) =
-                    split_conjunction_owned(filter.predicate)
-                        .into_iter()
-                        .partition(|predicate| {
-                            !predicate.is_volatile()
-                                && predicate.column_refs().iter().all(|column| {
-                                    join.left.schema().is_column_from_schema(column)
-                                })
-                        });
+                // With `keep_fallible`, a fallible predicate also stays above if an
+                // earlier guard stays above.
+                let mut push_predicates = vec![];
+                let mut keep_predicates = vec![];
+                for predicate in split_conjunction_owned(filter.predicate) {
+                    let is_left_only = predicate
+                        .column_refs()
+                        .iter()
+                        .all(|column| join.left.schema().is_column_from_schema(column));
+                    if !predicate.is_volatile()
+                        && is_left_only
+                        && (!keep_fallible
+                            || keep_predicates.is_empty()
+                            || !predicate.is_fallible(join.schema.as_ref()))
+                    {
+                        push_predicates.push(predicate);
+                    } else {
+                        keep_predicates.push(predicate);
+                    }
+                }
 
                 // Every matching pair has equal key values, so a deterministic
                 // predicate that refers only to left keys also holds for the
@@ -1264,6 +1364,10 @@ impl OptimizerRule for PushDownFilter {
                     .collect::<HashMap<_, _>>();
                 let mut right_predicates = Vec::new();
                 for predicate in &push_predicates {
+                    if keep_fallible && predicate.is_fallible(join.left.schema().as_ref())
+                    {
+                        continue;
+                    }
                     let columns = predicate.column_refs();
                     if !columns.is_empty()
                         && columns
@@ -1422,25 +1526,21 @@ fn expr_node_count(expr: &Expr) -> usize {
     count
 }
 
-/// Partitions `predicates` into those that can be inlined without exceeding
-/// [`MAX_PROJECTION_INLINING_BLOAT`] and those that stay above the projection
-/// (appended to `keep_predicates`).
+/// Sets `keep[i]` for each `predicates[i]` that must stay above the projection,
+/// because inlining it would exceed [`MAX_PROJECTION_INLINING_BLOAT`]. Entries
+/// that are already set stay set.
 ///
 /// For each projected column `c` with AST size `s_c`, referencing `c` `k` times
 /// introduces `(k - 1) * (s_c - 1)` extra AST nodes beyond a single evaluation:
 /// plain columns and literals (`s_c == 1`) and single references (`k == 1`)
-/// contribute zero bloat. If `c` is already referenced by `keep_predicates`,
+/// contribute zero bloat. If `c` is already referenced by a kept predicate,
 /// the projection must evaluate `c` once above, so inlining `c` `k` times below
 /// introduces `k * (s_c - 1)` extra AST nodes.
-fn partition_bloated_predicates(
-    predicates: Vec<Expr>,
+fn keep_bloated_predicates(
+    predicates: &[Expr],
     pushable_map: &HashMap<Column, &Expr>,
-    keep_predicates: &mut Vec<Expr>,
-) -> Vec<Expr> {
-    if predicates.is_empty() {
-        return predicates;
-    }
-
+    keep: &mut [bool],
+) {
     let mut expr_sizes: HashMap<&Column, usize> = HashMap::new();
     let mut size_of = |col: &Column| -> usize {
         if let Some(&size) = expr_sizes.get(col) {
@@ -1455,7 +1555,11 @@ fn partition_bloated_predicates(
     };
 
     let mut kept_cols: HashSet<&Column> = HashSet::new();
-    for expr in keep_predicates.iter() {
+    for (expr, _) in predicates
+        .iter()
+        .zip(keep.iter())
+        .filter(|(_, keep)| **keep)
+    {
         expr.apply(|e| {
             if let Expr::Column(c) = e
                 && let Some((key, _)) = pushable_map.get_key_value(c)
@@ -1488,11 +1592,14 @@ fn partition_bloated_predicates(
 
     // Pass 1: count references per conjunct and reject any single conjunct
     // whose inlining bloat exceeds the limit.
-    let mut remaining: Vec<(Expr, HashMap<&Column, usize>)> =
+    let mut remaining: Vec<(usize, HashMap<&Column, usize>)> =
         Vec::with_capacity(predicates.len());
     let mut total_ref_counts: HashMap<&Column, usize> = HashMap::new();
 
-    for expr in predicates {
+    for (i, expr) in predicates.iter().enumerate() {
+        if keep[i] {
+            continue;
+        }
         let mut ref_counts: HashMap<&Column, usize> = HashMap::new();
         expr.apply(|e| {
             if let Expr::Column(c) = e
@@ -1508,12 +1615,12 @@ fn partition_bloated_predicates(
 
         if conjunct_bloat > MAX_PROJECTION_INLINING_BLOAT {
             kept_cols.extend(ref_counts.keys().copied());
-            keep_predicates.push(expr);
+            keep[i] = true;
         } else {
             for (&col, &cnt) in &ref_counts {
                 *total_ref_counts.entry(col).or_insert(0) += cnt;
             }
-            remaining.push((expr, ref_counts));
+            remaining.push((i, ref_counts));
         }
     }
 
@@ -1523,7 +1630,7 @@ fn partition_bloated_predicates(
     let mut total_bloat = sum_bloat(&total_ref_counts, &kept_cols, &mut size_of);
 
     if total_bloat <= MAX_PROJECTION_INLINING_BLOAT {
-        return remaining.into_iter().map(|(expr, _)| expr).collect();
+        return;
     }
 
     // Greedily reject the highest-bloat columns until the remaining bloat is
@@ -1546,16 +1653,11 @@ fn partition_bloated_predicates(
         total_bloat = total_bloat.saturating_sub(bloat);
     }
 
-    let mut push_predicates = Vec::with_capacity(remaining.len());
-    for (expr, ref_counts) in remaining {
+    for (i, ref_counts) in remaining {
         if ref_counts.keys().any(|col| bloated_cols.contains(col)) {
-            keep_predicates.push(expr);
-        } else {
-            push_predicates.push(expr);
+            keep[i] = true;
         }
     }
-
-    push_predicates
 }
 
 /// Attempts to push `predicate` into a `FilterExec` below `projection
@@ -1635,21 +1737,28 @@ fn rewrite_projection(
                 || value.placement() == ExpressionPlacement::MoveTowardsLeafNodes
         });
 
-    let mut candidate_predicates = Vec::with_capacity(predicates.len());
+    let mut keep: Vec<bool> = predicates
+        .iter()
+        .map(|expr| contains_column(expr, &non_pushable_map))
+        .collect();
+    keep_bloated_predicates(&predicates, &pushable_map, &mut keep);
+
+    // Once a predicate stays above the projection, each later predicate that is
+    // fallible must also stay, because the kept predicate can be its guard.
+    // `reorder_predicates` can already have moved an infallible predicate ahead
+    // of a fallible one, so "later" is not always the order in the query.
+    let mut push_predicates = vec![];
     let mut keep_predicates = vec![];
-    for expr in predicates {
-        if contains_column(&expr, &non_pushable_map) {
+    for (expr, keep) in predicates.into_iter().zip(keep) {
+        if keep
+            || (!keep_predicates.is_empty()
+                && expr.is_fallible(projection.schema.as_ref()))
+        {
             keep_predicates.push(expr);
         } else {
-            candidate_predicates.push(expr);
+            push_predicates.push(expr);
         }
     }
-
-    let push_predicates = partition_bloated_predicates(
-        candidate_predicates,
-        &pushable_map,
-        &mut keep_predicates,
-    );
 
     let projection = if let Some(expr) = conjunction(push_predicates) {
         // re-write all filters based on this projection
