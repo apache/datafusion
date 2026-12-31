@@ -1509,6 +1509,21 @@ SELECT k, (WITH c AS MATERIALIZED (SELECT k AS x, v AS y FROM t)
 3 NULL
 4 NULL
 
+# `count` is 0, not NULL, for outer rows without a match.
+query II rowsort
+SELECT k, (WITH c AS MATERIALIZED (SELECT k AS x FROM t UNION ALL VALUES (3))
+           SELECT count(*) FROM c WHERE c.x = t.k + 2) FROM t
+----
+1 2
+2 1
+3 0
+4 0
+
+# An aggregate in the CTE body does not limit the continuation to one row.
+query error Correlated scalar subquery must be aggregated to return at most one row
+SELECT k, (WITH c AS MATERIALIZED (SELECT max(v) AS y FROM t)
+           SELECT y FROM c CROSS JOIN t AS u WHERE u.k > t.k) FROM t
+
 statement ok
 DROP TABLE wide;
 
