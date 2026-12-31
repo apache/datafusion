@@ -7,7 +7,7 @@
 //! of a projection on table `t1` where the expressions `a`, `b`, and `a+b` are the
 //! projection expressions. `SELECT` without `FROM` will only evaluate expressions.
 
-use super::expressions::{CastExpr, Column};
+use super::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use super::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, RecordBatchStream,
@@ -39,9 +39,9 @@ use datafusion_common::tree_node::{
 use datafusion_common::{JoinSide, Result, internal_err, plan_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::ExpressionPlacement;
-use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::projection::Projector;
+use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion_physical_expr_common::physical_expr::{
     PhysicalExprRef, fmt_sql, is_volatile,
 };
@@ -293,6 +293,36 @@ impl ProjectionExec {
     fn overrides_metadata(&self) -> bool {
         self.overrides_metadata
     }
+
+    fn can_reuse_after_pruning(&self, input: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+        if !matches!(
+            input.output_partitioning(),
+            Partitioning::RoundRobinBatch(_)
+        ) || input.output_partitioning() != self.input.output_partitioning()
+            || input.pipeline_behavior() != self.input.pipeline_behavior()
+            || input.boundedness() != self.input.boundedness()
+            || !input
+                .equivalence_properties()
+                .is_pruned_prefix_of(self.input.equivalence_properties())
+        {
+            return Ok(false);
+        }
+
+        // Custom expressions can derive field metadata from the whole schema.
+        let width = input.schema().fields().len();
+        for expr in self.expr() {
+            if expr.expr.exists(|node| {
+                Ok(if let Some(column) = node.downcast_ref::<Column>() {
+                    column.index() >= width
+                } else {
+                    !node.is::<BinaryExpr>() && !node.is::<Literal>()
+                })
+            })? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl DisplayAs for ProjectionExec {
@@ -386,42 +416,32 @@ impl ExecutionPlan for ProjectionExec {
         options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         validate_child_count!(self, children);
-        match options.children_properties {
-            ChildrenPropertiesMode::Keep => Ok(Arc::new(Self {
-                input: children.swap_remove(0),
+        let input = children.swap_remove(0);
+        if options.children_properties == ChildrenPropertiesMode::Keep
+            || self.can_reuse_after_pruning(&input)?
+        {
+            return Ok(Arc::new(Self {
+                input,
                 metrics: ExecutionPlanMetricsSet::new(),
                 ..Self::clone(&*self)
-            })),
-            ChildrenPropertiesMode::Recompute => {
-                // `Keep` above requires the child's properties to be unchanged
-                // outright. A rule that introduces a sort below this projection
-                // does not qualify, yet the child's *equivalence group* is still
-                // identical: sorting changes which orderings hold, not which
-                // expressions are equal to one another. Projecting that group
-                // again would reproduce the group already cached here, so reuse
-                // it and derive only the orderings.
-                // Hand over what this projection was built from and what that
-                // produced; `project_reusing` decides whether the group can be
-                // carried over and falls back to a full projection otherwise.
-                let reuse_from = Some((
-                    self.input.equivalence_properties(),
-                    self.cache.equivalence_properties(),
-                ));
-                let input = children.swap_remove(0);
-                let projector = self.projector.clone();
-                let overrides_metadata = ProjectionExec::compute_overrides_metadata(
-                    &projector,
-                    input.schema().as_ref(),
-                )?;
-                ProjectionExec::try_from_projector_with_eq_group(
-                    projector,
-                    input,
-                    reuse_from,
-                    overrides_metadata,
-                )
-                .map(|p| Arc::new(p) as _)
-            }
+            }));
         }
+
+        // A new sort can change orderings while leaving the equivalence group intact.
+        let reuse_from = Some((
+            self.input.equivalence_properties(),
+            self.cache.equivalence_properties(),
+        ));
+        let projector = self.projector.clone();
+        let overrides_metadata =
+            Self::compute_overrides_metadata(&projector, &input.schema())?;
+        Self::try_from_projector_with_eq_group(
+            projector,
+            input,
+            reuse_from,
+            overrides_metadata,
+        )
+        .map(|p| Arc::new(p) as _)
     }
 
     fn with_new_children(
@@ -1711,36 +1731,50 @@ mod tests {
 
     #[test]
     fn test_replace_children_recomputes_metadata_override() -> Result<()> {
-        let field_metadata =
-            HashMap::from([("event_field".to_string(), "true".to_string())]);
-        let projection = identity_projection_with_metadata(
-            test::scan_partitioned(1),
-            field_metadata.clone(),
-            HashMap::new(),
-        )?;
-        assert!(
-            projection
-                .downcast_ref::<ProjectionExec>()
-                .expect("test plan should be a ProjectionExec")
-                .overrides_metadata()
-        );
+        use crate::repartition::RepartitionExec;
 
-        let replacement_schema = Arc::new(Schema::new(vec![
-            Field::new("i", DataType::Int32, true).with_metadata(field_metadata),
-        ]));
-        let replacement: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(replacement_schema));
-        let replaced = projection.replace_children(
-            vec![replacement],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )?;
-
-        assert!(
-            !replaced
-                .downcast_ref::<ProjectionExec>()
-                .expect("replaced plan should be a ProjectionExec")
-                .overrides_metadata()
-        );
+        let child = |schema: Schema| -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(RepartitionExec::try_new(
+                Arc::new(EmptyExec::new(Arc::new(schema))),
+                Partitioning::RoundRobinBatch(4),
+            )?))
+        };
+        let field = Field::new("i", DataType::Int32, true);
+        let input = child(Schema::new(vec![
+            field.clone(),
+            Field::new("unused", DataType::Int32, true),
+        ]))?;
+        let metadata = HashMap::from([("event_field".to_string(), "true".to_string())]);
+        for (field_metadata, schema_metadata) in [
+            (metadata.clone(), HashMap::new()),
+            (HashMap::new(), metadata),
+        ] {
+            let projection = identity_projection_with_metadata(
+                Arc::clone(&input),
+                field_metadata.clone(),
+                schema_metadata.clone(),
+            )?;
+            assert!(
+                projection
+                    .downcast_ref::<ProjectionExec>()
+                    .unwrap()
+                    .overrides_metadata()
+            );
+            let replacement = child(Schema::new_with_metadata(
+                vec![field.clone().with_metadata(field_metadata)],
+                schema_metadata,
+            ))?;
+            let replaced = projection.replace_children(
+                vec![replacement],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            assert!(
+                !replaced
+                    .downcast_ref::<ProjectionExec>()
+                    .unwrap()
+                    .overrides_metadata()
+            );
+        }
         Ok(())
     }
 
@@ -2983,6 +3017,48 @@ mod tests {
         let expected = ProjectionExec::try_new(exprs, other)?;
         assert_same_properties(replaced.as_ref(), &expected);
 
+        Ok(())
+    }
+
+    #[test]
+    fn replace_children_after_pruning_checks_retained_bounds() -> Result<()> {
+        use crate::repartition::RepartitionExec;
+        use crate::test::exec::BarrierExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let child =
+            |schema: SchemaRef, max: i64, partitions| -> Result<Arc<dyn ExecutionPlan>> {
+                let stats = ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(0_i64.into()))
+                    .with_max_value(Precision::Exact(max.into()));
+                let props = EquivalenceProperties::new(Arc::clone(&schema))
+                    .with_column_statistics(&[stats]);
+                let source = BarrierExec::new(vec![vec![]], schema)
+                    .with_equivalence_properties(props);
+                Ok(Arc::new(RepartitionExec::try_new(
+                    Arc::new(source),
+                    Partitioning::RoundRobinBatch(partitions),
+                )?))
+            };
+        let projection = Arc::new(ProjectionExec::try_new(
+            [ProjectionExpr::new(col("a", &schema)?, "x")],
+            child(Arc::clone(&schema), 7, 4)?,
+        )?);
+        for (max, partitions) in [(7, 4), (i64::MAX, 4), (7, 2)] {
+            let replaced = Arc::clone(&projection).replace_children(
+                vec![child(Arc::new(schema.project(&[0])?), max, partitions)?],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            assert_eq!(replaced.output_partitioning().partition_count(), partitions);
+            let range = replaced
+                .equivalence_properties()
+                .get_expr_properties(col("x", &replaced.schema())?)
+                .range;
+            assert_eq!(range.upper(), &ScalarValue::from(max));
+        }
         Ok(())
     }
 

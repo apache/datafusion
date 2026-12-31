@@ -28,6 +28,7 @@ use crate::equivalence::{
     OrderingEquivalenceClass, ProjectionMapping,
 };
 use crate::expressions::{Column, Literal, with_new_schema};
+use crate::projection::ProjectionExprs;
 use crate::{
     ConstExpr, LexOrdering, LexRequirement, PhysicalExpr, PhysicalSortExpr,
     PhysicalSortRequirement,
@@ -1697,14 +1698,82 @@ impl EquivalenceProperties {
         self.project_with_eq_group_unchecked(mapping, output_schema, eq_group)
     }
 
+    fn only_ranges(&self) -> bool {
+        self.eq_group.is_empty()
+            && self.oeq_class.is_empty()
+            && self.geq_class.is_empty()
+            && self.constraints.is_empty()
+            && self.functional_dependencies.is_empty()
+    }
+
+    /// Whether pruning trailing fields preserved all facts about the retained
+    /// fields. Only unordered inputs with at most column ranges qualify.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_pruned_prefix_of(&self, previous: &Self) -> bool {
+        let width = self.schema.fields().len();
+        width < previous.schema.fields().len()
+            && self.only_ranges()
+            && previous.only_ranges()
+            && self.schema.metadata() == previous.schema.metadata()
+            && previous.schema.fields().starts_with(self.schema.fields())
+            && match (&self.column_ranges, &previous.column_ranges) {
+                (Some(new), Some(old)) => (0..width).all(|i| new.get(&i) == old.get(&i)),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Project existing column ranges without building a mapping when a file
+    /// scan selects distinct columns in schema order and has no other facts.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_project_column_ranges(
+        &self,
+        projection: &ProjectionExprs,
+    ) -> Option<Self> {
+        if !self.only_ranges() {
+            return None;
+        }
+        let mut previous = None;
+        let mut ranges = ColumnRanges::default();
+        for (target, expr) in projection.iter().enumerate() {
+            let column = expr.expr.downcast_ref::<Column>()?;
+            let index = column.index();
+            // Repeated columns introduce an equivalence class in the output.
+            if previous.is_some_and(|i| i >= index)
+                || self.schema.fields().get(index)?.name() != column.name()
+            {
+                return None;
+            }
+            previous = Some(index);
+            if let Some(range) = self.column_ranges.as_ref().and_then(|r| r.get(&index)) {
+                ranges.insert(target, range.clone());
+            }
+        }
+        let mut result =
+            Self::new(Arc::new(projection.project_schema(&self.schema).ok()?));
+        result.column_ranges = (!ranges.is_empty()).then(|| Arc::new(ranges));
+        Some(result)
+    }
+
     /// Projects `self`, reusing `cached`'s already-projected equivalence group
     /// when `self`'s group is unchanged from `previous`'s.
     ///
     /// [`EquivalenceGroup::project`] is a pure function of the group and the
     /// mapping, so when the group is unchanged the previous result can be handed
-    /// back rather than recomputed. When pruning only trailing columns from an
-    /// otherwise unordered input, the projected ranges can also be reused if
-    /// all retained bounds agree and there are no other input facts to project.
+    /// back rather than recomputed. Orderings are still derived here: they are
+    /// precisely what changes when a sort is introduced below this node.
     ///
     /// Falls back to a full projection when the groups differ, so there is no
     /// precondition to violate. The caller does still have to pass a `cached`
@@ -1718,27 +1787,6 @@ impl EquivalenceProperties {
         previous: &EquivalenceProperties,
         cached: &EquivalenceProperties,
     ) -> Self {
-        let width = self.schema.fields().len();
-        let only_ranges = |p: &Self| {
-            p.eq_group.is_empty()
-                && p.oeq_class.is_empty()
-                && p.geq_class.is_empty()
-                && p.constraints.is_empty()
-                && p.functional_dependencies.is_empty()
-        };
-        if width < previous.schema.fields().len()
-            && Arc::ptr_eq(&output_schema, &cached.schema)
-            && only_ranges(self)
-            && only_ranges(previous)
-            && previous.schema.fields().starts_with(self.schema.fields())
-            && match (&self.column_ranges, &previous.column_ranges) {
-                (Some(new), Some(old)) => (0..width).all(|i| new.get(&i) == old.get(&i)),
-                (None, None) => true,
-                _ => false,
-            }
-        {
-            return cached.clone();
-        }
         let eq_group = if self.eq_group.has_same_classes(&previous.eq_group) {
             #[cfg(test)]
             eq_group_reuse_probe::record_hit();
@@ -2451,33 +2499,6 @@ mod tests {
         assert_eq!(baseline.constraints(), reused.constraints(), "constraints");
         assert_eq!(baseline.schema(), reused.schema(), "schema");
 
-        Ok(())
-    }
-
-    #[test]
-    fn project_reusing_after_pruning_checks_retained_bounds() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int64, false),
-            Field::new("b", DataType::Int64, false),
-        ]));
-        let output = Arc::new(schema.project(&[0])?);
-        let mapping = ProjectionMapping::from_indices(&[0], &schema)?;
-        let stats = |max: i64| {
-            ColumnStatistics::new_unknown()
-                .with_min_value(Precision::Exact(0_i64.into()))
-                .with_max_value(Precision::Exact(max.into()))
-        };
-        let previous = EquivalenceProperties::new(schema)
-            .with_column_statistics(&[stats(7), stats(19)]);
-        let cached = previous.project(&mapping, Arc::clone(&output));
-        for max in [7, i64::MAX] {
-            let input = EquivalenceProperties::new(Arc::clone(&output))
-                .with_column_statistics(&[stats(max)]);
-            let projected =
-                input.project_reusing(&mapping, Arc::clone(&output), &previous, &cached);
-            let range = projected.get_expr_properties(col("a", &output)?).range;
-            assert_eq!(range.upper(), &ScalarValue::from(max));
-        }
         Ok(())
     }
 
