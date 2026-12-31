@@ -906,6 +906,44 @@ select unnest(u.column5), j.* from unnest_table u join join_table j on u.column3
 3 4 2 3 4
 NULL NULL 4 5 6
 
+# Expanding the struct shifts both column3 fields. They sort in opposite orders.
+query IIII
+SELECT unnest(u.column5), u.column3, j.column3
+FROM unnest_table u JOIN (VALUES (1, 20), (2, 10)) j(k, column3) ON u.column3 = j.k
+ORDER BY u.column3;
+----
+1 2 1 20
+3 4 2 10
+
+# column3@2 is j.column3 below UnnestExec but u.column3 above it.
+query TT
+EXPLAIN SELECT unnest(u.column5), u.column3, j.column3
+FROM unnest_table u JOIN (VALUES (1, 20), (2, 10)) j(k, column3) ON u.column3 = j.k
+ORDER BY u.column3;
+----
+logical_plan
+01)Sort: u.column3 ASC NULLS LAST
+02)--Projection: __unnest_placeholder(u.column5).c0 AS u.column5.c0, __unnest_placeholder(u.column5).c1 AS u.column5.c1, u.column3, j.column3
+03)----Unnest: lists[] structs[__unnest_placeholder(u.column5)]
+04)------Projection: u.column5 AS __unnest_placeholder(u.column5), u.column3, j.column3
+05)--------Inner Join: u.column3 = j.k
+06)----------SubqueryAlias: u
+07)------------TableScan: unnest_table projection=[column3, column5]
+08)----------SubqueryAlias: j
+09)------------Projection: column1 AS k, column2 AS column3
+10)--------------Values: (Int64(1), Int64(20)), (Int64(2), Int64(10))
+physical_plan
+01)SortPreservingMergeExec: [column3@2 ASC NULLS LAST]
+02)--ProjectionExec: expr=[__unnest_placeholder(u.column5).c0@0 as u.column5.c0, __unnest_placeholder(u.column5).c1@1 as u.column5.c1, column3@2 as column3, column3@3 as column3]
+03)----SortExec: expr=[column3@2 ASC NULLS LAST], preserve_partitioning=[true]
+04)------UnnestExec
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------ProjectionExec: expr=[column5@0 as __unnest_placeholder(u.column5), column3@1 as column3, column3@2 as column3]
+07)------------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, column3@0)], projection=[column5@3, column3@2, column3@1]
+08)--------------ProjectionExec: expr=[column1@0 as k, column2@1 as column3]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+10)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
 query II?I?
 select unnest(column5), * except (column5, column1) from unnest_table;
 ----
