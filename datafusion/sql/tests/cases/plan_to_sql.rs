@@ -5000,11 +5000,16 @@ fn test_nested_derived_tables_do_not_overflow_stack() {
         .sql_statement_to_plan(statement)
         .unwrap();
 
-    // The size of a worker thread's stack. An overflow aborts the process.
-    std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || plan_to_sql(&plan).unwrap())
-        .unwrap()
-        .join()
-        .unwrap();
+    // Whether a missing checkpoint overflows depends on how much stack is left
+    // when it is reached, so try several sizes. An overflow aborts the process.
+    for kib in (1024..=2048).step_by(64) {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(kib * 1024)
+                .spawn_scoped(scope, || plan_to_sql(&plan).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+    }
 }

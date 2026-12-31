@@ -252,7 +252,9 @@ impl Unparser<'_> {
 
         let body = self.select_to_sql_expr(plan, &mut query_builder)?;
 
-        let query = query_builder.unwrap().body(Box::new(body)).build()?;
+        let mut query_builder = query_builder.unwrap();
+        query_builder.body(Box::new(body));
+        let query = query_builder.into_built()?;
 
         Ok(ast::Statement::Query(Box::new(query)))
     }
@@ -289,7 +291,7 @@ impl Unparser<'_> {
         twj.relation(relation_builder);
         select_builder.push_from(twj);
 
-        Ok(SetExpr::Select(Box::new(select_builder.build()?)))
+        Ok(SetExpr::Select(Box::new(select_builder.into_built()?)))
     }
 
     /// Reconstructs a SELECT SQL statement from a logical plan by
@@ -1602,7 +1604,7 @@ impl Unparser<'_> {
                             ast::Expr::value(ast::Value::Number("1".to_string(), false)),
                         )]);
                         query_builder.body(Box::new(SetExpr::Select(Box::new(
-                            exists_select.build()?,
+                            exists_select.into_built()?,
                         ))));
 
                         let negated = match join.join_type {
@@ -1614,7 +1616,7 @@ impl Unparser<'_> {
                             _ => unreachable!(),
                         };
                         let exists_expr = ast::Expr::Exists {
-                            subquery: Box::new(query_builder.build()?),
+                            subquery: Box::new(query_builder.into_built()?),
                             negated,
                         };
 
@@ -1645,7 +1647,7 @@ impl Unparser<'_> {
                     | JoinType::Left
                     | JoinType::Right
                     | JoinType::Full => {
-                        let Ok(Some(relation)) = right_relation.build() else {
+                        let Ok(Some(relation)) = right_relation.into_built() else {
                             return internal_err!("Failed to build right relation");
                         };
                         let ast_join = ast::Join {
@@ -2058,7 +2060,7 @@ impl Unparser<'_> {
             )?;
             Some(select.pop_projections())
         };
-        let Ok(Some(relation)) = right_relation.build() else {
+        let Ok(Some(relation)) = right_relation.into_built() else {
             return internal_err!("Failed to build ASOF right relation");
         };
         let constraint =
@@ -2528,7 +2530,7 @@ impl Unparser<'_> {
             return internal_err!("Failed to build nested join input relation");
         };
         nested_from.relation(nested_relation);
-        let Some(table_with_joins) = nested_from.build()? else {
+        let Some(table_with_joins) = nested_from.into_built()? else {
             return internal_err!("Failed to build nested join input relation");
         };
 
