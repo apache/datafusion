@@ -210,10 +210,10 @@ fn format_sort_exprs(exprs: &[PhysicalSortExpr]) -> String {
 ///
 /// A `Vec<Dependencies>` containing the dependencies for the given source
 /// expression. These dependencies are expressions that are referred to by
-/// the source expression based on the provided dependency map. Only the
-/// source's outermost matching keys contribute: a matched key that is a
-/// sub-expression of another matched key is dropped, as its ordering is
-/// already implied by the outer key.
+/// the source expression based on the provided dependency map. Only the keys
+/// the source reads outside every other matched key contribute; a key read
+/// only inside another matched key is dropped, since that occurrence is
+/// resolved through the outer key.
 pub fn referred_dependencies(
     dependency_map: &DependencyMap,
     source: &Arc<dyn PhysicalExpr>,
@@ -231,18 +231,30 @@ pub fn referred_dependencies(
             .insert(sort_expr.clone());
     }
 
-    // A source such as `CAST(c)` refers to both `c` and `CAST(c)`; its ordering
-    // is resolved through the outermost key `CAST(c)` only, so keeping the inner
-    // `c` just adds a redundant factor to the Cartesian product below (it
-    // re-mentions `c` once `c` is already constant), inflating the generated
-    // orderings without producing any the outermost key does not already give.
-    // Keep only keys that are not a sub-expression of another collected key.
-    let keys: Vec<Arc<dyn PhysicalExpr>> = expr_to_sort_exprs.keys().cloned().collect();
-    expr_to_sort_exprs.retain(|k, _| {
-        !keys
-            .iter()
-            .any(|other| !other.eq(k) && expr_refers(other, k))
-    });
+    // A source like `CAST(c)` matches both keys `c` and `CAST(c)`, but its
+    // ordering comes from the outermost match; a key read only inside another
+    // matched key multiplies the Cartesian product below without adding an
+    // ordering. Keep a key only where the source reads it outside every other
+    // match -- the rule `get_expr_properties` uses -- by descending `source`
+    // and stopping at each match.
+    if expr_to_sort_exprs.len() > 1 {
+        fn collect_outermost(
+            expr: &Arc<dyn PhysicalExpr>,
+            keys: &IndexMap<Arc<dyn PhysicalExpr>, Dependencies>,
+            kept: &mut IndexSet<Arc<dyn PhysicalExpr>>,
+        ) {
+            if keys.contains_key(expr) {
+                kept.insert(Arc::clone(expr));
+            } else {
+                for child in expr.children() {
+                    collect_outermost(child, keys, kept);
+                }
+            }
+        }
+        let mut kept = IndexSet::new();
+        collect_outermost(source, &expr_to_sort_exprs, &mut kept);
+        expr_to_sort_exprs.retain(|k, _| kept.contains(k));
+    }
 
     // Generate all valid dependencies for the source. For example, if the source
     // is `a + b` and the map is `[a -> (a ASC, a DESC), b -> (b ASC)]`, we get

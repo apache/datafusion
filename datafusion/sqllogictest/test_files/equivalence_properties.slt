@@ -840,6 +840,42 @@ physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/
 statement ok
 DROP TABLE leads_and_preceded;
 
+###
+### A projected expression that reads a key both inside a larger declared-key
+### expression and again on its own keeps its ordering (#28705)
+###
+
+# Declared orderings (f) and (signum(f)). `signum(f) > 0 OR f > 0.5` reads `f`
+# inside the declared key `signum(f)` and again on its own in `f > 0.5`. Each
+# part is non-decreasing in f, so the result is ordered by f and ORDER BY it
+# needs no Sort. Collecting only the outermost matching key would drop the
+# standalone `f` and force a Sort.
+statement ok
+COPY (SELECT * FROM (VALUES (-1.5), (-1.0), (-0.5), (0.25), (1.0), (1.5)) AS v(f) ORDER BY f)
+TO 'test_files/scratch/equivalence_properties/shared_inner_key.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE tf (f DOUBLE)
+STORED AS CSV
+WITH ORDER (f ASC NULLS FIRST)
+WITH ORDER (signum(f) ASC NULLS FIRST)
+LOCATION 'test_files/scratch/equivalence_properties/shared_inner_key.csv'
+OPTIONS ('format.has_header' 'false');
+
+# Single partition so a projection does not force a round-robin repartition
+# (which would discard the ordering and need a Sort regardless).
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query TT
+EXPLAIN SELECT signum(f) > 0.0 OR f > 0.5 AS p FROM tf ORDER BY p ASC NULLS FIRST;
+----
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shared_inner_key.csv]]}, projection=[signum(f@0) > 0 OR f@0 > 0.5 as p], file_type=csv, has_header=false
+
+statement ok
+DROP TABLE tf;
+
 statement ok
 set datafusion.execution.target_partitions = 4;
 
