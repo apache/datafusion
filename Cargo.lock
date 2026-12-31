@@ -2311,6 +2311,7 @@ dependencies = [
  "futures",
  "libloading",
  "log",
+ "pin-project-lite",
  "prost",
  "stabby",
  "tokio",
