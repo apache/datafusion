@@ -3070,3 +3070,53 @@ fn test_sort_pushdown_ungrouped_min() {
     "
     );
 }
+
+// Ungrouped MAX(a) over a fetched/limited input must not push a sort hint
+// down: reordering the scan would change which rows the fetch keeps.
+// SQL equivalent: SELECT MAX(a) FROM (SELECT a FROM t LIMIT 3).
+#[test]
+fn test_sort_pushdown_ungrouped_max_blocked_by_fetch() {
+    use datafusion_functions_aggregate::min_max::max_udaf;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_plan::aggregates::{
+        AggregateExec, AggregateMode, PhysicalGroupBy,
+    };
+
+    let schema = schema();
+    let source = TestScan::new(schema.clone(), vec![])
+        .with_supports_fetch(true)
+        .with_fetch(Some(3))
+        .unwrap();
+    let col_a = expressions::col("a", &schema).unwrap();
+    let max_expr = AggregateExprBuilder::new(max_udaf(), vec![col_a])
+        .schema(Arc::clone(&schema))
+        .alias("max_a")
+        .build()
+        .unwrap();
+
+    let plan = Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::default(),
+            vec![Arc::new(max_expr)],
+            vec![None],
+            source,
+            schema,
+        )
+        .unwrap(),
+    );
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - AggregateExec: mode=Partial, gby=[], aggr=[max_a]
+        -   TestScan: fetch=3
+      output:
+        Ok:
+          - AggregateExec: mode=Partial, gby=[], aggr=[max_a]
+          -   TestScan: fetch=3
+    "
+    );
+}
