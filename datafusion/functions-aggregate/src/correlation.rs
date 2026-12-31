@@ -284,6 +284,12 @@ impl Accumulator for CorrelationAccumulator {
         Ok(())
     }
 
+    fn needs_recompute(&self) -> bool {
+        self.covar.needs_recompute()
+            || self.stddev1.needs_recompute()
+            || self.stddev2.needs_recompute()
+    }
+
     fn supports_retract_batch(&self) -> bool {
         true
     }

@@ -8232,3 +8232,91 @@ SELECT count(DISTINCT b) FROM (
 # restore that value rather than resetting.
 statement ok
 set datafusion.execution.target_partitions = 4;
+
+# Regression for #28099. Only the first five rows differ between the
+# two histories. Check both when they leave and after another full frame.
+query IRR
+WITH s AS (
+  SELECT value AS t, CAST(CASE WHEN value % 5 < 3 THEN 5 ELSE -1 END AS DOUBLE) AS x
+  FROM range(15)
+), w AS (
+  SELECT t,
+    var_pop(x + CASE WHEN t < 5 THEN 0 ELSE 4294967296 END) OVER fw AS shifted,
+    var_pop(x + 4294967296) OVER fw AS steady
+  FROM s WINDOW fw AS (ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)
+)
+SELECT t, round(shifted, 5), round(steady, 5) FROM w WHERE t IN (9, 14) ORDER BY t;
+----
+9 8.64 8.64
+14 8.64 8.64
+
+# Rebuilding must still apply FILTER and ignore nulls. After the outlier
+# leaves, the two contributing values are 1 and 5.
+query RR
+WITH s(t, x) AS (VALUES (0, 4294967296), (1, 1), (2, NULL), (3, 99), (4, 5))
+SELECT var_samp(x) FILTER (WHERE t <> 3) OVER fw,
+       stddev_pop(x) FILTER (WHERE t <> 3) OVER fw
+FROM s WINDOW fw AS (ORDER BY t ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)
+ORDER BY t DESC LIMIT 1;
+----
+8 2
+
+# Each selected frame holds the same five consecutive values near 2^34.
+# Small errors in the running mean must not accumulate over repeated slides.
+query IR
+WITH s AS (
+  SELECT value AS t, CAST(17179869184 + value % 7 AS DOUBLE) AS x FROM range(705)
+), w AS (
+  SELECT t, var_pop(x) OVER (ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS v
+  FROM s
+)
+SELECT t, round(v, 5) FROM w WHERE t IN (4, 74, 704) ORDER BY t;
+----
+4 2
+74 2
+704 2
+
+# Outliers can leave in stages. No individual removal loses half the
+# significand, but their cumulative effect corrupts the variance of 0..4.
+query R
+WITH s(t,x) AS (VALUES
+  (0,4294967296), (1,4194304), (2,4096), (3,0), (4,1), (5,2), (6,3), (7,4)
+)
+SELECT round(var_pop(x) OVER (ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW), 8)
+FROM s ORDER BY t DESC LIMIT 1;
+----
+2
+
+# Covariance can be negative. The two peaks in each five-row frame
+# fall on different rows, so E[xy] - E[x]E[y] = 0 - (4/5)^2.
+query IRRRR
+WITH s AS (
+  SELECT value AS t, CASE WHEN value < 5 THEN 0 ELSE 4294967296 END AS offset_value
+  FROM range(15)
+), pairs AS (
+  SELECT t, offset_value + CASE WHEN t % 5 = 4 THEN 4 ELSE 0 END AS x,
+            offset_value + CASE WHEN t % 5 = 0 THEN 4 ELSE 0 END AS y FROM s
+), w AS (
+  SELECT t, covar_pop(x,y) OVER fw AS p, covar_pop(y,x) OVER fw AS reversed,
+         covar_samp(x,y) OVER fw AS s, corr(x,y) OVER fw AS r
+  FROM pairs WINDOW fw AS (ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)
+)
+SELECT t, round(p, 5), round(reversed, 5), round(s, 5), round(r, 5)
+FROM w WHERE t IN (9, 14) ORDER BY t;
+----
+9 -0.64 -0.64 -0.8 -0.25
+14 -0.64 -0.64 -0.8 -0.25
+
+# Only x loses an outlier. Rebuilding must preserve the filter and exclude
+# pairs where either input is null, leaving (1, 5) and (5, 1).
+query RRR
+WITH s(t,x,y) AS (VALUES
+  (0,4294967296,2), (1,1,5), (2,NULL,8), (3,8,NULL), (4,99,99), (5,5,1)
+)
+SELECT covar_pop(x,y) FILTER (WHERE t <> 4) OVER fw,
+       covar_samp(y,x) FILTER (WHERE t <> 4) OVER fw,
+       corr(x,y) FILTER (WHERE t <> 4) OVER fw
+FROM s WINDOW fw AS (ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)
+ORDER BY t DESC LIMIT 1;
+----
+-4 -8 -1

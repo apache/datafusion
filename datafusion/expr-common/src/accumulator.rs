@@ -412,6 +412,12 @@ pub trait Accumulator: Send + Sync + Debug + std::any::Any {
         )
     }
 
+    /// Whether a sliding window should rebuild this accumulator from the
+    /// current frame after retraction, for example due to loss of precision.
+    fn needs_recompute(&self) -> bool {
+        false
+    }
+
     /// Does the accumulator support incrementally updating its value
     /// by *removing* values.
     ///

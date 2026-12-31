@@ -194,60 +194,46 @@ impl AggregateWindowExpr for SlidingAggregateWindowExpr {
         accumulator: &mut Box<dyn Accumulator>,
         filter_mask: Option<&BooleanArray>,
     ) -> Result<ScalarValue> {
-        if cur_range.start == cur_range.end {
-            // Keep the accumulator synchronized with `last_range`. RANGE frames
-            // can become empty between two non-empty frames when the ORDER BY
-            // values contain gaps.
-            let retract_bound = last_range.end - last_range.start;
-            if retract_bound > 0 {
-                let slice_mask =
-                    filter_mask.map(|m| m.slice(last_range.start, retract_bound));
-                let retract: Vec<ArrayRef> = value_slice
-                    .iter()
-                    .map(|v| v.slice(last_range.start, retract_bound))
-                    .map(|arr| match &slice_mask {
-                        Some(m) => filter_array(&arr, m),
-                        None => Ok(arr),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                accumulator.retract_batch(&retract)?
-            }
-            self.aggregate
-                .default_value(self.aggregate.field().data_type())
-        } else {
-            // Accumulate any new rows that have entered the window:
-            let update_bound = cur_range.end - last_range.end;
-            if update_bound > 0 {
-                let slice_mask =
-                    filter_mask.map(|m| m.slice(last_range.end, update_bound));
-                let update: Vec<ArrayRef> = value_slice
-                    .iter()
-                    .map(|v| v.slice(last_range.end, update_bound))
-                    .map(|arr| match &slice_mask {
-                        Some(m) => filter_array(&arr, m),
-                        None => Ok(arr),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                accumulator.update_batch(&update)?
-            }
+        let frame_values = |range: Range<usize>| {
+            let mask = filter_mask.map(|m| m.slice(range.start, range.len()));
+            value_slice
+                .iter()
+                .map(|v| v.slice(range.start, range.len()))
+                .map(|arr| match &mask {
+                    Some(m) => filter_array(&arr, m),
+                    None => Ok(arr),
+                })
+                .collect::<Result<Vec<_>>>()
+        };
 
-            // Remove rows that have now left the window:
-            let retract_bound = cur_range.start - last_range.start;
-            if retract_bound > 0 {
-                let slice_mask =
-                    filter_mask.map(|m| m.slice(last_range.start, retract_bound));
-                let retract: Vec<ArrayRef> = value_slice
-                    .iter()
-                    .map(|v| v.slice(last_range.start, retract_bound))
-                    .map(|arr| match &slice_mask {
-                        Some(m) => filter_array(&arr, m),
-                        None => Ok(arr),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                accumulator.retract_batch(&retract)?
+        // Empty or disjoint frames share no state. Drain the old frame first
+        // so a one-row window never needs to subtract from a two-row variance.
+        // RANGE frames may also skip rows between the two frames.
+        if cur_range.is_empty() || cur_range.start >= last_range.end {
+            if !last_range.is_empty() {
+                accumulator.retract_batch(&frame_values(last_range.clone())?)?;
             }
-            accumulator.evaluate()
+            if cur_range.is_empty() {
+                return self
+                    .aggregate
+                    .default_value(self.aggregate.field().data_type());
+            }
+            accumulator.update_batch(&frame_values(cur_range.clone())?)?;
+        } else {
+            if cur_range.end > last_range.end {
+                accumulator
+                    .update_batch(&frame_values(last_range.end..cur_range.end)?)?;
+            }
+            if cur_range.start > last_range.start {
+                accumulator
+                    .retract_batch(&frame_values(last_range.start..cur_range.start)?)?;
+                if accumulator.needs_recompute() {
+                    *accumulator = self.get_accumulator()?;
+                    accumulator.update_batch(&frame_values(cur_range.clone())?)?;
+                }
+            }
         }
+        accumulator.evaluate()
     }
 
     fn is_constant_in_partition(&self) -> bool {

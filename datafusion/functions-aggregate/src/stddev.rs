@@ -302,6 +302,10 @@ impl Accumulator for StddevAccumulator {
         align_of_val(self) - align_of_val(&self.variance) + self.variance.size()
     }
 
+    fn needs_recompute(&self) -> bool {
+        self.variance.needs_recompute()
+    }
+
     fn supports_retract_batch(&self) -> bool {
         self.variance.supports_retract_batch()
     }
