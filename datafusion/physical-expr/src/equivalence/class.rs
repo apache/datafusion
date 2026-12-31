@@ -169,6 +169,47 @@ pub struct EquivalenceClass {
     pub(crate) constant: Option<AcrossPartitions>,
 }
 
+/// Merges two [`AcrossPartitions`] values for the same equivalence class,
+/// keeping the more precise one (`Heterogeneous < Uniform(None) < Uniform(Some(_))`).
+fn merge_constant(
+    existing: Option<AcrossPartitions>,
+    incoming: AcrossPartitions,
+) -> AcrossPartitions {
+    match existing {
+        None | Some(AcrossPartitions::Heterogeneous) => incoming,
+        Some(AcrossPartitions::Uniform(None))
+            if matches!(incoming, AcrossPartitions::Uniform(Some(_))) =>
+        {
+            incoming
+        }
+        // TODO: Return an error if two known uniform values disagree.
+        Some(existing) => existing,
+    }
+}
+
+/// Returns the constant status of `expr` using only its own AST (no
+/// equivalence group lookup): `Literal`s, `Singleton` leaves, and
+/// non-volatile trees whose leaves are all `Literal` or `Singleton`.
+fn self_contained_constant(expr: &Arc<dyn PhysicalExpr>) -> Option<AcrossPartitions> {
+    if let Some(lit) = expr.downcast_ref::<Literal>() {
+        return Some(AcrossPartitions::Uniform(Some(lit.value().clone())));
+    }
+    if expr.is_volatile_node() {
+        return None;
+    }
+    let children = expr.children();
+    if children.is_empty() {
+        let singleton = expr
+            .get_properties(&[])
+            .is_ok_and(|props| props.sort_properties == SortProperties::Singleton);
+        return singleton.then_some(AcrossPartitions::Uniform(None));
+    }
+    for child in children {
+        self_contained_constant(child)?;
+    }
+    Some(AcrossPartitions::Uniform(None))
+}
+
 impl EquivalenceClass {
     /// Keeps what still holds on a join side whose unmatched rows are padded
     /// with NULLs: padded columns stay equal to each other, but constants and
@@ -204,16 +245,8 @@ impl EquivalenceClass {
     /// Inserts the expression without checking the canonical expression, so
     /// the caller must call `promote_sub_expressions` afterwards.
     fn insert(&mut self, expr: Arc<dyn PhysicalExpr>) {
-        if let Some(lit) = expr.downcast_ref::<Literal>() {
-            let expr_across = AcrossPartitions::Uniform(Some(lit.value().clone()));
-            if let Some(across) = self.constant.as_mut() {
-                // TODO: Return an error if constant values do not agree.
-                if *across == AcrossPartitions::Heterogeneous {
-                    *across = expr_across;
-                }
-            } else {
-                self.constant = Some(expr_across);
-            }
+        if let Some(expr_across) = self_contained_constant(&expr) {
+            self.constant = Some(merge_constant(self.constant.take(), expr_across));
         }
         self.exprs.insert(expr);
     }
@@ -253,15 +286,8 @@ impl EquivalenceClass {
     /// Inserts all the expressions from other into this class.
     pub fn extend(&mut self, other: Self) {
         self.exprs.extend(other.exprs);
-        match (&self.constant, &other.constant) {
-            (Some(across), Some(_)) => {
-                // TODO: Return an error if constant values do not agree.
-                if across == &AcrossPartitions::Heterogeneous {
-                    self.constant = other.constant;
-                }
-            }
-            (None, Some(_)) => self.constant = other.constant,
-            (_, None) => {}
+        if let Some(other_across) = other.constant {
+            self.constant = Some(merge_constant(self.constant.take(), other_across));
         }
         self.promote_sub_expressions();
     }
@@ -399,14 +425,10 @@ impl EquivalenceGroup {
         // adjust the constant-ness of the class if necessary:
         if let Some(idx) = self.map.get(&const_expr.expr) {
             let cls = &mut self.classes[*idx];
-            if let Some(across) = cls.constant.as_mut() {
-                // TODO: Return an error if constant values do not agree.
-                if *across == AcrossPartitions::Heterogeneous {
-                    *across = const_expr.across_partitions;
-                }
-            } else {
-                cls.constant = Some(const_expr.across_partitions);
-            }
+            cls.constant = Some(merge_constant(
+                cls.constant.take(),
+                const_expr.across_partitions,
+            ));
             return;
         }
         // If the expression is not in any equivalence class, but has the same
@@ -427,9 +449,10 @@ impl EquivalenceGroup {
         }
         // Otherwise, create a new class with the expression as the only member:
         let mut new_class = EquivalenceClass::new(std::iter::once(const_expr.expr));
-        if new_class.constant.is_none() {
-            new_class.constant = Some(const_expr.across_partitions);
-        }
+        new_class.constant = Some(merge_constant(
+            new_class.constant.take(),
+            const_expr.across_partitions,
+        ));
         Self::update_lookup_table(&mut self.map, &new_class, self.classes.len());
         self.classes.push(new_class);
     }
@@ -969,10 +992,18 @@ impl EquivalenceGroup {
                 .is_ok_and(|props| props.sort_properties == SortProperties::Singleton);
             return singleton.then_some(AcrossPartitions::Uniform(None));
         }
+        let mut all_uniform = true;
         for child in children {
-            self.is_expr_constant(child)?;
+            match self.is_expr_constant(child)? {
+                AcrossPartitions::Uniform(_) => {}
+                AcrossPartitions::Heterogeneous => all_uniform = false,
+            }
         }
-        Some(AcrossPartitions::Heterogeneous)
+        Some(if all_uniform {
+            AcrossPartitions::Uniform(None)
+        } else {
+            AcrossPartitions::Heterogeneous
+        })
     }
 
     /// Returns the equivalence class containing `expr`. If no equivalence class
@@ -1972,12 +2003,77 @@ mod tests {
             let volatile = call(Volatility::Volatile, arg)?;
             assert_eq!(group.is_expr_constant(&volatile), None);
         }
-        // A stable function of a constant is constant
+        // A stable function of a uniform constant is uniform across partitions
         let stable = call(Volatility::Stable, subquery)?;
         assert_eq!(
             group.is_expr_constant(&stable),
+            Some(AcrossPartitions::Uniform(None))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_compound_constant_across_partitions() -> Result<()> {
+        let schema = abc_schema();
+        let mut group = EquivalenceGroup::default();
+        group.add_constant(ConstExpr::new(
+            col("a", &schema)?,
+            AcrossPartitions::Uniform(Some(ScalarValue::Int32(Some(1)))),
+        ));
+        group.add_constant(ConstExpr::new(
+            col("b", &schema)?,
+            AcrossPartitions::Heterogeneous,
+        ));
+
+        let uniform_sum = binary(col("a", &schema)?, Operator::Plus, lit(6i32), &schema)?;
+        assert_eq!(
+            group.is_expr_constant(&uniform_sum),
+            Some(AcrossPartitions::Uniform(None))
+        );
+
+        let hetero_sum = binary(col("b", &schema)?, Operator::Plus, lit(6i32), &schema)?;
+        assert_eq!(
+            group.is_expr_constant(&hetero_sum),
             Some(AcrossPartitions::Heterogeneous)
         );
+
+        // Uniform(None) upgrades to Uniform(Some(_)) when a known value arrives
+        let mut group = EquivalenceGroup::default();
+        group.add_constant(ConstExpr::new(
+            col("a", &schema)?,
+            AcrossPartitions::Uniform(None),
+        ));
+        let seven = AcrossPartitions::Uniform(Some(ScalarValue::Int32(Some(7))));
+        group.add_constant(ConstExpr::new(col("a", &schema)?, seven.clone()));
+        assert_eq!(group.is_expr_constant(&col("a", &schema)?), Some(seven));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_self_contained_constant_in_equivalence_class() -> Result<()> {
+        let schema = abc_schema();
+        let a = col("a", &schema)?;
+        let six_plus_one = binary(lit(6i32), Operator::Plus, lit(1i32), &schema)?;
+
+        // Both insertion orders record `cls.constant = Some(Uniform(None))`,
+        // keeping `cls.constant` and `is_expr_constant` in sync.
+        for (lhs, rhs) in [
+            (Arc::clone(&a), Arc::clone(&six_plus_one)),
+            (Arc::clone(&six_plus_one), Arc::clone(&a)),
+        ] {
+            let mut group = EquivalenceGroup::default();
+            group.add_equal_conditions(lhs, rhs);
+            assert_eq!(
+                group.is_expr_constant(&a),
+                Some(AcrossPartitions::Uniform(None))
+            );
+            assert_eq!(
+                group.get_equivalence_class(&a).unwrap().constant,
+                Some(AcrossPartitions::Uniform(None))
+            );
+        }
 
         Ok(())
     }
