@@ -253,6 +253,29 @@ bzz 300 13.7
 foo 100 10.5
 foo 200 12.6
 
+# Each branch contributes one row: 10 from the file missing a,
+# and 300 from the file with reordered columns.
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = false;
+
+query I
+SELECT b FROM parquet_table WHERE a IS NULL OR a = 'bzz' ORDER BY b;
+----
+10
+300
+
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+query I
+SELECT b FROM parquet_table WHERE a IS NULL OR a = 'bzz' ORDER BY b;
+----
+10
+300
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
 ##########
 # Multi-column predicates
 ##########
