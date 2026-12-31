@@ -1733,6 +1733,9 @@ fn null_check_num_rows(
     is_null: bool,
 ) -> Option<Precision<usize>> {
     let mut null_count = input_stats.column_statistics.get(column)?.null_count;
+    // An exact zero null count proves that `IS NULL` keeps no row, whatever the
+    // row count is.
+    let proven_no_nulls = null_count == Precision::Exact(0);
     if !matches!(input_stats.num_rows, Precision::Exact(_)) {
         // Keep the filtered row estimate conservative when input rows are uncertain.
         null_count = null_count.to_inexact();
@@ -1751,6 +1754,14 @@ fn null_check_num_rows(
     } else {
         input_stats.num_rows.sub(&null_count)
     };
+    if num_rows == Precision::Inexact(0) && !(is_null && proven_no_nulls) {
+        // An estimated zero is not evidence that no row passes, and a zero-row
+        // estimate propagates to every operator above. For example, the null
+        // count of the padded side of an outer join is the estimated number of
+        // unmatched rows, which is zero when every row is expected to match.
+        // Use the usual filter estimation instead.
+        return None;
+    }
     num_rows.get_value().is_some().then_some(num_rows)
 }
 
@@ -5152,7 +5163,14 @@ mod tests {
             (Absent, Exact(30), [Inexact(30), Absent]),
             (Absent, Inexact(30), [Inexact(30), Absent]),
             (Absent, Absent, [Absent, Absent]),
-            (Exact(100), Inexact(120), [Inexact(100), Inexact(0)]),
+            (Exact(100), Inexact(120), [Inexact(100), Inexact(40)]),
+            // An estimated zero falls back to the default selectivity, unless
+            // an exact zero null count proves that `IS NULL` keeps no row.
+            (Exact(100), Inexact(0), [Inexact(40), Inexact(100)]),
+            (Inexact(100), Inexact(0), [Inexact(40), Inexact(100)]),
+            (Absent, Inexact(0), [Absent, Absent]),
+            (Inexact(100), Exact(0), [Inexact(0), Inexact(100)]),
+            (Inexact(100), Exact(100), [Inexact(100), Inexact(40)]),
         ];
 
         for data_type in [DataType::Int64, DataType::Utf8, DataType::Decimal128(10, 2)] {
