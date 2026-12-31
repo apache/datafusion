@@ -12,7 +12,7 @@ use arrow::compute::kernels::sort::{LexicographicalComparator, SortColumn};
 use arrow::{
     array::ArrayRef,
     compute::{SortOptions, concat, concat_batches},
-    datatypes::{DataType, SchemaRef},
+    datatypes::{DataType, IntervalDayTime, SchemaRef},
     error::ArrowError,
     record_batch::RecordBatch,
 };
@@ -583,7 +583,9 @@ impl WindowFrameStateRange {
                 let target = if SEARCH_SIDE == is_descending {
                     match value.add_checked(delta) {
                         Ok(v) => v,
-                        Err(e) if is_out_of_range(&e) => return Ok(unbounded_edge),
+                        Err(e) if is_out_of_range(value, delta, true, &e) => {
+                            return Ok(unbounded_edge);
+                        }
                         Err(e) => return Err(e),
                     }
                 } else if value.is_unsigned() && *value < *delta {
@@ -594,7 +596,9 @@ impl WindowFrameStateRange {
                 } else {
                     match value.sub_checked(delta) {
                         Ok(v) => v,
-                        Err(e) if is_out_of_range(&e) => return Ok(unbounded_edge),
+                        Err(e) if is_out_of_range(value, delta, false, &e) => {
+                            return Ok(unbounded_edge);
+                        }
                         Err(e) => return Err(e),
                     }
                 };
@@ -610,15 +614,73 @@ impl WindowFrameStateRange {
 }
 
 /// Whether `add_checked`/`sub_checked` failed because the result left the
-/// type's range. Arrow reports date/timestamp overflow as `ComputeError`.
-fn is_out_of_range(e: &DataFusionError) -> bool {
-    matches!(
-        e.find_root(),
-        DataFusionError::ArrowError(e, _) if matches!(
-            e.as_ref(),
-            ArrowError::ArithmeticOverflow(_) | ArrowError::ComputeError(_)
-        )
-    )
+/// type's representable range.
+///
+/// Numeric and interval overflow arrives as `ArrowError::ArithmeticOverflow`.
+/// Arrow reports date and timestamp arithmetic failures as
+/// `ArrowError::ComputeError`, which for timezone-aware timestamps also covers
+/// calendar-time failures such as landing in a DST gap. For timezone-aware
+/// timestamps, re-run the same operation without the timezone and treat it as
+/// overflow only if the naive operation also fails or lands within two days of
+/// the representable boundary.
+fn is_out_of_range(
+    value: &ScalarValue,
+    delta: &ScalarValue,
+    is_add: bool,
+    e: &DataFusionError,
+) -> bool {
+    let DataFusionError::ArrowError(arrow_err, _) = e.find_root() else {
+        return false;
+    };
+    match arrow_err.as_ref() {
+        ArrowError::ArithmeticOverflow(_) => true,
+        ArrowError::ComputeError(_) => match value {
+            ScalarValue::Date32(_)
+            | ScalarValue::Date64(_)
+            | ScalarValue::TimestampSecond(_, None)
+            | ScalarValue::TimestampMillisecond(_, None)
+            | ScalarValue::TimestampMicrosecond(_, None)
+            | ScalarValue::TimestampNanosecond(_, None) => true,
+            ScalarValue::TimestampSecond(v, Some(_))
+            | ScalarValue::TimestampMillisecond(v, Some(_))
+            | ScalarValue::TimestampMicrosecond(v, Some(_))
+            | ScalarValue::TimestampNanosecond(v, Some(_)) => {
+                let naive = match value {
+                    ScalarValue::TimestampSecond(_, _) => {
+                        ScalarValue::TimestampSecond(*v, None)
+                    }
+                    ScalarValue::TimestampMillisecond(_, _) => {
+                        ScalarValue::TimestampMillisecond(*v, None)
+                    }
+                    ScalarValue::TimestampMicrosecond(_, _) => {
+                        ScalarValue::TimestampMicrosecond(*v, None)
+                    }
+                    ScalarValue::TimestampNanosecond(_, _) => {
+                        ScalarValue::TimestampNanosecond(*v, None)
+                    }
+                    _ => unreachable!(),
+                };
+                let utc_res = if is_add {
+                    naive.add_checked(delta)
+                } else {
+                    naive.sub_checked(delta)
+                };
+                match utc_res {
+                    Err(_) => true,
+                    Ok(ts) => {
+                        // Max IANA timezone offset is well under two days.
+                        let margin = ScalarValue::IntervalDayTime(Some(
+                            IntervalDayTime::new(2, 0),
+                        ));
+                        ts.add_checked(&margin).is_err()
+                            || ts.sub_checked(&margin).is_err()
+                    }
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 // In GROUPS mode, rows with duplicate sorting values are grouped together.

@@ -6861,6 +6861,19 @@ ORDER BY a
 2024-01-01T00:00:00 2 1
 2024-01-02T00:00:00 1 2
 
+# Non-overflow timestamp errors must propagate rather than widen the frame.
+query error Invalid timezone "Bogus"
+SELECT COUNT(*) OVER (ORDER BY a RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW)
+FROM (VALUES (arrow_cast(0, 'Timestamp(Nanosecond, Some("Bogus"))')),
+             (arrow_cast(1, 'Timestamp(Nanosecond, Some("Bogus"))'))) t(a)
+
+# Calendar-time failures (such as landing in a DST spring-forward gap) must
+# propagate as errors rather than be treated as representational overflow.
+query error Timestamp out of range
+SELECT COUNT(*) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND INTERVAL '1' DAY FOLLOWING)
+FROM (VALUES (arrow_cast('2024-03-09T02:30:00-05:00', 'Timestamp(Nanosecond, Some("America/New_York"))')),
+             (arrow_cast('2024-03-11T02:30:00-04:00', 'Timestamp(Nanosecond, Some("America/New_York"))'))) t(a)
+
 ############################################################################
 # RANGE frame with DECIMAL ORDER BY: decimal arithmetic widens the result
 # precision (e.g. Decimal(10,0) ± Decimal(10,0) → Decimal(11,0)), which
@@ -7476,19 +7489,18 @@ DROP TABLE range_dict;
 statement ok
 DROP TABLE range_dict_base;
 
-# Unsigned values: subtracting past zero saturates to zero.
+# Unsigned values: subtracting past zero saturates to zero rather than
+# falling back to the partition edge (which would include the trailing NULL).
 query ?I
-SELECT o, SUM(v) OVER (ORDER BY o DESC RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING)
-FROM (VALUES (arrow_cast(arrow_cast(20, 'UInt32'), 'Dictionary(Int8, UInt32)'), 1),
-             (arrow_cast(arrow_cast(5, 'UInt32'), 'Dictionary(Int8, UInt32)'), 2),
-             (arrow_cast(arrow_cast(3, 'UInt32'), 'Dictionary(Int8, UInt32)'), 4),
-             (arrow_cast(arrow_cast(1, 'UInt32'), 'Dictionary(Int8, UInt32)'), 8)) t(o, v)
-ORDER BY o DESC
+SELECT o, SUM(v) OVER (ORDER BY o DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING)
+FROM (VALUES (arrow_cast(arrow_cast(3, 'UInt32'), 'Dictionary(Int8, UInt32)'), 4),
+             (arrow_cast(arrow_cast(1, 'UInt32'), 'Dictionary(Int8, UInt32)'), 8),
+             (arrow_cast(arrow_cast(NULL, 'UInt32'), 'Dictionary(Int8, UInt32)'), 16)) t(o, v)
+ORDER BY o DESC NULLS LAST
 ----
-20 1
-5 14
 3 12
 1 8
+NULL 16
 
 query ?I
 SELECT o, COUNT(*) OVER (ORDER BY o RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW)
@@ -8320,3 +8332,4 @@ SELECT count(DISTINCT b) FROM (
 # restore that value rather than resetting.
 statement ok
 set datafusion.execution.target_partitions = 4;
+
