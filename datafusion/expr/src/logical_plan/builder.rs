@@ -2133,7 +2133,8 @@ pub fn add_group_by_exprs_from_dependencies(
     Ok(group_expr)
 }
 
-/// Errors if one or more expressions have equal names.
+/// Errors if one or more expressions have equal output fields, see
+/// [`Expr::qualified_name`].
 pub fn validate_unique_names<'a>(
     node_name: &str,
     expressions: impl IntoIterator<Item = &'a Expr>,
@@ -2142,7 +2143,7 @@ pub fn validate_unique_names<'a>(
     let mut unique_names = HashMap::with_capacity(expressions.size_hint().0);
 
     expressions.enumerate().try_for_each(|(position, expr)| {
-        let name = expr.schema_name().to_string();
+        let name = expr.qualified_name();
         match unique_names.get(&name) {
             None => {
                 unique_names.insert(name, (position, expr));

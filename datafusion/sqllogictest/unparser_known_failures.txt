@@ -71,6 +71,7 @@ decimal.slt
 dictionary.slt
 dictionary_struct.slt
 distinct_on.slt
+duplicate_column_names.slt
 dynamic_filter_pushdown_config.slt
 encoding.slt
 errors.slt

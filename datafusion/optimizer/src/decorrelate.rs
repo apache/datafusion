@@ -1194,7 +1194,6 @@ fn partitions_by_all(expr: &Expr, cols: &BTreeSet<Column>) -> bool {
 
 /// True if `candidate` collides with an existing entry's schema name,
 /// e.g. a bare column already wrapped in an equally-named `CAST`.
-/// Colliding means `LogicalPlanBuilder::project` would reject it as a duplicate.
 fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
     let candidate_name = candidate.schema_name().to_string();
     exprs
