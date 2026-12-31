@@ -857,6 +857,80 @@ fn extension_node_does_not_block_projection_pruning() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_issue_27244_decorrelation_guards() -> Result<()> {
+    // LATERAL with colliding correlated derived table after same-named table fails fast.
+    let err = test_sql(
+        "SELECT o.col_int32, s.col_int32 FROM test o, LATERAL (\
+         SELECT t1.col_int32, x.col_int32 FROM test t1, \
+         (SELECT col_int32 FROM test t2 WHERE t2.col_int32 = o.col_int32) x\
+         ) s",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Unsupported correlated subquery: correlated column x.col_int32 has the same name as an earlier column of the subquery output"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_column_in_qualified_duplicate_output_names() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::UInt32, true)]));
+    let scan = |name: &str| {
+        LogicalPlanBuilder::scan(
+            name,
+            Arc::new(MyTableSource {
+                schema: Arc::clone(&schema),
+            }),
+            None,
+        )?
+        .build()
+    };
+    let subquery = LogicalPlanBuilder::from(scan("p1")?)
+        .join(
+            scan("p2")?,
+            datafusion_expr::JoinType::Inner,
+            (vec!["p1.a"], vec!["p2.a"]),
+            None,
+        )?
+        .project(vec![col("p1.a"), col("p2.a")])?
+        .build()?;
+    let tuple = Expr::Literal(
+        ScalarValue::Struct(Arc::new(arrow::array::StructArray::from(vec![
+            (
+                Arc::new(Field::new("c0", DataType::UInt32, true)),
+                Arc::new(arrow::array::UInt32Array::from(vec![Some(1)]))
+                    as arrow::array::ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("c1", DataType::UInt32, true)),
+                Arc::new(arrow::array::UInt32Array::from(vec![Some(2)]))
+                    as arrow::array::ArrayRef,
+            ),
+        ]))),
+        None,
+    );
+    let plan = LogicalPlanBuilder::from(scan("o")?)
+        .filter(datafusion_expr::in_subquery(tuple, Arc::new(subquery)))?
+        .project(vec![col("o.a")])?
+        .build()?;
+    let rule = datafusion_optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery::new();
+    let optimized = Optimizer::with_rules(vec![Arc::new(rule)]).optimize(
+        plan,
+        &OptimizerContext::new(),
+        |_, _| {},
+    )?;
+    let formatted = optimized.display_indent().to_string();
+    assert!(
+        formatted.contains("__correlated_sq_1.a:1"),
+        "expected second tuple element to reference __correlated_sq_1.a:1, got:\n{formatted}"
+    );
+    Ok(())
+}
+
 #[derive(Default)]
 struct MyContextProvider {
     options: ConfigOptions,
