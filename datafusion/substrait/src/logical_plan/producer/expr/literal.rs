@@ -13,6 +13,7 @@ use crate::variation_const::{
 use datafusion::arrow::array::{Array, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::temporal_conversions::NANOSECONDS;
 use datafusion::common::{ScalarValue, exec_err, not_impl_err};
+use substrait::proto::expression::cast::FailureBehavior;
 use substrait::proto::expression::literal::interval_day_to_second::PrecisionMode;
 use substrait::proto::expression::literal::map::KeyValue;
 use substrait::proto::expression::literal::{
@@ -33,6 +34,18 @@ pub(crate) fn to_substrait_literal_expr(
     producer: &mut impl SubstraitProducer,
     value: &ScalarValue,
 ) -> datafusion::common::Result<Expression> {
+    // Substrait has no dictionary literal. Only wrap strings: other inner
+    // types (e.g. timestamps with a timezone) can lose information.
+    if let ScalarValue::Dictionary(key, inner) = value
+        && key.is_integer()
+        && matches!(inner.as_ref(), ScalarValue::Utf8(Some(_)))
+    {
+        return Ok(super::cast::cast_expr(
+            to_substrait_type(producer, &value.data_type(), false)?,
+            to_substrait_literal_expr(producer, inner)?,
+            FailureBehavior::ThrowException,
+        ));
+    }
     let literal = to_substrait_literal(producer, value)?;
     Ok(Expression {
         rex_type: Some(RexType::Literal(literal)),

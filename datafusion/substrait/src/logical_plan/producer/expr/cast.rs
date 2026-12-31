@@ -35,15 +35,11 @@ pub fn from_cast(
             });
         }
     }
-    Ok(Expression {
-        rex_type: Some(RexType::Cast(Box::new(
-            substrait::proto::expression::Cast {
-                r#type: Some(to_substrait_type_from_field(producer, field)?),
-                input: Some(Box::new(producer.handle_expr(expr, schema)?)),
-                failure_behavior: FailureBehavior::ThrowException.into(),
-            },
-        ))),
-    })
+    Ok(cast_expr(
+        to_substrait_type_from_field(producer, field)?,
+        producer.handle_expr(expr, schema)?,
+        FailureBehavior::ThrowException,
+    ))
 }
 
 pub fn from_try_cast(
@@ -52,15 +48,27 @@ pub fn from_try_cast(
     schema: &DFSchemaRef,
 ) -> datafusion::common::Result<Expression> {
     let TryCast { expr, field } = cast;
-    Ok(Expression {
+    Ok(cast_expr(
+        to_substrait_type_from_field(producer, field)?,
+        producer.handle_expr(expr, schema)?,
+        FailureBehavior::ReturnNull,
+    ))
+}
+
+pub(super) fn cast_expr(
+    target: substrait::proto::Type,
+    input: Expression,
+    behavior: FailureBehavior,
+) -> Expression {
+    Expression {
         rex_type: Some(RexType::Cast(Box::new(
             substrait::proto::expression::Cast {
-                r#type: Some(to_substrait_type_from_field(producer, field)?),
-                input: Some(Box::new(producer.handle_expr(expr, schema)?)),
-                failure_behavior: FailureBehavior::ReturnNull.into(),
+                r#type: Some(target),
+                input: Some(Box::new(input)),
+                failure_behavior: behavior.into(),
             },
         ))),
-    })
+    }
 }
 
 #[cfg(test)]
