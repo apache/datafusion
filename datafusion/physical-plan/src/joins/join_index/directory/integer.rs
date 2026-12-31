@@ -265,16 +265,6 @@ impl<T: RowId> IntegerDirectory<T> {
         self.table.len() + usize::from(self.null.is_some())
     }
 
-    pub(super) fn contains_hash(&self, hash: u64, random_state: &RandomState) -> bool {
-        (hash == 0 && self.null.is_some())
-            || self
-                .table
-                .find(hash, |entry| {
-                    (self.hash_key)(entry.key, random_state) == hash
-                })
-                .is_some()
-    }
-
     /// See [`JoinIndexMap::for_each_distinct_hash`](super::super::JoinIndexMap::for_each_distinct_hash).
     pub(super) fn for_each_distinct_hash(
         &self,

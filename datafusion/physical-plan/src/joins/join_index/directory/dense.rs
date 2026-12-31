@@ -8,7 +8,7 @@ use std::mem::size_of;
 
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
-use arrow::datatypes::{ArrowPrimitiveType, DataType};
+use arrow::datatypes::ArrowPrimitiveType;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -286,36 +286,6 @@ impl<T: RowId> DenseIntegerDirectory<T> {
                 self.get(array.value(row).as_())
             }
         }))
-    }
-
-    /// Dynamic filters need membership only. Read the typed keys directly, so
-    /// filtering allocates only its Boolean output, with no integer-key copy.
-    pub(super) fn contain_keys(&self, array: &ArrayRef) -> Result<BooleanArray> {
-        macro_rules! contains {
-            ($type:ty) => {{
-                let array = array.as_primitive::<$type>();
-                let has_nulls = array.null_count() > 0;
-                let values = BooleanBuffer::collect_bool(array.len(), |row| {
-                    if has_nulls && array.is_null(row) {
-                        false
-                    } else {
-                        self.get(array.value(row).as_()).is_some()
-                    }
-                });
-                Ok(BooleanArray::new(values, None))
-            }};
-        }
-        match array.data_type() {
-            DataType::Int8 => contains!(arrow::datatypes::Int8Type),
-            DataType::Int16 => contains!(arrow::datatypes::Int16Type),
-            DataType::Int32 => contains!(arrow::datatypes::Int32Type),
-            DataType::Int64 => contains!(arrow::datatypes::Int64Type),
-            DataType::UInt8 => contains!(arrow::datatypes::UInt8Type),
-            DataType::UInt16 => contains!(arrow::datatypes::UInt16Type),
-            DataType::UInt32 => contains!(arrow::datatypes::UInt32Type),
-            DataType::UInt64 => contains!(arrow::datatypes::UInt64Type),
-            _ => internal_err!("Dense join index requires integer keys"),
-        }
     }
 
     /// See [`JoinIndexMap::for_each_distinct_hash`](super::super::JoinIndexMap::for_each_distinct_hash).
