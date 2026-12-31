@@ -9,7 +9,7 @@ use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{HashSet, JoinSide, Result, internal_err};
+use datafusion_common::{HashSet, JoinSide, Result};
 use datafusion_expr::JoinType;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionMapping;
@@ -527,20 +527,6 @@ fn pushdown_requirement_to_children(
             }
             RequirementsCompatibility::NonCompatible => Ok(None),
         }
-    } else if let Some(sort_exec) = plan.downcast_ref::<SortExec>() {
-        let Some(sort_ordering) = sort_exec.properties().output_ordering().cloned()
-        else {
-            return internal_err!("SortExec should have output ordering");
-        };
-        sort_exec
-            .properties()
-            .eq_properties
-            .requirements_compatible(
-                parent_required.first().clone(),
-                sort_ordering.into(),
-            )
-            .then(|| Ok(vec![Some(parent_required)]))
-            .transpose()
     } else if plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>() {
         // Sorting below a limit changes which rows it keeps. Only refine a
         // SortExec directly below it, which changes how ties are broken.
