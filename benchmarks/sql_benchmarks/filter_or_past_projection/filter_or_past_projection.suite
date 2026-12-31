@@ -1,0 +1,7 @@
+description = "Filters with many OR branches on columns computed in a subquery projection, against the same filter on plain columns (apache/datafusion#27631)."
+
+query_pattern = "q{QUERY_ID_PADDED}.benchmark"
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- filter_or_past_projection"
+description = "Run every query and report planning and execution time separately."
