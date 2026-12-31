@@ -14,14 +14,22 @@ use datafusion_common::{
     tree_node::{Transformed, TransformedResult, TreeNode},
 };
 use datafusion_expr::{
-    Aggregate, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Projection, SortExpr,
-    Unnest, Window, expr, utils::grouping_set_to_exprlist,
+    Aggregate, Distinct, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Projection,
+    SortExpr, Unnest, Window, expr, utils::grouping_set_to_exprlist,
 };
 
 use arrow::compute::DatePart;
 use indexmap::IndexSet;
 use sqlparser::ast;
 use sqlparser::tokenizer::Span;
+
+pub(super) fn is_distinct_over_limit(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Distinct(Distinct::All(input))
+            if matches!(input.as_ref(), LogicalPlan::Limit(_))
+    )
+}
 
 /// Recursively searches children of [LogicalPlan] to find an Aggregate node if exists
 /// prior to encountering a Join, TableScan, or a nested subquery (derived table factor).
@@ -31,6 +39,9 @@ pub(crate) fn find_agg_node_within_select(
     plan: &LogicalPlan,
     already_projected: bool,
 ) -> Option<&Aggregate> {
+    if is_distinct_over_limit(plan) {
+        return None;
+    }
     // Note that none of the nodes that have a corresponding node can have more
     // than 1 input node. E.g. Projection / Filter always have 1 input node.
     let input = plan.inputs();
@@ -116,6 +127,9 @@ pub(crate) fn find_window_nodes_within_select<'a>(
     mut prev_windows: Option<Vec<&'a Window>>,
     already_projected: bool,
 ) -> Option<Vec<&'a Window>> {
+    if is_distinct_over_limit(plan) {
+        return prev_windows;
+    }
     // Note that none of the nodes that have a corresponding node can have more
     // than 1 input node. E.g. Projection / Filter always have 1 input node.
     let input = plan.inputs();
