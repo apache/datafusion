@@ -565,6 +565,13 @@ impl datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprD
             .proto_to_physical_expr(node, schema, self.ctx)
     }
 
+    fn proto_registry(&self) -> Option<Arc<ProtoDecoderRegistry>> {
+        self.ctx
+            .task_ctx()
+            .session_config()
+            .get_extension::<ProtoDecoderRegistry>()
+    }
+
     fn session(&self) -> Option<&dyn std::any::Any> {
         Some(self.ctx.task_ctx())
     }

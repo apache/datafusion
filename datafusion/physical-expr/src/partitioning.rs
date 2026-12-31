@@ -118,6 +118,8 @@ pub enum Partitioning {
     Hash(Vec<Arc<dyn PhysicalExpr>>, usize),
     /// Partition rows by source-declared ranges
     Range(RangePartitioning),
+    /// A provider-defined key distribution, usable without a native row router.
+    Custom(Arc<dyn PhysicalPartitioning>),
     /// Unknown partitioning scheme with a known number of partitions
     UnknownPartitioning(usize),
 }
@@ -135,10 +137,111 @@ impl Display for Partitioning {
                 write!(f, "Hash([{phy_exprs_str}], {size})")
             }
             Partitioning::Range(range) => write!(f, "{range}"),
+            Partitioning::Custom(layout) => write!(f, "{layout}"),
             Partitioning::UnknownPartitioning(size) => {
                 write!(f, "UnknownPartitioning({size})")
             }
         }
+    }
+}
+
+/// A whole-partition mapping. Indexed by the finer input in either direction,
+/// so many-to-one grouping needs just one index per fine partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionMapping {
+    /// `fine_to_coarse[i]` is the index that receives all rows from fine partition `i`.
+    pub fine_to_coarse: Vec<usize>,
+}
+
+/// Relationship of two physical layouts after their key expressions have been matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitioningRelationship {
+    /// Corresponding partition indices already align.
+    Equal,
+    /// Whole source partitions can be combined to match the target.
+    SourceFiner(PartitionMapping),
+    /// Whole target partitions can be combined to match the source.
+    TargetFiner(PartitionMapping),
+    /// No whole-partition mapping was established.
+    Unproven,
+}
+
+impl PartitioningRelationship {
+    /// Only equal layouts can be used directly for a partition-wise join.
+    pub fn is_equal(&self) -> bool {
+        matches!(self, Self::Equal)
+    }
+
+    /// Exchange source and target without rebuilding the mapping.
+    pub fn reverse(self) -> Self {
+        match self {
+            Self::SourceFiner(mapping) => Self::TargetFiner(mapping),
+            Self::TargetFiner(mapping) => Self::SourceFiner(mapping),
+            other => other,
+        }
+    }
+}
+
+/// A provider-defined distribution that keeps equal key tuples in one partition.
+/// DataFusion checks key equivalence independently of layout compatibility.
+/// This property describes existing data and cannot route a repartition.
+pub trait PhysicalPartitioning:
+    std::any::Any + fmt::Debug + Display + Send + Sync
+{
+    /// Ordered expressions defining the key tuple.
+    fn keys(&self) -> &[Arc<dyn PhysicalExpr>];
+
+    /// Number of output partitions.
+    fn partition_count(&self) -> usize;
+
+    /// Compare partition maps for corresponding keys. Equal means identical index
+    /// assignments. Swapping inputs must reverse the relationship.
+    fn relationship(&self, target: &dyn PhysicalPartitioning)
+    -> PartitioningRelationship;
+
+    /// Rebind equivalent keys, in order, after a projection or a join.
+    fn with_keys(
+        &self,
+        keys: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Arc<dyn PhysicalPartitioning>;
+
+    /// Describe a subset in the requested order, or drop the guarantee when
+    /// the provider cannot represent the selected partitions.
+    fn select_partitions(&self, indices: &[usize]) -> Result<Partitioning> {
+        Ok(Partitioning::UnknownPartitioning(indices.len()))
+    }
+
+    /// Return a namespaced wire name and the layout payload. Keys are encoded separately.
+    #[cfg(feature = "proto")]
+    fn encode_layout(&self) -> Result<(&'static str, Vec<u8>)> {
+        datafusion_common::not_impl_err!("Cannot serialize custom partitioning {self}")
+    }
+}
+
+#[cfg(feature = "proto")]
+type LayoutDecoder =
+    fn(Vec<Arc<dyn PhysicalExpr>>, &[u8]) -> Result<Arc<dyn PhysicalPartitioning>>;
+
+impl dyn PhysicalPartitioning {
+    /// Can corresponding indices be consumed together without any regrouping?
+    pub fn compatible_layout(&self, other: &dyn PhysicalPartitioning) -> bool {
+        self.partition_count() == other.partition_count()
+            && self.relationship(other).is_equal()
+    }
+
+    /// Inspect this layout as a provider-specific implementation.
+    pub fn downcast_ref<T: PhysicalPartitioning>(&self) -> Option<&T> {
+        (self as &dyn std::any::Any).downcast_ref()
+    }
+
+    /// Register the decoder for the wire name returned by [`PhysicalPartitioning::encode_layout`].
+    #[cfg(feature = "proto")]
+    pub fn register_decoder<T: PhysicalPartitioning>(
+        registry: &mut datafusion_proto_models::ProtoDecoderRegistry,
+        name: &str,
+        decoder: LayoutDecoder,
+    ) -> Result<()> {
+        registry.register_decoder::<Self, T, LayoutDecoder>(name, decoder)
     }
 }
 
@@ -311,6 +414,43 @@ impl RangePartitioning {
     /// Returns the largest partition count supported by the stored samples.
     pub fn max_partition_count(&self) -> usize {
         self.samples.len() + 1
+    }
+
+    fn relationship(&self, target: &Self) -> PartitioningRelationship {
+        use PartitioningRelationship::{Equal, SourceFiner, Unproven};
+        if self.partition_count() < target.partition_count() {
+            return target.relationship(self).reverse();
+        }
+        if self
+            .ordering
+            .iter()
+            .map(|e| e.options)
+            .ne(target.ordering.iter().map(|e| e.options))
+        {
+            return Unproven;
+        }
+        if self.partition_count() == target.partition_count() {
+            return if self.split_points == target.split_points {
+                Equal
+            } else {
+                Unproven
+            };
+        }
+
+        // Every coarse boundary must also occur in the finer split points.
+        let mut coarse = 0;
+        let mut fine_to_coarse = Vec::with_capacity(self.partition_count());
+        for split in self.split_points() {
+            fine_to_coarse.push(coarse);
+            if target.split_points().get(coarse) == Some(split) {
+                coarse += 1;
+            }
+        }
+        if coarse != target.split_points().len() {
+            return Unproven;
+        }
+        fine_to_coarse.push(coarse);
+        SourceFiner(PartitionMapping { fine_to_coarse })
     }
 
     /// Whether two range partitionings have the same current key ordering and
@@ -736,12 +876,42 @@ impl PartitioningSatisfaction {
 }
 
 impl Partitioning {
+    /// Compare layouts assuming corresponding key tuples have equal values.
+    /// Callers must first check key expressions against their own input schema.
+    /// A refinement describes possible regrouping, not an executable row router.
+    pub fn relationship(&self, target: &Self) -> PartitioningRelationship {
+        use PartitioningRelationship::{Equal, SourceFiner, Unproven};
+        match (self, target) {
+            (Self::Hash(left, n), Self::Hash(right, m)) if left.len() == right.len() => {
+                if n == m {
+                    Equal
+                } else if n < m {
+                    target.relationship(self).reverse()
+                } else if *m != 0 && n.is_multiple_of(*m) {
+                    SourceFiner(PartitionMapping {
+                        fine_to_coarse: (0..*n).map(|i| i % m).collect(),
+                    })
+                } else {
+                    Unproven
+                }
+            }
+            (Self::Range(left), Self::Range(right)) => left.relationship(right),
+            (Self::Custom(left), Self::Custom(right))
+                if left.keys().len() == right.keys().len() =>
+            {
+                left.relationship(right.as_ref())
+            }
+            _ => Unproven,
+        }
+    }
+
     /// Returns the number of partitions in this partitioning scheme
     pub fn partition_count(&self) -> usize {
         use Partitioning::*;
         match self {
             RoundRobinBatch(n) | Hash(_, n) | UnknownPartitioning(n) => *n,
             Range(range) => range.partition_count(),
+            Custom(layout) => layout.partition_count(),
         }
     }
 
@@ -819,6 +989,12 @@ impl Partitioning {
                         allow_subset,
                     )
                 }
+                Partitioning::Custom(layout) => Self::key_satisfaction(
+                    layout.keys(),
+                    required_exprs,
+                    eq_properties,
+                    false,
+                ),
                 Partitioning::RoundRobinBatch(_)
                 | Partitioning::UnknownPartitioning(_) => {
                     PartitioningSatisfaction::NotSatisfied
@@ -859,6 +1035,7 @@ impl Partitioning {
             ),
             Self::RoundRobinBatch(_)
             | Self::Hash(_, _)
+            | Self::Custom(_)
             | Self::UnknownPartitioning(_) => false,
         }
     }
@@ -924,6 +1101,15 @@ impl Partitioning {
                     Partitioning::Range(projected)
                 } else {
                     Partitioning::UnknownPartitioning(range.partition_count())
+                }
+            }
+            Partitioning::Custom(layout) => {
+                let keys = input_eq_properties
+                    .project_expressions(layout.keys(), mapping)
+                    .collect::<Option<Vec<_>>>();
+                match keys {
+                    Some(keys) => Partitioning::Custom(layout.with_keys(keys)),
+                    None => Partitioning::UnknownPartitioning(layout.partition_count()),
                 }
             }
             Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_) => {
@@ -995,6 +1181,16 @@ impl Partitioning {
                     protobuf::PhysicalHashRepartition {
                         hash_expr: ctx.encode_children_expressions(exprs)?,
                         partition_count: partition_count(*n)?,
+                    },
+                )
+            }
+            Partitioning::Custom(layout) => {
+                let (name, payload) = layout.encode_layout()?;
+                protobuf::partitioning::PartitionMethod::Custom(
+                    protobuf::PhysicalCustomPartitioning {
+                        keys: ctx.encode_children_expressions(layout.keys())?,
+                        name: name.into(),
+                        payload,
                     },
                 )
             }
@@ -1070,6 +1266,25 @@ impl Partitioning {
             protobuf::partitioning::PartitionMethod::Unknown(n) => {
                 Partitioning::UnknownPartitioning(partition_count(*n)?)
             }
+            protobuf::partitioning::PartitionMethod::Custom(custom) => {
+                let decoder = ctx
+                    .proto_registry()
+                    .and_then(|registry| {
+                        registry
+                            .decoder::<dyn PhysicalPartitioning, LayoutDecoder>(
+                                &custom.name,
+                            )
+                            .copied()
+                    })
+                    .ok_or_else(|| {
+                        datafusion_common::plan_datafusion_err!(
+                            "No partitioning decoder registered for '{}'",
+                            custom.name
+                        )
+                    })?;
+                let keys = ctx.decode_children_expressions(&custom.keys)?;
+                Partitioning::Custom(decoder(keys, &custom.payload)?)
+            }
             protobuf::partitioning::PartitionMethod::Range(range) => {
                 let sort_exprs = sort_exprs_try_from_proto(&range.sort_expr, ctx)?;
                 let sort_expr_count = sort_exprs.len();
@@ -1140,6 +1355,10 @@ impl PartialEq for Partitioning {
                 true
             }
             (Partitioning::Range(left), Partitioning::Range(right)) => left == right,
+            (Partitioning::Custom(left), Partitioning::Custom(right)) => {
+                left.compatible_layout(right.as_ref())
+                    && physical_exprs_equal(left.keys(), right.keys())
+            }
             _ => false,
         }
     }
@@ -2402,6 +2621,41 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn hash_relationship_requires_a_divisor() -> Result<()> {
+        use PartitioningRelationship::{SourceFiner, TargetFiner, Unproven};
+        let fixture = PartitioningTestFixture::int64(&["k"])?;
+        let hash = |n| fixture.hash_partitioning([0], n);
+        let map = PartitionMapping {
+            fine_to_coarse: vec![0, 1, 0, 1],
+        };
+        assert_eq!(hash(4).relationship(&hash(2)), SourceFiner(map.clone()));
+        assert_eq!(hash(2).relationship(&hash(4)), TargetFiner(map));
+        assert_eq!(hash(4).relationship(&hash(3)), Unproven);
+        Ok(())
+    }
+
+    #[test]
+    fn range_relationship_uses_actual_boundaries() -> Result<()> {
+        use PartitioningRelationship::{SourceFiner, Unproven};
+        let fixture = PartitioningTestFixture::int64(&["k"])?;
+        let range = |points: &[i64]| {
+            fixture.range_partitioning(
+                [0],
+                points.iter().map(|&k| int_split_point([k])).collect(),
+            )
+        };
+        let fine = range(&[10, 20, 30]);
+        assert_eq!(
+            fine.relationship(&range(&[10])),
+            SourceFiner(PartitionMapping {
+                fine_to_coarse: vec![0, 1, 1, 1]
+            })
+        );
+        assert_eq!(fine.relationship(&range(&[15])), Unproven);
+        Ok(())
     }
 
     #[test]

@@ -77,6 +77,11 @@ impl From<&Partitioning> for FFI_Partitioning {
                     partition_count: range.partition_count(),
                 })
             }
+            // The stable FFI ABI has no source-group descriptor. Losing the
+            // optimization is safe; claiming native hashing would not be.
+            Partitioning::Custom(layout) => {
+                Self::UnknownPartitioning(layout.partition_count())
+            }
             Partitioning::UnknownPartitioning(size) => Self::UnknownPartitioning(*size),
         }
     }
