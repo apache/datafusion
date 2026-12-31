@@ -2704,6 +2704,7 @@ version = "57.0.0-dev"
 dependencies = [
  "arrow",
  "datafusion-common",
+ "half",
  "pbjson 0.9.0",
  "prost",
  "serde",

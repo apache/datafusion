@@ -37,6 +37,7 @@ use datafusion_common::{
     stats::Precision,
     utils::usize_from_wire,
 };
+use half::f16;
 
 #[derive(Debug)]
 pub enum Error {
@@ -407,6 +408,7 @@ impl TryFrom<&protobuf::ScalarValue> for ScalarValue {
             Value::Uint16Value(v) => Self::UInt16(Some(*v as u16)),
             Value::Uint32Value(v) => Self::UInt32(Some(*v)),
             Value::Uint64Value(v) => Self::UInt64(Some(*v)),
+            Value::Float16Value(v) => Self::Float16(Some(f16::from_f32(*v))),
             Value::Float32Value(v) => Self::Float32(Some(*v)),
             Value::Float64Value(v) => Self::Float64(Some(*v)),
             Value::Date32Value(v) => Self::Date32(Some(*v)),
