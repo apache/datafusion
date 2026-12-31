@@ -1941,7 +1941,10 @@ impl Unparser<'_> {
         Ok(ast::DataType::Array(elem_def))
     }
 
-    fn arrow_dtype_to_ast_dtype(&self, field: &FieldRef) -> Result<ast::DataType> {
+    pub(super) fn arrow_dtype_to_ast_dtype(
+        &self,
+        field: &FieldRef,
+    ) -> Result<ast::DataType> {
         let data_type = field.data_type();
         match data_type {
             DataType::Null => {
