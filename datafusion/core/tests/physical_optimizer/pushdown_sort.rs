@@ -1686,12 +1686,13 @@ fn test_sort_pushdown_through_union_inexact_input_keeps_sort() {
 }
 
 #[rstest::rstest]
-#[case::existing_merge(Some(2), Some(4))]
-#[case::new_merge(Some(2), None)]
-#[case::no_merge(None, None)]
+#[case::existing_merge(Some(2), Some(4), 1)]
+#[case::new_merge(Some(2), None, 1)]
+#[case::no_merge(None, None, 2)]
 fn test_inexact_sort_pushdown_visits_nested_sort_once(
     #[case] sort_fetch: Option<usize>,
     #[case] merge_fetch: Option<usize>,
+    #[case] expected_partitions: usize,
 ) -> Result<()> {
     let schema = schema();
     let a = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
@@ -1712,6 +1713,10 @@ fn test_inexact_sort_pushdown_visits_nested_sort_once(
     config.optimizer.enable_sort_pushdown = true;
     let optimized = PushdownSort::new().optimize(plan, &config)?;
     assert_eq!(optimized.fetch(), merge_fetch.or(sort_fetch));
+    assert_eq!(
+        optimized.output_partitioning().partition_count(),
+        expected_partitions
+    );
     assert_eq!(left.sort_pushdown_calls(), 1);
     assert_eq!(right.sort_pushdown_calls(), 1);
     Ok(())
