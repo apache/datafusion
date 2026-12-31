@@ -2861,6 +2861,22 @@ impl ScalarValue {
         }
     }
 
+    /// Whether this is a float `0.0` or `-0.0`, looking inside dictionary and
+    /// run-end encoded values.
+    ///
+    /// The two zeros compare as equal but sort apart, so a sort boundary at one
+    /// of them has to account for both.
+    pub fn is_float_zero(&self) -> bool {
+        match self {
+            ScalarValue::Float16(Some(v)) => *v == f16::ZERO,
+            ScalarValue::Float32(Some(v)) => *v == 0.0,
+            ScalarValue::Float64(Some(v)) => *v == 0.0,
+            ScalarValue::Dictionary(_, value)
+            | ScalarValue::RunEndEncoded(_, _, value) => value.is_float_zero(),
+            _ => false,
+        }
+    }
+
     /// whether this value is null or not.
     pub fn is_null(&self) -> bool {
         match self {
@@ -12048,6 +12064,42 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr.null_count(), 0);
         assert_eq!(arr.num_columns(), 0);
+    }
+
+    #[test]
+    fn is_float_zero_matches_both_zeros() {
+        let dictionary =
+            |value| ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(value));
+        let run_end_encoded = |value| {
+            ScalarValue::RunEndEncoded(
+                Field::new("run_ends", DataType::Int32, false).into(),
+                Field::new("values", DataType::Float64, true).into(),
+                Box::new(value),
+            )
+        };
+
+        for zero in [
+            ScalarValue::Float16(Some(f16::ZERO)),
+            ScalarValue::Float16(Some(f16::NEG_ZERO)),
+            ScalarValue::Float32(Some(0.0)),
+            ScalarValue::Float32(Some(-0.0)),
+            ScalarValue::Float64(Some(0.0)),
+            ScalarValue::Float64(Some(-0.0)),
+            dictionary(ScalarValue::Float64(Some(-0.0))),
+            run_end_encoded(ScalarValue::Float64(Some(-0.0))),
+        ] {
+            assert!(zero.is_float_zero(), "{zero:?}");
+        }
+        for other in [
+            ScalarValue::Float64(None),
+            ScalarValue::Float64(Some(f64::MIN_POSITIVE)),
+            ScalarValue::Float64(Some(f64::NAN)),
+            ScalarValue::Int32(Some(0)),
+            dictionary(ScalarValue::Float64(Some(1.0))),
+            run_end_encoded(ScalarValue::Float64(None)),
+        ] {
+            assert!(!other.is_float_zero(), "{other:?}");
+        }
     }
 
     #[test]
