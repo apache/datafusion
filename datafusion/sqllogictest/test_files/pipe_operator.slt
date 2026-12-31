@@ -248,6 +248,18 @@ SELECT count(*) FROM (
 ----
 2
 
+# WHERE pipe rejects FILTER on a non-aggregate window function
+query error DataFusion error: Error during planning: FILTER clause can only be used with aggregate window functions\. Found in 'row_number\(\) FILTER
+SELECT x FROM (VALUES (1), (2), (3)) t(x)
+|> WHERE row_number() FILTER (WHERE x > 1) OVER (ORDER BY x) = 1;
+
+# WHERE pipe accepts FILTER on an aggregate window function
+query I
+SELECT x FROM (VALUES (1), (2), (3)) t(x)
+|> WHERE sum(x) FILTER (WHERE x > 1) OVER (ORDER BY x) = 2;
+----
+2
+
 # WHERE pipe still rejects aggregate functions directly
 statement error Aggregate functions are not allowed in the WHERE clause
 SELECT * FROM test

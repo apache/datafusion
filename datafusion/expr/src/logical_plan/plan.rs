@@ -3191,7 +3191,13 @@ impl Window {
         }
 
         // Validate that FILTER clauses are only used with aggregate window functions
-        if let Some(e) = window_expr.iter().find(|e| {
+        let mut unaliased_exprs = window_expr.iter().map(|mut e| {
+            while let Expr::Alias(alias) = e {
+                e = alias.expr.as_ref();
+            }
+            e
+        });
+        if let Some(e) = unaliased_exprs.find(|e| {
             matches!(
                 e,
                 Expr::WindowFunction(wf)

@@ -138,8 +138,10 @@ impl OptimizerRule for ReplaceFilterTop1 {
                 .schema()
                 .iter()
                 .map(|(qualifier, field)| {
-                    if qualifier.is_none() && field.name() == &rn_col.name {
-                        lit(1u64).alias(field.name())
+                    if qualifier == rn_col.relation.as_ref()
+                        && field.name() == &rn_col.name
+                    {
+                        lit(1u64).alias_qualified(qualifier.cloned(), field.name())
                     } else {
                         Expr::Column(Column::new(qualifier.cloned(), field.name()))
                     }
@@ -235,7 +237,7 @@ fn validate_window_input(input: &Arc<LogicalPlan>) -> Option<WindowTop1<'_>> {
     }
 
     let window_expr = window.window_expr.first()?;
-    let Expr::WindowFunction(window_function) = window_expr else {
+    let Expr::WindowFunction(window_function) = unalias(window_expr) else {
         return None;
     };
 
@@ -523,6 +525,27 @@ Projection: test.a, test.b, test.c, UInt64(1) AS row_number() PARTITION BY [test
         assert!(optimized.transformed);
         insta::assert_snapshot!(optimized.data, @r"
 Projection: test.c, test.a, test.b, UInt64(1) AS rn
+  Aggregate: groupBy=[[test.a]], aggr=[[first_value(test.b) ORDER BY [test.c DESC NULLS FIRST] AS b, first_value(test.c) ORDER BY [test.c DESC NULLS FIRST] AS c]]
+    TableScan: test
+");
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_aliased_window_expr() -> Result<()> {
+        // The filter output keeps the row_number column under its qualified alias.
+        let window = row_number_window(vec![col("a")], vec![col("c").sort(false, true)])
+            .alias_qualified(Some("w"), "rn");
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .window(vec![window])?
+            .filter(col("w.rn").eq(lit(1u64)))?
+            .build()?;
+        let schema = Arc::clone(plan.schema());
+        let optimized = rewrite(plan)?;
+        assert!(optimized.transformed);
+        assert_eq!(optimized.data.schema().columns(), schema.columns());
+        insta::assert_snapshot!(optimized.data, @r"
+Projection: test.a, test.b, test.c, UInt64(1) AS rn
   Aggregate: groupBy=[[test.a]], aggr=[[first_value(test.b) ORDER BY [test.c DESC NULLS FIRST] AS b, first_value(test.c) ORDER BY [test.c DESC NULLS FIRST] AS c]]
     TableScan: test
 ");
