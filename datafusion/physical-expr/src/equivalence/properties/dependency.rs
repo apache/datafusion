@@ -210,7 +210,10 @@ fn format_sort_exprs(exprs: &[PhysicalSortExpr]) -> String {
 ///
 /// A `Vec<Dependencies>` containing the dependencies for the given source
 /// expression. These dependencies are expressions that are referred to by
-/// the source expression based on the provided dependency map.
+/// the source expression based on the provided dependency map. Only the
+/// source's outermost matching keys contribute: a matched key that is a
+/// sub-expression of another matched key is dropped, as its ordering is
+/// already implied by the outer key.
 pub fn referred_dependencies(
     dependency_map: &DependencyMap,
     source: &Arc<dyn PhysicalExpr>,
@@ -227,6 +230,19 @@ pub fn referred_dependencies(
             .or_default()
             .insert(sort_expr.clone());
     }
+
+    // A source such as `CAST(c)` refers to both `c` and `CAST(c)`; its ordering
+    // is resolved through the outermost key `CAST(c)` only, so keeping the inner
+    // `c` just adds a redundant factor to the Cartesian product below (it
+    // re-mentions `c` once `c` is already constant), inflating the generated
+    // orderings without producing any the outermost key does not already give.
+    // Keep only keys that are not a sub-expression of another collected key.
+    let keys: Vec<Arc<dyn PhysicalExpr>> = expr_to_sort_exprs.keys().cloned().collect();
+    expr_to_sort_exprs.retain(|k, _| {
+        !keys
+            .iter()
+            .any(|other| !other.eq(k) && expr_refers(other, k))
+    });
 
     // Generate all valid dependencies for the source. For example, if the source
     // is `a + b` and the map is `[a -> (a ASC, a DESC), b -> (b ASC)]`, we get
@@ -1858,6 +1874,60 @@ mod tests {
                 .project(&mapping, output_schema(&mapping, &schema)?);
             assert_only_saw(&seen[0], &data_type);
         }
+        Ok(())
+    }
+
+    /// A projection that keeps a sort key and also casts it with an
+    /// order-preserving cast (so the cast is ordered as well) must not re-mention
+    /// a column once it is already constant. For the declared ordering
+    /// `[c0, c1, c2]` projected as the identity plus `CAST(ci)` as `xi`, each
+    /// position may be read as `ci` or its cast `xi`, giving exactly the eight
+    /// respellings and nothing longer: an ordering such as `c0, c1, x0, x2`,
+    /// which re-mentions `c0` through `x0` after `c0` is fixed, is redundant and
+    /// must not appear. See <https://github.com/apache/datafusion/issues/28705>.
+    #[test]
+    fn project_over_cast_respellings_keeps_only_outermost_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c0", DataType::Int32, true),
+            Field::new("c1", DataType::Int32, true),
+            Field::new("c2", DataType::Int32, true),
+        ]));
+        let mut input = EquivalenceProperties::new(Arc::clone(&schema));
+        let ordering: Vec<PhysicalSortExpr> = ["c0", "c1", "c2"]
+            .into_iter()
+            .map(|name| parse_sort_expr(name, &schema))
+            .collect();
+        input.add_ordering(ordering);
+
+        // Identity projection of every column, plus an order-preserving cast of
+        // each to a wider type (`ci` -> `xi`).
+        let mut proj: Vec<(Arc<dyn PhysicalExpr>, String)> = vec![];
+        for name in ["c0", "c1", "c2"] {
+            let c = col(name, &schema)?;
+            proj.push((Arc::clone(&c), name.to_string()));
+            let cast: Arc<dyn PhysicalExpr> =
+                Arc::new(CastExpr::new(c, DataType::Int64, None));
+            proj.push((cast, name.replace('c', "x")));
+        }
+        let mapping = ProjectionMapping::try_new(proj, &schema)?;
+        let projected = input.project(&mapping, output_schema(&mapping, &schema)?);
+
+        // Exactly the 2^3 respellings {c0,x0} x {c1,x1} x {c2,x2}; without the
+        // outermost-key pruning this also contains redundant orderings that
+        // re-mention an already-constant column (e.g. `c0, c1, x0, x2`).
+        assert_eq!(
+            sorted_orderings(&projected),
+            vec![
+                "c0@0 ASC, c1@2 ASC, c2@4 ASC",
+                "c0@0 ASC, c1@2 ASC, x2@5 ASC",
+                "c0@0 ASC, x1@3 ASC, c2@4 ASC",
+                "c0@0 ASC, x1@3 ASC, x2@5 ASC",
+                "x0@1 ASC, c1@2 ASC, c2@4 ASC",
+                "x0@1 ASC, c1@2 ASC, x2@5 ASC",
+                "x0@1 ASC, x1@3 ASC, c2@4 ASC",
+                "x0@1 ASC, x1@3 ASC, x2@5 ASC",
+            ]
+        );
         Ok(())
     }
 
