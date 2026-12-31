@@ -4,7 +4,7 @@
 
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, MapArray, PrimitiveArray, Scalar,
-    UInt32Array, UInt32Builder, make_comparator,
+    UInt32Array, UInt32Builder, make_comparator, new_empty_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::cmp::eq;
@@ -448,6 +448,28 @@ pub fn map_lookup(map: &MapArray, keys: &dyn Array) -> Result<UInt32Array> {
         scanner.scan(rest, compare);
     }
     Ok(scanner.finish())
+}
+
+/// Whether [`map_lookup`] accepts a key of type `key_type` for a map whose keys
+/// have type `map_key_type`, including the structure of nested keys.
+pub(crate) fn is_valid_map_lookup_key(
+    map_key_type: &DataType,
+    key_type: &DataType,
+) -> bool {
+    if key_type.is_null() {
+        return true;
+    }
+    if map_key_type.is_nested() {
+        key_type.is_nested()
+            && make_comparator(
+                new_empty_array(map_key_type).as_ref(),
+                new_empty_array(key_type).as_ref(),
+                SortOptions::default(),
+            )
+            .is_ok()
+    } else {
+        strip_dictionary(map_key_type).equals_datatype(strip_dictionary(key_type))
+    }
 }
 
 /// Number of rows [`map_lookup`] scans with the comparator before deciding
