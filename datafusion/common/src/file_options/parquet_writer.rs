@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::{
     _internal_datafusion_err, DataFusionError, Result,
     config::{ParquetCdcOptions, ParquetOptions, TableParquetOptions},
+    error::_config_err,
     parquet_config::{DFParquetCompression, DFParquetEncoding},
 };
 
@@ -139,6 +140,10 @@ impl TryFrom<&TableParquetOptions> for WriterPropertiesBuilder {
             }
 
             if let Some(bloom_filter_fpp) = options.bloom_filter_fpp {
+                validate_bloom_filter_fpp(
+                    &format!("bloom_filter_fpp for column {column}"),
+                    bloom_filter_fpp,
+                )?;
                 builder =
                     builder.set_column_bloom_filter_fpp(path.clone(), bloom_filter_fpp);
             }
@@ -243,6 +248,29 @@ impl ParquetOptions {
             row_group_range_assignment: _,
         } = self;
 
+        validate_non_zero("write_batch_size", *write_batch_size)?;
+        validate_non_zero("max_row_group_size", *max_row_group_size)?;
+        validate_non_zero("data_page_row_count_limit", *data_page_row_count_limit)?;
+        if let Some(length) = column_index_truncate_length {
+            validate_non_zero("column_index_truncate_length", *length)?;
+        }
+        if let Some(length) = statistics_truncate_length {
+            validate_non_zero("statistics_truncate_length", *length)?;
+        }
+        if let Some(fpp) = bloom_filter_fpp {
+            validate_bloom_filter_fpp("bloom_filter_fpp", *fpp)?;
+        }
+        if content_defined_chunking.enabled {
+            let min_chunk_size = content_defined_chunking.min_chunk_size;
+            let max_chunk_size = content_defined_chunking.max_chunk_size;
+            validate_non_zero("content_defined_chunking.min_chunk_size", min_chunk_size)?;
+            if max_chunk_size <= min_chunk_size {
+                return _config_err!(
+                    "Invalid parquet writer option: content_defined_chunking.max_chunk_size ({max_chunk_size}) must be greater than content_defined_chunking.min_chunk_size ({min_chunk_size})"
+                );
+            }
+        }
+
         let mut builder = WriterProperties::builder()
             .set_data_page_size_limit(*data_pagesize_limit)
             .set_write_batch_size(*write_batch_size)
@@ -286,6 +314,25 @@ impl ParquetOptions {
 
         Ok(builder)
     }
+}
+
+fn validate_non_zero(name: &str, value: usize) -> Result<()> {
+    if value == 0 {
+        return _config_err!(
+            "Invalid parquet writer option: {name} must be greater than 0"
+        );
+    }
+    Ok(())
+}
+
+fn validate_bloom_filter_fpp(name: &str, value: f64) -> Result<()> {
+    // Written so that NaN is rejected too.
+    if !(value > 0.0 && value < 1.0) {
+        return _config_err!(
+            "Invalid parquet writer option: {name} must be between 0 and 1 (exclusive), got {value}"
+        );
+    }
+    Ok(())
 }
 
 /// Parses a column-specific parquet encoding string.
