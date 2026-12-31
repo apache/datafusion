@@ -942,7 +942,8 @@ mod tests {
         Ok(())
     }
 
-    // `b = 0` satisfies `a * b = 0` for every `a`, so neither range can shrink.
+    // The zero-product fallback is conservative: it leaves both ranges unchanged,
+    // although `b` could safely narrow to `[0, 0]`.
     #[test]
     fn test_analyze_integer_mul_zero_product() -> datafusion_common::Result<()> {
         let schema = Arc::new(Schema::new(vec![
