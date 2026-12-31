@@ -84,7 +84,7 @@ appear in the active list:
 
 - At least one commit on the default branch in the last 6 months (calendar months).
 - At least 100 stars.
-- At least 5 contributors, as shown in the repository's GitHub sidebar.
+- At least 5 contributors (excluding bots), as shown in the repository's GitHub sidebar.
 
 Check these criteria when adding or updating an entry. Projects without a public
 repository must instead link to public evidence of DataFusion use, such as a blog
