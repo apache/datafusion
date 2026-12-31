@@ -162,3 +162,13 @@ pub fn api_to_deprecated(a: usize, b: usize) {}
 Deprecated methods will remain in the codebase for a period of 6 major versions or 6 months, whichever is longer, to provide users ample time to transition away from them.
 
 Please refer to [DataFusion releases](https://crates.io/crates/datafusion/versions) to plan API migration ahead of time.
+
+### Protobuf
+
+Binary compatability across major version is not guaranteed, but maintained on a "best effort" basis. 
+When changing existing Protobuf message definitions, try and minimize changes and consider how they 
+might affect existing users.
+
+When deprecating a field, add a `[deprecated = true]` attribute, add a comment 
+noting the reason and the relevant major release which includes the change. Once the transition period is over, replace the field with a
+[`reserved`](https://protobuf.dev/programming-guides/proto3/#fieldreserved) statement.
