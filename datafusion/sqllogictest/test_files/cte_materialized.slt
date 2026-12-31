@@ -1491,6 +1491,19 @@ DROP TABLE pruned;
 statement ok
 DROP TABLE wide;
 
+# A lateral scalar aggregate still returns a row for an empty match.
+query III
+SELECT x.i, y.n, y.total
+FROM (VALUES (1), (5)) AS x(i),
+LATERAL (
+    WITH items AS MATERIALIZED (SELECT * FROM t)
+    SELECT count(*) AS n, sum(v) AS total FROM items WHERE k = x.i
+) AS y
+ORDER BY x.i
+----
+1 1 10
+5 0 NULL
+
 statement ok
 DROP TABLE t;
 
