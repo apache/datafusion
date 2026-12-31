@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::cache::CacheKey;
 use crate::cache::default_cache::DefaultCache;
 pub use crate::cache::{
     Cache, CacheValue, FileMetadataCacheKey, SchemaFingerprint, TableScopedPath,
@@ -10,6 +11,8 @@ use datafusion_common::HashMap;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion_common::{Result, Statistics};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use std::any::Any;
@@ -59,6 +62,62 @@ pub type FileStatisticsCache = dyn Cache<TableScopedPath, CachedFileMetadata>;
 ///
 /// See [`crate::runtime_env::RuntimeEnv`] for more details.
 pub type ListFilesCache = dyn Cache<TableScopedPath, CachedFileList>;
+
+/// Buffers a listing until it completes or its estimated cache-entry weight
+/// exceeds the cache budget. Complete listings are cached; oversized listings
+/// return the buffered prefix and remaining stream without caching a partial entry.
+/// The estimate excludes spare vector capacity, the crossing object, and
+/// downstream allocations.
+pub async fn cache_file_listing<'a>(
+    cache: &ListFilesCache,
+    key: &TableScopedPath,
+    mut listing: BoxStream<'a, object_store::Result<ObjectMeta>>,
+) -> std::result::Result<
+    BoxStream<'a, object_store::Result<ObjectMeta>>,
+    Box<object_store::Error>,
+> {
+    let limit = cache.cache_limit();
+    let mut size = key.size();
+    if size > limit {
+        return Ok(listing);
+    }
+
+    let mut files = Vec::new();
+    while let Some(meta) = listing.try_next().await.map_err(Box::new)? {
+        if let Some(meta) = try_buffer_file(&mut files, meta, &mut size, limit) {
+            return Ok(stream::iter(files.into_iter().map(Ok))
+                .chain(stream::once(async move { Ok(meta) }))
+                .chain(listing)
+                .boxed());
+        }
+    }
+
+    files.shrink_to_fit();
+    let cached = CachedFileList::new(files);
+    let result = cached.files_matching_prefix(&None);
+    cache.put(key, cached);
+    Ok(stream::iter(Arc::unwrap_or_clone(result).into_iter().map(Ok)).boxed())
+}
+
+// The admission estimate assumes the buffered vector is right-sized.
+fn try_buffer_file(
+    files: &mut Vec<ObjectMeta>,
+    meta: ObjectMeta,
+    size: &mut usize,
+    limit: usize,
+) -> Option<ObjectMeta> {
+    let next_size = size
+        .checked_add(size_of::<ObjectMeta>())
+        .and_then(|size| size.checked_add(meta_heap_bytes(&meta)));
+    match next_size {
+        Some(next_size) if next_size <= limit => {
+            *size = next_size;
+            files.push(meta);
+            None
+        }
+        _ => Some(meta),
+    }
+}
 
 /// A cache for storing file-embedded metadata.
 ///
@@ -505,6 +564,31 @@ impl CacheManagerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_file_does_not_grow_full_buffer() {
+        let meta = ObjectMeta {
+            location: Path::from("table/file.parquet"),
+            last_modified: Default::default(),
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+        let mut files = Vec::with_capacity(64);
+        let capacity = files.capacity();
+        let limit = capacity * (size_of::<ObjectMeta>() + meta_heap_bytes(&meta));
+        let mut size = 0;
+        for _ in 0..capacity {
+            assert!(
+                try_buffer_file(&mut files, meta.clone(), &mut size, limit).is_none()
+            );
+        }
+        assert_eq!(files.len(), capacity);
+        let rejected = try_buffer_file(&mut files, meta.clone(), &mut size, limit);
+        assert_eq!(rejected, Some(meta));
+        assert_eq!(files.len(), capacity);
+        assert_eq!(files.capacity(), capacity);
+    }
 
     /// Test to verify that TTL is preserved when not explicitly set in config.
     /// This fixes issue #19396 where TTL was being unset from DefaultListFilesCache
