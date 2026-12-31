@@ -8,10 +8,11 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Result, ScalarValue, SplitPoint, TableReference, exec_datafusion_err, internal_err,
-    plan_datafusion_err,
+    Result, ScalarValue, SplitPoint, TableReference, exec_datafusion_err,
+    internal_datafusion_err, internal_err, plan_datafusion_err,
 };
 use datafusion_execution::TaskContext;
+use datafusion_execution::proto::FunctionDecodeCtx;
 use datafusion_execution::registry::FunctionRegistry;
 use datafusion_expr::dml::{
     InsertOp, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind, MergeIntoOp,
@@ -231,24 +232,49 @@ pub fn parse_expr(
                 None => None,
             };
 
-            let agg_fn = match window_function {
-                window_expr_node::WindowFunction::Udaf(udaf_name) => {
-                    let udaf_function = match &expr.fun_definition {
-                        Some(buf) => codec.try_decode_udaf(udaf_name, buf)?,
-                        None => ctx
-                            .udaf(udaf_name)
-                            .or_else(|_| codec.try_decode_udaf(udaf_name, &[]))?,
-                    };
+            let agg_fn = match (window_function, &expr.fun_definition) {
+                (window_expr_node::WindowFunction::Udaf(udaf_name), Some(buf)) => {
+                    expr::WindowFunctionDefinition::AggregateUDF(
+                        codec.try_decode_udaf(udaf_name, buf)?,
+                    )
+                }
+                (window_expr_node::WindowFunction::Udaf(udaf_name), None) => {
+                    let udaf_function = ctx
+                        .udaf(udaf_name)
+                        .or_else(|_| codec.try_decode_udaf(udaf_name, &[]))?;
                     expr::WindowFunctionDefinition::AggregateUDF(udaf_function)
                 }
-                window_expr_node::WindowFunction::Udwf(udwf_name) => {
-                    let udwf_function = match &expr.fun_definition {
-                        Some(buf) => codec.try_decode_udwf(udwf_name, buf)?,
-                        None => ctx
-                            .udwf(udwf_name)
-                            .or_else(|_| codec.try_decode_udwf(udwf_name, &[]))?,
-                    };
+                (window_expr_node::WindowFunction::Udwf(udwf_name), Some(buf)) => {
+                    expr::WindowFunctionDefinition::WindowUDF(
+                        codec.try_decode_udwf(udwf_name, buf)?,
+                    )
+                }
+                (window_expr_node::WindowFunction::Udwf(udwf_name), None) => {
+                    let udwf_function = ctx
+                        .udwf(udwf_name)
+                        .or_else(|_| codec.try_decode_udwf(udwf_name, &[]))?;
                     expr::WindowFunctionDefinition::WindowUDF(udwf_function)
+                }
+                (window_expr_node::WindowFunction::ExtensionUdaf(ext), None) => {
+                    let udaf_function = FunctionDecodeCtx::new(ctx)
+                        .decode_aggregate_udf(&ext.name, &ext.payload)?;
+                    expr::WindowFunctionDefinition::AggregateUDF(udaf_function)
+                }
+                (window_expr_node::WindowFunction::ExtensionUdwf(ext), None) => {
+                    let udwf_function = FunctionDecodeCtx::new(ctx)
+                        .decode_window_udf(&ext.name, &ext.payload)?;
+                    expr::WindowFunctionDefinition::WindowUDF(udwf_function)
+                }
+                (
+                    window_expr_node::WindowFunction::ExtensionUdaf(ext)
+                    | window_expr_node::WindowFunction::ExtensionUdwf(ext),
+                    Some(_),
+                ) => {
+                    return Err(internal_datafusion_err!(
+                        "WindowExprNode carries both extension '{}' and legacy fun_definition",
+                        ext.name
+                    )
+                    .into());
                 }
             };
 
@@ -491,15 +517,39 @@ pub fn parse_expr(
             in_list.negated,
         ))),
         ExprType::ScalarUdfExpr(protobuf::ScalarUdfExprNode {
-            fun_name,
+            function,
             args,
             fun_definition,
         }) => {
-            let scalar_fn = match fun_definition {
-                Some(buf) => codec.try_decode_udf(fun_name, buf)?,
-                None => ctx
+            let scalar_fn = match (function, fun_definition) {
+                (
+                    Some(protobuf::scalar_udf_expr_node::Function::Extension(ext)),
+                    None,
+                ) => FunctionDecodeCtx::new(ctx)
+                    .decode_scalar_udf(&ext.name, &ext.payload)?,
+                (
+                    Some(protobuf::scalar_udf_expr_node::Function::Extension(ext)),
+                    Some(_),
+                ) => {
+                    return Err(internal_datafusion_err!(
+                        "ScalarUdfExprNode carries both extension '{}' and legacy fun_definition",
+                        ext.name
+                    )
+                    .into());
+                }
+                (
+                    Some(protobuf::scalar_udf_expr_node::Function::FunName(fun_name)),
+                    Some(buf),
+                ) => codec.try_decode_udf(fun_name, buf)?,
+                (
+                    Some(protobuf::scalar_udf_expr_node::Function::FunName(fun_name)),
+                    None,
+                ) => ctx
                     .udf(fun_name.as_str())
                     .or_else(|_| codec.try_decode_udf(fun_name, &[]))?,
+                (None, _) => {
+                    return Err(Error::required("ScalarUdfExprNode.function"));
+                }
             };
             Ok(Expr::ScalarFunction(expr::ScalarFunction::new_udf(
                 scalar_fn,
@@ -507,15 +557,43 @@ pub fn parse_expr(
             )))
         }
         ExprType::HigherOrderUdfExpr(protobuf::HigherOrderUdfExprNode {
-            fun_name,
+            function,
             args,
             fun_definition,
         }) => {
-            let hof_fn = match fun_definition {
-                Some(buf) => codec.try_decode_higher_order_function(fun_name, buf)?,
-                None => ctx
+            let hof_fn = match (function, fun_definition) {
+                (
+                    Some(protobuf::higher_order_udf_expr_node::Function::Extension(ext)),
+                    None,
+                ) => FunctionDecodeCtx::new(ctx)
+                    .decode_higher_order_udf(&ext.name, &ext.payload)?,
+                (
+                    Some(protobuf::higher_order_udf_expr_node::Function::Extension(ext)),
+                    Some(_),
+                ) => {
+                    return Err(internal_datafusion_err!(
+                        "HigherOrderUdfExprNode carries both extension '{}' and legacy fun_definition",
+                        ext.name
+                    )
+                    .into());
+                }
+                (
+                    Some(protobuf::higher_order_udf_expr_node::Function::FunName(
+                        fun_name,
+                    )),
+                    Some(buf),
+                ) => codec.try_decode_higher_order_function(fun_name, buf)?,
+                (
+                    Some(protobuf::higher_order_udf_expr_node::Function::FunName(
+                        fun_name,
+                    )),
+                    None,
+                ) => ctx
                     .higher_order_function(fun_name.as_str())
                     .or_else(|_| codec.try_decode_higher_order_function(fun_name, &[]))?,
+                (None, _) => {
+                    return Err(Error::required("HigherOrderUdfExprNode.function"));
+                }
             };
             Ok(Expr::HigherOrderFunction(expr::HigherOrderFunction::new(
                 hof_fn,
@@ -523,11 +601,35 @@ pub fn parse_expr(
             )))
         }
         ExprType::AggregateUdfExpr(pb) => {
-            let agg_fn = match &pb.fun_definition {
-                Some(buf) => codec.try_decode_udaf(&pb.fun_name, buf)?,
-                None => ctx
-                    .udaf(&pb.fun_name)
-                    .or_else(|_| codec.try_decode_udaf(&pb.fun_name, &[]))?,
+            let agg_fn = match (&pb.function, &pb.fun_definition) {
+                (
+                    Some(protobuf::aggregate_udf_expr_node::Function::Extension(ext)),
+                    None,
+                ) => FunctionDecodeCtx::new(ctx)
+                    .decode_aggregate_udf(&ext.name, &ext.payload)?,
+                (
+                    Some(protobuf::aggregate_udf_expr_node::Function::Extension(ext)),
+                    Some(_),
+                ) => {
+                    return Err(internal_datafusion_err!(
+                        "AggregateUdfExprNode carries both extension '{}' and legacy fun_definition",
+                        ext.name
+                    )
+                    .into());
+                }
+                (
+                    Some(protobuf::aggregate_udf_expr_node::Function::FunName(fun_name)),
+                    Some(buf),
+                ) => codec.try_decode_udaf(fun_name, buf)?,
+                (
+                    Some(protobuf::aggregate_udf_expr_node::Function::FunName(fun_name)),
+                    None,
+                ) => ctx
+                    .udaf(fun_name)
+                    .or_else(|_| codec.try_decode_udaf(fun_name, &[]))?,
+                (None, _) => {
+                    return Err(Error::required("AggregateUdfExprNode.function"));
+                }
             };
             let null_treatment = match pb.null_treatment {
                 Some(null_treatment) => {

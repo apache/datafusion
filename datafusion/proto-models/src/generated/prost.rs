@@ -1090,8 +1090,6 @@ pub struct InListNode {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AggregateUdfExprNode {
-    #[prost(string, tag = "1")]
-    pub fun_name: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub args: ::prost::alloc::vec::Vec<LogicalExprNode>,
     #[prost(bool, tag = "5")]
@@ -1104,24 +1102,74 @@ pub struct AggregateUdfExprNode {
     pub fun_definition: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(enumeration = "NullTreatment", optional, tag = "7")]
     pub null_treatment: ::core::option::Option<i32>,
+    /// `fun_name` resolves through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "aggregate_udf_expr_node::Function", tags = "1, 8")]
+    pub function: ::core::option::Option<aggregate_udf_expr_node::Function>,
+}
+/// Nested message and enum types in `AggregateUDFExprNode`.
+pub mod aggregate_udf_expr_node {
+    /// `fun_name` resolves through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Function {
+        #[prost(string, tag = "1")]
+        FunName(::prost::alloc::string::String),
+        #[prost(message, tag = "8")]
+        Extension(super::ExtensionFunctionNode),
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScalarUdfExprNode {
-    #[prost(string, tag = "1")]
-    pub fun_name: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub args: ::prost::alloc::vec::Vec<LogicalExprNode>,
     #[prost(bytes = "vec", optional, tag = "3")]
     pub fun_definition: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// `fun_name` resolves through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "scalar_udf_expr_node::Function", tags = "1, 4")]
+    pub function: ::core::option::Option<scalar_udf_expr_node::Function>,
+}
+/// Nested message and enum types in `ScalarUDFExprNode`.
+pub mod scalar_udf_expr_node {
+    /// `fun_name` resolves through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Function {
+        #[prost(string, tag = "1")]
+        FunName(::prost::alloc::string::String),
+        #[prost(message, tag = "4")]
+        Extension(super::ExtensionFunctionNode),
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HigherOrderUdfExprNode {
-    #[prost(string, tag = "1")]
-    pub fun_name: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub args: ::prost::alloc::vec::Vec<LogicalExprNode>,
     #[prost(bytes = "vec", optional, tag = "3")]
     pub fun_definition: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// `fun_name` resolves through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "higher_order_udf_expr_node::Function", tags = "1, 4")]
+    pub function: ::core::option::Option<higher_order_udf_expr_node::Function>,
+}
+/// Nested message and enum types in `HigherOrderUDFExprNode`.
+pub mod higher_order_udf_expr_node {
+    /// `fun_name` resolves through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Function {
+        #[prost(string, tag = "1")]
+        FunName(::prost::alloc::string::String),
+        #[prost(message, tag = "4")]
+        Extension(super::ExtensionFunctionNode),
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Lambda {
@@ -1156,11 +1204,17 @@ pub struct WindowExprNode {
     pub distinct: bool,
     #[prost(message, optional, boxed, tag = "13")]
     pub filter: ::core::option::Option<::prost::alloc::boxed::Box<LogicalExprNode>>,
-    #[prost(oneof = "window_expr_node::WindowFunction", tags = "3, 9")]
+    /// `udaf` and `udwf` resolve through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension_*` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+    #[prost(oneof = "window_expr_node::WindowFunction", tags = "3, 9, 14, 15")]
     pub window_function: ::core::option::Option<window_expr_node::WindowFunction>,
 }
 /// Nested message and enum types in `WindowExprNode`.
 pub mod window_expr_node {
+    /// `udaf` and `udwf` resolve through `FunctionRegistry` or the legacy
+    /// `LogicalExtensionCodec` (using `fun_definition`). `extension_*` resolves
+    /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum WindowFunction {
         /// BuiltInWindowFunction built_in_function = 2;
@@ -1168,6 +1222,10 @@ pub mod window_expr_node {
         Udaf(::prost::alloc::string::String),
         #[prost(string, tag = "9")]
         Udwf(::prost::alloc::string::String),
+        #[prost(message, tag = "14")]
+        ExtensionUdaf(super::ExtensionFunctionNode),
+        #[prost(message, tag = "15")]
+        ExtensionUdwf(super::ExtensionFunctionNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

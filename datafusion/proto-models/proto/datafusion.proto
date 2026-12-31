@@ -677,7 +677,13 @@ message InListNode {
 
 
 message AggregateUDFExprNode {
-  string fun_name = 1;
+  // `fun_name` resolves through `FunctionRegistry` or the legacy
+  // `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+  // through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+  oneof function {
+    string fun_name = 1;
+    ExtensionFunctionNode extension = 8;
+  }
   repeated LogicalExprNode args = 2;
   bool distinct = 5;
   LogicalExprNode filter = 3;
@@ -687,13 +693,25 @@ message AggregateUDFExprNode {
 }
 
 message ScalarUDFExprNode {
-  string fun_name = 1;
+  // `fun_name` resolves through `FunctionRegistry` or the legacy
+  // `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+  // through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+  oneof function {
+    string fun_name = 1;
+    ExtensionFunctionNode extension = 4;
+  }
   repeated LogicalExprNode args = 2;
   optional bytes fun_definition = 3;
 }
 
 message HigherOrderUDFExprNode {
-  string fun_name = 1;
+  // `fun_name` resolves through `FunctionRegistry` or the legacy
+  // `LogicalExtensionCodec` (using `fun_definition`). `extension` resolves
+  // through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
+  oneof function {
+    string fun_name = 1;
+    ExtensionFunctionNode extension = 4;
+  }
   repeated LogicalExprNode args = 2;
   optional bytes fun_definition = 3;
 }
@@ -709,10 +727,15 @@ message LambdaVariable {
 }
 
 message WindowExprNode {
+  // `udaf` and `udwf` resolve through `FunctionRegistry` or the legacy
+  // `LogicalExtensionCodec` (using `fun_definition`). `extension_*` resolves
+  // through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
   oneof window_function {
     // BuiltInWindowFunction built_in_function = 2;
     string udaf = 3;
     string udwf = 9;
+    ExtensionFunctionNode extension_udaf = 14;
+    ExtensionFunctionNode extension_udwf = 15;
   }
   repeated LogicalExprNode exprs = 4;
   repeated LogicalExprNode partition_by = 5;
