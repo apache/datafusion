@@ -28,8 +28,8 @@ class QueryResult:
     row_count: int
 
     @classmethod
-    def load_from(cls, data: Dict[str, Any]) -> QueryResult:
-        return cls(elapsed=data["elapsed"], row_count=data["row_count"])
+    def load_from(cls, data: Dict[str, Any], metric: str) -> QueryResult:
+        return cls(elapsed=data[metric], row_count=data["row_count"])
 
 
 @dataclass
@@ -40,10 +40,10 @@ class QueryRun:
     success: bool = True
 
     @classmethod
-    def load_from(cls, data: Dict[str, Any]) -> QueryRun:
+    def load_from(cls, data: Dict[str, Any], metric: str) -> QueryRun:
         return cls(
             query=data["query"],
-            iterations=[QueryResult(**iteration) for iteration in data["iterations"]],
+            iterations=[QueryResult.load_from(iteration, metric) for iteration in data["iterations"]],
             start_time=data["start_time"],
             success=data.get("success", True),
         )
@@ -215,16 +215,16 @@ class BenchmarkRun:
     queries: List[QueryRun]
 
     @classmethod
-    def load_from(cls, data: Dict[str, Any]) -> BenchmarkRun:
+    def load_from(cls, data: Dict[str, Any], metric: str) -> BenchmarkRun:
         return cls(
             context=Context.load_from(data["context"]),
-            queries=[QueryRun.load_from(result) for result in data["queries"]],
+            queries=[QueryRun.load_from(result, metric) for result in data["queries"]],
         )
 
     @classmethod
-    def load_from_file(cls, path: Path) -> BenchmarkRun:
+    def load_from_file(cls, path: Path, metric: str) -> BenchmarkRun:
         with open(path, "r") as f:
-            return cls.load_from(json.load(f))
+            return cls.load_from(json.load(f), metric)
 
 
 def compare(
@@ -234,9 +234,10 @@ def compare(
     detailed: bool,
     show_ci: bool = True,
     show_times: bool = True,
+    metric: str = "elapsed",
 ) -> None:
-    baseline = BenchmarkRun.load_from_file(baseline_path)
-    comparison = BenchmarkRun.load_from_file(comparison_path)
+    baseline = BenchmarkRun.load_from_file(baseline_path, metric)
+    comparison = BenchmarkRun.load_from_file(comparison_path, metric)
 
     console = Console(width=200)
 
@@ -388,6 +389,14 @@ def main() -> None:
         help="Show the per-query time columns. Use --no-show-times to hide them.",
     )
 
+    compare_parser.add_argument(
+        "--metric",
+        choices=["elapsed", "plan_elapsed", "execute_elapsed"],
+        default="elapsed",
+        help="Time to compare: the whole query, its planning, or its execution. "
+        "Results files from older runners only have the whole query.",
+    )
+
     options = parser.parse_args()
 
     compare(
@@ -397,6 +406,7 @@ def main() -> None:
         options.detailed,
         options.show_ci,
         options.show_times,
+        options.metric,
     )
 
 
