@@ -111,6 +111,10 @@ projection_subquery:    IN / NOT IN / EXISTS subqueries in the SELECT list (see 
                           boolean subquery result and aggregates it, so the cost is the decorrelation plan and not the output size
                           (q07 correlates on '<' instead of '=', so it keeps the nested-loop plan and acts as the control)
                           (data generated inline by the suite's load SQL; knob: PSQ_ROWS)
+filter_or_past_projection: Filters with 3, 10 and 50 OR branches on columns computed in a subquery projection, against the same filter on
+                          plain columns (see https://github.com/apache/datafusion/issues/27631)
+                          (compare planning and execution separately with compare.py --metric)
+                          (data generated inline by the suite's load SQL)
 
 # ClickBench Benchmarks
 clickbench_1:           ClickBench queries against a single parquet file
@@ -287,6 +291,10 @@ main() {
                 projection_subquery)
                     # Data is generated inline by the suite's load SQL.
                     echo "projection_subquery: no external data to generate"
+                    ;;
+                filter_or_past_projection)
+                    # Data is generated inline by the suite's load SQL.
+                    echo "filter_or_past_projection: no external data to generate"
                     ;;
                 grouped_count_distinct)
                     echo "grouped_count_distinct: no external data to generate"
@@ -549,6 +557,9 @@ main() {
                     ;;
                 projection_subquery)
                     run_projection_subquery
+                    ;;
+                filter_or_past_projection)
+                    run_filter_or_past_projection
                     ;;
                 asof_join)
                     run_asof_join
@@ -1066,6 +1077,14 @@ run_null_aware_join() {
 run_projection_subquery() {
     echo "Running projection_subquery benchmark (rows=${PSQ_ROWS:-30000})..."
     run_benchmark_runner projection_subquery projection_subquery --rows "${PSQ_ROWS:-30000}"
+}
+
+# Runs the filter_or_past_projection suite: filters with many OR branches on
+# columns computed in a subquery projection. The load SQL builds both tables
+# inline, so there is no data step.
+run_filter_or_past_projection() {
+    echo "Running filter_or_past_projection benchmark..."
+    run_benchmark_runner filter_or_past_projection filter_or_past_projection
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView
