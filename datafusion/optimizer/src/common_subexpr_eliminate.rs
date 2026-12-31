@@ -854,14 +854,14 @@ fn build_common_expr_project_plan(
     let mut project_exprs = common_exprs
         .into_iter()
         .map(|(expr, expr_alias)| {
-            fields_set.insert(expr_alias.clone());
+            fields_set.insert(Column::from_name(&expr_alias));
             Ok(expr.alias(expr_alias))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    for (qualifier, field) in input.schema().iter() {
-        if fields_set.insert(qualified_name(qualifier, field.name())) {
-            project_exprs.push(Expr::from((qualifier, field)));
+    for column in input.schema().columns() {
+        if fields_set.insert(column.clone()) {
+            project_exprs.push(Expr::Column(column));
         }
     }
 

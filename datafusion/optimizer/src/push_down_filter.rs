@@ -1779,7 +1779,7 @@ pub fn replace_cols_by_name(
 /// Keyed by [`Column`] rather than by its flat name, because a qualified column
 /// `t.a` and an unqualified field named `t.a` are different columns that share a
 /// flat name, and a node can output both.
-fn replace_cols_by_column(
+pub(crate) fn replace_cols_by_column(
     e: Expr,
     replace_map: &HashMap<Column, impl AsRef<Expr>>,
 ) -> Result<Expr> {
