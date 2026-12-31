@@ -296,12 +296,16 @@ pub fn construct_prefix_orderings(
     }
     node.prefixes
         .iter()
-        .filter_map(|chain| {
-            let targets = chain
-                .iter()
-                .map(|key| dependency_map.get(key).and_then(|node| node.target.clone()))
-                .collect::<Option<Vec<_>>>()?;
-            LexOrdering::new(targets)
+        .map(|chain| {
+            // Every key in a prefix is projectable: `construct_dependency_map`
+            // stops a chain at the first non-projectable key, so a missing
+            // target here would hand the caller no prefixes and be read as this
+            // key leading an ordering -- dropping a Sort that is needed.
+            let targets = chain.iter().map(|key| {
+                let target = dependency_map.get(key).and_then(|node| node.target.clone());
+                target.expect("keys in a prefix are projectable")
+            });
+            LexOrdering::new(targets).expect("prefix is not empty")
         })
         .collect()
 }
@@ -1889,57 +1893,55 @@ mod tests {
         Ok(())
     }
 
-    /// A projection that keeps a sort key and also casts it with an
-    /// order-preserving cast (so the cast is ordered as well) must not re-mention
-    /// a column once it is already constant. For the declared ordering
-    /// `[c0, c1, c2]` projected as the identity plus `CAST(ci)` as `xi`, each
-    /// position may be read as `ci` or its cast `xi`, giving exactly the eight
-    /// respellings and nothing longer: an ordering such as `c0, c1, x0, x2`,
-    /// which re-mentions `c0` through `x0` after `c0` is fixed, is redundant and
-    /// must not appear. See <https://github.com/apache/datafusion/issues/28705>.
     #[test]
-    fn project_over_cast_respellings_keeps_only_outermost_keys() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("c0", DataType::Int32, true),
-            Field::new("c1", DataType::Int32, true),
-            Field::new("c2", DataType::Int32, true),
-        ]));
-        let mut input = EquivalenceProperties::new(Arc::clone(&schema));
-        let ordering: Vec<PhysicalSortExpr> = ["c0", "c1", "c2"]
-            .into_iter()
-            .map(|name| parse_sort_expr(name, &schema))
+    fn project_five_cast_keys_to_32_orderings() -> Result<()> {
+        // Five declared sort keys, each projected both raw (`ci`) and cast to a
+        // wider type (`xi`). A source `CAST(ci)` reads both `ci` and `CAST(ci)`,
+        // but its ordering comes from the outermost `CAST(ci)`, so collecting
+        // the inner `ci` would only re-mention an already-constant column. With
+        // the outermost-key rule the projection is exactly the 2^5 = 32
+        // respellings {c0,x0} x ... x {c4,x4}; without it this source projects
+        // to 312 orderings (apache/datafusion#28705).
+        let fields: Vec<Field> = (0..5)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int32, true))
             .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let ordering: Vec<PhysicalSortExpr> = (0..5)
+            .map(|i| parse_sort_expr(&format!("c{i}"), &schema))
+            .collect();
+        let mut input = EquivalenceProperties::new(Arc::clone(&schema));
         input.add_ordering(ordering);
 
         // Identity projection of every column, plus an order-preserving cast of
-        // each to a wider type (`ci` -> `xi`).
+        // each to a wider type (`ci` at index 2*i, `xi` at index 2*i + 1).
         let mut proj: Vec<(Arc<dyn PhysicalExpr>, String)> = vec![];
-        for name in ["c0", "c1", "c2"] {
-            let c = col(name, &schema)?;
-            proj.push((Arc::clone(&c), name.to_string()));
+        for i in 0..5 {
+            let c = col(&format!("c{i}"), &schema)?;
+            proj.push((Arc::clone(&c), format!("c{i}")));
             let cast: Arc<dyn PhysicalExpr> =
                 Arc::new(CastExpr::new(c, DataType::Int64, None));
-            proj.push((cast, name.replace('c', "x")));
+            proj.push((cast, format!("x{i}")));
         }
         let mapping = ProjectionMapping::try_new(proj, &schema)?;
         let projected = input.project(&mapping, output_schema(&mapping, &schema)?);
 
-        // Exactly the 2^3 respellings {c0,x0} x {c1,x1} x {c2,x2}; without the
-        // outermost-key pruning this also contains redundant orderings that
-        // re-mention an already-constant column (e.g. `c0, c1, x0, x2`).
-        assert_eq!(
-            sorted_orderings(&projected),
-            vec![
-                "c0@0 ASC, c1@2 ASC, c2@4 ASC",
-                "c0@0 ASC, c1@2 ASC, x2@5 ASC",
-                "c0@0 ASC, x1@3 ASC, c2@4 ASC",
-                "c0@0 ASC, x1@3 ASC, x2@5 ASC",
-                "x0@1 ASC, c1@2 ASC, c2@4 ASC",
-                "x0@1 ASC, c1@2 ASC, x2@5 ASC",
-                "x0@1 ASC, x1@3 ASC, c2@4 ASC",
-                "x0@1 ASC, x1@3 ASC, x2@5 ASC",
-            ]
-        );
+        // The exact 2^5 respellings: bit i of the mask picks `xi` over `ci`.
+        let mut expected: Vec<String> = (0..32u32)
+            .map(|mask| {
+                (0..5)
+                    .map(|i| {
+                        if mask & (1 << i) == 0 {
+                            format!("c{i}@{} ASC", 2 * i)
+                        } else {
+                            format!("x{i}@{} ASC", 2 * i + 1)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(sorted_orderings(&projected), expected);
         Ok(())
     }
 
