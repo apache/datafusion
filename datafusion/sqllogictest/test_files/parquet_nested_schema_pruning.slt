@@ -196,6 +196,9 @@ LOCATION 'test_files/scratch/parquet_nested_schema_pruning/wide.parquet';
 statement error DataFusion error: Execution error: Cannot cast column 's'
 SELECT s FROM no_overlap;
 
+statement error no field name overlap
+SELECT s['not_in_file'] FROM no_overlap;
+
 statement ok
 DROP TABLE no_overlap;
 
