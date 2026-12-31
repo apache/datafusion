@@ -172,7 +172,6 @@ impl JoinIndexMap {
     /// with the `random_state` of this index. So a filter of these hashes keeps
     /// every probe row that has a match, except a row with a NULL key: a single
     /// NULL key has no hash here.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn for_each_distinct_hash(&self, f: &mut dyn FnMut(u64)) {
         self.index.for_each_distinct_hash(&self.random_state, f)
     }

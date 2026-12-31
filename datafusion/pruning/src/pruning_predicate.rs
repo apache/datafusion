@@ -39,7 +39,7 @@ use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
-use datafusion_physical_plan::joins::HashTableLookupExpr;
+use datafusion_physical_plan::joins::BloomFilterExpr;
 use datafusion_physical_plan::joins::key_range_bitmap::KeyRangeBitmap;
 use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 
@@ -1782,7 +1782,7 @@ fn min_max_non_null_exprs<R: StatisticsResolver>(
     statistics
 }
 
-/// Builds a "may match" expression for a [`HashTableLookupExpr`] (a large join
+/// Builds a "may match" expression for a [`BloomFilterExpr`] (a large join
 /// build side pushed down as an opaque membership test) with key-range bitmap
 /// `bitmap`: tests container min/max stats against the build side's key-range
 /// bitmap, which is fixed size and built once with the join's build side.
@@ -2159,23 +2159,22 @@ fn build_predicate_expression<R: StatisticsResolver>(
             return unhandled_hook.handle(expr);
         }
     }
-    if let Some(lookup) = expr.downcast_ref::<HashTableLookupExpr>() {
-        return lookup
+    if let Some(bloom) = expr.downcast_ref::<BloomFilterExpr>() {
+        return bloom
             .pruning_bitmap()
             .and_then(|bitmap| {
                 build_key_range_bitmap_pruning_expr(
                     bitmap,
-                    &lookup.children(),
+                    &bloom.children(),
                     ctx,
                     required_columns,
                 )
             })
             .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
-    // A partitioned hash join hides its per-partition filters under a `CASE` on the
-    // repartition hash. A row takes exactly one branch, so a container may match
-    // only if some branch may: the branches' disjunction is a sound relaxation, and
-    // the `WHEN`s (a hash, which no statistics describe) can be dropped.
+    // A row takes exactly one branch of a `CASE`, so a container may match only
+    // if some branch may: the branches' disjunction is a sound relaxation, and
+    // the `WHEN`s can be dropped.
     if let Some(case) = expr.downcast_ref::<phys_expr::CaseExpr>() {
         // Only a Boolean `CASE` is a predicate; anything else is a value for
         // whatever compares it to handle.
