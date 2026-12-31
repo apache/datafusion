@@ -28,6 +28,7 @@ use crate::equivalence::{
     OrderingEquivalenceClass, ProjectionMapping,
 };
 use crate::expressions::{Column, Literal, with_new_schema};
+use crate::projection::ProjectionExprs;
 use crate::{
     ConstExpr, LexOrdering, LexRequirement, PhysicalExpr, PhysicalSortExpr,
     PhysicalSortRequirement,
@@ -1695,6 +1696,75 @@ impl EquivalenceProperties {
         // through the checked entry point would reproject it under
         // `debug_assertions` for nothing.
         self.project_with_eq_group_unchecked(mapping, output_schema, eq_group)
+    }
+
+    fn only_ranges(&self) -> bool {
+        self.eq_group.is_empty()
+            && self.oeq_class.is_empty()
+            && self.geq_class.is_empty()
+            && self.constraints.is_empty()
+            && self.functional_dependencies.is_empty()
+    }
+
+    /// Whether pruning trailing fields preserved all facts about the retained
+    /// fields. Only unordered inputs with at most column ranges qualify.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_pruned_prefix_of(&self, previous: &Self) -> bool {
+        let width = self.schema.fields().len();
+        width < previous.schema.fields().len()
+            && self.only_ranges()
+            && previous.only_ranges()
+            && self.schema.metadata() == previous.schema.metadata()
+            && previous.schema.fields().starts_with(self.schema.fields())
+            && match (&self.column_ranges, &previous.column_ranges) {
+                (Some(new), Some(old)) => (0..width).all(|i| new.get(&i) == old.get(&i)),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Project existing column ranges without building a mapping when a file
+    /// scan selects distinct columns in schema order and has no other facts.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_project_column_ranges(
+        &self,
+        projection: &ProjectionExprs,
+    ) -> Option<Self> {
+        if !self.only_ranges() {
+            return None;
+        }
+        let mut previous = None;
+        let mut ranges = ColumnRanges::default();
+        for (target, expr) in projection.iter().enumerate() {
+            let column = expr.expr.downcast_ref::<Column>()?;
+            let index = column.index();
+            // Repeated columns introduce an equivalence class in the output.
+            if previous.is_some_and(|i| i >= index)
+                || self.schema.fields().get(index)?.name() != column.name()
+            {
+                return None;
+            }
+            previous = Some(index);
+            if let Some(range) = self.column_ranges.as_ref().and_then(|r| r.get(&index)) {
+                ranges.insert(target, range.clone());
+            }
+        }
+        let mut result =
+            Self::new(Arc::new(projection.project_schema(&self.schema).ok()?));
+        result.column_ranges = (!ranges.is_empty()).then(|| Arc::new(ranges));
+        Some(result)
     }
 
     /// Projects `self`, reusing `cached`'s already-projected equivalence group

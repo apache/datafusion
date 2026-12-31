@@ -518,15 +518,22 @@ impl ExecutionPlan for DataSourceExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        match self
-            .data_source
-            .try_swapping_with_projection(projection.projection_expr())?
-        {
-            Some(new_data_source) => {
-                Ok(Some(Arc::new(DataSourceExec::new(new_data_source))))
-            }
-            None => Ok(None),
+        self.try_project(projection.projection_expr())
+    }
+
+    fn try_project_columns(
+        self: Arc<Self>,
+        indices: &[usize],
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let exprs = ProjectionExprs::from_indices(indices, &self.schema());
+        if let Some(scan) = self.try_project(&exprs)? {
+            return Ok(Some(scan));
         }
+        // The source already declined the projection. Don't offer it a second time.
+        Ok(Some(Arc::new(ProjectionExec::try_new(
+            exprs.iter().cloned(),
+            self,
+        )?)))
     }
 
     fn handle_child_pushdown_result(
@@ -621,6 +628,16 @@ impl ExecutionPlan for DataSourceExec {
 }
 
 impl DataSourceExec {
+    fn try_project(
+        &self,
+        exprs: &ProjectionExprs,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(self
+            .data_source
+            .try_swapping_with_projection(exprs)?
+            .map(|source| Arc::new(Self::new(source)) as Arc<dyn ExecutionPlan>))
+    }
+
     pub fn from_data_source(data_source: impl DataSource + 'static) -> Arc<Self> {
         Arc::new(Self::new(Arc::new(data_source)))
     }

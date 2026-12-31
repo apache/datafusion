@@ -21,9 +21,9 @@ use crate::{
 };
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBufferBuilder, FixedSizeListArray, Int64Array,
-    LargeListArray, LargeListViewArray, ListArray, ListViewArray, PrimitiveArray, Scalar,
-    StructArray, new_null_array,
+    Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray,
+    LargeListViewArray, ListArray, ListViewArray, PrimitiveArray, Scalar, StructArray,
+    new_null_array,
 };
 use arrow::compute::kernels::length::length;
 use arrow::compute::kernels::zip::zip;
@@ -103,48 +103,47 @@ impl UnnestExec {
         struct_column_indices: &[usize],
         schema: &SchemaRef,
     ) -> Result<PlanProperties> {
-        // Find out which indices are not unnested, such that they can be copied over from the input plan
         let input_schema = input.schema();
-        let mut unnested_indices = BooleanBufferBuilder::new(input_schema.fields().len());
-        unnested_indices.append_n(input_schema.fields().len(), false);
-        for list_unnest in list_column_indices {
-            unnested_indices.set_bit(list_unnest.index_in_input_schema, true);
+        // Each requested list depth produces one column, even for the same input.
+        let mut unnest_widths = vec![None; input_schema.fields().len()];
+        for list in list_column_indices {
+            *unnest_widths[list.index_in_input_schema].get_or_insert(0) += 1;
         }
-        for struct_unnest in struct_column_indices {
-            unnested_indices.set_bit(*struct_unnest, true)
+        for &idx in struct_column_indices {
+            let data_type = input_schema.field(idx).data_type();
+            let DataType::Struct(fields) = data_type else {
+                return internal_err!(
+                    "expecting column {idx} from input plan to be a struct, got {data_type}"
+                );
+            };
+            unnest_widths[idx] = Some(fields.len());
         }
-        let unnested_indices = unnested_indices.finish();
-        let non_unnested_indices: Vec<usize> = (0..input_schema.fields().len())
-            .filter(|idx| !unnested_indices.value(*idx))
-            .collect();
 
-        // Manually build projection mapping from non-unnested input columns to their positions in the output
-        let input_schema = input.schema();
-        let projection_mapping: ProjectionMapping = non_unnested_indices
-            .iter()
-            .map(|&input_idx| {
-                // Find what index the input column has in the output schema
-                let input_field = input_schema.field(input_idx);
-                let output_idx = schema
-                    .fields()
-                    .iter()
-                    .position(|output_field| output_field.name() == input_field.name())
-                    .ok_or_else(|| {
-                        exec_datafusion_err!(
-                            "Non-unnested column '{}' must exist in output schema",
-                            input_field.name()
-                        )
-                    })?;
-
-                let input_col = Arc::new(Column::new(input_field.name(), input_idx))
-                    as Arc<dyn PhysicalExpr>;
-                let target_col = Arc::new(Column::new(input_field.name(), output_idx))
-                    as Arc<dyn PhysicalExpr>;
-                // Use From<Vec<(Arc<dyn PhysicalExpr>, usize)>> for ProjectionTargets
-                let targets = vec![(target_col, output_idx)].into();
-                Ok((input_col, targets))
-            })
-            .collect::<Result<ProjectionMapping>>()?;
+        // A join can produce duplicate names. Only positions identify which column
+        // carries an ordering or partitioning through the expansion.
+        let mut output_idx = 0;
+        let mut mapping = Vec::new();
+        for (input_idx, width) in unnest_widths.into_iter().enumerate() {
+            if let Some(width) = width {
+                output_idx += width;
+                continue;
+            }
+            let name = input_schema.field(input_idx).name();
+            if schema
+                .fields()
+                .get(output_idx)
+                .is_none_or(|f| f.name() != name)
+            {
+                return exec_err!(
+                    "Non-unnested column '{name}' must exist in output schema"
+                );
+            }
+            let source = Arc::new(Column::new(name, input_idx)) as Arc<dyn PhysicalExpr>;
+            let target = Arc::new(Column::new(name, output_idx)) as Arc<dyn PhysicalExpr>;
+            mapping.push((source, vec![(target, output_idx)].into()));
+            output_idx += 1;
+        }
+        let projection_mapping: ProjectionMapping = mapping.into_iter().collect();
 
         // Create the unnest's equivalence properties by copying the input plan's equivalence properties
         // for the unaffected columns. Except for the constraints, which are removed entirely because
@@ -207,6 +206,12 @@ impl DisplayAs for UnnestExec {
 impl ExecutionPlan for UnnestExec {
     fn name(&self) -> &'static str {
         "UnnestExec"
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        // Each input row expands to consecutive output rows, so the order of the
+        // input columns that pass through is kept.
+        vec![true]
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {

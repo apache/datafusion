@@ -980,6 +980,9 @@ impl DataSource for FileScanConfig {
         }
 
         if let Some(projection) = self.file_source.projection() {
+            if let Some(projected) = eq_properties.try_project_column_ranges(projection) {
+                return projected;
+            }
             match (
                 projection.project_schema(schema),
                 projection.projection_mapping(schema),
@@ -2535,6 +2538,62 @@ mod tests {
                 config.expr_adapter_factory,
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_scan_columns_remaps_ranges_and_keeps_duplicate_equivalences() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let statistics = Statistics {
+            column_statistics: [7_i64, 19]
+                .map(|max| {
+                    ColumnStatistics::new_unknown()
+                        .with_min_value(Precision::Exact(0_i64.into()))
+                        .with_max_value(Precision::Exact(max.into()))
+                })
+                .to_vec(),
+            ..Statistics::new_unknown(&schema)
+        };
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(MockSource::new(Arc::clone(&schema))),
+        )
+        .with_statistics(statistics)
+        .build();
+        for indices in [&[1][..], &[1, 1]] {
+            let projection = ProjectionExprs::from_indices(indices, &schema);
+            let projected = config
+                .try_swapping_with_projection(&projection)?
+                .unwrap()
+                .eq_properties();
+            let b = Arc::new(Column::new("b", 0)) as Arc<dyn PhysicalExpr>;
+            assert_eq!(
+                projected.get_expr_properties(Arc::clone(&b)).range.upper(),
+                &ScalarValue::from(19_i64)
+            );
+            if indices.len() == 2 {
+                let other = Arc::new(Column::new("b", 1)) as Arc<dyn PhysicalExpr>;
+                assert!(projected.eq_group().exprs_equal(&b, &other));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn project_columns_when_source_declines_pushdown() -> Result<()> {
+        let schema = aggr_test_schema();
+        let source = Arc::new(InexactSortPushdownSource::new(TableSchema::from(&schema)));
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .build();
+        let scan = DataSourceExec::from_data_source(config);
+        let projected = scan.try_project_columns(&[1, 3])?.unwrap();
+        assert_eq!(projected.schema().as_ref(), &schema.project(&[1, 3])?);
+        assert_eq!(projected.children()[0].schema(), schema);
         Ok(())
     }
 

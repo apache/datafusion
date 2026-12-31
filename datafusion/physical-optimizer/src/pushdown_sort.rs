@@ -45,6 +45,7 @@
 //! [`LimitPushdown`]: crate::limit_pushdown::LimitPushdown
 
 use crate::PhysicalOptimizerRule;
+use crate::enforce_sorting::sort_pushdown::sort_pushdown_input_orderings_satisfied;
 use crate::limit_pushdown::push_down_limits;
 use crate::optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
@@ -97,7 +98,7 @@ impl PhysicalOptimizerRule for PushdownSort {
 
         let buffer_capacity = config.execution.sort_pushdown_buffer_capacity;
         with_statistics_context(context, |stats_ctx| {
-            pushdown_sorts(plan, buffer_capacity, stats_ctx)
+            pushdown_sorts(plan, buffer_capacity, stats_ctx).data()
         })
     }
 
@@ -110,14 +111,13 @@ impl PhysicalOptimizerRule for PushdownSort {
     }
 }
 
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn pushdown_sorts(
     plan: Arc<dyn ExecutionPlan>,
     buffer_capacity: usize,
     stats_ctx: &StatisticsContext,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    // Use transform_down to find and optimize all SortExec nodes (including nested ones)
-    // Also handles SPM → SortExec pattern to insert BufferExec when sort is eliminated
-    plan.transform_down(|plan: Arc<dyn ExecutionPlan>| {
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let pushdown = |plan: Arc<dyn ExecutionPlan>| -> Result<_> {
         // Pattern 1: SPM → SortExec(preserve_partitioning)
         // When we eliminate the SortExec, SPM loses its memory buffer and reads
         // directly from I/O-bound sources. Insert a BufferExec to compensate.
@@ -311,8 +311,24 @@ fn pushdown_sorts(
                 Ok(Transformed::no(plan))
             }
         }
-    })
-    .data()
+    };
+    let updated = pushdown(Arc::clone(&plan))?.transform_children(|node| {
+        node.map_children(|child| pushdown_sorts(child, buffer_capacity, stats_ctx))
+    })?;
+    // A projection can hide a scan's exact ordering. Check after rebuilding:
+    // a merge still needs that ordering, but an aggregate may no longer need it.
+    if updated.transformed {
+        let children = updated
+            .data
+            .children()
+            .into_iter()
+            .map(Arc::as_ref)
+            .collect::<Vec<_>>();
+        if !sort_pushdown_input_orderings_satisfied(updated.data.as_ref(), &children)? {
+            return Ok(Transformed::no(plan));
+        }
+    }
+    Ok(updated)
 }
 
 /// Whether a merge with `merge_fetch` returns the same rows when the

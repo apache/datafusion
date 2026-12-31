@@ -946,6 +946,22 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         Ok(None)
     }
 
+    /// Project a subset of output columns without first building a `ProjectionExec`.
+    /// Return `None` to use the normal projection pushdown path.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn try_project_columns(
+        self: Arc<Self>,
+        _indices: &[usize],
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(None)
+    }
+
     /// Collect filters that this node can push down to its children.
     /// Filters that are being pushed down from parents are passed in,
     /// and the node may generate additional filters to push down.
