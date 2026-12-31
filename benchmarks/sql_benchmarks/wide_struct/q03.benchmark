@@ -1,0 +1,7 @@
+template sql_benchmarks/wide_struct/wide_struct.benchmark.template
+QUERY_ID=03
+CASE=wide_matching
+WIDTH=4096
+PRESENT=304
+TOTAL=9824
+RESULT=matching

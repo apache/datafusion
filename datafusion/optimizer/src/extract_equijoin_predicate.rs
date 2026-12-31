@@ -50,24 +50,25 @@ impl OptimizerRule for ExtractEquijoinPredicate {
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
-            LogicalPlan::Join(Join {
-                left,
-                right,
-                mut on,
-                filter: Some(expr),
-                join_type,
-                join_constraint,
-                schema,
-                null_equality,
-                null_aware,
-                null_aware_value_keys,
-            }) => {
+            LogicalPlan::Join(mut join) => {
+                let Some(expr) = join.filter.take() else {
+                    return Ok(Transformed::no(LogicalPlan::Join(join)));
+                };
+                let op = join.on_operator();
+                let Join {
+                    left,
+                    right,
+                    mut on,
+                    filter: _,
+                    join_type,
+                    join_constraint,
+                    schema,
+                    null_equality,
+                    null_aware,
+                    null_aware_value_keys,
+                } = join;
                 let left_schema = left.schema();
                 let right_schema = right.schema();
-                let op = match null_equality {
-                    NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
-                    NullEquality::NullEqualsNothing => Operator::Eq,
-                };
                 let (equijoin_predicates, non_equijoin_expr) =
                     split_op_and_other_join_predicates(
                         expr,

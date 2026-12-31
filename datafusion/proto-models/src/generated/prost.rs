@@ -2587,8 +2587,6 @@ pub struct PartitionedFile {
     pub e_tag: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "11")]
     pub version: ::core::option::Option<::prost::alloc::string::String>,
-    #[prost(message, optional, tag = "12")]
-    pub table_reference: ::core::option::Option<TableReference>,
 }
 /// An entry of `PartitionedFile::extensions`.
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -761,9 +761,15 @@ async fn run_simple_benchmark(
         }
         let ms = elapsed.as_secs_f64() * 1000.0;
 
-        println!("{case_name} iteration {iteration}: {ms:.1} ms, {row_count} rows");
+        let phases = benchmark.last_phase_timings();
+        let plan_ms = phases.plan.as_secs_f64() * 1000.0;
+        let execute_ms = phases.execute.as_secs_f64() * 1000.0;
 
-        run.write_iter(elapsed, row_count);
+        println!(
+            "{case_name} iteration {iteration}: {ms:.1} ms (plan {plan_ms:.1} ms, execute {execute_ms:.1} ms), {row_count} rows"
+        );
+
+        run.write_iter(elapsed, phases, row_count);
     }
 
     print_memory_stats(&*ctx.runtime_env().memory_pool);

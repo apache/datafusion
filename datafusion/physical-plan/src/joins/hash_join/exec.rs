@@ -3059,22 +3059,17 @@ fn transfer_filter_across_keys(
 /// Determines which sides of a join are "preserved" for filter pushdown.
 ///
 /// A preserved side means filters on that side's columns can be safely pushed
-/// below the join. This mostly mirrors the logical optimizer's `lr_is_preserved`;
-/// semi joins additionally allow join-key filters on the non-output side.
+/// below the join. This is [`JoinType::lr_is_preserved`], except that semi joins
+/// additionally allow join-key filters on the non-output side.
 fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
     match join_type {
-        JoinType::Inner => (true, true),
-        JoinType::Left => (true, false),
-        JoinType::Right => (false, true),
-        JoinType::Full => (false, false),
         // A semi join emits only matched rows, so pruning either input by a
         // filter its output satisfies is exact. The non-output side has no
         // output columns, so the column routing sends it nothing but
         // column-free filters; key filters reach it through the transfer in
         // `HashJoinExec::gather_filters_for_pushdown`.
         JoinType::LeftSemi | JoinType::RightSemi => (true, true),
-        JoinType::LeftAnti | JoinType::LeftMark => (true, false),
-        JoinType::RightAnti | JoinType::RightMark => (false, true),
+        _ => join_type.lr_is_preserved(),
     }
 }
 

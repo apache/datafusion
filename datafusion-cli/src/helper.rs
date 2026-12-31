@@ -2,14 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Helper that helps with interactive editing, including multi-line parsing and validation,
-//! and auto-completion for file name during creating external table.
+//! Interactive SQL editing, validation, and completion of table names and file paths.
 
 use std::borrow::Cow;
 use std::cell::Cell;
 
+use crate::complete::{SqlAutocompleter, SqlCompleter};
 use crate::highlighter::{Color, NoSyntaxHighlighter, SyntaxHighlighter};
 
+use datafusion::execution::context::SessionState;
 use datafusion::sql::parser::{DFParser, DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion_common::config::{Dialect, SqlParserOptions};
@@ -28,6 +29,7 @@ pub struct CliHelper {
     completer: FilenameCompleter,
     dialect: Dialect,
     recursion_limit: usize,
+    sql_completer: Box<dyn SqlCompleter>,
     highlighter: Box<dyn Highlighter>,
     /// Tracks whether to show the default hint. Set to `false` once the user
     /// types anything, so the hint doesn't reappear after deleting back to
@@ -46,9 +48,20 @@ impl CliHelper {
             completer: FilenameCompleter::new(),
             dialect: *dialect,
             recursion_limit: SqlParserOptions::default().recursion_limit.get(),
+            sql_completer: Box::new(SqlAutocompleter::default()),
             highlighter,
             show_hint: Cell::new(true),
         }
+    }
+
+    pub(crate) fn set_session_state(&mut self, state: SessionState) {
+        self.set_parser_options(&state.config_options().sql_parser);
+        self.sql_completer.set_session_state(state);
+    }
+
+    /// Replace the default SQL completer.
+    pub fn set_sql_completer(&mut self, sql_completer: Box<dyn SqlCompleter>) {
+        self.sql_completer = sql_completer;
     }
 
     pub fn set_dialect(&mut self, dialect: &Dialect) {
@@ -162,7 +175,10 @@ impl Completer for CliHelper {
         if is_open_quote_for_location(line, pos) {
             self.completer.complete(line, pos, ctx)
         } else {
-            Ok((0, Vec::new()))
+            Ok(self
+                .sql_completer
+                .try_complete(line, pos)
+                .unwrap_or_default())
         }
     }
 }
@@ -212,10 +228,148 @@ pub(crate) fn split_from_semicolon(sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, Cursor};
+    use std::sync::Arc;
 
     use super::*;
 
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::RecordBatch;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_common::TableReference;
     use datafusion_common::config::ConfigNonZeroUsize;
+    use rustyline::history::DefaultHistory;
+
+    #[test]
+    fn table_name_completion() {
+        let config =
+            SessionConfig::new().with_default_catalog_and_schema("demo", "sales");
+        let session = SessionContext::new_with_config(config);
+        let mut helper = CliHelper::default();
+        helper.set_session_state(session.state());
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let complete = |line: &str, pos| {
+            let (start, pairs) = helper.complete(line, pos, &ctx).unwrap();
+            let names = pairs.into_iter().map(|p| p.replacement).collect::<Vec<_>>();
+            (start, names)
+        };
+
+        let sql = "SELECT * FROM ";
+        assert!(complete(sql, sql.len()).1.is_empty());
+        for name in [
+            "orders",
+            "customers",
+            "order",
+            "where",
+            "table",
+            "unnest",
+            "interval",
+            "customer orders",
+            "MixedCase",
+        ] {
+            let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+            session
+                .register_batch(TableReference::bare(name), batch)
+                .unwrap();
+        }
+        let (start, names) = complete(sql, sql.len());
+        assert_eq!(start, sql.len());
+        assert_eq!(names, ["customers", "orders"]);
+
+        let query = "SELECT * FROM ord";
+        let (start, names) = complete(query, query.len());
+        assert_eq!(&query[start..], "ord");
+        assert_eq!(names, ["orders"]);
+
+        let query = "select 'é'\nfrom OR;";
+        let (start, names) = complete(query, query.len() - 1);
+        assert_eq!(&query[start..], "OR;");
+        assert_eq!(names, ["orders"]);
+
+        for line in [
+            "SELECT * FROM orders ",
+            "SELECT * FROM orders WHERE ord",
+            "SELECT * FROM orders AS ord",
+            "SELECT * FROM customers JOIN ord",
+            "SELECT * FROM customers, ord",
+            "SELECT * FROM public.ord",
+            "SELECT * FROM \"orders\"",
+            "SELECT * FROM -- ord",
+            "SELECT * -- FROM ord",
+            "SELECT 'FROM ord'",
+            "SELECT extract(year FROM ord",
+            "SELECT * FROM orders WHERE id IS DISTINCT FROM ord",
+        ] {
+            assert!(complete(line, line.len()).1.is_empty(), "{line}");
+        }
+        assert!(complete("SELECT * FROM orders", sql.len() + 2).1.is_empty());
+
+        session.deregister_table("orders").unwrap();
+        assert_eq!(complete(sql, sql.len()).1, ["customers"]);
+    }
+
+    #[test]
+    fn requested_table_name_prefixes_complete() {
+        let session = SessionContext::new();
+        for name in ["data", "region", "part", "logs", "metrics"] {
+            let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+            session
+                .register_batch(TableReference::bare(name), batch)
+                .unwrap();
+        }
+
+        let mut helper = CliHelper::default();
+        helper.set_session_state(session.state());
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        for (name, input, prefix) in [
+            ("data", "SELECT * FROM da", "da"),
+            ("region", "SELECT * FROM reg", "reg"),
+            ("part", "SELECT * FROM par", "par"),
+            ("logs", "SELECT * FROM lo", "lo"),
+            ("metrics", "SELECT * FROM met", "met"),
+        ] {
+            let (start, pairs) = helper.complete(input, input.len(), &ctx).unwrap();
+            assert_eq!(&input[start..], prefix);
+            assert_eq!(
+                pairs
+                    .into_iter()
+                    .map(|pair| pair.replacement)
+                    .collect::<Vec<_>>(),
+                [name]
+            );
+        }
+    }
+
+    #[test]
+    fn cli_helper_uses_custom_sql_completer() {
+        struct FixedSqlCompleter;
+
+        impl SqlCompleter for FixedSqlCompleter {
+            fn try_complete(
+                &self,
+                _line: &str,
+                _pos: usize,
+            ) -> Option<(usize, Vec<Pair>)> {
+                Some((
+                    0,
+                    vec![Pair {
+                        display: "custom".to_owned(),
+                        replacement: "custom".to_owned(),
+                    }],
+                ))
+            }
+        }
+
+        let mut helper = CliHelper::default();
+        helper.set_sql_completer(Box::new(FixedSqlCompleter));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let (_, pairs) = helper.complete("SELECT", 6, &ctx).unwrap();
+        assert_eq!(pairs[0].replacement, "custom");
+    }
 
     fn readline_direct(
         mut reader: impl BufRead,
