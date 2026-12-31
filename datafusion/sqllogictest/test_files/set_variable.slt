@@ -421,6 +421,14 @@ datafusion.format.date_format %Y-%m-%d
 statement ok
 SET datafusion.format.datetime_format = '%Y/%m/%d %H:%M:%S'
 
+statement error
+SET datafusion.format.datetime_format = "%"
+----
+DataFusion error: Error setting config datafusion.format.datetime_format
+caused by
+Invalid or Unsupported Configuration: Invalid format: bad or unsupported format string
+
+
 query TT
 SHOW datafusion.format.datetime_format
 ----
