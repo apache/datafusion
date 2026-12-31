@@ -402,6 +402,22 @@ CREATE OR REPLACE TABLE if not exists y AS VALUES (7,8);
 statement ok
 DROP TABLE y
 
+# The query reads the table it replaces
+statement ok
+CREATE TABLE y AS VALUES (1), (2);
+
+statement ok
+CREATE OR REPLACE TABLE y AS SELECT column1 * 10 AS column1 FROM y;
+
+query I rowsort
+SELECT * FROM y
+----
+10
+20
+
+statement ok
+DROP TABLE y
+
 
 # drop_view_cant_drop_table
 statement ok
