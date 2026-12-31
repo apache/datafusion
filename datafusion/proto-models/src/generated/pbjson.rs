@@ -6932,12 +6932,18 @@ impl serde::Serialize for EmptyExecNode {
         if self.partitions != 0 {
             len += 1;
         }
+        if !self.sort_information.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.EmptyExecNode", len)?;
         if let Some(v) = self.schema.as_ref() {
             struct_ser.serialize_field("schema", v)?;
         }
         if self.partitions != 0 {
             struct_ser.serialize_field("partitions", &self.partitions)?;
+        }
+        if !self.sort_information.is_empty() {
+            struct_ser.serialize_field("sortInformation", &self.sort_information)?;
         }
         struct_ser.end()
     }
@@ -6951,12 +6957,15 @@ impl<'de> serde::Deserialize<'de> for EmptyExecNode {
         const FIELDS: &[&str] = &[
             "schema",
             "partitions",
+            "sort_information",
+            "sortInformation",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Schema,
             Partitions,
+            SortInformation,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -6980,6 +6989,7 @@ impl<'de> serde::Deserialize<'de> for EmptyExecNode {
                         match value {
                             "schema" => Ok(GeneratedField::Schema),
                             "partitions" => Ok(GeneratedField::Partitions),
+                            "sortInformation" | "sort_information" => Ok(GeneratedField::SortInformation),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -7001,6 +7011,7 @@ impl<'de> serde::Deserialize<'de> for EmptyExecNode {
             {
                 let mut schema__ = None;
                 let mut partitions__ = None;
+                let mut sort_information__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Schema => {
@@ -7017,11 +7028,18 @@ impl<'de> serde::Deserialize<'de> for EmptyExecNode {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::SortInformation => {
+                            if sort_information__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sortInformation"));
+                            }
+                            sort_information__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(EmptyExecNode {
                     schema: schema__,
                     partitions: partitions__.unwrap_or_default(),
+                    sort_information: sort_information__.unwrap_or_default(),
                 })
             }
         }

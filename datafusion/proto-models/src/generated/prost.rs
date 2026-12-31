@@ -2309,6 +2309,8 @@ pub struct EmptyExecNode {
     /// plans encoded before this field existed decode to the previous default.
     #[prost(uint32, tag = "2")]
     pub partitions: u32,
+    #[prost(message, repeated, tag = "3")]
+    pub sort_information: ::prost::alloc::vec::Vec<PhysicalSortExprNodeCollection>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PlaceholderRowExecNode {

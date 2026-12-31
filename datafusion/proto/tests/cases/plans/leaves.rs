@@ -35,6 +35,31 @@ fn roundtrip_empty_with_partitions() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_empty_with_sort_information() -> Result<()> {
+    use datafusion::physical_expr::expressions::PhysicalSortExpr;
+    use datafusion::physical_expr::{LexOrdering, expressions::Column};
+
+    let ctx = SessionContext::new();
+    let codec = DefaultPhysicalExtensionCodec {};
+    let proto_converter = DefaultPhysicalProtoConverter {};
+    let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+        "a",
+        arrow::datatypes::DataType::Int32,
+        false,
+    )]));
+    let ordering =
+        LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))])
+            .unwrap();
+    let plan = Arc::new(
+        EmptyExec::new(Arc::clone(&schema))
+            .try_with_sort_information(vec![ordering.clone()])?,
+    );
+    let plan = roundtrip_test_and_return(plan, &ctx, &codec, &proto_converter)?;
+    assert_eq!(plan.output_ordering(), Some(&ordering));
+    Ok(())
+}
+
+#[test]
 fn roundtrip_placeholder_row_with_partitions() -> Result<()> {
     let ctx = SessionContext::new();
     let codec = DefaultPhysicalExtensionCodec {};
@@ -85,6 +110,7 @@ fn decode_empty_and_placeholder_row_without_partitions() -> Result<()> {
         protobuf::physical_plan_node::PhysicalPlanType::Empty(protobuf::EmptyExecNode {
             schema: Some(schema.clone()),
             partitions: 0,
+            sort_information: vec![],
         }),
         protobuf::physical_plan_node::PhysicalPlanType::PlaceholderRow(
             protobuf::PlaceholderRowExecNode {
