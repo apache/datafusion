@@ -17,7 +17,6 @@ use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
-use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use log::debug;
 
@@ -51,7 +50,7 @@ pub(in crate::aggregates) struct FinalMarker;
 
 /// Create an accumulator for `agg_expr` -- a [`GroupsAccumulator`] if
 /// that is supported by the aggregate, or a
-/// [`GroupsAccumulatorAdapter`] if not.
+/// [`GroupsAccumulatorAdapter`](datafusion_physical_expr::GroupsAccumulatorAdapter) if not.
 pub(in crate::aggregates) fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
     metrics: Arc<dyn AggregateMetrics>,
@@ -64,9 +63,7 @@ pub(in crate::aggregates) fn create_group_accumulator(
             "Creating GroupsAccumulatorAdapter for {}: {agg_expr:?}",
             agg_expr.name()
         );
-        let agg_expr = Arc::clone(agg_expr);
-        let mut adapter =
-            GroupsAccumulatorAdapter::new(move || agg_expr.create_accumulator());
+        let mut adapter = agg_expr.create_groups_accumulator_adapter();
         adapter.set_metrics(metrics);
         Ok(Box::new(adapter))
     }
@@ -995,6 +992,7 @@ mod tests {
     };
     use datafusion_expr::AggregateMetric;
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, sum::sum_udaf};
+    use datafusion_physical_expr::GroupsAccumulatorAdapter;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::{Column, col};
 
@@ -1030,8 +1028,7 @@ mod tests {
         aggregate_expr: Arc<AggregateFunctionExpr>,
         metrics: Arc<dyn AggregateMetrics>,
     ) -> GroupsAccumulatorAdapter {
-        let mut adapter =
-            GroupsAccumulatorAdapter::new(move || aggregate_expr.create_accumulator());
+        let mut adapter = aggregate_expr.create_groups_accumulator_adapter();
         adapter.set_metrics(metrics);
         adapter
     }

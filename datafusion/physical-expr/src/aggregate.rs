@@ -24,6 +24,7 @@ pub mod utils {
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::GroupsAccumulatorAdapter;
 use crate::expressions::Column;
 use crate::physical_expr::create_physical_sort_exprs;
 use crate::planner::{create_physical_expr, create_physical_exprs};
@@ -741,8 +742,34 @@ impl AggregateFunctionExpr {
     /// the accumulator expects the same number of arguments as `expressions` and must
     /// return states with the same description as `state_fields`
     pub fn create_accumulator(&self) -> Result<Box<dyn Accumulator>> {
+        self.create_accumulator_with_return_field(&self.return_field)
+    }
+
+    /// Creates an adapter with its own return field to avoid cross-partition
+    /// `Arc` reference-count contention when creating accumulators.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn create_groups_accumulator_adapter(
+        self: &Arc<Self>,
+    ) -> GroupsAccumulatorAdapter {
+        let return_field = Arc::new(self.return_field.as_ref().clone());
+        let agg_expr = Arc::clone(self);
+        GroupsAccumulatorAdapter::new(move || {
+            agg_expr.create_accumulator_with_return_field(&return_field)
+        })
+    }
+
+    fn create_accumulator_with_return_field(
+        &self,
+        return_field: &FieldRef,
+    ) -> Result<Box<dyn Accumulator>> {
         let acc_args = AccumulatorArgs {
-            return_field: Arc::clone(&self.return_field),
+            return_field: Arc::clone(return_field),
             schema: &self.schema,
             expr_fields: &self.arg_fields,
             ignore_nulls: self.ignore_nulls,
@@ -1209,6 +1236,52 @@ mod tests {
             "some_key".to_string(),
             "some_value".to_string(),
         )]))
+    }
+
+    #[test]
+    fn return_field_is_shared_only_within_an_adapter() -> Result<()> {
+        use arrow::array::Int64Array;
+        use datafusion_expr::create_udaf;
+        use datafusion_functions_aggregate_common::noop_accumulator::NoopAccumulator;
+
+        let (tx, fields) = std::sync::mpsc::channel();
+        let udf = create_udaf(
+            "probe",
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            Arc::new(move |args| {
+                tx.send(args.return_field).unwrap();
+                Ok(Box::new(NoopAccumulator::default()))
+            }),
+            Arc::new(vec![DataType::Int64]),
+        );
+        let expr = Arc::new(
+            AggregateExprBuilder::new(
+                Arc::new(udf),
+                vec![Arc::new(Column::new("column1", 0))],
+            )
+            .schema(Arc::new(aggregate_test_schema()?.0))
+            .output_metadata(Some(test_metadata()))
+            .alias("output_alias")
+            .build()?,
+        );
+
+        let probe = || -> Result<FieldRef> {
+            let mut adapter = expr.create_groups_accumulator_adapter();
+            adapter.update_batch(
+                &[Arc::new(Int64Array::from(vec![1, 2]))],
+                &[0, 1],
+                None,
+                2,
+            )?;
+            let first = fields.try_recv().unwrap();
+            assert!(Arc::ptr_eq(&first, &fields.try_recv().unwrap()));
+            assert_eq!(first, expr.return_field);
+            Ok(first)
+        };
+        assert!(!Arc::ptr_eq(&probe()?, &probe()?));
+        Ok(())
     }
 
     fn aggregate_alias_with_metadata() -> Expr {
