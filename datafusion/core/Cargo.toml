@@ -162,7 +162,6 @@ datafusion-doc = { workspace = true }
 datafusion-functions-window-common = { workspace = true }
 datafusion-macros = { workspace = true }
 datafusion-physical-optimizer = { workspace = true }
-doc-comment = { workspace = true }
 bytes = { workspace = true }
 env_logger = { workspace = true }
 glob = { workspace = true }
@@ -183,7 +182,7 @@ unicode-width = "0.2"
 ignored = ["datafusion-doc", "datafusion-macros", "dashmap"]
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
-nix = { version = "0.31.3", features = ["fs"] }
+nix = { version = "0.32.0", features = ["fs"] }
 
 [[test]]
 name = "extended_tests"

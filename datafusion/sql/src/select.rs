@@ -564,6 +564,48 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
             Some(Distinct::Distinct) => {
                 let plan = self.try_process_unnest(plan, select_exprs_post_aggr)?;
+                if !order_by_rex.is_empty()
+                    && let LogicalPlan::Projection(projection) = &plan
+                {
+                    // DISTINCT exposes only the projection's output columns.
+                    //
+                    // SELECT DISTINCT a + 1 AS v FROM t ORDER BY a + 1;
+                    //
+                    // The sort input has v, so trying to resolve t.a would fail.
+                    // Match a + 1 against the aliased projection expression and
+                    // use v as the sort key, as in ORDER BY v.
+                    //
+                    // ORDER BY resolves names against the output first. A name
+                    // shared by an unqualified input and a computed output can
+                    // mean different things on either side of the projection.
+                    let renamed_outputs: Vec<Column> = projection
+                        .expr
+                        .iter()
+                        .zip(projection.schema.columns())
+                        .filter(|(expr, output)| {
+                            !matches!(expr, Expr::Column(input) if input == output)
+                        })
+                        .map(|(_, output)| output)
+                        .collect();
+                    for sort in &mut order_by_rex {
+                        if sort
+                            .expr
+                            .column_refs()
+                            .iter()
+                            .any(|col| renamed_outputs.contains(col))
+                        {
+                            continue;
+                        }
+                        let index = projection.expr.iter().position(|expr| match expr {
+                            Expr::Alias(alias) => alias.expr.as_ref() == &sort.expr,
+                            expr => expr == &sort.expr,
+                        });
+                        if let Some(index) = index {
+                            let field = projection.schema.qualified_field(index);
+                            sort.expr = Expr::Column(Column::from(field));
+                        }
+                    }
+                }
                 // HAVING and QUALIFY are evaluated before DISTINCT
                 let plan =
                     self.filter_post_projection(plan, having_post_projection, "HAVING")?;
@@ -970,12 +1012,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             } else {
                 let mut unnest_options = UnnestOptions::new().with_preserve_nulls(false);
 
-                #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
                 // Expr contains Arc with interior mutability but is intentionally used as hash key
                 let mut projection_exprs = match &aggr_expr_using_columns {
                     Some(exprs) => (*exprs).clone(),
                     None => {
-                        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
                         let mut columns = HashSet::new();
                         for expr in &aggr_expr {
                             expr.apply(|expr| {
@@ -1486,6 +1526,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let rewritten_expr =
                     rebase_expr(&sort_expr.expr, &aggr_projection_exprs, input)?;
 
+                // A SELECT alias in ORDER BY names that output column, also
+                // inside an expression (`ORDER BY 10 - price`). The SELECT
+                // expressions below are written over the input, so matching
+                // against them would read a same-named input column instead.
+                if references_select_alias(&sort_expr.expr, select_exprs)? {
+                    return Ok(sort_expr.with_expr(rewritten_expr));
+                }
+
                 // Check if this ORDER BY expression matches any aliased SELECT expression
                 // If so, use the SELECT's alias instead of the raw expression
                 let final_expr = select_exprs_post_aggr
@@ -1714,6 +1762,31 @@ fn check_conflicting_windows(window_defs: &[NamedWindowDefinition]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Does `expr` read a SELECT alias by its unqualified name? The arguments of
+/// an aggregate or window function are evaluated over the input, so a name
+/// inside them is the input column.
+fn references_select_alias(expr: &Expr, select_exprs: &[Expr]) -> Result<bool> {
+    let mut found = false;
+    expr.apply(|e| {
+        Ok(match e {
+            Expr::AggregateFunction(_) | Expr::WindowFunction(_) => {
+                TreeNodeRecursion::Jump
+            }
+            Expr::Column(c)
+                if c.relation.is_none()
+                    && select_exprs
+                        .iter()
+                        .any(|s| matches!(s, Expr::Alias(a) if a.name == c.name)) =>
+            {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
 }
 
 /// Returns true if the expression recursively contains an `Expr::Unnest` expression

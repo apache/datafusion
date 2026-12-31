@@ -35,7 +35,7 @@ use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
     DFSchema, DataFusionError, ResolvedTableReference, TableReference, config_err,
-    exec_err, plan_datafusion_err, plan_err,
+    exec_err, plan_datafusion_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
@@ -407,20 +407,44 @@ impl SessionState {
 
     /// Retrieve the [`SchemaProvider`] for a specific [`TableReference`], if it
     /// exists.
+    ///
+    /// Returns an error if the catalog or schema does not exist, or if the
+    /// catalog provider fails to look up the schema.
     pub fn schema_for_ref(
         &self,
         table_ref: impl Into<TableReference>,
     ) -> datafusion_common::Result<Arc<dyn SchemaProvider>> {
         let resolved_ref = self.resolve_table_ref(table_ref);
-        let catalog_name = resolved_ref.catalog.as_ref();
+        let catalog = self.resolve_catalog(resolved_ref.catalog.as_ref())?;
+        self.schema_in_catalog(&catalog, &resolved_ref)?
+            .ok_or_else(|| {
+                plan_datafusion_err!("failed to resolve schema: {}", resolved_ref.schema)
+            })
+    }
 
+    /// Like [`Self::schema_for_ref`], but returns `Ok(None)` when the catalog
+    /// or schema does not exist. An `Err` means a provider failed to answer.
+    fn try_schema_for_ref(
+        &self,
+        resolved_ref: &ResolvedTableReference,
+    ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
+        match self.inner.catalog_list.catalog(&resolved_ref.catalog) {
+            Some(catalog) => self.schema_in_catalog(&catalog, resolved_ref),
+            None => Ok(None),
+        }
+    }
+
+    /// Look up `resolved_ref.schema` in `catalog`, handling the special
+    /// `information_schema` schema.
+    fn schema_in_catalog(
+        &self,
+        catalog: &Arc<dyn CatalogProvider>,
+        resolved_ref: &ResolvedTableReference,
+    ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
         // Special case handling for `information_schema`.
         if *resolved_ref.schema == *INFORMATION_SCHEMA
             && self.inner.config.information_schema()
         {
-            // Resolve catalog to ensure it exists
-            let _ = self.resolve_catalog(catalog_name)?;
-
             // Create the global information schema
             let information_schema_provider =
                 InformationSchemaProvider::new(Arc::clone(self.catalog_list()))
@@ -435,20 +459,15 @@ impl SessionState {
             let information_schema_provider =
                 if self.config().partition_information_schema() {
                     information_schema_provider
-                        .with_catalog_filter(Some(catalog_name.to_string()))
+                        .with_catalog_filter(Some(resolved_ref.catalog.to_string()))
                 } else {
                     information_schema_provider
                 };
 
-            return Ok(Arc::new(information_schema_provider));
+            return Ok(Some(Arc::new(information_schema_provider)));
         }
 
-        let catalog = self.resolve_catalog(catalog_name)?;
-        let Some(schema) = catalog.schema(&resolved_ref.schema) else {
-            return plan_err!("failed to resolve schema: {}", resolved_ref.schema);
-        };
-
-        Ok(schema)
+        catalog.schema(&resolved_ref.schema)
     }
 
     fn resolve_catalog(
@@ -687,7 +706,7 @@ impl SessionState {
             let resolved = self.resolve_table_ref(reference);
             if let Entry::Vacant(v) = provider.tables.entry(resolved) {
                 let resolved = v.key();
-                if let Ok(schema) = self.schema_for_ref(resolved.clone())
+                if let Some(schema) = self.try_schema_for_ref(resolved)?
                     && let Some(table) = schema.table(&resolved.table).await?
                 {
                     v.insert(provider_as_source(table));
@@ -1204,10 +1223,10 @@ pub struct SessionStateBuilder {
     query_planner: Option<Arc<dyn QueryPlanner + Send + Sync>>,
     catalog_list: Option<Arc<dyn CatalogProviderList>>,
     table_functions: Option<HashMap<String, Arc<TableFunction>>>,
-    scalar_functions: Option<Vec<Arc<ScalarUDF>>>,
-    higher_order_functions: Option<Vec<Arc<HigherOrderUDF>>>,
-    aggregate_functions: Option<Vec<Arc<AggregateUDF>>>,
-    window_functions: Option<Vec<Arc<WindowUDF>>>,
+    scalar_functions: Option<HashMap<String, Arc<ScalarUDF>>>,
+    higher_order_functions: Option<HashMap<String, Arc<HigherOrderUDF>>>,
+    aggregate_functions: Option<HashMap<String, Arc<AggregateUDF>>>,
+    window_functions: Option<HashMap<String, Arc<WindowUDF>>>,
     extension_types: Option<ExtensionTypeRegistryRef>,
     serializer_registry: Option<Arc<dyn SerializerRegistry>>,
     file_formats: Option<Vec<Arc<dyn FileFormatFactory>>>,
@@ -1224,6 +1243,23 @@ pub struct SessionStateBuilder {
     analyzer_rules: Option<Vec<Arc<dyn AnalyzerRule + Send + Sync>>>,
     optimizer_rules: Option<Vec<Arc<dyn OptimizerRule + Send + Sync>>>,
     physical_optimizer_rules: Option<Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>>,
+}
+
+/// Inserts each function under its name and aliases, replacing existing entries.
+fn insert_functions<F>(
+    registry: &mut Option<HashMap<String, Arc<F>>>,
+    functions: Vec<Arc<F>>,
+    name: fn(&F) -> &str,
+    aliases: fn(&F) -> &[String],
+) {
+    let registry = registry.get_or_insert_default();
+    registry.reserve(functions.len());
+    for function in functions {
+        for alias in aliases(&function) {
+            registry.insert(alias.clone(), Arc::clone(&function));
+        }
+        registry.insert(name(&function).to_string(), function);
+    }
 }
 
 impl SessionStateBuilder {
@@ -1314,14 +1350,10 @@ impl SessionStateBuilder {
             query_planner: Some(existing.query_planner),
             catalog_list: Some(existing.catalog_list),
             table_functions: Some(existing.table_functions),
-            scalar_functions: Some(existing.scalar_functions.into_values().collect_vec()),
-            higher_order_functions: Some(
-                existing.higher_order_functions.into_values().collect_vec(),
-            ),
-            aggregate_functions: Some(
-                existing.aggregate_functions.into_values().collect_vec(),
-            ),
-            window_functions: Some(existing.window_functions.into_values().collect_vec()),
+            scalar_functions: Some(existing.scalar_functions),
+            higher_order_functions: Some(existing.higher_order_functions),
+            aggregate_functions: Some(existing.aggregate_functions),
+            window_functions: Some(existing.window_functions),
             extension_types: Some(existing.extension_types),
             serializer_registry: Some(existing.serializer_registry),
             file_formats: Some(existing.file_formats.into_values().collect_vec()),
@@ -1358,21 +1390,33 @@ impl SessionStateBuilder {
             .get_or_insert_with(Vec::new)
             .extend(SessionStateDefaults::default_expr_planners());
 
-        self.scalar_functions
-            .get_or_insert_with(Vec::new)
-            .extend(SessionStateDefaults::default_scalar_functions());
+        insert_functions(
+            &mut self.scalar_functions,
+            SessionStateDefaults::default_scalar_functions(),
+            ScalarUDF::name,
+            ScalarUDF::aliases,
+        );
 
-        self.higher_order_functions
-            .get_or_insert_with(Vec::new)
-            .extend(SessionStateDefaults::default_higher_order_functions());
+        insert_functions(
+            &mut self.higher_order_functions,
+            SessionStateDefaults::default_higher_order_functions(),
+            HigherOrderUDF::name,
+            HigherOrderUDF::aliases,
+        );
 
-        self.aggregate_functions
-            .get_or_insert_with(Vec::new)
-            .extend(SessionStateDefaults::default_aggregate_functions());
+        insert_functions(
+            &mut self.aggregate_functions,
+            SessionStateDefaults::default_aggregate_functions(),
+            AggregateUDF::name,
+            AggregateUDF::aliases,
+        );
 
-        self.window_functions
-            .get_or_insert_with(Vec::new)
-            .extend(SessionStateDefaults::default_window_functions());
+        insert_functions(
+            &mut self.window_functions,
+            SessionStateDefaults::default_window_functions(),
+            WindowUDF::name,
+            WindowUDF::aliases,
+        );
 
         self.extension_types
             .get_or_insert_with(|| Arc::new(MemoryExtensionTypeRegistry::new_empty()))
@@ -1576,39 +1620,63 @@ impl SessionStateBuilder {
         self
     }
 
-    /// Set the map of [`ScalarUDF`]s
+    /// Set the [`ScalarUDF`]s, replacing any already set
     pub fn with_scalar_functions(
         mut self,
         scalar_functions: Vec<Arc<ScalarUDF>>,
     ) -> Self {
-        self.scalar_functions = Some(scalar_functions);
+        self.scalar_functions = None;
+        insert_functions(
+            &mut self.scalar_functions,
+            scalar_functions,
+            ScalarUDF::name,
+            ScalarUDF::aliases,
+        );
         self
     }
 
-    /// Set the map of [`HigherOrderUDF`]s
+    /// Set the [`HigherOrderUDF`]s, replacing any already set
     pub fn with_higher_order_functions(
         mut self,
         higher_order_functions: Vec<Arc<HigherOrderUDF>>,
     ) -> Self {
-        self.higher_order_functions = Some(higher_order_functions);
+        self.higher_order_functions = None;
+        insert_functions(
+            &mut self.higher_order_functions,
+            higher_order_functions,
+            HigherOrderUDF::name,
+            HigherOrderUDF::aliases,
+        );
         self
     }
 
-    /// Set the map of [`AggregateUDF`]s
+    /// Set the [`AggregateUDF`]s, replacing any already set
     pub fn with_aggregate_functions(
         mut self,
         aggregate_functions: Vec<Arc<AggregateUDF>>,
     ) -> Self {
-        self.aggregate_functions = Some(aggregate_functions);
+        self.aggregate_functions = None;
+        insert_functions(
+            &mut self.aggregate_functions,
+            aggregate_functions,
+            AggregateUDF::name,
+            AggregateUDF::aliases,
+        );
         self
     }
 
-    /// Set the map of [`WindowUDF`]s
+    /// Set the [`WindowUDF`]s, replacing any already set
     pub fn with_window_functions(
         mut self,
         window_functions: Vec<Arc<WindowUDF>>,
     ) -> Self {
-        self.window_functions = Some(window_functions);
+        self.window_functions = None;
+        insert_functions(
+            &mut self.window_functions,
+            window_functions,
+            WindowUDF::name,
+            WindowUDF::aliases,
+        );
         self
     }
 
@@ -1813,6 +1881,14 @@ impl SessionStateBuilder {
         let config = config.unwrap_or_default();
         let runtime_env = runtime_env.unwrap_or_else(|| Arc::new(RuntimeEnv::default()));
 
+        // Functions such as `now()` are specialized to the session config
+        let mut scalar_functions = scalar_functions.unwrap_or_default();
+        for udf in scalar_functions.values_mut() {
+            if let Some(new_udf) = udf.inner().with_updated_config(config.options()) {
+                *udf = Arc::new(new_udf);
+            }
+        }
+
         let content = Arc::new(SessionStateInner {
             session_id: session_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
             analyzer: analyzer.unwrap_or_default(),
@@ -1831,18 +1907,10 @@ impl SessionStateBuilder {
                 Arc::new(MemoryCatalogProviderList::new()) as Arc<dyn CatalogProviderList>
             }),
             table_functions: table_functions.unwrap_or_default(),
-            scalar_functions: HashMap::with_capacity(
-                scalar_functions.as_ref().map_or(0, Vec::len),
-            ),
-            higher_order_functions: HashMap::with_capacity(
-                higher_order_functions.as_ref().map_or(0, Vec::len),
-            ),
-            aggregate_functions: HashMap::with_capacity(
-                aggregate_functions.as_ref().map_or(0, Vec::len),
-            ),
-            window_functions: HashMap::with_capacity(
-                window_functions.as_ref().map_or(0, Vec::len),
-            ),
+            scalar_functions,
+            higher_order_functions: higher_order_functions.unwrap_or_default(),
+            aggregate_functions: aggregate_functions.unwrap_or_default(),
+            window_functions: window_functions.unwrap_or_default(),
             extension_types: Arc::new(MemoryExtensionTypeRegistry::default()),
             serializer_registry: serializer_registry
                 .unwrap_or_else(|| Arc::new(EmptySerializerRegistry)),
@@ -1871,75 +1939,6 @@ impl SessionStateBuilder {
             for file_format in file_formats {
                 if let Err(e) = state.register_file_format(file_format, false) {
                     info!("Unable to register file format: {e}")
-                }
-            }
-        }
-
-        if let Some(scalar_functions) = scalar_functions {
-            for udf in scalar_functions {
-                let config_options = state.config().options();
-                match udf.inner().with_updated_config(config_options) {
-                    Some(new_udf) => {
-                        if let Err(err) = state.register_udf(Arc::new(new_udf)) {
-                            debug!(
-                                "Failed to re-register updated UDF '{}': {}",
-                                udf.name(),
-                                err
-                            );
-                        }
-                    }
-                    None => match state.register_udf(Arc::clone(&udf)) {
-                        Ok(Some(existing)) => {
-                            debug!("Overwrote existing UDF '{}'", existing.name());
-                        }
-                        Ok(None) => {
-                            debug!("Registered UDF '{}'", udf.name());
-                        }
-                        Err(err) => {
-                            debug!("Failed to register UDF '{}': {}", udf.name(), err);
-                        }
-                    },
-                }
-            }
-        }
-
-        if let Some(higher_order_functions) = higher_order_functions {
-            for function in higher_order_functions {
-                match state.register_higher_order_function(Arc::clone(&function)) {
-                    Ok(Some(existing)) => {
-                        debug!(
-                            "Overwrote existing higher-order function '{}'",
-                            existing.name()
-                        );
-                    }
-                    Ok(None) => {
-                        debug!("Registered higher-order function '{}'", function.name());
-                    }
-                    Err(err) => {
-                        debug!(
-                            "Failed to register higher-order function '{}': {}",
-                            function.name(),
-                            err
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some(aggregate_functions) = aggregate_functions {
-            for udaf in aggregate_functions {
-                let existing_udf = state.register_udaf(udaf);
-                if let Ok(Some(existing_udf)) = existing_udf {
-                    debug!("Overwrote an existing UDF: {}", existing_udf.name());
-                }
-            }
-        }
-
-        if let Some(window_functions) = window_functions {
-            for udwf in window_functions {
-                let existing_udf = state.register_udwf(udwf);
-                if let Ok(Some(existing_udf)) = existing_udf {
-                    debug!("Overwrote an existing UDF: {}", existing_udf.name());
                 }
             }
         }
@@ -2052,23 +2051,27 @@ impl SessionStateBuilder {
         &mut self.table_functions
     }
 
-    /// Returns the current scalar_functions value
-    pub fn scalar_functions(&mut self) -> &mut Option<Vec<Arc<ScalarUDF>>> {
+    /// Returns the current scalar_functions value, keyed by function name and alias
+    pub fn scalar_functions(&mut self) -> &mut Option<HashMap<String, Arc<ScalarUDF>>> {
         &mut self.scalar_functions
     }
 
-    /// Returns the current scalar_functions value
-    pub fn higher_order_functions(&mut self) -> &mut Option<Vec<Arc<HigherOrderUDF>>> {
+    /// Returns the current higher_order_functions value, keyed by function name and alias
+    pub fn higher_order_functions(
+        &mut self,
+    ) -> &mut Option<HashMap<String, Arc<HigherOrderUDF>>> {
         &mut self.higher_order_functions
     }
 
-    /// Returns the current aggregate_functions value
-    pub fn aggregate_functions(&mut self) -> &mut Option<Vec<Arc<AggregateUDF>>> {
+    /// Returns the current aggregate_functions value, keyed by function name and alias
+    pub fn aggregate_functions(
+        &mut self,
+    ) -> &mut Option<HashMap<String, Arc<AggregateUDF>>> {
         &mut self.aggregate_functions
     }
 
-    /// Returns the current window_functions value
-    pub fn window_functions(&mut self) -> &mut Option<Vec<Arc<WindowUDF>>> {
+    /// Returns the current window_functions value, keyed by function name and alias
+    pub fn window_functions(&mut self) -> &mut Option<HashMap<String, Arc<WindowUDF>>> {
         &mut self.window_functions
     }
 
@@ -2675,6 +2678,7 @@ mod tests {
     use datafusion_execution::config::SessionConfig;
     use datafusion_expr::Expr;
     use datafusion_expr::HigherOrderUDF;
+    use datafusion_expr::registry::FunctionRegistry;
     use datafusion_optimizer::Optimizer;
     use datafusion_optimizer::optimizer::OptimizerRule;
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
@@ -2872,20 +2876,24 @@ mod tests {
         let is_exist = session_state
             .catalog_list()
             .catalog(default_catalog.as_str())
-            .unwrap()
+            .expect("default catalog should exist")
             .schema(default_schema.as_str())
-            .unwrap()
-            .table_exist("employee");
+            .expect("schema lookup should succeed")
+            .expect("default schema should exist")
+            .table_exist("employee")
+            .expect("table existence lookup should succeed");
         assert!(is_exist);
         let new_state = SessionStateBuilder::new_from_existing(session_state).build();
         assert!(
             new_state
                 .catalog_list()
                 .catalog(default_catalog.as_str())
-                .unwrap()
+                .expect("default catalog should exist")
                 .schema(default_schema.as_str())
-                .unwrap()
+                .expect("schema lookup should succeed")
+                .expect("default schema should exist")
                 .table_exist("employee")
+                .expect("table existence lookup should succeed")
         );
 
         // if `with_create_default_catalog_and_schema` is disabled, the new one shouldn't create default catalog and schema
@@ -2903,6 +2911,104 @@ mod tests {
         let new_state =
             SessionStateBuilder::new_from_existing(without_default_state).build();
         assert!(new_state.catalog_list().catalog(&default_catalog).is_none());
+        Ok(())
+    }
+
+    fn simple_udf(
+        name: &str,
+        aliases: impl IntoIterator<Item = &'static str>,
+    ) -> Arc<ScalarUDF> {
+        let udf = datafusion_expr::create_udf(
+            name,
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            datafusion_expr::Volatility::Immutable,
+            Arc::new(|_| {
+                Ok(datafusion_expr::ColumnarValue::Scalar(
+                    datafusion_common::ScalarValue::Utf8(None),
+                ))
+            }),
+        )
+        .with_aliases(aliases);
+        Arc::new(udf)
+    }
+
+    #[test]
+    fn test_from_existing_preserves_registries() -> Result<()> {
+        let mut state = SessionStateBuilder::new().with_default_features().build();
+        state.register_udf(simple_udf("postgres_to_char", ["to_char"]))?;
+        // These builtins have aliases, so they stay registered after their names are overridden
+        for name in [
+            "btrim",
+            "character_length",
+            "date_part",
+            "date_trunc",
+            "nvl",
+            "power",
+            "strpos",
+            "substr",
+        ] {
+            state.register_udf(simple_udf(name, []))?;
+        }
+
+        let roundtrip = SessionStateBuilder::new_from_existing(state.clone()).build();
+        assert_eq!(state.scalar_functions(), roundtrip.scalar_functions());
+        assert_eq!(
+            state.higher_order_functions(),
+            roundtrip.higher_order_functions()
+        );
+        assert_eq!(state.aggregate_functions(), roundtrip.aggregate_functions());
+        assert_eq!(state.window_functions(), roundtrip.window_functions());
+        assert_eq!(
+            roundtrip.scalar_functions()["to_char"].name(),
+            "postgres_to_char"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_functions_keyed_by_name_and_alias() {
+        let mut builder = SessionStateBuilder::new()
+            .with_scalar_functions(vec![simple_udf("my_udf", ["my_alias"])]);
+        let functions = builder.scalar_functions().clone().unwrap();
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions["my_udf"], functions["my_alias"]);
+
+        let mut builder = SessionStateBuilder::new_from_existing(builder.build());
+        assert_eq!(builder.scalar_functions().as_ref(), Some(&functions));
+    }
+
+    #[test]
+    fn test_from_existing_refreshes_config_dependent_udf() {
+        // `now()` depends on the session time zone
+        let state = SessionStateBuilder::new().with_default_features().build();
+        let config =
+            SessionConfig::new().set_str("datafusion.execution.time_zone", "+09:00");
+        let rebuilt = SessionStateBuilder::new_from_existing(state.clone())
+            .with_config(config)
+            .build();
+
+        assert_ne!(
+            rebuilt.scalar_functions()["now"],
+            state.scalar_functions()["now"]
+        );
+        assert_eq!(
+            rebuilt.scalar_functions()["now"],
+            rebuilt.scalar_functions()["current_timestamp"]
+        );
+    }
+
+    #[test]
+    fn test_from_existing_with_scalar_functions_replaces() -> Result<()> {
+        let mut base = SessionStateBuilder::new().build();
+        base.register_udf(simple_udf("inherited_only", Vec::<&str>::new()))?;
+
+        let rebuilt = SessionStateBuilder::new_from_existing(base)
+            .with_scalar_functions(vec![simple_udf("added", Vec::<&str>::new())])
+            .build();
+
+        assert!(rebuilt.scalar_functions().contains_key("added"));
+        assert!(!rebuilt.scalar_functions().contains_key("inherited_only"));
         Ok(())
     }
 

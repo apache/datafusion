@@ -44,6 +44,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
     if let Err(error) = run_cli().await {
         eprintln!("Error: {error}");
@@ -740,6 +741,8 @@ async fn run_simple_benchmark(
     config: &SqlRunConfig,
     run: &mut BenchmarkRun,
 ) -> Result<()> {
+    // Before the setup, so that a setup error reports `failed` in lockstep mode.
+    let mut sampler = config.common.sampler();
     prepare_benchmark(ctx, benchmark, config).await?;
 
     let case_name = benchmark_case_name(benchmark);
@@ -749,17 +752,24 @@ async fn run_simple_benchmark(
     run.set_memory_pool(&ctx.runtime_env().memory_pool);
     run.start_new_case(&case_name);
 
-    let mut sampler = config.common.sampler();
     while let Some(iteration) = sampler.next_iteration() {
         let start = Instant::now();
         let row_count = benchmark.run(ctx, false).await?;
         let elapsed = start.elapsed();
-        sampler.record(elapsed);
+        if !sampler.record(elapsed) {
+            continue;
+        }
         let ms = elapsed.as_secs_f64() * 1000.0;
 
-        println!("{case_name} iteration {iteration}: {ms:.1} ms, {row_count} rows");
+        let phases = benchmark.last_phase_timings();
+        let plan_ms = phases.plan.as_secs_f64() * 1000.0;
+        let execute_ms = phases.execute.as_secs_f64() * 1000.0;
 
-        run.write_iter(elapsed, row_count);
+        println!(
+            "{case_name} iteration {iteration}: {ms:.1} ms (plan {plan_ms:.1} ms, execute {execute_ms:.1} ms), {row_count} rows"
+        );
+
+        run.write_iter(elapsed, phases, row_count);
     }
 
     print_memory_stats(&*ctx.runtime_env().memory_pool);
@@ -908,6 +918,8 @@ mod tests {
             max_time: None,
             target_precision: 0.02,
             max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: None,
             batch_size: None,
             mem_pool_type: "fair".to_string(),

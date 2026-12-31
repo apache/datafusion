@@ -57,12 +57,20 @@ Only the `let value = ...` line renders.
 ### User Guide Documentation
 
 Rust example code from the user guide (anything marked with \`\`\`rust) is also
-tested in the same way using the [doc_comment] crate. See the end of
-[core/src/lib.rs] for more details.
+tested in the same way. For example, to test the expressions guide,
+[core/src/lib.rs] contains:
+
+```rust,ignore
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/source/user-guide/expressions.md")]
+mod user_guide_expressions {}
+```
+
+When adding a new guide with Rust examples, add a corresponding module to
+[core/src/lib.rs].
 
 [doctest]: https://doc.rust-lang.org/rust-by-example/testing/doc_testing.html
-[doc_comment]: https://docs.rs/doc-comment/latest/doc_comment
-[core/src/lib.rs]: https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs#L583
+[core/src/lib.rs]: https://github.com/apache/datafusion/blob/main/datafusion/core/src/lib.rs
 
 ## Documentation Link Checks
 

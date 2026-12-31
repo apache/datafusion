@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::sql_benchmark::PhaseTimings;
 use datafusion::execution::memory_pool::{MemoryPool, PeakRecordingPool};
 use datafusion::{DATAFUSION_VERSION, error::Result};
 use datafusion_common::utils::get_available_parallelism;
@@ -70,6 +71,12 @@ impl RunContext {
 struct QueryIter {
     #[serde(serialize_with = "serialize_elapsed")]
     elapsed: Duration,
+    /// Planning part of `elapsed`.
+    #[serde(serialize_with = "serialize_elapsed")]
+    plan_elapsed: Duration,
+    /// Execution part of `elapsed`.
+    #[serde(serialize_with = "serialize_elapsed")]
+    execute_elapsed: Duration,
     row_count: usize,
 }
 /// A single benchmark case
@@ -90,11 +97,6 @@ pub struct BenchQuery {
     /// [`MemoryPool`]: datafusion::execution::memory_pool::MemoryPool
     #[serde(skip_serializing_if = "Option::is_none")]
     pool_peak_bytes: Option<usize>,
-}
-/// Internal representation of a single benchmark query iteration result.
-pub struct QueryResult {
-    pub elapsed: Duration,
-    pub row_count: usize,
 }
 /// collects benchmark run data and then serializes it at the end
 pub struct BenchmarkRun {
@@ -166,14 +168,22 @@ impl BenchmarkRun {
         }
     }
     /// Write a new iteration to the current case
-    pub fn write_iter(&mut self, elapsed: Duration, row_count: usize) {
+    pub fn write_iter(
+        &mut self,
+        elapsed: Duration,
+        phases: PhaseTimings,
+        row_count: usize,
+    ) {
         // The peak is not reset between iterations, so this ends up holding the
         // largest reservation seen across all of them.
         let pool_peak_bytes = self.peak_recorder().map(PeakRecordingPool::peak_reserved);
         if let Some(idx) = self.current_case {
-            self.queries[idx]
-                .iterations
-                .push(QueryIter { elapsed, row_count });
+            self.queries[idx].iterations.push(QueryIter {
+                elapsed,
+                plan_elapsed: phases.plan,
+                execute_elapsed: phases.execute,
+                row_count,
+            });
             self.queries[idx].pool_peak_bytes = pool_peak_bytes;
         } else {
             panic!("no cases existed yet");
@@ -259,14 +269,14 @@ mod tests {
         run.start_new_case("q1");
         let reservation = MemoryConsumer::new("q1").register(&pool);
         reservation.try_grow(600).unwrap();
-        run.write_iter(Duration::from_millis(1), 1);
+        run.write_iter(Duration::from_millis(1), PhaseTimings::default(), 1);
         drop(reservation);
 
         // The second case must not inherit the first case's high-water mark.
         run.start_new_case("q2");
         let reservation = MemoryConsumer::new("q2").register(&pool);
         reservation.try_grow(100).unwrap();
-        run.write_iter(Duration::from_millis(1), 1);
+        run.write_iter(Duration::from_millis(1), PhaseTimings::default(), 1);
 
         assert_eq!(run.queries[0].pool_peak_bytes, Some(600));
         assert_eq!(run.queries[1].pool_peak_bytes, Some(100));
@@ -291,7 +301,7 @@ mod tests {
             .register(&second)
             .try_grow(100)
             .unwrap();
-        run.write_iter(Duration::from_millis(1), 1);
+        run.write_iter(Duration::from_millis(1), PhaseTimings::default(), 1);
 
         assert_eq!(run.queries[0].pool_peak_bytes, Some(100));
     }
@@ -328,10 +338,32 @@ mod tests {
     }
 
     #[test]
+    fn iterations_record_phase_timings_in_milliseconds() {
+        let mut run = BenchmarkRun::new();
+        run.start_new_case("q1");
+        let phases = PhaseTimings {
+            plan: Duration::from_millis(2),
+            execute: Duration::from_millis(5),
+        };
+        run.write_iter(Duration::from_millis(8), phases, 1);
+
+        let json: Value = serde_json::from_str(&run.to_json()).unwrap();
+        assert_eq!(
+            json["queries"][0]["iterations"],
+            serde_json::json!([{
+                "elapsed": 8.0,
+                "plan_elapsed": 2.0,
+                "execute_elapsed": 5.0,
+                "row_count": 1,
+            }])
+        );
+    }
+
+    #[test]
     fn the_peak_is_omitted_without_a_recording_pool() {
         let mut run = BenchmarkRun::new();
         run.start_new_case("q1");
-        run.write_iter(Duration::from_millis(1), 1);
+        run.write_iter(Duration::from_millis(1), PhaseTimings::default(), 1);
 
         assert_eq!(run.queries[0].pool_peak_bytes, None);
         assert!(!run.to_json().contains("pool_peak_bytes"));

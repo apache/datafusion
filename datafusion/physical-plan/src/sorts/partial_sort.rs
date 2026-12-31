@@ -42,7 +42,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::sorts::sort::sort_batch;
@@ -65,8 +65,9 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_execution::{RecordBatchStream, TaskContext};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
+use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 
-use futures::{Stream, StreamExt, ready};
+use futures::{Stream, StreamExt};
 use log::trace;
 
 /// Sort execution plan for inputs that are already partially sorted.
@@ -358,6 +359,11 @@ impl ExecutionPlan for PartialSortExec {
         })
     }
 
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        let prefix = self.expr[..self.common_prefix_length].to_vec();
+        vec![LexOrdering::new(prefix).map(OrderingRequirements::from)]
+    }
+
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }
@@ -518,7 +524,7 @@ impl CompletedPrefixes {
     fn new(batches: Vec<RecordBatch>, prefix_ends: Vec<usize>) -> Self {
         debug_assert!(!batches.is_empty());
         debug_assert!(batches.iter().all(|batch| batch.num_rows() > 0));
-        debug_assert!(prefix_ends.windows(2).all(|ends| ends[0] < ends[1]));
+        debug_assert!(prefix_ends.array_windows().all(|[a, b]| a < b));
 
         let mut total_rows = 0;
         let batch_ends = batches
@@ -1186,6 +1192,21 @@ mod tests {
             None,
         )
         .unwrap() as Arc<dyn ExecutionPlan>
+    }
+
+    #[test]
+    fn requires_common_prefix_ordering() {
+        let expr = [("a", 0), ("b", 1)].map(|(name, i)| {
+            PhysicalSortExpr::new_default(Arc::new(crate::expressions::Column::new(
+                name, i,
+            )) as _)
+        });
+        let first = LexOrdering::from([expr[0].clone()]);
+        let plan = PartialSortExec::new(expr.into(), prepare_partitioned_input(), 1);
+        assert_eq!(
+            plan.required_input_ordering(),
+            vec![Some(OrderingRequirements::from(first))]
+        );
     }
 
     #[tokio::test]

@@ -861,6 +861,9 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
     name: &str,
     timezone: Option<&Arc<str>>,
 ) -> Result<ColumnarValue> {
+    // Nanoseconds per `T::UNIT`. The parsed nanoseconds are converted with
+    // `div_euclid` so that digits finer than the unit are dropped (floored)
+    // for timestamps before the epoch too, rather than rounded toward it.
     let factor = match T::UNIT {
         Second => 1_000_000_000,
         Millisecond => 1_000_000,
@@ -878,7 +881,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
             args,
             move |s| {
                 string_to_timestamp_nanos_with_timezone(tz.as_ref(), s)
-                    .map(|n| n / factor)
+                    .map(|n| n.div_euclid(factor))
             },
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
@@ -888,7 +891,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
             move |s, format| {
                 string_to_timestamp_nanos_formatted_with_timezone(tz.as_ref(), s, format)
             },
-            |n| n / factor,
+            |n| n.div_euclid(factor),
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
         ),
@@ -1621,52 +1624,8 @@ mod tests {
     }
 
     #[test]
-    fn string_to_timestamp_invalid_arguments() {
-        // Test parsing invalid formats
-        let cases = [
-            ("", "%Y%m%d %H%M%S", "premature end of input"),
-            ("SS", "%c", "premature end of input"),
-            ("Wed, 18 Feb 2015 23:16:09 GMT", "", "trailing input"),
-            (
-                "Wed, 18 Feb 2015 23:16:09 GMT",
-                "%XX",
-                "input contains invalid characters",
-            ),
-            (
-                "Wed, 18 Feb 2015 23:16:09 GMT",
-                "%Y%m%d %H%M%S",
-                "input contains invalid characters",
-            ),
-        ];
-
-        for (s, f, ctx) in cases {
-            let expected = format!(
-                "Execution error: Error parsing timestamp from '{s}' using format '{f}': {ctx}"
-            );
-            let actual = string_to_datetime_formatted(&Utc, s, f)
-                .unwrap_err()
-                .strip_backtrace();
-            assert_eq!(actual, expected)
-        }
-    }
-
-    #[test]
     fn test_no_tz() {
-        let udfs: Vec<Box<dyn ScalarUDFImpl>> = vec![
-            Box::new(ToTimestampFunc::new_with_config(&ConfigOptions::default())),
-            Box::new(ToTimestampSecondsFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampMillisFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampNanosFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampSecondsFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-        ];
+        let udfs = udfs_and_timeunit();
 
         let mut nanos_builder = TimestampNanosecondArray::builder(2);
         let mut millis_builder = TimestampMillisecondArray::builder(2);
@@ -1694,15 +1653,16 @@ mod tests {
             ColumnarValue::Array(Arc::clone(&sec_timestamps)),
         ];
 
-        for udf in &udfs {
+        for (udf, time_unit) in &udfs {
+            let expected = Timestamp(*time_unit, None);
             for array in arrays {
                 let rt = udf.return_type(&[array.data_type()]).unwrap();
+                assert_eq!(rt, expected);
                 let arg_field = Field::new("arg", array.data_type().clone(), true).into();
-                assert!(matches!(rt, Timestamp(_, None)));
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
-                    number_rows: 4,
+                    number_rows: 1,
                     return_field: Field::new("f", rt, true).into(),
                     config_options: Arc::new(ConfigOptions::default()),
                 };
@@ -1712,8 +1672,7 @@ mod tests {
                 let ColumnarValue::Array(array) = res else {
                     panic!("Expected a columnar array")
                 };
-                let ty = array.data_type();
-                assert!(matches!(ty, Timestamp(_, None)));
+                assert_eq!(array.data_type(), &expected);
             }
         }
 
@@ -1743,15 +1702,16 @@ mod tests {
             ColumnarValue::Array(Arc::clone(&i64_timestamps)),
         ];
 
-        for udf in &udfs {
+        for (udf, time_unit) in &udfs {
+            let expected = Timestamp(*time_unit, None);
             for array in arrays {
                 let rt = udf.return_type(&[array.data_type()]).unwrap();
-                assert!(matches!(rt, Timestamp(_, None)));
+                assert_eq!(rt, expected);
                 let arg_field = Field::new("arg", array.data_type().clone(), true).into();
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
-                    number_rows: 5,
+                    number_rows: 1,
                     return_field: Field::new("f", rt, true).into(),
                     config_options: Arc::new(ConfigOptions::default()),
                 };
@@ -1761,8 +1721,7 @@ mod tests {
                 let ColumnarValue::Array(array) = res else {
                     panic!("Expected a columnar array")
                 };
-                let ty = array.data_type();
-                assert!(matches!(ty, Timestamp(_, None)));
+                assert_eq!(array.data_type(), &expected);
             }
         }
     }

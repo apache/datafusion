@@ -180,10 +180,10 @@ fn compact_primitive<T: ArrowPrimitiveType, O: OffsetSizeTrait>(
         Vec::with_capacity(values_nulls.len() - values_nulls.null_count());
     let mut offsets = Vec::with_capacity(list_array.len() + 1);
     offsets.push(O::zero());
-    for (row, window) in list_offsets.windows(2).enumerate() {
+    for (row, &[start, end]) in list_offsets.array_windows().enumerate() {
         if list_array.is_valid(row) {
-            let start = window[0].as_usize() - first_offset;
-            let end = window[1].as_usize() - first_offset;
+            let start = start.as_usize() - first_offset;
+            let end = end.as_usize() - first_offset;
             for i in start..end {
                 if values_nulls.is_valid(i) {
                     kept_values.push(values.value(i));
@@ -212,9 +212,9 @@ fn compact_non_primitive<O: OffsetSizeTrait>(
     // Element validity is already the keep bitmap unless NULL rows hide elements.
     let mut keep_mask =
         (list_array.null_count() != 0).then(|| BooleanBufferBuilder::new(values.len()));
-    for (row, window) in list_offsets.windows(2).enumerate() {
-        let start = window[0].as_usize() - first_offset;
-        let len = window[1].as_usize() - window[0].as_usize();
+    for (row, &[start, end]) in list_offsets.array_windows().enumerate() {
+        let len = end.as_usize() - start.as_usize();
+        let start = start.as_usize() - first_offset;
         if list_array.is_valid(row) {
             let bit_start = values_nulls.offset() + start;
             kept_count += values_nulls.buffer().count_set_bits_offset(bit_start, len);

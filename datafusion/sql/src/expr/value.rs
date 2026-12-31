@@ -9,11 +9,8 @@ use arrow::compute::kernels::cast_utils::{
 use arrow::datatypes::{
     DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, FieldRef, i256,
 };
-use bigdecimal::num_bigint::BigInt;
-use bigdecimal::{BigDecimal, Signed, ToPrimitive};
 use datafusion_common::{
-    DFSchema, DataFusionError, Result, ScalarValue, internal_datafusion_err,
-    not_impl_err, plan_err,
+    DFSchema, DataFusionError, Result, ScalarValue, not_impl_err, plan_err,
 };
 use datafusion_expr::expr::{BinaryExpr, Placeholder};
 use datafusion_expr::planner::PlannerResult;
@@ -24,9 +21,6 @@ use sqlparser::ast::{
 };
 use sqlparser::parser::ParserError::ParserError;
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::ops::Neg;
-use std::str::FromStr;
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
     pub(crate) fn parse_value(
@@ -344,37 +338,34 @@ const fn try_decode_hex_char(c: u8) -> Option<u8> {
     }
 }
 
-/// Returns None if the value can't be converted to i256.
-/// Modified from <https://github.com/apache/arrow-rs/blob/c4dbf0d8af6ca5a19b8b2ea777da3c276807fc5e/arrow-buffer/src/bigint/mod.rs#L303>
-fn bigint_to_i256(v: &BigInt) -> Option<i256> {
-    let v_bytes = v.to_signed_bytes_le();
-    match v_bytes.len().cmp(&32) {
-        Ordering::Less => {
-            let mut bytes = if v.is_negative() {
-                [255_u8; 32]
-            } else {
-                [0; 32]
-            };
-            bytes[0..v_bytes.len()].copy_from_slice(&v_bytes[..v_bytes.len()]);
-            Some(i256::from_le_bytes(bytes))
-        }
-        Ordering::Equal => Some(i256::from_le_bytes(v_bytes.try_into().unwrap())),
-        Ordering::Greater => None,
-    }
-}
-
 fn parse_decimal(unsigned_number: &str, negative: bool) -> Result<Expr> {
-    let mut dec = BigDecimal::from_str(unsigned_number).map_err(|e| {
+    let parse_err = || {
         DataFusionError::from(ParserError(format!(
-            "Cannot parse {unsigned_number} as BigDecimal: {e}"
+            "Cannot parse {unsigned_number} as decimal"
         )))
-    })?;
-    if negative {
-        dec = dec.neg();
+    };
+    // Dialects with numeric underscores keep `_` in the token.
+    let number = unsigned_number.replace('_', "");
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().map_err(|_| parse_err())?),
+        None => (number.as_str(), 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all_digits = int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .all(|b| b.is_ascii_digit());
+    if !all_digits || (int_part.is_empty() && frac_part.is_empty()) {
+        return Err(parse_err());
     }
-
-    let digits = dec.digits();
-    let (int_val, scale) = dec.into_bigint_and_exponent();
+    let digits = format!("{int_part}{frac_part}");
+    let digits = match digits.trim_start_matches('0') {
+        "" => "0",
+        d => d,
+    };
+    let scale = (frac_part.len() as i64)
+        .checked_sub(exponent)
+        .ok_or_else(parse_err)?;
     if scale < i8::MIN as i64 {
         return not_impl_err!(
             "Decimal scale {} exceeds the minimum supported scale: {}",
@@ -382,33 +373,24 @@ fn parse_decimal(unsigned_number: &str, negative: bool) -> Result<Expr> {
             i8::MIN
         );
     }
+    let digit_count = digits.len() as u64;
     let precision = if scale > 0 {
         // arrow-rs requires the precision to include the positive scale.
         // See <https://github.com/apache/arrow-rs/blob/123045cc766d42d1eb06ee8bb3f09e39ea995ddc/arrow-array/src/types.rs#L1230>
-        std::cmp::max(digits, scale.unsigned_abs())
+        std::cmp::max(digit_count, scale.unsigned_abs())
     } else {
-        digits
+        digit_count
     };
     if precision <= DECIMAL128_MAX_PRECISION as u64 {
-        let val = int_val.to_i128().ok_or_else(|| {
-            // Failures are unexpected here as we have already checked the precision
-            internal_datafusion_err!(
-                "Unexpected overflow when converting {} to i128",
-                int_val
-            )
-        })?;
+        let val = digits.parse::<i128>().map_err(|_| parse_err())?;
+        let val = if negative { -val } else { val };
         Ok(Expr::Literal(
             ScalarValue::Decimal128(Some(val), precision as u8, scale as i8),
             None,
         ))
     } else if precision <= DECIMAL256_MAX_PRECISION as u64 {
-        let val = bigint_to_i256(&int_val).ok_or_else(|| {
-            // Failures are unexpected here as we have already checked the precision
-            internal_datafusion_err!(
-                "Unexpected overflow when converting {} to i256",
-                int_val
-            )
-        })?;
+        let val = i256::from_string(digits).ok_or_else(parse_err)?;
+        let val = if negative { val.wrapping_neg() } else { val };
         Ok(Expr::Literal(
             ScalarValue::Decimal256(Some(val), precision as u8, scale as i8),
             None,
@@ -447,33 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bigint_to_i256() {
-        let cases = [
-            (BigInt::from(0), Some(i256::from(0))),
-            (BigInt::from(1), Some(i256::from(1))),
-            (BigInt::from(-1), Some(i256::from(-1))),
-            (
-                BigInt::from_str(i256::MAX.to_string().as_str()).unwrap(),
-                Some(i256::MAX),
-            ),
-            (
-                BigInt::from_str(i256::MIN.to_string().as_str()).unwrap(),
-                Some(i256::MIN),
-            ),
-            (
-                // Can't fit into i256
-                BigInt::from_str((i256::MAX.to_string() + "1").as_str()).unwrap(),
-                None,
-            ),
-        ];
-
-        for (input, expect) in cases {
-            let output = bigint_to_i256(&input);
-            assert_eq!(output, expect);
-        }
-    }
-
-    #[test]
     fn test_parse_decimal() {
         // Supported cases
         let cases = [
@@ -486,6 +441,8 @@ mod tests {
             ("123.456e-2", ScalarValue::Decimal128(Some(123456), 6, 5)),
             // Negative scale
             ("123456e128", ScalarValue::Decimal128(Some(123456), 6, -128)),
+            // Dialects such as PostgreSQL keep `_` separators in the token
+            ("1_000.5", ScalarValue::Decimal128(Some(10005), 5, 1)),
             // Decimal256
             (
                 &("9".repeat(39) + "." + "99999"),

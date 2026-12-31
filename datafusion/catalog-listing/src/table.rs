@@ -4,7 +4,7 @@
 
 use crate::config::SchemaSource;
 use crate::helpers::{
-    expr_applicable_for_cols, filter_partitioned_file, pruned_partition_list,
+    expr_applicable_for_cols, partition_values_match, pruned_partition_list,
 };
 use crate::{ListingOptions, ListingTableConfig};
 use arrow::datatypes::{Field, Metadata, Schema, SchemaBuilder, SchemaRef};
@@ -13,8 +13,8 @@ use datafusion_catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::{Precision, is_known_empty};
 use datafusion_common::{
-    Constraints, DFSchema, SchemaExt, SplitPoint, Statistics, internal_datafusion_err,
-    plan_err, project_schema,
+    Constraints, DFSchema, SchemaExt, SplitPoint, Statistics, TableReference,
+    internal_datafusion_err, plan_err, project_schema,
 };
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
@@ -46,6 +46,7 @@ use datafusion_pruning::PruningPredicateBuilder;
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
+use object_store::path::Path;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -60,6 +61,16 @@ pub struct ListFilesResult {
     pub grouped_by_partition: bool,
     /// Boundaries between file groups, empty unless `grouped_by_partition` is true.
     pub partition_split_points: Vec<SplitPoint>,
+    /// The longest ordering that all non-empty files in `file_groups` share,
+    /// if any. It comes from file metadata such as Parquet `sorting_columns`,
+    /// not from [`ListingOptions::file_sort_order`].
+    pub common_ordering: Option<LexOrdering>,
+}
+
+/// A listed file with its planning-only metadata.
+struct ListedFile {
+    file: PartitionedFile,
+    ordering: Option<LexOrdering>,
 }
 
 /// Built in [`TableProvider`] that reads data from one or more files as a single table.
@@ -336,12 +347,14 @@ impl ListingTable {
     /// Deprecated: Set the [`SchemaAdapterFactory`] for this [`ListingTable`]
     ///
     /// `SchemaAdapterFactory` has been removed. Use [`ListingTableConfig::with_expr_adapter_factory`]
-    /// and `PhysicalExprAdapterFactory` instead. See `upgrading.md` for more details.
+    /// and `PhysicalExprAdapterFactory` instead. See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     ///
     /// This method is a no-op and returns `self` unchanged.
     #[deprecated(
         since = "52.0.0",
-        note = "SchemaAdapterFactory has been removed. Use ListingTableConfig::with_expr_adapter_factory and PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use ListingTableConfig::with_expr_adapter_factory and PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     pub fn with_schema_adapter_factory(
@@ -369,12 +382,14 @@ impl ListingTable {
     /// Deprecated: Returns the [`SchemaAdapterFactory`] used by this [`ListingTable`].
     ///
     /// `SchemaAdapterFactory` has been removed. Use `PhysicalExprAdapterFactory` instead.
-    /// See `upgrading.md` for more details.
+    /// See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     ///
     /// Always returns `None`.
     #[deprecated(
         since = "52.0.0",
-        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     pub fn schema_adapter_factory(&self) -> Option<Arc<dyn SchemaAdapterFactory>> {
@@ -397,121 +412,62 @@ impl ListingTable {
         self.options.format.file_source(table_schema)
     }
 
-    /// Creates output ordering from user-specified file_sort_order or derives
-    /// from file orderings when user doesn't specify.
+    /// Creates the output ordering that the user declared with
+    /// [`ListingOptions::file_sort_order`]. Returns an empty vector if the user
+    /// declared none.
     ///
-    /// If user specified `file_sort_order`, that takes precedence.
-    /// Otherwise, attempts to derive common ordering from file orderings in
-    /// the provided file groups.
+    /// For the ordering that file metadata provides, see
+    /// [`ListFilesResult::common_ordering`].
     pub fn try_create_output_ordering(
         &self,
         execution_props: &ExecutionProps,
-        file_groups: &[FileGroup],
     ) -> datafusion_common::Result<Vec<LexOrdering>> {
-        // If user specified sort order, use that
-        if !self.options.file_sort_order.is_empty() {
-            return create_lex_ordering(
-                &self.table_schema,
-                &self.options.file_sort_order,
-                execution_props,
-            );
-        }
-        if let Some(ordering) = derive_common_ordering_from_files(file_groups) {
-            return Ok(vec![ordering]);
-        }
-        Ok(vec![])
+        create_lex_ordering(
+            &self.table_schema,
+            &self.options.file_sort_order,
+            execution_props,
+        )
     }
 }
 
-/// Derives a common ordering from file orderings across all file groups.
-///
-/// Returns the common ordering if all files have compatible orderings,
-/// otherwise returns None.
-///
-/// The function finds the longest common prefix among all file orderings.
-/// For example, if files have orderings `[a, b, c]` and `[a, b]`, the common
-/// ordering is `[a, b]`.
-fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrdering> {
-    enum CurrentOrderingState {
-        /// Initial state before processing any files
-        FirstFile,
-        /// Some common ordering found so far
-        SomeOrdering(LexOrdering),
-        /// No files have ordering
-        NoOrdering,
-    }
-    let mut state = CurrentOrderingState::FirstFile;
-
-    // Collect file orderings and track counts
-    for group in file_groups {
-        for file in group.iter() {
-            if file.statistics.as_deref().is_some_and(is_known_empty) {
-                continue;
-            }
-            state = match (&state, &file.ordering) {
-                // If this is the first file with ordering, set it as current
-                (CurrentOrderingState::FirstFile, Some(ordering)) => {
-                    CurrentOrderingState::SomeOrdering(ordering.clone())
-                }
-                (CurrentOrderingState::FirstFile, None) => {
-                    CurrentOrderingState::NoOrdering
-                }
-                // If we have an existing ordering, find common prefix with new ordering
-                (CurrentOrderingState::SomeOrdering(current), Some(ordering)) => {
-                    // Find common prefix between current and new ordering
-                    let prefix_len = current
-                        .as_ref()
-                        .iter()
-                        .zip(ordering.as_ref().iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if prefix_len == 0 {
-                        log::trace!(
-                            "Cannot derive common ordering: no common prefix between orderings {current:?} and {ordering:?}"
-                        );
-                        return None;
-                    } else {
-                        let ordering =
-                            LexOrdering::new(current.as_ref()[..prefix_len].to_vec())
-                                .expect("prefix_len > 0, so ordering must be valid");
-                        CurrentOrderingState::SomeOrdering(ordering)
-                    }
-                }
-                // If one file has ordering and another doesn't, no common ordering
-                // Return None and log a trace message explaining why
-                (CurrentOrderingState::SomeOrdering(ordering), None)
-                | (CurrentOrderingState::NoOrdering, Some(ordering)) => {
-                    log::trace!(
-                        "Cannot derive common ordering: some files have ordering {ordering:?}, others don't"
-                    );
-                    return None;
-                }
-                // Both have no ordering, remain in NoOrdering state
-                (CurrentOrderingState::NoOrdering, None) => {
-                    CurrentOrderingState::NoOrdering
-                }
-            };
-        }
-    }
-
-    match state {
-        CurrentOrderingState::SomeOrdering(ordering) => Some(ordering),
-        _ => None,
-    }
+/// Returns the ordering that all non-empty files share, if any.
+fn derive_common_ordering<'a>(
+    files: impl IntoIterator<Item = &'a ListedFile>,
+) -> Option<LexOrdering> {
+    LexOrdering::common_prefix(
+        files
+            .into_iter()
+            .filter(|f| !f.file.statistics.as_deref().is_some_and(is_known_empty))
+            .map(|f| f.ordering.as_ref()),
+    )
 }
 
-fn filter_file_group_by_partition_filters(
-    file_group: FileGroup,
-    filters: &[Expr],
-    df_schema: &DFSchema,
-) -> datafusion_common::Result<FileGroup> {
-    let files = file_group
+/// Collects the files into one group and computes the ordering that they share.
+///
+/// The returned group still contains the `excluded` files, because the
+/// boundaries between file groups must not depend on the filters. The returned
+/// ordering ignores them, because the scan does not read them.
+fn group_listed_files(
+    files: Vec<ListedFile>,
+    excluded: &HashSet<Path>,
+) -> (FileGroup, Option<LexOrdering>) {
+    let ordering = derive_common_ordering(
+        files
+            .iter()
+            .filter(|f| !excluded.contains(&f.file.object_meta.location)),
+    );
+    (files.into_iter().map(|f| f.file).collect(), ordering)
+}
+
+fn remove_files(group: FileGroup, excluded: &HashSet<Path>) -> FileGroup {
+    if excluded.is_empty() {
+        return group;
+    }
+    group
         .into_inner()
         .into_iter()
-        .map(|file| filter_partitioned_file(file, filters, df_schema))
-        .filter_map(Result::transpose)
-        .collect::<datafusion_common::Result<Vec<_>>>()?;
-    Ok(FileGroup::new(files))
+        .filter(|file| !excluded.contains(&file.object_meta.location))
+        .collect()
 }
 
 // Expressions can be used for partition pruning if they can be evaluated using
@@ -687,6 +643,7 @@ impl ListingTable {
             statistics,
             grouped_by_partition: partitioned_by_file_group,
             partition_split_points,
+            common_ordering,
         } = self
             .list_files_for_scan_inner(
                 state,
@@ -702,10 +659,11 @@ impl ListingTable {
             return Ok(ScanResult::new(Arc::new(EmptyExec::new(projected_schema))));
         }
 
-        let output_ordering = self.try_create_output_ordering(
-            state.execution_props(),
-            &partitioned_file_lists,
-        )?;
+        let output_ordering = if self.options.file_sort_order.is_empty() {
+            common_ordering.into_iter().collect()
+        } else {
+            self.try_create_output_ordering(state.execution_props())?
+        };
         let split_file_groups_by_statistics = declared_output_partitioning.is_none()
             && state
                 .config_options()
@@ -921,8 +879,7 @@ impl ListingTable {
             file_output_mode: FileOutputMode::Automatic,
         };
 
-        // For writes, we only use user-specified ordering (no file groups to derive from)
-        let orderings = self.try_create_output_ordering(state.execution_props(), &[])?;
+        let orderings = self.try_create_output_ordering(state.execution_props())?;
         // It is sufficient to pass only one of the equivalent orderings:
         let order_requirements = orderings.into_iter().next().map(Into::into);
 
@@ -977,19 +934,24 @@ impl ListingTable {
         store: &'a Arc<dyn ObjectStore>,
         listing_time_filters: &'a [Expr],
         file_limit: Option<usize>,
-    ) -> datafusion_common::Result<(FileGroup, bool)> {
+    ) -> datafusion_common::Result<(Vec<ListedFile>, bool)> {
         // list files (with partitions)
-        let file_list = future::try_join_all(self.table_paths.iter().map(|table_path| {
-            pruned_partition_list(
-                ctx,
-                store.as_ref(),
-                table_path,
-                listing_time_filters,
-                &self.options.file_extension,
-                &self.options.table_partition_cols,
-            )
-        }))
-        .await?;
+        let file_list =
+            future::try_join_all(self.table_paths.iter().map(|table_path| async move {
+                let files = pruned_partition_list(
+                    ctx,
+                    store.as_ref(),
+                    table_path,
+                    listing_time_filters,
+                    &self.options.file_extension,
+                    &self.options.table_partition_cols,
+                )
+                .await?;
+                datafusion_common::Result::<_>::Ok(
+                    files.map_ok(move |file| (table_path.get_table_ref().as_ref(), file)),
+                )
+            }))
+            .await?;
         let meta_fetch_concurrency =
             ctx.config_options().execution.meta_fetch_concurrency.get();
         // Table paths can overlap, for example when one path is a directory and
@@ -998,22 +960,25 @@ impl ListingTable {
         let mut seen_files = HashSet::new();
         let file_list = stream::iter(file_list)
             .flatten_unordered(meta_fetch_concurrency)
-            .try_filter(move |file| {
+            .try_filter(move |(_, file)| {
                 future::ready(seen_files.insert(file.object_meta.location.clone()))
             });
         // collect the statistics and ordering if required by the config
         let files = file_list
             .map(|part_file| async {
-                let part_file = part_file?;
+                let (table_ref, part_file) = part_file?;
                 let (statistics, ordering) = if ctx.config().collect_statistics() {
-                    self.do_collect_statistics_and_ordering(ctx, store, &part_file)
-                        .await?
+                    self.do_collect_statistics_and_ordering(
+                        ctx, store, table_ref, &part_file,
+                    )
+                    .await?
                 } else {
                     (Arc::new(Statistics::new_unknown(&self.file_schema)), None)
                 };
-                Ok(part_file
-                    .with_statistics(statistics)
-                    .with_ordering(ordering))
+                Ok(ListedFile {
+                    file: part_file.with_statistics(statistics),
+                    ordering,
+                })
             })
             .boxed()
             .buffer_unordered(
@@ -1052,15 +1017,21 @@ impl ListingTable {
             .build(predicate)
     }
 
-    fn prune_files_by_statistics(
+    /// Returns the files whose statistics prove that no row matches `filters`.
+    fn files_excluded_by_statistics(
         &self,
-        predicate: Option<&datafusion_pruning::PruningPredicate>,
-        files: FileGroup,
-    ) -> FileGroup {
-        let Some(predicate) = predicate else {
-            return files;
+        ctx: &dyn Session,
+        files: &[ListedFile],
+        filters: &[Expr],
+    ) -> HashSet<Path> {
+        let Some(predicate) = self.file_statistics_pruning_predicate(ctx, filters) else {
+            return HashSet::new();
         };
-        prune_collected_files(predicate, &self.file_schema, files)
+        files
+            .iter()
+            .filter(|f| !may_match(&predicate, &self.file_schema, &f.file))
+            .map(|f| f.file.object_meta.location.clone())
+            .collect()
     }
 
     async fn list_files_for_regular_scan<'a>(
@@ -1085,12 +1056,15 @@ impl ListingTable {
                 statistics: Statistics::new_unknown(&self.file_schema),
                 grouped_by_partition: false,
                 partition_split_points: vec![],
+                common_ordering: None,
             });
         };
-        let (file_group, inexact_stats) = self
+        let (listed_files, inexact_stats) = self
             .collect_files_for_scan(ctx, &store, filters, limit)
             .await?;
-        let pruning_predicate = self.file_statistics_pruning_predicate(ctx, data_filters);
+        let excluded =
+            self.files_excluded_by_statistics(ctx, &listed_files, data_filters);
+        let (file_group, common_ordering) = group_listed_files(listed_files, &excluded);
 
         // Threshold: 0 = disabled, N > 0 = enabled when distinct_keys >= N
         //
@@ -1108,26 +1082,17 @@ impl ListingTable {
                     // pruning cannot change the declared range partitioning.
                     let grouped = grouped
                         .into_iter()
-                        .map(|group| {
-                            self.prune_files_by_statistics(
-                                pruning_predicate.as_deref(),
-                                group,
-                            )
-                        })
+                        .map(|group| remove_files(group, &excluded))
                         .collect();
                     (grouped, true, split_points)
                 } else {
                     let all_files: Vec<_> =
                         grouped.into_iter().flat_map(|g| g.into_inner()).collect();
-                    let file_group = self.prune_files_by_statistics(
-                        pruning_predicate.as_deref(),
-                        FileGroup::new(all_files),
-                    );
+                    let file_group = remove_files(FileGroup::new(all_files), &excluded);
                     (file_group.split_files(file_group_count), false, vec![])
                 }
             } else {
-                let file_group = self
-                    .prune_files_by_statistics(pruning_predicate.as_deref(), file_group);
+                let file_group = remove_files(file_group, &excluded);
                 (file_group.split_files(file_group_count), false, vec![])
             };
 
@@ -1137,6 +1102,7 @@ impl ListingTable {
             inexact_stats,
             grouped_by_partition,
             partition_split_points,
+            common_ordering,
         )
     }
 
@@ -1165,27 +1131,42 @@ impl ListingTable {
                 statistics: Statistics::new_unknown(&self.file_schema),
                 grouped_by_partition: false,
                 partition_split_points: vec![],
+                common_ordering: None,
             });
         };
-        let (file_group, inexact_stats) =
+        let (listed_files, inexact_stats) =
             self.collect_files_for_scan(ctx, &store, &[], None).await?;
+        let excluded =
+            self.files_excluded_by_partition_filters(&listed_files, filters)?;
+        let (file_group, common_ordering) = group_listed_files(listed_files, &excluded);
         let mut file_groups = file_group.split_files(file_group_count);
         if !file_groups.is_empty() {
             file_groups.resize_with(file_group_count, || FileGroup::new(vec![]));
         }
-        let file_groups =
-            self.filter_declared_file_groups_by_partition_filters(file_groups, filters)?;
+        let file_groups = file_groups
+            .into_iter()
+            .map(|group| remove_files(group, &excluded))
+            .collect();
 
-        self.list_files_result_from_groups(ctx, file_groups, inexact_stats, false, vec![])
+        self.list_files_result_from_groups(
+            ctx,
+            file_groups,
+            inexact_stats,
+            false,
+            vec![],
+            common_ordering,
+        )
     }
 
-    fn filter_declared_file_groups_by_partition_filters(
+    /// Returns the files whose partition values do not match `filters`.
+    fn files_excluded_by_partition_filters(
         &self,
-        file_groups: Vec<FileGroup>,
+        files: &[ListedFile],
         filters: &[Expr],
-    ) -> datafusion_common::Result<Vec<FileGroup>> {
+    ) -> datafusion_common::Result<HashSet<Path>> {
+        let mut excluded = HashSet::new();
         if filters.is_empty() {
-            return Ok(file_groups);
+            return Ok(excluded);
         }
 
         let df_schema = DFSchema::from_unqualified_fields(
@@ -1197,12 +1178,12 @@ impl ListingTable {
             Metadata::new(),
         )?;
 
-        file_groups
-            .into_iter()
-            .map(|file_group| {
-                filter_file_group_by_partition_filters(file_group, filters, &df_schema)
-            })
-            .collect::<datafusion_common::Result<Vec<_>>>()
+        for ListedFile { file, .. } in files {
+            if !partition_values_match(file, filters, &df_schema)? {
+                excluded.insert(file.object_meta.location.clone());
+            }
+        }
+        Ok(excluded)
     }
 
     fn list_files_result_from_groups(
@@ -1212,6 +1193,7 @@ impl ListingTable {
         inexact_stats: bool,
         grouped_by_partition: bool,
         partition_split_points: Vec<SplitPoint>,
+        common_ordering: Option<LexOrdering>,
     ) -> datafusion_common::Result<ListFilesResult> {
         let (file_groups, stats) = compute_all_files_statistics(
             file_groups,
@@ -1229,6 +1211,7 @@ impl ListingTable {
             statistics: stats,
             grouped_by_partition,
             partition_split_points,
+            common_ordering,
         })
     }
 
@@ -1241,10 +1224,11 @@ impl ListingTable {
         &self,
         ctx: &dyn Session,
         store: &Arc<dyn ObjectStore>,
+        table_ref: Option<&TableReference>,
         part_file: &PartitionedFile,
     ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
         let path = TableScopedPath {
-            table: part_file.table_reference.clone(),
+            table: table_ref.cloned(),
             path: part_file.object_meta.location.clone(),
         };
         let meta = &part_file.object_meta;
@@ -1286,20 +1270,20 @@ impl ListingTable {
     }
 }
 
-/// Processes a stream of partitioned files and returns a `FileGroup` containing the files.
+/// Processes a stream of listed files and returns the files that the scan needs.
 ///
 /// This function collects files from the provided stream until either:
 /// 1. The stream is exhausted
 /// 2. The accumulated number of rows exceeds the provided `limit` (if specified)
 ///
 /// # Arguments
-/// * `files` - A stream of `Result<PartitionedFile>` items to process
+/// * `files` - A stream of `Result<ListedFile>` items to process
 /// * `limit` - An optional row count limit. If provided, the function will stop collecting files
 ///   once the accumulated number of rows exceeds this limit
 /// * `collect_stats` - Whether to collect and accumulate statistics from the files
 ///
 /// # Returns
-/// A `Result` containing a `FileGroup` with the collected files
+/// A `Result` containing the collected files
 /// and a boolean indicating whether the statistics are inexact.
 ///
 /// # Note
@@ -1307,11 +1291,11 @@ impl ListingTable {
 /// limit is not provided. If `collect_stats` is false, statistics won't be accumulated
 /// but files will still be collected.
 async fn get_files_with_limit(
-    files: impl Stream<Item = datafusion_common::Result<PartitionedFile>>,
+    files: impl Stream<Item = datafusion_common::Result<ListedFile>>,
     limit: Option<usize>,
     collect_stats: bool,
-) -> datafusion_common::Result<(FileGroup, bool)> {
-    let mut file_group = FileGroup::default();
+) -> datafusion_common::Result<(Vec<ListedFile>, bool)> {
+    let mut listed_files: Vec<ListedFile> = vec![];
     // Fusing the stream allows us to call next safely even once it is finished.
     let mut all_files = Box::pin(files.fuse());
     enum ProcessingState {
@@ -1331,8 +1315,8 @@ async fn get_files_with_limit(
         let file = file_result?;
 
         // Update file statistics regardless of state
-        if collect_stats && let Some(file_stats) = &file.statistics {
-            num_rows = if file_group.is_empty() {
+        if collect_stats && let Some(file_stats) = &file.file.statistics {
+            num_rows = if listed_files.is_empty() {
                 // For the first file, just take its row count
                 file_stats.num_rows
             } else {
@@ -1341,8 +1325,8 @@ async fn get_files_with_limit(
             };
         }
 
-        // Always add the file to our group
-        file_group.push(file);
+        // Always keep the file
+        listed_files.push(file);
 
         // Check if we've hit the limit (if one was specified)
         if let Some(limit) = limit
@@ -1356,40 +1340,30 @@ async fn get_files_with_limit(
     // in, and the statistic could have been different had we processed the
     // files in a different order.
     let inexact_stats = all_files.next().await.is_some();
-    Ok((file_group, inexact_stats))
+    Ok((listed_files, inexact_stats))
 }
 
-/// Keep a file unless the pruning predicate proves it cannot contain a match.
-fn prune_collected_files(
+/// Returns false if the statistics of `file` prove that no row matches `predicate`.
+fn may_match(
     predicate: &datafusion_pruning::PruningPredicate,
     file_schema: &SchemaRef,
-    files: FileGroup,
-) -> FileGroup {
-    FileGroup::new(
-        files
-            .into_inner()
-            .into_iter()
-            .filter(|file| {
-                // Same check as `FilePruner::try_new`: all-`Absent` statistics
-                // cannot prune, so skip building `PrunableStatistics` for them.
-                if !file.has_statistics() {
-                    return true;
-                }
-                let Some(statistics) = &file.statistics else {
-                    return true;
-                };
-                // One unknown file must not hide the exact bounds of another file.
-                let statistics = PrunableStatistics::new(
-                    vec![Arc::clone(statistics)],
-                    Arc::clone(file_schema),
-                );
-                predicate
-                    .prune(&statistics)
-                    .map(|keep| keep != [false])
-                    .unwrap_or(true)
-            })
-            .collect(),
-    )
+    file: &PartitionedFile,
+) -> bool {
+    // Same check as `FilePruner::try_new`: all-`Absent` statistics
+    // cannot prune, so skip building `PrunableStatistics` for them.
+    if !file.has_statistics() {
+        return true;
+    }
+    let Some(statistics) = &file.statistics else {
+        return true;
+    };
+    // One unknown file must not hide the exact bounds of another file.
+    let statistics =
+        PrunableStatistics::new(vec![Arc::clone(statistics)], Arc::clone(file_schema));
+    predicate
+        .prune(&statistics)
+        .map(|keep| keep != [false])
+        .unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -1436,137 +1410,34 @@ mod tests {
         LexOrdering::new(exprs).expect("expected non-empty ordering")
     }
 
-    /// Helper to create a PartitionedFile with optional ordering
-    fn create_file(name: &str, ordering: Option<LexOrdering>) -> PartitionedFile {
-        PartitionedFile::new(name.to_string(), 1024).with_ordering(ordering)
+    /// Helper to create a ListedFile with optional ordering
+    fn create_file(name: &str, ordering: Option<LexOrdering>) -> ListedFile {
+        ListedFile {
+            file: PartitionedFile::new(name.to_string(), 1024),
+            ordering,
+        }
     }
 
     /// Helper to create an exact zero-row file with optional ordering
-    fn create_empty_file(name: &str, ordering: Option<LexOrdering>) -> PartitionedFile {
-        create_file(name, ordering).with_statistics(Arc::new(Statistics {
+    fn create_empty_file(name: &str, ordering: Option<LexOrdering>) -> ListedFile {
+        let mut listed = create_file(name, ordering);
+        listed.file = listed.file.with_statistics(Arc::new(Statistics {
             num_rows: Precision::Exact(0),
             ..Default::default()
-        }))
-    }
-
-    #[test]
-    fn test_derive_common_ordering_all_files_same_ordering() {
-        // All files have the same ordering -> returns that ordering
-        let ordering = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, true, false),
-        ]);
-
-        let file_groups = vec![
-            FileGroup::new(vec![
-                create_file("f1.parquet", Some(ordering.clone())),
-                create_file("f2.parquet", Some(ordering.clone())),
-            ]),
-            FileGroup::new(vec![create_file("f3.parquet", Some(ordering.clone()))]),
-        ];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, Some(ordering));
-    }
-
-    #[test]
-    fn test_derive_common_ordering_common_prefix() {
-        // Files have different orderings but share a common prefix
-        let ordering_abc = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, false, true),
-            sort_expr("c", 2, false, true),
-        ]);
-        let ordering_ab = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, false, true),
-        ]);
-
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", Some(ordering_abc)),
-            create_file("f2.parquet", Some(ordering_ab.clone())),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, Some(ordering_ab));
-    }
-
-    #[test]
-    fn test_derive_common_ordering_no_common_prefix() {
-        // Files have completely different orderings -> returns None
-        let ordering_a = lex_ordering(vec![sort_expr("a", 0, false, true)]);
-        let ordering_b = lex_ordering(vec![sort_expr("b", 1, false, true)]);
-
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", Some(ordering_a)),
-            create_file("f2.parquet", Some(ordering_b)),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_derive_common_ordering_mixed_with_none() {
-        // Some files have ordering, some don't -> returns None
-        let ordering = lex_ordering(vec![sort_expr("a", 0, false, true)]);
-
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", Some(ordering)),
-            create_file("f2.parquet", None),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
+        }));
+        listed
     }
 
     #[test]
     fn test_derive_common_ordering_ignores_empty_files() {
         let ordering = lex_ordering(vec![sort_expr("a", 0, false, true)]);
 
-        let file_groups = vec![FileGroup::new(vec![
+        let files = [
             create_empty_file("empty.parquet", None),
             create_file("data.parquet", Some(ordering.clone())),
-        ])];
+        ];
 
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, Some(ordering));
-    }
-
-    #[test]
-    fn test_derive_common_ordering_all_none() {
-        // No files have ordering -> returns None
-        let file_groups = vec![FileGroup::new(vec![
-            create_file("f1.parquet", None),
-            create_file("f2.parquet", None),
-        ])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_derive_common_ordering_empty_groups() {
-        // Empty file groups -> returns None
-        let file_groups: Vec<FileGroup> = vec![];
-        let result = derive_common_ordering_from_files(&file_groups);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_derive_common_ordering_single_file() {
-        // Single file with ordering -> returns that ordering
-        let ordering = lex_ordering(vec![
-            sort_expr("a", 0, false, true),
-            sort_expr("b", 1, true, false),
-        ]);
-
-        let file_groups = vec![FileGroup::new(vec![create_file(
-            "f1.parquet",
-            Some(ordering.clone()),
-        )])];
-
-        let result = derive_common_ordering_from_files(&file_groups);
+        let result = derive_common_ordering(&files);
         assert_eq!(result, Some(ordering));
     }
 
@@ -1595,8 +1466,9 @@ mod tests {
                 })
                 .collect(),
         );
-        prune_collected_files(&predicate, &schema, files)
+        files
             .iter()
+            .filter(|file| may_match(&predicate, &schema, file))
             .map(|f| f.object_meta.location.to_string())
             .collect()
     }

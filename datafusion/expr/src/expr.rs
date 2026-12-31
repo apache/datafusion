@@ -20,7 +20,7 @@ use crate::type_coercion::functions::value_fields_with_higher_order_udf;
 use crate::{AggregateUDF, LambdaParametersProgress, ValueOrLambda, Volatility};
 use crate::{ExprSchemable, Operator, Signature, WindowFrame, WindowUDF};
 
-use arrow::datatypes::{DataType, Field, FieldRef, Metadata};
+use arrow::datatypes::{DataType, FieldRef, Metadata};
 use datafusion_common::cse::{HashNode, NormalizeEq, Normalizeable};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::metadata::format_type_and_metadata;
@@ -369,13 +369,13 @@ pub enum Expr {
     WindowFunction(Box<WindowFunction>),
     /// Returns whether the list contains the expr value.
     InList(InList),
-    /// EXISTS subquery
+    /// Tests whether a [`Subquery`] returns any rows.
     Exists(Exists),
-    /// IN subquery
+    /// Tests membership in the result of a [`Subquery`].
     InSubquery(InSubquery),
-    /// Set comparison subquery (e.g. `= ANY`, `> ALL`)
+    /// Compares a value with a [`Subquery`] using `ANY` or `ALL`.
     SetComparison(SetComparison),
-    /// Scalar subquery
+    /// A [`Subquery`] used as a scalar value.
     ScalarSubquery(Subquery),
     /// List of grouping set expressions. Only valid in the context of an aggregate
     /// GROUP BY expression list
@@ -383,8 +383,7 @@ pub enum Expr {
     /// A place holder for parameters in a prepared statement
     /// (e.g. `$foo` or `$1`)
     Placeholder(Placeholder),
-    /// A placeholder which holds a reference to a qualified field
-    /// in the outer query, used for correlated sub queries.
+    /// A column from an outer query referenced by a correlated [`Subquery`].
     OuterReferenceColumn(FieldRef, Column),
     /// Unnest expression
     Unnest(Unnest),
@@ -577,9 +576,9 @@ impl<'a> TreeNodeContainer<'a, Self> for Expr {
     }
 }
 
-/// The metadata used in [`Field::metadata`].
+/// The metadata used in [`Field::metadata`](arrow::datatypes::Field::metadata).
 ///
-/// This represents the metadata associated with an Arrow [`Field`]. The metadata consists of key-value pairs.
+/// This represents the metadata associated with an Arrow [`Field`](arrow::datatypes::Field). The metadata consists of key-value pairs.
 ///
 /// # Common Use Cases
 ///
@@ -1272,12 +1271,22 @@ impl WindowFunction {
     }
 }
 
-/// EXISTS expression
+/// Tests whether a [`Subquery`] returns any rows (`EXISTS`) or
+/// no rows (`NOT EXISTS`).
+///
+/// See also [`Expr::Exists`]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct Exists {
-    /// Subquery that will produce a single column of data
+    /// The subquery to check for existence.
+    ///
+    /// Only the presence of rows in the subquery result matters.
     pub subquery: Subquery,
-    /// Whether the expression is negated
+    /// Negate the existence test?
+    ///
+    /// * `false` (`EXISTS`): the expression is true if the subquery returns
+    ///   at least one row.
+    /// * `true` (`NOT EXISTS`): the expression is true if the subquery returns
+    ///   no rows.
     pub negated: bool,
 }
 
@@ -1306,7 +1315,9 @@ impl Display for SetQuantifier {
     }
 }
 
-/// Set comparison subquery (e.g. `= ANY`, `> ALL`)
+/// Compares a value with the rows of a [`Subquery`] using `ANY` or `ALL`.
+///
+/// See also [`Expr::SetComparison`]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct SetComparison {
     /// The expression to compare
@@ -1358,12 +1369,14 @@ impl InList {
     }
 }
 
-/// IN subquery
+/// Tests membership in the result of a [`Subquery`] (`IN` or `NOT IN`).
+///
+/// See also [`Expr::InSubquery`]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct InSubquery {
     /// The expression to compare
     pub expr: Box<Expr>,
-    /// Subquery that will produce a single column of data to compare against
+    /// Returns one column for a scalar comparison or one per tuple element.
     pub subquery: Subquery,
     /// Whether the expression is negated
     pub negated: bool,
@@ -1441,15 +1454,6 @@ pub struct Placeholder {
 }
 
 impl Placeholder {
-    /// Create a new Placeholder expression
-    #[deprecated(since = "51.0.0", note = "Use new_with_field instead")]
-    pub fn new(id: String, data_type: Option<DataType>) -> Self {
-        Self {
-            id,
-            field: data_type.map(|dt| Arc::new(Field::new("", dt, true))),
-        }
-    }
-
     /// Create a new Placeholder expression from a Field
     pub fn new_with_field(id: String, field: Option<FieldRef>) -> Self {
         Self { id, field }
@@ -1673,10 +1677,8 @@ impl Expr {
         }
     }
 
-    /// Returns placement information for this expression.
-    ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`].
     pub fn placement(&self) -> ExpressionPlacement {
         match self {
             Expr::Column(_) => ExpressionPlacement::Column,

@@ -7,7 +7,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
 use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
 
@@ -28,8 +27,8 @@ use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
 use datafusion_expr::{
     Aggregate, BinaryExpr, Cast, Distinct, EmptyRelation, Expr, ExprSchemable, FetchType,
-    LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCtePlan, Operator,
-    SkipType, Window, expr, lit,
+    LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, Operator, SkipType, Window,
+    expr, lit,
 };
 
 /// This struct rewrite the sub query plan by pull up the correlated
@@ -238,7 +237,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump))
             }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(ref cte))
-                if !cte.cte.all_out_ref_exprs().is_empty() =>
+                if !cte.body().all_out_ref_exprs().is_empty() =>
             {
                 // A correlated body would have to run once per outer row.
                 Ok(self.stop_pull_up(plan))
@@ -246,16 +245,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
                 // Only the continuation can hold correlated expressions. Rewrite
                 // it alone, so that the body shared by every scan keeps its schema.
-                let continuation =
-                    Arc::unwrap_or_clone(cte.continuation).rewrite(self)?;
+                let cte =
+                    cte.map_continuation(|continuation| continuation.rewrite(self))?;
                 Ok(Transformed::new(
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        MaterializedCte {
-                            continuation: Arc::new(continuation.data),
-                            ..cte
-                        },
-                    )),
-                    continuation.transformed,
+                    cte.data.into(),
+                    cte.transformed,
                     TreeNodeRecursion::Jump,
                 ))
             }
@@ -1078,7 +1072,7 @@ fn may_reintroduce_nulls(plan: &LogicalPlan) -> bool {
 /// rows the join preserves, so a correlated filter below it can be pulled above
 /// the join without changing the result.
 fn correlated_inputs_are_preserved(join: &Join) -> bool {
-    let (left_preserved, right_preserved) = lr_is_preserved(join.join_type);
+    let (left_preserved, right_preserved) = join.join_type.lr_is_preserved();
     (left_preserved || !holds_outer_reference(&join.left))
         && (right_preserved || !holds_outer_reference(&join.right))
 }

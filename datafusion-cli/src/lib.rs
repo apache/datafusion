@@ -13,6 +13,7 @@ pub const DATAFUSION_CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod catalog;
 pub mod cli_context;
 pub mod command;
+pub mod complete;
 pub mod exec;
 pub mod functions;
 pub mod helper;
@@ -21,3 +22,8 @@ pub mod object_storage;
 pub mod pool_type;
 pub mod print_format;
 pub mod print_options;
+
+mod args;
+mod runner;
+pub use args::CliArgs;
+pub use runner::{CliSession, CliSessionOptions};

@@ -42,7 +42,7 @@ use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Coercion, Documentation, Expr, Signature,
     TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion_expr::{EmitTo, GroupsAccumulator};
+use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_expr::{
     expr::{AggregateFunction, Sort},
     function::{AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs},
@@ -55,7 +55,7 @@ use datafusion_macros::user_doc;
 
 use crate::utils::PercentileParam;
 
-/// Precision multiplier for linear interpolation calculations.
+/// Precision multiplier for decimal linear interpolation.
 ///
 /// This value of 1,000,000 was chosen to balance precision with overflow safety:
 /// - Provides 6 decimal places of precision for the fractional component
@@ -63,11 +63,14 @@ use crate::utils::PercentileParam;
 /// - Sufficient precision for most statistical applications
 ///
 /// The interpolation formula: `lower + (upper - lower) * fraction`
-/// is computed as: `lower + ((upper - lower) * (fraction * PRECISION)) / PRECISION`
-/// to avoid floating-point operations on integer types while maintaining precision.
+/// is computed as: `lower + ((upper - lower) * round(fraction * PRECISION)) / PRECISION`
+/// in exact integer arithmetic, and the result is truncated toward zero once at the
+/// input's scale. Rounding the fraction recovers weights such as 0.2 from their f64
+/// approximation (0.19999999999999996).
 ///
-/// The interpolation arithmetic for floats is performed in f64 and then cast back to the
-/// native type to avoid overflowing Float16 intermediates.
+/// Only decimal interpolation is quantized this way. Float interpolation uses the
+/// unquantized fraction in f64 and casts back to the native type, which avoids
+/// overflowing Float16 intermediates.
 const INTERPOLATION_PRECISION: usize = 1_000_000;
 
 create_func!(PercentileCont, percentile_cont_udaf);
@@ -645,6 +648,55 @@ impl<T: ArrowNumericType + Debug, I: PercentileInterpolator<T>>
         }
         Ok(())
     }
+
+    fn build_state<G: AsRef<[T::Native]>>(
+        &self,
+        groups: Vec<G>,
+        percentiles: Option<&[Option<f64>]>,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        let offsets = OffsetBuffer::<i32>::try_from_lengths(
+            groups.iter().map(|g| g.as_ref().len()),
+        )
+        .map_err(|e| exec_datafusion_err!("Percentile state offsets: {e}"))?;
+        let mut flattened = Vec::with_capacity(offsets.last() as usize);
+        // Consuming drained groups frees each buffer as it is copied.
+        for group in groups {
+            flattened.extend_from_slice(group.as_ref());
+        }
+        let values = PrimitiveArray::<T>::new(flattened.into(), None)
+            .with_data_type(self.data_type.clone());
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
+            offsets,
+            Arc::new(values),
+            None,
+        );
+        let percentiles = match percentiles {
+            Some(p) => arrow::array::Float64Array::from_iter(
+                selection.iter().map(|i| p.get(i).copied().flatten()),
+            ),
+            None => arrow::array::Float64Array::from(vec![
+                self.percentile.get().ok();
+                selection.len()
+            ]),
+        };
+        Ok(vec![Arc::new(lists), Arc::new(percentiles)])
+    }
+
+    fn evaluate_with_group_percentile(
+        &self,
+        values: &mut [T::Native],
+        percentile: Option<f64>,
+    ) -> Result<Option<T::Native>> {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let percentile = self
+            .percentile
+            .apply_order(self.percentile.get_group_value(percentile)?);
+        calculate_percentile::<T, I>(values, percentile)
+    }
 }
 
 impl<T, I> GroupsAccumulator for PercentileContGroupsAccumulator<T, I>
@@ -719,89 +771,78 @@ where
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        // Emit values
-        let emit_group_values = emit_to.take_needed(&mut self.group_values);
-        let num_groups = emit_group_values.len();
+        let groups = emit_to.take_needed(&mut self.group_values);
+        let percentiles = self
+            .group_percentiles
+            .as_mut()
+            .map(|p| emit_to.take_needed(p));
+        let selection = GroupSelection::all(groups.len());
+        self.build_state(groups, percentiles.as_deref(), selection)
+    }
 
-        // Build offsets
-        let mut offsets = Vec::with_capacity(emit_group_values.len() + 1);
-        offsets.push(0);
-        let mut cur_len = 0_i32;
-        for group_value in &emit_group_values {
-            cur_len += group_value.len() as i32;
-            offsets.push(cur_len);
-        }
-        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        selection.validate_num_groups(self.group_values.len())?;
+        let groups = selection.iter().map(|i| &self.group_values[i]).collect();
+        self.build_state(groups, self.group_percentiles.as_deref(), selection)
+    }
 
-        // Build inner array
-        let mut flatten_group_values: Vec<T::Native> =
-            Vec::with_capacity(cur_len as usize);
-        flatten_group_values.extend(emit_group_values.into_iter().flatten());
-        let group_values_array =
-            PrimitiveArray::<T>::new(ScalarBuffer::from(flatten_group_values), None)
-                .with_data_type(self.data_type.clone());
-
-        // Build the result list array
-        let result_list_array = ListArray::new(
-            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
-            offsets,
-            Arc::new(group_values_array),
-            None,
-        );
-
-        let percentile_array: ArrayRef = match self.group_percentiles.as_mut() {
-            Some(group_percentiles) => Arc::new(arrow::array::Float64Array::from(
-                emit_to.take_needed(group_percentiles),
-            )),
-            None => Arc::new(arrow::array::Float64Array::from(vec![
-                self.percentile
-                    .get()
-                    .ok();
-                num_groups
-            ])),
-        };
-
-        Ok(vec![Arc::new(result_list_array), percentile_array])
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        // Emit values
-        let mut emit_group_values = emit_to.take_needed(&mut self.group_values);
-
-        // Calculate percentile for each group
-        let mut evaluate_result_builder =
-            PrimitiveBuilder::<T>::with_capacity(emit_group_values.len())
-                .with_data_type(self.data_type.clone());
-        match self.group_percentiles.as_mut() {
-            Some(group_percentiles) => {
-                let mut emit_group_percentiles = emit_to.take_needed(group_percentiles);
-                emit_group_percentiles.resize(emit_group_values.len(), None);
-                for (values, percentile) in
-                    emit_group_values.iter_mut().zip(emit_group_percentiles)
-                {
-                    if values.is_empty() {
-                        evaluate_result_builder.append_null();
-                        continue;
-                    }
-                    let percentile = self
-                        .percentile
-                        .apply_order(self.percentile.get_group_value(percentile)?);
-                    let value =
-                        calculate_percentile::<T, I>(values.as_mut_slice(), percentile)?;
-                    evaluate_result_builder.append_option(value);
-                }
+        let mut groups = emit_to.take_needed(&mut self.group_values);
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(groups.len())
+            .with_data_type(self.data_type.clone());
+        if let Some(percentiles) = &mut self.group_percentiles {
+            let mut percentiles = emit_to.take_needed(percentiles);
+            percentiles.resize(groups.len(), None);
+            for (values, percentile) in groups.iter_mut().zip(percentiles) {
+                builder.append_option(
+                    self.evaluate_with_group_percentile(values, percentile)?,
+                );
             }
-            None => {
-                let percentile = self.percentile.effective_percentile()?;
-                for values in &mut emit_group_values {
-                    let value =
-                        calculate_percentile::<T, I>(values.as_mut_slice(), percentile)?;
-                    evaluate_result_builder.append_option(value);
-                }
+        } else {
+            let percentile = self.percentile.effective_percentile()?;
+            for values in &mut groups {
+                builder.append_option(calculate_percentile::<T, I>(values, percentile)?);
             }
         }
+        Ok(Arc::new(builder.finish()))
+    }
 
-        Ok(Arc::new(evaluate_result_builder.finish()))
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.group_values.len())?;
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(selection.len())
+            .with_data_type(self.data_type.clone());
+        // calculate_percentile partitions in place. Reuse one scratch allocation.
+        let mut scratch = Vec::new();
+        if let Some(percentiles) = &self.group_percentiles {
+            for i in selection.iter() {
+                scratch.clone_from(&self.group_values[i]);
+                builder.append_option(self.evaluate_with_group_percentile(
+                    &mut scratch,
+                    percentiles.get(i).copied().flatten(),
+                )?);
+            }
+        } else {
+            let percentile = self.percentile.effective_percentile()?;
+            for i in selection.iter() {
+                scratch.clone_from(&self.group_values[i]);
+                builder.append_option(calculate_percentile::<T, I>(
+                    &mut scratch,
+                    percentile,
+                )?);
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
     }
 
     fn convert_to_state(
@@ -1060,18 +1101,19 @@ where
         upper: T::Native,
         fraction: f64,
     ) -> Result<T::Native> {
-        // Linear interpolation.
-        // We compute a quantized interpolation weight using `FLOAT_INTERPOLATION_PRECISION` because:
-        // 1. Both values come from the input data, so (upper - lower) is bounded by the value range
-        // 2. fraction is between 0 and 1; quantizing it provides stable, predictable results
-        // 3. The result is guaranteed to be between lower_value and upper_value (modulo cast rounding)
-        // 4. Arithmetic is performed in f64 and cast back to avoid overflowing Float16 intermediates
-        let scaled = (fraction * (INTERPOLATION_PRECISION as f64)) as usize;
-        let weight = scaled as f64 / (INTERPOLATION_PRECISION as f64);
-
+        // Linear interpolation with the unquantized fraction. The arithmetic is done in f64
+        // and cast back to avoid overflowing Float16 intermediates.
         let lower_f: f64 = lower.as_();
         let upper_f: f64 = upper.as_();
-        let interpolated_f = lower_f + (upper_f - lower_f) * weight;
+        let delta = upper_f - lower_f;
+        let interpolated_f =
+            if lower_f.is_finite() && upper_f.is_finite() && !delta.is_finite() {
+                // Finite values of opposite sign near the f64 limits can have an
+                // infinite difference, so weight each endpoint separately instead.
+                lower_f * (1.0 - fraction) + upper_f * fraction
+            } else {
+                lower_f + delta * fraction
+            };
         Ok(interpolated_f.as_())
     }
 }
@@ -1079,11 +1121,15 @@ where
 #[derive(Debug)]
 struct DecimalInterpolator;
 
-/// Compute a scaled value for interpolation using a formula `trunc(x * num / den)`
-/// where den is a precisely chosen interpolation precision.
-/// The numerical method is separating `q * num + trunc(r * num / den)`
-/// where `q = x / den` and `r = x % den`
-fn scale_by_num<T>(x: T::Native, num: i64) -> Result<T::Native>
+fn overflow_err(e: impl std::fmt::Display) -> datafusion_common::DataFusionError {
+    exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
+}
+
+/// Splits `x * num / den`, where `den` is [`INTERPOLATION_PRECISION`], into an
+/// integer part and the numerator of a remainder over `den` without overflowing:
+/// with `x = q * den + r`, returns `(q * num, r * num)`, so that
+/// `x * num / den == q * num + (r * num) / den` exactly.
+fn split_scaled<T>(x: T::Native, num: i64) -> Result<(T::Native, i64)>
 where
     T: DecimalType,
     T::Native: DecimalCast,
@@ -1097,22 +1143,42 @@ where
     let num_native = T::Native::usize_as(num as usize);
     let den_native = T::Native::usize_as(den as usize);
 
-    // q and r fit `den` and thus i32 (smallest Decimal32's native type)
+    // `|r| < den`, so it fits i32 (smallest Decimal32's native type) and i64
     let q = x.div_wrapping(den_native);
     let r = x.mod_wrapping(den_native);
     let r_wide = ArrowNativeType::to_i64(r)
         .ok_or_else(|| exec_datafusion_err!("Arithmetic overflow in percentile_cont"))?;
 
-    // `a = q * num` cannot exceed `x` and thus i32
-    let a = q.mul_checked(num_native)?;
+    // `|q * num|` cannot exceed `|x|`
+    let int = q.mul_checked(num_native).map_err(overflow_err)?;
+    // `|r * num| < den^2`, which fits i64
+    let rem = r_wide.mul_checked(num)?;
+    Ok((int, rem))
+}
 
-    // `r * num` cannot exceed `den^2`, and `r * num / den` cannot exceed `den`, fits i32
-    let b_wide = r_wide.mul_checked(num)?.div_wrapping(den);
-    let b = T::Native::from_decimal(b_wide)
+/// Returns `int + rem / den` truncated toward zero, where `den` is
+/// [`INTERPOLATION_PRECISION`] and `|rem|` is less than `2 * den^2`.
+fn truncate_toward_zero<T>(int: T::Native, rem: i64) -> Result<T::Native>
+where
+    T: DecimalType,
+    T::Native: DecimalCast,
+{
+    let den = INTERPOLATION_PRECISION as i64;
+
+    // Normalize to `floor + rem / den` with `0 <= rem < den`, so `floor` is the floor
+    // of the exact value. The carry is less than `2 * den` in magnitude.
+    let carry = T::Native::from_decimal(rem.div_euclid(den))
         .ok_or_else(|| exec_datafusion_err!("Arithmetic overflow in percentile_cont"))?;
+    let rem = rem.rem_euclid(den);
+    let floor = int.add_checked(carry).map_err(overflow_err)?;
 
-    a.add_checked(b)
-        .map_err(|e| exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}"))
+    if floor < T::Native::ZERO && rem != 0 {
+        // A negative value with a fractional part: its ceiling is closer to zero, and
+        // it does not exceed `upper` (an integer that is at least the exact value).
+        floor.add_checked(T::Native::ONE).map_err(overflow_err)
+    } else {
+        Ok(floor)
+    }
 }
 
 impl<T> PercentileInterpolator<T> for DecimalInterpolator
@@ -1128,33 +1194,31 @@ where
         debug_assert!((0.0..=1.0).contains(&fraction));
         debug_assert!(lower <= upper);
 
-        let num = (fraction * INTERPOLATION_PRECISION as f64) as i64;
         let den = INTERPOLATION_PRECISION as i64;
+        // `fraction` comes from `p * (n - 1)` in f64 and carries representation
+        // error, e.g. `0.3 * 4 - 1 = 0.19999999999999996`. Round it to the
+        // interpolation precision rather than truncating it, which would give
+        // 0.199999 instead of 0.2.
+        let num = ((fraction * den as f64).round() as i64).clamp(0, den);
 
-        // Happy path: `upper - lower` does not overflow
-        // (could be a case for Decimal128 with max precision)
-        if let Ok(delta) = upper.sub_checked(lower) {
-            // Calculate the interpolation weight with the formula, where den is the precision:
-            // `lower + (upper - lower) * num / den`
-            let scaled: T::Native = scale_by_num::<T>(delta, num)?;
-            lower.add_checked(scaled).map_err(|e| {
-                exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
-            })
+        // The exact interpolated value is `int + rem / den`; it is truncated toward
+        // zero once at the end, the same way in both branches.
+        let (int, rem) = if let Ok(delta) = upper.sub_checked(lower) {
+            // Happy path: `upper - lower` does not overflow
+            // `lower + (upper - lower) * num / den`, where `lower + q * num <= upper`
+            let (q, rem) = split_scaled::<T>(delta, num)?;
+            (lower.add_checked(q).map_err(overflow_err)?, rem)
         } else {
-            // Avoid overflow with the subtraction - split to two additive parts
-            // `a = lower * (precision-num) / precision`
-            // `b = upper * num / precision`
-            // The weights sum to 1, so the result is bounded by max(|lower|, |upper|)
-            // and never overflows, at the cost of a second truncation (2 ULP not 1).
-            let num_a = den.sub_wrapping(num);
-            let a: T::Native = scale_by_num::<T>(lower, num_a)?;
+            // `upper - lower` overflows (could be a case for Decimal128 with max
+            // precision), so `lower < 0 < upper`. Split into two additive parts:
+            // `lower * (den - num) / den + upper * num / den`.
+            // The integer parts have opposite signs and add up without overflow.
+            let (qa, ra) = split_scaled::<T>(lower, den - num)?;
+            let (qb, rb) = split_scaled::<T>(upper, num)?;
+            (qa.add_checked(qb).map_err(overflow_err)?, ra + rb)
+        };
 
-            let b: T::Native = scale_by_num::<T>(upper, num)?;
-
-            a.add_checked(b).map_err(|e| {
-                exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
-            })
-        }
+        truncate_toward_zero::<T>(int, rem)
     }
 }
 
@@ -1229,7 +1293,7 @@ fn calculate_percentile<T: ArrowPrimitiveType, I: PercentileInterpolator<T>>(
 mod tests {
     use super::*;
     use crate::utils::PercentileParamState;
-    use arrow::array::Float64Array;
+    use arrow::array::{Decimal128Array, Float64Array};
     use arrow::datatypes::{Decimal64Type, Decimal128Type, Float16Type, Float64Type};
     use half::f16;
 
@@ -1242,6 +1306,236 @@ mod tests {
             },
             DataType::Float64,
         )
+    }
+
+    fn interpolate_f64(lower: f64, upper: f64, fraction: f64) -> f64 {
+        <FloatInterpolator as PercentileInterpolator<Float64Type>>::interpolate(
+            lower, upper, fraction,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn float_interpolation_keeps_small_fractions() {
+        // https://github.com/apache/datafusion/issues/25266
+        assert_eq!(interpolate_f64(0.0, 1.0, 5e-7), 5e-7);
+        assert_eq!(interpolate_f64(0.0, 1.0, 0.0), 0.0);
+        assert_eq!(interpolate_f64(0.0, 1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn float_interpolation_does_not_overflow_for_finite_inputs() {
+        // https://github.com/apache/datafusion/issues/25267
+        assert_eq!(interpolate_f64(-f64::MAX, f64::MAX, 0.5), 0.0);
+        let p = 2.0_f64.powi(1023);
+        assert_eq!(interpolate_f64(-p, p, 0.25), -p / 2.0);
+        assert_eq!(interpolate_f64(-p, p, 0.75), p / 2.0);
+    }
+
+    fn interpolate_decimal128(lower: i128, upper: i128, fraction: f64) -> i128 {
+        <DecimalInterpolator as PercentileInterpolator<Decimal128Type>>::interpolate(
+            lower, upper, fraction,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn decimal_interpolation_rounds_the_weight() {
+        // For p = 0.3 and 5 values the index is 1.2, but the f64 fraction is just
+        // below 0.2; truncating it to 0.199999 gave 2199 (21.99 at scale 2).
+        let fraction = 0.3 * 4.0 - 1.0;
+        assert!(fraction < 0.2);
+        assert_eq!(interpolate_decimal128(2000, 3000, fraction), 2200);
+        assert_eq!(interpolate_decimal128(-4000, -3000, fraction), -3800);
+        assert_eq!(interpolate_decimal128(20, 30, fraction), 22);
+    }
+
+    #[test]
+    fn decimal_interpolation_truncates_toward_zero() {
+        assert_eq!(interpolate_decimal128(101, 102, 0.5), 101);
+        assert_eq!(interpolate_decimal128(-102, -101, 0.5), -101);
+        assert_eq!(interpolate_decimal128(-1, 0, 0.25), 0);
+        assert_eq!(interpolate_decimal128(-3, 2, 0.5), 0);
+        assert_eq!(interpolate_decimal128(-3, 2, 0.1), -2);
+    }
+
+    #[test]
+    fn decimal_interpolation_matches_exact_value() {
+        // Both branches (`upper - lower` fits i128 or not) compute the exact
+        // `(lower * (den - num) + upper * num) / den`, truncated toward zero.
+        use arrow::datatypes::i256;
+        let den = INTERPOLATION_PRECISION as i64;
+        let expected = |lower: i128, upper: i128, num: i64| -> i128 {
+            let value = i256::from_i128(lower) * i256::from_i128((den - num) as i128)
+                + i256::from_i128(upper) * i256::from_i128(num as i128);
+            (value / i256::from_i128(den as i128)).as_i128()
+        };
+
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let magnitudes = [10_i128, 1_000_000, i64::MAX as i128, i128::MAX];
+        for _ in 0..10_000 {
+            let bound = magnitudes[(next() % 4) as usize];
+            let draw = |r: u64| -> i128 {
+                let v = (((r as i128) << 64) | r as i128).rem_euclid(bound);
+                if r.is_multiple_of(2) { v } else { -v }
+            };
+            let (a, b) = (draw(next()), draw(next()));
+            let (lower, upper) = (a.min(b), a.max(b));
+            let num = (next() % (den as u64 + 1)) as i64;
+            let fraction = num as f64 / den as f64;
+            assert_eq!(
+                interpolate_decimal128(lower, upper, fraction),
+                expected(lower, upper, num),
+                "lower={lower} upper={upper} num={num}"
+            );
+        }
+    }
+
+    fn float_groups(
+        state: PercentileParamState,
+        is_desc: bool,
+    ) -> PercentileContGroupsAccumulator<Float64Type, FloatInterpolator> {
+        PercentileContGroupsAccumulator::new(
+            PercentileParam {
+                aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+                state,
+                is_desc,
+            },
+            DataType::Float64,
+        )
+    }
+
+    #[test]
+    fn groups_preserving_reads_keep_percentile_state() -> Result<()> {
+        let mut acc = float_groups(PercentileParamState::Resolved(0.25), false);
+        let values = Float64Array::from(vec![4.0, 8.0, 0.0, 20.0, 0.0, 10.0]);
+        acc.update_batch(&[Arc::new(values)], &[0, 1, 0, 3, 3, 3], None, 4)?;
+
+        let stale = GroupSelection::all(3);
+        assert!(acc.evaluate_preserving(stale).is_err());
+        assert!(acc.state_preserving(stale).is_err());
+
+        let selection = GroupSelection::try_from_indices(&[3, 0, 3, 2], 4)?;
+        let expected = Float64Array::from(vec![Some(5.0), Some(1.0), Some(5.0), None]);
+        for _ in 0..2 {
+            assert_eq!(
+                acc.evaluate_preserving(selection)?
+                    .as_primitive::<Float64Type>(),
+                &expected
+            );
+        }
+
+        // Percentile selection partitions its input in place. The snapshot must
+        // still contain the original insertion order, including duplicates.
+        let state = acc.state_preserving(selection)?;
+        let lists = state[0].as_list::<i32>();
+        assert_eq!(lists.value_offsets(), &[0, 3, 5, 8, 8]);
+        assert_eq!(lists.null_count(), 0);
+        assert_eq!(
+            lists.values().as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![20.0, 0.0, 10.0, 4.0, 0.0, 20.0, 0.0, 10.0])
+        );
+        assert_eq!(
+            state[1].as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![0.25; 4])
+        );
+
+        let empty = GroupSelection::try_from_indices(&[], 4)?;
+        let result = acc.evaluate_preserving(empty)?;
+        assert_eq!(result.data_type(), &DataType::Float64);
+        assert!(result.is_empty());
+        let empty_state = acc.state_preserving(empty)?;
+        assert_eq!(empty_state.len(), 2);
+        for (empty, full) in empty_state.iter().zip(state) {
+            assert!(empty.is_empty());
+            assert_eq!(empty.data_type(), full.data_type());
+        }
+
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![4.0, 12.0]));
+        acc.update_batch(&[values], &[2, 2], None, 4)?;
+        assert_eq!(
+            acc.evaluate(EmitTo::All)?.as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![1.0, 8.0, 6.0, 5.0])
+        );
+        assert!(acc.supports_evaluate_preserving());
+        assert!(acc.supports_state_preserving());
+        Ok(())
+    }
+
+    #[test]
+    fn groups_preserving_reads_keep_decimal_type() -> Result<()> {
+        let data_type = DataType::Decimal128(10, 2);
+        let mut acc =
+            PercentileContGroupsAccumulator::<Decimal128Type, DecimalInterpolator>::new(
+                PercentileParam {
+                    aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+                    state: PercentileParamState::Resolved(0.5),
+                    is_desc: false,
+                },
+                data_type.clone(),
+            );
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![100, 300, 250]).with_data_type(data_type.clone()),
+        );
+        acc.update_batch(&[values], &[0, 0, 1], None, 2)?;
+
+        let selection = GroupSelection::try_from_indices(&[1, 0], 2)?;
+        let result = acc.evaluate_preserving(selection)?;
+        assert_eq!(result.data_type(), &data_type);
+        assert_eq!(
+            result.as_primitive::<Decimal128Type>(),
+            &Decimal128Array::from(vec![250, 200]).with_data_type(data_type.clone())
+        );
+
+        let state = acc.state_preserving(selection)?;
+        assert_eq!(
+            state[0].data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(data_type.clone(), true)))
+        );
+
+        // The preserving reads left the state intact for the destructive read.
+        assert_eq!(
+            acc.evaluate(EmitTo::All)?.as_primitive::<Decimal128Type>(),
+            &Decimal128Array::from(vec![200, 250]).with_data_type(data_type)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn groups_preserving_reads_use_per_group_percentiles() -> Result<()> {
+        let mut acc = float_groups(PercentileParamState::Pending, true);
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 10.0, 0.0, 100.0]));
+        let percentiles: ArrayRef =
+            Arc::new(Float64Array::from(vec![0.25, 0.25, 0.5, 0.5]));
+        acc.update_batch(&[values, percentiles], &[0, 0, 1, 1], None, 3)?;
+
+        let selection = GroupSelection::try_from_indices(&[1, 0, 2, 1], 3)?;
+        let expected = Float64Array::from(vec![Some(50.0), Some(7.5), None, Some(50.0)]);
+        assert_eq!(
+            acc.evaluate_preserving(selection)?
+                .as_primitive::<Float64Type>(),
+            &expected
+        );
+
+        // DESC flips the percentile at evaluation, not in the serialized state.
+        let state = acc.state_preserving(selection)?;
+        assert_eq!(
+            state[1].as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![Some(0.5), Some(0.25), None, Some(0.5)])
+        );
+        let mut merged = float_groups(PercentileParamState::Pending, true);
+        merged.merge_batch(&state, &[0, 1, 2, 3], 4)?;
+        assert_eq!(
+            merged.evaluate(EmitTo::All)?.as_primitive::<Float64Type>(),
+            &expected
+        );
+        Ok(())
     }
 
     #[test]

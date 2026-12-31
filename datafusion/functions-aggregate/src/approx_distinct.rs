@@ -22,15 +22,15 @@ use arrow::datatypes::{
 use datafusion_common::ScalarValue;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::{
-    DataFusionError, Result, downcast_value, internal_datafusion_err, internal_err,
-    not_impl_err,
+    DataFusionError, Result, downcast_value, exec_datafusion_err,
+    internal_datafusion_err, internal_err, not_impl_err,
 };
 use datafusion_expr::DistinctHandling;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
-    Accumulator, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, Signature,
-    Volatility,
+    Accumulator, AggregateUDFImpl, Documentation, EmitTo, GroupSelection,
+    GroupsAccumulator, Signature, Volatility,
 };
 use datafusion_functions_aggregate_common::aggregate::count_distinct::{
     Bitmap65536DistinctCountAccumulator, Bitmap65536DistinctCountAccumulatorI16,
@@ -444,6 +444,16 @@ impl GroupHll {
     }
 }
 
+fn checked_hll_state_data_length(current: usize, additional: usize) -> Result<usize> {
+    let total = current
+        .checked_add(additional)
+        .ok_or_else(|| exec_datafusion_err!("Approx distinct state length overflow"))?;
+    i32::try_from(total).map_err(|_| {
+        exec_datafusion_err!("Approx distinct state exceeds i32 offset capacity")
+    })?;
+    Ok(total)
+}
+
 /// A [`GroupsAccumulator`] for `approx_distinct` that keeps one adaptive
 /// (sparse → dense) HyperLogLog sketch per group.
 ///
@@ -577,6 +587,18 @@ impl GroupsAccumulator for HllGroupsAccumulator {
         Ok(Arc::new(counts))
     }
 
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.groups.len())?;
+        let counts = UInt64Array::from_iter_values(
+            selection.iter().map(|index| self.groups[index].count()),
+        );
+        Ok(Arc::new(counts))
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let mut groups = emit_to.take_needed(&mut self.groups);
         let mut builder = BinaryBuilder::new();
@@ -590,6 +612,26 @@ impl GroupsAccumulator for HllGroupsAccumulator {
         // The emitted groups have been removed; reclaim their tracked bytes.
         self.allocated_bytes = self.allocated_bytes.saturating_sub(freed);
         Ok(vec![Arc::new(builder.finish())])
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        selection.validate_num_groups(self.groups.len())?;
+        let mut builder = BinaryBuilder::new();
+        let mut scratch = Vec::new();
+        let mut total_bytes = 0;
+        for index in selection.iter() {
+            self.groups[index].serialize(&mut scratch);
+            total_bytes = checked_hll_state_data_length(total_bytes, scratch.len())?;
+            builder.append_value(&scratch);
+        }
+        Ok(vec![Arc::new(builder.finish())])
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn convert_to_state(
@@ -733,7 +775,14 @@ impl AggregateUDFImpl for ApproxDistinct {
         Ok(ScalarValue::UInt64(Some(0)))
     }
 
-    fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let data_type = arg_fields[0].data_type();
+        if !is_supported_type(data_type) {
+            return not_impl_err!(
+                "Support for 'approx_distinct' for data type {data_type} is not implemented"
+            );
+        }
+
         Ok(Arc::new(Field::new(self.name(), DataType::UInt64, false)))
     }
 
@@ -769,6 +818,12 @@ impl AggregateUDFImpl for ApproxDistinct {
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let data_type = acc_args.expr_fields[0].data_type();
+
+        if !is_supported_type(data_type) {
+            return not_impl_err!(
+                "Support for 'approx_distinct' for data type {data_type} is not implemented"
+            );
+        }
 
         // For primitive types, use specialized accumulators for better performance.
         let accumulator: Box<dyn Accumulator> = match data_type {
@@ -852,18 +907,16 @@ impl AggregateUDFImpl for ApproxDistinct {
             | DataType::Map(_, _)
             | DataType::Struct(_)
             | DataType::Union(_, _)
-            | DataType::LargeBinary => Box::new(HLLAccumulator::new()),
-            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-                if is_supported_type(data_type) =>
-            {
-                Box::new(HLLAccumulator::new())
-            }
+            | DataType::LargeBinary
+            | DataType::Dictionary(_, _)
+            | DataType::RunEndEncoded(_, _) => Box::new(HLLAccumulator::new()),
             DataType::Null => {
                 Box::new(NoopAccumulator::new(ScalarValue::UInt64(Some(0))))
             }
+            // Should be unreachable due to the is_supported_type check
             other => {
-                return not_impl_err!(
-                    "Support for 'approx_distinct' for data type {other} is not implemented"
+                return internal_err!(
+                    "approx_distinct supports data type {other}, but no accumulator is implemented"
                 );
             }
         };
@@ -913,21 +966,59 @@ fn is_fixed_domain_type(data_type: &DataType) -> bool {
     )
 }
 
+/// Returns true if `approx_distinct` can run on this data type
 fn is_supported_type(data_type: &DataType) -> bool {
-    let value_type = encoded_value_type(data_type);
-    matches!(value_type, DataType::Null)
-        || is_fixed_domain_type(value_type)
-        || is_hll_groups_type(value_type)
-}
-
-fn encoded_value_type(data_type: &DataType) -> &DataType {
-    let mut value_type = data_type;
-    loop {
-        match value_type {
-            DataType::Dictionary(_, inner) => value_type = inner,
-            DataType::RunEndEncoded(_, values) => value_type = values.data_type(),
-            _ => return value_type,
+    match data_type {
+        DataType::Dictionary(_, values) => is_supported_type(values),
+        DataType::RunEndEncoded(_, values) => is_supported_type(values.data_type()),
+        DataType::Null
+        | DataType::Boolean
+        | DataType::UInt8
+        | DataType::Int8
+        | DataType::UInt16
+        | DataType::Int16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(TimeUnit::Second)
+        | DataType::Time32(TimeUnit::Millisecond)
+        | DataType::Time64(TimeUnit::Microsecond)
+        | DataType::Time64(TimeUnit::Nanosecond)
+        | DataType::Timestamp(TimeUnit::Second, _)
+        | DataType::Timestamp(TimeUnit::Millisecond, _)
+        | DataType::Timestamp(TimeUnit::Microsecond, _)
+        | DataType::Timestamp(TimeUnit::Nanosecond, _)
+        | DataType::Interval(IntervalUnit::YearMonth)
+        | DataType::Interval(IntervalUnit::DayTime)
+        | DataType::Interval(IntervalUnit::MonthDayNano)
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Duration(_)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_)
+        | DataType::LargeBinary => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => is_supported_type(f.data_type()),
+        DataType::Struct(fields) => {
+            fields.iter().all(|f| is_supported_type(f.data_type()))
         }
+        DataType::Union(fields, _) => {
+            fields.iter().all(|(_, f)| is_supported_type(f.data_type()))
+        }
+        _ => false,
     }
 }
 
@@ -935,53 +1026,9 @@ fn encoded_value_type(data_type: &DataType) -> &DataType {
 /// [`HllGroupsAccumulator`]. The fixed-domain types (booleans / small ints) and
 /// `Null` fall back to the per-group [`Accumulator`] path.
 fn is_hll_groups_type(data_type: &DataType) -> bool {
-    if matches!(
-        data_type,
-        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-    ) {
-        return is_supported_type(data_type);
-    }
-
-    matches!(
-        data_type,
-        DataType::UInt32
-            | DataType::UInt64
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(TimeUnit::Second)
-            | DataType::Time32(TimeUnit::Millisecond)
-            | DataType::Time64(TimeUnit::Microsecond)
-            | DataType::Time64(TimeUnit::Nanosecond)
-            | DataType::Timestamp(TimeUnit::Second, _)
-            | DataType::Timestamp(TimeUnit::Millisecond, _)
-            | DataType::Timestamp(TimeUnit::Microsecond, _)
-            | DataType::Timestamp(TimeUnit::Nanosecond, _)
-            | DataType::Interval(IntervalUnit::YearMonth)
-            | DataType::Interval(IntervalUnit::DayTime)
-            | DataType::Interval(IntervalUnit::MonthDayNano)
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-            | DataType::Duration(_)
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::BinaryView
-            | DataType::FixedSizeBinary(_)
-            | DataType::LargeBinary
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::Map(_, _)
-            | DataType::Struct(_)
-            | DataType::Union(_, _)
-    )
+    is_supported_type(data_type)
+        && !matches!(data_type, DataType::Null)
+        && !is_fixed_domain_type(data_type)
 }
 
 #[cfg(test)]
@@ -1238,6 +1285,51 @@ mod tests {
         }
 
         #[test]
+        fn groups_preserving_reads_keep_hll_state() -> Result<()> {
+            let mut acc = HllGroupsAccumulator::new();
+            let n = 2 * SPARSE_LIMIT;
+            let values = Int64Array::from_iter_values(0..n as i64);
+            acc.update_batch(&[Arc::new(values)], &vec![0; n], None, 3)?;
+            let sparse = Int64Array::from(vec![1, 2, 2]);
+            acc.update_batch(&[Arc::new(sparse)], &[1, 1, 1], None, 3)?;
+
+            let count =
+                |n: usize| reference_count(&(0..n as u64).map(h).collect::<Vec<_>>());
+            let selection = GroupSelection::try_from_indices(&[1, 0, 1, 2], 3)?;
+            let expected = UInt64Array::from(vec![2, count(n), 2, 0]);
+            let state = acc.state_preserving(selection)?;
+            assert_eq!(acc.state_preserving(selection)?, state);
+            assert_eq!(
+                acc.evaluate_preserving(selection)?
+                    .as_primitive::<UInt64Type>(),
+                &expected
+            );
+            let mut merged = HllGroupsAccumulator::new();
+            merged.merge_batch(&state, &[0, 1, 2, 3], 4)?;
+            assert_eq!(
+                merged.evaluate(EmitTo::All)?.as_primitive::<UInt64Type>(),
+                &expected
+            );
+
+            let empty = GroupSelection::try_from_indices(&[], 3)?;
+            assert!(acc.evaluate_preserving(empty)?.is_empty());
+            let empty_state = acc.state_preserving(empty)?;
+            assert_eq!(empty_state.len(), 1);
+            assert_eq!(empty_state[0].data_type(), &DataType::Binary);
+            assert!(empty_state[0].is_empty());
+
+            let more = Int64Array::from_iter_values(n as i64..(2 * n) as i64);
+            acc.update_batch(&[Arc::new(more)], &vec![0; n], None, 3)?;
+            let dense = acc.evaluate(EmitTo::First(1))?;
+            assert_eq!(dense.as_primitive::<UInt64Type>().value(0), count(2 * n));
+            assert!(acc.state_preserving(selection).is_err());
+            assert!(acc.evaluate_preserving(selection).is_err());
+            assert!(acc.supports_evaluate_preserving());
+            assert!(acc.supports_state_preserving());
+            Ok(())
+        }
+
+        #[test]
         fn groups_convert_to_state_roundtrips_through_merge() {
             let values: ArrayRef = Arc::new(Int64Array::from(vec![
                 Some(1),
@@ -1405,6 +1497,14 @@ mod tests {
         let mut buf = Vec::new();
         g.serialize(&mut buf);
         buf
+    }
+
+    #[test]
+    fn hll_state_data_length_checks_offset_capacity() {
+        let max = i32::MAX as usize;
+        assert_eq!(checked_hll_state_data_length(max, 0).unwrap(), max);
+        assert!(checked_hll_state_data_length(max, 1).is_err());
+        assert!(checked_hll_state_data_length(usize::MAX, 1).is_err());
     }
 
     #[test]

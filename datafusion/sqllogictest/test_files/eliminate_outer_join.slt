@@ -720,7 +720,7 @@ logical_plan
 02)--Inner Join: t1.a = t2.x
 03)----TableScan: t1 projection=[a]
 04)----Projection: t2.x
-05)------Filter: ceil(CAST(t2.y AS Float64)) > Float64(150)
+05)------Filter: CAST(t2.y AS Float64) >= Float64(150.00000000000003)
 06)--------TableScan: t2 projection=[x, y]
 
 query I rowsort
@@ -846,6 +846,141 @@ where trunc(t1.b, -1) >= 10;
 NULL 40
 
 ###
+### get_field on the nullable side
+###
+
+# x = 1: values, x = 2: NULL fields, x = 3: NULL struct, map and dictionary.
+# t1.a = NULL has no match, so the join pads that row.
+statement ok
+create table t3 as
+select
+  column1 as x,
+  case when column1 <> 3 then named_struct('v', column2, 'n', named_struct('v', column2)) end as s,
+  case when column1 <> 3 then map {'v': column2} end as m,
+  arrow_cast(
+    case when column1 <> 3 then named_struct('v', column2) end,
+    'Dictionary(Int32, Struct("v": Int64))'
+  ) as d
+from (values (1, 100), (2, null), (3, 300));
+
+# Without this setting, leaf expression pushdown replaces get_field with a
+# column, and the join is eliminated because of that column.
+statement ok
+set datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+# Struct
+query TT
+explain select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['v'] > 5;
+----
+logical_plan
+01)Projection: t1.a
+02)--Inner Join: CAST(t1.a AS Int64) = t3.x
+03)----TableScan: t1 projection=[a]
+04)----Projection: t3.x
+05)------Filter: get_field(t3.s, Utf8("v")) > Int64(5)
+06)--------TableScan: t3 projection=[x, s]
+
+query I
+select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['v'] > 5;
+----
+1
+
+# Nested struct
+query TT
+explain select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['n']['v'] is not null;
+----
+logical_plan
+01)Projection: t1.a
+02)--Inner Join: CAST(t1.a AS Int64) = t3.x
+03)----TableScan: t1 projection=[a]
+04)----Projection: t3.x
+05)------Filter: get_field(t3.s, Utf8("n"), Utf8("v")) IS NOT NULL
+06)--------TableScan: t3 projection=[x, s]
+
+query I
+select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['n']['v'] is not null;
+----
+1
+
+# Map
+query TT
+explain select t1.a from t1 left join t3 on t1.a = t3.x where t3.m['v'] > 5;
+----
+logical_plan
+01)Projection: t1.a
+02)--Inner Join: CAST(t1.a AS Int64) = t3.x
+03)----TableScan: t1 projection=[a]
+04)----Projection: t3.x
+05)------Filter: get_field(t3.m, Utf8("v")) > Int64(5)
+06)--------TableScan: t3 projection=[x, m]
+
+query I
+select t1.a from t1 left join t3 on t1.a = t3.x where t3.m['v'] > 5;
+----
+1
+
+# Dictionary-encoded struct
+query TT
+explain select t1.a from t1 left join t3 on t1.a = t3.x where t3.d['v'] is not null;
+----
+logical_plan
+01)Projection: t1.a
+02)--Inner Join: CAST(t1.a AS Int64) = t3.x
+03)----TableScan: t1 projection=[a]
+04)----Projection: t3.x
+05)------Filter: get_field(t3.d, Utf8("v")) IS NOT NULL
+06)--------TableScan: t3 projection=[x, d]
+
+query I
+select t1.a from t1 left join t3 on t1.a = t3.x where t3.d['v'] is not null;
+----
+1
+
+# IS NULL accepts the padded row, so the LEFT JOIN stays.
+query TT
+explain select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['v'] is null;
+----
+logical_plan
+01)Projection: t1.a
+02)--Filter: get_field(t3.s, Utf8("v")) IS NULL
+03)----Projection: t1.a, t3.s
+04)------Left Join: CAST(t1.a AS Int64) = t3.x
+05)--------TableScan: t1 projection=[a]
+06)--------TableScan: t3 projection=[x, s]
+
+query I rowsort
+select t1.a from t1 left join t3 on t1.a = t3.x where t3.s['v'] is null;
+----
+2
+3
+NULL
+
+# A missing map key and a NULL map key give NULL although the map is not NULL.
+query IBB rowsort
+select t1.a, t3.m['missing'] is null, t3.m[NULL] is null
+from t1 left join t3 on t1.a = t3.x;
+----
+1 true true
+2 true true
+3 true true
+NULL true true
+
+statement ok
+reset datafusion.optimizer.enable_leaf_expression_pushdown;
+
+# The struct is never NULL, but its field can be. The CASE is nullable, so the
+# optimizer must not replace the IS NULL filter with false.
+statement ok
+create table t4(x int, s struct<v int> not null)
+as values (1, named_struct('v', 1)), (2, named_struct('v', cast(null as int)));
+
+query I
+select x from t4
+where (case when s['v'] is null then cast(null as int) else 1 end) is null;
+----
+2
+
+###
 ### Cleanup
 ###
 
@@ -860,3 +995,9 @@ drop table t2;
 
 statement ok
 drop table d;
+
+statement ok
+drop table t3;
+
+statement ok
+drop table t4;
