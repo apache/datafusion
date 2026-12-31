@@ -13,7 +13,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::{Stream, StreamExt};
 
@@ -22,6 +22,7 @@ use super::aggregate_hash_table::{
     PartialSkipMarker,
 };
 use super::order::GroupClusteringMode;
+use super::reservation::AggregateReservation;
 use super::skip_partial::SkipAggregationProbe;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, incoming_state_batch_reservation_bytes};
@@ -134,7 +135,7 @@ pub(crate) struct PartialHashAggregateStream {
     batch_size: usize,
 
     /// Memory reservation for group keys and accumulators.
-    reservation: MemoryReservation,
+    reservation: AggregateReservation,
 
     /// Execution metrics shared with the aggregate plan node.
     baseline_metrics: BaselineMetrics,
@@ -172,7 +173,7 @@ pub(crate) struct FinalHashAggregateStream {
     baseline_metrics: BaselineMetrics,
 
     /// Memory reservation for group keys, accumulators, and spill sorting.
-    reservation: MemoryReservation,
+    reservation: AggregateReservation,
 
     /// See comments for the same variable in [`PartialHashAggregateStream`].
     group_values_soft_limit: Option<usize>,
@@ -245,13 +246,16 @@ impl PartialHashAggregateStream {
             None
         };
 
-        let reservation =
+        let reservation = AggregateReservation::new(
             MemoryConsumer::new(format!("PartialHashAggregateStream[{partition}]"))
                 // We interpret 'can spill' as 'can handle memory back pressure'.
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
                 .with_can_spill(true)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+            &agg.metrics,
+            partition,
+        );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
@@ -579,10 +583,13 @@ impl FinalHashAggregateStream {
             None
         };
 
-        let reservation =
+        let reservation = AggregateReservation::new(
             MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+            &agg.metrics,
+            partition,
+        );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
@@ -671,7 +678,7 @@ impl FinalHashAggregateStream {
     fn spill_table(
         hash_table: &mut AggregateHashTable<FinalMarker>,
         spill_context: &mut AggregateSpill,
-        reservation: &MemoryReservation,
+        reservation: &AggregateReservation,
     ) -> Result<()> {
         if hash_table.building_group_count() == 0 {
             return Ok(());

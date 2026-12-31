@@ -12,11 +12,12 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::MemoryConsumer;
 use futures::stream::{Stream, StreamExt};
 
 use super::aggregate_hash_table::{ClusteredAggregateTable, SingleMarker};
 use super::order::GroupClusteringMode;
+use super::reservation::AggregateReservation;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::aggregates::AggregateMode;
@@ -91,7 +92,7 @@ use crate::{RecordBatchStream, SendableRecordBatchStream};
 pub(crate) struct ClusteredSingleAggregateStream {
     schema: SchemaRef,
     input: SendableRecordBatchStream,
-    reservation: MemoryReservation,
+    reservation: AggregateReservation,
     baseline_metrics: BaselineMetrics,
     batch_size: usize,
     state: Option<ClusteredSingleAggregateState>,
@@ -188,10 +189,13 @@ impl ClusteredSingleAggregateStream {
             None
         };
 
-        let reservation =
+        let reservation = AggregateReservation::new(
             MemoryConsumer::new(format!("ClusteredSingleAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+            &agg.metrics,
+            partition,
+        );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(table.memory_size())?;

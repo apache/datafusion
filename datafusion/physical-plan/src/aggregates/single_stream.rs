@@ -12,7 +12,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, assert_ne_or_internal_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
@@ -20,6 +20,7 @@ use super::aggregate_hash_table::{
     AggregateHashTable, ClusteredAggregateTableMetrics, SingleMarker,
 };
 use super::order::GroupClusteringMode;
+use super::reservation::AggregateReservation;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::SendableRecordBatchStream;
@@ -102,7 +103,7 @@ use crate::stream::RecordBatchStreamAdapter;
 pub(crate) struct SingleHashAggregateStream {
     /// Covers group keys, accumulators, and spill sorting; replay reuses it
     /// through a sibling reservation.
-    reservation: MemoryReservation,
+    reservation: AggregateReservation,
     context: SingleHashAggregateContext,
     stage: ExecutionStage,
 }
@@ -189,10 +190,13 @@ impl SingleHashAggregateStream {
             None
         };
 
-        let reservation =
+        let reservation = AggregateReservation::new(
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+            &agg.metrics,
+            partition,
+        );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
@@ -332,7 +336,7 @@ impl Aggregating {
     async fn handle_stage(
         mut self,
         context: &SingleHashAggregateContext,
-        reservation: &MemoryReservation,
+        reservation: &AggregateReservation,
     ) -> Result<Option<ExecutionStage>> {
         debug_assert!(self.hash_table.is_building());
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
@@ -413,7 +417,7 @@ impl Outputting {
     async fn handle_stage(
         self,
         context: &SingleHashAggregateContext,
-        reservation: &MemoryReservation,
+        reservation: &AggregateReservation,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<Option<ExecutionStage>> {
         let Self { mut hash_table } = self;

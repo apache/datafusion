@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
@@ -18,6 +18,7 @@ use super::aggregate_hash_table::{
     ClusteredAggregateTable, ClusteredAggregateTableMetrics, FinalMarker,
 };
 use super::order::GroupClusteringMode;
+use super::reservation::AggregateReservation;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, incoming_state_batch_reservation_bytes};
 use crate::SendableRecordBatchStream;
@@ -45,7 +46,7 @@ use crate::stream::RecordBatchStreamAdapter;
 /// - After input ends, merge the sorted runs and replay them through a fully
 ///   ordered final aggregate stream.
 pub(crate) struct ClusteredFinalAggregateStream {
-    reservation: MemoryReservation,
+    reservation: AggregateReservation,
     context: ClusteredFinalAggregateContext,
     stage: ExecutionStage,
 }
@@ -104,7 +105,7 @@ impl ClusteredFinalAggregateStream {
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let metrics = ClusteredAggregateTableMetrics::new(agg, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
-        let reservation =
+        let reservation = AggregateReservation::new(
             MemoryConsumer::new(format!("ClusteredFinalAggregateStream[{partition}]"))
                 // HACK: Full group clustering uses a non-spilling execution
                 // path. There is a known race
@@ -112,7 +113,10 @@ impl ClusteredFinalAggregateStream {
                 // memory budget to suppress the bug.
                 // Bug issue: https://github.com/apache/datafusion/issues/17334
                 .with_can_spill(true)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+            &agg.metrics,
+            partition,
+        );
         Self::new_with_input_and_metrics(
             agg,
             context,
@@ -142,7 +146,7 @@ impl ClusteredFinalAggregateStream {
         baseline_metrics: BaselineMetrics,
         metrics: ClusteredAggregateTableMetrics,
         spill_metrics: Option<SpillMetrics>,
-        reservation: MemoryReservation,
+        reservation: AggregateReservation,
     ) -> Result<Self> {
         debug_assert!(matches!(
             agg.mode,
@@ -319,7 +323,7 @@ impl Aggregating {
     async fn handle_stage(
         mut self,
         context: &ClusteredFinalAggregateContext,
-        reservation: &MemoryReservation,
+        reservation: &AggregateReservation,
     ) -> Result<Option<ExecutionStage>> {
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
 
@@ -442,7 +446,7 @@ impl Outputting {
     async fn handle_stage(
         self,
         context: &ClusteredFinalAggregateContext,
-        reservation: &MemoryReservation,
+        reservation: &AggregateReservation,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<Option<ExecutionStage>> {
         let Self { mut batch, resume } = self;

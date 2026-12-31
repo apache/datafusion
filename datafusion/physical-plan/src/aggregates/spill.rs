@@ -10,7 +10,6 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -19,6 +18,7 @@ use futures::StreamExt;
 use super::aggregate_hash_table::ClusteredAggregateTableMetrics;
 use super::clustered_final_stream::ClusteredFinalAggregateStream;
 use super::order::GroupClusteringMode;
+use super::reservation::AggregateReservation;
 use super::{AggregateExec, AggregateMode};
 use crate::SendableRecordBatchStream;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
@@ -282,7 +282,7 @@ impl AggregateSpill {
         self,
         baseline_metrics: &BaselineMetrics,
         metrics: ClusteredAggregateTableMetrics,
-        reservation: MemoryReservation,
+        reservation: AggregateReservation,
     ) -> Result<SendableRecordBatchStream> {
         let Self {
             replay_agg,
@@ -300,7 +300,7 @@ impl AggregateSpill {
         // The merge and replay table are two components of the same aggregate
         // operator. Keep them under one consumer registration so a fair memory
         // pool does not divide this operator's quota between its own phases.
-        let merge_reservation = reservation.new_empty();
+        let merge_reservation = reservation.new_empty_untracked();
         let merged = StreamingMergeBuilder::new()
             .with_schema(spill_schema)
             .with_spill_manager(spill_manager)

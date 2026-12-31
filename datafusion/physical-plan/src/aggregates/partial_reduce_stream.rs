@@ -9,13 +9,14 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::{Stream, StreamExt};
 
 use super::AggregateExec;
 use super::GroupClusteringMode;
 use super::aggregate_hash_table::{AggregateHashTable, PartialReduceMarker};
+use super::reservation::AggregateReservation;
 use crate::SendableRecordBatchStream;
 use crate::metrics::{BaselineMetrics, Count, MetricBuilder, SpillMetrics};
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
@@ -72,7 +73,7 @@ pub(crate) struct PartialReduceHashAggregateStream {
     baseline_metrics: BaselineMetrics,
 
     /// Memory reservation for group keys and accumulators.
-    reservation: MemoryReservation,
+    reservation: AggregateReservation,
 
     /// Number of times accumulated states were emitted due to memory pressure.
     early_emit_count: Count,
@@ -116,13 +117,16 @@ impl PartialReduceHashAggregateStream {
             batch_size,
         )?;
 
-        let reservation =
+        let reservation = AggregateReservation::new(
             MemoryConsumer::new(format!("PartialReduceHashAggregateStream[{partition}]"))
                 // We interpret 'can spill' as 'can handle memory back pressure'.
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
                 .with_can_spill(true)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+            &agg.metrics,
+            partition,
+        );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
