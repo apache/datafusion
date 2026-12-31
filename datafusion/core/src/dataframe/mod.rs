@@ -4,6 +4,7 @@
 
 //! [`DataFrame`] API for building and executing query plans.
 
+mod add_column;
 #[cfg(feature = "parquet")]
 mod parquet;
 
