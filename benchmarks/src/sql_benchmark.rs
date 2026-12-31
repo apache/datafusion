@@ -12,6 +12,7 @@ use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{ExecutionPlan, collect, execute_stream};
 use datafusion::prelude::{CsvReadOptions, DataFrame, SessionContext};
 use datafusion_common::config::CsvOptions;
+use datafusion_common::instant::Instant;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use futures::StreamExt;
 use log::{debug, info, trace, warn};
@@ -22,6 +23,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+/// Time that one [`SqlBenchmark::run`] spends in each phase, summed over the
+/// statements of its `run` directive.
+///
+/// `SessionContext::sql` executes DDL and `SET` statements while it plans them,
+/// so their cost counts as `plan`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseTimings {
+    /// Parsing, logical planning, optimization and physical planning.
+    pub plan: Duration,
+    /// Execution of the physical plan until its output is consumed.
+    pub execute: Duration,
+}
 
 /// A collection of benchmark configurations and state used by the DataFusion
 /// sql test harness.  Each benchmark is defined by a file that can contain
@@ -64,6 +79,8 @@ pub struct SqlBenchmark {
     diagnostics_printed: bool,
     /// echo statements
     echo: Vec<String>,
+    /// Phase timings of the most recent successful run.
+    last_phase_timings: PhaseTimings,
 }
 
 impl SqlBenchmark {
@@ -105,6 +122,7 @@ impl SqlBenchmark {
             debug: false,
             diagnostics_printed: false,
             echo: vec![],
+            last_phase_timings: PhaseTimings::default(),
         };
         insert_replacement(
             &mut bm.replacement_mapping,
@@ -233,6 +251,7 @@ impl SqlBenchmark {
             .ok_or_else(|| exec_datafusion_err!("Run query should be loaded by now"))?;
 
         let mut result_count = 0;
+        let mut timings = PhaseTimings::default();
 
         let result: Vec<RecordBatch> = {
             let mut local_result = vec![];
@@ -245,16 +264,20 @@ impl SqlBenchmark {
                             self.group, self.subgroup
                         );
 
+                        let start = Instant::now();
                         let df = ctx.sql(query).await?;
                         let result_schema = Arc::new(df.schema().as_arrow().clone());
                         let physical_plan = self.create_physical_plan(df).await?;
+                        timings.plan += start.elapsed();
 
                         if !self.plans_validated {
                             self.validate_expected_plan(&physical_plan)?;
                         }
 
+                        let start = Instant::now();
                         let mut batches =
                             collect(Arc::clone(&physical_plan), ctx.task_ctx()).await?;
+                        timings.execute += start.elapsed();
 
                         self.print_plan_metrics(&physical_plan);
 
@@ -286,6 +309,7 @@ impl SqlBenchmark {
                                 query,
                                 ctx,
                                 !self.plans_validated,
+                                &mut timings,
                             )
                             .await?;
 
@@ -308,6 +332,7 @@ impl SqlBenchmark {
 
         // Store results for verification
         self.last_results = Some(result);
+        self.last_phase_timings = timings;
 
         Ok(result_count)
     }
@@ -656,15 +681,19 @@ impl SqlBenchmark {
         sql: &str,
         ctx: &SessionContext,
         validate_plan: bool,
+        timings: &mut PhaseTimings,
     ) -> Result<usize> {
         let mut row_count = 0;
 
+        let start = Instant::now();
         let df = ctx.sql(sql).await?;
         let physical_plan = self.create_physical_plan(df).await?;
+        timings.plan += start.elapsed();
 
         if validate_plan {
             self.validate_expected_plan(&physical_plan)?;
         }
+        let start = Instant::now();
         let mut stream = execute_stream(Arc::clone(&physical_plan), ctx.task_ctx())?;
 
         while let Some(batch) = stream.next().await {
@@ -673,9 +702,15 @@ impl SqlBenchmark {
             // Evaluate the result and do nothing, the result will be dropped
             // to reduce memory pressure
         }
+        timings.execute += start.elapsed();
 
         self.print_plan_metrics(&physical_plan);
         Ok(row_count)
+    }
+
+    /// Phase timings of the most recent successful [`Self::run`].
+    pub fn last_phase_timings(&self) -> PhaseTimings {
+        self.last_phase_timings
     }
 
     pub fn name(&self) -> &str {
@@ -3329,6 +3364,30 @@ SELECT 1;
         benchmark.run(&ctx, true).await.expect("run should succeed");
 
         assert_eq!(formatted_last_results(&benchmark), vec![vec!["3"]]);
+    }
+
+    #[tokio::test]
+    async fn run_times_plan_and_execute_phases() {
+        let mut benchmark = parse_benchmark(
+            "run\nSELECT count(*) FROM generate_series(1, 1000);\nSELECT 2 AS value;\n",
+        )
+        .await
+        .expect("benchmark should parse");
+        let ctx = SessionContext::new();
+
+        for save_results in [true, false, true, false] {
+            let start = Instant::now();
+            benchmark
+                .run(&ctx, save_results)
+                .await
+                .expect("run should succeed");
+            let elapsed = start.elapsed();
+
+            let PhaseTimings { plan, execute } = benchmark.last_phase_timings();
+            assert!(plan > Duration::ZERO);
+            assert!(execute > Duration::ZERO);
+            assert!(plan + execute <= elapsed);
+        }
     }
 
     #[tokio::test]

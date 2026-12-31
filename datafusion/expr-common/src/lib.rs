@@ -28,6 +28,13 @@ pub mod groups_accumulator;
 pub mod interval_arithmetic;
 pub mod operator;
 pub mod placement;
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub mod projection_inlining;
 pub mod signature;
 pub mod sort_properties;
 pub mod statistics;

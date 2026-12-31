@@ -9,7 +9,7 @@ use arrow::array::{ArrayRef, Float64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use datafusion_expr::function::AccumulatorArgs;
-use datafusion_expr::groups_accumulator::GroupsAccumulator;
+use datafusion_expr::groups_accumulator::{EmitTo, GroupsAccumulator};
 use datafusion_expr::{Accumulator, AggregateUDFImpl};
 use datafusion_functions_aggregate::approx_percentile_cont::ApproxPercentileCont;
 use datafusion_functions_aggregate::percentile_cont::PercentileCont;
@@ -20,6 +20,8 @@ const STEP_SIZE: usize = 128;
 const SLIDES_PER_ITER: usize = 32;
 const WINDOW_SIZES: [usize; 3] = [256, 4096, 16384];
 const ADAPTER_GROUPS: usize = 8192;
+const MULTI_BATCH_GROUPS: usize = 1024;
+const BATCHES: usize = 200;
 
 fn prepare_accumulator() -> Box<dyn Accumulator> {
     let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
@@ -138,6 +140,29 @@ fn grouped_adapter_benchmark(c: &mut Criterion) {
     );
 }
 
+fn grouped_adapter_multi_batch_benchmark(c: &mut Criterion) {
+    let values = stream_array(MULTI_BATCH_GROUPS * BATCHES, None);
+    let group_indices: Vec<_> = (0..MULTI_BATCH_GROUPS).collect();
+
+    c.bench_function(
+        "approx_percentile_cont/groups_accumulator_adapter/1024_groups_200_batches",
+        |b| {
+            b.iter(|| {
+                let mut accumulator =
+                    GroupsAccumulatorAdapter::new(|| Ok(prepare_approx_accumulator()));
+                for batch in 0..BATCHES {
+                    let values =
+                        values.slice(batch * MULTI_BATCH_GROUPS, MULTI_BATCH_GROUPS);
+                    accumulator
+                        .update_batch(&[values], &group_indices, None, MULTI_BATCH_GROUPS)
+                        .unwrap();
+                }
+                accumulator.evaluate(EmitTo::All).unwrap()
+            });
+        },
+    );
+}
+
 fn percentile_cont_benchmark(c: &mut Criterion) {
     for window_size in WINDOW_SIZES {
         let stream_len = window_size + STEP_SIZE * SLIDES_PER_ITER;
@@ -167,6 +192,7 @@ fn percentile_cont_benchmark(c: &mut Criterion) {
 criterion_group!(
     benches,
     percentile_cont_benchmark,
-    grouped_adapter_benchmark
+    grouped_adapter_benchmark,
+    grouped_adapter_multi_batch_benchmark
 );
 criterion_main!(benches);
