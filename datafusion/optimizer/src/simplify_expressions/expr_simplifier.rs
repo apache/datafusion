@@ -3787,6 +3787,13 @@ mod tests {
         assert_no_change(regex_match(col("c1"), lit("f%o")));
         assert_no_change(regex_match(col("c1"), lit("^f%o")));
         assert_no_change(regex_match(col("c1"), lit("f_o")));
+        // `\` is the implicit escape character of `LIKE`
+        assert_no_change(regex_match(col("c1"), lit(r"\\")));
+        assert_no_change(regex_match(col("c1"), lit(r"\\foo")));
+        assert_no_change(regex_match(col("c1"), lit(r"^\\foo")));
+        assert_no_change(regex_match(col("c1"), lit(r"foo\\$")));
+        assert_no_change(regex_match(col("c1"), lit(r"foo|\\bar")));
+        assert_no_change(regex_imatch(col("c1"), lit(r"^foo\\$")));
 
         // empty cases
         assert_change(
@@ -3828,6 +3835,15 @@ mod tests {
         assert_change(
             regex_not_match(col("c1"), lit("^foo$")),
             col("c1").not_eq(lit("foo")),
+        );
+        // `=` has no wildcards or escapes, so the literal is used as is
+        assert_change(
+            regex_match(col("c1"), lit(r"^f\\o$")),
+            col("c1").eq(lit(r"f\o")),
+        );
+        assert_change(
+            regex_match(col("c1"), lit("^f%_o$")),
+            col("c1").eq(lit("f%_o")),
         );
 
         // regular expressions that match exact captured literals
@@ -4478,36 +4494,27 @@ mod tests {
             expected
         );
 
-        // CASE WHEN c1 then true WHEN c2 then false ELSE true
-        // --> c1 OR (NOT(c1) AND c2 AND FALSE) OR (NOT(c1 OR c2) AND TRUE)
-        // --> c1 OR (NOT(c1) AND NOT(c2))
-        // --> c1 OR NOT(c2)
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(boolean_test_schema())
+                .build(),
+        );
+        let expr = when(ident("A"), lit(true))
+            .when(ident("B"), lit(false))
+            .otherwise(lit(true))
+            .unwrap();
         assert_eq!(
-            simplify(Expr::Case(Case::new(
-                None,
-                vec![
-                    (Box::new(col("c1_non_null")), Box::new(lit(true)),),
-                    (Box::new(col("c2_non_null")), Box::new(lit(false)),),
-                ],
-                Some(Box::new(lit(true))),
-            ))),
-            col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
+            simplifier.simplify(expr).unwrap(),
+            ident("A").or(ident("A").not().and(ident("B").not()))
         );
 
-        // CASE WHEN c1 then true WHEN c2 then true ELSE false
-        // --> c1 OR (NOT(c1) AND c2 AND TRUE) OR (NOT(c1 OR c2) AND FALSE)
-        // --> c1 OR (NOT(c1) AND c2)
-        // --> c1 OR c2
+        let expr = when(ident("A"), lit(true))
+            .when(ident("B"), lit(true))
+            .otherwise(lit(false))
+            .unwrap();
         assert_eq!(
-            simplify(Expr::Case(Case::new(
-                None,
-                vec![
-                    (Box::new(col("c1_non_null")), Box::new(lit(true)),),
-                    (Box::new(col("c2_non_null")), Box::new(lit(false)),),
-                ],
-                Some(Box::new(lit(true))),
-            ))),
-            col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
+            simplifier.simplify(expr).unwrap(),
+            ident("A").or(ident("B").and(ident("A").not()))
         );
 
         // Preserve CASE with a non-leaf WHEN condition, with or without ELSE.

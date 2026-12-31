@@ -1465,3 +1465,127 @@ SELECT arrow_cast(0.5, 'Decimal256(76, 70)') > 0,
        arrow_cast(0.5, 'Decimal256(76, 70)') > 5;
 ----
 true false false
+
+# Regression for https://github.com/apache/datafusion/issues/28053: a float
+# literal compared with a decimal is coerced to the decimal written by its
+# shortest representation, not to the binary value of the float scaled to 15
+# decimal places (`1234567.889999999795200` for `1234567.89`).
+
+statement ok
+CREATE TABLE prices(price DECIMAL(10, 2)) AS VALUES
+  ('1234567.89'), ('99999999.99'), ('123456.78');
+
+query R
+SELECT price FROM prices WHERE price = 1234567.89;
+----
+1234567.89
+
+query R
+SELECT price FROM prices WHERE price IN (1.20, 99999999.99);
+----
+99999999.99
+
+query R
+SELECT price FROM prices WHERE 1234567.89 = price;
+----
+1234567.89
+
+query R
+SELECT price FROM prices WHERE price BETWEEN 1234567.89 AND 99999999.99 ORDER BY price;
+----
+1234567.89
+99999999.99
+
+query T
+SELECT CASE price WHEN 1234567.89 THEN 'match' ELSE 'no match' END FROM prices ORDER BY price;
+----
+no match
+match
+no match
+
+query B
+SELECT 1234567.89 IN (SELECT price FROM prices);
+----
+true
+
+query B
+SELECT 1234567.89 = ANY (SELECT price FROM prices);
+----
+true
+
+query B
+SELECT (1234567.89, 1) IN (SELECT price, 1 FROM prices);
+----
+true
+
+# From 16 significant digits, the shortest representation can differ from the
+# number written in the query, and the literal is cast: the shortest
+# representation of 2^60 is `1152921504606847000`, and that of
+# `999999999999999.875` is `999999999999999.9`
+query B
+SELECT arrow_cast(1152921504606846976, 'Decimal128(38, 0)') = 1152921504606846976.0;
+----
+true
+
+query B
+SELECT arrow_cast('999999999999999.900', 'Decimal128(18, 3)') > 999999999999999.875;
+----
+true
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT price FROM prices WHERE price = 1234567.89;
+----
+logical_plan
+01)Filter: prices.price = Decimal128(1234567.89,10,2)
+02)--TableScan: prices projection=[price]
+
+# More fractional digits than the scale of the common type `Decimal128(30, 15)`:
+# the literal is cast
+query TT
+EXPLAIN SELECT price FROM prices WHERE price > 0.1234567890123456;
+----
+logical_plan
+01)Filter: CAST(prices.price AS Decimal128(30, 15)) > Decimal128(0.123456789012346,30,15)
+02)--TableScan: prices projection=[price]
+
+statement ok
+RESET datafusion.explain.logical_plan_only;
+
+statement ok
+DROP TABLE prices;
+
+# A float cast to the common decimal type is compared with the float literals
+# cast the same way
+statement ok
+CREATE TABLE mixed(f DOUBLE, d DECIMAL(10, 2)) AS VALUES (1234567.89, 1234567.89);
+
+query R
+SELECT f FROM mixed WHERE f IN (1234567.89, d);
+----
+1234567.89
+
+query R
+SELECT f FROM mixed WHERE f BETWEEN 1234567.89 AND d + 1;
+----
+1234567.89
+
+query T
+SELECT CASE f WHEN 1234567.89 THEN 'match' WHEN d THEN 'd' ELSE 'no match' END FROM mixed;
+----
+match
+
+query R
+SELECT f FROM mixed WHERE arrow_cast(f, 'Dictionary(Int32, Float64)') IN (1234567.89, d);
+----
+1234567.89
+
+query R
+SELECT f FROM mixed WHERE CASE WHEN f > 0 THEN f ELSE d END = 1234567.89;
+----
+1234567.89
+
+statement ok
+DROP TABLE mixed;
