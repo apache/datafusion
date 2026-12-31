@@ -1107,6 +1107,73 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// Reuse the output schema if only column indices changed. Custom expressions
+    /// may derive their fields from the whole input schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_remap_columns(
+        &self,
+        projection: &ProjectionExprs,
+        old_input: &Schema,
+        new_input: &Schema,
+    ) -> Result<Option<Self>> {
+        #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+        fn matches_remap(
+            old: &Arc<dyn PhysicalExpr>,
+            new: &Arc<dyn PhysicalExpr>,
+            old_input: &Schema,
+            new_input: &Schema,
+        ) -> bool {
+            if let (Some(a), Some(b)) =
+                (old.downcast_ref::<Column>(), new.downcast_ref::<Column>())
+            {
+                return old_input.fields().get(a.index()).is_some_and(|field| {
+                    new_input.fields().get(b.index()) == Some(field)
+                });
+            }
+            if let (Some(a), Some(b)) = (
+                old.downcast_ref::<BinaryExpr>(),
+                new.downcast_ref::<BinaryExpr>(),
+            ) {
+                return a.op() == b.op()
+                    && matches_remap(a.left(), b.left(), old_input, new_input)
+                    && matches_remap(a.right(), b.right(), old_input, new_input);
+            }
+            old.is::<Literal>() && Arc::ptr_eq(old, new)
+        }
+
+        if projection.exprs.len() != self.projection.exprs.len()
+            || old_input.metadata() != new_input.metadata()
+        {
+            return Ok(None);
+        }
+        for ((old, new), field) in self
+            .projection
+            .iter()
+            .zip(projection)
+            .zip(self.output_schema.fields())
+        {
+            // A previous child replacement may have tightened nullability without
+            // rebuilding this projector.
+            if old.alias != new.alias
+                || !matches_remap(&old.expr, &new.expr, old_input, new_input)
+                || new.expr.nullable(new_input)? != field.is_nullable()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            projection: projection.clone(),
+            output_schema: Arc::clone(&self.output_schema),
+            expression_metrics: None,
+        }))
+    }
+
     /// Construct the projector with metrics. After execution, related metrics will
     /// be tracked inside `ExecutionPlanMetricsSet`
     ///

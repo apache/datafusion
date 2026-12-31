@@ -159,14 +159,49 @@ impl ProjectionExec {
         I: IntoIterator<Item = E>,
         E: Into<ProjectionExpr>,
     {
+        let projection = expr.into_iter().map(Into::into).collect();
+        Self::try_from_exprs_with_metadata(&projection, input, projected_schema)
+    }
+
+    fn try_from_exprs_with_metadata(
+        projection: &ProjectionExprs,
+        input: Arc<dyn ExecutionPlan>,
+        projected_schema: &Schema,
+    ) -> Result<Self> {
         let input_schema = input.schema();
-        let expr_arc = expr.into_iter().map(Into::into).collect::<Arc<_>>();
-        let projection = ProjectionExprs::from_expressions(expr_arc);
         let projector = projection
             .make_projector_with_schema_metadata(&input_schema, projected_schema)?;
         let overrides_metadata =
             Self::compute_overrides_metadata(&projector, &input_schema)?;
         Self::try_from_projector(projector, input, overrides_metadata)
+    }
+
+    /// Rebuild the projection after rewriting its input column indices. Even
+    /// when the schema is reusable the projection mapping and properties are not.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_remapped_columns(
+        &self,
+        projection: &ProjectionExprs,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Result<Self> {
+        if let Some(projector) = self.projector.try_remap_columns(
+            projection,
+            &self.input.schema(),
+            &input.schema(),
+        )? {
+            return Self::try_from_projector(projector, input, self.overrides_metadata);
+        }
+        Self::try_from_exprs_with_metadata(
+            projection,
+            input,
+            self.projector.output_schema(),
+        )
     }
 
     fn try_from_projector(
@@ -2985,6 +3020,55 @@ mod tests {
 
         assert_same_properties(replaced.as_ref(), &recomputed);
 
+        Ok(())
+    }
+
+    #[test]
+    fn remapped_projection_preserves_metadata_and_tracks_nullability() -> Result<()> {
+        let child = filtered_source_with_nullability("a", "b", true)?;
+        let product = |schema: &Schema| {
+            binary(
+                col("b", schema)?,
+                Operator::Multiply,
+                col("c", schema)?,
+                schema,
+            )
+        };
+        let metadata =
+            Schema::new(vec![Field::new("v", DataType::Int32, true).with_metadata(
+                HashMap::from([("unit".to_string(), "ms".to_string())]),
+            )]);
+        let projection = Arc::new(ProjectionExec::try_new_with_schema_metadata(
+            [ProjectionExpr::new(product(&child.schema())?, "v")],
+            child,
+            &metadata,
+        )?);
+        for nullable in [true, false] {
+            let child = filtered_source_with_nullability("a", "b", nullable)?;
+            let pruned = Arc::new(child.schema().project(&[1, 2])?);
+            let replaced = Arc::clone(&projection).replace_children(
+                vec![child],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            let remapped = replaced
+                .downcast_ref::<ProjectionExec>()
+                .unwrap()
+                .with_remapped_columns(
+                    &ProjectionExprs::new([ProjectionExpr::new(product(&pruned)?, "v")]),
+                    Arc::new(EmptyExec::new(pruned).with_partitions(3)),
+                )?;
+            assert_eq!(
+                remapped.schema().field(0),
+                &metadata.field(0).clone().with_nullable(nullable)
+            );
+            assert_eq!(
+                remapped
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                3
+            );
+        }
         Ok(())
     }
 

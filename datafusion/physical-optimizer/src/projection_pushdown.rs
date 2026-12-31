@@ -997,14 +997,11 @@ fn rebuild_split(
         .data
         .into_iter()
         .zip(projection.expr())
-        .map(|(expr, p)| ProjectionExpr::new(expr, p.alias.clone()));
-    // `try_new` would derive the output schema from the expressions alone and
-    // drop the metadata the planner set, which `schema_check` then rejects.
-    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
-        new_exprs,
-        new_repartition,
-        projection.schema().as_ref(),
-    )?))
+        .map(|(expr, p)| ProjectionExpr::new(expr, p.alias.clone()))
+        .collect();
+    Ok(Arc::new(
+        projection.with_remapped_columns(&new_exprs, new_repartition)?,
+    ))
 }
 
 /// Returns true if every constant and every equality that `old_plan` knows about
