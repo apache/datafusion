@@ -1602,6 +1602,18 @@ impl SortExec {
         self.fetch
     }
 
+    /// Whether Top-K can use an ordered input prefix to stop reading early.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn uses_sort_prefix(&self) -> bool {
+        self.fetch.is_some() && !self.common_sort_prefix.is_empty()
+    }
+
     /// Returns the dynamic filter expression for this sort (TopK), if set.
     #[deprecated(
         since = "55.0.0",
@@ -1734,7 +1746,7 @@ impl DisplayAs for SortExec {
                         {
                             write!(f, ", filter=[{current}]")?;
                         }
-                        if !self.common_sort_prefix.is_empty() {
+                        if self.uses_sort_prefix() {
                             write!(f, ", sort_prefix=[")?;
                             let mut first = true;
                             for sort_expr in &self.common_sort_prefix {

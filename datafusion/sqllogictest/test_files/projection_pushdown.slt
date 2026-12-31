@@ -3618,6 +3618,28 @@ SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b ORDER BY k 
 1 0
 2 2
 
+# Top-K can stop early because `c` proves the input is sorted on the first key.
+query TT
+EXPLAIN SELECT a + b AS k, b % 3 AS m FROM leaf_ordered WHERE c = a + b ORDER BY k, m LIMIT 2;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST, m ASC NULLS LAST, fetch=2
+02)--Projection: leaf_ordered.a + leaf_ordered.b AS k, leaf_ordered.b % Int64(3) AS m
+03)----Filter: CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b
+04)------TableScan: leaf_ordered projection=[c, a, b], partial_filters=[CAST(leaf_ordered.c AS Int64) = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], fetch=2
+02)--SortExec: TopK(fetch=2), expr=[k@0 ASC NULLS LAST, m@1 ASC NULLS LAST], preserve_partitioning=[true], sort_prefix=[k@0 ASC NULLS LAST]
+03)----ProjectionExec: expr=[a@1 + b@2 as k, b@2 % 3 as m]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=CAST(c@0 AS Int64) = a@1 + b@2 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query II
+SELECT a + b AS k, b % 3 AS m FROM leaf_ordered WHERE c = a + b ORDER BY k, m LIMIT 2;
+----
+0 0
+2 1
+
 # The same for an aggregate that the order reaches through.
 query II
 SELECT k, sum(l) FROM (SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b)

@@ -31,6 +31,7 @@ use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
 use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     ReplaceChildrenOptions,
@@ -533,12 +534,16 @@ fn split_projections(
 
     let required = plan.required_input_ordering();
     let maintains = plan.maintains_input_order();
+    let uses_sort_prefix = plan
+        .downcast_ref::<SortExec>()
+        .is_some_and(SortExec::uses_sort_prefix);
     let mut changed = false;
     let mut children = vec![];
     for ((child, required), maintains) in
         plan.children().into_iter().zip(required).zip(maintains)
     {
         let order_matters = required.is_some()
+            || uses_sort_prefix
             || (order_matters
                 && (maintains || child_satisfies_output_ordering(&plan, child)?));
         let new_child = split_projections(Arc::clone(child), order_matters)?;
@@ -1057,7 +1062,6 @@ mod test {
     use datafusion_physical_plan::displayable;
     use datafusion_physical_plan::empty::EmptyExec;
     use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
-    use datafusion_physical_plan::sorts::sort::SortExec;
     use insta::assert_snapshot;
     use std::sync::Arc;
 
