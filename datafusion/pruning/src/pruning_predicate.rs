@@ -5988,6 +5988,51 @@ mod tests {
     }
 
     #[test]
+    fn prune_decimal_cast_to_integer() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "price",
+            DataType::Decimal128(15, 2),
+            true,
+        )]));
+        let stats = TestStatistics::new().with(
+            "price",
+            ContainerStats::new_decimal128(
+                vec![
+                    Some(17_366_494), // 173664.94
+                    Some(17_366_529), // 173665.29
+                    Some(17_366_604), // 173666.04
+                    Some(17_366_400), // 173664.00
+                    None,
+                ],
+                vec![
+                    Some(17_366_529), // 173665.29
+                    Some(17_366_591), // 173665.91
+                    Some(20_562_350), // 205623.50
+                    Some(17_366_499), // 173664.99
+                    None,
+                ],
+                15,
+                2,
+            ),
+        );
+        let expected = [true, true, false, false, true];
+
+        prune_with_expr(
+            cast(col("price"), DataType::Int64).eq(lit(ScalarValue::Int64(Some(173665)))),
+            &schema,
+            &stats,
+            &expected,
+        );
+        prune_with_expr(
+            try_cast(col("price"), DataType::Int64)
+                .eq(lit(ScalarValue::Int64(Some(173665)))),
+            &schema,
+            &stats,
+            &expected,
+        );
+    }
+
+    #[test]
     fn prune_api() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("s1", DataType::Utf8, true),
