@@ -426,7 +426,13 @@ impl ValueState for GenericValueState {
 
     fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
         selection.validate_num_groups(self.vals.len())?;
-        self.build_array(selection.iter().map(|i| self.vals[i].clone()))
+        let (groups, indices) = super::unique_groups(selection);
+        let values =
+            self.build_array(groups.into_iter().map(|i| self.vals[i].clone()))?;
+        match indices {
+            Some(indices) => Ok(arrow::compute::take(values.as_ref(), &indices, None)?),
+            None => Ok(values),
+        }
     }
 
     fn size(&self) -> usize {
