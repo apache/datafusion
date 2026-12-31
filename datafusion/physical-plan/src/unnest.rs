@@ -209,6 +209,12 @@ impl ExecutionPlan for UnnestExec {
         "UnnestExec"
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        // Each input row expands to consecutive output rows, so the order of the
+        // input columns that pass through is kept.
+        vec![true]
+    }
+
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
