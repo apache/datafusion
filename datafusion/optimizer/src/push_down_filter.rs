@@ -851,7 +851,8 @@ impl OptimizerRule for PushDownFilter {
         // Place cheap predicates before expensive ones, so the `AND`
         // evaluator's right-side short-circuit can skip evaluating expensive
         // predicates on rows that have already been filtered out.
-        let (new_predicates, reorder_changed) = reorder_predicates(new_predicates);
+        let (new_predicates, reorder_changed) =
+            reorder_predicates(new_predicates, filter.input.schema().as_ref());
 
         // An OR branch can change without changing the number of conjuncts.
         // Ignore permutations from grouping comparisons by column: the cost
@@ -1683,11 +1684,22 @@ fn push_down_into_table_scan<'a>(
     }
 
     // The result of a scalar subquery is not available until execution, and a
-    // volatile predicate must run once per row of the filter.
-    let (positions, predicates): (Vec<usize>, Vec<&Expr>) = candidates
-        .into_iter()
-        .filter(|(_, p)| !p.contains_scalar_subquery() && !p.is_volatile())
-        .unzip();
+    // volatile predicate must run once per row of the filter. Once any guard
+    // stays above the scan, later fallible predicates must also stay above it.
+    let mut positions = vec![];
+    let mut predicates = vec![];
+    let mut saw_guard = false;
+    for (position, predicate) in candidates {
+        if predicate.contains_scalar_subquery() || predicate.is_volatile() {
+            saw_guard = true;
+            continue;
+        }
+        if saw_guard && predicate.is_fallible(scan.projected_schema.as_ref()) {
+            continue;
+        }
+        positions.push(position);
+        predicates.push(predicate);
+    }
     if predicates.is_empty() {
         return Ok(None);
     }
@@ -1703,16 +1715,22 @@ fn push_down_into_table_scan<'a>(
 
     let mut exact = HashSet::new();
     let mut accepted = vec![];
+    let mut saw_unsupported = false;
     for ((position, predicate), support) in
         positions.into_iter().zip(predicates).zip(supported)
     {
+        if saw_unsupported && predicate.is_fallible(scan.projected_schema.as_ref()) {
+            continue;
+        }
         match support {
             TableProviderFilterPushDown::Exact => {
                 exact.insert(position);
                 accepted.push(predicate);
             }
             TableProviderFilterPushDown::Inexact => accepted.push(predicate),
-            TableProviderFilterPushDown::Unsupported => {}
+            TableProviderFilterPushDown::Unsupported => {
+                saw_unsupported = true;
+            }
         }
     }
 
