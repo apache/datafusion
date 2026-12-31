@@ -609,7 +609,7 @@ fn try_prune_filter_input(filter: &FilterExec) -> Result<Option<Arc<dyn Executio
     }
 
     let predicate =
-        rewrite_outer_expr(Arc::clone(filter.predicate()), &[], &indices, width)?;
+        rewrite_outer_expr(Arc::clone(filter.predicate()), &[], &indices, width)?.data;
     let projection = output
         .iter()
         .map(|i| remap_index(&indices, *i))
@@ -752,7 +752,7 @@ fn try_split_projection(
         absorbed
     };
 
-    rebuild_split(projection, &leaves, &passthrough_indices, child, new_child).map(Some)
+    rebuild_split(plan, projection, &leaves, &passthrough_indices, new_child).map(Some)
 }
 
 /// Returns the sorted indices of the `child` columns that a split passes through.
@@ -781,7 +781,7 @@ fn choose_passthrough(
         return Ok(indices);
     }
     let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
-    let split = rebuild_split(projection, leaves, &indices, child, lower_projection)?;
+    let split = rebuild_split(plan, projection, leaves, &indices, lower_projection)?;
 
     // A property of the output can depend on a column that no expression reads.
     // With `CAST(c) = a + b`, input sorted by `c` sorts `a + b`, but the order cannot
@@ -839,38 +839,45 @@ fn lower_projection(
     ProjectionExec::try_new(lower_exprs, Arc::clone(child))
 }
 
-/// Returns `projection` over its repartition of `new_child`, which outputs what
-/// [`lower_projection`] of `child` does.
+/// Returns `projection` over its repartition of `new_child`.
 fn rebuild_split(
+    plan: &Arc<dyn ExecutionPlan>,
     projection: &ProjectionExec,
     leaves: &[Arc<dyn PhysicalExpr>],
     passthrough_indices: &[usize],
-    child: &Arc<dyn ExecutionPlan>,
     new_child: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let child_schema = child.schema();
+    let input_schema = projection.input().schema();
     let new_exprs = projection
         .expr()
         .iter()
-        .map(|proj_expr| {
-            Ok(ProjectionExpr {
-                expr: rewrite_outer_expr(
-                    Arc::clone(&proj_expr.expr),
-                    leaves,
-                    passthrough_indices,
-                    child_schema.fields().len(),
-                )?,
-                alias: proj_expr.alias.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .map(|p| Arc::clone(&p.expr))
+        .map_until_stop_and_collect(|expr| {
+            rewrite_outer_expr(
+                expr,
+                leaves,
+                passthrough_indices,
+                input_schema.fields().len(),
+            )
+        })?;
 
-    // The child's columns changed, so the repartition's properties have to
-    // be recomputed rather than carried over.
-    let new_repartition = Arc::clone(projection.input()).replace_children(
-        vec![new_child],
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?;
+    let recompute = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+    let new_repartition =
+        Arc::clone(projection.input()).replace_children(vec![new_child], recompute)?;
+    // Dropping trailing fields can leave the projector valid, but not its plan properties.
+    if !new_exprs.transformed
+        && input_schema
+            .fields()
+            .starts_with(new_repartition.schema().fields())
+    {
+        return Arc::clone(plan).replace_children(vec![new_repartition], recompute);
+    }
+
+    let new_exprs = new_exprs
+        .data
+        .into_iter()
+        .zip(projection.expr())
+        .map(|(expr, p)| ProjectionExpr::new(expr, p.alias.clone()));
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.
     Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
@@ -999,7 +1006,7 @@ fn rewrite_outer_expr(
     leaves: &[Arc<dyn PhysicalExpr>],
     passthrough_indices: &[usize],
     old_input_len: usize,
-) -> Result<Arc<dyn PhysicalExpr>> {
+) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     // The leaf columns were appended after the passthrough ones.
     let first_leaf = passthrough_indices.len();
     let new_input_len = first_leaf + leaves.len();
@@ -1029,7 +1036,6 @@ fn rewrite_outer_expr(
         }
         Ok(Transformed::no(node))
     })
-    .data()
 }
 
 #[cfg(test)]
