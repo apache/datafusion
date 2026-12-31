@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{BooleanArray, Int32Array, RecordBatch, StringBuilder, StructArray};
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use datafusion_common::ScalarValue;
@@ -71,6 +72,16 @@ impl BenchmarkDataset {
 static DATASET: LazyLock<BenchmarkDataset> = LazyLock::new(|| {
     create_dataset().expect("failed to prepare parquet benchmark dataset")
 });
+
+static NULLABLE_DATASET_SELECTIVE: LazyLock<BenchmarkDataset> = LazyLock::new(|| {
+    create_nullable_dataset(1).expect("failed to prepare selective nullable dataset")
+});
+
+static NULLABLE_DATASET_MOSTLY_NON_NULL: LazyLock<BenchmarkDataset> =
+    LazyLock::new(|| {
+        create_nullable_dataset(9)
+            .expect("failed to prepare mostly-non-null nullable dataset")
+    });
 
 fn parquet_struct_filter_pushdown(c: &mut Criterion) {
     let dataset_path = DATASET.path().to_owned();
@@ -142,6 +153,44 @@ fn parquet_struct_filter_pushdown(c: &mut Criterion) {
             assert_eq!(matched, ROW_GROUP_ROW_COUNT);
         });
     });
+
+    // Scenario 4: SELECT id FROM t WHERE s IS NOT NULL (10% non-null / 90% non-null)
+    for (label, dataset, expected_matches) in [
+        (
+            "struct_is_not_null_10pct",
+            &*NULLABLE_DATASET_SELECTIVE,
+            ROW_GROUP_ROW_COUNT,
+        ),
+        (
+            "struct_is_not_null_90pct",
+            &*NULLABLE_DATASET_MOSTLY_NON_NULL,
+            9 * ROW_GROUP_ROW_COUNT,
+        ),
+    ] {
+        let path = dataset.path().to_owned();
+        group.bench_function(format!("{label}/no_pushdown"), |b| {
+            let file_schema = setup_reader(&path);
+            let predicate =
+                logical2physical(&col(STRUCT_COLUMN_NAME).is_not_null(), &file_schema);
+            b.iter(|| {
+                let matched = scan(&path, &predicate, false, ProjectionMask::all())
+                    .expect("scan succeeded");
+                assert_eq!(matched, expected_matches);
+            });
+        });
+
+        group.bench_function(format!("{label}/with_pushdown"), |b| {
+            let file_schema = setup_reader(&path);
+            let predicate =
+                logical2physical(&col(STRUCT_COLUMN_NAME).is_not_null(), &file_schema);
+            let id_only = id_projection(&path);
+            b.iter(|| {
+                let matched = scan(&path, &predicate, true, id_only.clone())
+                    .expect("scan succeeded");
+                assert_eq!(matched, expected_matches);
+            });
+        });
+    }
 
     group.finish();
 }
@@ -334,6 +383,80 @@ fn build_struct_batch(
         Arc::clone(schema),
         vec![top_id_array, top_string_array, Arc::new(struct_array)],
     )?)
+}
+
+fn create_nullable_dataset(
+    non_null_row_groups: usize,
+) -> datafusion_common::Result<BenchmarkDataset> {
+    let tempdir = TempDir::new()?;
+    let file_path = tempdir.path().join("nullable_struct_filter.parquet");
+
+    let struct_fields = Fields::from(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new(LARGE_STRING_COLUMN_NAME, DataType::Utf8, true),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ID_COLUMN_NAME, DataType::Int32, false),
+        Field::new(LARGE_STRING_COLUMN_NAME, DataType::Utf8, false),
+        Field::new(
+            STRUCT_COLUMN_NAME,
+            DataType::Struct(struct_fields.clone()),
+            true,
+        ),
+    ]));
+    let writer_props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(ROW_GROUP_ROW_COUNT))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&file_path)?,
+        Arc::clone(&schema),
+        Some(writer_props),
+    )?;
+
+    let large_string = "x".repeat(LARGE_STRING_LEN);
+    for rg_idx in 0..TOTAL_ROW_GROUPS {
+        let is_valid = rg_idx < non_null_row_groups;
+        let top_id_array =
+            Arc::new(Int32Array::from(vec![rg_idx as i32; ROW_GROUP_ROW_COUNT]));
+        let mut top_string_builder = StringBuilder::new();
+        for _ in 0..ROW_GROUP_ROW_COUNT {
+            top_string_builder.append_value(&large_string);
+        }
+        let top_string_array = Arc::new(top_string_builder.finish());
+
+        let struct_id_array =
+            Arc::new(Int32Array::from(vec![
+                is_valid.then_some(rg_idx as i32);
+                ROW_GROUP_ROW_COUNT
+            ]));
+        let mut struct_string_builder = StringBuilder::new();
+        for _ in 0..ROW_GROUP_ROW_COUNT {
+            if is_valid {
+                struct_string_builder.append_value(&large_string);
+            } else {
+                struct_string_builder.append_null();
+            }
+        }
+        let struct_string_array = Arc::new(struct_string_builder.finish());
+        let struct_array = StructArray::new(
+            struct_fields.clone(),
+            vec![
+                struct_id_array as Arc<dyn arrow::array::Array>,
+                struct_string_array as Arc<dyn arrow::array::Array>,
+            ],
+            Some(NullBuffer::from(vec![is_valid; ROW_GROUP_ROW_COUNT])),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![top_id_array, top_string_array, Arc::new(struct_array)],
+        )?;
+        writer.write(&batch)?;
+    }
+    writer.close()?;
+    Ok(BenchmarkDataset {
+        _tempdir: tempdir,
+        file_path,
+    })
 }
 
 criterion_group!(benches, parquet_struct_filter_pushdown);

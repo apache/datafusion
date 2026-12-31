@@ -44,13 +44,16 @@
 //! List-aware predicates (for example, `array_has`, `array_has_all`, and
 //! `array_has_any`) can be evaluated directly during Parquet decoding.
 //! Struct field access via `get_field` is also supported when the accessed
-//! leaf is a primitive type. Filters that reference entire struct columns
-//! rather than individual fields cannot be pushed down and are instead
-//! evaluated after the full batches are materialized.
+//! leaf is a primitive type, and `IS NULL` / `IS NOT NULL` checks on struct
+//! columns are pushed down by reading a single leaf column to reconstruct the
+//! struct's null bitmap from Parquet definition levels. Other filters that
+//! reference entire struct columns cannot be pushed down and are evaluated
+//! after full batches are materialized.
 //!
 //! For example, given a struct column `s {name: Utf8, value: Int32}`:
-//! - `WHERE s['value'] > 5` — pushed down (accesses a primitive leaf)
-//! - `WHERE s IS NOT NULL`  — not pushed down (references the whole struct)
+//! - `WHERE s['value'] > 5`                 — pushed down (accesses a primitive leaf)
+//! - `WHERE s IS NOT NULL`                  — pushed down (projects a single leaf for nullability)
+//! - `WHERE s = named_struct('name', ...)`  — not pushed down (references the whole struct)
 
 use std::sync::Arc;
 
@@ -89,8 +92,10 @@ use crate::projection_read_plan::{
 /// * References either primitive columns or list columns used by
 ///   supported predicates (such as `array_has_all` or NULL checks).
 /// * References struct fields via `get_field` where the accessed leaf
-///   is a primitive type (e.g. `get_field(struct_col, 'field') > 5`).
-///   Direct references to whole struct columns are still evaluated after
+///   is a primitive type (e.g. `get_field(struct_col, 'field') > 5`), or
+///   performs `IS NULL` / `IS NOT NULL` on a struct column (reconstructing
+///   nullability from a single leaf column).
+///   Other direct references to whole struct columns are still evaluated after
 ///   decoding.
 #[derive(Debug)]
 pub(crate) struct DatafusionArrowPredicate {
@@ -301,8 +306,9 @@ pub(crate) fn build_parquet_read_plan(
 /// - Exist in the provided schema
 /// - Are primitive types OR list columns with supported predicates
 ///   (e.g., `array_has`, `array_has_all`, `array_has_any`, IS NULL, IS NOT NULL)
-/// - Are struct columns accessed via `get_field` where the leaf type is primitive
-/// - Direct references to whole struct columns will prevent pushdown
+/// - Are struct columns accessed via `get_field` where the leaf type is primitive,
+///   or checked with `IS NULL` / `IS NOT NULL`
+/// - Other direct references to whole struct columns will prevent pushdown
 ///
 /// # Arguments
 /// * `expr` - The filter expression to check
@@ -328,7 +334,7 @@ pub(crate) fn build_parquet_read_plan(
 /// assert!(can_expr_be_pushed_down_with_schemas(&expr, &schema));
 /// ```
 ///
-/// Struct column filters cannot be pushed down:
+/// Struct null checks can be pushed down, while other whole-struct filters cannot:
 /// ```ignore
 /// use arrow::datatypes::Fields;
 ///
@@ -338,8 +344,13 @@ pub(crate) fn build_parquet_read_plan(
 ///     ), true),
 /// ]));
 ///
-/// // Struct filter: cannot be pushed down
+/// // Struct null check: can be pushed down (reads one leaf for nullability)
 /// let expr = col("person").is_not_null();
+/// let expr = logical2physical(&expr, &schema);
+/// assert!(can_expr_be_pushed_down_with_schemas(&expr, &schema));
+///
+/// // Whole-struct equality: cannot be pushed down
+/// let expr = col("person").eq(col("person"));
 /// let expr = logical2physical(&expr, &schema);
 /// assert!(!can_expr_be_pushed_down_with_schemas(&expr, &schema));
 /// ```
@@ -794,17 +805,47 @@ mod test {
             true,
         )]));
 
-        let expr = col("struct_col").is_not_null();
-        let expr = logical2physical(&expr, &table_schema);
+        // Whole-struct comparisons still prevent pushdown.
+        let eq_expr = col("struct_col").eq(col("struct_col"));
+        let eq_expr = logical2physical(&eq_expr, &table_schema);
+        assert!(!can_expr_be_pushed_down_with_schemas(
+            &eq_expr,
+            &table_schema
+        ));
 
-        assert!(!can_expr_be_pushed_down_with_schemas(&expr, &table_schema));
+        // IS NULL / IS NOT NULL on a non-empty struct can be pushed down by
+        // reading a single leaf column.
+        let is_not_null =
+            logical2physical(&col("struct_col").is_not_null(), &table_schema);
+        assert!(can_expr_be_pushed_down_with_schemas(
+            &is_not_null,
+            &table_schema
+        ));
+        let is_null = logical2physical(&col("struct_col").is_null(), &table_schema);
+        assert!(can_expr_be_pushed_down_with_schemas(
+            &is_null,
+            &table_schema
+        ));
+
+        // Empty structs have no Parquet leaves, so null checks cannot be pushed down.
+        let empty_struct_schema = Arc::new(Schema::new(vec![Field::new(
+            "empty_struct",
+            DataType::Struct(Fields::empty()),
+            true,
+        )]));
+        let empty_expr =
+            logical2physical(&col("empty_struct").is_not_null(), &empty_struct_schema);
+        assert!(!can_expr_be_pushed_down_with_schemas(
+            &empty_expr,
+            &empty_struct_schema
+        ));
     }
 
     #[test]
     fn mixed_primitive_and_struct_prevents_pushdown() {
         // Even when a predicate contains both primitive and unsupported nested columns,
-        // the entire predicate should not be pushed down because the struct column
-        // cannot be evaluated during Parquet decoding.
+        // the entire predicate should not be pushed down because the whole-struct
+        // comparison cannot be evaluated during Parquet decoding.
         let table_schema = Arc::new(Schema::new(vec![
             Field::new(
                 "struct_col",
@@ -816,16 +857,22 @@ mod test {
             Field::new("int_col", DataType::Int32, false),
         ]));
 
-        // Expression: (struct_col IS NOT NULL) AND (int_col = 5)
-        // Even though int_col is primitive, the presence of struct_col in the
-        // conjunction should prevent pushdown of the entire expression.
+        // Expression: (struct_col = struct_col) AND (int_col = 5)
         let expr = col("struct_col")
-            .is_not_null()
+            .eq(col("struct_col"))
             .and(col("int_col").eq(Expr::Literal(ScalarValue::Int32(Some(5)), None)));
         let expr = logical2physical(&expr, &table_schema);
-
-        // The entire expression should not be pushed down
         assert!(!can_expr_be_pushed_down_with_schemas(&expr, &table_schema));
+
+        // Expression: (struct_col IS NOT NULL) AND (int_col = 5) IS pushable.
+        let expr_null_check = col("struct_col")
+            .is_not_null()
+            .and(col("int_col").eq(Expr::Literal(ScalarValue::Int32(Some(5)), None)));
+        let expr_null_check = logical2physical(&expr_null_check, &table_schema);
+        assert!(can_expr_be_pushed_down_with_schemas(
+            &expr_null_check,
+            &table_schema
+        ));
 
         // However, just the int_col predicate alone should be pushable
         let expr_int_only =
@@ -2113,5 +2160,312 @@ mod test {
         );
         assert_eq!(file_metrics.pushdown_rows_pruned.value(), 2);
         assert_eq!(file_metrics.pushdown_rows_matched.value(), 2);
+    }
+
+    #[test]
+    fn struct_is_null_and_is_not_null_pushdown_reads_single_leaf() {
+        use arrow::array::{Int64Array, ListArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+
+        // Schema: id (0), s: Struct { tags: List<Utf8> (1), a: Int32 (2), b: Utf8 (3), c: Int64 (4) }
+        // `tags` comes first, so preferring a primitive leaf must pick `a` (leaf 2).
+        let tags_field = Arc::new(Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ));
+        let s_fields: Fields = vec![
+            Arc::clone(&tags_field),
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+            Arc::new(Field::new("c", DataType::Int64, true)),
+        ]
+        .into();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Struct(s_fields.clone()), true),
+        ]));
+
+        // Row 0 (id=1): non-null struct with values
+        // Row 1 (id=2): NULL struct
+        // Row 2 (id=3): non-null struct with ALL-NULL leaves (must still be IS NOT NULL!)
+        // Row 3 (id=4): NULL struct
+        let tags_arr = ListArray::new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            OffsetBuffer::new(vec![0, 1, 1, 1, 1].into()),
+            Arc::new(StringArray::from(vec![Some("x")])),
+            Some(NullBuffer::from(vec![true, false, false, false])),
+        );
+        let s_arr = StructArray::new(
+            s_fields,
+            vec![
+                Arc::new(tags_arr) as _,
+                Arc::new(Int32Array::from(vec![Some(10), None, None, None])) as _,
+                Arc::new(StringArray::from(vec![Some("one"), None, None, None])) as _,
+                Arc::new(Int64Array::from(vec![Some(100), None, None, None])) as _,
+            ],
+            Some(NullBuffer::from(vec![true, false, true, false])),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(s_arr),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+            .expect("reader builder");
+        let metadata = builder.metadata().clone();
+        let file_schema = builder.schema().clone();
+
+        // Check that IS NOT NULL projects only leaf 2 (`s.a`), skipping `tags`, `b`, `c`.
+        let is_not_null_expr = logical2physical(&col("s").is_not_null(), &file_schema);
+        let (read_plan, _) =
+            build_parquet_read_plan(&is_not_null_expr, &file_schema, &metadata)
+                .unwrap()
+                .expect("read plan should exist");
+        assert!(!read_plan.projection_mask.leaf_included(0)); // id
+        assert!(!read_plan.projection_mask.leaf_included(1)); // s.tags (List)
+        assert!(read_plan.projection_mask.leaf_included(2)); // s.a (first primitive)
+        assert!(!read_plan.projection_mask.leaf_included(3)); // s.b
+        assert!(!read_plan.projection_mask.leaf_included(4)); // s.c
+
+        // End-to-end IS NOT NULL -> rows with id=1 and id=3
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "struct_null.parquet", &metrics);
+        let row_filter = build_row_filter(
+            &is_not_null_expr,
+            &file_schema,
+            &metadata,
+            false,
+            &file_metrics,
+        )
+        .unwrap()
+        .expect("row filter");
+        let ids: Vec<i32> = builder
+            .with_row_filter(row_filter)
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                col.values().to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 3]);
+        assert_eq!(file_metrics.pushdown_rows_pruned.value(), 2);
+        assert_eq!(file_metrics.pushdown_rows_matched.value(), 2);
+
+        // End-to-end IS NULL -> rows with id=2 and id=4
+        let is_null_expr = logical2physical(&col("s").is_null(), &file_schema);
+        let metrics2 = ExecutionPlanMetricsSet::new();
+        let file_metrics2 = ParquetFileMetrics::new(0, "struct_null.parquet", &metrics2);
+        let row_filter2 = build_row_filter(
+            &is_null_expr,
+            &file_schema,
+            &metadata,
+            false,
+            &file_metrics2,
+        )
+        .unwrap()
+        .expect("row filter");
+        let builder2 = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+            .expect("reader builder");
+        let ids2: Vec<i32> = builder2
+            .with_row_filter(row_filter2)
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                col.values().to_vec()
+            })
+            .collect();
+        assert_eq!(ids2, vec![2, 4]);
+        assert_eq!(file_metrics2.pushdown_rows_pruned.value(), 2);
+        assert_eq!(file_metrics2.pushdown_rows_matched.value(), 2);
+    }
+
+    #[test]
+    fn struct_is_not_null_prefers_fixed_width_leaf_and_handles_cast() {
+        use arrow::buffer::NullBuffer;
+        use datafusion_physical_expr::expressions::{CastExpr, Column, IsNotNullExpr};
+
+        // Schema: id (0), s: Struct { text: Utf8 (1), inner: Struct { flag: Int32 (2) } }
+        // Even though `text` is a direct primitive child, `flag` is fixed-width,
+        // so the null-check leaf picker prefers `s.inner.flag` (leaf 2).
+        let inner_fields: Fields =
+            vec![Arc::new(Field::new("flag", DataType::Int32, true))].into();
+        let s_fields: Fields = vec![
+            Arc::new(Field::new("text", DataType::Utf8, true)),
+            Arc::new(Field::new(
+                "inner",
+                DataType::Struct(inner_fields.clone()),
+                true,
+            )),
+        ]
+        .into();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Struct(s_fields.clone()), true),
+        ]));
+
+        // Row 0 (id=1): s = NULL
+        // Row 1 (id=2): s = { text: "hello", inner: NULL }
+        // Row 2 (id=3): s = { text: "world", inner: { flag: 7 } }
+        let inner_arr = StructArray::new(
+            inner_fields,
+            vec![Arc::new(Int32Array::from(vec![None, None, Some(7)])) as _],
+            Some(NullBuffer::from(vec![false, false, true])),
+        );
+        let s_arr = StructArray::new(
+            s_fields,
+            vec![
+                Arc::new(StringArray::from(vec![None, Some("hello"), Some("world")]))
+                    as _,
+                Arc::new(inner_arr) as _,
+            ],
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])), Arc::new(s_arr)],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+            .expect("reader builder");
+        let metadata = builder.metadata().clone();
+        let file_schema = builder.schema().clone();
+
+        // Bare column IS NOT NULL picks fixed-width leaf `s.inner.flag` (leaf 2).
+        let is_not_null = logical2physical(&col("s").is_not_null(), &file_schema);
+        let (read_plan, _) =
+            build_parquet_read_plan(&is_not_null, &file_schema, &metadata)
+                .unwrap()
+                .expect("read plan");
+        assert!(!read_plan.projection_mask.leaf_included(1)); // s.text (Utf8)
+        assert!(read_plan.projection_mask.leaf_included(2)); // s.inner.flag (Int32)
+
+        // Schema-adapted `IS NOT NULL(CAST(s AS wider_struct))` still pushes down
+        // instead of silently dropping the filter for evolved files.
+        let wider_struct = DataType::Struct(
+            vec![
+                Arc::new(Field::new("text", DataType::Utf8, true)),
+                Arc::new(Field::new("added_col", DataType::Int64, true)),
+            ]
+            .into(),
+        );
+        let adapted_expr: Arc<dyn PhysicalExpr> = Arc::new(IsNotNullExpr::new(Arc::new(
+            CastExpr::new(Arc::new(Column::new("s", 1)), wider_struct, None),
+        )));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "evolved_struct.parquet", &metrics);
+        let row_filter = build_row_filter(
+            &adapted_expr,
+            &file_schema,
+            &metadata,
+            false,
+            &file_metrics,
+        )
+        .unwrap()
+        .expect("schema-adapted struct IS NOT NULL should push down");
+        let ids: Vec<i32> = builder
+            .with_row_filter(row_filter)
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                col.values().to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn struct_with_only_list_field_is_not_null_pushdown() {
+        use arrow::array::ListArray;
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+
+        // Schema: id (0), s: Struct { items: List<Int32> (1) }
+        let items_field = Arc::new(Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            true,
+        ));
+        let s_fields: Fields = vec![items_field].into();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Struct(s_fields.clone()), true),
+        ]));
+
+        // Row 0 (id=1): s = NULL
+        // Row 1 (id=2): s = { items: [] } (empty list, non-null struct)
+        // Row 2 (id=3): s = { items: [7, 8] }
+        let items_arr = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0, 0, 0, 2].into()),
+            Arc::new(Int32Array::from(vec![7, 8])),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let s_arr = StructArray::new(
+            s_fields,
+            vec![Arc::new(items_arr) as _],
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])), Arc::new(s_arr)],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+            .expect("reader builder");
+        let metadata = builder.metadata().clone();
+        let file_schema = builder.schema().clone();
+
+        let expr = logical2physical(&col("s").is_not_null(), &file_schema);
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics =
+            ParquetFileMetrics::new(0, "list_only_struct.parquet", &metrics);
+        let row_filter =
+            build_row_filter(&expr, &file_schema, &metadata, false, &file_metrics)
+                .unwrap()
+                .expect("row filter");
+        let ids: Vec<i32> = builder
+            .with_row_filter(row_filter)
+            .build()
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                col.values().to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
     }
 }
