@@ -133,6 +133,10 @@ impl PhysicalExpr for LikeExpr {
         self.pattern.fmt_sql(f)
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,

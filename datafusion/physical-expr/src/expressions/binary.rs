@@ -985,6 +985,24 @@ impl PhysicalExpr for BinaryExpr {
         matches!(self.op, Operator::And | Operator::Or)
     }
 
+    fn is_fallible_node(&self, schema: &Schema) -> bool {
+        match self.op {
+            Operator::Plus | Operator::Minus | Operator::Multiply => {
+                let wraps = !self.fail_on_overflow
+                    && self
+                        .left
+                        .data_type(schema)
+                        .is_ok_and(|dt| dt.is_integer() || dt.is_floating())
+                    && self
+                        .right
+                        .data_type(schema)
+                        .is_ok_and(|dt| dt.is_integer() || dt.is_floating());
+                !wraps
+            }
+            _ => self.op.is_fallible(),
+        }
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,

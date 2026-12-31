@@ -61,4 +61,8 @@ impl PhysicalExpr for NoOp {
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
     }
+
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
 }

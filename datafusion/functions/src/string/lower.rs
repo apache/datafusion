@@ -59,6 +59,10 @@ impl ScalarUDFImpl for LowerFunc {
         "lower"
     }
 
+    fn is_fallible(&self, _args: ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
