@@ -825,10 +825,13 @@ impl PartialOrd for ScalarValue {
             (DurationNanosecond(v1), DurationNanosecond(v2)) => v1.partial_cmp(v2),
             (DurationNanosecond(_), _) => None,
             (Union(v1, t1, m1), Union(v2, t2, m2)) => {
-                if t1.eq(t2) && m1.eq(m2) {
-                    v1.partial_cmp(v2)
-                } else {
+                if t1.ne(t2) || m1.ne(m2) {
                     None
+                } else if self.is_null() || other.is_null() {
+                    // As in Arrow, a null of any variant is the same null
+                    Some(other.is_null().cmp(&self.is_null()))
+                } else {
+                    v1.partial_cmp(v2)
                 }
             }
             (Union(_, _, _), _) => None,
@@ -7739,6 +7742,47 @@ mod tests {
                 )]),
             ));
         assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn test_union_partial_cmp() {
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        let union = |value: Option<(i8, ScalarValue)>| {
+            ScalarValue::Union(
+                value.map(|(type_id, value)| (type_id, Box::new(value))),
+                fields.clone(),
+                UnionMode::Sparse,
+            )
+        };
+        let int = |value| union(Some((0, ScalarValue::Int32(value))));
+        let string = |value: Option<&str>| union(Some((1, ScalarValue::from(value))));
+
+        assert_eq!(
+            int(Some(1)).partial_cmp(&int(Some(2))),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            int(Some(2)).partial_cmp(&string(Some("a"))),
+            Some(Ordering::Less)
+        );
+
+        // A null of any variant is less than a value of any variant
+        for null in [union(None), int(None), string(None)] {
+            for value in [int(Some(1)), string(Some("a"))] {
+                assert_eq!(null.partial_cmp(&value), Some(Ordering::Less));
+                assert_eq!(value.partial_cmp(&null), Some(Ordering::Greater));
+            }
+            for other in [union(None), int(None), string(None)] {
+                assert_eq!(null.partial_cmp(&other), Some(Ordering::Equal));
+            }
+        }
     }
 
     #[test]
