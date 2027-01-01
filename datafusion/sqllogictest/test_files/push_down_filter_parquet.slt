@@ -1835,6 +1835,41 @@ DROP TABLE inlist_dict_dim;
 statement ok
 DROP TABLE inlist_dict_fact;
 
+# Each partition's build keys fit an `Int8` dictionary, but the keys of all
+# partitions (140 distinct values) do not. The join keeps its hash lookups then,
+# as one IN list cannot hold the keys.
+statement ok
+CREATE TABLE small_dict_dim AS
+SELECT arrow_cast('a' || value, 'Dictionary(Int8, Utf8)') AS k
+FROM generate_series(1, 70) t(value)
+UNION ALL
+SELECT arrow_cast('b' || value, 'Dictionary(Int8, Utf8)') AS k
+FROM generate_series(1, 70) t(value);
+
+query I
+COPY (
+  SELECT arrow_cast('a' || (value % 100), 'Dictionary(Int8, Utf8)') AS k
+  FROM generate_series(0, 999) t(value)
+) TO 'test_files/scratch/push_down_filter_parquet/small_dict_fact.parquet'
+STORED AS PARQUET;
+----
+1000
+
+statement ok
+CREATE EXTERNAL TABLE small_dict_fact STORED AS PARQUET
+LOCATION 'test_files/scratch/push_down_filter_parquet/small_dict_fact.parquet';
+
+query I
+SELECT count(*) FROM small_dict_dim d JOIN small_dict_fact f ON f.k = d.k;
+----
+700
+
+statement ok
+DROP TABLE small_dict_dim;
+
+statement ok
+DROP TABLE small_dict_fact;
+
 statement ok
 SET datafusion.execution.target_partitions = 4;
 
