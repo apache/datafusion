@@ -44,6 +44,8 @@ pub struct InListExpr {
     list: Vec<Arc<dyn PhysicalExpr>>,
     negated: bool,
     static_filter: Option<StaticFilterRef>,
+    #[cfg(feature = "proto")]
+    pub(super) input_schema: Option<SchemaRef>,
 }
 
 impl Debug for InListExpr {
@@ -150,12 +152,17 @@ impl InListExpr {
         list: Vec<Arc<dyn PhysicalExpr>>,
         negated: bool,
         static_filter: Option<StaticFilterRef>,
+        input_schema: Option<&Schema>,
     ) -> Self {
+        #[cfg(not(feature = "proto"))]
+        let _ = input_schema;
         Self {
             expr,
             list,
             negated,
             static_filter,
+            #[cfg(feature = "proto")]
+            input_schema: input_schema.map(|schema| Arc::new(schema.clone())),
         }
     }
 
@@ -217,6 +224,7 @@ impl InListExpr {
             list,
             negated,
             Some(instantiate_static_filter(array, &expr_data_type)?),
+            Some(schema),
         ))
     }
 
@@ -247,7 +255,7 @@ impl InListExpr {
             None => None, // Non-constant expressions, fall back to dynamic evaluation
         };
 
-        Ok(Self::new(expr, list, negated, static_filter))
+        Ok(Self::new(expr, list, negated, static_filter, Some(schema)))
     }
 
     #[cfg(feature = "proto")]
@@ -461,6 +469,7 @@ impl PhysicalExpr for InListExpr {
             children[1..].to_vec(),
             self.negated,
             self.static_filter.as_ref().map(Arc::clone),
+            None,
         )))
     }
 
@@ -493,6 +502,7 @@ impl PhysicalExpr for InListExpr {
             negated,
             // Lookup set rebuilt from `list` by `try_new` on decode.
             static_filter: _,
+            input_schema: _,
         } = self;
 
         Ok(Some(protobuf::PhysicalExprNode {
@@ -1787,7 +1797,7 @@ mod tests {
 
         // Use InListExpr::new directly (not in_list()) to bypass array optimization
         // This creates an InList without a static filter
-        let expr = Arc::new(InListExpr::new(Arc::clone(&col_a), list, false, None));
+        let expr = Arc::new(InListExpr::new(Arc::clone(&col_a), list, false, None, None));
 
         // Verify that the expression doesn't have a static filter
         // by checking the display string does NOT contain "(SET)"
@@ -1829,6 +1839,7 @@ mod tests {
                 )))),
             ],
             true,
+            None,
             None,
         ));
 
@@ -3220,7 +3231,7 @@ mod tests {
         list: Vec<Arc<dyn PhysicalExpr>>,
         negated: bool,
     ) -> Arc<InListExpr> {
-        Arc::new(InListExpr::new(expr, list, negated, None))
+        Arc::new(InListExpr::new(expr, list, negated, None, None))
     }
 
     #[test]

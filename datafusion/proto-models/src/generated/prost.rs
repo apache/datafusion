@@ -1708,6 +1708,9 @@ pub struct PhysicalDynamicFilterNode {
     pub inner_expr: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalExprNode>>,
     #[prost(bool, tag = "5")]
     pub is_complete: bool,
+    /// Input schema for children and inner_expr, before consumer remapping.
+    #[prost(message, optional, tag = "9")]
+    pub producer_schema: ::core::option::Option<super::datafusion_common::Schema>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalSqlSimilarToPatternNode {

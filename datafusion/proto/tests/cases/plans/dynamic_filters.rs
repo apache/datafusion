@@ -6,7 +6,9 @@
 //! plans that produce them.
 
 use super::{roundtrip_test_and_return, roundtrip_test_sql_with_context};
-use arrow::array::RecordBatch;
+use arrow::array::{
+    ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, record_batch,
+};
 use datafusion::arrow::compute::kernels::sort::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::pretty::pretty_format_batches;
@@ -28,7 +30,7 @@ use datafusion::physical_plan::aggregates::{
 };
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::expressions::{
-    BinaryExpr, Column, DynamicFilterPhysicalExpr, PhysicalSortExpr, lit,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, PhysicalSortExpr, lit,
 };
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
@@ -38,7 +40,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr,
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, displayable,
 };
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::config::{ConfigOptions, TableParquetOptions};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{NullEquality, Result, internal_datafusion_err, internal_err};
@@ -68,6 +70,72 @@ fn make_dynamic_filter() -> Arc<dyn PhysicalExpr> {
         vec![Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>],
         lit(true),
     )) as Arc<dyn PhysicalExpr>
+}
+
+#[test]
+fn roundtrip_remapped_dynamic_filter_after_update() -> Result<()> {
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+    let scan = RecordBatch::try_from_iter([("id", Arc::clone(&ids))])?;
+    let zeros: ArrayRef = Arc::new(Int64Array::from(vec![0; 3]));
+    let reordered = record_batch!(
+        ("id", Int64, [1, 2, 3]),
+        ("b", Int64, vec![0; 3]),
+        ("a", Utf8, vec![""; 3])
+    )?;
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DefaultPhysicalProtoConverter {};
+    let ctx = SessionContext::new().task_ctx();
+    let decode_ctx = PhysicalPlanDecodeContext::new(&ctx, &codec);
+    let expected = BooleanArray::from(vec![true, true, false]);
+
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64));
+    for (key_type, nested) in [
+        (DataType::Int64, false),
+        (DataType::Int64, true),
+        (dictionary.clone(), false),
+        (dictionary, true),
+    ] {
+        let join = RecordBatch::try_from_iter([
+            ("a", Arc::clone(&zeros)),
+            ("b", Arc::clone(&zeros)),
+            ("id", arrow::compute::cast(&ids, &key_type)?),
+        ])?;
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 2));
+        let filter =
+            Arc::new(DynamicFilterPhysicalExpr::new(vec![key.clone()], lit(true)));
+        let consumer = filter
+            .clone()
+            .with_new_children(vec![Arc::new(Column::new("id", 0))])?;
+        let in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+            key.clone(),
+            vec![lit(1_i64), lit(2_i64)],
+            false,
+            &join.schema(),
+        )?);
+        filter.update(if nested {
+            Arc::new(BinaryExpr::new(lit(true), Operator::And, in_list))
+        } else {
+            in_list
+        })?;
+
+        let proto = converter.physical_expr_to_proto(&consumer, &codec)?;
+        for batch in [&scan, &reordered] {
+            let decoded =
+                converter.proto_to_physical_expr(&proto, &batch.schema(), &decode_ctx)?;
+            assert_eq!(
+                decoded.evaluate(batch)?.into_array(3)?.as_boolean(),
+                &expected
+            );
+            // A consumer decoded first can supply the shared lookup for a dictionary producer.
+            let producer = decoded.with_new_children(vec![key.clone()])?;
+            assert_eq!(
+                producer.evaluate(&join)?.into_array(3)?.as_boolean(),
+                &expected
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Update a [`DynamicFilterPhysicalExpr`]'s children to support child schema "b" @ 0, "a" @ 1.
@@ -385,16 +453,39 @@ fn datasource_for_dynamic_filter_pushdown(
 
 /// Test that plan containing a HashJoinExec with dynamic filter pushdown
 /// can be serialized and deserialized while preserving references to the dynamic filter.
-#[test]
-fn test_hash_join_with_dynamic_filter_roundtrip() -> Result<()> {
-    let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int64, false)]));
-
-    let left_child = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-    let (right_child, config) = datasource_for_dynamic_filter_pushdown(&schema);
+#[tokio::test]
+async fn test_hash_join_with_dynamic_filter_roundtrip() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.execution.parquet.pushdown_filters", true),
+    );
+    let left_child = ctx
+        .read_batch(record_batch!(("col", Int64, [1, 3]))?)?
+        .create_physical_plan()
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_str().unwrap();
+    let batch = record_batch!(("col", Int64, [1, 2, 3, 4]))?;
+    ctx.read_batch(batch.clone())?
+        .write_parquet(path, Default::default(), None)
+        .await?;
+    let scan = ctx
+        .read_parquet(path, Default::default())
+        .await?
+        .create_physical_plan()
+        .await?;
+    let right_child = Arc::new(ProjectionExec::try_new(
+        [
+            ProjectionExpr::new(lit(false), "flag"),
+            ProjectionExpr::new(lit("unused"), "label"),
+            ProjectionExpr::new(Arc::new(Column::new("col", 0)), "col"),
+        ],
+        scan,
+    )?);
 
     let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = vec![(
         Arc::new(Column::new("col", 0)),
-        Arc::new(Column::new("col", 0)),
+        Arc::new(Column::new("col", 2)),
     )];
 
     let hash_join = Arc::new(HashJoinExec::try_new(
@@ -409,34 +500,60 @@ fn test_hash_join_with_dynamic_filter_roundtrip() -> Result<()> {
         false,
     )?) as Arc<dyn ExecutionPlan>;
 
-    // Run the optimizer rule for filter pushdown.
     let optimizer = FilterPushdown::new_post_optimization();
-    let plan = optimizer.optimize(hash_join, &config)?;
-
-    let ctx = SessionContext::new();
+    let plan = optimizer.optimize(hash_join, ctx.state().config_options())?;
     let codec = DefaultPhysicalExtensionCodec {};
     let converter = DeduplicatingProtoConverter {};
-    let deserialized = roundtrip_test_and_return(plan, &ctx, &codec, &converter)?;
+    let plan = roundtrip_test_and_return(plan, &ctx, &codec, &converter)?;
+    let rows =
+        datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
 
-    // Extract the deserialized HashJoinExec and its dynamic filter.
-    let deserialized_join = deserialized
-        .downcast_ref::<HashJoinExec>()
-        .expect("Should be HashJoinExec");
-    let deserialized_hash_join_df = deserialized_join
-        .dynamic_expressions_produced()
-        .into_iter()
-        .next()
-        .expect("HashJoinExec should have a dynamic filter after roundtrip");
+    let generation = plan.dynamic_expressions_produced()[0].snapshot_generation();
+    let bytes = physical_plan_to_bytes_with_proto_converter(plan, &codec, &converter)?;
+    let plan = physical_plan_from_bytes_with_proto_converter(
+        &bytes,
+        &ctx.task_ctx(),
+        &codec,
+        &converter,
+    )?;
+    let join = plan.downcast_ref::<HashJoinExec>().unwrap();
+    let projection = join.right().downcast_ref::<ProjectionExec>().unwrap();
+    let predicate = parquet_source_predicate(projection.input());
+    let producer = join.dynamic_expressions_produced().remove(0);
+    let producer = producer
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .unwrap();
+    let consumer = predicate
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .unwrap();
+    assert_eq!(producer.expression_id(), consumer.expression_id());
+    assert_eq!(consumer.snapshot_generation(), generation);
+    assert!(consumer.is_complete());
+    assert_eq!(
+        consumer.evaluate(&batch)?.into_array(4)?.as_boolean(),
+        &BooleanArray::from(vec![true, false, true, false])
+    );
 
-    // Extract the dynamic filter pushed down to the probe side's ParquetSource.
-    let deserialized_predicate = parquet_source_predicate(deserialized_join.right());
+    producer.reset();
+    assert!(!consumer.is_complete());
+    producer.update(Arc::new(InListExpr::try_new(
+        Arc::new(Column::new("col", 2)),
+        vec![lit(2_i64), lit(4_i64)],
+        false,
+        &projection.schema(),
+    )?))?;
+    producer.mark_complete();
+    assert!(consumer.is_complete());
 
-    // The HashJoinExec's dynamic filter and the probe side's predicate should
-    // refer to the same underlying expression.
-    let plan_df = deserialized_hash_join_df;
-    assert_dynamic_filters_equal(&plan_df, &deserialized_predicate);
-    assert_dynamic_filter_update_is_visible(&plan_df, &deserialized_predicate)?;
-
+    let copy = roundtrip_test_and_return(Arc::clone(&plan), &ctx, &codec, &converter)?;
+    let copy = copy.downcast_ref::<HashJoinExec>().unwrap();
+    let copy_projection = copy.right().downcast_ref::<ProjectionExec>().unwrap();
+    for scan in [projection.input(), copy_projection.input()] {
+        let rows =
+            datafusion::physical_plan::collect(Arc::clone(scan), ctx.task_ctx()).await?;
+        assert_eq!(rows, [record_batch!(("col", Int64, [2, 4]))?]);
+    }
     Ok(())
 }
 

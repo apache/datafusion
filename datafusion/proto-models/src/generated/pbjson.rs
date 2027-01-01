@@ -22227,6 +22227,9 @@ impl serde::Serialize for PhysicalDynamicFilterNode {
         if self.is_complete {
             len += 1;
         }
+        if self.producer_schema.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalDynamicFilterNode", len)?;
         if !self.children.is_empty() {
             struct_ser.serialize_field("children", &self.children)?;
@@ -22244,6 +22247,9 @@ impl serde::Serialize for PhysicalDynamicFilterNode {
         }
         if self.is_complete {
             struct_ser.serialize_field("isComplete", &self.is_complete)?;
+        }
+        if let Some(v) = self.producer_schema.as_ref() {
+            struct_ser.serialize_field("producerSchema", v)?;
         }
         struct_ser.end()
     }
@@ -22263,6 +22269,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
             "innerExpr",
             "is_complete",
             "isComplete",
+            "producer_schema",
+            "producerSchema",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -22272,6 +22280,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
             Generation,
             InnerExpr,
             IsComplete,
+            ProducerSchema,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -22298,6 +22307,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                             "generation" => Ok(GeneratedField::Generation),
                             "innerExpr" | "inner_expr" => Ok(GeneratedField::InnerExpr),
                             "isComplete" | "is_complete" => Ok(GeneratedField::IsComplete),
+                            "producerSchema" | "producer_schema" => Ok(GeneratedField::ProducerSchema),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -22322,6 +22332,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                 let mut generation__ = None;
                 let mut inner_expr__ = None;
                 let mut is_complete__ = None;
+                let mut producer_schema__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Children => {
@@ -22356,6 +22367,12 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                             }
                             is_complete__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ProducerSchema => {
+                            if producer_schema__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("producerSchema"));
+                            }
+                            producer_schema__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(PhysicalDynamicFilterNode {
@@ -22364,6 +22381,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                     generation: generation__.unwrap_or_default(),
                     inner_expr: inner_expr__,
                     is_complete: is_complete__.unwrap_or_default(),
+                    producer_schema: producer_schema__,
                 })
             }
         }
