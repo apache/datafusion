@@ -897,6 +897,57 @@ statement ok
 DROP TABLE nam_ctx_t2;
 
 ##########################################################
+## An IN value that cannot be a hash join key
+## https://github.com/apache/datafusion/issues/28872
+##########################################################
+
+# A null-aware mark join reads its first key as the IN value. A ListView value
+# cannot be a hash key, so the correlation key would take that position.
+#
+# k = 1 holds [1] and NULL, k = 2 holds [4], k = 3 and a NULL k are empty:
+#   id 1: [1] matches                         IN TRUE     NOT IN FALSE
+#   id 2: no match, NULL in scope             IN UNKNOWN  NOT IN UNKNOWN
+#   id 3: no match, no NULL in scope          IN FALSE    NOT IN TRUE
+#   id 4: empty scope                         IN FALSE    NOT IN TRUE
+#   id 5: NULL value, non-empty scope         IN UNKNOWN  NOT IN UNKNOWN
+#   id 6: NULL correlation key, empty scope   IN FALSE    NOT IN TRUE
+
+statement ok
+CREATE TABLE nam_lv_outer AS
+SELECT id, k, arrow_cast(a, 'ListView(Int32)') AS a FROM (VALUES
+  (1, 1, [1]), (2, 1, [2]), (3, 2, [3]), (4, 3, [4]), (5, 2, NULL), (6, NULL, [1])
+) AS v(id, k, a);
+
+statement ok
+CREATE TABLE nam_lv_inner AS
+SELECT k, arrow_cast(a, 'ListView(Int32)') AS a FROM (VALUES
+  (1, [1]), (1, NULL), (2, [4])
+) AS v(k, a);
+
+query I
+SELECT id FROM nam_lv_outer o
+WHERE a NOT IN (SELECT a FROM nam_lv_inner i WHERE i.k = o.k) OR id = 99
+ORDER BY id;
+----
+3
+4
+6
+
+query I
+SELECT id FROM nam_lv_outer o
+WHERE (a IN (SELECT a FROM nam_lv_inner i WHERE i.k = o.k)) IS NULL
+ORDER BY id;
+----
+2
+5
+
+statement ok
+DROP TABLE nam_lv_outer;
+
+statement ok
+DROP TABLE nam_lv_inner;
+
+##########################################################
 ## Plan guards: null-aware is taken only where it is needed
 ##########################################################
 
