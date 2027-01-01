@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    none_if_alias_renames_column,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -326,6 +327,19 @@ impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
 /// expression, which the caller must substitute into any expression that
 /// references those columns.
 fn build_join(
+    subquery: &Subquery,
+    outer_input: &LogicalPlan,
+    subquery_alias: &str,
+) -> Result<Option<(LogicalPlan, HashMap<Column, Expr>)>> {
+    none_if_alias_renames_column(build_join_inner(subquery, outer_input, subquery_alias))
+        .map(Option::flatten)
+}
+
+/// [`build_join`], except that it returns the error of
+/// [`check_alias_keeps_column_name`] instead of `Ok(None)`.
+///
+/// [`check_alias_keeps_column_name`]: crate::decorrelate::check_alias_keeps_column_name
+fn build_join_inner(
     subquery: &Subquery,
     outer_input: &LogicalPlan,
     subquery_alias: &str,

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    none_if_alias_renames_column,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -867,7 +868,32 @@ struct BuiltJoin {
     mark_is_three_valued_exact: bool,
 }
 
+/// Joins `subquery` into `left`, or returns `Ok(None)` if it cannot be
+/// decorrelated.
 fn build_join(
+    left: &LogicalPlan,
+    subquery: &LogicalPlan,
+    in_predicate_opt: Option<&Expr>,
+    join_type: JoinType,
+    alias: &str,
+    needs_null_aware_mark: bool,
+) -> Result<Option<BuiltJoin>> {
+    none_if_alias_renames_column(build_join_inner(
+        left,
+        subquery,
+        in_predicate_opt,
+        join_type,
+        alias,
+        needs_null_aware_mark,
+    ))
+    .map(Option::flatten)
+}
+
+/// [`build_join`], except that it returns the error of
+/// [`check_alias_keeps_column_name`] instead of `Ok(None)`.
+///
+/// [`check_alias_keeps_column_name`]: crate::decorrelate::check_alias_keeps_column_name
+fn build_join_inner(
     left: &LogicalPlan,
     subquery: &LogicalPlan,
     in_predicate_opt: Option<&Expr>,
