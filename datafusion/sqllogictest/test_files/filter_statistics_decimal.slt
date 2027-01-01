@@ -82,6 +82,19 @@ WHERE l_quantity >= 25 AND l_quantity <= 99999999999999;
 ----
 572
 
+# Contradicting bounds, one of them compared through a cast, give 0 rows.
+query TT
+EXPLAIN SELECT l_discount FROM lineitem WHERE l_discount <= 0.03 AND l_discount >= 0.055;
+----
+physical_plan
+01)FilterExec: l_discount@0 <= 0.03 AND CAST(l_discount@0 AS Decimal128(30, 15)) >= 0.055000000000000, statistics=[Rows=Inexact(0), Bytes=Inexact(0), [(Col[0]: Min=Exact(Decimal128(NULL,15,2)) Max=Exact(Decimal128(NULL,15,2)) Sum=Exact(Decimal128(NULL,15,2)) Null=Exact(0) Distinct=Exact(0) ScanBytes=Exact(0))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/filter_statistics_decimal/lineitem.parquet]]}, projection=[l_discount], file_type=parquet, predicate=l_discount@0 <= 0.03 AND CAST(l_discount@0 AS Decimal128(30, 15)) >= 0.055000000000000, pruning_predicate=l_discount_null_count@1 != row_count@2 AND l_discount_min@0 <= 0.03 AND l_discount_null_count@1 != row_count@2 AND CAST(l_discount_max@3 AS Decimal128(30, 15);N) >= 0.055000000000000, required_guarantees=[], statistics=[Rows=Inexact(1100), Bytes=Inexact(17600), [(Col[0]: Min=Inexact(Decimal128(0.00,15,2)) Max=Inexact(Decimal128(0.10,15,2)) Null=Inexact(0) ScanBytes=Inexact(17600))]]
+
+query I
+SELECT count(*) FROM lineitem WHERE l_discount <= 0.03 AND l_discount >= 0.055;
+----
+0
+
 # Decimal arithmetic is not analyzed and uses the default selectivity.
 query TT
 EXPLAIN SELECT l_discount FROM lineitem WHERE l_discount * 2 > 0.1;

@@ -20,7 +20,7 @@ use datafusion_common::metadata::has_extension_type_metadata;
 use datafusion_common::nested_struct::{
     requires_nested_struct_cast, validate_data_type_compatibility,
 };
-use datafusion_common::{Result, not_impl_err};
+use datafusion_common::{Result, ScalarValue, not_impl_err};
 use datafusion_expr_common::casts::is_lossless_decimal_cast;
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::interval_arithmetic::Interval;
@@ -698,8 +698,11 @@ impl PhysicalExpr for CastExpr {
         if !can_propagate_cast_constraints(&source_type, target_type) {
             return Ok(Some(vec![]));
         }
+        let source_interval = include_both_zeros(
+            &interval.cast_to(&source_type, &DEFAULT_SAFE_CAST_OPTIONS)?,
+        )?;
         Ok(children[0]
-            .intersect(interval.cast_to(&source_type, &DEFAULT_SAFE_CAST_OPTIONS)?)?
+            .intersect(source_interval)?
             .map(|interval| vec![interval]))
     }
 
@@ -749,6 +752,22 @@ impl PhysicalExpr for CastExpr {
             ))),
         }))
     }
+}
+
+/// Widens a zero bound to cover `[-0.0, 0.0]`: the two zeros are equal at run
+/// time, but interval bounds order `-0.0 < 0.0`.
+fn include_both_zeros(interval: &Interval) -> Result<Interval> {
+    let lower = match interval.lower() {
+        ScalarValue::Float32(Some(v)) if *v == 0.0 => ScalarValue::Float32(Some(-0.0)),
+        ScalarValue::Float64(Some(v)) if *v == 0.0 => ScalarValue::Float64(Some(-0.0)),
+        lower => lower.clone(),
+    };
+    let upper = match interval.upper() {
+        ScalarValue::Float32(Some(v)) if *v == 0.0 => ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float64(Some(v)) if *v == 0.0 => ScalarValue::Float64(Some(0.0)),
+        upper => upper.clone(),
+    };
+    Interval::try_new(lower, upper)
 }
 
 /// Whether output bounds can be cast back to `source` without excluding valid inputs.
@@ -1061,7 +1080,7 @@ mod tests {
             let schema = Schema::new(vec![Field::new("x", source.clone(), true)]);
             let expr = CastExpr::new(col("x", &schema)?, target.clone(), None);
             let input = Interval::make_unbounded(&source)?;
-            let value = ScalarValue::Int32(Some(0)).cast_to(&target)?;
+            let value = ScalarValue::Int32(Some(1)).cast_to(&target)?;
             let output = Interval::from(&value);
             let expected = if propagates {
                 vec![Interval::from(&value.cast_to(&source)?)]
@@ -1074,6 +1093,20 @@ mod tests {
                 "{source} -> {target}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_constraint_propagation_signed_zero() -> Result<()> {
+        // `x >= 0.0 AND CAST(x AS DOUBLE) <= -0.0` matches every row with x = 0.0.
+        let schema = Schema::new(vec![Field::new("x", Float32, true)]);
+        let expr = CastExpr::new(col("x", &schema)?, Float64, None);
+        let input = Interval::make(Some(0.0_f32), Some(0.0_f32))?;
+        let output = Interval::make(None, Some(-0.0_f64))?;
+        assert_eq!(
+            expr.propagate_constraints(&output, &[&input])?,
+            Some(vec![input])
+        );
         Ok(())
     }
 
