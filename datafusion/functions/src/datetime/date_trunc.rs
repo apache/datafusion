@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroI64;
-use std::ops::{Add, Sub};
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -44,7 +43,7 @@ use datafusion_macros::user_doc;
 
 use chrono::{
     DateTime, Datelike, Duration, LocalResult, Months, NaiveDate, NaiveDateTime, Offset,
-    TimeDelta, Timelike, Weekday,
+    TimeDelta, Timelike, Utc, Weekday,
 };
 
 fn parse_granularity(value: &str) -> Result<DatePart> {
@@ -302,7 +301,7 @@ impl ScalarUDFImpl for DateTruncFunc {
             }
 
             let array: PrimitiveArray<T> = array
-                .try_unary(|x| general_date_trunc(T::UNIT, x, parsed_tz, granularity))?
+                .try_unary(|x| date_trunc_timestamp::<T>(x, parsed_tz, granularity))?
                 .with_timezone_opt(tz_opt.cloned());
             Ok(ColumnarValue::Array(Arc::new(array)))
         }
@@ -316,8 +315,7 @@ impl ScalarUDFImpl for DateTruncFunc {
             let value = match v {
                 // Truncate in the input's own unit, as `process_array` does, so a
                 // scalar accepts every timestamp a column accepts.
-                // `general_date_trunc` converts to nanoseconds first and so rejects
-                // values outside the nanosecond range.
+                // `date_trunc_timestamp` rejects those chrono cannot represent.
                 Some(v) if truncates_in_input_unit(granularity, parsed_tz.as_ref()) => {
                     match fine_granularity_unit(T::UNIT, granularity) {
                         Some(unit) => {
@@ -327,7 +325,7 @@ impl ScalarUDFImpl for DateTruncFunc {
                         None => Some(*v),
                     }
                 }
-                Some(v) => Some(general_date_trunc(T::UNIT, *v, parsed_tz, granularity)?),
+                Some(v) => Some(date_trunc_timestamp::<T>(*v, parsed_tz, granularity)?),
                 None => None,
             };
             let value = ScalarValue::new_timestamp::<T>(value, tz_opt.cloned());
@@ -613,7 +611,6 @@ const NANOS_PER_MILLISECOND: i64 = NANOSECONDS / MILLISECONDS;
 const NANOS_PER_SECOND: i64 = NANOSECONDS;
 const NANOS_PER_MINUTE: i64 = 60 * NANOS_PER_SECOND;
 const NANOS_PER_HOUR: i64 = 60 * NANOS_PER_MINUTE;
-const NANOS_PER_DAY: i64 = 24 * NANOS_PER_HOUR;
 
 const MICROS_PER_MILLISECOND: i64 = MICROSECONDS / MILLISECONDS;
 const MICROS_PER_SECOND: i64 = MICROSECONDS;
@@ -679,10 +676,10 @@ fn truncate_time_secs(value: i32, granularity: DatePart) -> i32 {
     }
 }
 
-fn _date_trunc_coarse<T>(granularity: DatePart, value: Option<T>) -> Result<Option<T>>
-where
-    T: Datelike + Timelike + Sub<Duration, Output = T> + Copy,
-{
+fn _date_trunc_coarse(
+    granularity: DatePart,
+    value: Option<NaiveDateTime>,
+) -> Result<Option<NaiveDateTime>> {
     let value = match granularity {
         DatePart::Millisecond => value,
         DatePart::Microsecond => value,
@@ -704,8 +701,11 @@ where
             .and_then(|d| d.with_second(0))
             .and_then(|d| d.with_minute(0))
             .and_then(|d| d.with_hour(0))
-            .map(|d| {
-                d - TimeDelta::try_seconds(60 * 60 * 24 * d.weekday() as i64).unwrap()
+            .and_then(|d| {
+                // The Monday before chrono's first day is out of its range
+                d.checked_sub_signed(
+                    TimeDelta::try_seconds(60 * 60 * 24 * d.weekday() as i64).unwrap(),
+                )
             }),
         DatePart::Month => value
             .and_then(|d| d.with_nanosecond(0))
@@ -1063,10 +1063,10 @@ fn timestamp_unit_scale(unit: TimeUnit) -> i64 {
 
 fn _date_trunc_coarse_with_tz(
     granularity: DatePart,
+    local: NaiveDateTime,
     value: DateTime<Tz>,
-) -> Result<Option<i64>> {
-    let local = value.naive_local();
-    let truncated = _date_trunc_coarse::<NaiveDateTime>(granularity, Some(local))?;
+) -> Result<Option<DateTime<Tz>>> {
+    let truncated = _date_trunc_coarse(granularity, Some(local))?;
     let truncated = truncated.and_then(|truncated| {
         match truncated.and_local_timezone(value.timezone()) {
             LocalResult::None => {
@@ -1075,11 +1075,12 @@ fn _date_trunc_coarse_with_tz(
                 // this can happen is with historic dates in the America/Sao_Paulo time zone.
                 // To account for this adjust the time by a few hours, convert to local time,
                 // and then adjust the time back.
+                let three_hours = TimeDelta::try_hours(3).unwrap();
                 truncated
-                    .sub(TimeDelta::try_hours(3).unwrap())
+                    .checked_sub_signed(three_hours)?
                     .and_local_timezone(value.timezone())
-                    .single()
-                    .map(|v| v.add(TimeDelta::try_hours(3).unwrap()))
+                    .single()?
+                    .checked_add_signed(three_hours)
             }
             LocalResult::Single(datetime) => Some(datetime),
             LocalResult::Ambiguous(datetime1, datetime2) => {
@@ -1095,7 +1096,7 @@ fn _date_trunc_coarse_with_tz(
             }
         }
     });
-    Ok(truncated.and_then(|value| value.timestamp_nanos_opt()))
+    Ok(truncated)
 }
 
 // The two helpers below duplicate `chrono::NaiveDate::{from_epoch_days,
@@ -1112,6 +1113,13 @@ const DAYS_EPOCH_SHIFT: i64 = 719_468;
 /// Days in a 400 year era of the proleptic Gregorian calendar.
 const DAYS_PER_ERA: i64 = 146_097;
 
+/// Eras (400,000 years) added to the day and year counts divided below, and
+/// taken off the quotients, so that the counts are positive for every date
+/// chrono can represent (years -262,143 to 262,142). Euclidean division gives
+/// the same result either way, but a count the compiler knows is positive
+/// divides without a sign correction.
+const ERA_OFFSET: i64 = 1_000;
+
 /// Splits a day count relative to the Unix epoch into a proleptic Gregorian
 /// year, month (1-12) and day of month (1-31).
 ///
@@ -1119,8 +1127,8 @@ const DAYS_PER_ERA: i64 = 146_097;
 /// derivation of the constants and the March-based year used below:
 /// <https://howardhinnant.github.io/date_algorithms.html#civil_from_days>
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + DAYS_EPOCH_SHIFT;
-    let era = z.div_euclid(DAYS_PER_ERA);
+    let z = days + DAYS_EPOCH_SHIFT + ERA_OFFSET * DAYS_PER_ERA;
+    let era = z.div_euclid(DAYS_PER_ERA) - ERA_OFFSET;
     let day_of_era = z.rem_euclid(DAYS_PER_ERA);
     let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524
         - day_of_era / 146_096)
@@ -1146,8 +1154,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// derivation of the constants and the March-based year used below:
 /// <https://howardhinnant.github.io/date_algorithms.html#days_from_civil>
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
+    let year = year - i64::from(month <= 2) + ERA_OFFSET * 400;
+    let era = year.div_euclid(400) - ERA_OFFSET;
     let year_of_era = year.rem_euclid(400);
     let month_index = if month > 2 { month - 3 } else { month + 9 };
     let day_of_year = (153 * month_index + 2) / 5 + day - 1;
@@ -1156,64 +1164,132 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * DAYS_PER_ERA + day_of_era - DAYS_EPOCH_SHIFT
 }
 
-/// Truncates a UTC nanosecond timestamp with integer arithmetic. Truncating on
-/// the calendar directly avoids converting every value to a `NaiveDateTime` and
-/// rebuilding it field by field.
+/// The number of `unit`s in one second.
+const fn units_per_second(unit: TimeUnit) -> i64 {
+    match unit {
+        Second => 1,
+        Millisecond => MILLISECONDS,
+        Microsecond => MICROSECONDS,
+        Nanosecond => NANOSECONDS,
+    }
+}
+
+/// The first and last timestamps in `unit` that chrono can represent: every
+/// `i64` for nanoseconds, a narrower range than any of the other units.
+const fn chrono_range(unit: TimeUnit) -> (i64, i64) {
+    let (min, max) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+    match unit {
+        Second => (min.timestamp(), max.timestamp()),
+        Millisecond => (min.timestamp_millis(), max.timestamp_millis()),
+        Microsecond => (min.timestamp_micros(), max.timestamp_micros()),
+        Nanosecond => (i64::MIN, i64::MAX),
+    }
+}
+
+/// Whether chrono can represent `value`, a timestamp in `T::UNIT`. Always
+/// true for nanoseconds, where the check compiles away.
+fn chrono_can_represent<T: ArrowTimestampType>(value: i64) -> bool {
+    let (min, max) = const { chrono_range(T::UNIT) };
+    min <= value && value <= max
+}
+
+/// Truncates a UTC timestamp in `T::UNIT` with integer arithmetic. Truncating
+/// on the calendar directly avoids converting every value to a `NaiveDateTime`
+/// and rebuilding it field by field.
 ///
-/// Returns `None` when the truncated timestamp is no longer representable as
-/// nanoseconds since the epoch, which the caller reports as an out of range
-/// error.
+/// Returns `None` when the truncated timestamp is no longer representable,
+/// which the caller reports as an out of range error.
 #[inline]
-fn _date_trunc_coarse_without_tz(granularity: DatePart, value: i64) -> Option<i64> {
+fn _date_trunc_coarse_without_tz<T: ArrowTimestampType>(
+    granularity: DatePart,
+    value: i64,
+) -> Option<i64> {
+    // Constants for each unit, so that dividing by them stays cheap
+    let per_second = const { units_per_second(T::UNIT) };
+    let per_day = const { 24 * 60 * 60 * units_per_second(T::UNIT) };
     let truncate_to = |unit: i64| value.checked_sub(value.rem_euclid(unit));
-    let days = || value.div_euclid(NANOS_PER_DAY);
-    let nanos_from_days = |days: i64| days.checked_mul(NANOS_PER_DAY);
+    let days = || value.div_euclid(per_day);
+    let from_days = |days: i64| days.checked_mul(per_day);
+    // The callers pass only timestamps chrono can represent. Checking again
+    // here tells the compiler the range of the calendar arithmetic, which
+    // then divides without sign corrections (see `ERA_OFFSET`).
+    let calendar_days = || chrono_can_represent::<T>(value).then(days);
 
     match granularity {
-        // Sub-second granularities are applied by the caller, which rescales
-        // the nanoseconds to the time unit of the array.
+        // Sub-second granularities are applied by the caller.
         DatePart::Millisecond | DatePart::Microsecond => Some(value),
-        DatePart::Second => truncate_to(NANOS_PER_SECOND),
-        DatePart::Minute => truncate_to(NANOS_PER_MINUTE),
-        DatePart::Hour => truncate_to(NANOS_PER_HOUR),
-        DatePart::Day => nanos_from_days(days()),
+        DatePart::Second => truncate_to(per_second),
+        DatePart::Minute => truncate_to(60 * per_second),
+        DatePart::Hour => truncate_to(60 * 60 * per_second),
+        DatePart::Day => from_days(days()),
         DatePart::Week => {
             let days = days();
             // `Weekday::num_days_from_monday` for the epoch (a Thursday) is 3.
-            nanos_from_days(days - (days + 3).rem_euclid(7))
+            from_days(days - (days + 3).rem_euclid(7))
+                // The Monday before chrono's first day is out of its range
+                .filter(|&value| chrono_can_represent::<T>(value))
         }
         DatePart::Month => {
-            let days = days();
+            let days = calendar_days()?;
             let (_, _, day_of_month) = civil_from_days(days);
-            nanos_from_days(days - (day_of_month - 1))
+            from_days(days - (day_of_month - 1))
         }
         DatePart::Quarter => {
-            let (year, month, _) = civil_from_days(days());
-            nanos_from_days(days_from_civil(year, 1 + 3 * ((month - 1) / 3), 1))
+            let (year, month, _) = civil_from_days(calendar_days()?);
+            from_days(days_from_civil(year, 1 + 3 * ((month - 1) / 3), 1))
         }
         DatePart::Year => {
-            let (year, _, _) = civil_from_days(days());
-            nanos_from_days(days_from_civil(year, 1, 1))
+            let (year, _, _) = civil_from_days(calendar_days()?);
+            from_days(days_from_civil(year, 1, 1))
         }
         _ => unreachable!("unsupported date_trunc granularity"),
     }
 }
 
-/// Truncates the single `value`, expressed in nanoseconds since the
-/// epoch, for granularities greater than 1 second, in taking into
-/// account that some granularities are not uniform durations of time
-/// (e.g. months are not always the same lengths, leap seconds, etc)
-fn date_trunc_coarse(granularity: DatePart, value: i64, tz: Option<Tz>) -> Result<i64> {
+/// `value` as a timestamp in `T::UNIT`, or `None` when it does not fit in an
+/// `i64`.
+fn datetime_to_timestamp<T: ArrowTimestampType>(value: DateTime<Tz>) -> Option<i64> {
+    match T::UNIT {
+        Second => Some(value.timestamp()),
+        Millisecond => Some(value.timestamp_millis()),
+        Microsecond => Some(value.timestamp_micros()),
+        Nanosecond => value.timestamp_nanos_opt(),
+    }
+}
+
+/// Truncates the single `value`, a timestamp in `T::UNIT`, in that unit, for
+/// granularities greater than 1 second, in taking into account that some
+/// granularities are not uniform durations of time (e.g. months are not
+/// always the same lengths, leap seconds, etc)
+///
+/// Every timestamp chrono can represent is accepted, where converting to
+/// nanoseconds first would reject those before 1677-09-21 and after
+/// 2262-04-11.
+fn date_trunc_coarse<T: ArrowTimestampType>(
+    granularity: DatePart,
+    value: i64,
+    tz: Option<Tz>,
+) -> Result<i64> {
     let input = value;
+    let out_of_range = || exec_datafusion_err!("Timestamp {input} out of range");
     let value = match tz {
         Some(tz) => {
             // Use chrono DateTime<Tz> to clear the various fields because need to clear per timezone,
             // and NaiveDateTime (ISO 8601) has no concept of timezones
-            let value = as_datetime_with_timezone::<TimestampNanosecondType>(value, tz)
-                .ok_or(exec_datafusion_err!("Timestamp {value} out of range"))?;
-            _date_trunc_coarse_with_tz(granularity, value)?
+            let value =
+                as_datetime_with_timezone::<T>(value, tz).ok_or_else(out_of_range)?;
+            // Not `naive_local`, which panics where the local time is out of
+            // chrono's range, at its limits
+            let local = value
+                .naive_utc()
+                .checked_add_offset(value.offset().fix())
+                .ok_or_else(out_of_range)?;
+            _date_trunc_coarse_with_tz(granularity, local, value)?
+                .and_then(datetime_to_timestamp::<T>)
         }
-        None => _date_trunc_coarse_without_tz(granularity, value),
+        // Accept the same timestamps as with a timezone
+        None if !chrono_can_represent::<T>(value) => return Err(out_of_range()),
+        None => _date_trunc_coarse_without_tz::<T>(granularity, value),
     };
 
     value.ok_or_else(|| {
@@ -1297,12 +1373,6 @@ fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
     tz: Tz,
     spans: &UtcOffsetSpans,
 ) -> Result<PrimitiveArray<T>> {
-    let scale = match T::UNIT {
-        Second => NANOS_PER_SECOND,
-        Millisecond => NANOS_PER_MILLISECOND,
-        Microsecond => NANOS_PER_MICROSECOND,
-        Nanosecond => 1,
-    };
     // Sorted input stays in one span for long runs, so look it up only on a
     // change. The initial span contains no instant.
     let span = Cell::new(UtcOffsetSpan {
@@ -1312,27 +1382,35 @@ fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
     });
     let last_chrono_result = Cell::new(None::<(i32, i64, i64)>);
     array.try_unary(|value| {
-        let Some(nanos) = value.checked_mul(scale) else {
+        // Bound here rather than outside: the closure is not inlined into the
+        // loop, so a captured `per_second` is read from memory, and dividing
+        // by it takes a hardware division and a branch on the remainder's
+        // sign.
+        let per_second = const { units_per_second(T::UNIT) };
+        // Where chrono cannot represent the input, its local time or the
+        // result, the chrono path reports the error.
+        if !chrono_can_represent::<T>(value) {
             return general_date_trunc(T::UNIT, value, Some(tz), granularity);
-        };
-        let seconds = nanos.div_euclid(NANOS_PER_SECOND);
+        }
+        let seconds = value.div_euclid(per_second);
         let mut current = span.get();
         if !current.contains(seconds) {
             current = spans.span(seconds);
             span.set(current);
         }
-        let offset = i64::from(current.offset) * NANOS_PER_SECOND;
-        let Some(local) = nanos
+        let offset = i64::from(current.offset) * per_second;
+        let Some(local) = value
             .checked_add(offset)
-            .and_then(|local| _date_trunc_coarse_without_tz(granularity, local))
+            .filter(|&local| chrono_can_represent::<T>(local))
+            .and_then(|local| _date_trunc_coarse_without_tz::<T>(granularity, local))
         else {
             return general_date_trunc(T::UNIT, value, Some(tz), granularity);
         };
         if let Some(truncated) = local.checked_sub(offset)
-            && current.start <= truncated.div_euclid(NANOS_PER_SECOND)
+            && chrono_can_represent::<T>(truncated)
+            && current.start <= truncated.div_euclid(per_second)
         {
-            // `truncated` is a whole number of seconds, so dividing is exact.
-            return Ok(truncated / scale);
+            return Ok(truncated);
         }
         match last_chrono_result.get() {
             Some((offset, truncated_local, result))
@@ -1396,8 +1474,8 @@ impl LocalTruncationOrder {
                 let at = transition * NANOS_PER_SECOND;
                 matches!(
                     (
-                        date_trunc_coarse(granularity, at - 1, Some(tz)),
-                        date_trunc_coarse(granularity, at, Some(tz)),
+                        general_date_trunc(Nanosecond, at - 1, Some(tz), granularity),
+                        general_date_trunc(Nanosecond, at, Some(tz), granularity),
                     ),
                     (Ok(before), Ok(after)) if before <= after
                 )
@@ -1473,52 +1551,43 @@ fn general_date_trunc(
     tz: Option<Tz>,
     granularity: DatePart,
 ) -> Result<i64, DataFusionError> {
-    let scale = match tu {
-        Second => 1_000_000_000,
-        Millisecond => 1_000_000,
-        Microsecond => 1_000,
-        Nanosecond => 1,
-    };
+    match tu {
+        Second => date_trunc_timestamp::<TimestampSecondType>(value, tz, granularity),
+        Millisecond => {
+            date_trunc_timestamp::<TimestampMillisecondType>(value, tz, granularity)
+        }
+        Microsecond => {
+            date_trunc_timestamp::<TimestampMicrosecondType>(value, tz, granularity)
+        }
+        Nanosecond => {
+            date_trunc_timestamp::<TimestampNanosecondType>(value, tz, granularity)
+        }
+    }
+}
 
-    // convert to nanoseconds
-    let nano = date_trunc_coarse(
-        granularity,
-        value
-            .checked_mul(scale)
-            .ok_or_else(|| exec_datafusion_err!("Timestamp {value} out of range"))?,
-        tz,
-    )?;
-
-    let truncate_to = |value: i64, unit: i64| {
-        value
-            .checked_sub(value.rem_euclid(unit))
-            .ok_or_else(|| exec_datafusion_err!("Timestamp {value} out of range"))
+/// [`general_date_trunc`] for a timestamp in `T::UNIT`, truncated in that unit.
+fn date_trunc_timestamp<T: ArrowTimestampType>(
+    value: i64,
+    tz: Option<Tz>,
+    granularity: DatePart,
+) -> Result<i64> {
+    let truncated = date_trunc_coarse::<T>(granularity, value, tz)?;
+    if !granularity.is_fine_granularity() {
+        return Ok(truncated);
+    }
+    let Some(unit) = fine_granularity_unit(T::UNIT, granularity) else {
+        return Ok(truncated);
     };
-    let result = match tu {
-        Second => match granularity {
-            DatePart::Minute => nano / 1_000_000_000 / 60 * 60,
-            _ => nano / 1_000_000_000,
-        },
-        Millisecond => match granularity {
-            DatePart::Minute => nano / 1_000_000 / 1_000 / 60 * 1_000 * 60,
-            DatePart::Second => nano / 1_000_000 / 1_000 * 1_000,
-            _ => nano / 1_000_000,
-        },
-        Microsecond => match granularity {
-            DatePart::Minute => nano / 1_000 / 1_000_000 / 60 * 60 * 1_000_000,
-            DatePart::Second => nano / 1_000 / 1_000_000 * 1_000_000,
-            DatePart::Millisecond => truncate_to(nano / 1_000, 1_000)?,
-            _ => nano / 1_000,
-        },
-        _ => match granularity {
-            DatePart::Minute => nano / 1_000_000_000 / 60 * 1_000_000_000 * 60,
-            DatePart::Second => nano / 1_000_000_000 * 1_000_000_000,
-            DatePart::Millisecond => truncate_to(nano, 1_000_000)?,
-            DatePart::Microsecond => truncate_to(nano, 1_000)?,
-            _ => nano,
-        },
-    };
-    Ok(result)
+    let unit = unit.get();
+    match granularity {
+        // With a timezone, `date_trunc_coarse` truncates to the second or
+        // minute in local time. Truncating toward zero in UTC as well, as
+        // before, only matters where the offset is not a whole number of
+        // minutes.
+        DatePart::Second | DatePart::Minute => Ok(truncated / unit * unit),
+        // `date_trunc_coarse` leaves sub-second granularities to us
+        _ => truncate_to_unit(truncated, unit, granularity),
+    }
 }
 
 #[cfg(test)]
@@ -1526,9 +1595,9 @@ mod tests {
     use std::sync::Arc;
 
     use crate::datetime::date_trunc::{
-        DateTruncFunc, NANOS_PER_MICROSECOND, NANOS_PER_SECOND, date_trunc_coarse,
-        date_trunc_coarse_with_spans, general_date_trunc,
-        general_date_trunc_array_fine_granularity, parse_granularity,
+        DateTruncFunc, NANOS_PER_MICROSECOND, NANOS_PER_SECOND, chrono_range,
+        date_trunc_coarse, date_trunc_coarse_with_spans, general_date_trunc,
+        general_date_trunc_array_fine_granularity, parse_granularity, units_per_second,
     };
     use crate::datetime::utc_offsets::UtcOffsetSpans;
 
@@ -1641,59 +1710,70 @@ mod tests {
                     [-86_400, -3600, -1, 0, 1, 3600, 86_400]
                         .map(|delta| transition + delta)
                 })
-                .chain([-1, 0, 1_700_000_000])
+                // 1601-03-15T13:42:29Z and 9999-12-31T23:59:59Z, outside the
+                // nanosecond range
+                .chain([-11_638_117_051, -1, 0, 1_700_000_000, 253_402_300_799])
                 .collect::<Vec<_>>();
             seconds.sort_unstable();
             seconds.dedup();
             check::<TimestampSecondType>(zone, tz, &spans, &seconds);
             let nanos = seconds
                 .iter()
-                .map(|&seconds| seconds * NANOS_PER_SECOND + 123_456_789)
+                .filter_map(|&seconds| seconds.checked_mul(NANOS_PER_SECOND))
+                .map(|nanos| nanos + 123_456_789)
                 .collect::<Vec<_>>();
             check::<TimestampNanosecondType>(zone, tz, &spans, &nanos);
         }
     }
 
+    /// Where the chrono path fails, the kernel fails with the same error, and
+    /// elsewhere it gives the same result, at the limits of chrono and of
+    /// nanoseconds in every unit.
     #[test]
-    fn date_trunc_with_spans_reports_out_of_range_like_chrono_path() {
+    fn date_trunc_with_spans_matches_chrono_path_at_the_limits() {
+        fn check<T: ArrowTimestampType>(zone: &str, tz: Tz, spans: &UtcOffsetSpans) {
+            let (min, max) = chrono_range(T::UNIT);
+            let scale = NANOS_PER_SECOND / units_per_second(T::UNIT);
+            for value in [
+                i64::MIN,
+                i64::MIN + 1,
+                min.saturating_sub(1),
+                min,
+                i64::MIN / scale,
+                i64::MAX / scale,
+                max,
+                max.saturating_add(1),
+                i64::MAX,
+            ] {
+                for granularity in [
+                    DatePart::Hour,
+                    DatePart::Day,
+                    DatePart::Week,
+                    DatePart::Year,
+                ] {
+                    let array = PrimitiveArray::<T>::from_iter_values([value]);
+                    assert_eq!(
+                        date_trunc_coarse_with_spans(&array, granularity, tz, spans)
+                            .map(|array| array.value(0))
+                            .map_err(|e| e.strip_backtrace()),
+                        general_date_trunc(T::UNIT, value, Some(tz), granularity)
+                            .map_err(|e| e.strip_backtrace()),
+                        "{zone} {granularity} {:?} {value}",
+                        T::UNIT
+                    );
+                }
+            }
+        }
+
         // Near `i64::MIN`, adding New York's offset overflows, while Tokyo's
         // offset is added and the truncation overflows.
-        for (zone, granularity) in ["America/New_York", "Asia/Tokyo"]
-            .into_iter()
-            .flat_map(|zone| {
-                [DatePart::Hour, DatePart::Day, DatePart::Year].map(|g| (zone, g))
-            })
-        {
+        for zone in ["America/New_York", "Asia/Tokyo"] {
             let tz: Tz = zone.parse().unwrap();
             let spans = UtcOffsetSpans::for_timezone(zone).unwrap();
-            // Beyond the nanosecond range, and truncated below it.
-            for value in [i64::MAX / 2, i64::MIN / 1_000_000_000] {
-                let array = PrimitiveArray::<TimestampSecondType>::from(vec![value]);
-                assert_eq!(
-                    date_trunc_coarse_with_spans(&array, granularity, tz, &spans)
-                        .unwrap_err()
-                        .strip_backtrace(),
-                    general_date_trunc(TimeUnit::Second, value, Some(tz), granularity)
-                        .unwrap_err()
-                        .strip_backtrace(),
-                );
-            }
-            let array = PrimitiveArray::<TimestampNanosecondType>::from(vec![
-                Some(i64::MIN + 1),
-                None,
-            ]);
-            assert_eq!(
-                date_trunc_coarse_with_spans(&array, granularity, tz, &spans)
-                    .map_err(|e| e.strip_backtrace()),
-                general_date_trunc(
-                    TimeUnit::Nanosecond,
-                    i64::MIN + 1,
-                    Some(tz),
-                    granularity
-                )
-                .map(|_| array.clone())
-                .map_err(|e| e.strip_backtrace()),
-            );
+            check::<TimestampSecondType>(zone, tz, &spans);
+            check::<TimestampMillisecondType>(zone, tz, &spans);
+            check::<TimestampMicrosecondType>(zone, tz, &spans);
+            check::<TimestampNanosecondType>(zone, tz, &spans);
         }
     }
 
@@ -2046,7 +2126,12 @@ mod tests {
             let left = string_to_timestamp_nanos(original).unwrap();
             let right = string_to_timestamp_nanos(expected).unwrap();
             let granularity_enum = parse_granularity(granularity).unwrap();
-            let result = date_trunc_coarse(granularity_enum, left, None).unwrap();
+            let result = date_trunc_coarse::<TimestampNanosecondType>(
+                granularity_enum,
+                left,
+                None,
+            )
+            .unwrap();
             assert_eq!(result, right, "{original} = {expected}");
         }
     }
@@ -2054,9 +2139,10 @@ mod tests {
     #[test]
     fn date_trunc_out_of_range_lower_bound_returns_error() {
         let timestamp = string_to_timestamp_nanos("1677-09-22T00:00:00Z").unwrap();
-        let err = date_trunc_coarse(DatePart::Year, timestamp, None)
-            .unwrap_err()
-            .to_string();
+        let err =
+            date_trunc_coarse::<TimestampNanosecondType>(DatePart::Year, timestamp, None)
+                .unwrap_err()
+                .to_string();
 
         assert!(
             err.contains("out of range after truncating to year"),
@@ -2827,5 +2913,236 @@ mod tests {
                 panic!("unexpected column type");
             }
         }
+    }
+
+    const GRANULARITIES: [DatePart; 10] = [
+        DatePart::Microsecond,
+        DatePart::Millisecond,
+        DatePart::Second,
+        DatePart::Minute,
+        DatePart::Hour,
+        DatePart::Day,
+        DatePart::Week,
+        DatePart::Month,
+        DatePart::Quarter,
+        DatePart::Year,
+    ];
+
+    const UNITS: [TimeUnit; 4] = [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ];
+
+    fn timezones(names: &[&str]) -> Vec<Option<Tz>> {
+        let timezones = names.iter().map(|name| Some(name.parse().unwrap()));
+        std::iter::once(None).chain(timezones).collect()
+    }
+
+    /// `count` values spread over `min..=max`, and the values at either end
+    fn values_between(min: i64, max: i64, count: usize) -> Vec<i64> {
+        let width = i128::from(max) - i128::from(min) + 1;
+        let mut state: u64 = 42;
+        let mut values = vec![min, min + 1, max - 1, max];
+        values.extend((0..count).map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (i128::from(min) + i128::from(state) % width) as i64
+        }));
+        values
+    }
+
+    #[test]
+    fn date_trunc_in_unit_matches_nanoseconds() {
+        // Within the range of a nanosecond timestamp, truncating a timestamp in
+        // its own unit gives what converting it to nanoseconds first did.
+        let max_seconds = i64::MAX / NANOS_PER_SECOND;
+        let mut seconds = values_between(-max_seconds, max_seconds, 300);
+        // Around DST transitions in New York, Sao Paulo, Lord Howe and Berlin
+        for transition in [
+            1_710_054_000,
+            1_730_613_600,
+            1_541_300_400,
+            1_728_142_200,
+            1_712_415_600,
+            1_711_846_800,
+            1_729_990_800,
+        ] {
+            for offset in [-3_601, -1_800, -1, 0, 1, 1_800, 3_599] {
+                seconds.push(transition + offset);
+            }
+        }
+        let timezones = timezones(&[
+            "UTC",
+            "+05:30",
+            "-03:00",
+            "America/New_York",
+            "America/Sao_Paulo",
+            "Australia/Lord_Howe",
+            "Asia/Kathmandu",
+            "Europe/Berlin",
+        ]);
+
+        for (unit, per_second) in [
+            (TimeUnit::Second, 1),
+            (TimeUnit::Millisecond, 1_000),
+            (TimeUnit::Microsecond, 1_000_000),
+        ] {
+            let scale = NANOS_PER_SECOND / per_second;
+            for &seconds in &seconds {
+                let value = seconds * per_second + seconds.rem_euclid(per_second);
+                let Some(nanos) = value.checked_mul(scale) else {
+                    continue;
+                };
+                for &tz in &timezones {
+                    for granularity in GRANULARITIES {
+                        let actual = general_date_trunc(unit, value, tz, granularity)
+                            .unwrap_or_else(|e| {
+                                panic!("{unit} {value} {tz:?} {granularity}: {e}")
+                            });
+                        // Truncating to nanoseconds fails where the result
+                        // falls before 1677-09-21
+                        let Ok(expected) = general_date_trunc(
+                            TimeUnit::Nanosecond,
+                            nanos,
+                            tz,
+                            granularity,
+                        ) else {
+                            continue;
+                        };
+                        assert_eq!(
+                            actual,
+                            expected / scale,
+                            "{unit} {value} {tz:?} {granularity}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_trunc_without_timezone_matches_utc() {
+        // Without a timezone, integer arithmetic truncates as chrono does in
+        // UTC, over the whole of chrono's range in every unit.
+        let utc = Some("UTC".parse().unwrap());
+        for unit in UNITS {
+            let (min, max) = chrono_range(unit);
+            for value in values_between(min, max, 2_000) {
+                for granularity in GRANULARITIES {
+                    let without_tz = general_date_trunc(unit, value, None, granularity);
+                    let in_utc = general_date_trunc(unit, value, utc, granularity);
+                    assert_eq!(
+                        without_tz.as_ref().ok(),
+                        in_utc.as_ref().ok(),
+                        "{unit} {value} {granularity}: {without_tz:?} {in_utc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_trunc_at_the_limits() {
+        let timezones = timezones(&[
+            "UTC",
+            "+05:00",
+            "-05:00",
+            "America/New_York",
+            "Asia/Kathmandu",
+        ]);
+        for unit in UNITS {
+            let (min, max) = chrono_range(unit);
+            let values = [
+                i64::MIN,
+                i64::MIN + 1,
+                min.saturating_sub(1),
+                min,
+                min + 1,
+                -1,
+                0,
+                1,
+                max - 1,
+                max,
+                max.saturating_add(1),
+                i64::MAX - 1,
+                i64::MAX,
+            ];
+            for value in values {
+                for &tz in &timezones {
+                    for granularity in GRANULARITIES {
+                        let context = format!("{unit} {value} {tz:?} {granularity}");
+                        match general_date_trunc(unit, value, tz, granularity) {
+                            Ok(truncated) => {
+                                assert!((min..=max).contains(&value), "{context}");
+                                assert!((min..=max).contains(&truncated), "{context}");
+                                assert!(truncated <= value, "{context}");
+                            }
+                            // Rejected as before when chrono can not represent
+                            // the timestamp
+                            Err(e) if !(min..=max).contains(&value) => {
+                                let e = e.to_string();
+                                assert!(
+                                    e.contains(&format!(
+                                        "Timestamp {value} out of range"
+                                    )) && !e.contains("after truncating"),
+                                    "{context}: {e}"
+                                );
+                            }
+                            Err(e) => assert!(
+                                e.to_string().contains("out of range"),
+                                "{context}: {e}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_trunc_beyond_nanoseconds() {
+        let utc = Some("UTC".parse().unwrap());
+        let ahead = Some("+05:00".parse().unwrap());
+        let (min, max) = chrono_range(TimeUnit::Second);
+        let truncate = |value, tz, granularity| {
+            general_date_trunc(TimeUnit::Second, value, tz, granularity)
+                .map_err(|e| e.to_string())
+        };
+
+        // 1601-03-15T13:42:29Z, before the range of a nanosecond timestamp
+        let value = -11_638_117_051;
+        assert_eq!(truncate(value, ahead, DatePart::Hour), Ok(-11_638_119_600));
+        for (granularity, expected) in [
+            (DatePart::Hour, -11_638_119_600),
+            (DatePart::Day, -11_638_166_400),
+            (DatePart::Week, -11_638_425_600),
+            (DatePart::Month, -11_639_376_000),
+            (DatePart::Quarter, -11_644_473_600),
+            (DatePart::Year, -11_644_473_600),
+        ] {
+            assert_eq!(truncate(value, None, granularity), Ok(expected));
+            assert_eq!(truncate(value, utc, granularity), Ok(expected));
+            if granularity != DatePart::Hour {
+                assert_eq!(
+                    truncate(value, ahead, granularity),
+                    Ok(expected - 5 * 3_600)
+                );
+            }
+        }
+
+        // chrono's first day is a Thursday, so its week starts out of range
+        assert_eq!(truncate(min, None, DatePart::Month), Ok(min));
+        assert_eq!(truncate(min, utc, DatePart::Year), Ok(min));
+        for tz in [None, utc] {
+            let e = truncate(min + 3_600, tz, DatePart::Week).unwrap_err();
+            assert!(e.contains("out of range after truncating to week"), "{e}");
+        }
+        // Local times past chrono's last day are out of its range
+        assert_eq!(truncate(max, utc, DatePart::Day), Ok(max - 86_399));
+        let e = truncate(max, ahead, DatePart::Day).unwrap_err();
+        assert!(e.contains(&format!("Timestamp {max} out of range")), "{e}");
     }
 }
