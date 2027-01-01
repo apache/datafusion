@@ -4,18 +4,20 @@
 
 //! [`Partitioning`] and [`Distribution`] for `ExecutionPlans`
 
-use crate::expressions::{Literal, UnKnownColumn};
+use crate::expressions::{BinaryExpr, CaseExpr, Literal, UnKnownColumn};
 use crate::simplifier::const_evaluator::create_dummy_batch;
 use crate::{
     EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr,
     equivalence::ProjectionMapping, physical_exprs_contains, physical_exprs_equal,
 };
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema};
 pub use datafusion_common::SplitPoint;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Result, ScalarValue, plan_err, validate_range_split_points};
-use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr_common::physical_expr::format_physical_expr_list;
+use datafusion_expr::{ColumnarValue, Operator};
+use datafusion_physical_expr_common::physical_expr::{
+    format_physical_expr_list, is_volatile,
+};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 #[cfg(feature = "proto")]
 use datafusion_physical_expr_common::sort_expr::{
@@ -672,7 +674,7 @@ fn range_transform_proves_key_locality(
         return false;
     };
     let schema = eq_properties.schema();
-    if datafusion_physical_expr_common::physical_expr::is_volatile(candidate)
+    if is_volatile(candidate)
         || !function
             .supports_range_key_locality_analysis(schema)
             .unwrap_or(false)
@@ -694,24 +696,100 @@ fn range_transform_proves_key_locality(
         && range_splits_separate_transformed_keys(candidate, range_key, range, schema)
 }
 
+/// Whether values of `data_type` that are grouped together are always identical.
+///
+/// This excludes floats: for example, grouping treats `-0.0` and `+0.0` as equal,
+/// although an expression can produce different results for them. Types not
+/// listed here are conservatively excluded.
+fn grouping_equality_is_identity(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Boolean => true,
+        DataType::Dictionary(_, value_type) => grouping_equality_is_identity(value_type),
+        other => {
+            other.is_integer()
+                || other.is_decimal()
+                || other.is_temporal()
+                || other.is_string()
+                || other.is_binary()
+        }
+    }
+}
+
+/// Whether rows with equal `keys` are guaranteed to produce equal values of `expr`.
+///
+/// `expr` must be built from `keys` (or their equivalents) and literals using
+/// only `CASE`, comparisons, `AND` and `OR`. Anything else is conservatively
+/// rejected. The caller must reject volatile expressions.
+fn is_determined_by_keys(
+    expr: &Arc<dyn PhysicalExpr>,
+    keys: &[Arc<dyn PhysicalExpr>],
+    eq_properties: &EquivalenceProperties,
+) -> bool {
+    let eq_group = eq_properties.eq_group();
+    if keys.iter().any(|key| eq_group.exprs_equal(expr, key)) {
+        return expr
+            .data_type(eq_properties.schema())
+            .is_ok_and(|data_type| grouping_equality_is_identity(&data_type));
+    }
+
+    if expr.is::<Literal>() {
+        return true;
+    }
+
+    let is_supported = expr.is::<CaseExpr>()
+        || expr.downcast_ref::<BinaryExpr>().is_some_and(|binary| {
+            matches!(
+                binary.op(),
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+                    | Operator::And
+                    | Operator::Or
+            )
+        });
+
+    is_supported
+        && expr
+            .children()
+            .into_iter()
+            .all(|child| is_determined_by_keys(child, keys, eq_properties))
+}
+
 fn range_partitioning_keeps_keys_local(
     range: &RangePartitioning,
     required_exprs: &[Arc<dyn PhysicalExpr>],
     eq_properties: &EquivalenceProperties,
     allow_subset: bool,
 ) -> bool {
-    // Currently, transform locality analysis only supports single-key ranges.
-    // Extending the proof to compound range keys is tracked in #24644.
-    if range.ordering().len() != 1 || required_exprs.is_empty() {
+    if required_exprs.is_empty() || (required_exprs.len() > 1 && !allow_subset) {
+        return false;
+    }
+
+    // Every range key is determined by the grouping keys, so equal grouping
+    // keys are routed to the same partition.
+    if range.ordering().iter().all(|sort_expr| {
+        !is_volatile(&sort_expr.expr)
+            && is_determined_by_keys(&sort_expr.expr, required_exprs, eq_properties)
+    }) {
+        return true;
+    }
+
+    // The opposite direction, where grouping keys are transforms of the range
+    // key, currently only supports single-key ranges. Extending it to compound
+    // range keys is tracked in #24644.
+    if range.ordering().len() != 1 {
         return false;
     }
 
     let range_key = &range.ordering()[0].expr;
-    let has_key_locality_proof = required_exprs.iter().any(|required| {
+    required_exprs.iter().any(|required| {
         range_transform_proves_key_locality(required, range_key, range, eq_properties)
-    });
-
-    has_key_locality_proof && (required_exprs.len() == 1 || allow_subset)
+    })
 }
 
 /// Represents how a [`Partitioning`] satisfies a [`Distribution`] requirement.
@@ -834,8 +912,12 @@ impl Partitioning {
     /// Unlike [`Self::satisfaction`], this does not claim a concrete partition
     /// layout. This weaker guarantee is sufficient for independent keyed
     /// operations such as aggregation, but not for co-partitioning multiple
-    /// inputs. Transform analysis is currently limited to single-key range
-    /// partitioning.
+    /// inputs. For range partitioning, the proof can also come from either:
+    ///
+    /// * every range key being determined by `required_exprs`, for example
+    ///   `Range([CASE WHEN a < 10 THEN 0 ELSE 1 END, b])` with keys `[a, b]`
+    /// * a required expression being a transform of the range key, which is
+    ///   currently limited to single-key ranges
     pub fn keeps_keys_local(
         &self,
         required_exprs: &[Arc<dyn PhysicalExpr>],
@@ -1204,7 +1286,7 @@ impl Display for Distribution {
 mod tests {
 
     use super::*;
-    use crate::expressions::Column;
+    use crate::expressions::{Column, lit};
     use crate::projection::ProjectionTargets;
 
     use arrow::compute::SortOptions;
@@ -1417,6 +1499,263 @@ mod tests {
             .into(),
             Arc::new(ConfigOptions::default()),
         ))
+    }
+
+    fn binary(
+        left: Arc<dyn PhysicalExpr>,
+        op: Operator,
+        right: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(left, op, right))
+    }
+
+    /// `CASE WHEN expr < 10 THEN 0 ELSE 1 END`
+    fn window_of(expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(CaseExpr::try_new(
+            None,
+            vec![(binary(expr, Operator::Lt, lit(10_i64)), lit(0_i64))],
+            Some(lit(1_i64)),
+        )?))
+    }
+
+    fn range_over(
+        fixture: &PartitioningTestFixture,
+        exprs: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>,
+    ) -> Partitioning {
+        let ordering =
+            LexOrdering::new(exprs.into_iter().map(PhysicalSortExpr::new_default))
+                .expect("ordering must not be empty");
+        let split_point =
+            SplitPoint::new(vec![ScalarValue::Int64(Some(0)); ordering.len()]);
+        fixture.range_partitioning_with_ordering(ordering, vec![split_point])
+    }
+
+    #[test]
+    fn range_keys_derived_from_grouping_keys_keep_groups_local() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["bin", "series_id", "host"])?;
+        let [bin, series, host] = [fixture.col(0), fixture.col(1), fixture.col(2)];
+        let window = window_of(Arc::clone(&bin))?;
+        let range = range_over(&fixture, [window, Arc::clone(&series)]);
+        let eq = &fixture.eq_properties;
+
+        for keys in [
+            fixture.cols([0, 1]),
+            fixture.cols([1, 0]),
+            fixture.cols([0, 1, 2]),
+        ] {
+            assert_key_locality("derived keys", &range, &keys, eq, true, false);
+        }
+
+        // The proof is about locality only, not the layout that joins require.
+        assert_eq!(
+            range.satisfaction(
+                &Distribution::KeyPartitioned(fixture.cols([0, 1])),
+                eq,
+                true,
+            ),
+            PartitioningSatisfaction::NotSatisfied
+        );
+
+        // A range key is not determined by the grouping keys.
+        for keys in [vec![bin], vec![series], vec![host]] {
+            assert_key_locality("missing dependency", &range, &keys, eq, false, false);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn range_key_derived_from_single_grouping_key() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["bin"])?;
+        let range = range_over(&fixture, [window_of(fixture.col(0))?]);
+
+        assert_key_locality(
+            "single derived key",
+            &range,
+            &fixture.cols([0]),
+            &fixture.eq_properties,
+            true,
+            true,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_keys_determine_grouping_keys_but_not_the_reverse() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["bin", "series_id"])?;
+        let range = fixture.range_partitioning([0, 1], vec![int_split_point([3, 42])]);
+        let keys = [window_of(fixture.col(0))?, fixture.col(1)];
+
+        assert_key_locality(
+            "coarser grouping key",
+            &range,
+            &keys,
+            &fixture.eq_properties,
+            false,
+            false,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_keys_derived_with_multiple_case_branches() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["bin", "series_id"])?;
+        let bin = fixture.col(0);
+        // CASE WHEN bin < 10 THEN 0 WHEN bin >= 10 AND bin < 20 THEN 1 END
+        let window: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+            None,
+            vec![
+                (
+                    binary(Arc::clone(&bin), Operator::Lt, lit(10_i64)),
+                    lit(0_i64),
+                ),
+                (
+                    binary(
+                        binary(Arc::clone(&bin), Operator::GtEq, lit(10_i64)),
+                        Operator::And,
+                        binary(bin, Operator::Lt, lit(20_i64)),
+                    ),
+                    lit(1_i64),
+                ),
+            ],
+            None,
+        )?);
+        let range = range_over(&fixture, [window, fixture.col(1)]);
+
+        assert_key_locality(
+            "multiple branches",
+            &range,
+            &fixture.cols([0, 1]),
+            &fixture.eq_properties,
+            true,
+            false,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_keys_derived_from_nested_grouping_expression() -> Result<()> {
+        let fixture = PartitioningTestFixture::new(vec![(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        )])?;
+        let bin = date_bin_of(fixture.col(0), 60_000_000_000, None);
+        let window: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                binary(
+                    Arc::clone(&bin),
+                    Operator::Lt,
+                    Arc::new(Literal::new(ScalarValue::TimestampNanosecond(
+                        Some(0),
+                        None,
+                    ))),
+                ),
+                lit(0_i64),
+            )],
+            Some(lit(1_i64)),
+        )?);
+        let range = range_over(&fixture, [window]);
+
+        assert_key_locality(
+            "nested grouping expression",
+            &range,
+            &[bin],
+            &fixture.eq_properties,
+            true,
+            true,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_keys_derived_through_equivalent_columns() -> Result<()> {
+        let mut fixture =
+            PartitioningTestFixture::int64(&["bin", "bin_alias", "series_id"])?;
+        let window = window_of(fixture.col(0))?;
+        let range = range_over(&fixture, [window, fixture.col(2)]);
+        let keys = fixture.cols([1, 2]);
+
+        assert_key_locality(
+            "without equivalence",
+            &range,
+            &keys,
+            &fixture.eq_properties,
+            false,
+            false,
+        );
+
+        let (bin, alias) = (fixture.col(0), fixture.col(1));
+        fixture.eq_properties.add_equal_conditions(bin, alias)?;
+        assert_key_locality(
+            "with equivalence",
+            &range,
+            &keys,
+            &fixture.eq_properties,
+            true,
+            false,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_keys_derived_reject_volatile_and_unsupported_expressions() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["bin", "series_id"])?;
+        let bin = fixture.col(0);
+        let random: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            datafusion_functions::math::random(),
+            vec![],
+            &fixture.schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let volatile: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(binary(random, Operator::Lt, lit(0.5_f64)), Arc::clone(&bin))],
+            Some(lit(1_i64)),
+        )?);
+        // Deterministic, but not one of the supported operators.
+        let unsupported = binary(Arc::clone(&bin), Operator::Plus, lit(1_i64));
+
+        for (desc, expr, mut keys) in [
+            ("volatile", volatile, vec![Arc::clone(&bin)]),
+            ("unsupported", unsupported, vec![bin]),
+        ] {
+            let range = range_over(&fixture, [expr, fixture.col(1)]);
+            keys.push(fixture.col(1));
+            assert_key_locality(
+                desc,
+                &range,
+                &keys,
+                &fixture.eq_properties,
+                false,
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn range_keys_derived_reject_float_grouping_keys() -> Result<()> {
+        // `-0.0` and `+0.0` form one group but can be routed differently.
+        let fixture = PartitioningTestFixture::new(vec![("value", DataType::Float64)])?;
+        let negative: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                binary(fixture.col(0), Operator::Lt, lit(0.0_f64)),
+                lit(0_i64),
+            )],
+            Some(lit(1_i64)),
+        )?);
+        let range = range_over(&fixture, [negative]);
+
+        assert_key_locality(
+            "float grouping key",
+            &range,
+            &fixture.cols([0]),
+            &fixture.eq_properties,
+            false,
+            false,
+        );
+        Ok(())
     }
 
     #[test]
