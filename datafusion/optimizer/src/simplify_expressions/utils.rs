@@ -4,95 +4,256 @@
 
 //! Utility functions for expression simplification
 
-use datafusion_common::cse::NormalizeEq;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+
+use datafusion_common::cse::{HashNode, NormalizeEq, Normalizeable};
+use datafusion_common::hash_utils::combine_hashes;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
     Case, Expr, Like, Operator,
     expr::{Between, BinaryExpr, InList},
     expr_fn::{and, or},
 };
 
-/// returns true if `needle` is found in a chain of search_op
-/// expressions. Such as: (A AND B) AND C
-///
-/// Equality uses [`NormalizeEq`] so commutative operands (`A = B` vs `B = A`)
-/// are recognized as the same predicate even when the canonicalizer is
-/// disabled, notably for `LogicalPlan::Join` filters (see
-/// <https://github.com/apache/datafusion/pull/8780>).
-fn expr_contains_inner(expr: &Expr, needle: &Expr, search_op: Operator) -> bool {
-    match expr {
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) if *op == search_op => {
-            expr_contains_inner(left, needle, search_op)
-                || expr_contains_inner(right, needle, search_op)
-        }
-        _ => expr.normalize_eq(needle),
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+pub fn expr_eq_fast(a: &Expr, b: &Expr) -> bool {
+    if std::mem::discriminant(a) != std::mem::discriminant(b) {
+        return false;
+    }
+    if let (Expr::BinaryExpr(l), Expr::BinaryExpr(r)) = (a, b) {
+        // Check `op` before `left` so mismatched chains fail in O(1) without descending `left`.
+        return l.op == r.op
+            && expr_eq_fast(&l.left, &r.left)
+            && expr_eq_fast(&l.right, &r.right);
+    }
+    a == b
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn normalized_expr_hash(expr: &Expr, random_state: &RandomState) -> u64 {
+    let mut hasher = random_state.build_hasher();
+    expr.hash_node(&mut hasher);
+    let node_hash = hasher.finish();
+
+    if expr.can_normalize()
+        && let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = expr
+    {
+        let h1 = normalized_expr_hash(left, random_state);
+        let h2 = normalized_expr_hash(right, random_state);
+        let (lo, hi) = if h1 <= h2 { (h1, h2) } else { (h2, h1) };
+        return combine_hashes(combine_hashes(node_hash, lo), hi);
+    }
+
+    let mut acc = node_hash;
+    let _ = expr.apply_children(|child| {
+        acc = combine_hashes(acc, normalized_expr_hash(child, random_state));
+        Ok(TreeNodeRecursion::Continue)
+    });
+    acc
+}
+
+struct NormalizedExprKey<'a> {
+    hash: u64,
+    expr: &'a Expr,
+}
+
+impl Hash for NormalizedExprKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
     }
 }
 
-/// check volatile calls and return if expr contains needle
-pub fn expr_contains(expr: &Expr, needle: &Expr, search_op: Operator) -> bool {
-    expr_contains_inner(expr, needle, search_op) && !needle.is_volatile()
+impl PartialEq for NormalizedExprKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.expr.normalize_eq(other.expr)
+    }
 }
 
-/// Deletes all 'needles' or remains one 'needle' that are found in a chain of xor
-/// expressions. Such as: A ^ (A ^ (B ^ A))
-///
-/// Matching uses [`NormalizeEq`] to stay consistent with the [`expr_contains`]
-/// guard on the XOR rules. A structural comparison here would let the guard fire
-/// on operands this function then fails to delete, so the rule would rebuild its
-/// input and still report a transformation, spinning the simplifier until it hits
-/// the cycle limit.
-pub fn delete_xor_in_complex_expr(expr: &Expr, needle: &Expr, is_left: bool) -> Expr {
-    /// Deletes recursively 'needles' in a chain of xor expressions
-    fn recursive_delete_xor_in_expr(
-        expr: &Expr,
-        needle: &Expr,
-        xor_counter: &mut i32,
-    ) -> Expr {
-        match expr {
-            Expr::BinaryExpr(BinaryExpr { left, op, right })
-                if *op == Operator::BitwiseXor =>
-            {
-                let left_expr = recursive_delete_xor_in_expr(left, needle, xor_counter);
-                let right_expr = recursive_delete_xor_in_expr(right, needle, xor_counter);
-                if left_expr.normalize_eq(needle) {
-                    *xor_counter += 1;
-                    return right_expr;
-                } else if right_expr.normalize_eq(needle) {
-                    *xor_counter += 1;
-                    return left_expr;
+impl Eq for NormalizedExprKey<'_> {}
+
+enum PruneFrame {
+    Visit(Expr),
+    Combine,
+}
+
+/// Removes the leaves at `drop_indices` (sorted ascending, left-to-right leaf order)
+/// from a maximal `target_op` tree while preserving the structure of surviving nodes.
+fn prune_chain_leaves(
+    expr: Expr,
+    target_op: Operator,
+    drop_indices: &[usize],
+) -> Option<Expr> {
+    let mut frames = vec![PruneFrame::Visit(expr)];
+    let mut results: Vec<Option<Expr>> = Vec::new();
+    let mut leaf_idx = 0usize;
+    let mut drop_pos = 0usize;
+
+    while let Some(frame) = frames.pop() {
+        match frame {
+            PruneFrame::Visit(node) => match node {
+                Expr::BinaryExpr(BinaryExpr { left, op, right }) if op == target_op => {
+                    frames.push(PruneFrame::Combine);
+                    frames.push(PruneFrame::Visit(*right));
+                    frames.push(PruneFrame::Visit(*left));
                 }
-
-                Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(left_expr),
-                    *op,
-                    Box::new(right_expr),
-                ))
+                other => {
+                    if drop_indices.get(drop_pos) == Some(&leaf_idx) {
+                        drop_pos += 1;
+                        results.push(None);
+                    } else {
+                        results.push(Some(other));
+                    }
+                    leaf_idx += 1;
+                }
+            },
+            PruneFrame::Combine => {
+                let right = results.pop().unwrap();
+                let left = results.pop().unwrap();
+                let combined = match (left, right) {
+                    (Some(l), Some(r)) => Some(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(l),
+                        target_op,
+                        Box::new(r),
+                    ))),
+                    (Some(l), None) => Some(l),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                };
+                results.push(combined);
             }
-            _ => expr.clone(),
         }
     }
 
-    let mut xor_counter: i32 = 0;
-    let result_expr = recursive_delete_xor_in_expr(expr, needle, &mut xor_counter);
-    if result_expr.normalize_eq(needle) {
-        return needle.clone();
-    } else if xor_counter % 2 == 0 {
-        if is_left {
-            return Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(needle.clone()),
-                Operator::BitwiseXor,
-                Box::new(result_expr),
-            ));
+    results.pop().flatten()
+}
+
+/// Deduplicates non-volatile leaves across a maximal chain of an idempotent binary
+/// operator (`Or`, `And`, `BitwiseAnd`, `BitwiseOr`) in O(N) time using [`NormalizeEq`].
+pub fn deduplicate_idempotent_chain(
+    expr: Expr,
+    target_op: Operator,
+    random_state: &RandomState,
+) -> Transformed<Expr> {
+    let mut stack = vec![&expr];
+    let mut seen: HashSet<NormalizedExprKey<'_>> = HashSet::new();
+    let mut drop_indices: Vec<usize> = Vec::new();
+    let mut leaf_idx = 0usize;
+
+    while let Some(node) = stack.pop() {
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = node
+            && *op == target_op
+        {
+            stack.push(right);
+            stack.push(left);
         } else {
-            return Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(result_expr),
-                Operator::BitwiseXor,
-                Box::new(needle.clone()),
-            ));
+            let key = NormalizedExprKey {
+                hash: normalized_expr_hash(node, random_state),
+                expr: node,
+            };
+            if !seen.insert(key) && !node.is_volatile() {
+                drop_indices.push(leaf_idx);
+            }
+            leaf_idx += 1;
         }
     }
-    result_expr
+
+    if drop_indices.is_empty() {
+        return Transformed::no(expr);
+    }
+
+    Transformed::yes(
+        prune_chain_leaves(expr, target_op, &drop_indices)
+            .expect("idempotent deduplication keeps at least the first leaf"),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct LeafOccurrence {
+    idx: usize,
+    depth: usize,
+}
+
+enum XorOccurrences {
+    One(LeafOccurrence),
+    Many(Vec<LeafOccurrence>),
+}
+
+/// Cancels pairs of identical non-nullable, non-volatile leaves across a maximal
+/// `BitwiseXor` chain in O(N) time using [`NormalizeEq`].
+pub fn cancel_xor_chain(
+    expr: Expr,
+    info: &SimplifyContext,
+    random_state: &RandomState,
+) -> Result<Transformed<Expr>> {
+    let mut stack = vec![(&expr, 0usize)];
+    let mut groups: HashMap<NormalizedExprKey<'_>, XorOccurrences> = HashMap::new();
+    let mut leaf_idx = 0usize;
+
+    while let Some((node, depth)) = stack.pop() {
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = node
+            && *op == Operator::BitwiseXor
+        {
+            stack.push((right, depth + 1));
+            stack.push((left, depth + 1));
+        } else {
+            let key = NormalizedExprKey {
+                hash: normalized_expr_hash(node, random_state),
+                expr: node,
+            };
+            let occurrence = LeafOccurrence {
+                idx: leaf_idx,
+                depth,
+            };
+            groups
+                .entry(key)
+                .and_modify(|occ| match occ {
+                    XorOccurrences::One(prev) => {
+                        *occ = XorOccurrences::Many(vec![*prev, occurrence]);
+                    }
+                    XorOccurrences::Many(list) => list.push(occurrence),
+                })
+                .or_insert(XorOccurrences::One(occurrence));
+            leaf_idx += 1;
+        }
+    }
+
+    let mut drop_indices: Vec<usize> = Vec::new();
+    for (key, occ) in &groups {
+        let XorOccurrences::Many(list) = occ else {
+            continue;
+        };
+        if key.expr.is_volatile() || info.nullable(key.expr)? {
+            continue;
+        }
+        if list.len() % 2 == 0 {
+            drop_indices.extend(list.iter().map(|occ| occ.idx));
+        } else {
+            // Keep the shallowest occurrence so outer structure matches pairwise cancellation.
+            let keep = list.iter().min_by_key(|occ| (occ.depth, occ.idx)).unwrap();
+            drop_indices.extend(
+                list.iter()
+                    .filter(|occ| occ.idx != keep.idx)
+                    .map(|occ| occ.idx),
+            );
+        }
+    }
+
+    if drop_indices.is_empty() {
+        return Ok(Transformed::no(expr));
+    }
+
+    if drop_indices.len() == leaf_idx {
+        let zero = ScalarValue::new_zero(&info.get_data_type(&expr)?)?;
+        return Ok(Transformed::yes(Expr::Literal(zero, None)));
+    }
+
+    drop_indices.sort_unstable();
+    let pruned = prune_chain_leaves(expr, Operator::BitwiseXor, &drop_indices)
+        .expect("at least one leaf survives when drop_indices.len() < leaf_idx");
+    Ok(Transformed::yes(pruned))
 }
 
 pub fn is_zero(s: &Expr) -> bool {
@@ -153,7 +314,13 @@ pub fn is_false(expr: &Expr) -> bool {
 
 /// returns true if `haystack` looks like (needle OP X) or (X OP needle)
 pub fn is_op_with(target_op: Operator, haystack: &Expr, needle: &Expr) -> bool {
-    matches!(haystack, Expr::BinaryExpr(BinaryExpr { left, op, right }) if op == &target_op && (needle == left.as_ref() || needle == right.as_ref()) && !needle.is_volatile())
+    matches!(
+        haystack,
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if op == &target_op
+                && (expr_eq_fast(needle, left) || expr_eq_fast(needle, right))
+                && !needle.is_volatile()
+    )
 }
 
 pub fn can_reduce_to_equal_statement(haystack: &Expr, needle: &Expr) -> bool {
