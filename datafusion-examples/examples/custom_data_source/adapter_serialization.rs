@@ -8,8 +8,11 @@
 //! trait's interception methods (`execution_plan_to_proto` and
 //! `proto_to_execution_plan`) to implement custom serialization logic.
 //!
-//! The key insight is that a non-default `FileScanConfig::expr_adapter_factory`
-//! cannot be serialized by the default protobuf path. This example shows how to:
+//! The default protobuf path cannot serialize a custom
+//! `FileScanConfig::expr_adapter_factory` that does not implement
+//! `PhysicalExprAdapterFactory::try_to_proto`. Most factories should implement
+//! that method and `ExtensionExprAdapterFactoryFromProto`. This example
+//! intercepts the whole plan instead. It shows how to:
 //! 1. Detect plans with custom adapters during serialization
 //! 2. Wrap them as Extension nodes with JSON-serialized adapter metadata
 //! 3. Explicitly remove the captured adapter from the inner `DataSourceExec`

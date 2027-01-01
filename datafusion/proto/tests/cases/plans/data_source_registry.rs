@@ -16,6 +16,7 @@ use datafusion::datasource::physical_plan::{
     FileGroup, FileOpener, FileScanConfig, FileScanConfigBuilder,
 };
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::lit;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_expr_adapter::{
@@ -51,7 +52,7 @@ use datafusion_proto::physical_plan::{
 use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 use datafusion_proto::protobuf::{
     DataSourceNode, ExtensionDataSourceNode, ExtensionExprAdapterFactoryNode,
-    ExtensionFileSourceNode, FileSourceNode, PhysicalPlanNode,
+    ExtensionFileSourceNode, FileSourceNode, PhysicalExprNode, PhysicalPlanNode,
     data_source_node::SourceType, file_source_node::FileSourceType,
 };
 use datafusion_proto_models::ProtoDecoderRegistry;
@@ -804,6 +805,48 @@ impl ExtensionExprAdapterFactoryFromProto for WrapperExprAdapterFactory {
     }
 }
 
+/// Holds an expression, so it needs the session's expression codec.
+#[derive(Debug)]
+struct DefaultValueExprAdapterFactory {
+    value: Arc<dyn PhysicalExpr>,
+}
+
+impl PhysicalExprAdapterFactory for DefaultValueExprAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        DefaultPhysicalExprAdapterFactory
+            .create(logical_file_schema, physical_file_schema)
+    }
+
+    fn try_to_proto(
+        &self,
+        ctx: &ExprAdapterEncodeCtx<'_>,
+    ) -> Result<Option<ExtensionExprAdapterFactoryNode>> {
+        let value = ctx.encode_expr(&self.value)?;
+        Ok(Some(ctx.extension_node::<Self>(value.encode_to_vec())))
+    }
+}
+
+impl ExtensionExprAdapterFactoryFromProto for DefaultValueExprAdapterFactory {
+    const NAME: &'static str = "test.DefaultValueExprAdapterFactory";
+
+    fn try_from_proto(
+        payload: &[u8],
+        ctx: &ExprAdapterDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExprAdapterFactory>> {
+        if ctx.session::<TaskContext>().is_none() {
+            return internal_err!("the decoding session must be available");
+        }
+        let node = PhysicalExprNode::decode(payload)
+            .map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        let value = ctx.decode_expr(&node, &Schema::empty())?;
+        Ok(Arc::new(Self { value }))
+    }
+}
+
 fn tagged_scan_with_adapter(
     tag: u8,
     adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
@@ -919,6 +962,58 @@ fn file_scan_nested_expr_adapter_factory_roundtrips() -> Result<()> {
             .tag,
         42
     );
+    Ok(())
+}
+
+#[test]
+fn file_scan_nested_expr_adapter_factory_errors_propagate() -> Result<()> {
+    let wrap = |inner: Arc<dyn PhysicalExprAdapterFactory>| {
+        tagged_scan_with_adapter(
+            3,
+            Some(Arc::new(WrapperExprAdapterFactory { prefix: 1, inner })),
+        )
+    };
+
+    let err = encode(wrap(Arc::new(OtherExprAdapterFactory))).unwrap_err();
+    assert!(
+        matches!(err.find_root(), DataFusionError::NotImplemented(_)),
+        "{err}"
+    );
+
+    let ctx = session(|r| {
+        TaggedFileSource::register_proto(r)?;
+        WrapperExprAdapterFactory::register_proto(r)
+    })?;
+    let node = encode(wrap(Arc::new(TaggedExprAdapterFactory { tag: 5 })))?;
+    let err = decode(&node, &ctx, &DefaultPhysicalExtensionCodec {}).unwrap_err();
+    assert!(
+        err.to_string().contains(TaggedExprAdapterFactory::NAME),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn file_scan_expr_adapter_factory_with_expression_roundtrips() -> Result<()> {
+    let ctx = session(|r| {
+        TaggedFileSource::register_proto(r)?;
+        DefaultValueExprAdapterFactory::register_proto(r)
+    })?;
+    let value = lit(42i64);
+    let plan = tagged_scan_with_adapter(
+        5,
+        Some(Arc::new(DefaultValueExprAdapterFactory {
+            value: Arc::clone(&value),
+        })),
+    );
+    let decoded = decode(&encode(plan)?, &ctx, &DefaultPhysicalExtensionCodec {})?;
+    let factory = decoded_source::<FileScanConfig>(&decoded)
+        .expr_adapter_factory
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<DefaultValueExprAdapterFactory>()
+        .unwrap();
+    assert_eq!(&factory.value, &value);
     Ok(())
 }
 

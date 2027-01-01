@@ -216,10 +216,6 @@ pub trait PhysicalExprAdapterFactory: Any + Send + Sync + std::fmt::Debug {
     /// Whether replacing this factory with [`DefaultPhysicalExprAdapterFactory`]
     /// preserves execution behavior. Plan serializers may safely omit factories
     /// that return `true` because decoders use the default when none is configured.
-    #[deprecated(
-        since = "57.0.0",
-        note = "Implement `try_to_proto` (or rely on `DefaultPhysicalExprAdapterFactory`) and `ExtensionExprAdapterFactoryFromProto` instead."
-    )]
     fn is_equivalent_to_default(&self) -> bool {
         false
     }
@@ -229,8 +225,9 @@ pub trait PhysicalExprAdapterFactory: Any + Send + Sync + std::fmt::Debug {
     ///
     /// Return `Ok(Some(...))` using [`ExprAdapterEncodeCtx::extension_node`]
     /// for custom factories that also implement
-    /// [`ExtensionExprAdapterFactoryFromProto`]. Return `Ok(None)` (the
-    /// default) if this factory cannot be serialized.
+    /// [`ExtensionExprAdapterFactoryFromProto`]. The default returns
+    /// `Ok(None)`. Serialization then omits the factory if
+    /// [`Self::is_equivalent_to_default`] returns `true`, and fails otherwise.
     ///
     /// [`ExtensionExprAdapterFactoryNode`]: datafusion_proto_models::protobuf::ExtensionExprAdapterFactoryNode
     /// [`ExprAdapterEncodeCtx::extension_node`]: crate::proto::ExprAdapterEncodeCtx::extension_node

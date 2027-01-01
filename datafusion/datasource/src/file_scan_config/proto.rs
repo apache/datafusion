@@ -79,7 +79,7 @@ impl FileScanConfig {
             output_partitioning,
         } = self;
 
-        let encode_ctx = ExprAdapterEncodeCtx::new();
+        let encode_ctx = ExprAdapterEncodeCtx::new(ctx);
         let proto_expr_adapter_factory = expr_adapter_factory
             .as_ref()
             .map(|factory| encode_ctx.encode_factory(factory))
@@ -313,7 +313,7 @@ impl FileScanConfig {
                     .session_config()
                     .get_extension::<ProtoDecoderRegistry>();
                 Some(
-                    ExprAdapterDecodeCtx::new(registry.as_deref())
+                    ExprAdapterDecodeCtx::new(ctx, registry.as_deref())
                         .decode_factory(Some(node))?,
                 )
             }

@@ -17,12 +17,17 @@
 //! [`ExprAdapterEncodeCtx::encode_factory`] and
 //! [`ExprAdapterDecodeCtx::decode_factory`].
 
-use std::marker::PhantomData;
 use std::sync::Arc;
 
+use arrow::datatypes::Schema;
 use datafusion_common::{DataFusionError, Result, not_impl_err};
+use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecode;
+use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode;
 pub use datafusion_proto_models::ProtoDecoderRegistry;
-use datafusion_proto_models::protobuf::ExtensionExprAdapterFactoryNode;
+use datafusion_proto_models::protobuf::{
+    ExtensionExprAdapterFactoryNode, PhysicalExprNode,
+};
 
 use crate::schema_rewriter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
@@ -127,19 +132,23 @@ pub fn expr_adapter_factory_names(
 /// Context handed to [`PhysicalExprAdapterFactory::try_to_proto`].
 ///
 /// Provides [`Self::extension_node`] to stamp the factory's registered wire
-/// name onto the payload, and [`Self::encode_factory`] for wrapping factories
-/// that embed an inner [`PhysicalExprAdapterFactory`].
-#[derive(Debug, Default)]
+/// name onto the payload, [`Self::encode_expr`] for factories that hold
+/// expressions, and [`Self::encode_factory`] for wrapping factories that embed
+/// an inner [`PhysicalExprAdapterFactory`].
 pub struct ExprAdapterEncodeCtx<'a> {
-    _marker: PhantomData<&'a ()>,
+    encoder: &'a dyn PhysicalExprEncode,
 }
 
-impl ExprAdapterEncodeCtx<'_> {
-    /// Create a new encode context.
-    pub fn new() -> Self {
-        Self {
-            _marker: PhantomData,
-        }
+impl<'a> ExprAdapterEncodeCtx<'a> {
+    /// Create a new encode context that encodes expressions with `encoder`.
+    pub fn new(encoder: &'a dyn PhysicalExprEncode) -> Self {
+        Self { encoder }
+    }
+
+    /// Encode an expression that the factory holds, such as a default value
+    /// for a column.
+    pub fn encode_expr(&self, expr: &Arc<dyn PhysicalExpr>) -> Result<PhysicalExprNode> {
+        self.encoder.encode(expr)
     }
 
     /// Build an [`ExtensionExprAdapterFactoryNode`] for `T`: carrying
@@ -157,10 +166,15 @@ impl ExprAdapterEncodeCtx<'_> {
 
     /// Encode `factory` into an optional [`ExtensionExprAdapterFactoryNode`].
     ///
-    /// Returns `Ok(None)` for [`DefaultPhysicalExprAdapterFactory`],
-    /// `Ok(Some(node))` when [`PhysicalExprAdapterFactory::try_to_proto`]
-    /// succeeds with `Some(node)`, or a `NotImplemented` error when a
-    /// non-default factory does not implement protobuf serialization.
+    /// | Factory | Result |
+    /// |---|---|
+    /// | [`DefaultPhysicalExprAdapterFactory`] | `Ok(None)` |
+    /// | [`try_to_proto`] returns a node | `Ok(Some(node))` |
+    /// | [`is_equivalent_to_default`] returns `true` | `Ok(None)` |
+    /// | Any other factory | `NotImplemented` error |
+    ///
+    /// [`try_to_proto`]: PhysicalExprAdapterFactory::try_to_proto
+    /// [`is_equivalent_to_default`]: PhysicalExprAdapterFactory::is_equivalent_to_default
     pub fn encode_factory(
         &self,
         factory: &Arc<dyn PhysicalExprAdapterFactory>,
@@ -170,6 +184,9 @@ impl ExprAdapterEncodeCtx<'_> {
         }
         if let Some(node) = factory.try_to_proto(self)? {
             return Ok(Some(node));
+        }
+        if factory.is_equivalent_to_default() {
+            return Ok(None);
         }
         not_impl_err!(
             "PhysicalExprAdapterFactory {factory:?} cannot be serialized: \
@@ -181,23 +198,42 @@ impl ExprAdapterEncodeCtx<'_> {
 
 /// Context handed to [`ExtensionExprAdapterFactoryFromProto::try_from_proto`].
 ///
-/// Holds the decoding session's [`ProtoDecoderRegistry`] so wrapping factories
-/// can decode nested inner factories via [`Self::decode_factory`].
-#[derive(Debug, Default)]
+/// Provides [`Self::decode_expr`] and [`Self::session`] for factories that hold
+/// expressions or read the session, and [`Self::decode_factory`] for wrapping
+/// factories that embed an inner [`PhysicalExprAdapterFactory`].
 pub struct ExprAdapterDecodeCtx<'a> {
+    decoder: &'a dyn PhysicalExprDecode,
     registry: Option<&'a ProtoDecoderRegistry>,
 }
 
 impl<'a> ExprAdapterDecodeCtx<'a> {
-    /// Create a new decode context backed by an optional
-    /// [`ProtoDecoderRegistry`].
-    pub fn new(registry: Option<&'a ProtoDecoderRegistry>) -> Self {
-        Self { registry }
+    /// Create a new decode context that decodes expressions with `decoder`, and
+    /// nested factories with the decoders in `registry`.
+    pub fn new(
+        decoder: &'a dyn PhysicalExprDecode,
+        registry: Option<&'a ProtoDecoderRegistry>,
+    ) -> Self {
+        Self { decoder, registry }
     }
 
-    /// Returns the [`ProtoDecoderRegistry`] attached to this context, if any.
-    pub fn registry(&self) -> Option<&'a ProtoDecoderRegistry> {
-        self.registry
+    /// Decode an expression against `input_schema`. This is the counterpart of
+    /// [`ExprAdapterEncodeCtx::encode_expr`].
+    pub fn decode_expr(
+        &self,
+        node: &PhysicalExprNode,
+        input_schema: &Schema,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        self.decoder.decode(node, input_schema)
+    }
+
+    /// The session this decode runs under, if the decoder supplied one and it
+    /// is a `T`.
+    ///
+    /// `datafusion-proto` supplies its `TaskContext`, so a factory calls
+    /// `ctx.session::<TaskContext>()`. The session is type-erased because this
+    /// crate does not depend on the crate that defines `TaskContext`.
+    pub fn session<T: 'static>(&self) -> Option<&T> {
+        self.decoder.session()?.downcast_ref()
     }
 
     /// Decode an optional [`ExtensionExprAdapterFactoryNode`] into a
@@ -254,6 +290,25 @@ mod tests {
 
     use crate::schema_rewriter::{DefaultPhysicalExprAdapter, PhysicalExprAdapter};
 
+    /// Codec for factories that hold no expressions.
+    struct NoExprs;
+
+    impl PhysicalExprEncode for NoExprs {
+        fn encode(&self, _expr: &Arc<dyn PhysicalExpr>) -> Result<PhysicalExprNode> {
+            internal_err!("unexpected expression")
+        }
+    }
+
+    impl PhysicalExprDecode for NoExprs {
+        fn decode(
+            &self,
+            _node: &PhysicalExprNode,
+            _schema: &Schema,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            internal_err!("unexpected expression")
+        }
+    }
+
     macro_rules! stub_factory {
         ($name:ident) => {
             #[derive(Debug)]
@@ -293,6 +348,25 @@ mod tests {
     stub_factory!(CollidingFactory, "test.RegisteredFactory");
     stub_factory!(OtherFactory, "other.OtherFactory");
     stub_factory!(UnnamedFactory, "");
+
+    /// Relies on `is_equivalent_to_default` instead of `try_to_proto`.
+    #[derive(Debug)]
+    struct TransparentFactory;
+
+    impl PhysicalExprAdapterFactory for TransparentFactory {
+        fn create(
+            &self,
+            logical_file_schema: SchemaRef,
+            physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            DefaultPhysicalExprAdapterFactory
+                .create(logical_file_schema, physical_file_schema)
+        }
+
+        fn is_equivalent_to_default(&self) -> bool {
+            true
+        }
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     struct TaggedFactory {
@@ -334,92 +408,6 @@ mod tests {
             Ok(Arc::new(Self {
                 tag: u32::from_le_bytes(bytes),
             }))
-        }
-    }
-
-    #[derive(Debug)]
-    struct WrapperFactory {
-        label: u8,
-        inner: Arc<dyn PhysicalExprAdapterFactory>,
-    }
-
-    impl PhysicalExprAdapterFactory for WrapperFactory {
-        fn create(
-            &self,
-            logical_file_schema: SchemaRef,
-            physical_file_schema: SchemaRef,
-        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-            self.inner.create(logical_file_schema, physical_file_schema)
-        }
-
-        fn try_to_proto(
-            &self,
-            ctx: &ExprAdapterEncodeCtx<'_>,
-        ) -> Result<Option<ExtensionExprAdapterFactoryNode>> {
-            let mut payload = vec![self.label];
-            match ctx.encode_factory(&self.inner)? {
-                None => payload.push(0),
-                Some(inner) => {
-                    payload.push(1);
-                    let name_bytes = inner.name.as_bytes();
-                    payload.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(name_bytes);
-                    payload
-                        .extend_from_slice(&(inner.payload.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(&inner.payload);
-                }
-            }
-            Ok(Some(ctx.extension_node::<Self>(payload)))
-        }
-    }
-
-    impl ExtensionExprAdapterFactoryFromProto for WrapperFactory {
-        const NAME: &'static str = "test.WrapperFactory";
-
-        fn try_from_proto(
-            payload: &[u8],
-            ctx: &ExprAdapterDecodeCtx<'_>,
-        ) -> Result<Arc<dyn PhysicalExprAdapterFactory>> {
-            let (&label, rest) = payload.split_first().ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("missing label")
-            })?;
-            let (&has_inner, mut rest) = rest.split_first().ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("missing inner tag")
-            })?;
-            let inner_node = match has_inner {
-                0 => None,
-                1 => {
-                    let read_u32 = |buf: &mut &[u8]| -> Result<usize> {
-                        if buf.len() < 4 {
-                            return internal_err!("truncated length");
-                        }
-                        let (len_bytes, tail) = buf.split_at(4);
-                        *buf = tail;
-                        Ok(u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize)
-                    };
-                    let name_len = read_u32(&mut rest)?;
-                    if rest.len() < name_len {
-                        return internal_err!("truncated name");
-                    }
-                    let (name_bytes, tail) = rest.split_at(name_len);
-                    rest = tail;
-                    let name = String::from_utf8(name_bytes.to_vec()).map_err(|e| {
-                        datafusion_common::internal_datafusion_err!("{e}")
-                    })?;
-                    let payload_len = read_u32(&mut rest)?;
-                    if rest.len() < payload_len {
-                        return internal_err!("truncated inner payload");
-                    }
-                    let (inner_payload, _) = rest.split_at(payload_len);
-                    Some(ExtensionExprAdapterFactoryNode {
-                        name,
-                        payload: inner_payload.to_vec(),
-                    })
-                }
-                other => return internal_err!("invalid inner tag: {other}"),
-            };
-            let inner = ctx.decode_factory(inner_node.as_ref())?;
-            Ok(Arc::new(Self { label, inner }))
         }
     }
 
@@ -490,11 +478,20 @@ mod tests {
             Arc::new(DefaultPhysicalExprAdapterFactory);
         assert!(factory.is::<DefaultPhysicalExprAdapterFactory>());
 
-        let encoded = ExprAdapterEncodeCtx::new().encode_factory(&factory)?;
+        let encoded = ExprAdapterEncodeCtx::new(&NoExprs).encode_factory(&factory)?;
         assert!(encoded.is_none());
 
-        let decoded = ExprAdapterDecodeCtx::new(None).decode_factory(encoded.as_ref())?;
+        let decoded =
+            ExprAdapterDecodeCtx::new(&NoExprs, None).decode_factory(encoded.as_ref())?;
         assert!(decoded.is::<DefaultPhysicalExprAdapterFactory>());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_factory_equivalent_to_default_returns_none() -> Result<()> {
+        let factory: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(TransparentFactory);
+        let encoded = ExprAdapterEncodeCtx::new(&NoExprs).encode_factory(&factory)?;
+        assert_eq!(encoded, None);
         Ok(())
     }
 
@@ -502,7 +499,7 @@ mod tests {
     fn encode_non_serializable_factory_returns_not_implemented() {
         let factory: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(NonSerializableFactory);
-        let err = ExprAdapterEncodeCtx::new()
+        let err = ExprAdapterEncodeCtx::new(&NoExprs)
             .encode_factory(&factory)
             .expect_err("non-serializable factory must fail");
         assert!(
@@ -522,13 +519,13 @@ mod tests {
 
         let factory: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(TaggedFactory { tag: 42 });
-        let node = ExprAdapterEncodeCtx::new()
+        let node = ExprAdapterEncodeCtx::new(&NoExprs)
             .encode_factory(&factory)?
             .expect("custom factory must produce a node");
         assert_eq!(node.name, TaggedFactory::NAME);
 
-        let decoded =
-            ExprAdapterDecodeCtx::new(Some(&registry)).decode_factory(Some(&node))?;
+        let decoded = ExprAdapterDecodeCtx::new(&NoExprs, Some(&registry))
+            .decode_factory(Some(&node))?;
         assert_eq!(decoded.downcast_ref::<TaggedFactory>().unwrap().tag, 42);
         Ok(())
     }
@@ -539,11 +536,11 @@ mod tests {
         OtherFactory::register_proto(&mut registry)?;
         let factory: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(TaggedFactory { tag: 7 });
-        let node = ExprAdapterEncodeCtx::new()
+        let node = ExprAdapterEncodeCtx::new(&NoExprs)
             .encode_factory(&factory)?
             .unwrap();
 
-        let err = ExprAdapterDecodeCtx::new(Some(&registry))
+        let err = ExprAdapterDecodeCtx::new(&NoExprs, Some(&registry))
             .decode_factory(Some(&node))
             .unwrap_err();
         assert_eq!(
@@ -554,7 +551,7 @@ mod tests {
              Registered extension PhysicalExprAdapterFactory names: other.OtherFactory"
         );
 
-        let err = ExprAdapterDecodeCtx::new(None)
+        let err = ExprAdapterDecodeCtx::new(&NoExprs, None)
             .decode_factory(Some(&node))
             .unwrap_err();
         assert!(
@@ -563,87 +560,5 @@ mod tests {
             "{err}"
         );
         Ok(())
-    }
-
-    #[test]
-    fn nested_wrapping_factories_roundtrip_recursively() -> Result<()> {
-        let mut registry = ProtoDecoderRegistry::new();
-        WrapperFactory::register_proto(&mut registry)?;
-        TaggedFactory::register_proto(&mut registry)?;
-
-        // Wrapper(Wrapper(Default))
-        let wrapped_default: Arc<dyn PhysicalExprAdapterFactory> =
-            Arc::new(WrapperFactory {
-                label: 1,
-                inner: Arc::new(WrapperFactory {
-                    label: 2,
-                    inner: Arc::new(DefaultPhysicalExprAdapterFactory),
-                }),
-            });
-        let node = ExprAdapterEncodeCtx::new()
-            .encode_factory(&wrapped_default)?
-            .unwrap();
-        let decoded =
-            ExprAdapterDecodeCtx::new(Some(&registry)).decode_factory(Some(&node))?;
-        let outer = decoded.downcast_ref::<WrapperFactory>().unwrap();
-        assert_eq!(outer.label, 1);
-        let middle = outer.inner.downcast_ref::<WrapperFactory>().unwrap();
-        assert_eq!(middle.label, 2);
-        assert!(middle.inner.is::<DefaultPhysicalExprAdapterFactory>());
-
-        // Wrapper(TaggedFactory)
-        let wrapped_custom: Arc<dyn PhysicalExprAdapterFactory> =
-            Arc::new(WrapperFactory {
-                label: 9,
-                inner: Arc::new(TaggedFactory { tag: 99 }),
-            });
-        let node = ExprAdapterEncodeCtx::new()
-            .encode_factory(&wrapped_custom)?
-            .unwrap();
-        let decoded =
-            ExprAdapterDecodeCtx::new(Some(&registry)).decode_factory(Some(&node))?;
-        let outer = decoded.downcast_ref::<WrapperFactory>().unwrap();
-        assert_eq!(outer.label, 9);
-        assert_eq!(outer.inner.downcast_ref::<TaggedFactory>().unwrap().tag, 99);
-        Ok(())
-    }
-
-    #[test]
-    fn nested_non_serializable_and_unregistered_errors_propagate() -> Result<()> {
-        let wrapped_non_serializable: Arc<dyn PhysicalExprAdapterFactory> =
-            Arc::new(WrapperFactory {
-                label: 1,
-                inner: Arc::new(NonSerializableFactory),
-            });
-        let err = ExprAdapterEncodeCtx::new()
-            .encode_factory(&wrapped_non_serializable)
-            .unwrap_err();
-        assert!(matches!(
-            err.find_root(),
-            DataFusionError::NotImplemented(_)
-        ));
-
-        let mut registry = ProtoDecoderRegistry::new();
-        WrapperFactory::register_proto(&mut registry)?;
-        let wrapped_unregistered: Arc<dyn PhysicalExprAdapterFactory> =
-            Arc::new(WrapperFactory {
-                label: 1,
-                inner: Arc::new(TaggedFactory { tag: 5 }),
-            });
-        let node = ExprAdapterEncodeCtx::new()
-            .encode_factory(&wrapped_unregistered)?
-            .unwrap();
-        let err = ExprAdapterDecodeCtx::new(Some(&registry))
-            .decode_factory(Some(&node))
-            .unwrap_err();
-        assert!(err.to_string().contains(TaggedFactory::NAME), "{err}");
-        Ok(())
-    }
-
-    #[test]
-    #[expect(deprecated)]
-    fn deprecated_is_equivalent_to_default_still_reports_expected_values() {
-        assert!(DefaultPhysicalExprAdapterFactory.is_equivalent_to_default());
-        assert!(!NonSerializableFactory.is_equivalent_to_default());
     }
 }
