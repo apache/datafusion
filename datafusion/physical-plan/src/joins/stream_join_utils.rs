@@ -397,7 +397,7 @@ pub struct SortedFilterExpr {
     origin_sorted_expr: PhysicalSortExpr,
     /// Expression adjusted for filter schema.
     filter_expr: Arc<dyn PhysicalExpr>,
-    /// Interval containing expression bounds
+    /// Values that can still arrive, see [`update_probe_side_interval`]
     interval: Interval,
     /// Node index in the expression DAG
     node_index: usize,
@@ -450,116 +450,28 @@ impl SortedFilterExpr {
     }
 }
 
-/// Calculate the filter expression intervals.
-///
-/// This function updates the `interval` field of each `SortedFilterExpr` based
-/// on the first or the last value of the expression in `build_input_buffer`
-/// and `probe_batch`.
-///
-/// # Parameters
-///
-/// * `build_input_buffer` - The [RecordBatch] on the build side of the join.
-/// * `build_sorted_filter_expr` - Build side [SortedFilterExpr] to update.
-/// * `probe_batch` - The `RecordBatch` on the probe side of the join.
-/// * `probe_sorted_filter_expr` - Probe side `SortedFilterExpr` to update.
-///
-/// ## Note
-///
-/// Utilizing interval arithmetic, this function computes feasible join intervals
-/// on the pruning side by evaluating the prospective value ranges that might
-/// emerge in subsequent data batches from the enforcer side. This is done by
-/// first creating an interval for join filter values in the pruning side of the
-/// join, which spans `[-∞, FV]` or `[FV, ∞]` depending on the ordering (descending/
-/// ascending) of the filter expression. Here, `FV` denotes the first value on the
-/// pruning side. This range is then compared with the enforcer side interval,
-/// which either spans `[-∞, LV]` or `[LV, ∞]` depending on the ordering (ascending/
-/// descending) of the probe side. Here, `LV` denotes the last value on the enforcer
-/// side.
-///
-/// As a concrete example, consider the following query:
-///
-/// ```text
-///   SELECT * FROM left_table, right_table
-///   WHERE
-///     left_key = right_key AND
-///     a > b - 3 AND
-///     a < b + 10
-/// ```
-///
-/// where columns `a` and `b` come from tables `left_table` and `right_table`,
-/// respectively. When a new `RecordBatch` arrives at the right side, the
-/// condition `a > b - 3` will possibly indicate a prunable range for the left
-/// side. Conversely, when a new `RecordBatch` arrives at the left side, the
-/// condition `a < b + 10` will possibly indicate prunability for the right side.
-/// Let’s inspect what happens when a new `RecordBatch` arrives at the right
-/// side (i.e. when the left side is the build side):
-///
-/// ```text
-///         Build      Probe
-///       +-------+  +-------+
-///       | a | z |  | b | y |
-///       |+--|--+|  |+--|--+|
-///       | 1 | 2 |  | 4 | 3 |
-///       |+--|--+|  |+--|--+|
-///       | 3 | 1 |  | 4 | 3 |
-///       |+--|--+|  |+--|--+|
-///       | 5 | 7 |  | 6 | 1 |
-///       |+--|--+|  |+--|--+|
-///       | 7 | 1 |  | 6 | 3 |
-///       +-------+  +-------+
-/// ```
-///
-/// In this case, the interval representing viable (i.e. joinable) values for
-/// column `a` is `[1, ∞]`, and the interval representing possible future values
-/// for column `b` is `[6, ∞]`. With these intervals at hand, we next calculate
-/// intervals for the whole filter expression and propagate join constraint by
-/// traversing the expression graph.
-pub fn calculate_filter_expr_intervals(
-    build_input_buffer: &RecordBatch,
-    build_sorted_filter_expr: &mut SortedFilterExpr,
+/// Updates the interval of `sorted_expr` with the values that can still arrive on
+/// its side of the join after `probe_batch`: `[LV, ∞]` for an ascending order and
+/// `[-∞, LV]` for a descending one, where `LV` is the last value in the batch.
+pub fn update_probe_side_interval(
     probe_batch: &RecordBatch,
-    probe_sorted_filter_expr: &mut SortedFilterExpr,
-) -> Result<()> {
-    // If either build or probe side has no data, return early:
-    if build_input_buffer.num_rows() == 0 || probe_batch.num_rows() == 0 {
-        return Ok(());
-    }
-    // Calculate the interval for the build side filter expression (if present):
-    update_filter_expr_interval(
-        &build_input_buffer.slice(0, 1),
-        build_sorted_filter_expr,
-    )?;
-    // Calculate the interval for the probe side filter expression (if present):
-    update_filter_expr_interval(
-        &probe_batch.slice(probe_batch.num_rows() - 1, 1),
-        probe_sorted_filter_expr,
-    )
-}
-
-/// This is a subroutine of the function [`calculate_filter_expr_intervals`].
-/// It constructs the current interval using the given `batch` and updates
-/// the filter expression (i.e. `sorted_expr`) with this interval.
-pub fn update_filter_expr_interval(
-    batch: &RecordBatch,
     sorted_expr: &mut SortedFilterExpr,
 ) -> Result<()> {
-    // Evaluate the filter expression and convert the result to an array:
-    let array = sorted_expr
-        .origin_sorted_expr()
-        .expr
-        .evaluate(batch)?
+    let num_rows = probe_batch.num_rows();
+    if num_rows == 0 {
+        return Ok(());
+    }
+    let PhysicalSortExpr { expr, options } = sorted_expr.origin_sorted_expr();
+    let array = expr
+        .evaluate(&probe_batch.slice(num_rows - 1, 1))?
         .into_array(1)?;
-    // Convert the array to a ScalarValue:
-    let value = ScalarValue::try_from_array(&array, 0)?;
-    // Create a ScalarValue representing positive or negative infinity for the same data type:
-    let inf = ScalarValue::try_from(value.data_type())?;
-    // Update the interval with lower and upper bounds based on the sort option:
-    let interval = if sorted_expr.origin_sorted_expr().options.descending {
-        Interval::try_new(inf, value)?
+    let last = ScalarValue::try_from_array(&array, 0)?;
+    let unbounded = ScalarValue::try_from(last.data_type())?;
+    let interval = if options.descending {
+        Interval::try_new(unbounded, last)?
     } else {
-        Interval::try_new(value, inf)?
+        Interval::try_new(last, unbounded)?
     };
-    // Set the calculated interval for the sorted filter expression:
     sorted_expr.set_interval(interval);
     Ok(())
 }
