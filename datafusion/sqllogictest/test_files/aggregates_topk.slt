@@ -956,9 +956,9 @@ physical_plan
 01)SortPreservingMergeExec: [m@1 DESC NULLS LAST], fetch=2
 02)--SortExec: TopK(fetch=2), expr=[m@1 DESC NULLS LAST], preserve_partitioning=[true]
 03)----ProjectionExec: expr=[named_struct(x, max(topk_computed_alias.x)@1) as s, max(topk_computed_alias.x)@1 as m]
-04)------AggregateExec: mode=FinalPartitioned, gby=[g@0 as g], aggr=[max(topk_computed_alias.x)]
+04)------AggregateExec: mode=FinalPartitioned, gby=[g@0 as g], aggr=[max(topk_computed_alias.x)], lim=[2]
 05)--------RepartitionExec: partitioning=Hash([g@0], 4), input_partitions=1
-06)----------AggregateExec: mode=Partial, gby=[g@0 as g], aggr=[max(topk_computed_alias.x)]
+06)----------AggregateExec: mode=Partial, gby=[g@0 as g], aggr=[max(topk_computed_alias.x)], lim=[2]
 07)------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok

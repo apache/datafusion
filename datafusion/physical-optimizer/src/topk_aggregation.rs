@@ -113,8 +113,7 @@ impl TopKAggregation {
 
         let children = sort.children();
         let child = children.into_iter().exactly_one().ok()?;
-        let order = sort.properties().output_ordering()?;
-        let order = order.iter().exactly_one().ok()?;
+        let order = sort.expr().iter().exactly_one().ok()?;
         let sort_options = order.options;
         let order = order.expr.downcast_ref::<Column>()?;
         let mut sort_col = order.clone();
