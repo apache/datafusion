@@ -225,8 +225,9 @@ impl<T: RowId> GeneralDirectory<T> {
         self.table.len()
     }
 
-    pub(super) fn contains_hash(&self, hash: u64) -> bool {
-        self.table.find(hash, |entry| entry.hash == hash).is_some()
+    /// See [`JoinIndexMap::for_each_distinct_hash`](super::super::JoinIndexMap::for_each_distinct_hash).
+    pub(super) fn for_each_distinct_hash(&self, f: &mut dyn FnMut(u64)) {
+        self.table.iter().for_each(|entry| f(entry.hash));
     }
 }
 

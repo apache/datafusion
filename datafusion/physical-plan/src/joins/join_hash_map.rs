@@ -9,8 +9,7 @@
 use std::fmt::{self, Debug};
 use std::ops::Sub;
 
-use arrow::array::BooleanArray;
-use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::ArrowNativeType;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry::{Occupied, Vacant};
@@ -144,14 +143,14 @@ pub trait JoinHashMapType: Send + Sync {
         match_indices: &mut Vec<u64>,
     ) -> Option<ProbeOffset>;
 
-    /// Returns a BooleanArray indicating which of the provided hashes exist in the map.
-    fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray;
-
     /// Returns `true` if the join hash map contains no entries.
     fn is_empty(&self) -> bool;
 
     /// Returns the number of entries in the join hash map.
     fn len(&self) -> usize;
+
+    /// Calls `f` with the hash of each entry: one hash per distinct key hash.
+    fn for_each_entry_hash(&self, f: &mut dyn FnMut(u64));
 }
 
 pub struct JoinHashMapU32 {
@@ -186,6 +185,10 @@ impl Debug for JoinHashMapU32 {
 }
 
 impl JoinHashMapType for JoinHashMapU32 {
+    fn for_each_entry_hash(&self, f: &mut dyn FnMut(u64)) {
+        self.map.iter().for_each(|&(hash, _)| f(hash));
+    }
+
     fn extend_zero(&mut self, _: usize) {}
 
     fn update_from_iter<'a>(
@@ -225,10 +228,6 @@ impl JoinHashMapType for JoinHashMapU32 {
             input_indices,
             match_indices,
         )
-    }
-
-    fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
-        contain_hashes(&self.map, hash_values)
     }
 
     fn is_empty(&self) -> bool {
@@ -272,6 +271,10 @@ impl Debug for JoinHashMapU64 {
 }
 
 impl JoinHashMapType for JoinHashMapU64 {
+    fn for_each_entry_hash(&self, f: &mut dyn FnMut(u64)) {
+        self.map.iter().for_each(|&(hash, _)| f(hash));
+    }
+
     fn extend_zero(&mut self, _: usize) {}
 
     fn update_from_iter<'a>(
@@ -311,10 +314,6 @@ impl JoinHashMapType for JoinHashMapU64 {
             input_indices,
             match_indices,
         )
-    }
-
-    fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
-        contain_hashes(&self.map, hash_values)
     }
 
     fn is_empty(&self) -> bool {
@@ -524,36 +523,9 @@ where
     None
 }
 
-pub fn contain_hashes<T>(map: &HashTable<(u64, T)>, hash_values: &[u64]) -> BooleanArray {
-    let buffer = BooleanBuffer::collect_bool(hash_values.len(), |i| {
-        let hash = hash_values[i];
-        map.find(hash, |(h, _)| hash == *h).is_some()
-    });
-    BooleanArray::new(buffer, None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_contain_hashes() {
-        let mut hash_map = JoinHashMapU32::with_capacity(10);
-        hash_map.update_from_iter(Box::new([10u64, 20u64, 30u64].iter().enumerate()), 0);
-
-        let probe_hashes = vec![10, 11, 20, 21, 30, 31];
-        let array = hash_map.contain_hashes(&probe_hashes);
-
-        assert_eq!(array.len(), probe_hashes.len());
-
-        for (i, &hash) in probe_hashes.iter().enumerate() {
-            if matches!(hash, 10 | 20 | 30) {
-                assert!(array.value(i), "Hash {hash} should exist in the map");
-            } else {
-                assert!(!array.value(i), "Hash {hash} should NOT exist in the map");
-            }
-        }
-    }
 
     #[test]
     fn test_get_matched_indices_skips_invalid_keys() {
