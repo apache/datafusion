@@ -2237,6 +2237,10 @@ fn build_predicate_expression<R: StatisticsResolver>(
         // Keep the existing per-value rewrite for lists within the configured
         // cap that do not use the compact representation. Compact pruning is
         // reserved for lists above the default threshold and covers IN/NOT IN.
+        let contains_null = in_list.list().iter().any(|item| {
+            item.downcast_ref::<phys_expr::Literal>()
+                .is_some_and(|literal| literal.value().is_null())
+        });
         if in_list.list().len() > MAX_IN_LIST_SIZE
             && in_list.list().len() <= max_in_list_size
             && let Some(pruning_expr) =
@@ -2275,14 +2279,26 @@ fn build_predicate_expression<R: StatisticsResolver>(
             );
         } else if !in_list.negated() && !in_list.list().is_empty() && max_in_list_size > 0
         {
-            return build_enclosing_range_in_list_expr(
+            if let Some(pruning_expr) = build_enclosing_range_in_list_expr(
                 in_list,
                 ctx,
                 required_columns,
                 properties,
-            )
-            .unwrap_or_else(|| unhandled_hook.handle(expr));
+            ) {
+                return pruning_expr;
+            }
+            // An unhandled NULL-bearing IN-list still loses the distinction
+            // between FALSE and UNKNOWN. It cannot support a full-match proof.
+            if contains_null {
+                properties.has_filter_semantics_only = true;
+            }
+            return unhandled_hook.handle(expr);
         } else {
+            // Preserve SQL filter semantics when an unsupported IN-list
+            // contains NULL, including oversized NOT IN lists.
+            if contains_null {
+                properties.has_filter_semantics_only = true;
+            }
             return unhandled_hook.handle(expr);
         }
     }
@@ -5126,18 +5142,16 @@ mod tests {
             if negated {
                 assert!(is_always_true(default.predicate_expr()), "{expr}");
                 assert_eq!(default.prune(&stats)?, [true, true]);
-                assert!(default.can_be_inverted_for_full_match());
             } else {
                 assert!(!is_always_true(default.predicate_expr()), "{expr}");
                 assert_eq!(default.prune(&stats)?, [true, false]);
-                assert!(!default.can_be_inverted_for_full_match());
             }
-            assert_eq!(
+            assert!(!default.can_be_inverted_for_full_match(), "{expr}");
+            assert!(
                 PruningPredicateBuilder::new()
                     .with_file_schema(Arc::clone(&schema))
                     .try_build_inverse(Arc::clone(&physical))?
-                    .is_some(),
-                negated,
+                    .is_none(),
                 "{expr}"
             );
 
