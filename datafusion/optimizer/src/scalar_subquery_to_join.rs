@@ -21,7 +21,7 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{Column, Result, ScalarValue, assert_or_internal_err, plan_err};
 use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
-use datafusion_expr::logical_plan::{JoinType, Subquery};
+use datafusion_expr::logical_plan::{JoinType, Projection, Subquery};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit, when};
 
 /// Optimizer rule that rewrites scalar subquery filters to joins and places an
@@ -68,6 +68,87 @@ impl ScalarSubqueryToJoin {
             .rewrite(&mut extract)
             .data()
             .map(|new_expr| (extract.sub_query_info, new_expr))
+    }
+    fn rewrite_projection(
+        &self,
+        projection: Projection,
+        config: &dyn OptimizerConfig,
+        physical_uncorrelated: bool,
+    ) -> Result<Transformed<LogicalPlan>> {
+        // Optimization: skip the rest of the rule and its copies if there
+        // are no scalar subqueries this rule should rewrite
+        if !projection
+            .expr
+            .iter()
+            .any(|expr| contains_scalar_subquery_to_rewrite(expr, physical_uncorrelated))
+        {
+            return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+        }
+
+        let mut all_subqueries = vec![];
+        let mut alias_to_index: HashMap<String, usize> = HashMap::new();
+        let mut rewrite_exprs: Vec<Expr> = Vec::with_capacity(projection.expr.len());
+        for (idx, expr) in projection.expr.iter().enumerate() {
+            let (subqueries, rewrite_expr) = self.extract_subquery_exprs(
+                expr,
+                config.alias_generator(),
+                physical_uncorrelated,
+            )?;
+            for (_, alias) in &subqueries {
+                alias_to_index.insert(alias.clone(), idx);
+            }
+            all_subqueries.extend(subqueries);
+            rewrite_exprs.push(rewrite_expr);
+        }
+        assert_or_internal_err!(
+            !all_subqueries.is_empty(),
+            "Expected subqueries not found in projection"
+        );
+        // iterate through all subqueries in predicate, turning each into a left join
+        let mut cur_input = projection.input.as_ref().clone();
+        for (subquery, alias) in all_subqueries {
+            if let Some((optimized_subquery, compensation_exprs)) =
+                build_join(&subquery, &cur_input, &alias)?
+            {
+                cur_input = optimized_subquery;
+                if !compensation_exprs.is_empty()
+                    && let Some(&idx) = alias_to_index.get(&alias)
+                {
+                    let new_expr = rewrite_exprs[idx]
+                        .clone()
+                        .transform_up(|expr| {
+                            if let Some(compensation_expr) = expr
+                                .try_as_col()
+                                .and_then(|col| compensation_exprs.get(col))
+                            {
+                                Ok(Transformed::yes(compensation_expr.clone()))
+                            } else {
+                                Ok(Transformed::no(expr))
+                            }
+                        })
+                        .data()?;
+                    rewrite_exprs[idx] = new_expr;
+                }
+            } else {
+                // if we can't handle all of the subqueries then bail for now
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            }
+        }
+
+        let mut proj_exprs = Vec::with_capacity(projection.expr.len());
+        for (expr, new_expr) in projection.expr.iter().zip(rewrite_exprs) {
+            let old_expr_name = expr.schema_name().to_string();
+            let new_expr_name = new_expr.schema_name().to_string();
+            if new_expr_name != old_expr_name {
+                proj_exprs.push(new_expr.alias(old_expr_name))
+            } else {
+                proj_exprs.push(new_expr);
+            }
+        }
+        let new_plan = LogicalPlanBuilder::from(cur_input)
+            .project(proj_exprs)?
+            .build()?;
+        Ok(Transformed::yes(new_plan))
     }
 }
 
@@ -144,79 +225,54 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                     .options()
                     .optimizer
                     .enable_physical_uncorrelated_scalar_subquery;
-                // Optimization: skip the rest of the rule and its copies if there
-                // are no scalar subqueries this rule should rewrite
-                if !projection.expr.iter().any(|expr| {
-                    contains_scalar_subquery_to_rewrite(expr, physical_uncorrelated)
-                }) {
-                    return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+                self.rewrite_projection(projection, config, physical_uncorrelated)
+            }
+            LogicalPlan::Values(values) => {
+                // `VALUES` rows are evaluated eagerly during physical planning, so
+                // `ScalarSubqueryExec` cannot populate them at runtime. Lower any
+                // `VALUES` containing scalar subqueries into per-row projections
+                // over a single-row `EmptyRelation` and rewrite their subqueries
+                // into joins.
+                if !values
+                    .values
+                    .iter()
+                    .flatten()
+                    .any(|expr| contains_scalar_subquery_to_rewrite(expr, false))
+                {
+                    return Ok(Transformed::no(LogicalPlan::Values(values)));
                 }
 
-                let mut all_subqueries = vec![];
-                let mut alias_to_index: HashMap<String, usize> = HashMap::new();
-                let mut rewrite_exprs: Vec<Expr> =
-                    Vec::with_capacity(projection.expr.len());
-                for (idx, expr) in projection.expr.iter().enumerate() {
-                    let (subqueries, rewrite_expr) = self.extract_subquery_exprs(
-                        expr,
-                        config.alias_generator(),
-                        physical_uncorrelated,
-                    )?;
-                    for (_, alias) in &subqueries {
-                        alias_to_index.insert(alias.clone(), idx);
-                    }
-                    all_subqueries.extend(subqueries);
-                    rewrite_exprs.push(rewrite_expr);
-                }
-                assert_or_internal_err!(
-                    !all_subqueries.is_empty(),
-                    "Expected subqueries not found in projection"
-                );
-                // iterate through all subqueries in predicate, turning each into a left join
-                let mut cur_input = projection.input.as_ref().clone();
-                for (subquery, alias) in all_subqueries {
-                    if let Some((optimized_subquery, compensation_exprs)) =
-                        build_join(&subquery, &cur_input, &alias)?
-                    {
-                        cur_input = optimized_subquery;
-                        if !compensation_exprs.is_empty()
-                            && let Some(&idx) = alias_to_index.get(&alias)
-                        {
-                            let new_expr = rewrite_exprs[idx]
-                                .clone()
-                                .transform_up(|expr| {
-                                    if let Some(compensation_expr) = expr
-                                        .try_as_col()
-                                        .and_then(|col| compensation_exprs.get(col))
-                                    {
-                                        Ok(Transformed::yes(compensation_expr.clone()))
-                                    } else {
-                                        Ok(Transformed::no(expr))
-                                    }
-                                })
-                                .data()?;
-                            rewrite_exprs[idx] = new_expr;
+                let mut row_plans = Vec::with_capacity(values.values.len());
+                for row in &values.values {
+                    let row_exprs = row
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, expr)| {
+                            let (qualifier, field) = values.schema.qualified_field(idx);
+                            expr.clone()
+                                .alias_qualified(qualifier.cloned(), field.name())
+                        })
+                        .collect::<Vec<_>>();
+                    let row_plan = LogicalPlanBuilder::empty(true)
+                        .project(row_exprs)?
+                        .build()?;
+                    let rewritten = match row_plan {
+                        LogicalPlan::Projection(proj) => {
+                            self.rewrite_projection(proj, config, false)?.data
                         }
-                    } else {
-                        // if we can't handle all of the subqueries then bail for now
-                        return Ok(Transformed::no(LogicalPlan::Projection(projection)));
-                    }
+                        other => other,
+                    };
+                    row_plans.push(rewritten);
                 }
 
-                let mut proj_exprs = Vec::with_capacity(projection.expr.len());
-                for (expr, new_expr) in projection.expr.iter().zip(rewrite_exprs) {
-                    let old_expr_name = expr.schema_name().to_string();
-                    let new_expr_name = new_expr.schema_name().to_string();
-                    if new_expr_name != old_expr_name {
-                        proj_exprs.push(new_expr.alias(old_expr_name))
-                    } else {
-                        proj_exprs.push(new_expr);
-                    }
+                let mut iter = row_plans.into_iter();
+                let mut combined = iter.next().expect("non-empty VALUES");
+                for row_plan in iter {
+                    combined = LogicalPlanBuilder::from(combined)
+                        .union(row_plan)?
+                        .build()?;
                 }
-                let new_plan = LogicalPlanBuilder::from(cur_input)
-                    .project(proj_exprs)?
-                    .build()?;
-                Ok(Transformed::yes(new_plan))
+                Ok(Transformed::yes(combined))
             }
 
             plan => Ok(Transformed::no(plan)),
@@ -1336,6 +1392,35 @@ mod tests {
                   Projection: n, orders.o_custkey, __always_true [n:Int64;N, o_custkey:Int64, __always_true:Boolean]
                     Aggregate: groupBy=[[orders.o_custkey, Boolean(true) AS __always_true]], aggr=[[max(orders.o_custkey) AS n]] [o_custkey:Int64, __always_true:Boolean, n:Int64;N]
                       TableScan: orders [o_orderkey:Int64, o_custkey:Int64, o_orderstatus:Utf8, o_totalprice:Float64;N]
+        "
+        )
+    }
+
+    #[test]
+    fn values_with_uncorrelated_scalar_subquery() -> Result<()> {
+        let sq = Arc::new(
+            LogicalPlanBuilder::from(scan_tpch_table("orders"))
+                .aggregate(
+                    Vec::<Expr>::new(),
+                    vec![max(col("orders.o_custkey")).alias("m")],
+                )?
+                .project(vec![col("m")])?
+                .build()?,
+        );
+        let plan =
+            LogicalPlanBuilder::values(vec![vec![scalar_subquery(sq), lit(5i64)]])?
+                .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: __scalar_sq_1.m AS column1, Int64(5) AS column2 [column1:Int64;N, column2:Int64]
+          Left Join:  Filter: Boolean(true) [m:Int64;N]
+            EmptyRelation: rows=1 []
+            SubqueryAlias: __scalar_sq_1 [m:Int64;N]
+              Projection: m [m:Int64;N]
+                Aggregate: groupBy=[[]], aggr=[[max(orders.o_custkey) AS m]] [m:Int64;N]
+                  TableScan: orders [o_orderkey:Int64, o_custkey:Int64, o_orderstatus:Utf8, o_totalprice:Float64;N]
         "
         )
     }
