@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use datafusion_common::{Result, not_impl_err};
+use datafusion_expr::GroupsAccumulator;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
@@ -20,7 +21,9 @@ use datafusion_expr::{
 };
 use datafusion_macros::user_doc;
 
-use crate::approx_percentile_cont::ApproxPercentileAccumulator;
+use crate::approx_percentile_cont::{
+    ApproxPercentileAccumulator, ApproxPercentileGroupsAccumulator,
+};
 use crate::utils::{PercentileParam, PercentileParamState};
 
 make_udaf_expr_and_func!(
@@ -70,6 +73,17 @@ impl ApproxMedian {
                 Volatility::Immutable,
             ),
         }
+    }
+
+    fn create_accumulator(data_type: &DataType) -> ApproxPercentileAccumulator {
+        ApproxPercentileAccumulator::new(
+            PercentileParam {
+                aggregate_fn_name: "APPROX_MEDIAN".to_string(),
+                state: PercentileParamState::Resolved(0.5_f64),
+                is_desc: false,
+            },
+            data_type.clone(),
+        )
     }
 }
 
@@ -126,15 +140,25 @@ impl AggregateUDFImpl for ApproxMedian {
         if acc_args.expr_fields[0].data_type().is_null() {
             Ok(Box::new(NoopAccumulator::default()))
         } else {
-            Ok(Box::new(ApproxPercentileAccumulator::new(
-                PercentileParam {
-                    aggregate_fn_name: "APPROX_MEDIAN".to_string(),
-                    state: PercentileParamState::Resolved(0.5_f64),
-                    is_desc: false,
-                },
-                acc_args.expr_fields[0].data_type().clone(),
+            Ok(Box::new(Self::create_accumulator(
+                acc_args.expr_fields[0].data_type(),
             )))
         }
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        // `ApproxPercentileAccumulator` misreads an ORDER BY column as its percentile
+        !args.is_distinct
+            && args.order_bys.is_empty()
+            && args.expr_fields[0].data_type().is_floating()
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        let acc = Self::create_accumulator(args.expr_fields[0].data_type());
+        Ok(Box::new(ApproxPercentileGroupsAccumulator::new(acc)))
     }
 
     fn documentation(&self) -> Option<&Documentation> {
