@@ -895,6 +895,43 @@ fn test_type_union_coercion_prefers_finer_timestamp_unit() {
     );
 }
 
+/// Struct fields are matched by name, so each field's nullability must come
+/// from the same-named field on the other side, not the one at the same position.
+/// See <https://github.com/apache/datafusion/issues/26296>.
+#[test]
+fn test_type_union_resolution_struct_reordered_fields() {
+    let struct_type = |fields: Vec<Field>| DataType::Struct(Fields::from(fields));
+    let lhs = struct_type(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let rhs = struct_type(vec![
+        Field::new("b", DataType::Int32, true),
+        Field::new("a", DataType::Int32, false),
+    ]);
+
+    assert_eq!(
+        type_union_resolution(&[lhs.clone(), rhs.clone()]),
+        Some(struct_type(vec![
+            Field::new("b", DataType::Int32, true),
+            Field::new("a", DataType::Int32, false),
+        ]))
+    );
+    assert_eq!(
+        type_union_resolution(&[rhs, lhs.clone()]),
+        Some(struct_type(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, true),
+        ]))
+    );
+
+    let other_names = struct_type(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
+    ]);
+    assert_eq!(type_union_resolution(&[lhs, other_names]), None);
+}
+
 /// Tests that `type_union_resolution` unifies Map types by recursing into the
 /// key/value types, so a Map whose value type is Null (e.g. `MAP {'k': NULL}`)
 /// unifies with a concretely-typed Map in a VALUES list.
