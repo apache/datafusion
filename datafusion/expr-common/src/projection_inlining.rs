@@ -21,8 +21,10 @@ pub const MAX_PROJECTION_INLINING_BLOAT: usize = 100;
 /// Decides which predicates must stay above a projection because inlining the
 /// projected expressions would copy them too many times.
 ///
-/// The columns are generic, so that logical and physical optimizer rules can
-/// share this decision. The logical `PushDownFilter` rule uses it.
+/// The logical `PushDownFilter` rule and the physical
+/// `ProjectionExec::gather_filters_for_pushdown` both call this function. If
+/// they used different rules, the physical optimizer could push down a filter
+/// that the logical optimizer kept above.
 ///
 /// `references[i]` maps each projected column that predicate `i` uses to the
 /// number of uses. `kept_columns` holds the columns that predicates which cannot
