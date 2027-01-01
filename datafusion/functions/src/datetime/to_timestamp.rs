@@ -10,14 +10,16 @@ use arrow::array::{
     Array, Decimal128Array, Float16Array, Float32Array, Float64Array,
     TimestampNanosecondArray,
 };
+use arrow::compute::CastOptions;
 use arrow::datatypes::DataType::*;
-use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+use arrow::datatypes::TimeUnit::{self, Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{
     ArrowTimestampType, DECIMAL128_MAX_PRECISION, DataType, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarType, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
@@ -586,6 +588,10 @@ impl ScalarUDFImpl for ToTimestampSecondsFunc {
         Ok(is_integer_input(input) && input[0].strictly_order_preserving)
     }
 
+    fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
+        evaluate_to_timestamp_bounds(input, Second, self.timezone.as_ref())
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -670,6 +676,10 @@ impl ScalarUDFImpl for ToTimestampMillisFunc {
     fn strictly_order_preserving(&self, input: &[ExprProperties]) -> Result<bool> {
         // A lossless cast cannot restore strictness lost by its input.
         Ok(is_integer_input(input) && input[0].strictly_order_preserving)
+    }
+
+    fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
+        evaluate_to_timestamp_bounds(input, Millisecond, self.timezone.as_ref())
     }
 
     fn documentation(&self) -> Option<&Documentation> {
@@ -758,6 +768,10 @@ impl ScalarUDFImpl for ToTimestampMicrosFunc {
         Ok(is_integer_input(input) && input[0].strictly_order_preserving)
     }
 
+    fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
+        evaluate_to_timestamp_bounds(input, Microsecond, self.timezone.as_ref())
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -844,6 +858,10 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
         Ok(is_integer_input(input) && input[0].strictly_order_preserving)
     }
 
+    fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
+        evaluate_to_timestamp_bounds(input, Nanosecond, self.timezone.as_ref())
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -854,6 +872,28 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
 /// Strict ordering of the full expression still depends on the input expression.
 fn is_integer_input(input: &[ExprProperties]) -> bool {
     matches!(input, [value] if value.range.data_type().is_integer())
+}
+
+fn evaluate_to_timestamp_bounds(
+    input: &[&Interval],
+    unit: TimeUnit,
+    timezone: Option<&Arc<str>>,
+) -> Result<Interval> {
+    let target_type = Timestamp(unit, timezone.cloned());
+    let [value] = input else {
+        return Interval::make_unbounded(&target_type);
+    };
+    if !value.data_type().is_integer() {
+        return Interval::make_unbounded(&target_type);
+    }
+    let cast_options = CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+    match value.cast_to(&target_type, &cast_options) {
+        Ok(interval) => Ok(interval),
+        Err(_) => Interval::make_unbounded(&target_type),
+    }
 }
 
 fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
@@ -999,6 +1039,40 @@ mod tests {
             ),
         ];
         udfs
+    }
+
+    #[test]
+    fn test_evaluate_bounds_timestamp_units() -> Result<()> {
+        let input = Interval::make(Some(-123_i64), Some(456))?;
+        for timezone in [None, Some("America/New_York")] {
+            let mut config = ConfigOptions::default();
+            config.execution.time_zone = timezone.map(str::parse).transpose()?;
+            let expected_tz = timezone.map(Arc::<str>::from);
+            let cases: [(&dyn ScalarUDFImpl, TimeUnit); 4] = [
+                (&ToTimestampSecondsFunc::new_with_config(&config), Second),
+                (
+                    &ToTimestampMillisFunc::new_with_config(&config),
+                    Millisecond,
+                ),
+                (
+                    &ToTimestampMicrosFunc::new_with_config(&config),
+                    Microsecond,
+                ),
+                (&ToTimestampNanosFunc::new_with_config(&config), Nanosecond),
+            ];
+            for (udf, unit) in cases {
+                let bounds = udf.evaluate_bounds(&[&input])?;
+                assert_eq!(
+                    bounds.lower().try_as_timestamp(),
+                    Some((-123, unit, expected_tz.as_ref()))
+                );
+                assert_eq!(
+                    bounds.upper().try_as_timestamp(),
+                    Some((456, unit, expected_tz.as_ref()))
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
