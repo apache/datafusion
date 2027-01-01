@@ -21,14 +21,15 @@ use crate::{
 };
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBufferBuilder, FixedSizeListArray, Int64Array,
-    LargeListArray, LargeListViewArray, ListArray, ListViewArray, PrimitiveArray, Scalar,
-    StructArray, new_null_array,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanBufferBuilder,
+    FixedSizeListArray, Int64Array, LargeListArray, LargeListViewArray, ListArray,
+    ListViewArray, NullBufferBuilder, PrimitiveArray, Scalar, StructArray, UInt32Array,
 };
+use arrow::buffer::ScalarBuffer;
 use arrow::compute::kernels::length::length;
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{cast, is_not_null, kernels, sum};
-use arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef, UInt32Type};
 use arrow::record_batch::RecordBatch;
 use arrow_ord::cmp::lt;
 use async_trait::async_trait;
@@ -830,6 +831,7 @@ pub struct ListUnnest {
 ///
 /// The returned array will has the same size as the input batch
 /// and only contains original columns that are not being unnested.
+#[inline(never)]
 fn list_unnest_at_level(
     batch: &[ArrayRef],
     list_type_unnests: &[ListUnnest],
@@ -889,8 +891,6 @@ fn list_unnest_at_level(
     let unnested_temp_arrays =
         unnest_list_arrays(arrs_to_unnest.as_ref(), unnested_length, total_length)?;
 
-    // Create the take indices array for other columns
-    let take_indices = create_take_indices(unnested_length, total_length);
     unnested_temp_arrays
         .into_iter()
         .zip(list_unnest_specs.iter())
@@ -919,7 +919,8 @@ fn list_unnest_at_level(
 
     // Dimension of arrays in batch is untouched, but the values are repeated
     // as the side effect of unnesting
-    let ret = repeat_arrs_from_indices(batch, &take_indices, &repeat_mask)?;
+    let ret =
+        repeat_arrs_from_lengths(batch, unnested_length, total_length, &repeat_mask)?;
 
     Ok(Some(ret))
 }
@@ -1255,36 +1256,108 @@ impl ListArrayType for LargeListViewArray {
     }
 }
 
+// Because every non-null row has `value_length <= target_length`, an exact match between
+// the contiguous offset span and `total_length` proves zero NULL padding is needed.
+fn try_unnest_contiguous_slice(
+    list_array: &ArrayRef,
+    total_length: usize,
+) -> Option<ArrayRef> {
+    if list_array.null_count() > 0 || list_array.is_empty() {
+        return None;
+    }
+    let (values, start, span) = match list_array.data_type() {
+        DataType::List(_) => {
+            let a = list_array.as_list::<i32>();
+            let o = a.value_offsets();
+            (
+                a.values(),
+                usize::try_from(o[0]).ok()?,
+                usize::try_from(o[a.len()] - o[0]).ok()?,
+            )
+        }
+        DataType::LargeList(_) => {
+            let a = list_array.as_list::<i64>();
+            let o = a.value_offsets();
+            (
+                a.values(),
+                usize::try_from(o[0]).ok()?,
+                usize::try_from(o[a.len()] - o[0]).ok()?,
+            )
+        }
+        DataType::FixedSizeList(_, n) => {
+            let a = list_array.as_fixed_size_list();
+            let start = a.value_offset_at(0);
+            (
+                a.values(),
+                start,
+                a.len().checked_mul(usize::try_from(*n).ok()?)?,
+            )
+        }
+        _ => return None,
+    };
+    (span == total_length).then(|| values.slice(start, total_length))
+}
+
 /// Unnest multiple list arrays according to the length array.
 fn unnest_list_arrays(
     list_arrays: &[ArrayRef],
     length_array: &PrimitiveArray<Int64Type>,
     capacity: usize,
 ) -> Result<Vec<ArrayRef>> {
-    let typed_arrays = list_arrays
+    list_arrays
         .iter()
-        .map(|list_array| match list_array.data_type() {
-            DataType::List(_) => Ok(list_array.as_list::<i32>() as &dyn ListArrayType),
-            DataType::LargeList(_) => {
-                Ok(list_array.as_list::<i64>() as &dyn ListArrayType)
+        .map(|list_array| {
+            if let Some(sliced) = try_unnest_contiguous_slice(list_array, capacity) {
+                return Ok(sliced);
             }
-            DataType::FixedSizeList(_, _) => {
-                Ok(list_array.as_fixed_size_list() as &dyn ListArrayType)
-            }
-            DataType::ListView(_) => {
-                Ok(list_array.as_list_view::<i32>() as &dyn ListArrayType)
-            }
-            DataType::LargeListView(_) => {
-                Ok(list_array.as_list_view::<i64>() as &dyn ListArrayType)
-            }
-            other => exec_err!("Invalid unnest datatype {other }"),
+            let typed: &dyn ListArrayType = match list_array.data_type() {
+                DataType::List(_) => list_array.as_list::<i32>(),
+                DataType::LargeList(_) => list_array.as_list::<i64>(),
+                DataType::FixedSizeList(_, _) => list_array.as_fixed_size_list(),
+                DataType::ListView(_) => list_array.as_list_view::<i32>(),
+                DataType::LargeListView(_) => list_array.as_list_view::<i64>(),
+                other => return exec_err!("Invalid unnest datatype {other }"),
+            };
+            unnest_list_array(typed, length_array, capacity)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
 
-    typed_arrays
-        .iter()
-        .map(|list_array| unnest_list_array(*list_array, length_array, capacity))
-        .collect::<Result<_>>()
+fn take_list_values<T: ArrowPrimitiveType>(
+    list_array: &dyn ListArrayType,
+    length_array: &PrimitiveArray<Int64Type>,
+    capacity: usize,
+    cast: impl Fn(i64) -> T::Native,
+) -> Result<ArrayRef> {
+    let has_nulls = list_array.null_count() > 0;
+    let zero = cast(0);
+    let mut indices = Vec::<T::Native>::with_capacity(capacity);
+    let mut nulls = NullBufferBuilder::new(capacity);
+    for (row, &target_length) in length_array.values().iter().enumerate() {
+        let mut value_length = 0;
+        if !has_nulls || !list_array.is_null(row) {
+            let (start, end) = list_array.value_offsets(row);
+            value_length = end - start;
+            indices.extend((start..end).map(&cast));
+            nulls.append_n_non_nulls(value_length as usize);
+        }
+        debug_assert!(
+            value_length <= target_length,
+            "value length is beyond the longest length"
+        );
+        let pad = (target_length - value_length) as usize;
+        if pad > 0 {
+            indices.resize(indices.len() + pad, zero);
+            nulls.append_n_nulls(pad);
+        }
+    }
+    let take_indices =
+        PrimitiveArray::<T>::new(ScalarBuffer::from(indices), nulls.finish());
+    Ok(kernels::take::take(
+        list_array.values(),
+        &take_indices,
+        None,
+    )?)
 }
 
 /// Unnest a list array according the target length array.
@@ -1312,32 +1385,11 @@ fn unnest_list_array(
     length_array: &PrimitiveArray<Int64Type>,
     capacity: usize,
 ) -> Result<ArrayRef> {
-    let values = list_array.values();
-    let mut take_indices_builder = PrimitiveArray::<Int64Type>::builder(capacity);
-    for row in 0..list_array.len() {
-        let mut value_length = 0;
-        if !list_array.is_null(row) {
-            let (start, end) = list_array.value_offsets(row);
-            value_length = end - start;
-            for i in start..end {
-                take_indices_builder.append_value(i)
-            }
-        }
-        let target_length = length_array.value(row);
-        debug_assert!(
-            value_length <= target_length,
-            "value length is beyond the longest length"
-        );
-        // Pad with NULL values
-        for _ in value_length..target_length {
-            take_indices_builder.append_null();
-        }
+    if u32::try_from(list_array.values().len()).is_ok() {
+        take_list_values::<UInt32Type>(list_array, length_array, capacity, |i| i as u32)
+    } else {
+        take_list_values::<Int64Type>(list_array, length_array, capacity, |i| i)
     }
-    Ok(kernels::take::take(
-        &values,
-        &take_indices_builder.finish(),
-        None,
-    )?)
 }
 
 /// Creates take indices that will be used to expand all columns except for the list type
@@ -1375,8 +1427,7 @@ fn create_take_indices(
 /// Create a batch of arrays based on an input `batch` and a `indices` array.
 /// The `indices` array is used by the take kernel to repeat values in the arrays
 /// that are marked with `true` in the `repeat_mask`. Arrays marked with `false`
-/// in the `repeat_mask` will be replaced with arrays filled with nulls of the
-/// appropriate length.
+/// in the `repeat_mask` are passed through via `Arc::clone` and overwritten in `build_batch`.
 ///
 /// For example if we have the following batch:
 ///
@@ -1415,22 +1466,39 @@ fn create_take_indices(
 ///
 /// The final batch will look like:
 ///
-/// ```ignore
+/// ```text
 /// c1: 1, null, 2, 3, 4, null, 5, 6  // Repeated using `indices`
-/// c2: null, null, null, null, null, null, null, null  // Replaced with nulls
-fn repeat_arrs_from_indices(
+/// c2: (unchanged placeholder, overwritten by unnested column in `build_batch`)
+/// ```
+fn repeat_arrs_from_lengths(
     batch: &[ArrayRef],
-    indices: &PrimitiveArray<Int64Type>,
+    length_array: &PrimitiveArray<Int64Type>,
+    total_length: usize,
     repeat_mask: &[bool],
 ) -> Result<Vec<Arc<dyn Array>>> {
+    if !repeat_mask.iter().any(|&repeat| repeat)
+        || (total_length == length_array.len()
+            && length_array.values().iter().all(|&len| len == 1))
+    {
+        return Ok(batch.to_vec());
+    }
+    let indices: ArrayRef = if u32::try_from(length_array.len()).is_ok() {
+        let mut idx = Vec::<u32>::with_capacity(total_length);
+        for (index, &repeat) in length_array.values().iter().enumerate() {
+            idx.resize(idx.len() + repeat as usize, index as u32);
+        }
+        Arc::new(UInt32Array::new(ScalarBuffer::from(idx), None))
+    } else {
+        Arc::new(create_take_indices(length_array, total_length))
+    };
     batch
         .iter()
         .zip(repeat_mask.iter())
         .map(|(arr, &repeat)| {
             if repeat {
-                Ok(kernels::take::take(arr, indices, None)?)
+                Ok(kernels::take::take(arr, indices.as_ref(), None)?)
             } else {
-                Ok(new_null_array(arr.data_type(), arr.len()))
+                Ok(Arc::clone(arr))
             }
         })
         .collect()
