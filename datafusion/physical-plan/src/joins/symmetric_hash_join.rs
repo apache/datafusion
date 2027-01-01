@@ -1553,7 +1553,7 @@ impl OneSideHashJoiner {
                     probe_side_sorted_filter_expr.interval().clone(),
                 ),
             ]);
-            Ok(graph.evaluate_bounds()? == &Interval::FALSE)
+            graph.is_certainly_false()
         };
 
         // NULL and NaN do not bound an interval, so a prefix that ends with one proves

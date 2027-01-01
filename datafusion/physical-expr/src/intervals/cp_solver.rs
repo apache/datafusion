@@ -206,26 +206,29 @@ impl ExprIntervalGraphNode {
     /// Computes the bounds of this node from the bounds of its children.
     ///
     /// Interval endpoints order -0.0 before 0.0 while SQL comparisons treat them as
-    /// equal, so comparisons see both as 0.0.
+    /// equal. So comparisons see both as 0.0, and a divisor that can be one of them can
+    /// also be the other.
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
-        let is_comparison = self
-            .expr
-            .downcast_ref::<BinaryExpr>()
-            .is_some_and(|expr| expr.op().supports_propagation());
-        if !is_comparison || !children.iter().any(|c| c.data_type().is_floating()) {
-            return self.expr.evaluate_bounds(children);
+        let is_floating = children.iter().any(|c| c.data_type().is_floating());
+        match self.expr.downcast_ref::<BinaryExpr>().map(|expr| expr.op()) {
+            Some(op) if is_floating && op.supports_propagation() => {
+                let children = children
+                    .iter()
+                    .map(|child| {
+                        Interval::try_new(
+                            child.lower().clone().normalize(),
+                            child.upper().clone().normalize(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.expr
+                    .evaluate_bounds(&children.iter().collect::<Vec<_>>())
+            }
+            Some(Operator::Divide) if children[1].data_type().is_floating() => self
+                .expr
+                .evaluate_bounds(&[children[0], &include_both_zeros(children[1])?]),
+            _ => self.expr.evaluate_bounds(children),
         }
-        let children = children
-            .iter()
-            .map(|child| {
-                Interval::try_new(
-                    child.lower().clone().normalize(),
-                    child.upper().clone().normalize(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.expr
-            .evaluate_bounds(&children.iter().collect::<Vec<_>>())
     }
 
     /// This function creates a DAEG node from DataFusion's [`ExprTreeNode`]
@@ -241,6 +244,73 @@ impl ExprIntervalGraphNode {
             expr.data_type(schema)
                 .and_then(|dt| Self::new_unbounded(expr, &dt))
         }
+    }
+}
+
+/// Extends a floating-point interval that ends at one zero to include the other one.
+fn include_both_zeros(interval: &Interval) -> Result<Interval> {
+    let zero = ScalarValue::new_zero(&interval.data_type())?;
+    let neg_zero = zero.arithmetic_negate()?;
+    let (lower, upper) = (interval.lower().clone(), interval.upper().clone());
+    Interval::try_new(
+        if lower == zero {
+            neg_zero.clone()
+        } else {
+            lower
+        },
+        if upper == neg_zero { zero } else { upper },
+    )
+}
+
+/// Splits a floating-point interval that includes zero into its negative and positive
+/// values. Returns `None` for any other interval.
+fn split_at_zero(interval: &Interval) -> Result<Option<[Interval; 2]>> {
+    if !interval.data_type().is_floating() {
+        return Ok(None);
+    }
+    let interval = include_both_zeros(interval)?;
+    let zero = ScalarValue::new_zero(&interval.data_type())?;
+    if !interval.contains_value(&zero)? {
+        return Ok(None);
+    }
+    Ok(Some([
+        Interval::try_new(interval.lower().clone(), zero.arithmetic_negate()?)?,
+        Interval::try_new(zero, interval.upper().clone())?,
+    ]))
+}
+
+/// Divides `dividend` by either `[x, -0.0]` or `[0.0, x]`.
+///
+/// [`Interval::div`] treats both as spanning zero. If the signs of zero are told apart,
+/// the quotient has one sign and is unbounded only in that direction.
+fn divide_by_one_sign(dividend: &Interval, divisor: &Interval) -> Result<Interval> {
+    let dt = dividend.data_type();
+    let zero = ScalarValue::new_zero(&dt)?;
+    let unbounded = ScalarValue::try_from(&dt)?;
+    let (smallest, dividend_is_positive) = if dividend.lower() > &zero {
+        (dividend.lower(), true)
+    } else if !dividend.upper().is_null() && dividend.upper().clone().normalize() < zero {
+        (dividend.upper(), false)
+    } else {
+        // 0.0 / 0.0 is NaN.
+        return Interval::make_unbounded(&dt);
+    };
+    let divisor_is_positive = divisor.lower() == &zero;
+    let largest = if divisor_is_positive {
+        divisor.upper()
+    } else {
+        divisor.lower()
+    };
+    // This is a value the filter itself can compute, so it needs no rounding margin.
+    let closest_to_zero = if largest.is_null() {
+        zero
+    } else {
+        smallest.div(largest)?
+    };
+    if dividend_is_positive == divisor_is_positive {
+        Interval::try_new(closest_to_zero, unbounded)
+    } else {
+        Interval::try_new(unbounded, closest_to_zero)
     }
 }
 
@@ -674,8 +744,20 @@ impl ExprIntervalGraph {
     /// )
     /// ```
     pub fn evaluate_bounds(&mut self) -> Result<&Interval> {
+        self.evaluate_bounds_with_divisor(None)
+    }
+
+    /// Evaluates the graph like [`Self::evaluate_bounds`]. If `one_signed_divisor` is
+    /// given, that node keeps its interval, which must come from [`split_at_zero`].
+    fn evaluate_bounds_with_divisor(
+        &mut self,
+        one_signed_divisor: Option<NodeIndex>,
+    ) -> Result<&Interval> {
         let mut dfs = DfsPostOrder::new(&self.graph, self.root);
         while let Some(node) = dfs.next(&self.graph) {
+            if Some(node) == one_signed_divisor {
+                continue;
+            }
             let neighbors = self.graph.neighbors_directed(node, Outgoing);
             let mut children_intervals = neighbors
                 .map(|child| self.graph[child].interval())
@@ -685,11 +767,71 @@ impl ExprIntervalGraph {
             if !children_intervals.is_empty() {
                 // Reverse to align with `PhysicalExpr`'s children:
                 children_intervals.reverse();
-                self.graph[node].interval =
-                    self.graph[node].evaluate_bounds(&children_intervals)?;
+                self.graph[node].interval = if one_signed_divisor.is_some()
+                    && self.divisor(node) == one_signed_divisor
+                {
+                    divide_by_one_sign(children_intervals[0], children_intervals[1])?
+                } else {
+                    self.graph[node].evaluate_bounds(&children_intervals)?
+                };
             }
         }
         Ok(self.graph[self.root].interval())
+    }
+
+    /// Returns true if the expression cannot be true for any values in the intervals
+    /// given to [`Self::assign_intervals`].
+    ///
+    /// This proves more than comparing [`Self::evaluate_bounds`] with
+    /// [`Interval::FALSE`]. Dividing by a range that spans zero gives a negative and a
+    /// positive range with a gap between them, which a single interval cannot express.
+    /// Here both signs of a floating-point divisor are checked separately.
+    ///
+    /// For example, `100 / b` is negative or at least 1.11 for all `b <= 90`, so it
+    /// cannot be 1.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_certainly_false(&mut self) -> Result<bool> {
+        if self.evaluate_bounds()? == &Interval::FALSE {
+            return Ok(true);
+        }
+        // Checking one divisor changes the intervals of the others, so collect them first.
+        let divisors = self
+            .graph
+            .node_indices()
+            .filter_map(|node| self.divisor(node))
+            .map(|divisor| (divisor, self.graph[divisor].interval.clone()))
+            .collect::<Vec<_>>();
+        for (divisor, original) in divisors {
+            let Some(signs) = split_at_zero(&original)? else {
+                continue;
+            };
+            let mut is_false = true;
+            for sign in signs {
+                self.graph[divisor].interval = sign;
+                is_false = is_false
+                    && self.evaluate_bounds_with_divisor(Some(divisor))?
+                        == &Interval::FALSE;
+            }
+            self.graph[divisor].interval = original;
+            if is_false {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns the right child of `node` if it is a division.
+    fn divisor(&self, node: NodeIndex) -> Option<NodeIndex> {
+        let expr = self.graph[node].expr.downcast_ref::<BinaryExpr>()?;
+        // Children are stored in reverse order.
+        (expr.op() == &Operator::Divide)
+            .then(|| self.graph.neighbors_directed(node, Outgoing).next())?
     }
 
     /// Updates/shrinks bounds for leaf expressions using interval arithmetic
@@ -850,7 +992,7 @@ fn reverse_tuple<T, U>((first, second): (T, U)) -> (U, T) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expressions::Column;
+    use crate::expressions::{Column, binary, col, lit};
     use crate::intervals::test_utils::gen_conjunctive_numerical_expr;
 
     use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
@@ -2196,6 +2338,116 @@ mod tests {
                     "{left:?} {op} {right:?}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_certainly_false_checks_both_signs_of_divisor() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+        let binary = |l: &Arc<dyn PhysicalExpr>, op, r: &Arc<dyn PhysicalExpr>| {
+            binary(Arc::clone(l), op, Arc::clone(r), &schema)
+        };
+        let ratio = binary(&a, Operator::Divide, &b)?;
+        let inverse = binary(&b, Operator::Divide, &a)?;
+        let window = |ratio| -> Result<_> {
+            let lower = binary(ratio, Operator::GtEq, &lit(0.9))?;
+            let upper = binary(ratio, Operator::LtEq, &lit(1.1))?;
+            binary(&lower, Operator::And, &upper)
+        };
+        let near_one = window(&ratio)?;
+        let shifted_b = binary(&b, Operator::Plus, &lit(1.0))?;
+        let shifted = binary(&a, Operator::Divide, &shifted_b)?;
+        let near_one_shifted = window(&shifted)?;
+        let huge = binary(&ratio, Operator::Gt, &lit(1e300))?;
+        let very_negative = binary(&ratio, Operator::Lt, &lit(-1000.0))?;
+        let near_one_or_zero = binary(
+            &near_one,
+            Operator::Or,
+            &binary(&b, Operator::Eq, &lit(0.0))?,
+        )?;
+        let two_divisors = binary(&near_one, Operator::And, &window(&inverse)?)?;
+
+        // Two divisors where one depends on the other, in both orders.
+        let offset_b = binary(&b, Operator::Plus, &lit(50.0))?;
+        let offset_ratio = binary(&a, Operator::Divide, &offset_b)?;
+        let and_bounded = |window, ratio| -> Result<_> {
+            let bounded = binary(ratio, Operator::LtEq, &lit(1e300))?;
+            Ok([
+                binary(window, Operator::And, &bounded)?,
+                binary(&bounded, Operator::And, window)?,
+            ])
+        };
+        let near_one_offset = window(&offset_ratio)?;
+        let [window_first, window_last] = and_bounded(&near_one, &offset_ratio)?;
+        let [offset_first, offset_last] = and_bounded(&near_one_offset, &ratio)?;
+
+        let point = |x| (Some(x), Some(x));
+        let cases = [
+            (&near_one, point(100.0), (None, Some(90.0)), true),
+            (&near_one, point(100.0), (None, Some(100.0)), false),
+            (&near_one, point(100.0), (Some(-90.0), None), false),
+            (&near_one, point(-100.0), (Some(-90.0), None), true),
+            (&near_one, point(-100.0), (Some(-100.0), None), false),
+            (&near_one, (Some(100.0), None), (None, Some(90.0)), true),
+            (&near_one_shifted, point(100.0), (None, Some(80.0)), true),
+            (&near_one_shifted, point(100.0), (None, Some(90.0)), false),
+            // The dividend can be close to zero as well.
+            (
+                &near_one,
+                (Some(0.0), Some(100.0)),
+                (None, Some(90.0)),
+                false,
+            ),
+            (
+                &near_one,
+                (Some(-1.0), Some(100.0)),
+                (None, Some(90.0)),
+                false,
+            ),
+            // Only zero itself is left on one side.
+            (&near_one, point(100.0), (Some(-5.0), Some(0.0)), true),
+            (&near_one, point(100.0), point(0.0), true),
+            (&near_one, point(100.0), point(-0.0), true),
+            // Dividing by zero gives an infinity, whose sign depends on both operands.
+            (&huge, point(1e-300), (Some(0.0), Some(1.0)), false),
+            (&huge, point(1e-300), (Some(-1.0), Some(-0.0)), false),
+            (&very_negative, point(1.0), (Some(0.0), Some(1.0)), false),
+            (&very_negative, point(1.0), (Some(0.5), Some(1.0)), true),
+            // The divisor keeps its zero for the rest of the filter.
+            (&near_one_or_zero, point(100.0), (None, Some(90.0)), false),
+            (&near_one_or_zero, point(100.0), (None, Some(-1.0)), true),
+            // Every divisor is tried, but only one is split at a time.
+            (&window_first, point(100.0), (None, Some(90.0)), true),
+            (&window_last, point(100.0), (None, Some(90.0)), true),
+            (
+                &two_divisors,
+                (Some(-100.0), Some(100.0)),
+                (None, Some(90.0)),
+                false,
+            ),
+            // True for b = 50, although b <= 0 alone would rule it out.
+            (&offset_first, point(100.0), (None, Some(90.0)), false),
+            (&offset_last, point(100.0), (None, Some(90.0)), false),
+        ];
+        for (expr, (a_lower, a_upper), (b_lower, b_upper), expected) in cases {
+            let mut graph = ExprIntervalGraph::try_new(Arc::clone(expr), &schema)?;
+            let nodes = graph.gather_node_indices(&[Arc::clone(&a), Arc::clone(&b)]);
+            let b_interval = Interval::make(b_lower, b_upper)?;
+            graph.assign_intervals(&[
+                (nodes[0].1, Interval::make(a_lower, a_upper)?),
+                (nodes[1].1, b_interval.clone()),
+            ]);
+            let case = format!(
+                "{expr} with a in {a_lower:?}..{a_upper:?}, b in {b_lower:?}..{b_upper:?}"
+            );
+            assert_eq!(graph.is_certainly_false()?, expected, "{case}");
+            let b_node = NodeIndex::from(nodes[1].1 as DefaultIx);
+            assert_eq!(graph.graph[b_node].interval(), &b_interval, "{case}");
         }
         Ok(())
     }
