@@ -203,9 +203,25 @@ impl ChildFilterPushdownResult {
 /// [`ExecutionPlan::handle_child_pushdown_result`]: crate::ExecutionPlan::handle_child_pushdown_result
 #[derive(Debug, Clone)]
 pub struct ChildPushdownResult {
-    /// The parent filters that were pushed down as received by the current node when [`ExecutionPlan::gather_filters_for_pushdown`](crate::ExecutionPlan::handle_child_pushdown_result) was called.
-    /// Note that this may *not* be the same as the filters that were passed to the children as the current node may have modified them
-    /// (e.g. by reassigning column indices) when it returned them from [`ExecutionPlan::gather_filters_for_pushdown`](crate::ExecutionPlan::handle_child_pushdown_result) in a [`FilterDescription`].
+    /// The parent filters for which this node should report pushdown outcomes.
+    ///
+    /// Note that this may *not* match the `parent_filters` slice passed to
+    /// [`ExecutionPlan::gather_filters_for_pushdown`](crate::ExecutionPlan::gather_filters_for_pushdown):
+    /// - In [`FilterPushdownPhase::Post`], rewrite-only parent filters (such as
+    ///   [`FilterExec`](crate::filter::FilterExec) conjuncts exposed for
+    ///   downstream rewriting) are passed to `gather_filters_for_pushdown` so
+    ///   nodes can remap or rewrite them, but are stripped before
+    ///   [`ExecutionPlan::handle_child_pushdown_result`](crate::ExecutionPlan::handle_child_pushdown_result).
+    /// - Volatile filters filtered out before `gather_filters_for_pushdown`
+    ///   still appear here marked unsupported for every child.
+    /// - Filters passed to children may also differ if this node modified them
+    ///   (e.g. by reassigning column indices) in its [`FilterDescription`].
+    ///
+    /// [`FilterPushdownPropagation::filters`] returned from
+    /// [`ExecutionPlan::handle_child_pushdown_result`](crate::ExecutionPlan::handle_child_pushdown_result)
+    /// must match the length and order of this vector, not the slice received
+    /// in `gather_filters_for_pushdown`.
+    ///
     /// Attached to each filter is a [`PushedDown`] *per child* that indicates whether the filter was supported or unsupported by each child.
     /// To get combined results see [`ChildFilterPushdownResult::any`] and [`ChildFilterPushdownResult::all`].
     pub parent_filters: Vec<ChildFilterPushdownResult>,
@@ -311,6 +327,9 @@ pub struct ChildFilterDescription {
     /// Since this is not transmitted back to the parents we can have variable sized inner arrays
     /// instead of having to track supported/unsupported.
     pub(crate) self_filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// Self filters emitted only for downstream rewriting.
+    /// See [`Self::with_rewrite_only_self_filters`].
+    pub(crate) rewrite_only_self_filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 /// How a parent output position resolves to a child input position.
@@ -495,6 +514,7 @@ impl ChildFilterDescription {
         Ok(Self {
             parent_filters: child_parent_filters,
             self_filters: vec![],
+            rewrite_only_self_filters: vec![],
         })
     }
 
@@ -503,6 +523,7 @@ impl ChildFilterDescription {
         Self {
             parent_filters: vec![],
             self_filters: vec![],
+            rewrite_only_self_filters: vec![],
         }
     }
 
@@ -514,6 +535,7 @@ impl ChildFilterDescription {
                 .map(|f| PushedDownPredicate::unsupported(Arc::clone(f)))
                 .collect(),
             self_filters: vec![],
+            rewrite_only_self_filters: vec![],
         }
     }
 
@@ -526,6 +548,32 @@ impl ChildFilterDescription {
     /// Add multiple self filters.
     pub fn with_self_filters(mut self, filters: Vec<Arc<dyn PhysicalExpr>>) -> Self {
         self.self_filters.extend(filters);
+        self
+    }
+
+    /// Add self filters emitted only so a descendant can rewrite them into a
+    /// normal self filter (for example, [`crate::filter::FilterExec`] exposing
+    /// its predicate in [`FilterPushdownPhase::Post`] so a `RightMark` join
+    /// can substitute its mark column with a probe-side dynamic filter).
+    ///
+    /// Forwarded through [`crate::ExecutionPlan::gather_filters_for_pushdown`]
+    /// so intermediate nodes remap columns using their normal logic, and
+    /// stripped before [`crate::ExecutionPlan::handle_child_pushdown_result`]
+    /// on every node so unrewritten copies are never absorbed or duplicated.
+    /// Predicates containing a `DynamicFilterPhysicalExpr` are excluded by the
+    /// optimizer because stripping hides their IDs from `parent_filters`.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_rewrite_only_self_filters(
+        mut self,
+        filters: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Self {
+        self.rewrite_only_self_filters.extend(filters);
         self
     }
 }
@@ -611,6 +659,22 @@ impl FilterDescription {
         self.child_filter_descriptions
             .iter()
             .map(|d| &d.self_filters)
+            .cloned()
+            .collect()
+    }
+
+    /// Self filters emitted only for rewriting by descendants.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn rewrite_only_self_filters(&self) -> Vec<Vec<Arc<dyn PhysicalExpr>>> {
+        self.child_filter_descriptions
+            .iter()
+            .map(|d| &d.rewrite_only_self_filters)
             .cloned()
             .collect()
     }

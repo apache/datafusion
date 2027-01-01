@@ -591,6 +591,7 @@ impl ExecutionPlan for ProjectionExec {
         Ok(FilterDescription::new().with_child(ChildFilterDescription {
             parent_filters: child_parent_filters,
             self_filters: vec![],
+            rewrite_only_self_filters: vec![],
         }))
     }
 

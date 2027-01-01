@@ -845,12 +845,25 @@ impl ExecutionPlan for FilterExec {
         &self,
         phase: FilterPushdownPhase,
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<FilterDescription> {
         let mut child = self.parent_filters_for_input(&parent_filters);
         if phase == FilterPushdownPhase::Pre {
             child = child.map(|child| {
                 child.with_self_filters(
+                    split_conjunction(&self.predicate)
+                        .into_iter()
+                        .cloned()
+                        .collect(),
+                )
+            });
+        } else if phase == FilterPushdownPhase::Post
+            && config.optimizer.enable_join_dynamic_filter_pushdown
+        {
+            // Expose conjuncts for downstream rewriting (e.g. `RightMark`
+            // joins); see `ChildFilterDescription::with_rewrite_only_self_filters`.
+            child = child.map(|child| {
+                child.with_rewrite_only_self_filters(
                     split_conjunction(&self.predicate)
                         .into_iter()
                         .cloned()

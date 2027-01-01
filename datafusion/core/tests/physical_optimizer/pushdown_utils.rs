@@ -177,6 +177,7 @@ impl FileSource for TestSource {
         config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn FileSource>>> {
         if self.support && config.execution.parquet.pushdown_filters {
+            let num_filters = filters.len();
             if let Some(internal) = self.predicate.as_ref() {
                 filters.push(Arc::clone(internal));
             }
@@ -187,7 +188,7 @@ impl FileSource for TestSource {
                 ..self.clone()
             });
             Ok(FilterPushdownPropagation::with_parent_pushdown_result(
-                vec![PushedDown::Yes; filters.len()],
+                vec![PushedDown::Yes; num_filters],
             )
             .with_updated_node(new_node))
         } else {
