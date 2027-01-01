@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::TableProvider;
 
@@ -70,6 +71,86 @@ impl TableSource for DefaultTableSource {
     }
 }
 
+/// Implements [`TableSource`] for a [`TableProvider`] that a table function
+/// created, and keeps the arguments of the call.
+///
+/// A table function scan is named after the function only, so the arguments
+/// tell apart scans such as `generate_series(1, 1)` and
+/// `generate_series(2, 2)`. See [`TableSource::table_function_args`].
+pub struct TableFunctionSource {
+    table_provider: Arc<dyn TableProvider>,
+    args: Vec<Expr>,
+    args_id: Option<u64>,
+}
+
+impl TableFunctionSource {
+    /// Create a new TableFunctionSource for a TableProvider that a table
+    /// function created from `args`, in call order.
+    pub fn new(table_provider: Arc<dyn TableProvider>, args: Vec<Expr>) -> Self {
+        Self {
+            table_provider,
+            args,
+            args_id: None,
+        }
+    }
+
+    /// Create a new TableFunctionSource whose `args` are not all the exact
+    /// arguments of the call, for example because some could not be decoded.
+    ///
+    /// The source gets an identity that no other source shares, so its scans
+    /// never compare equal to another scan. See
+    /// [`TableSource::table_function_args_id`].
+    pub fn new_inexact(table_provider: Arc<dyn TableProvider>, args: Vec<Expr>) -> Self {
+        static NEXT_ARGS_ID: AtomicU64 = AtomicU64::new(0);
+        Self {
+            table_provider,
+            args,
+            args_id: Some(NEXT_ARGS_ID.fetch_add(1, Ordering::Relaxed)),
+        }
+    }
+}
+
+impl TableSource for TableFunctionSource {
+    fn schema(&self) -> SchemaRef {
+        self.table_provider.schema()
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.table_provider.constraints()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.table_provider.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filter: &[&Expr],
+    ) -> datafusion_common::Result<Vec<TableProviderFilterPushDown>> {
+        self.table_provider.supports_filters_pushdown(filter)
+    }
+
+    fn supports_skip_pushdown(&self) -> bool {
+        self.table_provider.supports_skip_pushdown()
+    }
+
+    fn get_logical_plan(&'_ self) -> Option<Cow<'_, datafusion_expr::LogicalPlan>> {
+        self.table_provider.get_logical_plan()
+    }
+
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.table_provider.get_column_default(column)
+    }
+
+    fn table_function_args(&self) -> Option<&[Expr]> {
+        Some(&self.args)
+    }
+
+    fn table_function_args_id(&self) -> Option<u64> {
+        self.args_id
+    }
+}
+
 /// Wrap TableProvider in TableSource
 pub fn provider_as_source(
     table_provider: Arc<dyn TableProvider>,
@@ -77,14 +158,20 @@ pub fn provider_as_source(
     Arc::new(DefaultTableSource::new(table_provider))
 }
 
-/// Attempt to downcast a TableSource to DefaultTableSource and access the
-/// TableProvider. This will only work with a TableSource created by DataFusion.
+/// Attempt to downcast a TableSource to DefaultTableSource or
+/// TableFunctionSource and access the TableProvider. This will only work with
+/// a TableSource created by DataFusion.
 pub fn source_as_provider(
     source: &Arc<dyn TableSource>,
 ) -> datafusion_common::Result<Arc<dyn TableProvider>> {
-    match source.as_ref().downcast_ref::<DefaultTableSource>() {
+    if let Some(source) = source.as_ref().downcast_ref::<DefaultTableSource>() {
+        return Ok(Arc::clone(&source.table_provider));
+    }
+    match source.as_ref().downcast_ref::<TableFunctionSource>() {
         Some(source) => Ok(Arc::clone(&source.table_provider)),
-        _ => internal_err!("TableSource was not DefaultTableSource"),
+        _ => {
+            internal_err!("TableSource was not DefaultTableSource or TableFunctionSource")
+        }
     }
 }
 

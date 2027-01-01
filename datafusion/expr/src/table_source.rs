@@ -121,6 +121,38 @@ pub trait TableSource: Any + Sync + Send {
     fn get_column_default(&self, _column: &str) -> Option<&Expr> {
         None
     }
+
+    /// Get the arguments of the table function that created this source, if
+    /// it was created by a table function.
+    ///
+    /// A table function scan is named after the function only, so
+    /// [`TableScan`](crate::logical_plan::TableScan) compares these arguments
+    /// to tell apart scans such as `generate_series(1, 1)` and
+    /// `generate_series(2, 2)`.
+    ///
+    /// `None` means the source has no table function discriminator, for
+    /// example an ordinary table. `Some(&[])` means a table function called
+    /// with no arguments. The arguments are in call order, and must not change
+    /// while a plan that scans this source is used as a key (for example in a
+    /// `HashMap`).
+    fn table_function_args(&self) -> Option<&[Expr]> {
+        None
+    }
+
+    /// Get an identity that no other source shares, if the arguments that
+    /// [`Self::table_function_args`] returns are not all the exact arguments
+    /// of the call.
+    ///
+    /// For example, a scan decoded from protobuf keeps only the display text
+    /// of an argument that could not be encoded or decoded. Two different
+    /// arguments can have the same display text, so
+    /// [`TableScan`](crate::logical_plan::TableScan) compares this identity
+    /// too, and a scan of such a source never compares equal to another scan.
+    ///
+    /// `None` means the arguments are exact.
+    fn table_function_args_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl dyn TableSource {

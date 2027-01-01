@@ -53,7 +53,7 @@ use datafusion_expr::{
 };
 use datafusion_expr::{
     DistinctOn, DropView, Expr, JoinConstraint, LogicalPlan, LogicalPlanBuilder,
-    ScalarUDF, SortExpr, Statement, WindowUDF, dml,
+    ScalarUDF, SortExpr, Statement, WindowUDF, dml, lit,
     logical_plan::{
         Aggregate, AsOfJoin, AsOfMatch, CreateCatalog, CreateCatalogSchema,
         CreateExternalTable, CreateView, DdlStatement, Distinct, EmptyRelation,
@@ -67,7 +67,9 @@ use self::to_proto::{serialize_expr, serialize_exprs};
 use crate::logical_plan::to_proto::serialize_range_split_point;
 use crate::logical_plan::to_proto::serialize_sorts;
 use datafusion_catalog::TableProvider;
-use datafusion_catalog::default_table_source::{provider_as_source, source_as_provider};
+use datafusion_catalog::default_table_source::{
+    TableFunctionSource, provider_as_source, source_as_provider,
+};
 use datafusion_catalog::view::ViewTable;
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
 use datafusion_datasource::ListingTableUrl;
@@ -363,6 +365,64 @@ fn from_table_reference(
     })?;
 
     Ok(TableReference::try_from(table_ref.clone())?)
+}
+
+/// Wraps a decoded table provider in a [`TableSource`], keeping the arguments
+/// of the table function that created it, if any.
+///
+/// The arguments only tell scans apart and are not needed to rebuild the
+/// provider, so an argument that cannot be decoded falls back to a string
+/// literal of the error, and the source gets a unique identity.
+fn table_source_from_proto(
+    provider: Arc<dyn TableProvider>,
+    table_function_args: Option<&protobuf::TableFunctionArgs>,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Arc<dyn TableSource> {
+    let Some(table_function_args) = table_function_args else {
+        return provider_as_source(provider);
+    };
+    let mut inexact = table_function_args.inexact;
+    let args = table_function_args
+        .args
+        .iter()
+        .map(|arg| {
+            from_proto::parse_expr(arg, ctx, extension_codec).unwrap_or_else(|e| {
+                inexact = true;
+                lit(e.to_string())
+            })
+        })
+        .collect();
+    if inexact {
+        Arc::new(TableFunctionSource::new_inexact(provider, args))
+    } else {
+        Arc::new(TableFunctionSource::new(provider, args))
+    }
+}
+
+/// Encodes the arguments of the table function that created `source`, if any.
+///
+/// An argument that cannot be encoded falls back to a string literal of its
+/// display text, and the arguments are marked inexact.
+fn table_function_args_to_proto(
+    source: &Arc<dyn TableSource>,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<Option<protobuf::TableFunctionArgs>> {
+    let Some(args) = source.table_function_args() else {
+        return Ok(None);
+    };
+    let mut inexact = source.table_function_args_id().is_some();
+    let args = args
+        .iter()
+        .map(|arg| match serialize_expr(arg, extension_codec) {
+            Ok(arg) => Ok(arg),
+            Err(_) => {
+                inexact = true;
+                serialize_expr(&lit(arg.to_string()), extension_codec)
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Some(protobuf::TableFunctionArgs { args, inexact }))
 }
 
 /// Converts [LogicalPlan::TableScan] to [TableSource]
@@ -758,15 +818,18 @@ impl AsLogicalPlan for LogicalPlanNode {
                     projection = Some(column_indices);
                 }
 
-                let table_scan = TableScanBuilder::new(
-                    table_name,
-                    provider_as_source(Arc::new(provider)),
-                )
-                .with_projection(projection)
-                .with_filters(filters)
-                .with_fetch(scan.fetch.map(|f| f as usize))
-                .with_skip(scan.skip.map(|o| o as usize))
-                .build()?;
+                let source = table_source_from_proto(
+                    Arc::new(provider),
+                    scan.table_function_args.as_ref(),
+                    ctx,
+                    extension_codec,
+                );
+                let table_scan = TableScanBuilder::new(table_name, source)
+                    .with_projection(projection)
+                    .with_filters(filters)
+                    .with_fetch(scan.fetch.map(|f| f as usize))
+                    .with_skip(scan.skip.map(|o| o as usize))
+                    .build()?;
                 LogicalPlanBuilder::table_scan(table_scan)?.build()
             }
             LogicalPlanType::CustomScan(scan) => {
@@ -795,13 +858,18 @@ impl AsLogicalPlan for LogicalPlanNode {
                     ctx,
                 )?;
 
-                let table_scan =
-                    TableScanBuilder::new(table_name, provider_as_source(provider))
-                        .with_projection(projection)
-                        .with_filters(filters)
-                        .with_fetch(scan.fetch.map(|f| f as usize))
-                        .with_skip(scan.skip.map(|o| o as usize))
-                        .build()?;
+                let source = table_source_from_proto(
+                    provider,
+                    scan.table_function_args.as_ref(),
+                    ctx,
+                    extension_codec,
+                );
+                let table_scan = TableScanBuilder::new(table_name, source)
+                    .with_projection(projection)
+                    .with_filters(filters)
+                    .with_fetch(scan.fetch.map(|f| f as usize))
+                    .with_skip(scan.skip.map(|o| o as usize))
+                    .build()?;
                 LogicalPlanBuilder::table_scan(table_scan)?.build()
             }
             LogicalPlanType::Sort(sort) => {
@@ -1297,14 +1365,17 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let table_name =
                     from_table_reference(scan.table_name.as_ref(), "ViewScan")?;
 
-                let table_scan = TableScanBuilder::new(
-                    table_name,
-                    provider_as_source(Arc::new(provider)),
-                )
-                .with_projection(projection)
-                .with_fetch(scan.fetch.map(|f| f as usize))
-                .with_skip(scan.skip.map(|o| o as usize))
-                .build()?;
+                let source = table_source_from_proto(
+                    Arc::new(provider),
+                    scan.table_function_args.as_ref(),
+                    ctx,
+                    extension_codec,
+                );
+                let table_scan = TableScanBuilder::new(table_name, source)
+                    .with_projection(projection)
+                    .with_fetch(scan.fetch.map(|f| f as usize))
+                    .with_skip(scan.skip.map(|o| o as usize))
+                    .build()?;
                 LogicalPlanBuilder::table_scan(table_scan)?.build()
             }
             LogicalPlanType::Prepare(prepare) => {
@@ -1500,12 +1571,17 @@ impl AsLogicalPlan for LogicalPlanNode {
                     from_table_reference(scan.table_name.as_ref(), "EmptyTableScan")?;
 
                 let provider = Arc::new(EmptyTable::new(Arc::clone(&schema)));
+                let source = table_source_from_proto(
+                    provider,
+                    scan.table_function_args.as_ref(),
+                    ctx,
+                    extension_codec,
+                );
 
-                let table_scan =
-                    TableScanBuilder::new(table_name, provider_as_source(provider))
-                        .with_projection(projection)
-                        .with_filters(filters)
-                        .build()?;
+                let table_scan = TableScanBuilder::new(table_name, source)
+                    .with_projection(projection)
+                    .with_filters(filters)
+                    .build()?;
                 LogicalPlanBuilder::table_scan(table_scan)?.build()
             }
             LogicalPlanType::Dml(dml_node) => {
@@ -1578,6 +1654,9 @@ impl AsLogicalPlan for LogicalPlanNode {
 
                 let filters: Vec<protobuf::LogicalExprNode> =
                     serialize_exprs(filters, extension_codec)?;
+
+                let table_function_args =
+                    table_function_args_to_proto(source, extension_codec)?;
 
                 if let Some(listing_table) = provider.downcast_ref::<ListingTable>() {
                     let format = listing_table.options().format.as_ref();
@@ -1693,6 +1772,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 file_sort_order: exprs_vec,
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
+                                table_function_args,
                             },
                         )),
                     })
@@ -1718,6 +1798,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                     .unwrap_or_default(),
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
+                                table_function_args,
                             },
                         ))),
                     })
@@ -1748,6 +1829,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 schema: Some(schema),
                                 projection,
                                 filters,
+                                table_function_args,
                             },
                         )),
                     })
@@ -1767,6 +1849,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         custom_table_data: bytes,
                         fetch: fetch.map(|f| f as u64),
                         skip: skip.map(|o| o as u64),
+                        table_function_args,
                     });
                     let node = LogicalPlanNode {
                         logical_plan_type: Some(scan),

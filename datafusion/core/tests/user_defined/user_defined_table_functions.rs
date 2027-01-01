@@ -230,6 +230,65 @@ async fn test_udtf_type_coercion() -> Result<()> {
     Ok(())
 }
 
+/// An INSERT whose target is a table function scan source. SQL cannot build
+/// this plan, so it is built through the API.
+#[tokio::test]
+async fn test_insert_into_table_function_source() -> Result<()> {
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::dataframe::DataFrame;
+    use datafusion::datasource::MemTable;
+
+    #[derive(Debug)]
+    struct DestinationFunc(Arc<MemTable>);
+
+    impl TableFunctionImpl for DestinationFunc {
+        fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            Ok(Arc::clone(&self.0) as _)
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+    let table = Arc::new(MemTable::try_new(schema, vec![vec![]])?);
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&table) as _)?;
+    ctx.register_udtf("destination_fn", Arc::new(DestinationFunc(table)));
+
+    let plan = ctx
+        .sql("SELECT * FROM destination_fn()")
+        .await?
+        .into_unoptimized_plan();
+    let LogicalPlan::Projection(Projection { input, .. }) = plan else {
+        panic!("expected a Projection, got {plan}");
+    };
+    let LogicalPlan::TableScan(scan) = input.as_ref() else {
+        panic!("expected a TableScan, got {input}");
+    };
+    assert!(scan.source.table_function_args().is_some());
+
+    let plan = ctx
+        .sql("INSERT INTO t VALUES (1)")
+        .await?
+        .into_unoptimized_plan();
+    let LogicalPlan::Dml(mut insert) = plan else {
+        panic!("expected a DmlStatement, got {plan}");
+    };
+    insert.target = Arc::clone(&scan.source);
+    DataFrame::new(ctx.state(), LogicalPlan::Dml(insert))
+        .collect()
+        .await?;
+
+    let batches = ctx.sql("SELECT a FROM t").await?.collect().await?;
+    insta::assert_snapshot!(batches_to_string(&batches), @r"
+    +---+
+    | a |
+    +---+
+    | 1 |
+    +---+
+    ");
+
+    Ok(())
+}
+
 fn read_csv_batches(csv_path: impl AsRef<Path>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let mut file = File::open(csv_path)?;
     let (schema, _) = Format::default()
