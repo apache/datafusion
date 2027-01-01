@@ -283,10 +283,21 @@ pub(super) fn rename_expressions(
 /// 2. All fields are compatible. See [`ensure_field_compatibility`] for details
 pub(super) fn ensure_schema_compatibility(
     table_schema: &DFSchema,
-    substrait_schema: DFSchema,
+    substrait_schema: &DFSchema,
 ) -> datafusion::common::Result<()> {
+    // ReadRel base schemas have unique names. When all names match in order,
+    // validate fields directly without building the table's name index.
+    if table_schema.fields().len() == substrait_schema.fields().len()
+        && table_schema.matches_arrow_schema(substrait_schema.as_arrow())
+    {
+        return table_schema
+            .fields()
+            .iter()
+            .zip(substrait_schema.fields())
+            .try_for_each(|(df, sub)| ensure_field_compatibility(df, sub));
+    }
+
     substrait_schema
-        .strip_qualifiers()
         .fields()
         .iter()
         .try_for_each(|substrait_field| {
@@ -864,7 +875,7 @@ pub(crate) mod tests {
         // expectation, so this is accepted.
         let df = schema_with_struct_inner(false);
         let sub = schema_with_struct_inner(true);
-        ensure_schema_compatibility(&df, sub)
+        ensure_schema_compatibility(&df, &sub)
     }
 
     #[test]
@@ -873,7 +884,7 @@ pub(crate) mod tests {
         // Substrait plan may rely on inner being non-null, so reject.
         let df = schema_with_struct_inner(true);
         let sub = schema_with_struct_inner(false);
-        let err = ensure_schema_compatibility(&df, sub).unwrap_err();
+        let err = ensure_schema_compatibility(&df, &sub).unwrap_err();
         assert!(
             err.to_string().contains("'s.inner'"),
             "expected error to identify the nested field path 's.inner', got: {err}"
@@ -895,7 +906,7 @@ pub(crate) mod tests {
         }
         let df = schema(true);
         let sub = schema(false);
-        let err = ensure_schema_compatibility(&df, sub).unwrap_err();
+        let err = ensure_schema_compatibility(&df, &sub).unwrap_err();
         assert!(
             err.to_string().contains("'s.m.inner'"),
             "expected error to identify the deeply nested field path 's.m.inner', got: {err}"

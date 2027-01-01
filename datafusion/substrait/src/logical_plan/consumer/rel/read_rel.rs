@@ -59,11 +59,11 @@ pub async fn from_read_rel(
             LogicalPlanBuilder::table_scan(table_scan)?.build()?
         };
 
-        ensure_schema_compatibility(plan.schema(), schema.clone())?;
+        ensure_schema_compatibility(plan.schema(), &schema)?;
 
         let schema = apply_masking(schema, projection)?;
 
-        apply_projection(plan, schema)
+        apply_projection(plan, &schema)
     }
 
     let named_struct = read.base_schema.as_ref().ok_or_else(|| {
@@ -269,11 +269,11 @@ pub fn apply_masking(
 /// Substrait schema is a subset of the DataFusion schema.
 fn apply_projection(
     plan: LogicalPlan,
-    substrait_schema: DFSchema,
+    substrait_schema: &DFSchema,
 ) -> datafusion::common::Result<LogicalPlan> {
     let df_schema = plan.schema();
 
-    if df_schema.logically_equivalent_names_and_types(&substrait_schema) {
+    if df_schema.logically_equivalent_names_and_types(substrait_schema) {
         return Ok(plan);
     }
 
@@ -282,7 +282,6 @@ fn apply_projection(
     match plan {
         LogicalPlan::TableScan(mut scan) => {
             let column_indices: Vec<usize> = substrait_schema
-                .strip_qualifiers()
                 .fields()
                 .iter()
                 .map(|substrait_field| {

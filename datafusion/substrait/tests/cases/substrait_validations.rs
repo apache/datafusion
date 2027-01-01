@@ -113,6 +113,28 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn reject_incompatible_field_excluded_by_mask() -> Result<()> {
+            let proto_plan = read_json(
+                "tests/testdata/test_plans/simple_select_with_mask.substrait.json",
+            );
+            // The mask selects only a and b, but the base schema requires c.
+            let fields = vec![
+                ("a", DataType::Int32, true),
+                ("b", DataType::Int32, true),
+                ("c", DataType::Int32, true),
+            ];
+            let ctx = generate_context_with_table("DATA", fields)?;
+            let err = from_substrait_plan(&ctx.state(), &proto_plan)
+                .await
+                .unwrap_err();
+            assert_snapshot!(
+                err.strip_backtrace(),
+                @r#"Substrait error: Field 'c' is nullable in the DataFusion schema but not nullable in the Substrait schema."#
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
         async fn ensure_schema_match_not_subset() -> Result<()> {
             let proto_plan =
                 read_json("tests/testdata/test_plans/simple_select.substrait.json");
