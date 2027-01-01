@@ -1482,7 +1482,8 @@ impl Unparser<'_> {
                 self.select_to_sql_recursively(input, query, select, relation)
             }
             LogicalPlan::Join(join) => {
-                let mut table_scan_filters = vec![];
+                let mut left_table_scan_filters = vec![];
+                let mut right_table_scan_filters = vec![];
                 let (left_plan, right_plan) = match join.join_type {
                     JoinType::RightSemi | JoinType::RightAnti => {
                         (&join.right, &join.left)
@@ -1496,7 +1497,7 @@ impl Unparser<'_> {
 
                 let left_plan = Self::extract_join_input_table_scan_filters(
                     left_plan,
-                    &mut table_scan_filters,
+                    &mut left_table_scan_filters,
                 )?;
                 let left_plan = if already_projected {
                     Self::unwrap_qualified_passthrough_join_projection(left_plan)
@@ -1520,7 +1521,7 @@ impl Unparser<'_> {
 
                 let right_plan = Self::extract_join_input_table_scan_filters(
                     right_plan,
-                    &mut table_scan_filters,
+                    &mut right_table_scan_filters,
                 )?;
 
                 let mut right_relation = RelationBuilder::default();
@@ -1541,7 +1542,8 @@ impl Unparser<'_> {
                 let (join_filters, where_filters) = Self::split_join_on_and_where_filters(
                     join.join_type,
                     join.filter.as_ref(),
-                    table_scan_filters,
+                    left_table_scan_filters,
+                    right_table_scan_filters,
                 );
                 for filter in where_filters {
                     let filter_expr = self.expr_to_sql(&filter)?;
@@ -2962,28 +2964,42 @@ impl Unparser<'_> {
     /// Decides where extracted table-scan filters belong in the unparsed SQL:
     /// in the `JOIN ON` clause or in `WHERE`.
     ///
-    /// For inner joins the two are semantically equivalent, so filters go to
-    /// `WHERE` (some dialects reject subqueries inside `JOIN ON`).
-    /// For outer joins the filters are AND-folded into `ON` to preserve correctness.
+    /// - `Inner`: both sides go to `WHERE` (semantically equivalent to `ON`,
+    ///   and avoids subqueries inside `JOIN ON` on dialects that reject them).
+    /// - `Left`: preserved (left) side goes to `WHERE`; nullable (right) side
+    ///   is AND-folded into `ON`.
+    /// - `Right`: preserved (right) side goes to `WHERE`; nullable (left) side
+    ///   is AND-folded into `ON`.
+    /// - Other join types: currently folded into `ON` (see follow-up work for
+    ///   `Full` outer joins and semi/anti/mark joins).
     ///
     /// Returns `(on_filter, where_filters)`.
     fn split_join_on_and_where_filters(
         join_type: JoinType,
         join_filter: Option<&Expr>,
-        table_scan_filters: Vec<Expr>,
+        mut left_table_scan_filters: Vec<Expr>,
+        right_table_scan_filters: Vec<Expr>,
     ) -> (Option<Expr>, Vec<Expr>) {
-        if table_scan_filters.is_empty() {
+        if left_table_scan_filters.is_empty() && right_table_scan_filters.is_empty() {
             return (join_filter.cloned(), vec![]);
         }
 
-        if join_type == JoinType::Inner {
-            // ON and WHERE are equivalent for inner joins; prefer WHERE
-            // because some dialects reject subqueries inside JOIN ON.
-            return (join_filter.cloned(), table_scan_filters);
-        }
+        let (on_candidates, where_filters) = match join_type {
+            JoinType::Inner => {
+                left_table_scan_filters.extend(right_table_scan_filters);
+                (vec![], left_table_scan_filters)
+            }
+            JoinType::Left => (right_table_scan_filters, left_table_scan_filters),
+            JoinType::Right => (left_table_scan_filters, right_table_scan_filters),
+            // Follow-up: FULL needs a derived table and semi/anti/mark drop
+            // extracted filters in the EXISTS arm.
+            _ => {
+                left_table_scan_filters.extend(right_table_scan_filters);
+                (left_table_scan_filters, vec![])
+            }
+        };
 
-        // Outer joins: fold table-scan filters into ON to preserve semantics.
-        let combined = table_scan_filters.into_iter().reduce(|acc, filter| {
+        let combined = on_candidates.into_iter().reduce(|acc, filter| {
             Expr::BinaryExpr(BinaryExpr {
                 left: Box::new(acc),
                 op: Operator::And,
@@ -3002,7 +3018,7 @@ impl Unparser<'_> {
             (None, None) => None,
         };
 
-        (on_filter, vec![])
+        (on_filter, where_filters)
     }
 }
 

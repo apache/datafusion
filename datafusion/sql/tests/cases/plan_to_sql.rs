@@ -4976,3 +4976,87 @@ fn test_table_scan_with_skip() -> Result<()> {
     assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
     Ok(())
 }
+
+#[test]
+fn test_unparse_join_table_scan_filters_by_side() -> Result<()> {
+    use datafusion_expr::JoinType;
+
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("age", DataType::Int64, false),
+    ]);
+
+    let build_sql = |join_type: JoinType,
+                     left_filters: Vec<Expr>,
+                     right_filters: Vec<Expr>,
+                     join_filter: Option<Expr>|
+     -> Result<String> {
+        let left =
+            table_scan_with_filters(Some("t1"), &schema, None, left_filters)?.build()?;
+        let right =
+            table_scan_with_filters(Some("t2"), &schema, None, right_filters)?.build()?;
+        let mut on = vec![col("t1.id").eq(col("t2.id"))];
+        if let Some(jf) = join_filter {
+            on.push(jf);
+        }
+        let plan = LogicalPlanBuilder::from(left)
+            .join_on(right, join_type, on)?
+            .project(vec![col("t1.id"), col("t2.id")])?
+            .build()?;
+        Ok(plan_to_sql(&plan)?.to_string())
+    };
+
+    let l_age = col("t1.age").gt(lit(5));
+    let l_id = col("t1.id").gt(lit(0));
+    let r_age = col("t2.age").lt(lit(100));
+    let non_equi = col("t1.age").lt(col("t2.age"));
+
+    // Inner: both sides go to WHERE (unchanged).
+    assert_snapshot!(
+        build_sql(JoinType::Inner, vec![l_age.clone()], vec![r_age.clone()], None)?,
+        @"SELECT t1.id, t2.id FROM t1 INNER JOIN t2 ON (t1.id = t2.id) WHERE (t1.age > 5) AND (t2.age < 100)"
+    );
+
+    // Left: preserved (left) side goes to WHERE; nullable (right) side stays in ON.
+    assert_snapshot!(
+        build_sql(JoinType::Left, vec![l_age.clone()], vec![], None)?,
+        @"SELECT t1.id, t2.id FROM t1 LEFT OUTER JOIN t2 ON (t1.id = t2.id) WHERE (t1.age > 5)"
+    );
+    assert_snapshot!(
+        build_sql(JoinType::Left, vec![], vec![r_age.clone()], None)?,
+        @"SELECT t1.id, t2.id FROM t1 LEFT OUTER JOIN t2 ON ((t1.id = t2.id) AND (t2.age < 100))"
+    );
+    assert_snapshot!(
+        build_sql(JoinType::Left, vec![l_age.clone()], vec![r_age.clone()], None)?,
+        @"SELECT t1.id, t2.id FROM t1 LEFT OUTER JOIN t2 ON ((t1.id = t2.id) AND (t2.age < 100)) WHERE (t1.age > 5)"
+    );
+    assert_snapshot!(
+        build_sql(JoinType::Left, vec![l_age.clone(), l_id.clone()], vec![], None)?,
+        @"SELECT t1.id, t2.id FROM t1 LEFT OUTER JOIN t2 ON (t1.id = t2.id) WHERE (t1.age > 5) AND (t1.id > 0)"
+    );
+    assert_snapshot!(
+        build_sql(
+            JoinType::Left,
+            vec![l_age.clone()],
+            vec![r_age.clone()],
+            Some(non_equi.clone()),
+        )?,
+        @"SELECT t1.id, t2.id FROM t1 LEFT OUTER JOIN t2 ON (((t1.id = t2.id) AND (t1.age < t2.age)) AND (t2.age < 100)) WHERE (t1.age > 5)"
+    );
+
+    // Right: mirror image — preserved (right) side goes to WHERE; nullable (left) side stays in ON.
+    assert_snapshot!(
+        build_sql(JoinType::Right, vec![l_age.clone()], vec![], None)?,
+        @"SELECT t1.id, t2.id FROM t1 RIGHT OUTER JOIN t2 ON ((t1.id = t2.id) AND (t1.age > 5))"
+    );
+    assert_snapshot!(
+        build_sql(JoinType::Right, vec![], vec![r_age.clone()], None)?,
+        @"SELECT t1.id, t2.id FROM t1 RIGHT OUTER JOIN t2 ON (t1.id = t2.id) WHERE (t2.age < 100)"
+    );
+    assert_snapshot!(
+        build_sql(JoinType::Right, vec![l_age], vec![r_age], None)?,
+        @"SELECT t1.id, t2.id FROM t1 RIGHT OUTER JOIN t2 ON ((t1.id = t2.id) AND (t1.age > 5)) WHERE (t2.age < 100)"
+    );
+
+    Ok(())
+}
