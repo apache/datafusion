@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# The Parquet scan charges the column chunks it fetches to the memory pool, so
+# a memory limit smaller than one row group's chunks fails the scan.
+
+statement ok
+COPY (SELECT v, md5(CAST(v AS VARCHAR)) AS s FROM generate_series(1, 10000) AS t(v))
+TO 'test_files/scratch/parquet_memory_limit/t.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE t STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_memory_limit/t.parquet';
+
+statement ok
+SET datafusion.runtime.memory_limit = '10K'
+
+query error Resources exhausted: Additional allocation failed for ParquetColumnChunks\[0\]
+SELECT * FROM t;
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+DROP TABLE t;
+
+# Setting a runtime option rebuilds the session state from the existing one,
+# which turns this option off because the default catalog already exists.
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema
