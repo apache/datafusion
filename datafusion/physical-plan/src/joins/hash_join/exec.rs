@@ -1414,6 +1414,42 @@ impl HashJoinExec {
         }
     }
 
+    fn remap_probe_sort_order(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<Option<Vec<PhysicalSortExpr>>> {
+        if order.is_empty()
+            || self.fetch.is_some()
+            || self.mode != PartitionMode::CollectLeft
+            || !self.maintains_input_order()[1]
+        {
+            return Ok(None);
+        }
+
+        let right_mapping: HashMap<usize, usize> = self
+            .output_column_indices()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(output_idx, ci)| {
+                (ci.side == JoinSide::Right).then_some((output_idx, ci.index))
+            })
+            .collect();
+        let remapper =
+            FilterRemapper::with_column_mapping(self.right.schema(), right_mapping);
+
+        let mut right_order = Vec::with_capacity(order.len());
+        for sort_expr in order {
+            let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
+                return Ok(None);
+            };
+            right_order.push(PhysicalSortExpr {
+                expr,
+                options: sort_expr.options,
+            });
+        }
+        Ok(Some(right_order))
+    }
+
     /// Return new instance of [HashJoinExec] with the given projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
         let projection = projection.map(Into::into);
@@ -2310,35 +2346,9 @@ impl ExecutionPlan for HashJoinExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        if order.is_empty()
-            || self.fetch.is_some()
-            || self.mode != PartitionMode::CollectLeft
-            || !self.maintains_input_order()[1]
-        {
+        let Some(right_order) = self.remap_probe_sort_order(order)? else {
             return Ok(SortOrderPushdownResult::Unsupported);
-        }
-
-        let right_mapping: HashMap<usize, usize> = self
-            .output_column_indices()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(output_idx, ci)| {
-                (ci.side == JoinSide::Right).then_some((output_idx, ci.index))
-            })
-            .collect();
-        let remapper =
-            FilterRemapper::with_column_mapping(self.right.schema(), right_mapping);
-
-        let mut right_order = Vec::with_capacity(order.len());
-        for sort_expr in order {
-            let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
-                return Ok(SortOrderPushdownResult::Unsupported);
-            };
-            right_order.push(PhysicalSortExpr {
-                expr,
-                options: sort_expr.options,
-            });
-        }
+        };
 
         let rebuild =
             |new_right: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
@@ -2370,6 +2380,24 @@ impl ExecutionPlan for HashJoinExec {
                 Ok(SortOrderPushdownResult::Unsupported)
             }
         }
+    }
+
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let Some(right_order) = self.remap_probe_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+
+        self.right
+            .try_pushdown_sort_inexact(&right_order)?
+            .try_map(|new_right| {
+                self.builder()
+                    .with_new_children(vec![Arc::clone(&self.left), new_right])?
+                    .build_exec()
+            })
+            .map(SortOrderPushdownResult::into_inexact)
     }
     #[cfg(feature = "proto")]
     fn try_to_proto(

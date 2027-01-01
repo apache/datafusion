@@ -522,6 +522,34 @@ impl ExecutionPlan for UnionExec {
         })
     }
 
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let mut any_pushed = false;
+        let mut inputs = Vec::with_capacity(self.inputs.len());
+        for input in &self.inputs {
+            let input_partitions = input.output_partitioning().partition_count();
+            match input.try_pushdown_sort_inexact(order)? {
+                SortOrderPushdownResult::Exact { inner }
+                | SortOrderPushdownResult::Inexact { inner }
+                    if inner.output_partitioning().partition_count()
+                        == input_partitions =>
+                {
+                    any_pushed = true;
+                    inputs.push(inner);
+                }
+                _ => inputs.push(Arc::clone(input)),
+            }
+        }
+        if !any_pushed {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: UnionExec::try_new(inputs)?,
+        })
+    }
+
     /// Tries to push `projection` down through `union`. If possible, performs the
     /// pushdown and returns a new [`UnionExec`] as the top plan which has projections
     /// as its children. Otherwise, returns `None`.

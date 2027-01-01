@@ -482,6 +482,124 @@ SELECT ts FROM days ORDER BY date_trunc('day', ts) DESC LIMIT 4;
 1970-01-03T12:00:00
 1970-01-03T18:00:00
 
+# Ungrouped MAX over a non-null ASC column with `enable_exact_reverse_scan = true`
+# reverses row groups without buffering rows (`reverse_rows` is not set).
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+statement ok
+CREATE EXTERNAL TABLE single_not_null(id INT NOT NULL, category VARCHAR)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown_exact_reverse/single/'
+WITH ORDER (id ASC);
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+query TT
+EXPLAIN SELECT MAX(id) FROM single_not_null WHERE category = 'a';
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(single_not_null.id)]]
+02)--Projection: single_not_null.id
+03)----Filter: single_not_null.category = Utf8View("a")
+04)------TableScan: single_not_null projection=[id, category], partial_filters=[single_not_null.category = Utf8View("a")]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[max(single_not_null.id)]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[max(single_not_null.id)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id], file_type=parquet, predicate=category@1 = a AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC NULLS LAST], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=category_null_count@2 != row_count@3 AND category_min@0 <= a AND a <= category_max@1, required_guarantees=[category in (a)]
+
+query I
+SELECT MAX(id) FROM single_not_null WHERE category = 'a';
+----
+9
+
+# Ungrouped MAX over a limited subquery must not push down sort order
+# (the scan gets no `sort_order_for_reorder` or `reverse_row_groups=true`).
+query TT
+EXPLAIN SELECT MAX(id) FROM (SELECT id FROM single_not_null LIMIT 3);
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(single_not_null.id)]]
+02)--Limit: skip=0, fetch=3
+03)----TableScan: single_not_null projection=[id], fetch=3
+physical_plan
+01)AggregateExec: mode=Single, gby=[], aggr=[max(single_not_null.id)]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id], limit=3, output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+
+query I
+SELECT MAX(id) FROM (SELECT id FROM single_not_null LIMIT 3);
+----
+3
+
+statement ok
+DROP TABLE single_not_null;
+
+# Ungrouped MAX over several ascending files in one group: the scan reorders
+# the last file (`c.parquet`) to the front and sets `reverse_row_groups=true`
+# without `reverse_rows=true`.
+query I
+COPY (SELECT * FROM src WHERE id <= 3 ORDER BY id ASC)
+TO 'test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/p=1/a.parquet';
+----
+3
+
+query I
+COPY (SELECT * FROM src WHERE id > 3 AND id <= 6 ORDER BY id ASC)
+TO 'test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/p=1/b.parquet';
+----
+3
+
+query I
+COPY (SELECT * FROM src WHERE id > 6 ORDER BY id ASC)
+TO 'test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/p=1/c.parquet';
+----
+4
+
+statement ok
+SET datafusion.optimizer.preserve_file_partitions = 1;
+
+statement ok
+CREATE EXTERNAL TABLE multi_not_null(id INT NOT NULL, category VARCHAR)
+STORED AS PARQUET
+PARTITIONED BY (p INT)
+WITH ORDER (id ASC)
+LOCATION 'test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/';
+
+query TT
+EXPLAIN SELECT MAX(id) FROM multi_not_null WHERE category = 'a';
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(multi_not_null.id)]]
+02)--Projection: multi_not_null.id
+03)----Filter: multi_not_null.category = Utf8View("a")
+04)------TableScan: multi_not_null projection=[id, category], partial_filters=[multi_not_null.category = Utf8View("a")]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[max(multi_not_null.id)]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[max(multi_not_null.id)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/p=1/c.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/p=1/b.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi_minmax/p=1/a.parquet]]}, projection=[id], output_partitioning=UnknownPartitioning(1), file_type=parquet, predicate=category@1 = a AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC NULLS LAST], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=category_null_count@2 != row_count@3 AND category_min@0 <= a AND a <= category_max@1, required_guarantees=[category in (a)]
+
+query I
+SELECT MAX(id) FROM multi_not_null WHERE category = 'a';
+----
+9
+
+statement ok
+DROP TABLE multi_not_null;
+
+statement ok
+RESET datafusion.optimizer.preserve_file_partitions;
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
 # Test 16: #27194, with the option off (the default). A subquery's
 # `ORDER BY ... LIMIT` over a sorted file leaves the scan holding the limit;
 # neither a reversing sort pushdown nor a pushed-down filter may change which
@@ -719,6 +837,49 @@ ORDER BY u.id DESC LIMIT 4;
 9 a
 7 a
 7 a
+
+# Test 23: Ungrouped MAX over a probe-preserving HashJoinExec forwards inexact
+# sort pushdown so the probe scan sets `reverse_row_groups=true` without
+# `reverse_rows=true`.
+statement ok
+CREATE EXTERNAL TABLE single_not_null(id INT NOT NULL, category VARCHAR)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown_exact_reverse/single/'
+WITH ORDER (id ASC);
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+query TT
+EXPLAIN SELECT MAX(single_not_null.id) FROM join_dim RIGHT SEMI JOIN single_not_null
+ON join_dim.category = single_not_null.category;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[max(single_not_null.id)]]
+02)--Projection: single_not_null.id
+03)----RightSemi Join: join_dim.category = single_not_null.category
+04)------TableScan: join_dim projection=[category]
+05)------TableScan: single_not_null projection=[id, category]
+physical_plan
+01)AggregateExec: mode=Final, gby=[], aggr=[max(single_not_null.id)]
+02)--CoalescePartitionsExec
+03)----AggregateExec: mode=Partial, gby=[], aggr=[max(single_not_null.id)]
+04)------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(category@0, category@1)], projection=[id@0]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC NULLS LAST], reverse_row_groups=true, dynamic_rg_pruning=eligible
+
+query I
+SELECT MAX(single_not_null.id) FROM join_dim RIGHT SEMI JOIN single_not_null
+ON join_dim.category = single_not_null.category;
+----
+9
+
+statement ok
+DROP TABLE single_not_null;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
 
 # Cleanup
 statement ok
