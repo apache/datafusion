@@ -1387,20 +1387,11 @@ config_namespace! {
         /// parquet reader setting. 0 means no caching.
         pub max_predicate_cache_size: Option<usize>, default = None
 
-        /// Maximum number of input values in an `IN (...)` list eligible for
-        /// min/max pruning. Lists above this cap, or a cap of 0, skip this
-        /// rewrite; other predicates and Bloom-filter pruning remain available.
-        ///
-        /// Within the cap, nonempty lists of at most 20 values use the existing
-        /// per-value rewrite. Larger literal lists use a compact representation
-        /// when the column type is string, variable-length binary, integer,
-        /// decimal, date, time, timestamp, or duration. This applies to both `IN`
-        /// and `NOT IN`, including lists with NULL members. `NOT IN` with NULL and
-        /// all-NULL `IN` lists cannot match any rows. Compact lists containing NULL
-        /// do not use the fully-matched-row-group optimization. Floating-point and
-        /// other lists retain the existing per-value rewrite, so raising the cap
-        /// can make those predicates expensive to build and evaluate.
-        ///
+        /// Maximum number of input values in an `IN (...)` list eligible for exact per-value or
+        /// compact statistics pruning. Larger positive lists may use a conservative enclosing-range
+        /// fallback. A cap of 0 disables `IN`-list pruning rewrites; other predicates and
+        /// Bloom-filter pruning remain available. See the
+        /// `PruningPredicateBuilder::with_max_in_list_size` API documentation for details.
         /// Defaults to 20.
         pub max_in_list_size: usize, default = 20
 

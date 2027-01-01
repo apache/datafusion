@@ -264,6 +264,47 @@ physical_plan
 statement ok
 DROP TABLE months;
 
+# Positive IN lists above max_in_list_size use a conservative enclosing range.
+# NOT IN is unchanged, and a cap of 0 disables IN-list statistics pruning.
+statement ok
+COPY (SELECT CAST(value AS INT) AS id FROM generate_series(1, 100))
+TO 'test_files/scratch/parquet_statistics/in_list_range.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE in_list_range STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/in_list_range.parquet';
+
+query I
+SELECT COUNT(*) FROM in_list_range WHERE id IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+----
+21
+
+query I
+SELECT COUNT(*) FROM in_list_range WHERE id NOT IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+----
+79
+
+statement ok
+SET datafusion.execution.parquet.max_in_list_size = 0;
+
+statement ok
+CREATE EXTERNAL TABLE in_list_range_disabled STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/in_list_range.parquet';
+
+query I
+SELECT COUNT(*) FROM in_list_range_disabled WHERE id IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+----
+21
+
+statement ok
+RESET datafusion.execution.parquet.max_in_list_size;
+
+statement ok
+DROP TABLE in_list_range;
+
+statement ok
+DROP TABLE in_list_range_disabled;
+
 ######
 # Aggregate statistics through casts
 ######
