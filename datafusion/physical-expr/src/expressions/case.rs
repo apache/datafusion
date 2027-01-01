@@ -4178,6 +4178,10 @@ mod tests {
             (0..num_literals).map(|i| (Some(literal(i)), Some(format!("v{i}")))),
         );
 
+        // The first row of the final partial validity word of the slice
+        const { assert!(!LEN.is_multiple_of(64)) };
+        let partial_word_start = (OFFSET + LEN / 64 * 64) as i64;
+
         // The values under nulls match a literal, so a null is only looked up as such
         // if its validity is applied.
         let mut values = Vec::with_capacity(OFFSET + LEN);
@@ -4185,26 +4189,18 @@ mod tests {
         let mut expected = Vec::with_capacity(OFFSET + LEN);
         for row in 0..(OFFSET + LEN) as i64 {
             let i = row % num_literals;
-            match row % 13 {
-                // Nulls in the first validity words and in the final partial one, leaving
-                // full words with no nulls in between
-                0 | 5 if row < 300 || row >= (OFFSET + LEN) as i64 - 20 => {
-                    values.push(literal(i));
-                    validity.push(false);
-                    expected.push(None);
-                }
+            let (v, valid, e) = match row % 13 {
+                _ if row == partial_word_start => (literal(i), false, None),
+                // Nulls in the first validity words only, leaving full words with no
+                // nulls after them
+                0 | 5 if row < 300 => (literal(i), false, None),
                 // No match in WHEN
-                1 | 8 => {
-                    values.push(literal(num_literals) + row);
-                    validity.push(true);
-                    expected.push(None);
-                }
-                _ => {
-                    values.push(literal(i));
-                    validity.push(true);
-                    expected.push(Some(format!("v{i}")));
-                }
-            }
+                1 | 8 => (literal(num_literals) + row, true, None),
+                _ => (literal(i), true, Some(format!("v{i}"))),
+            };
+            values.push(v);
+            validity.push(valid);
+            expected.push(e);
         }
 
         let input_values =
