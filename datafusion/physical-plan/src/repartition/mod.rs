@@ -172,8 +172,11 @@ struct QueueMemoryState {
     /// One reservation per output partition, `None` once the partition is done.
     /// Their sizes add up to `reserved`.
     reservations: Vec<Option<MemoryReservation>>,
-    /// Partitions that will not queue batches anymore
+    /// Partitions whose senders, queued batches and output streams are all dropped
     closed: Vec<bool>,
+    /// Bytes reserved so far. After a refused batch this can be less than
+    /// `tracker.memory_usage()`, because the tracker keeps the largest capacity it
+    /// saw for a buffer.
     reserved: usize,
 }
 
@@ -223,8 +226,11 @@ impl QueueMemoryState {
 
 /// The part of [`QueueMemory`] that belongs to one output partition.
 ///
-/// Held by the senders and the queued batches of the partition, which is done when
-/// the last of them is dropped.
+/// Held by the senders, the queued batches and the output streams of the partition,
+/// which is done when the last of them is dropped. The output streams keep the consumer
+/// registered after the input ends. Otherwise the fair share of the partitions that are
+/// still sending would grow, and they would keep batches in memory that the operators
+/// above need the memory for.
 #[derive(Debug)]
 struct PartitionMemory {
     partition: usize,
@@ -464,6 +470,8 @@ struct PartitionChannels {
     tx: InputPartitionsToCurrentPartitionSender,
     /// Receivers for each input partition sending data to this output partition
     rx: InputPartitionsToCurrentPartitionReceiver,
+    /// Memory of this output partition, handed to its output streams
+    memory: Arc<PartitionMemory>,
     /// Shared coalescer used by all input tasks targeting this output
     /// partition. `None` in preserve-order mode (downstream
     /// `StreamingMergeBuilder` handles batching).
@@ -689,6 +697,7 @@ impl RepartitionExecState {
                 PartitionChannels {
                     tx,
                     rx,
+                    memory: Arc::clone(&partition_memory[partition]),
                     shared_coalescer,
                     spill_writers,
                     spill_readers,
@@ -729,7 +738,7 @@ impl RepartitionExecState {
                         *partition,
                         OutputChannel {
                             sender: channels.tx[i].clone(),
-                            memory: Arc::clone(&partition_memory[*partition]),
+                            memory: Arc::clone(&channels.memory),
                             spill_writer: channels.spill_writers.take_for_input(i)?,
                             shared_coalescer: channels.shared_coalescer.clone(),
                         },
@@ -1987,7 +1996,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let stream = futures::stream::once(async move {
             // lock scope
-            let (rx, spill_readers, producer_tasks) = {
+            let (rx, memory, spill_readers, producer_tasks) = {
                 // lock mutexes
                 let mut state = state.lock();
                 let state = state.consume_input_streams(
@@ -2004,7 +2013,10 @@ impl ExecutionPlan for RepartitionExec {
                 // now return stream for the specified *output* partition which will
                 // read from the channel
                 let PartitionChannels {
-                    rx, spill_readers, ..
+                    rx,
+                    memory,
+                    spill_readers,
+                    ..
                 } = state
                     .channels
                     .remove(&partition)
@@ -2018,7 +2030,7 @@ impl ExecutionPlan for RepartitionExec {
                     Arc::clone(&state.producer_tasks)
                 };
 
-                (rx, spill_readers, producer_tasks)
+                (rx, memory, spill_readers, producer_tasks)
             };
 
             trace!(
@@ -2042,6 +2054,7 @@ impl ExecutionPlan for RepartitionExec {
                         Box::pin(PerPartitionStream::new(
                             Arc::clone(&schema_captured),
                             receiver,
+                            Arc::clone(&memory),
                             Arc::clone(&producer_tasks),
                             spill_stream,
                             1, // Each receiver handles one input partition
@@ -2079,6 +2092,7 @@ impl ExecutionPlan for RepartitionExec {
                     rx.into_iter()
                         .next()
                         .expect("at least one receiver should exist"),
+                    memory,
                     producer_tasks,
                     spill_stream,
                     num_input_partitions,
@@ -2719,6 +2733,9 @@ struct PerPartitionStream {
     /// channel containing the repartitioned batches
     receiver: DistributionReceiver<MaybeBatch>,
 
+    /// Keeps the memory consumer of this partition registered until the stream is dropped
+    _memory: Arc<PartitionMemory>,
+
     /// Handle to ensure background tasks are killed when no longer needed.
     _producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 
@@ -2741,6 +2758,7 @@ impl PerPartitionStream {
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
+        memory: Arc<PartitionMemory>,
         producer_tasks: Arc<Vec<SpawnedTask<()>>>,
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
@@ -2749,6 +2767,7 @@ impl PerPartitionStream {
         Self {
             schema,
             receiver,
+            _memory: memory,
             _producer_tasks: producer_tasks,
             spill_stream,
             state: StreamState::ReadingMemory,
@@ -5020,7 +5039,7 @@ mod tests {
         let first = done.try_reserve(shared[0].clone()).unwrap();
         let last = active.try_reserve(shared[1].clone()).unwrap();
         drop((first, done));
-        assert!(pool.reserved() > 0);
+        assert_eq!(pool.reserved(), batch_bytes);
         drop(last);
         assert_eq!(pool.reserved(), 0);
 
@@ -5029,6 +5048,89 @@ mod tests {
             .collect::<Vec<_>>();
         drop(queued);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn queue_memory_returns_each_partitions_own_fair_share() {
+        let batch_bytes = unshared_batch(1024).get_array_memory_size();
+        // Two consumers get 1.5 batches each, a single one gets all 3
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(batch_bytes * 3));
+        let partitions = partition_memory(&pool, 2);
+
+        // Releasing a batch frees the share of its own partition
+        let first = partitions[0].try_reserve(unshared_batch(1024)).unwrap();
+        drop(partitions[1].try_reserve(unshared_batch(1024)).unwrap());
+        let second = partitions[1].try_reserve(unshared_batch(1024)).unwrap();
+        drop((first, second));
+
+        // A partition that is done with nothing queued gives up its share
+        let active = Arc::clone(&partitions[0]);
+        drop(partitions);
+        let _queued = (0..2)
+            .map(|_| active.try_reserve(unshared_batch(1024)).unwrap())
+            .collect::<Vec<_>>();
+    }
+
+    /// Imported buffers can start at the same address with different capacities.
+    #[test]
+    fn queue_memory_refused_batch_keeps_other_reservations() -> Result<()> {
+        use arrow::array::UInt8Array;
+        use arrow::buffer::{Buffer, ScalarBuffer};
+        use bytes::Bytes;
+        let data = Bytes::from(vec![0u8; 64 * 1024]);
+        let imported = |len: usize| {
+            let values = ScalarBuffer::from(Buffer::from(data.slice(..len)));
+            let array = UInt8Array::new(values, None);
+            RecordBatch::try_from_iter([("a", Arc::new(array) as ArrayRef)])
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024));
+        let partitions = partition_memory(&pool, 2);
+        let other = partitions[1].try_reserve(unshared_batch(4096)).unwrap();
+        let other_bytes = pool.reserved();
+        let small = partitions[0].try_reserve(imported(8 * 1024)?).unwrap();
+        partitions[0].try_reserve(imported(64 * 1024)?).unwrap_err();
+        drop(small);
+        assert_eq!(pool.reserved(), other_bytes);
+        drop(other);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repartition_keeps_consumers_until_output_streams_end() -> Result<()> {
+        let batches = vec![unshared_batch(1024), unshared_batch(1024)];
+        let schema = batches[0].schema();
+        let batch_bytes = batches[0].get_array_memory_size();
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(batch_bytes * 6));
+        // 2 batches with both output partitions registered, 6 without them
+        let other = MemoryConsumer::new("other")
+            .with_can_spill(true)
+            .register(&pool);
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(pool)
+            .build_arc()?;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1024))
+                .with_runtime(runtime),
+        );
+        let exec = TestMemoryExec::try_new_exec(&[batches], schema, None)?;
+        let exec = RepartitionExec::try_new(exec, Partitioning::RoundRobinBatch(2))?;
+
+        let mut streams = (0..2)
+            .map(|partition| exec.execute(partition, Arc::clone(&task_ctx)))
+            .collect::<Result<Vec<_>>>()?;
+        for stream in &mut streams {
+            assert_eq!(stream.next().await.unwrap()?.num_rows(), 1024);
+        }
+        // Let the input task finish, which drops its senders
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        other.try_grow(batch_bytes * 3).unwrap_err();
+        drop(streams);
+        other.try_grow(batch_bytes * 3)?;
+        Ok(())
     }
 
     #[tokio::test]
