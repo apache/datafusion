@@ -136,6 +136,11 @@ message CustomTableScanNode {
 // The arguments of a table function call, in call order.
 message TableFunctionArgs {
   repeated LogicalExprNode args = 1;
+  // Set when an argument could not be encoded or decoded exactly. Such an
+  // argument is replaced by a string literal of its display text, for
+  // diagnostics only, and a scan decoded from these arguments compares
+  // unequal to every other scan.
+  bool inexact = 2;
 }
 
 message ProjectionNode {

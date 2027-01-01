@@ -53,7 +53,7 @@ use datafusion_expr::{
 };
 use datafusion_expr::{
     DistinctOn, DropView, Expr, JoinConstraint, LogicalPlan, LogicalPlanBuilder,
-    ScalarUDF, SortExpr, Statement, WindowUDF, dml,
+    ScalarUDF, SortExpr, Statement, WindowUDF, dml, lit,
     logical_plan::{
         Aggregate, AsOfJoin, AsOfMatch, CreateCatalog, CreateCatalogSchema,
         CreateExternalTable, CreateView, DdlStatement, Distinct, EmptyRelation,
@@ -369,34 +369,60 @@ fn from_table_reference(
 
 /// Wraps a decoded table provider in a [`TableSource`], keeping the arguments
 /// of the table function that created it, if any.
+///
+/// The arguments only tell scans apart and are not needed to rebuild the
+/// provider, so an argument that cannot be decoded falls back to a string
+/// literal of the error, and the source gets a unique identity.
 fn table_source_from_proto(
     provider: Arc<dyn TableProvider>,
     table_function_args: Option<&protobuf::TableFunctionArgs>,
     ctx: &TaskContext,
     extension_codec: &dyn LogicalExtensionCodec,
-) -> Result<Arc<dyn TableSource>> {
-    match table_function_args {
-        Some(args) => {
-            let args = from_proto::parse_exprs(&args.args, ctx, extension_codec)?;
-            Ok(Arc::new(TableFunctionSource::new(provider, args)))
-        }
-        None => Ok(provider_as_source(provider)),
+) -> Arc<dyn TableSource> {
+    let Some(table_function_args) = table_function_args else {
+        return provider_as_source(provider);
+    };
+    let mut inexact = table_function_args.inexact;
+    let args = table_function_args
+        .args
+        .iter()
+        .map(|arg| {
+            from_proto::parse_expr(arg, ctx, extension_codec).unwrap_or_else(|e| {
+                inexact = true;
+                lit(e.to_string())
+            })
+        })
+        .collect();
+    if inexact {
+        Arc::new(TableFunctionSource::new_inexact(provider, args))
+    } else {
+        Arc::new(TableFunctionSource::new(provider, args))
     }
 }
 
 /// Encodes the arguments of the table function that created `source`, if any.
+///
+/// An argument that cannot be encoded falls back to a string literal of its
+/// display text, and the arguments are marked inexact.
 fn table_function_args_to_proto(
     source: &Arc<dyn TableSource>,
     extension_codec: &dyn LogicalExtensionCodec,
 ) -> Result<Option<protobuf::TableFunctionArgs>> {
-    source
-        .table_function_args()
-        .map(|args| {
-            Ok(protobuf::TableFunctionArgs {
-                args: serialize_exprs(args, extension_codec)?,
-            })
+    let Some(args) = source.table_function_args() else {
+        return Ok(None);
+    };
+    let mut inexact = source.table_function_args_id().is_some();
+    let args = args
+        .iter()
+        .map(|arg| match serialize_expr(arg, extension_codec) {
+            Ok(arg) => Ok(arg),
+            Err(_) => {
+                inexact = true;
+                serialize_expr(&lit(arg.to_string()), extension_codec)
+            }
         })
-        .transpose()
+        .collect::<Result<_, _>>()?;
+    Ok(Some(protobuf::TableFunctionArgs { args, inexact }))
 }
 
 /// Converts [LogicalPlan::TableScan] to [TableSource]
@@ -797,7 +823,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                     scan.table_function_args.as_ref(),
                     ctx,
                     extension_codec,
-                )?;
+                );
                 let table_scan = TableScanBuilder::new(table_name, source)
                     .with_projection(projection)
                     .with_filters(filters)
@@ -837,7 +863,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                     scan.table_function_args.as_ref(),
                     ctx,
                     extension_codec,
-                )?;
+                );
                 let table_scan = TableScanBuilder::new(table_name, source)
                     .with_projection(projection)
                     .with_filters(filters)
@@ -1344,7 +1370,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                     scan.table_function_args.as_ref(),
                     ctx,
                     extension_codec,
-                )?;
+                );
                 let table_scan = TableScanBuilder::new(table_name, source)
                     .with_projection(projection)
                     .with_fetch(scan.fetch.map(|f| f as usize))
@@ -1550,7 +1576,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                     scan.table_function_args.as_ref(),
                     ctx,
                     extension_codec,
-                )?;
+                );
 
                 let table_scan = TableScanBuilder::new(table_name, source)
                     .with_projection(projection)

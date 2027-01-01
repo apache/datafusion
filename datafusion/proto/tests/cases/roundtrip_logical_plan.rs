@@ -4498,3 +4498,183 @@ async fn roundtrip_scalar_subqueries_over_table_function_scans() -> Result<()> {
 
     Ok(())
 }
+
+/// A table function that ignores its arguments and returns an empty table
+/// with one `Int64` column `a`.
+#[derive(Debug)]
+struct FixedTableFunc;
+
+impl datafusion::catalog::TableFunctionImpl for FixedTableFunc {
+    fn call(&self, _exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        Ok(Arc::new(EmptyTable::new(schema)))
+    }
+}
+
+/// Returns `1` of type `Int64` for every user-defined variable such as `@v`.
+#[derive(Debug)]
+struct Int64VarProvider;
+
+impl datafusion::variable::VarProvider for Int64VarProvider {
+    fn get_value(&self, _var_names: Vec<String>) -> Result<ScalarValue> {
+        Ok(ScalarValue::Int64(Some(1)))
+    }
+
+    fn get_type(&self, _var_names: &[String]) -> Option<DataType> {
+        Some(DataType::Int64)
+    }
+}
+
+/// A context with the `fixed` table function, the `@v` variable and the
+/// volatile `vol()` function.
+fn fixed_table_function_context() -> SessionContext {
+    let ctx = SessionContext::new();
+    ctx.register_udtf("fixed", Arc::new(FixedTableFunc));
+    ctx.register_variable(
+        datafusion::variable::VarType::UserDefined,
+        Arc::new(Int64VarProvider),
+    );
+    ctx.register_udf(create_udf(
+        "vol",
+        vec![],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))),
+    ));
+    ctx
+}
+
+fn first_table_scan(plan: &LogicalPlan) -> &datafusion_expr::TableScan {
+    match plan {
+        LogicalPlan::TableScan(scan) => scan,
+        _ => first_table_scan(plan.inputs()[0]),
+    }
+}
+
+#[tokio::test]
+async fn roundtrip_table_function_scan_with_inexact_arguments() -> Result<()> {
+    let ctx = fixed_table_function_context();
+    // `@v` and `EXISTS` cannot be encoded, and `vol()` cannot be decoded
+    // without the function registered.
+    let decode_ctx = SessionContext::new();
+    for sql in [
+        "SELECT a FROM fixed(@v)",
+        "SELECT a FROM fixed(EXISTS (SELECT 1))",
+        "SELECT a FROM fixed(vol())",
+        "SELECT a FROM fixed(1, @v)",
+    ] {
+        let plan = ctx.sql(sql).await?.into_unoptimized_plan();
+        let decoded = logical_plan_from_bytes(
+            &logical_plan_to_bytes(&plan)?,
+            &decode_ctx.task_ctx(),
+        )?;
+        let scan = first_table_scan(&decoded);
+        let args = scan
+            .source
+            .table_function_args()
+            .expect("table function args");
+        assert_eq!(
+            args.len(),
+            first_table_scan(&plan)
+                .source
+                .table_function_args()
+                .unwrap()
+                .len()
+        );
+        assert!(scan.source.table_function_args_id().is_some(), "{sql}");
+        assert_ne!(plan, decoded, "{sql}");
+        if sql == "SELECT a FROM fixed(1, @v)" {
+            // An argument that round-trips keeps its exact expression.
+            assert_eq!(args[0], lit(1_i64));
+        }
+
+        // A decoded inexact scan stays inexact, with a new identity, when it is
+        // encoded again.
+        let redecoded = logical_plan_from_bytes(
+            &logical_plan_to_bytes(&decoded)?,
+            &decode_ctx.task_ctx(),
+        )?;
+        let id = scan.source.table_function_args_id();
+        let reid = first_table_scan(&redecoded).source.table_function_args_id();
+        assert!(reid.is_some(), "{sql}");
+        assert_ne!(id, reid, "{sql}");
+        assert_ne!(decoded, redecoded, "{sql}");
+
+        DataFrame::new(decode_ctx.state(), decoded)
+            .collect()
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_inexact_table_function_scans_with_same_display_text() -> Result<()> {
+    use datafusion::catalog::TableFunctionImpl as _;
+    use datafusion_catalog::TableFunctionArgs;
+
+    let dir = tempfile::tempdir()?;
+    let ctx = files_table_function_context(dir.path())?;
+    let state = ctx.state();
+    let files = FilesTableFunc {
+        dir: dir.path().to_path_buf(),
+    };
+
+    // Two variables that differ only in type, so both display as `@v`.
+    let var = |data_type| {
+        Expr::ScalarVariable(
+            Arc::new(Field::new("@v", data_type, true)),
+            vec!["@v".to_string()],
+        )
+    };
+    assert_eq!(
+        var(DataType::Int64).to_string(),
+        var(DataType::Utf8).to_string()
+    );
+    let scan = |n: i64, arg: Expr| -> Result<Arc<LogicalPlan>> {
+        let source = datafusion::datasource::TableFunctionSource::new(
+            files.call_with_args(TableFunctionArgs::new(&[lit(n)], &state))?,
+            vec![arg],
+        );
+        Ok(Arc::new(
+            LogicalPlanBuilder::scan("files", Arc::new(source), None)?.build()?,
+        ))
+    };
+    let plan = LogicalPlanBuilder::empty(true)
+        .project(vec![
+            scalar_subquery(scan(1, var(DataType::Int64))?).alias("first"),
+            scalar_subquery(scan(2, var(DataType::Utf8))?).alias("second"),
+        ])?
+        .build()?;
+
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+    let batches = DataFrame::new(ctx.state(), decoded).collect().await?;
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        "+-------+--------+\n\
+         | first | second |\n\
+         +-------+--------+\n\
+         | 1     | 2      |\n\
+         +-------+--------+"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_zero_argument_table_function_scan() -> Result<()> {
+    let ctx = fixed_table_function_context();
+    let plan = ctx
+        .sql("SELECT a FROM fixed()")
+        .await?
+        .into_unoptimized_plan();
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+
+    let source = &first_table_scan(&decoded).source;
+    assert_eq!(source.table_function_args(), Some(&[][..]));
+    assert!(source.table_function_args_id().is_none());
+    assert_eq!(plan, decoded);
+
+    Ok(())
+}

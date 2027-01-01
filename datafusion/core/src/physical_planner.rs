@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::datasource::file_format::file_type_to_format;
 use crate::datasource::listing::ListingTableUrl;
 use crate::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
-use crate::datasource::{DefaultTableSource, source_as_provider};
+use crate::datasource::source_as_provider;
 use crate::error::{DataFusionError, Result};
 use crate::execution::context::ExecutionProps;
 use crate::execution::session_state::SessionState;
@@ -65,7 +65,7 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    DFSchema, DFSchemaRef, ScalarValue, Statistics, exec_err, internal_datafusion_err,
+    DFSchema, DFSchemaRef, ScalarValue, Statistics, internal_datafusion_err,
     internal_err, not_impl_err, plan_err,
 };
 use datafusion_common::{
@@ -1011,21 +1011,18 @@ impl DefaultPhysicalPlanner {
                     .await?
             }
             LogicalPlan::Dml(DmlStatement {
+                table_name,
                 target,
                 op: WriteOp::Insert(insert_op),
                 ..
             }) => {
-                if let Some(provider) = target.downcast_ref::<DefaultTableSource>() {
-                    let input_exec = children.one()?;
-                    provider
-                        .table_provider
-                        .insert_into(session, input_exec, *insert_op)
-                        .await?
-                } else {
-                    return exec_err!(
-                        "Table source can't be downcasted to DefaultTableSource"
-                    );
-                }
+                let provider = source_as_provider(target).map_err(|e| {
+                    e.context(format!("INSERT operation on table '{table_name}'"))
+                })?;
+                let input_exec = children.one()?;
+                provider
+                    .insert_into(session, input_exec, *insert_op)
+                    .await?
             }
             LogicalPlan::Dml(DmlStatement {
                 table_name,
@@ -1034,31 +1031,21 @@ impl DefaultPhysicalPlanner {
                 input,
                 output_schema,
             }) => {
-                if let Some(provider) = target.downcast_ref::<DefaultTableSource>() {
-                    let allowed_refs = collect_dml_target_refs(input, table_name)?;
-                    match classify_dml_input(input, table_name, &allowed_refs, "DELETE")?
-                    {
-                        DmlInput::NoRows => {
-                            zero_rows_affected_exec(Arc::clone(output_schema.inner()))?
-                        }
-                        DmlInput::Filters => {
-                            let filters =
-                                extract_dml_filters(input, table_name, &allowed_refs)?;
-                            provider
-                                .table_provider
-                                .delete_from(session, filters)
-                                .await
-                                .map_err(|e| {
-                                    e.context(format!(
-                                        "DELETE operation on table '{table_name}'"
-                                    ))
-                                })?
-                        }
+                let provider = source_as_provider(target).map_err(|e| {
+                    e.context(format!("DELETE operation on table '{table_name}'"))
+                })?;
+                let allowed_refs = collect_dml_target_refs(input, table_name)?;
+                match classify_dml_input(input, table_name, &allowed_refs, "DELETE")? {
+                    DmlInput::NoRows => {
+                        zero_rows_affected_exec(Arc::clone(output_schema.inner()))?
                     }
-                } else {
-                    return exec_err!(
-                        "Table source can't be downcasted to DefaultTableSource"
-                    );
+                    DmlInput::Filters => {
+                        let filters =
+                            extract_dml_filters(input, table_name, &allowed_refs)?;
+                        provider.delete_from(session, filters).await.map_err(|e| {
+                            e.context(format!("DELETE operation on table '{table_name}'"))
+                        })?
+                    }
                 }
             }
             LogicalPlan::Dml(DmlStatement {
@@ -1068,35 +1055,30 @@ impl DefaultPhysicalPlanner {
                 input,
                 output_schema,
             }) => {
-                if let Some(provider) = target.downcast_ref::<DefaultTableSource>() {
-                    let allowed_refs = collect_dml_target_refs(input, table_name)?;
-                    match classify_dml_input(input, table_name, &allowed_refs, "UPDATE")?
-                    {
-                        DmlInput::NoRows => {
-                            zero_rows_affected_exec(Arc::clone(output_schema.inner()))?
-                        }
-                        DmlInput::Filters => {
-                            // For UPDATE, the assignments are encoded in the projection of input
-                            // We pass the filters and let the provider handle the projection
-                            let filters =
-                                extract_dml_filters(input, table_name, &allowed_refs)?;
-                            // Extract assignments from the projection in input plan
-                            let assignments = extract_update_assignments(input)?;
-                            provider
-                                .table_provider
-                                .update(session, assignments, filters)
-                                .await
-                                .map_err(|e| {
-                                    e.context(format!(
-                                        "UPDATE operation on table '{table_name}'"
-                                    ))
-                                })?
-                        }
+                let provider = source_as_provider(target).map_err(|e| {
+                    e.context(format!("UPDATE operation on table '{table_name}'"))
+                })?;
+                let allowed_refs = collect_dml_target_refs(input, table_name)?;
+                match classify_dml_input(input, table_name, &allowed_refs, "UPDATE")? {
+                    DmlInput::NoRows => {
+                        zero_rows_affected_exec(Arc::clone(output_schema.inner()))?
                     }
-                } else {
-                    return exec_err!(
-                        "Table source can't be downcasted to DefaultTableSource"
-                    );
+                    DmlInput::Filters => {
+                        // For UPDATE, the assignments are encoded in the projection of input
+                        // We pass the filters and let the provider handle the projection
+                        let filters =
+                            extract_dml_filters(input, table_name, &allowed_refs)?;
+                        // Extract assignments from the projection in input plan
+                        let assignments = extract_update_assignments(input)?;
+                        provider
+                            .update(session, assignments, filters)
+                            .await
+                            .map_err(|e| {
+                                e.context(format!(
+                                    "UPDATE operation on table '{table_name}'"
+                                ))
+                            })?
+                    }
                 }
             }
             LogicalPlan::Dml(DmlStatement {
@@ -1105,21 +1087,12 @@ impl DefaultPhysicalPlanner {
                 op: WriteOp::Truncate,
                 ..
             }) => {
-                if let Some(provider) = target.downcast_ref::<DefaultTableSource>() {
-                    provider
-                        .table_provider
-                        .truncate(session)
-                        .await
-                        .map_err(|e| {
-                            e.context(format!(
-                                "TRUNCATE operation on table '{table_name}'"
-                            ))
-                        })?
-                } else {
-                    return exec_err!(
-                        "Table source can't be downcasted to DefaultTableSource"
-                    );
-                }
+                let provider = source_as_provider(target).map_err(|e| {
+                    e.context(format!("TRUNCATE operation on table '{table_name}'"))
+                })?;
+                provider.truncate(session).await.map_err(|e| {
+                    e.context(format!("TRUNCATE operation on table '{table_name}'"))
+                })?
             }
             LogicalPlan::Dml(DmlStatement {
                 table_name,
@@ -3930,8 +3903,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     use super::*;
-    use crate::datasource::MemTable;
     use crate::datasource::file_format::options::CsvReadOptions;
+    use crate::datasource::{DefaultTableSource, MemTable};
     use crate::physical_plan::{
         DisplayAs, DisplayFormatType, Partitioning, PlanProperties,
         SendableRecordBatchStream, expressions,
@@ -3950,7 +3923,7 @@ mod tests {
     use datafusion_common::config::{ConfigOptions, TableOptions};
     use datafusion_common::{
         DFSchemaRef, ScalarValue, SplitPoint, TableReference, ToDFSchema as _,
-        assert_batches_eq, assert_contains,
+        assert_batches_eq, assert_contains, exec_err,
     };
     use datafusion_execution::TaskContext;
     use datafusion_execution::runtime_env::RuntimeEnv;

@@ -138,6 +138,21 @@ pub trait TableSource: Any + Sync + Send {
     fn table_function_args(&self) -> Option<&[Expr]> {
         None
     }
+
+    /// Get an identity that no other source shares, if the arguments that
+    /// [`Self::table_function_args`] returns are not all the exact arguments
+    /// of the call.
+    ///
+    /// For example, a scan decoded from protobuf keeps only the display text
+    /// of an argument that could not be encoded or decoded. Two different
+    /// arguments can have the same display text, so
+    /// [`TableScan`](crate::logical_plan::TableScan) compares this identity
+    /// too, and a scan of such a source never compares equal to another scan.
+    ///
+    /// `None` means the arguments are exact.
+    fn table_function_args_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl dyn TableSource {

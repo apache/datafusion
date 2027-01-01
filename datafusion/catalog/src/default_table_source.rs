@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::TableProvider;
 
@@ -79,6 +80,7 @@ impl TableSource for DefaultTableSource {
 pub struct TableFunctionSource {
     table_provider: Arc<dyn TableProvider>,
     args: Vec<Expr>,
+    args_id: Option<u64>,
 }
 
 impl TableFunctionSource {
@@ -88,17 +90,23 @@ impl TableFunctionSource {
         Self {
             table_provider,
             args,
+            args_id: None,
         }
     }
 
-    /// The table provider that the table function created
-    pub fn table_provider(&self) -> &Arc<dyn TableProvider> {
-        &self.table_provider
-    }
-
-    /// The arguments of the table function call, in call order
-    pub fn args(&self) -> &[Expr] {
-        &self.args
+    /// Create a new TableFunctionSource whose `args` are not all the exact
+    /// arguments of the call, for example because some could not be decoded.
+    ///
+    /// The source gets an identity that no other source shares, so its scans
+    /// never compare equal to another scan. See
+    /// [`TableSource::table_function_args_id`].
+    pub fn new_inexact(table_provider: Arc<dyn TableProvider>, args: Vec<Expr>) -> Self {
+        static NEXT_ARGS_ID: AtomicU64 = AtomicU64::new(0);
+        Self {
+            table_provider,
+            args,
+            args_id: Some(NEXT_ARGS_ID.fetch_add(1, Ordering::Relaxed)),
+        }
     }
 }
 
@@ -137,6 +145,10 @@ impl TableSource for TableFunctionSource {
     fn table_function_args(&self) -> Option<&[Expr]> {
         Some(&self.args)
     }
+
+    fn table_function_args_id(&self) -> Option<u64> {
+        self.args_id
+    }
 }
 
 /// Wrap TableProvider in TableSource
@@ -157,7 +169,9 @@ pub fn source_as_provider(
     }
     match source.as_ref().downcast_ref::<TableFunctionSource>() {
         Some(source) => Ok(Arc::clone(&source.table_provider)),
-        _ => internal_err!("TableSource was not DefaultTableSource"),
+        _ => {
+            internal_err!("TableSource was not DefaultTableSource or TableFunctionSource")
+        }
     }
 }
 

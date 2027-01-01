@@ -213,6 +213,12 @@ pub struct CustomTableScanNode {
 pub struct TableFunctionArgs {
     #[prost(message, repeated, tag = "1")]
     pub args: ::prost::alloc::vec::Vec<LogicalExprNode>,
+    /// Set when an argument could not be encoded or decoded exactly. Such an
+    /// argument is replaced by a string literal of its display text, for
+    /// diagnostics only, and a scan decoded from these arguments compares
+    /// unequal to every other scan.
+    #[prost(bool, tag = "2")]
+    pub inexact: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProjectionNode {
