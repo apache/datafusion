@@ -203,6 +203,31 @@ impl ExprIntervalGraphNode {
         &self.interval
     }
 
+    /// Computes the bounds of this node from the bounds of its children.
+    ///
+    /// Interval endpoints order -0.0 before 0.0 while SQL comparisons treat them as
+    /// equal, so comparisons see both as 0.0.
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        let is_comparison = self
+            .expr
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|expr| expr.op().supports_propagation());
+        if !is_comparison || !children.iter().any(|c| c.data_type().is_floating()) {
+            return self.expr.evaluate_bounds(children);
+        }
+        let children = children
+            .iter()
+            .map(|child| {
+                Interval::try_new(
+                    child.lower().clone().normalize(),
+                    child.upper().clone().normalize(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.expr
+            .evaluate_bounds(&children.iter().collect::<Vec<_>>())
+    }
+
     /// This function creates a DAEG node from DataFusion's [`ExprTreeNode`]
     /// object. Literals are created with definite, singleton intervals while
     /// any other expression starts with an indefinite interval (`[-∞, ∞]`).
@@ -661,7 +686,7 @@ impl ExprIntervalGraph {
                 // Reverse to align with `PhysicalExpr`'s children:
                 children_intervals.reverse();
                 self.graph[node].interval =
-                    self.graph[node].expr.evaluate_bounds(&children_intervals)?;
+                    self.graph[node].evaluate_bounds(&children_intervals)?;
             }
         }
         Ok(self.graph[self.root].interval())
@@ -2137,6 +2162,40 @@ mod tests {
                 dates.sub(&dates)?,
                 Interval::make_unbounded(&DataType::Int64)?
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_bounds_compares_signed_zeros_as_equal() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let (a, b): (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>) =
+            (Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 1)));
+        for (op, expected) in [
+            (Operator::GtEq, Interval::TRUE),
+            (Operator::LtEq, Interval::TRUE),
+            (Operator::Eq, Interval::TRUE),
+            (Operator::Gt, Interval::FALSE),
+            (Operator::Lt, Interval::FALSE),
+            (Operator::NotEq, Interval::FALSE),
+        ] {
+            for (left, right) in [(-0.0, 0.0), (0.0, -0.0)] {
+                let expr = Arc::new(BinaryExpr::new(Arc::clone(&a), op, Arc::clone(&b)));
+                let mut graph = ExprIntervalGraph::try_new(expr, &schema)?;
+                let nodes = graph.gather_node_indices(&[Arc::clone(&a), Arc::clone(&b)]);
+                graph.assign_intervals(&[
+                    (nodes[0].1, Interval::make(Some(left), Some(left))?),
+                    (nodes[1].1, Interval::make(Some(right), Some(right))?),
+                ]);
+                assert_eq!(
+                    graph.evaluate_bounds()?,
+                    &expected,
+                    "{left:?} {op} {right:?}"
+                );
+            }
         }
         Ok(())
     }

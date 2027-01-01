@@ -48,6 +48,43 @@ ON l.k = r.k AND l.ts <> r.ts;
 20 10
 20 20
 
+# Both signs of zero compare equal, even across batch boundaries.
+statement ok
+COPY (VALUES (1, 10, '-0.0'), (1, 11, '0.0'), (1, 12, '0.0'))
+TO 'test_files/scratch/join_pruning_predicates/zeros.csv' STORED AS CSV;
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE zeros (k INT, id INT, x DOUBLE)
+STORED AS CSV WITH ORDER (x ASC)
+LOCATION 'test_files/scratch/join_pruning_predicates/zeros.csv'
+OPTIONS ('format.has_header' 'true');
+
+query II rowsort
+SELECT l.id, r.id FROM zeros l JOIN zeros r
+ON l.k = r.k AND (l.id < r.id OR l.id > r.id) AND l.x >= r.x;
+----
+10 11
+10 12
+11 10
+11 12
+12 10
+12 11
+
+# The same holds when the comparison is negated.
+query II rowsort
+SELECT l.id, r.id FROM zeros l JOIN zeros r
+ON l.k = r.k AND ((l.x <> r.x) = (l.id < 0));
+----
+10 10
+10 11
+10 12
+11 10
+11 11
+11 12
+12 10
+12 11
+12 12
+
 statement ok
 COPY (VALUES (1, 0, 10, 2), (1, 1, 20, 1))
 TO 'test_files/scratch/join_pruning_predicates/a.csv' STORED AS CSV;
