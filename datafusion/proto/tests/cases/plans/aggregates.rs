@@ -4,10 +4,11 @@
 
 //! `AggregateExec`.
 
-use super::{roundtrip_test, roundtrip_test_with_context};
+use super::{roundtrip_test, roundtrip_test_and_return, roundtrip_test_with_context};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::kernels::sort::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::logical_expr::Volatility;
 use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
@@ -16,6 +17,7 @@ use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 use datafusion::physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
+use datafusion::physical_plan::collect;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::expressions::{PhysicalSortExpr, col, lit};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -30,11 +32,13 @@ use datafusion_expr::{
 use datafusion_functions_aggregate::approx_percentile_cont::approx_percentile_cont_udaf;
 use datafusion_functions_aggregate::array_agg::array_agg_udaf;
 use datafusion_functions_aggregate::average::avg_udaf;
+use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_functions_aggregate::first_last::first_value_udaf;
 use datafusion_functions_aggregate::min_max::min_udaf;
 use datafusion_functions_aggregate::nth_value::nth_value_udaf;
 use datafusion_functions_aggregate::string_agg::string_agg_udaf;
 use datafusion_functions_aggregate::sum::sum_udaf;
+use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
 use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
 use datafusion_proto::protobuf;
 use datafusion_proto::protobuf::PhysicalPlanNode;
@@ -349,4 +353,170 @@ fn roundtrip_aggregate_udaf() -> Result<()> {
         )?),
         &ctx,
     )
+}
+
+/// `GROUPING SETS (())` has one grouping set and no group expressions, so the
+/// flattened `groups` on the wire is empty and the set count must survive on its
+/// own. Losing it made the decoded aggregate return no rows.
+#[tokio::test]
+async fn roundtrip_aggregate_empty_grouping_sets() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t AS VALUES (1), (2)")
+        .await?
+        .collect()
+        .await?;
+
+    for (sql, expected_rows) in [
+        ("SELECT count(*) FROM t", 1),
+        ("SELECT count(*) FROM t GROUP BY GROUPING SETS (())", 1),
+        ("SELECT count(*) FROM t GROUP BY GROUPING SETS ((), ())", 2),
+        (
+            "SELECT count(*) FROM t WHERE column1 > 5 GROUP BY GROUPING SETS (())",
+            1,
+        ),
+        // No input rows reach the aggregate, and each empty set still gives
+        // its own row of 0.
+        (
+            "SELECT count(*) FROM t WHERE column1 > 5 GROUP BY GROUPING SETS ((), ())",
+            2,
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let codec = DefaultPhysicalExtensionCodec {};
+        let proto_converter = DefaultPhysicalProtoConverter {};
+        let decoded =
+            roundtrip_test_and_return(Arc::clone(&plan), &ctx, &codec, &proto_converter)?;
+
+        let expected = collect(plan, ctx.task_ctx()).await?;
+        let actual = collect(decoded, ctx.task_ctx()).await?;
+        let num_rows: usize = actual.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(num_rows, expected_rows, "{sql}");
+        assert_eq!(
+            pretty_format_batches(&expected)?.to_string(),
+            pretty_format_batches(&actual)?.to_string(),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+/// Encodes a `count(a)` aggregate over `group_by`, lets `edit` change the wire
+/// node, then decodes it.
+fn decode_edited_aggregate(
+    group_by: PhysicalGroupBy,
+    edit: impl FnOnce(&mut protobuf::AggregateExecNode),
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let count = AggregateExprBuilder::new(count_udaf(), vec![col("a", &schema)?])
+        .schema(Arc::clone(&schema))
+        .alias("count(a)")
+        .build()?;
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+        AggregateMode::Single,
+        group_by,
+        vec![Arc::new(count)],
+        vec![None],
+        Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        schema,
+    )?);
+    let codec = DefaultPhysicalExtensionCodec {};
+    let mut node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::Aggregate(aggregate)) =
+        node.physical_plan_type.as_mut()
+    else {
+        panic!("expected an AggregateExecNode");
+    };
+    edit(aggregate);
+    let node = PhysicalPlanNode::decode(node.encode_to_vec().as_slice())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    node.try_into_physical_plan(&SessionContext::new().task_ctx(), &codec)
+}
+
+fn grouping_sets_on_a_and_b() -> Result<PhysicalGroupBy> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]);
+    let expr = |name: &str| -> Result<(Arc<dyn PhysicalExpr>, String)> {
+        Ok((col(name, &schema)?, name.to_string()))
+    };
+    let null = |name: &str| -> (Arc<dyn PhysicalExpr>, String) {
+        (lit(ScalarValue::Int64(None)), name.to_string())
+    };
+    // GROUPING SETS ((a), (b))
+    Ok(PhysicalGroupBy::new(
+        vec![expr("a")?, expr("b")?],
+        vec![null("a"), null("b")],
+        vec![vec![false, true], vec![true, false]],
+        true,
+    ))
+}
+
+type EditNode = Box<dyn FnOnce(&mut protobuf::AggregateExecNode)>;
+
+#[test]
+fn decode_aggregate_rejects_malformed_grouping_sets() -> Result<()> {
+    let cases: Vec<(&str, PhysicalGroupBy, EditNode)> = vec![
+        (
+            "group flags but no group expressions",
+            PhysicalGroupBy::new(vec![], vec![], vec![vec![]], true),
+            Box::new(|node| node.groups = vec![true, false]),
+        ),
+        (
+            "more than 4096",
+            PhysicalGroupBy::new(vec![], vec![], vec![vec![]], true),
+            Box::new(|node| node.num_groups = 4097),
+        ),
+        (
+            "group flags for 2 group expressions and 3 grouping sets",
+            grouping_sets_on_a_and_b()?,
+            Box::new(|node| node.num_groups = 3),
+        ),
+        (
+            "5 group flags for 2 group expressions",
+            grouping_sets_on_a_and_b()?,
+            Box::new(|node| node.groups.push(false)),
+        ),
+    ];
+    for (message, group_by, edit) in cases {
+        let err = decode_edited_aggregate(group_by, edit)
+            .expect_err(message)
+            .to_string();
+        assert!(err.contains(message), "{message}: {err}");
+    }
+    Ok(())
+}
+
+/// Writers from before `num_groups` send 0. With group expressions the
+/// count is inferred from the flags, so those plans still decode.
+#[test]
+fn decode_aggregate_grouping_sets_without_num_groups() -> Result<()> {
+    let decoded =
+        decode_edited_aggregate(grouping_sets_on_a_and_b()?, |node| node.num_groups = 0)?;
+    let aggregate = decoded
+        .downcast_ref::<AggregateExec>()
+        .expect("expected decoded AggregateExec");
+    assert_eq!(
+        aggregate.group_expr().groups(),
+        &[vec![false, true], vec![true, false]]
+    );
+    Ok(())
+}
+
+#[test]
+fn encode_aggregate_rejects_too_many_empty_grouping_sets() -> Result<()> {
+    let err = decode_edited_aggregate(
+        PhysicalGroupBy::new(vec![], vec![], vec![vec![]; 4097], true),
+        |_| {},
+    )
+    .expect_err("4097 empty grouping sets")
+    .to_string();
+    assert!(
+        err.contains("more than the 4096 that can be serialized"),
+        "{err}"
+    );
+    Ok(())
 }
