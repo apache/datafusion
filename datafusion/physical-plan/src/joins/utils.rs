@@ -608,6 +608,8 @@ fn null_slot_size(data_type: &DataType) -> usize {
         DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => {
             size_of::<i64>()
         }
+        DataType::ListView(_) => 2 * size_of::<i32>(),
+        DataType::LargeListView(_) => 2 * size_of::<i64>(),
         DataType::Utf8View | DataType::BinaryView => size_of::<u128>(),
         DataType::FixedSizeBinary(size) => *size as usize,
         DataType::FixedSizeList(field, size) => {
@@ -4775,6 +4777,8 @@ mod tests {
             (DataType::Utf8View, 16),
             (DataType::FixedSizeBinary(3), 3),
             (DataType::new_list(DataType::Int64, true), 4),
+            (DataType::ListView(Arc::new(int("item"))), 8),
+            (DataType::LargeListView(Arc::new(int("item"))), 16),
             (
                 DataType::new_fixed_size_list(DataType::Float32, 10, true),
                 40,
