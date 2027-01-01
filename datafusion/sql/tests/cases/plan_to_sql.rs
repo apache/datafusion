@@ -3000,6 +3000,44 @@ fn test_unparse_left_semi_join() -> Result<()> {
 }
 
 #[test]
+fn test_unparse_left_mark_join_in_projection() -> Result<()> {
+    // select t1.d, exists (select 1 from t2 where t1.c = t2.c) as seen,
+    //   not exists (select 1 from t2 where t1.c = t2.c) as unseen from t1
+    let schema = Schema::new(vec![
+        Field::new("c", DataType::Int32, false),
+        Field::new("d", DataType::Int32, false),
+    ]);
+    // Projection: t1.d, __correlated_sq_1.mark AS seen, NOT __correlated_sq_1.mark AS unseen
+    //   LeftMark Join:  Filter: t1.c = __correlated_sq_1.c
+    //     TableScan: t1 projection=[c, d]
+    //     SubqueryAlias: __correlated_sq_1
+    //       TableScan: t2 projection=[c]
+    let table_scan1 = table_scan(Some("t1"), &schema, Some(vec![0, 1]))?.build()?;
+    let table_scan2 = table_scan(Some("t2"), &schema, Some(vec![0]))?.build()?;
+    let subquery = subquery_alias(table_scan2, "__correlated_sq_1")?;
+    let plan = LogicalPlanBuilder::from(table_scan1)
+        .join_on(
+            subquery,
+            datafusion_expr::JoinType::LeftMark,
+            vec![col("t1.c").eq(col("__correlated_sq_1.c"))],
+        )?
+        .project(vec![
+            col("t1.d"),
+            col("mark").alias("seen"),
+            (!col("mark")).alias("unseen"),
+        ])?
+        .build()?;
+
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sql = unparser.plan_to_sql(&plan)?;
+    assert_snapshot!(
+        sql,
+        @r#"SELECT "t1"."d", EXISTS (SELECT 1 FROM "t2" AS "__correlated_sq_1" WHERE ("t1"."c" = "__correlated_sq_1"."c")) AS "seen", NOT EXISTS (SELECT 1 FROM "t2" AS "__correlated_sq_1" WHERE ("t1"."c" = "__correlated_sq_1"."c")) AS "unseen" FROM "t1""#
+    );
+    Ok(())
+}
+
+#[test]
 fn test_unparse_left_mark_join() -> Result<()> {
     // select t1.d from t1 where t1.d < 0 OR exists (select 1 from t2 where t1.c = t2.c)
     let schema = Schema::new(vec![
