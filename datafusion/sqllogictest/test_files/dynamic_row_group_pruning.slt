@@ -429,9 +429,9 @@ statement ok
 RESET datafusion.explain.analyze_level;
 
 # Partitioned hash join with filter pushdown off. The probe scan uses the dynamic
-# filter only for statistics pruning, so no row is tested against it. The key-range
-# bitmap of the build keys prunes
-# row groups 1 and 2, which the [5, 390] bounds alone cannot prune.
+# filter only for statistics pruning, so no row is tested against it. The merged
+# key-range bitmap of all build partitions prunes row groups 1 and 2, which the
+# [5, 390] bounds alone cannot prune.
 statement ok
 set datafusion.execution.parquet.pushdown_filters = false;
 
@@ -454,16 +454,22 @@ statement ok
 CREATE EXTERNAL TABLE pdoff_probe STORED AS PARQUET
 LOCATION 'test_files/scratch/dynamic_row_group_pruning/pdoff_probe.parquet';
 
+# One input partition per `UNION ALL` branch makes the planner repartition both
+# sides. `array_map_created_count=2` shows that two join partitions have build rows:
+# with only one, the filter is that partition's own, as in a collect-left join.
 statement ok
-CREATE TABLE pdoff_build AS SELECT CAST(column1 AS BIGINT) AS k FROM (VALUES (5), (17), (390));
+CREATE TABLE pdoff_build AS
+SELECT CAST(5 AS BIGINT) AS k UNION ALL SELECT CAST(17 AS BIGINT) UNION ALL SELECT CAST(390 AS BIGINT);
 
 query TT
 explain analyze select pdoff_probe.k from pdoff_build join pdoff_probe on pdoff_build.k = pdoff_probe.k;
 ----
 Plan with Metrics
-01)HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, k@0)], projection=[k@1], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, output_batches=1, build_mem_used=<slt:ignore>, array_map_created_count=1, build_input_batches=1, build_input_rows=3, input_batches=2, input_rows=200, build_time=<slt:ignore>, join_time=<slt:ignore>, avg_fanout=100% (3/3), output_rows_skew=<slt:ignore>, probe_hit_rate=1.5% (3/200)]
-02)--DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
-03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_row_group_pruning/pdoff_probe.parquet]]}, projection=[k], file_type=parquet, predicate=DynamicFilter [ k@0 >= 5 AND k@0 <= 390 AND hash_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=k_null_count@1 != row_count@2 AND k_max@0 >= 5 AND k_null_count@1 != row_count@2 AND k_min@3 <= 390 AND k_null_count@1 != row_count@2 AND KEY_RANGE_BITMAP(k_min@3, k_max@0, 3/512 buckets), required_guarantees=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, output_batches=2, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=4 total → 2 matched, page_index_pages_pruned=2 total → 2 matched, page_index_rows_pruned=200 total → 200 matched, limit_pruned_row_groups=0 total → 0 matched, batches_split=0, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, file_open_errors=0, file_scan_errors=0, files_opened=1, files_processed=1, num_predicate_creation_errors=0, predicate_evaluation_errors=0, pushdown_rows_matched=0, pushdown_rows_pruned=0, row_groups_pruned_dynamic_filter=0, predicate_cache_inner_records=0, predicate_cache_records=0, bloom_filter_eval_time=<slt:ignore>, metadata_load_time=<slt:ignore>, page_index_eval_time=<slt:ignore>, row_pushdown_eval_time=<slt:ignore>, statistics_eval_time=<slt:ignore>, time_elapsed_opening=<slt:ignore>, time_elapsed_processing=<slt:ignore>, time_elapsed_scanning_total=<slt:ignore>, time_elapsed_scanning_until_data=<slt:ignore>, output_rows_skew=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+01)HashJoinExec: mode=Partitioned, <slt:ignore>array_map_created_count=2,<slt:ignore>
+02)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=3, <slt:ignore>
+03)----DataSourceExec: partitions=3, <slt:ignore>
+04)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1, <slt:ignore>
+05)----DataSourceExec: <slt:ignore>predicate=DynamicFilter [ k@0 >= 5 AND k@0 <= 390 AND hash_lookup ], <slt:ignore>KEY_RANGE_BITMAP(k_min@3, k_max@0, 3/512 buckets), <slt:ignore>row_groups_pruned_statistics=4 total → 2 matched, <slt:ignore>pushdown_rows_matched=0, pushdown_rows_pruned=0, <slt:ignore>
 
 query I rowsort
 select pdoff_probe.k from pdoff_build join pdoff_probe on pdoff_build.k = pdoff_probe.k;
