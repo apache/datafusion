@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::physical_optimizer::test_utils::{
-    RequirementsTestExec, TestStreamPartition, bounded_window_exec_with_can_repartition,
-    check_integrity, coalesce_partitions_exec, parquet_exec_with_sort,
-    parquet_exec_with_stats, repartition_exec, schema, sort_exec, sort_exec_with_fetch,
-    sort_exec_with_preserve_partitioning, sort_merge_join_exec,
+    RequirementsTestExec, TestStreamPartition, aggregate_exec,
+    bounded_window_exec_with_can_repartition, check_integrity, coalesce_partitions_exec,
+    parquet_exec_with_sort, parquet_exec_with_stats, repartition_exec, schema, sort_exec,
+    sort_exec_with_fetch, sort_exec_with_preserve_partitioning, sort_merge_join_exec,
     sort_preserving_merge_exec, sort_preserving_merge_exec_with_fetch, union_exec,
 };
 
@@ -6865,15 +6865,27 @@ fn ensure_distribution_reuses_plan_arc_when_no_redistribution_needed() -> Result
 /// Single-child pass-through whose `statistics_from_inputs` increments a counter
 /// every time it is actually computed (i.e. on a statistics-cache miss). Used to
 /// observe how often `ensure_distribution` recomputes a node's statistics.
+///
+/// `visits` counts the reads of its children, to observe how often a rule visits
+/// the node.
 #[derive(Debug)]
 struct CountingStatsExec {
     input: Arc<dyn ExecutionPlan>,
     cache: Arc<PlanProperties>,
     calls: Arc<AtomicUsize>,
+    visits: Arc<AtomicUsize>,
 }
 
 impl CountingStatsExec {
     fn new(input: Arc<dyn ExecutionPlan>, calls: Arc<AtomicUsize>) -> Self {
+        Self::with_visits(input, calls, Arc::default())
+    }
+
+    fn with_visits(
+        input: Arc<dyn ExecutionPlan>,
+        calls: Arc<AtomicUsize>,
+        visits: Arc<AtomicUsize>,
+    ) -> Self {
         let cache = PlanProperties::new(
             input.equivalence_properties().clone(),
             input.output_partitioning().clone(),
@@ -6884,6 +6896,7 @@ impl CountingStatsExec {
             input,
             cache: Arc::new(cache),
             calls,
+            visits,
         }
     }
 }
@@ -6908,6 +6921,7 @@ impl ExecutionPlan for CountingStatsExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.visits.fetch_add(1, Ordering::Relaxed);
         vec![&self.input]
     }
 
@@ -6917,9 +6931,10 @@ impl ExecutionPlan for CountingStatsExec {
         _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         assert_eq!(children.len(), 1);
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::with_visits(
             children.pop().unwrap(),
             Arc::clone(&self.calls),
+            Arc::clone(&self.visits),
         )))
     }
 
@@ -7038,6 +7053,31 @@ fn ensure_distribution_shares_statistics_cache() -> Result<()> {
         "the shared cache should save more on deeper plans: \
          saved {saved_shallow} at depth 4, {saved_deep} at depth 12"
     );
+
+    Ok(())
+}
+
+/// An aggregate does not keep the order of its input, so `EnsureRequirements`
+/// replaces the order-preserving operators below it. A stack of aggregates must
+/// not search the same subtree again for each of them.
+#[test]
+fn ensure_requirements_visits_do_not_grow_with_ancestors() -> Result<()> {
+    fn visits(aggregates: usize) -> Result<usize> {
+        let visits = Arc::new(AtomicUsize::new(0));
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(CountingStatsExec::with_visits(
+            parquet_exec(),
+            Arc::default(),
+            Arc::clone(&visits),
+        ));
+        for _ in 0..aggregates {
+            plan = aggregate_exec(plan);
+        }
+        visits.store(0, Ordering::Relaxed);
+        EnsureRequirements::new().optimize(plan, &ConfigOptions::new())?;
+        Ok(visits.load(Ordering::Relaxed))
+    }
+
+    assert_eq!(visits(4)?, visits(12)?);
 
     Ok(())
 }

@@ -515,6 +515,23 @@ fn criterion_benchmark(c: &mut Criterion) {
         });
     });
 
+    // Deep plan of operators that do not keep the order of their input
+    for ctes in [8, 64, 256] {
+        let mut query = "WITH c0 AS (SELECT a0, a1 FROM t1)".to_string();
+        for i in 1..=ctes {
+            let prev = i - 1;
+            write!(
+                query,
+                ", c{i} AS (SELECT a0, MAX(a1) AS a1 FROM c{prev} GROUP BY a0)"
+            )
+            .unwrap();
+        }
+        write!(query, " SELECT * FROM c{ctes}").unwrap();
+        c.bench_function(&format!("physical_aggregate_cte_chain_{ctes}"), |b| {
+            b.iter(|| physical_plan(&ctx, &rt, &query))
+        });
+    }
+
     c.bench_function("physical_unnest_to_join", |b| {
         b.iter(|| {
             physical_plan(
