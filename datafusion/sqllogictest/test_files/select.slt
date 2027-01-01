@@ -1968,6 +1968,10 @@ CREATE TABLE t(a int, b int, id int);
 query error DataFusion error: Schema error: Ambiguous reference to unqualified field id
 select * from t a, t b where id = id + 1;
 
+# with several ambiguous columns the error names the first one in the select list
+query error DataFusion error: Schema error: Schema contains qualified field name t\.b and unqualified field name b which would be ambiguous
+select id, b, a, 1 as a, 2 as b from t;
+
 statement count 0
 drop table t;
 

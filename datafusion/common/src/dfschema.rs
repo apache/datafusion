@@ -5,7 +5,6 @@
 //! DFSchema is an extended schema struct that DataFusion uses to provide support for
 //! fields with optional relation names.
 
-use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fmt::{Display, Formatter};
 use std::hash::{BuildHasher, Hash};
@@ -14,8 +13,8 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
 use crate::hash_utils::RandomState;
 use crate::{
-    Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
-    unqualified_field_not_found,
+    Column, FunctionalDependencies, HashSet, SchemaError, TableReference,
+    field_not_found, unqualified_field_not_found,
 };
 
 use arrow::compute::can_cast_types;
@@ -241,32 +240,59 @@ impl DFSchema {
 
     /// Check if the schema have some fields with the same name
     pub fn check_names(&self) -> Result<()> {
-        let mut qualified_names = BTreeSet::new();
-        let mut unqualified_names = BTreeSet::new();
+        let len = self.fields().len();
+        // Hashing costs more than it saves for a narrow schema. If there is a
+        // clash, the code below finds which error to return.
+        if len <= LINEAR_NAME_SCAN_MAX && !self.has_name_clash_by_scan() {
+            return Ok(());
+        }
 
-        for (field, qualifier) in self.inner.fields().iter().zip(&self.field_qualifiers) {
+        let mut qualified_names = HashSet::with_capacity(len);
+        let mut unqualified_names = HashSet::with_capacity(len);
+
+        for (qualifier, field) in self.iter() {
+            let name = field.name().as_str();
             if let Some(qualifier) = qualifier {
-                if !qualified_names.insert((qualifier, field.name())) {
+                if !qualified_names.insert((name, qualifier)) {
                     return _schema_err!(SchemaError::DuplicateQualifiedField {
                         qualifier: Box::new(qualifier.clone()),
-                        name: field.name().to_string(),
+                        name: name.to_string(),
                     });
                 }
-            } else if !unqualified_names.insert(field.name()) {
+            } else if !unqualified_names.insert(name) {
                 return _schema_err!(SchemaError::DuplicateUnqualifiedField {
-                    name: field.name().to_string()
+                    name: name.to_string()
                 });
             }
         }
 
-        for (qualifier, name) in qualified_names {
-            if unqualified_names.contains(name) {
+        if qualified_names.is_empty() || unqualified_names.is_empty() {
+            return Ok(());
+        }
+        // in field order, so that the error is always the same one
+        for (qualifier, field) in self.iter() {
+            if let Some(qualifier) = qualifier
+                && unqualified_names.contains(field.name().as_str())
+            {
                 return _schema_err!(SchemaError::AmbiguousReference {
-                    field: Box::new(Column::new(Some(qualifier.clone()), name))
+                    field: Box::new(Column::new(Some(qualifier.clone()), field.name()))
                 });
             }
         }
         Ok(())
+    }
+
+    /// Returns true if [`Self::check_names`] would fail, by comparing every pair
+    /// of fields.
+    fn has_name_clash_by_scan(&self) -> bool {
+        self.iter().enumerate().any(|(idx, (qualifier, field))| {
+            self.iter().take(idx).any(|(other_qualifier, other)| {
+                field.name() == other.name()
+                    && (qualifier.is_none()
+                        || other_qualifier.is_none()
+                        || qualifier == other_qualifier)
+            })
+        })
     }
 
     /// Assigns functional dependencies.
@@ -333,23 +359,16 @@ impl DFSchema {
             return;
         }
 
-        let self_fields: HashSet<(Option<&TableReference>, &FieldRef)> =
-            self.iter().collect();
-        let self_unqualified_names: HashSet<&str> = self
-            .inner
-            .fields
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect();
-
         let mut schema_builder = SchemaBuilder::from(self.inner.fields.clone());
         let mut qualifiers = Vec::with_capacity(other_schema.inner.fields.len());
         for (qualifier, field) in other_schema.iter() {
             // skip duplicate columns
             let duplicated_field = match qualifier {
-                Some(q) => self_fields.contains(&(Some(q), field)),
+                Some(_) => self
+                    .indices_of_name(field.name())
+                    .any(|idx| self.qualified_field(idx) == (qualifier, field)),
                 // for unqualified columns, check as unqualified name
-                None => self_unqualified_names.contains(field.name().as_str()),
+                None => self.has_column_with_unqualified_name(field.name()),
             };
             if !duplicated_field {
                 schema_builder.push(Arc::clone(field));
@@ -2025,6 +2044,80 @@ mod tests {
             assert_eq!(
                 schema.name_index.get().is_some(),
                 width > LINEAR_NAME_SCAN_MAX,
+                "width {width}"
+            );
+        }
+    }
+
+    /// Narrow schemas are scanned and wider ones hashed, with the same result.
+    #[test]
+    fn check_names_scan_matches_hash() {
+        let t1 = || Some(TableReference::bare("t1"));
+        let t2 = || Some(TableReference::bare("t2"));
+        let cases = [
+            (vec![(t1(), "a"), (t2(), "a"), (None, "b")], None),
+            (
+                vec![(t1(), "a"), (None, "b"), (t1(), "a")],
+                Some("Schema contains duplicate qualified field name t1.a"),
+            ),
+            (
+                vec![(None, "a"), (t1(), "b"), (None, "a")],
+                Some("Schema contains duplicate unqualified field name a"),
+            ),
+            // the first clash in field order, not in name order
+            (
+                vec![(t1(), "b"), (t1(), "a"), (None, "a"), (None, "b")],
+                Some(
+                    "Schema contains qualified field name t1.b and unqualified \
+                     field name b which would be ambiguous",
+                ),
+            ),
+            // a duplicate is reported before an ambiguous name
+            (
+                vec![(t1(), "a"), (None, "a"), (t2(), "b"), (t2(), "b")],
+                Some("Schema contains duplicate qualified field name t2.b"),
+            ),
+        ];
+        for (fields, expected) in cases {
+            for width in [fields.len(), LINEAR_NAME_SCAN_MAX, LINEAR_NAME_SCAN_MAX + 1] {
+                let error = name_lookup_schema(&fields, width)
+                    .check_names()
+                    .err()
+                    .map(|e| e.strip_backtrace());
+                assert_eq!(
+                    error,
+                    expected.map(|e| format!("Schema error: {e}")),
+                    "width {width}, fields {fields:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_skips_duplicate_fields() {
+        let t1 = || Some(TableReference::bare("t1"));
+        let t2 = || Some(TableReference::bare("t2"));
+        for width in [LINEAR_NAME_SCAN_MAX, LINEAR_NAME_SCAN_MAX + 1] {
+            let mut schema = name_lookup_schema(&[(t1(), "a"), (None, "b")], width);
+            let other = name_lookup_schema(
+                &[
+                    (t1(), "a"), // same qualifier and field: skipped
+                    (t2(), "a"), // other qualifier: added
+                    (None, "a"), // unqualified, and the name exists: skipped
+                    (t1(), "b"), // qualified, only exists unqualified: added
+                    (None, "c"), // new name: added
+                ],
+                5,
+            );
+            schema.merge(&other);
+            let added: Vec<_> = schema
+                .iter()
+                .skip(width)
+                .map(|(q, f)| (q.cloned(), f.name().as_str()))
+                .collect();
+            assert_eq!(
+                added,
+                vec![(t2(), "a"), (t1(), "b"), (None, "c")],
                 "width {width}"
             );
         }
