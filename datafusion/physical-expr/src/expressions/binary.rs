@@ -21,6 +21,7 @@ use arrow::compute::{SlicesIterator, cast, filter, filter_record_batch};
 use arrow::datatypes::*;
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
+use datafusion_common::float_semantics::FloatSemantics;
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 
 use datafusion_expr::binary::BinaryTypeCoercer;
@@ -43,6 +44,49 @@ use kernels::{
     bitwise_shift_right_dyn_scalar, bitwise_xor_dyn, bitwise_xor_dyn_scalar,
     regex_match_dyn, regex_match_dyn_scalar,
 };
+
+/// SQL comparisons normalize signed zero in `apply_cmp`. Keep the original
+/// endpoints for arithmetic, where the sign of zero can matter.
+fn comparison_bounds(input: &Interval) -> Result<Cow<'_, Interval>> {
+    let needs_normalization = |value: &ScalarValue| match value {
+        ScalarValue::Float32(Some(v)) => v.needs_normalization(),
+        ScalarValue::Float64(Some(v)) => v.needs_normalization(),
+        _ => false,
+    };
+    if !needs_normalization(input.lower()) && !needs_normalization(input.upper()) {
+        return Ok(Cow::Borrowed(input));
+    }
+    Ok(Cow::Owned(Interval::try_new(
+        input.lower().clone().normalize(),
+        input.upper().clone().normalize(),
+    )?))
+}
+
+/// Map a comparison constraint back to the input's original float domain.
+/// Both signs map to +0, but the input may contain just one of them.
+fn restore_float_bounds(
+    input: &Interval,
+    constraint: Interval,
+) -> Result<Option<Interval>> {
+    let (lower, upper) = constraint.into_bounds();
+    let lower = match lower {
+        ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(-0.0)),
+        ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(-0.0)),
+        other => other,
+    };
+    // A strict upper bound below +0 steps to -0 in total order. Both
+    // zeros are excluded by a strict comparison.
+    let upper = match upper {
+        ScalarValue::Float32(Some(v)) if v.needs_normalization() => {
+            ScalarValue::Float32(Some(v.next_down()))
+        }
+        ScalarValue::Float64(Some(v)) if v.needs_normalization() => {
+            ScalarValue::Float64(Some(v.next_down()))
+        }
+        other => other,
+    };
+    input.intersect(Interval::try_new(lower, upper)?)
+}
 
 /// Binary expression
 #[derive(Clone, Eq)]
@@ -720,6 +764,13 @@ impl PhysicalExpr for BinaryExpr {
         // Get children intervals:
         let left_interval = children[0];
         let right_interval = children[1];
+        if self.op.supports_propagation() {
+            return apply_operator(
+                &self.op,
+                comparison_bounds(left_interval)?.as_ref(),
+                comparison_bounds(right_interval)?.as_ref(),
+            );
+        }
         // Calculate current node's interval:
         let result = apply_operator(&self.op, left_interval, right_interval)?;
         if self.integer_arithmetic_may_wrap(left_interval, right_interval, &result) {
@@ -837,10 +888,25 @@ impl PhysicalExpr for BinaryExpr {
                 Ok(Some(vec![]))
             }
         } else if self.op.supports_propagation() {
-            Ok(
-                propagate_comparison(&self.op, interval, left_interval, right_interval)?
-                    .map(|(left, right)| vec![left, right]),
-            )
+            let Some((left, right)) = propagate_comparison(
+                &self.op,
+                interval,
+                comparison_bounds(left_interval)?.as_ref(),
+                comparison_bounds(right_interval)?.as_ref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            if matches!(
+                left.lower(),
+                ScalarValue::Float32(_) | ScalarValue::Float64(_)
+            ) {
+                Ok(restore_float_bounds(left_interval, left)?
+                    .zip(restore_float_bounds(right_interval, right)?)
+                    .map(|(left, right)| vec![left, right]))
+            } else {
+                Ok(Some(vec![left, right]))
+            }
         } else {
             Ok(
                 propagate_arithmetic(&self.op, interval, left_interval, right_interval)?
@@ -7340,6 +7406,57 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn test_signed_zero_comparison_bounds() -> Result<()> {
+        let negative = Interval::make(Some(-0.0_f64), Some(-0.0))?;
+        let positive = Interval::make(Some(0.0_f64), Some(0.0))?;
+        let both = Interval::make(Some(-0.0_f64), Some(0.0))?;
+        for op in [
+            Operator::Eq,
+            Operator::GtEq,
+            Operator::LtEq,
+            Operator::Lt,
+            Operator::Gt,
+        ] {
+            let expr = BinaryExpr::new(lit(0.0_f64), op, lit(0.0_f64));
+            let expected = if matches!(op, Operator::Lt | Operator::Gt) {
+                Interval::FALSE
+            } else {
+                Interval::TRUE
+            };
+            for left in [&negative, &positive, &both] {
+                for right in [&negative, &positive, &both] {
+                    assert_eq!(expr.evaluate_bounds(&[left, right])?, expected);
+                    assert_eq!(
+                        expr.propagate_constraints(&expected, &[left, right])?,
+                        Some(vec![left.clone(), right.clone()])
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_signed_zero_range_constraints() -> Result<()> {
+        let input = Interval::make(Some(-1.0_f32), Some(1.0))?;
+        let zero = Interval::make(Some(-0.0_f32), Some(-0.0))?;
+        for (op, lo, hi) in [
+            (Operator::Eq, -0.0_f32, 0.0_f32),
+            (Operator::Lt, -1.0, 0.0_f32.next_down()),
+            (Operator::Gt, 0.0_f32.next_up(), 1.0),
+            (Operator::LtEq, -1.0, 0.0),
+            (Operator::GtEq, -0.0, 1.0),
+        ] {
+            let expr = BinaryExpr::new(lit(0.0_f32), op, lit(-0.0_f32));
+            assert_eq!(
+                expr.propagate_constraints(&Interval::TRUE, &[&input, &zero])?,
+                Some(vec![Interval::make(Some(lo), Some(hi))?, zero.clone()])
+            );
+        }
+        Ok(())
     }
 
     #[test]
