@@ -4,6 +4,7 @@
 
 use crate::aggregates::group_values::{GroupValues, MISSING_GROUP};
 use arrow::array::{Array, ArrayRef};
+use datafusion_common::exec_err;
 use datafusion_expr::{EmitTo, GroupSelection};
 use datafusion_physical_expr::binary_map::OutputType;
 use datafusion_physical_expr_common::binary_view_map::{
@@ -17,7 +18,7 @@ use std::mem::size_of;
 /// purpose `Row`s format
 pub struct GroupValuesBytesView {
     /// Map string/binary values to group index
-    map: ArrowBytesViewMap<usize>,
+    map: ArrowBytesViewMap<u32>,
     /// The total number of groups so far (used to assign group_index)
     num_groups: usize,
 }
@@ -44,6 +45,10 @@ impl GroupValues for GroupValuesBytesView {
         // look up / add entries in the table
         let arr = &cols[0];
 
+        if self.num_groups + arr.len() > u32::MAX as usize {
+            return exec_err!("GROUP BY exceeds {} groups in one partition", u32::MAX);
+        }
+
         groups.clear();
         self.map.insert_if_new(
             arr,
@@ -52,11 +57,11 @@ impl GroupValues for GroupValuesBytesView {
                 // assign new group index on each insert
                 let group_idx = self.num_groups;
                 self.num_groups += 1;
-                group_idx
+                group_idx as u32
             },
             // called for each group
             |group_idx| {
-                groups.push(group_idx);
+                groups.push(group_idx as usize);
             },
         );
 
@@ -73,7 +78,7 @@ impl GroupValues for GroupValuesBytesView {
         assert_eq!(cols.len(), 1);
         groups.clear();
         self.map.find(&cols[0], |group_idx| {
-            groups.push(group_idx.unwrap_or(MISSING_GROUP));
+            groups.push(group_idx.map_or(MISSING_GROUP, |idx| idx as usize));
         });
         Ok(())
     }
@@ -205,6 +210,19 @@ mod tests {
         assert!(group_values.size() > released_size);
         group_values.emit(EmitTo::All).unwrap();
         assert!(group_values.size() > empty + INITIAL_MAP_CAPACITY);
+    }
+
+    #[test]
+    fn too_many_groups_is_an_error() {
+        let mut group_values = GroupValuesBytesView::new(OutputType::Utf8View);
+        group_values.num_groups = u32::MAX as usize;
+
+        let values: ArrayRef = Arc::new(StringViewArray::from(vec!["one more"]));
+        let err = group_values.intern(&[values], &mut vec![]).unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Execution error: GROUP BY exceeds 4294967295 groups in one partition"
+        );
     }
 
     #[test]

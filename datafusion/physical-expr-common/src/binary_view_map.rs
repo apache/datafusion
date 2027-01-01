@@ -333,7 +333,7 @@ where
 
         for i in 0..values.len() {
             let view_u128 = input_views[i];
-            let hash = self.hashes_buffer[i];
+            let hash = self.hashes_buffer[i] as u32;
 
             // handle null value via validity bitmap check
             if values.is_null(i) {
@@ -355,44 +355,21 @@ where
             // Extract length from the view (first 4 bytes of u128 in little-endian)
             let len = view_u128 as u32;
 
+            let view = split_view(view_u128);
+
             // Check if value already exists
-            let maybe_payload = {
-                // Borrow completed and in_progress for comparison
-                let completed = &self.completed;
-                let in_progress = &self.in_progress;
-
+            let maybe_payload = if len <= 12 {
                 self.map
-                    .find(hash, |header| {
-                        if header.hash != hash || header.view as u32 != len {
-                            return false;
-                        }
-
-                        // Fast path: inline strings can be compared directly
-                        if len <= 12 {
-                            return header.view == view_u128;
-                        }
-
-                        // For larger strings: first compare the 4-byte prefix
-                        let stored_prefix = (header.view >> 32) as u32;
-                        let input_prefix = (view_u128 >> 32) as u32;
-                        if stored_prefix != input_prefix {
-                            return false;
-                        }
-
-                        // Prefix matched - compare full bytes
-                        let byte_view = ByteView::from(header.view);
-                        let stored_len = byte_view.length as usize;
-                        let buffer_index = byte_view.buffer_index as usize;
-                        let offset = byte_view.offset as usize;
-
-                        let stored_value = if buffer_index < completed.len() {
-                            &completed[buffer_index].as_slice()
-                                [offset..offset + stored_len]
-                        } else {
-                            &in_progress[offset..offset + stored_len]
-                        };
-                        let input_value: &[u8] = values.value(i).as_ref();
-                        stored_value == input_value
+                    .find(table_hash(hash), |entry| entry.view == view)
+                    .map(|entry| entry.payload)
+            } else {
+                let value: &[u8] = values.value(i).as_ref();
+                self.map
+                    .find(table_hash(hash), |entry| {
+                        // the first half of a view holds the length and the first 4 bytes
+                        entry.hash == hash
+                            && entry.view[0] == view[0]
+                            && self.stored_value(entry.view) == value
                     })
                     .map(|entry| entry.payload)
             };
@@ -427,15 +404,31 @@ where
                 };
 
                 let new_header = Entry {
-                    view: new_view,
+                    view: split_view(new_view),
                     hash,
                     payload,
                 };
 
-                self.map.insert_unique(hash, new_header, |h| h.hash);
+                // Cheaper than growing from nothing, which adds up with one set per group
+                if self.map.capacity() == 0 {
+                    self.map = hashbrown::hash_table::HashTable::with_capacity(1);
+                }
+                self.map
+                    .insert_unique(table_hash(hash), new_header, |h| table_hash(h.hash));
                 payload
             };
             observe_payload_fn(Some(payload));
+        }
+    }
+
+    /// Returns the value of more than 12 bytes that `view` points to
+    #[inline]
+    fn stored_value(&self, view: [u64; 2]) -> &[u8] {
+        let len = view[0] as u32 as usize;
+        let (buffer_index, offset) = (view[1] as u32 as usize, (view[1] >> 32) as usize);
+        match self.completed.get(buffer_index) {
+            Some(buffer) => &buffer.as_slice()[offset..offset + len],
+            None => &self.in_progress[offset..offset + len],
         }
     }
 
@@ -648,12 +641,28 @@ where
     /// The u128 view pointing to our internal buffers. For inline strings,
     /// this contains the complete value. For larger strings, this contains
     /// the buffer_index/offset into our completed/in_progress buffers.
-    view: u128,
+    ///
+    /// It is split in two because the alignment of `u128` would make the entry
+    /// 32 instead of 24 bytes.
+    view: [u64; 2],
 
-    hash: u64,
+    hash: u32,
 
     /// value stored by the entry
     payload: V,
+}
+
+#[inline]
+fn split_view(view: u128) -> [u64; 2] {
+    [view as u64, (view >> 64) as u64]
+}
+
+/// Hash tables pick a bucket with the lowest bits of the hash and compare the
+/// highest 7 bits before they look at an entry. Entries only store 32 bits, so
+/// use them for both.
+#[inline]
+fn table_hash(hash: u32) -> u64 {
+    ((hash as u64) << 32) | hash as u64
 }
 
 #[cfg(test)]
@@ -895,6 +904,11 @@ mod tests {
             map.size(),
             map.map.capacity() * size_of::<Entry<()>>()
         );
+    }
+
+    #[test]
+    fn entries_are_small() {
+        assert_eq!(size_of::<Entry<u32>>(), 24);
     }
 
     #[test]
@@ -1148,5 +1162,29 @@ mod tests {
             "bcdefghijklmnop1234567",
         ]));
         assert_eq!(&test_map.into_array(), &expected_output);
+    }
+
+    /// Values around the inline limit, some of which only differ in trailing zero
+    /// bytes, in batches that make the hash table grow
+    #[test]
+    fn test_map_mixed_lengths() {
+        let strings: Vec<_> = (0..5_000usize)
+            .flat_map(|i| {
+                [
+                    i.to_string(),
+                    format!("{i}\0"),
+                    format!("{i:0>12}"),
+                    format!("{i:0>13}"),
+                    format!("same prefix {i}"),
+                ]
+            })
+            .collect();
+        let mut test_map = TestMap::new();
+        for batch in strings.chunks(777) {
+            let batch: Vec<_> = batch.iter().map(|s| Some(s.as_str())).collect();
+            test_map.insert(&batch);
+            test_map.insert(&batch);
+        }
+        test_map.into_array();
     }
 }
