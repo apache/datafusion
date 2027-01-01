@@ -265,16 +265,21 @@ impl ScalarUDFImpl for DateBinFunc {
         let date_value = &input[1];
         let reference = input.get(2);
 
-        // DATE_BIN preserves the order of its second argument.
-        if step.sort_properties == SortProperties::Singleton
-            && reference
-                .map(|r| r.sort_properties == SortProperties::Singleton)
-                .unwrap_or(true)
+        if step.sort_properties != SortProperties::Singleton
+            || reference.is_some_and(|r| r.sort_properties != SortProperties::Singleton)
         {
-            Ok(date_value.sort_properties)
-        } else {
-            Ok(SortProperties::Unordered)
+            return Ok(SortProperties::Unordered);
         }
+
+        let source_type = date_value.range.data_type();
+        if matches!(source_type, Time32(_) | Time64(_))
+            && matches!(date_value.sort_properties, SortProperties::Ordered(_))
+            && reference
+                .is_some_and(|r| !time_origin_preserves_order(step, r, &source_type))
+        {
+            return Ok(SortProperties::Unordered);
+        }
+        Ok(date_value.sort_properties)
     }
 
     fn evaluate_bounds(&self, input: &[&ExprInterval]) -> Result<ExprInterval> {
@@ -324,6 +329,37 @@ impl ScalarUDFImpl for DateBinFunc {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+}
+
+// TIME binning can wrap at midnight. A bin starting at midnight rules out
+// wrap-around for valid times of day; an unknown origin/stride cannot prove it.
+fn time_origin_preserves_order(
+    stride: &ExprProperties,
+    origin: &ExprProperties,
+    source_type: &DataType,
+) -> bool {
+    let origin_value = origin.range.lower();
+    if origin_value != origin.range.upper() {
+        return false;
+    }
+    let Ok(midnight) = ScalarValue::new_zero(source_type) else {
+        return false;
+    };
+    if origin_value == &midnight {
+        return true;
+    }
+    let stride_value = stride.range.lower();
+    if stride_value != stride.range.upper() {
+        return false;
+    }
+    matches!(
+        date_bin_impl(
+            &ColumnarValue::Scalar(stride_value.clone()),
+            &ColumnarValue::Scalar(midnight.clone()),
+            &ColumnarValue::Scalar(origin_value.clone()),
+        ),
+        Ok(ColumnarValue::Scalar(bin)) if bin == midnight
+    )
 }
 
 fn evaluate_date_bin_bounds(input: &[&ExprInterval]) -> Result<ExprInterval> {
@@ -633,7 +669,7 @@ fn date_bin_time_value(
     stride_fn: BinFunctions,
 ) -> Option<i64> {
     match scale_and_bin_to_nanos(value, scale, origin, stride, stride_fn.narrow) {
-        Some(binned) => Some((binned % NANOSECONDS_IN_DAY) / scale),
+        Some(binned) => Some(binned.rem_euclid(NANOSECONDS_IN_DAY) / scale),
         None => date_bin_time_value_wide(value, scale, origin, stride, stride_fn.wide),
     }
 }
@@ -649,7 +685,8 @@ fn date_bin_time_value_wide(
     stride_fn: WideBinFunction,
 ) -> Option<i64> {
     let binned = stride_fn(stride, i128::from(value) * i128::from(scale), origin)?;
-    i64::try_from((binned % i128::from(NANOSECONDS_IN_DAY)) / i128::from(scale)).ok()
+    i64::try_from(binned.rem_euclid(i128::from(NANOSECONDS_IN_DAY)) / i128::from(scale))
+        .ok()
 }
 
 fn validate_time_stride(stride: &Interval) -> Result<()> {
@@ -1290,6 +1327,57 @@ mod tests {
         // A stride that is not constant does not.
         assert_eq!(
             ordering(ExprProperties::new_unknown().with_order(ordered)),
+            SortProperties::Unordered
+        );
+    }
+
+    #[test]
+    fn time_output_ordering_requires_no_wrap() {
+        use super::{ExprInterval, NANOS_PER_SEC};
+        use arrow::compute::SortOptions;
+        use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
+
+        let literal = |value: ScalarValue| {
+            ExprProperties::new_unknown()
+                .with_order(SortProperties::Singleton)
+                .with_range(value.into())
+        };
+        let ordered = SortProperties::Ordered(SortOptions::default());
+        let source = ExprProperties::new_unknown()
+            .with_order(ordered)
+            .with_range(
+                ExprInterval::make_unbounded(&DataType::Time64(TimeUnit::Nanosecond))
+                    .unwrap(),
+            );
+        let stride = literal(ScalarValue::new_interval_mdn(0, 0, 3600 * NANOS_PER_SEC));
+        let function = DateBinFunc::new();
+        assert_eq!(
+            function
+                .output_ordering(&[stride.clone(), source.clone()])
+                .unwrap(),
+            ordered
+        );
+        for (origin_seconds, expected) in [
+            (0, ordered),
+            (3600, ordered),
+            (900, SortProperties::Unordered),
+        ] {
+            let origin = literal(ScalarValue::Time64Nanosecond(Some(
+                origin_seconds * NANOS_PER_SEC,
+            )));
+            assert_eq!(
+                function
+                    .output_ordering(&[stride.clone(), source.clone(), origin])
+                    .unwrap(),
+                expected
+            );
+        }
+        let unknown_origin =
+            ExprProperties::new_unknown().with_order(SortProperties::Singleton);
+        assert_eq!(
+            function
+                .output_ordering(&[stride, source, unknown_origin])
+                .unwrap(),
             SortProperties::Unordered
         );
     }
@@ -2032,6 +2120,18 @@ mod tests {
             ScalarValue::Time64Microsecond(Some(
                 (i64::MAX - i64::MAX % 1_000_000) % 86_400_000_000,
             )),
+        );
+
+        // The negative wide result must also wrap to a valid time of day.
+        let min_micros = i128::from(i64::MIN);
+        let binned = min_micros.div_euclid(1_000_000) * 1_000_000;
+        assert_date_bin(
+            ScalarValue::new_interval_dt(0, 1000),
+            ScalarValue::Time64Microsecond(Some(i64::MIN)),
+            ScalarValue::Time64Microsecond(Some(0)),
+            ScalarValue::Time64Microsecond(
+                Some(binned.rem_euclid(86_400_000_000) as i64),
+            ),
         );
 
         let bad_origin =
