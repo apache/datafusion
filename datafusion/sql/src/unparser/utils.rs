@@ -304,6 +304,28 @@ pub(crate) fn unproject_sort_expr(
                 Expr::Alias(alias) => Ok(Transformed::yes(*alias.expr)),
                 Expr::Column(col) => {
                     if col.relation.is_some() {
+                        // A qualifier introduced only to disambiguate projection
+                        // outputs does not identify a relation in the SQL.
+                        if let LogicalPlan::Projection(p) = input
+                            && let Some(index) = p.schema.maybe_index_of_column(&col)
+                            && let Some(Expr::Alias(alias)) = p.expr.get(index)
+                            && alias.relation == col.relation
+                        {
+                            let value = *alias.expr.clone();
+                            let value = match agg {
+                                Some(agg) => {
+                                    unproject_agg_exprs(value, agg, None)?.unalias()
+                                }
+                                None => value,
+                            };
+                            return Ok(Transformed::yes(value));
+                        }
+                        if let Some(agg) = agg
+                            && let Some(Expr::Alias(alias)) = find_agg_expr(agg, &col)?
+                            && alias.relation == col.relation
+                        {
+                            return Ok(Transformed::yes(*alias.expr.clone()));
+                        }
                         return Ok(Transformed::no(Expr::Column(col)));
                     }
 

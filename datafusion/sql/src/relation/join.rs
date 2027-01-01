@@ -113,7 +113,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         constraint: JoinConstraint,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
-        let join_schema = left.schema().join(right.schema())?;
+        let join_schema = if matches!(constraint, JoinConstraint::Using(_)) {
+            // The builder qualifies anonymous USING inputs before constructing
+            // the output schema. MATCH_CONDITION only needs a lookup scope.
+            let mut schema = left.schema().as_ref().clone();
+            schema.merge(right.schema());
+            schema
+        } else {
+            left.schema().join(right.schema())?
+        };
         let match_condition =
             self.sql_to_expr(sql_match_condition, &join_schema, planner_context)?;
 
@@ -219,14 +227,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .build()
             }
             JoinConstraint::Natural => {
-                let left_cols: HashSet<&String> =
+                let mut left_cols: HashSet<&String> =
                     left.schema().fields().iter().map(|f| f.name()).collect();
                 let keys: Vec<Column> = right
                     .schema()
                     .fields()
                     .iter()
                     .map(|f| f.name())
-                    .filter(|f| left_cols.contains(f))
+                    // A nested USING join retains both source fields in its schema.
+                    .filter(|f| left_cols.remove(f))
                     .map(Column::from_name)
                     .collect();
                 if keys.is_empty() {

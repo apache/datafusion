@@ -160,14 +160,12 @@ impl ExprPlanner for FieldAccessPlanner {
                         )),
                     )),
                     // special case for map access with
-                    _ if matches!(expr.get_type(schema)?, DataType::Map(_, _)) => {
-                        Ok(PlannerResult::Planned(Expr::ScalarFunction(
-                            ScalarFunction::new_udf(
-                                get_field_inner(),
-                                vec![expr, *index],
-                            ),
-                        )))
-                    }
+                    _ if is_map_access(&expr, schema)? => Ok(PlannerResult::Planned(
+                        Expr::ScalarFunction(ScalarFunction::new_udf(
+                            get_field_inner(),
+                            vec![expr, *index],
+                        )),
+                    )),
                     _ => Ok(PlannerResult::Planned(array_element(expr, *index))),
                 }
             }
@@ -184,6 +182,26 @@ impl ExprPlanner for FieldAccessPlanner {
             ))),
         }
     }
+}
+
+fn is_map_access(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    // A USING key is normalized after field access is planned. If both
+    // sources agree on the access kind, leave the column itself unresolved.
+    if let Expr::Column(c) = expr
+        && c.relation.is_none()
+    {
+        let fields = schema.fields_with_unqualified_name(&c.name);
+        if let [first, rest @ ..] = fields.as_slice() {
+            let is_map = matches!(first.data_type(), DataType::Map(_, _));
+            if rest
+                .iter()
+                .all(|f| matches!(f.data_type(), DataType::Map(_, _)) == is_map)
+            {
+                return Ok(is_map);
+            }
+        }
+    }
+    Ok(matches!(expr.get_type(schema)?, DataType::Map(_, _)))
 }
 
 fn is_array_agg(func: &Arc<AggregateUDF>) -> bool {

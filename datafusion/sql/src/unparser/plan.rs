@@ -379,7 +379,7 @@ impl Unparser<'_> {
                     .map(|proj_expr| {
                         let unproj =
                             unparser_agg_scope.prepare(proj_expr, window_option)?;
-                        self.select_item_to_sql(&unproj)
+                        self.select_item_with_input(&unproj, &agg.input)
                     })
                     .collect::<Result<Vec<_>>>()?;
 
@@ -421,7 +421,7 @@ impl Unparser<'_> {
                         {
                             return Ok(self.build_flatten_value_select_item(alias, None));
                         }
-                        self.select_item_to_sql(e)
+                        self.select_item_with_input(e, &p.input)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 select.projection(items);
@@ -1352,16 +1352,21 @@ impl Unparser<'_> {
 
                 let derived_input_scope = Self::derived_input_scope(plan, select);
                 let agg = find_agg_node_within_select(plan, select.already_projected());
+                let windows = find_window_nodes_within_select(plan, None, false);
                 // unproject sort expressions
                 let sort_exprs: Vec<SortExpr> = sort
                     .expr
                     .iter()
                     .map(|sort_expr| {
-                        let sort_expr = Self::unproject_sort_expr_in_scope(
+                        let mut sort_expr = Self::unproject_sort_expr_in_scope(
                             sort_expr.clone(),
                             agg,
                             sort.input.as_ref(),
                         )?;
+                        if let Some(windows) = &windows {
+                            sort_expr.expr =
+                                unproject_window_exprs(sort_expr.expr, windows)?;
+                        }
                         Ok(SortExpr {
                             expr: self.rebase_derived_input_expr(
                                 sort_expr.expr,
@@ -1552,6 +1557,7 @@ impl Unparser<'_> {
                     join.join_constraint,
                     &join.on,
                     join_filters.as_ref(),
+                    (&join.left, &join.right),
                 )?;
 
                 let right_projection: Option<Vec<ast::SelectItem>> = if !already_projected
@@ -2044,8 +2050,12 @@ impl Unparser<'_> {
         let Ok(Some(relation)) = right_relation.build() else {
             return internal_err!("Failed to build ASOF right relation");
         };
-        let constraint =
-            self.join_constraint_to_sql(join.join_constraint, &join.on, None)?;
+        let constraint = self.join_constraint_to_sql(
+            join.join_constraint,
+            &join.on,
+            None,
+            (&join.left, &join.right),
+        )?;
         let match_condition = self.expr_to_sql(&Expr::BinaryExpr(BinaryExpr::new(
             Box::new(join.match_condition.left.clone()),
             join.match_condition.op,
@@ -2742,6 +2752,33 @@ impl Unparser<'_> {
         }
     }
 
+    fn select_item_with_input(
+        &self,
+        expr: &Expr,
+        input: &LogicalPlan,
+    ) -> Result<ast::SelectItem> {
+        // A left- or right-preserving key can be the same column as a
+        // separately selected source. Restore its unqualified reference.
+        // Keep computed keys explicit, including when a join lowers to ON.
+        if let Expr::Alias(Alias {
+            relation: Some(_),
+            name,
+            expr: value,
+            ..
+        }) = expr
+            && matches!(value.as_ref(), Expr::Column(_))
+            && input.schema().fields_with_unqualified_name(name).len() > 1
+        {
+            let key = Expr::Column(Column::from_name(name));
+            if datafusion_expr::expr_rewriter::normalize_col(key.clone(), input)
+                .is_ok_and(|resolved| &resolved == value.as_ref())
+            {
+                return self.select_item_to_sql(&key);
+            }
+        }
+        self.select_item_to_sql(expr)
+    }
+
     fn select_item_to_sql(&self, expr: &Expr) -> Result<ast::SelectItem> {
         match expr {
             Expr::Alias(Alias { expr, name, .. }) => {
@@ -2806,38 +2843,32 @@ impl Unparser<'_> {
         })
     }
 
-    /// Convert the components of a USING clause to the USING AST. Returns
-    /// 'None' if the conditions are not compatible with a USING expression,
-    /// e.g. non-column expressions or non-matching names.
+    /// A chained USING may compare a merged expression. Only emit USING
+    /// if resolving its name against the corresponding input gives that key.
     fn join_using_to_sql(
         &self,
         join_conditions: &[(Expr, Expr)],
+        inputs: (&LogicalPlan, &LogicalPlan),
     ) -> Option<ast::JoinConstraint> {
+        fn key_name<'a>(expr: &'a Expr, input: &LogicalPlan) -> Option<&'a str> {
+            if let Expr::Column(c) = expr {
+                return Some(&c.name);
+            }
+            let name = &expr.column_refs().into_iter().next()?.name;
+            let key = Expr::Column(Column::from_name(name));
+            let resolved =
+                datafusion_expr::expr_rewriter::normalize_col(key, input).ok()?;
+            (&resolved == expr).then_some(name.as_str())
+        }
+
         let mut object_names = Vec::with_capacity(join_conditions.len());
         for (left, right) in join_conditions {
-            match (left, right) {
-                (
-                    Expr::Column(Column {
-                        relation: _,
-                        name: left_name,
-                        spans: _,
-                    }),
-                    Expr::Column(Column {
-                        relation: _,
-                        name: right_name,
-                        spans: _,
-                    }),
-                ) if left_name == right_name => {
-                    // For example, if the join condition `t1.id = t2.id`
-                    // this is represented as two columns like `[t1.id, t2.id]`
-                    // This code forms `id` (without relation name)
-                    let ident = self.new_ident_quoted_if_needs(left_name.to_string());
-                    object_names.push(ast::ObjectName::from(vec![ident]));
-                }
-                // USING is only valid with matching column names; arbitrary expressions
-                // are not allowed
-                _ => return None,
+            let name = key_name(left, inputs.0)?;
+            if name != key_name(right, inputs.1)? {
+                return None;
             }
+            let ident = self.new_ident_quoted_if_needs(name.to_string());
+            object_names.push(ast::ObjectName::from(vec![ident]));
         }
         Some(ast::JoinConstraint::Using(object_names))
     }
@@ -2848,6 +2879,7 @@ impl Unparser<'_> {
         constraint: JoinConstraint,
         conditions: &[(Expr, Expr)],
         filter: Option<&Expr>,
+        inputs: (&LogicalPlan, &LogicalPlan),
     ) -> Result<ast::JoinConstraint> {
         match (constraint, conditions, filter) {
             // No constraints
@@ -2856,7 +2888,7 @@ impl Unparser<'_> {
             }
 
             (JoinConstraint::Using, conditions, None) => {
-                match self.join_using_to_sql(conditions) {
+                match self.join_using_to_sql(conditions, inputs) {
                     Some(using) => Ok(using),
                     // As above, this should not be reachable from parsed SQL,
                     // but a user could create this; we "downgrade" to ON.

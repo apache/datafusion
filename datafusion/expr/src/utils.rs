@@ -315,6 +315,7 @@ fn get_excluded_columns(
     opt_except: Option<&ExceptSelectItem>,
     schema: &DFSchema,
     qualifier: Option<&TableReference>,
+    skipped: &HashSet<Column>,
 ) -> Result<Vec<Column>> {
     let mut idents = vec![];
     if let Some(excepts) = opt_except {
@@ -360,6 +361,18 @@ fn get_excluded_columns(
     let mut result = Vec::with_capacity(unique_idents.len());
     for ident in unique_idents.into_iter() {
         let col_name = ident.value.as_str();
+        if qualifier.is_none() && !skipped.is_empty() {
+            let mut columns = schema
+                .columns_with_unqualified_name(col_name)
+                .into_iter()
+                .filter(|c| !skipped.contains(c));
+            if let Some(column) = columns.next()
+                && columns.next().is_none()
+            {
+                result.push(column);
+                continue;
+            }
+        }
         let (qualifier, field) = schema.qualified_field_with_name(qualifier, col_name)?;
         result.push(Column::from((qualifier, field)));
     }
@@ -388,60 +401,73 @@ fn get_exprs_except_skipped(
     }
 }
 
-/// Returns duplicate `USING` columns to skip when expanding an unqualified
-/// wildcard over the [join output schema](crate::JoinType#output-schema).
-fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
-    let output_columns: HashSet<_> = plan.schema().columns().into_iter().collect();
-    let mut excluded = HashSet::new();
-    for cols in plan.using_columns()? {
-        // `using_columns()` returns join columns from both sides regardless of
-        // the join type. For semi/anti joins, only one side's columns appear in
-        // the output schema. Filter to output columns so that columns from the
-        // non-output side don't participate in the deduplication process below
-        // and displace real output columns.
-        let mut cols: Vec<_> = cols
-            .into_iter()
-            .filter(|c| output_columns.contains(c))
-            .collect();
-
-        // Sort so we keep the same qualified column, regardless of HashSet
-        // iteration order.
-        cols.sort();
-
-        // Keep only one column per name from the columns set, adding any
-        // duplicates to the excluded set.
-        let mut seen_names = HashSet::new();
-        for col in cols {
-            if seen_names.contains(col.name.as_str()) {
-                excluded.insert(col); // exclude columns with already seen name
-            } else {
-                seen_names.insert(col.name.clone()); // mark column name as seen
-            }
-        }
-    }
-    Ok(excluded)
-}
-
-/// Resolves a [`SelectExpr::Wildcard`](crate::select_expr::SelectExpr::Wildcard) to a collection of `Expr::Column`'s.
+/// Resolves a [`SelectExpr::Wildcard`](crate::select_expr::SelectExpr::Wildcard) to the visible output expressions.
 pub fn expand_wildcard(
     schema: &DFSchema,
     plan: &LogicalPlan,
     wildcard_options: Option<&WildcardOptions>,
 ) -> Result<Vec<Expr>> {
-    let mut columns_to_skip = exclude_using_columns(plan)?;
+    Ok(expand_wildcard_with_keys(schema, plan, wildcard_options)?.0)
+}
+
+/// Retain the positions of merged keys so that projection can distinguish
+/// `SELECT *, b.k` from an explicit request for the same source column twice.
+pub(crate) fn expand_wildcard_with_keys(
+    schema: &DFSchema,
+    plan: &LogicalPlan,
+    wildcard_options: Option<&WildcardOptions>,
+) -> Result<(Vec<Expr>, Vec<usize>)> {
+    let mut columns_to_skip = HashSet::new();
+    let mut merged = HashMap::new();
+    for key in plan.using_keys()?.groups {
+        // Preserve the existing wildcard slot, independently of which input
+        // supplies its value. INSERT ... SELECT * depends on column order.
+        let Some(keep) = key.columns.iter().min().cloned() else {
+            continue;
+        };
+        // Both inputs of a simple inner join match. Retain the original
+        // wildcard column (including its type if the keys required coercion).
+        let keep_original =
+            key.join_type == crate::JoinType::Inner && key.columns.len() == 2;
+        columns_to_skip.extend(key.columns.into_iter().filter(|c| *c != keep));
+        let value = match key.value {
+            _ if keep_original => Expr::Column(keep.clone()),
+            Expr::Column(_) => key.value,
+            value => value.alias(keep.name.clone()),
+        };
+        merged.insert(keep, value);
+    }
     let excluded_columns = if let Some(WildcardOptions {
         exclude: opt_exclude,
         except: opt_except,
         ..
     }) = wildcard_options
     {
-        get_excluded_columns(opt_exclude.as_ref(), opt_except.as_ref(), schema, None)?
+        get_excluded_columns(
+            opt_exclude.as_ref(),
+            opt_except.as_ref(),
+            schema,
+            None,
+            &columns_to_skip,
+        )?
     } else {
         vec![]
     };
     // Add each excluded `Column` to columns_to_skip
     columns_to_skip.extend(excluded_columns);
-    Ok(get_exprs_except_skipped(schema, &columns_to_skip))
+    let mut exprs = get_exprs_except_skipped(schema, &columns_to_skip);
+    let mut key_indices = Vec::with_capacity(merged.len());
+    if !merged.is_empty() {
+        for (i, expr) in exprs.iter_mut().enumerate() {
+            if let Expr::Column(column) = expr
+                && let Some(value) = merged.remove(column)
+            {
+                key_indices.push(i);
+                *expr = value;
+            }
+        }
+    }
+    Ok((exprs, key_indices))
 }
 
 /// Resolves an [`SelectExpr::QualifiedWildcard`](crate::select_expr::SelectExpr::QualifiedWildcard) to a collection of qualified `Expr::Column`'s.
@@ -477,6 +503,7 @@ pub fn expand_qualified_wildcard(
             opt_except.as_ref(),
             schema,
             Some(qualifier),
+            &HashSet::new(),
         )?
     } else {
         vec![]
@@ -1053,6 +1080,10 @@ pub fn expr_as_column_expr(expr: &Expr, plan: &LogicalPlan) -> Result<Expr> {
             let (qualifier, field) = plan.schema().qualified_field_from_column(col)?;
             Ok(Expr::from(Column::from((qualifier, field))))
         }
+        Expr::Alias(alias) => Ok(Expr::Column(Column::new(
+            alias.relation.clone(),
+            &alias.name,
+        ))),
         _ => Ok(Expr::Column(Column::from_name(
             expr.schema_name().to_string(),
         ))),

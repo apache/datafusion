@@ -1458,6 +1458,25 @@ async fn test_distinct_sort_by() -> Result<()> {
 }
 
 #[tokio::test]
+async fn sort_by_unprojected_using_key() -> Result<()> {
+    let ctx = SessionContext::new();
+    let df = ctx
+        .sql(
+            "SELECT x FROM (VALUES (3, 10), (1, 20)) a(k, x)
+         FULL JOIN (VALUES (2)) b(k) USING (k)",
+        )
+        .await?;
+    let batches = df.sort_by(vec![col("k")])?.collect().await?;
+    assert_batches_eq!(
+        [
+            "+----+", "| x  |", "+----+", "| 20 |", "|    |", "| 10 |", "+----+"
+        ],
+        &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_distinct_sort_by_unprojected() -> Result<()> {
     let t = test_table().await?;
     let err = t
