@@ -25,7 +25,7 @@
 use std::fs::ReadDir;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
@@ -316,6 +316,45 @@ fn issue_22961_context() -> Result<SessionContext> {
     ctx.register_catalog("warehouse", catalog);
 
     Ok(ctx)
+}
+
+// Regression test for https://github.com/apache/datafusion/issues/28861
+#[tokio::test]
+async fn optimized_mysql_unparse_preserves_joined_cte_qualifiers() -> Result<()> {
+    let ctx = SessionContext::new();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![-1, -2]))],
+    )?;
+
+    ctx.register_batch("point", batch)?;
+
+    let query = concat!(
+        "WITH cte AS (SELECT ROW_NUMBER() OVER () AS row_num, x FROM point) ",
+        "SELECT MIN(ABS(c1.x - c2.x)) AS shortest ",
+        "FROM cte AS c1 INNER JOIN cte AS c2 ",
+        "ON c1.row_num = c2.row_num - 1"
+    );
+
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let dialect = MySqlDialect {};
+    let unparser = Unparser::new(&dialect);
+    let unparsed_sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    let batches = ctx.sql(&unparsed_sql).await?.collect().await?;
+
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Expected Int64 result");
+
+    assert_eq!(result.value(0), 1, "Unparsed SQL: {unparsed_sql}");
+
+    Ok(())
 }
 
 #[tokio::test]
