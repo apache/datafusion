@@ -65,3 +65,130 @@ from first_last_map group by column1 order by column1;
 
 statement ok
 drop table first_last_map;
+
+########################################
+# Nested ordering key with nulls inside
+########################################
+
+# first_value / last_value agree with ORDER BY. With one row in each batch, the
+# aggregates compare the rows as ScalarValues. One partition keeps the row order fixed.
+statement ok
+CREATE TABLE first_last_nested_key AS SELECT * FROM (VALUES
+  (1, [NULL::BIGINT], [[NULL::BIGINT]], named_struct('a', NULL::BIGINT), MAP {'a': NULL::BIGINT}),
+  (2, [1], [[1]], named_struct('a', 1), MAP {'a': 1})
+) AS t(id, l, ll, s, m);
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+query I
+SELECT id FROM first_last_nested_key ORDER BY l;
+----
+2
+1
+
+query IIII
+SELECT
+  first_value(id ORDER BY l),
+  first_value(id ORDER BY l DESC),
+  first_value(id ORDER BY l NULLS FIRST),
+  first_value(id ORDER BY l DESC NULLS LAST)
+FROM first_last_nested_key;
+----
+2 1 2 1
+
+query IIII
+SELECT
+  last_value(id ORDER BY l),
+  last_value(id ORDER BY l DESC),
+  last_value(id ORDER BY l NULLS FIRST),
+  last_value(id ORDER BY l DESC NULLS LAST)
+FROM first_last_nested_key;
+----
+1 2 1 2
+
+query I
+SELECT id FROM first_last_nested_key ORDER BY ll;
+----
+2
+1
+
+query error Uncomparable values
+SELECT
+  first_value(id ORDER BY ll),
+  first_value(id ORDER BY ll DESC),
+  first_value(id ORDER BY ll NULLS FIRST),
+  first_value(id ORDER BY ll DESC NULLS LAST)
+FROM first_last_nested_key;
+
+query error Uncomparable values
+SELECT
+  last_value(id ORDER BY ll),
+  last_value(id ORDER BY ll DESC),
+  last_value(id ORDER BY ll NULLS FIRST),
+  last_value(id ORDER BY ll DESC NULLS LAST)
+FROM first_last_nested_key;
+
+query I
+SELECT id FROM first_last_nested_key ORDER BY s;
+----
+2
+1
+
+query IIII
+SELECT
+  first_value(id ORDER BY s),
+  first_value(id ORDER BY s DESC),
+  first_value(id ORDER BY s NULLS FIRST),
+  first_value(id ORDER BY s DESC NULLS LAST)
+FROM first_last_nested_key;
+----
+1 1 1 1
+
+query IIII
+SELECT
+  last_value(id ORDER BY s),
+  last_value(id ORDER BY s DESC),
+  last_value(id ORDER BY s NULLS FIRST),
+  last_value(id ORDER BY s DESC NULLS LAST)
+FROM first_last_nested_key;
+----
+1 1 1 1
+
+query I
+SELECT id FROM first_last_nested_key ORDER BY m;
+----
+2
+1
+
+query IIII
+SELECT
+  first_value(id ORDER BY m),
+  first_value(id ORDER BY m DESC),
+  first_value(id ORDER BY m NULLS FIRST),
+  first_value(id ORDER BY m DESC NULLS LAST)
+FROM first_last_nested_key;
+----
+1 2 1 2
+
+query IIII
+SELECT
+  last_value(id ORDER BY m),
+  last_value(id ORDER BY m DESC),
+  last_value(id ORDER BY m NULLS FIRST),
+  last_value(id ORDER BY m DESC NULLS LAST)
+FROM first_last_nested_key;
+----
+2 1 2 1
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+DROP TABLE first_last_nested_key;
