@@ -2739,7 +2739,6 @@ dependencies = [
  "insta",
  "itertools 0.16.0",
  "log",
- "rstest",
 ]
 
 [[package]]
