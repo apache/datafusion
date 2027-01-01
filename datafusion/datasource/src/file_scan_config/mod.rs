@@ -3459,8 +3459,7 @@ mod tests {
     }
 
     fn ordered_scan_with_groups(file_groups: Vec<FileGroup>) -> FileScanConfig {
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
         FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
@@ -3474,8 +3473,8 @@ mod tests {
     fn sized_file_with_stats(
         name: &str,
         size: u64,
-        min: f64,
-        max: f64,
+        min: i32,
+        max: i32,
     ) -> PartitionedFile {
         let mut file = make_file_with_stats(name, min, max);
         file.object_meta.size = size;
@@ -3510,12 +3509,12 @@ mod tests {
     fn repartition_balances_ordered_groups() -> Result<()> {
         let config = ordered_scan_with_groups(vec![
             FileGroup::new(vec![
-                sized_file_with_stats("f1", 8000, 0.0, 9.0),
-                sized_file_with_stats("f2", 8000, 10.0, 19.0),
+                sized_file_with_stats("f1", 8000, 0, 9),
+                sized_file_with_stats("f2", 8000, 10, 19),
             ]),
             FileGroup::new(vec![
-                sized_file_with_stats("f3", 1000, 20.0, 29.0),
-                sized_file_with_stats("f4", 1000, 30.0, 39.0),
+                sized_file_with_stats("f3", 1000, 20, 29),
+                sized_file_with_stats("f4", 1000, 30, 39),
             ]),
         ]);
         let ordering = config.output_ordering.first().cloned();
@@ -3540,12 +3539,12 @@ mod tests {
     fn repartition_keeps_ordered_groups_when_rebalancing_breaks_order() -> Result<()> {
         let config = ordered_scan_with_groups(vec![
             FileGroup::new(vec![
-                sized_file_with_stats("f1", 8000, 0.0, 9.0),
-                sized_file_with_stats("f2", 8000, 10.0, 19.0),
+                sized_file_with_stats("f1", 8000, 0, 9),
+                sized_file_with_stats("f2", 8000, 10, 19),
             ]),
             FileGroup::new(vec![
-                sized_file_with_stats("f3", 1000, 5.0, 15.0),
-                sized_file_with_stats("f4", 1000, 16.0, 25.0),
+                sized_file_with_stats("f3", 1000, 5, 15),
+                sized_file_with_stats("f4", 1000, 16, 25),
             ]),
         ]);
         let ordering = config.output_ordering.first().cloned();
@@ -3560,11 +3559,11 @@ mod tests {
     /// used.
     #[test]
     fn repartition_keeps_ordered_groups_when_rebalancing_misplaces_nulls() -> Result<()> {
-        let mut with_nulls = sized_file_with_stats("f2", 1000, 10.0, 19.0);
+        let mut with_nulls = sized_file_with_stats("f2", 1000, 10, 19);
         Arc::make_mut(with_nulls.statistics.as_mut().unwrap()).column_statistics[0]
             .null_count = Precision::Exact(1);
         let config = ordered_scan_with_groups(vec![
-            FileGroup::new(vec![sized_file_with_stats("f1", 8000, 0.0, 9.0)]),
+            FileGroup::new(vec![sized_file_with_stats("f1", 8000, 0, 9)]),
             FileGroup::new(vec![with_nulls]),
         ]);
         let ordering = config.output_ordering.first().cloned();
@@ -3599,10 +3598,10 @@ mod tests {
     -> Result<()> {
         let config = ordered_scan_with_groups(vec![
             FileGroup::new(vec![
-                sized_file_with_stats("f1", 8000, 0.0, 9.0),
-                sized_file_with_stats("f2", 8000, 10.0, 19.0),
+                sized_file_with_stats("f1", 8000, 0, 9),
+                sized_file_with_stats("f2", 8000, 10, 19),
             ]),
-            FileGroup::new(vec![sized_file_with_stats("f3", 1000, 5.0, 15.0)]),
+            FileGroup::new(vec![sized_file_with_stats("f3", 1000, 5, 15)]),
         ]);
         let ordering = config.output_ordering.first().cloned();
         assert_eq!(config.validated_output_ordering().len(), 1);
@@ -3805,16 +3804,16 @@ mod tests {
     #[test]
     fn sort_pushdown_exact_source_non_overlapping_returns_exact() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
 
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
-            make_file_with_stats("file3", 20.0, 30.0),
+            make_file_with_stats("file1", 0, 9),
+            make_file_with_stats("file2", 10, 19),
+            make_file_with_stats("file3", 20, 30),
         ])];
 
         let config =
@@ -3842,14 +3841,14 @@ mod tests {
     #[test]
     fn sort_pushdown_exact_reverse_reverses_files_and_ordering() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
-            make_file_with_stats("file3", 20.0, 30.0),
+            make_file_with_stats("file1", 0, 9),
+            make_file_with_stats("file2", 10, 19),
+            make_file_with_stats("file3", 20, 30),
         ])];
         let config =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
@@ -3886,13 +3885,13 @@ mod tests {
     #[test]
     fn sort_pushdown_exact_reverse_overlapping_downgraded_to_inexact() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 15.0),
-            make_file_with_stats("file2", 10.0, 19.0),
+            make_file_with_stats("file1", 0, 15),
+            make_file_with_stats("file2", 10, 19),
         ])];
         let config =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
@@ -3925,7 +3924,7 @@ mod tests {
     #[test]
     fn sort_pushdown_exact_reverse_by_equivalence() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
         let column = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
@@ -3934,8 +3933,8 @@ mod tests {
             arrow::compute::SortOptions::new(false, false),
         );
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
+            make_file_with_stats("file1", 0, 9),
+            make_file_with_stats("file2", 10, 19),
         ])];
         let config =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
@@ -3972,16 +3971,16 @@ mod tests {
     #[test]
     fn sort_pushdown_exact_source_overlapping_downgraded_to_inexact() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
 
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file1", 0.0, 15.0),
-            make_file_with_stats("file2", 10.0, 25.0),
-            make_file_with_stats("file3", 20.0, 30.0),
+            make_file_with_stats("file1", 0, 15),
+            make_file_with_stats("file2", 10, 25),
+            make_file_with_stats("file3", 20, 30),
         ])];
 
         let config =
@@ -4006,16 +4005,16 @@ mod tests {
     #[test]
     fn sort_pushdown_exact_source_out_of_order_returns_exact() -> Result<()> {
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
 
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_stats("file3", 20.0, 30.0),
-            make_file_with_stats("file1", 0.0, 9.0),
-            make_file_with_stats("file2", 10.0, 19.0),
+            make_file_with_stats("file3", 20, 30),
+            make_file_with_stats("file1", 0, 9),
+            make_file_with_stats("file2", 10, 19),
         ])];
 
         let config =
@@ -4187,7 +4186,7 @@ mod tests {
         // Redistributing consecutively would make SPM read one partition at a
         // time (all values in group 0 < group 1), degrading to single-threaded I/O.
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
 
@@ -4198,12 +4197,12 @@ mod tests {
         // Group 1: [file_02(10-19), file_04(30-39)]
         let file_groups = vec![
             FileGroup::new(vec![
-                make_file_with_stats("file_01", 0.0, 9.0),
-                make_file_with_stats("file_03", 20.0, 29.0),
+                make_file_with_stats("file_01", 0, 9),
+                make_file_with_stats("file_03", 20, 29),
             ]),
             FileGroup::new(vec![
-                make_file_with_stats("file_02", 10.0, 19.0),
-                make_file_with_stats("file_04", 30.0, 39.0),
+                make_file_with_stats("file_02", 10, 19),
+                make_file_with_stats("file_04", 30, 39),
             ]),
         ];
 
@@ -4388,10 +4387,10 @@ mod tests {
     }
 
     /// Helper: create a PartitionedFile with stats including null count
-    fn make_file_with_null_stats(
+    fn make_file_with_null_stats<T: Into<ScalarValue>>(
         name: &str,
-        min: f64,
-        max: f64,
+        min: T,
+        max: T,
         null_count: usize,
     ) -> PartitionedFile {
         PartitionedFile::new(name.to_string(), 1024).with_statistics(Arc::new(
@@ -4400,8 +4399,8 @@ mod tests {
                 total_byte_size: Precision::Exact(1024),
                 column_statistics: vec![ColumnStatistics {
                     null_count: Precision::Exact(null_count),
-                    min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
-                    max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
+                    min_value: Precision::Exact(min.into()),
+                    max_value: Precision::Exact(max.into()),
                     ..Default::default()
                 }],
             },
@@ -4411,8 +4410,7 @@ mod tests {
     #[test]
     fn file_group_ordering_includes_nulls() -> Result<()> {
         // Arrange
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
         for (descending, nulls_first) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
@@ -4430,8 +4428,8 @@ mod tests {
                 Precision::Inexact(0),
             ] {
                 let mut files = vec![
-                    make_file_with_null_stats("low", 0.0, 9.0, 0),
-                    make_file_with_null_stats("high", 10.0, 19.0, 0),
+                    make_file_with_null_stats("low", 0, 9, 0),
+                    make_file_with_null_stats("high", 10, 19, 0),
                 ];
                 for file in &mut files {
                     Arc::make_mut(file.statistics.as_mut().unwrap()).column_statistics
@@ -4466,8 +4464,7 @@ mod tests {
     #[test]
     fn file_group_ordering_with_all_null_or_empty_file() -> Result<()> {
         // Arrange
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
         for (descending, nulls_first) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
@@ -4490,7 +4487,7 @@ mod tests {
                     }),
                 );
                 let mut files =
-                    vec![file, make_file_with_null_stats("non_null", 1.0, 2.0, 0)];
+                    vec![file, make_file_with_null_stats("non_null", 1, 2, 0)];
                 if !file_first {
                     files.reverse();
                 }
@@ -4521,7 +4518,7 @@ mod tests {
         // Files are non-overlapping but one has NULLs.
         // Should NOT upgrade to Exact — NULLs would appear in wrong position.
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(MockSource::new(table_schema));
 
@@ -4529,8 +4526,8 @@ mod tests {
 
         // Files in wrong order (high min first) to trigger reordering
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_null_stats("b_no_nulls", 10.0, 19.0, 0),
-            make_file_with_null_stats("a_with_nulls", 0.0, 9.0, 5), // has NULLs
+            make_file_with_null_stats("b_no_nulls", 10, 19, 0),
+            make_file_with_null_stats("a_with_nulls", 0, 9, 5), // has NULLs
         ])];
 
         let config =
@@ -4554,15 +4551,16 @@ mod tests {
     fn sort_pushdown_unsupported_no_nulls_upgrades_to_exact() -> Result<()> {
         // Files are non-overlapping, no NULLs → should upgrade to Exact
         let file_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
         let table_schema = TableSchema::from(&file_schema);
         let file_source = Arc::new(MockSource::new(table_schema));
 
         let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
 
+        // make_file_with_stats sets null_count = 0.
         let file_groups = vec![FileGroup::new(vec![
-            make_file_with_null_stats("b_high", 10.0, 19.0, 0),
-            make_file_with_null_stats("a_low", 0.0, 9.0, 0),
+            make_file_with_stats("b_high", 10, 19),
+            make_file_with_stats("a_low", 0, 9),
         ])];
 
         let config =

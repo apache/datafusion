@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Regression tests for #28998: a float column's Parquet min/max statistics
+# exclude NaN, so a non-last file containing NaN is invisible to the file-order
+# check. The sort must NOT be eliminated for a float sort key.
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.execution.collect_statistics = true;
+
+##########
+# Float key, NaN in the first (non-last) file -> sort must be kept
+##########
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1.0), (2, 2.0), (3, 'NaN'::double)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/f/a.parquet' STORED AS PARQUET;
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (4, 4.0), (5, 5.0)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/f/b.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE t (id BIGINT, f DOUBLE)
+STORED AS PARQUET WITH ORDER (f ASC)
+LOCATION 'test_files/scratch/parquet_sorted_statistics_nan/f/';
+
+# NaN sorts last, so the only correct order puts id=3 at the end.
+query IR
+SELECT id, f FROM t ORDER BY f;
+----
+1 1
+2 2
+4 4
+5 5
+3 NaN
+
+# The plan must contain a SortExec: statistics cannot prove the files ordered.
+query TT
+EXPLAIN SELECT id, f FROM t ORDER BY f;
+----
+logical_plan
+01)Sort: t.f ASC NULLS LAST
+02)--TableScan: t projection=[id, f]
+physical_plan
+01)SortExec: expr=[f@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/f/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/f/b.parquet]]}, projection=[id, f], file_type=parquet, sort_order_for_reorder=[f@1 ASC NULLS LAST]
+
+# A window ordered by the float key must also be fed a real sort.
+query II
+SELECT id, row_number() OVER (ORDER BY f) AS rn FROM t ORDER BY id;
+----
+1 1
+2 2
+3 5
+4 3
+5 4
+
+##########
+# Control: integer key, same shape -> sort is still eliminated (no regression)
+##########
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1), (2, 2)) t(id, g))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/g/a.parquet' STORED AS PARQUET;
+----
+2
+
+query I
+COPY (SELECT * FROM (VALUES (4, 4), (5, 5)) t(id, g))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/g/b.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE tg (id BIGINT, g BIGINT)
+STORED AS PARQUET WITH ORDER (g ASC)
+LOCATION 'test_files/scratch/parquet_sorted_statistics_nan/g/';
+
+query TT
+EXPLAIN SELECT id, g FROM tg ORDER BY g;
+----
+logical_plan
+01)Sort: tg.g ASC NULLS LAST
+02)--TableScan: tg projection=[id, g]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/g/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/g/b.parquet]]}, projection=[id, g], output_ordering=[g@1 ASC NULLS LAST], file_type=parquet
+
+##########
+# Cost of the fix: a float table with no NaN now also keeps the SortExec,
+# because statistics cannot prove the absence of NaN (#28998).
+##########
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1.0), (2, 2.0)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/n/a.parquet' STORED AS PARQUET;
+----
+2
+
+query I
+COPY (SELECT * FROM (VALUES (4, 4.0), (5, 5.0)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/n/b.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE tn (id BIGINT, f DOUBLE)
+STORED AS PARQUET WITH ORDER (f ASC)
+LOCATION 'test_files/scratch/parquet_sorted_statistics_nan/n/';
+
+query TT
+EXPLAIN SELECT id, f FROM tn ORDER BY f;
+----
+logical_plan
+01)Sort: tn.f ASC NULLS LAST
+02)--TableScan: tn projection=[id, f]
+physical_plan
+01)SortExec: expr=[f@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/n/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/n/b.parquet]]}, projection=[id, f], file_type=parquet, sort_order_for_reorder=[f@1 ASC NULLS LAST]
+
+##########
+# F3: a non-float leading key stays provable. `(id, f)` declared ORDER (id, f)
+# with NaN in a non-last file advertises the [id] prefix, so ORDER BY id keeps
+# its sort elimination while ORDER BY f still gets a real sort (#28998).
+##########
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1.0), (2, 2.0), (3, 'NaN'::double)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/idf/a.parquet' STORED AS PARQUET;
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (4, 4.0), (5, 5.0)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/idf/b.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE tidf (id BIGINT, f DOUBLE)
+STORED AS PARQUET WITH ORDER (id ASC, f ASC)
+LOCATION 'test_files/scratch/parquet_sorted_statistics_nan/idf/';
+
+# ORDER BY id: the [id] prefix is provable from statistics, so NO SortExec.
+query TT
+EXPLAIN SELECT id, f FROM tidf ORDER BY id;
+----
+logical_plan
+01)Sort: tidf.id ASC NULLS LAST
+02)--TableScan: tidf projection=[id, f]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/idf/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/idf/b.parquet]]}, projection=[id, f], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+
+# ORDER BY f: the float key is not provable, so a SortExec stays.
+query TT
+EXPLAIN SELECT id, f FROM tidf ORDER BY f;
+----
+logical_plan
+01)Sort: tidf.f ASC NULLS LAST
+02)--TableScan: tidf projection=[id, f]
+physical_plan
+01)SortExec: expr=[f@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/idf/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/idf/b.parquet]]}, projection=[id, f], file_type=parquet, sort_order_for_reorder=[f@1 ASC NULLS LAST]
+
+# ORDER BY id, f: the [id] prefix is provable but the float suffix is not, so a
+# SortExec stays -- the provable prefix alone does not satisfy the full ordering.
+query TT
+EXPLAIN SELECT id, f FROM tidf ORDER BY id, f;
+----
+logical_plan
+01)Sort: tidf.id ASC NULLS LAST, tidf.f ASC NULLS LAST
+02)--TableScan: tidf projection=[id, f]
+physical_plan
+01)SortExec: expr=[id@0 ASC NULLS LAST, f@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/idf/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/idf/b.parquet]]}, projection=[id, f], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+
+# ORDER BY id returns rows in id order; the NaN row keeps its id position.
+query IR
+SELECT id, f FROM tidf ORDER BY id;
+----
+1 1
+2 2
+3 NaN
+4 4
+5 5
+
+##########
+# F4: Float32 (REAL) has the same NaN blind spot as Float64 (#28998).
+##########
+
+query I
+COPY (SELECT id, CAST(f AS REAL) AS f FROM (VALUES (1, 1.0), (2, 2.0), (3, 'NaN'::double)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/r/a.parquet' STORED AS PARQUET;
+----
+3
+
+query I
+COPY (SELECT id, CAST(f AS REAL) AS f FROM (VALUES (4, 4.0), (5, 5.0)) t(id, f))
+TO 'test_files/scratch/parquet_sorted_statistics_nan/r/b.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE tr (id BIGINT, f REAL)
+STORED AS PARQUET WITH ORDER (f ASC)
+LOCATION 'test_files/scratch/parquet_sorted_statistics_nan/r/';
+
+# NaN sorts last for Float32 too; the sort must be kept.
+query IR
+SELECT id, f FROM tr ORDER BY f;
+----
+1 1
+2 2
+4 4
+5 5
+3 NaN
+
+query TT
+EXPLAIN SELECT id, f FROM tr ORDER BY f;
+----
+logical_plan
+01)Sort: tr.f ASC NULLS LAST
+02)--TableScan: tr projection=[id, f]
+physical_plan
+01)SortExec: expr=[f@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/r/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics_nan/r/b.parquet]]}, projection=[id, f], file_type=parquet, sort_order_for_reorder=[f@1 ASC NULLS LAST]
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE tg;
+
+statement ok
+DROP TABLE tn;
+
+statement ok
+DROP TABLE tidf;
+
+statement ok
+DROP TABLE tr;
+
+# Config reset
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.collect_statistics;
