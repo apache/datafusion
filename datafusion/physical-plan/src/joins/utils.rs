@@ -790,18 +790,17 @@ fn estimate_join_cardinality(
             let equal_rows =
                 *estimate_inner_join_cardinality(&left_keys_stats, &right_keys_stats)?
                     .get_value()?;
-            let inner_rows =
-                equal_rows.max(null_matches.get_value().copied().unwrap_or(0));
-            // NULL pairs can be all of `inner_rows`, so subtracting them from it
-            // does not give the pairs with a non-NULL key.
-            let value_matches = null_matches.get_value().map(|_| {
-                estimate_inner_join_cardinality(
+            // NULL pairs add to the pairs with a non-NULL key.
+            let inner_rows = match null_matches.get_value() {
+                Some(&null_rows) => estimate_inner_join_cardinality(
                     &without_null_keys(&left_keys_stats),
                     &without_null_keys(&right_keys_stats),
                 )
                 .and_then(|rows| rows.get_value().copied())
                 .unwrap_or(equal_rows)
-            });
+                .saturating_add(null_rows),
+                None => equal_rows,
+            };
             let left_rows = left_stats.num_rows.get_value().copied();
             let right_rows = right_stats.num_rows.get_value().copied();
             let left_preserved = matches!(join_type, JoinType::Left | JoinType::Full);
@@ -830,8 +829,6 @@ fn estimate_join_cardinality(
                 input: left_rows,
                 opposite_input: right_stats.num_rows,
                 own: inner_rows.saturating_add(unmatched_left),
-                own_key_values: value_matches
-                    .map(|rows| rows.saturating_add(unmatched_left)),
                 padded: right_preserved.then_some(unmatched_right),
                 preserved: left_preserved,
             };
@@ -839,8 +836,6 @@ fn estimate_join_cardinality(
                 input: right_rows,
                 opposite_input: left_stats.num_rows,
                 own: inner_rows.saturating_add(unmatched_right),
-                own_key_values: value_matches
-                    .map(|rows| rows.saturating_add(unmatched_right)),
                 padded: left_preserved.then_some(unmatched_left),
                 preserved: right_preserved,
             };
@@ -1153,9 +1148,6 @@ struct JoinSideRows {
     opposite_input: Precision<usize>,
     /// Output rows that carry this side's values.
     own: usize,
-    /// The part of `own` with a non-NULL key, for a single null-safe key whose
-    /// null counts are known. NULL keys can match each other in such a join.
-    own_key_values: Option<usize>,
     /// Estimated output rows where this side's columns are NULL padding, or
     /// `None` when the join never pads this side.
     padded: Option<usize>,
@@ -1220,11 +1212,8 @@ fn estimate_join_side_column_statistics(
             })
         };
 
-        let non_null_rows = match (side.own_key_values, side.input) {
-            (Some(rows), _) if is_key && !nulls_cannot_match => rows,
-            (_, Some(input)) if !is_key => {
-                scale_non_null_rows(null_count, input, side.own)
-            }
+        let non_null_rows = match side.input {
+            Some(input) if !is_key => scale_non_null_rows(null_count, input, side.own),
             _ => side
                 .own
                 .saturating_sub(own_nulls.get_value().copied().unwrap_or(0)),
@@ -4683,8 +4672,8 @@ mod tests {
 
     #[test]
     fn test_join_distinct_count_null_safe_keys() {
-        // Each side has 50 NULLs and 50 distinct values. The 2500 NULL pairs are
-        // more than the estimated matches, but the values still match.
+        // Each side has 50 NULLs and 50 distinct values, so 2500 NULL pairs and 50
+        // pairs of values match.
         let on = vec![(
             Arc::new(Column::new("k", 0)) as _,
             Arc::new(Column::new("k", 0)) as _,
@@ -4707,12 +4696,44 @@ mod tests {
                 NullEquality::NullEqualsNull,
             )
             .unwrap();
-            assert_eq!(stats.num_rows, 2500, "{join_type}");
+            assert_eq!(stats.num_rows, 2550, "{join_type}");
             for column in &stats.column_statistics {
                 assert_eq!(column.null_count, Inexact(2500), "{join_type}");
                 assert_eq!(column.distinct_count, Inexact(50), "{join_type}");
             }
         }
+    }
+
+    #[test]
+    fn test_residual_join_distinct_count_null_safe_keys() -> Result<()> {
+        // Each key has 50 NULLs and 50 distinct values, and the residual filter on
+        // the other columns is always true, so it must not drop any value.
+        let (mut left, mut right, on, join_schema, _, _) = residual_join_test_inputs();
+        let key = create_column_stats(Exact(1), Exact(50), Exact(50), Exact(50));
+        left.column_statistics[0] = key.clone();
+        right.column_statistics[0] = key;
+        left.column_statistics[1] =
+            create_column_stats(Exact(1), Exact(100), Exact(100), Exact(0));
+        right.column_statistics[1] =
+            create_column_stats(Exact(200), Exact(300), Exact(100), Exact(0));
+        for filter in [None, Some(direct_residual_filter(Operator::Lt))] {
+            let stats = estimate_join_statistics(
+                left.clone(),
+                right.clone(),
+                &on,
+                NullEquality::NullEqualsNull,
+                &JoinType::Inner,
+                &join_schema,
+                filter.as_ref(),
+            )?;
+            assert_eq!(stats.num_rows, Inexact(2550));
+            for key in [0, 2] {
+                let key = &stats.column_statistics[key];
+                assert_eq!(key.null_count, Inexact(2500));
+                assert_eq!(key.distinct_count, Inexact(50));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -5072,9 +5093,10 @@ mod tests {
     #[test]
     fn test_join_null_counts() {
         // Each side has a key column `k` and another column `x`, both with
-        // nulls. The inner join estimates 100 pairs, while the semi joins
-        // estimate 98 matched left rows and 9 matched right rows. A
-        // padded side's counts are estimates even when no padding is expected.
+        // nulls. The inner join estimates 100 pairs, or 88 pairs of values and 20
+        // pairs of NULLs for null-safe keys. The semi joins estimate 98 matched left
+        // rows and 9 matched right rows. A padded side's counts are estimates even
+        // when no padding is expected.
         let left_col_stats = vec![
             create_column_stats(Inexact(0), Inexact(100), Inexact(100), Exact(20)),
             create_column_stats(Inexact(0), Inexact(100), Inexact(100), Exact(50)),
@@ -5096,7 +5118,7 @@ mod tests {
             (
                 JoinType::Inner,
                 NullEqualsNull,
-                [Inexact(20), Inexact(5), Inexact(20), Inexact(20)],
+                [Inexact(20), Inexact(6), Inexact(20), Inexact(22)],
             ),
             (
                 JoinType::Left,
@@ -5106,7 +5128,7 @@ mod tests {
             (
                 JoinType::Left,
                 NullEqualsNull,
-                [Inexact(20), Inexact(50), Inexact(920), Inexact(920)],
+                [Inexact(20), Inexact(51), Inexact(920), Inexact(922)],
             ),
             (
                 JoinType::Right,
@@ -5121,7 +5143,7 @@ mod tests {
             (
                 JoinType::Full,
                 NullEqualsNull,
-                [Inexact(20), Inexact(50), Inexact(920), Inexact(920)],
+                [Inexact(20), Inexact(51), Inexact(920), Inexact(922)],
             ),
         ];
         let join_on = vec![(
