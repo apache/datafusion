@@ -28,8 +28,6 @@
 #[doc(hidden)]
 pub use bloom_filter::BloomFilterExpr;
 pub use exec::{HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild};
-#[doc(hidden)]
-pub use partitioned_hash_eval::HashTableLookupExpr;
 pub use partitioned_hash_eval::{HashExpr, SeededRandomState};
 
 mod batched_join_processor;
