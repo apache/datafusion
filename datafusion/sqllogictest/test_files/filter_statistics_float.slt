@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for filter selectivity estimates on floating-point columns, using
+# min/max statistics from a parquet file.
+#
+# f cycles through 1.0..100.0, so each value appears 100 times in the 10000 rows.
+
+query I
+COPY (SELECT CAST(value % 100 + 1 AS DOUBLE) AS f FROM range(10000))
+TO 'test_files/scratch/filter_statistics_float/t.parquet'
+STORED AS PARQUET;
+----
+10000
+
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+statement ok
+set datafusion.explain.show_statistics = true;
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE EXTERNAL TABLE t
+STORED AS PARQUET
+LOCATION 'test_files/scratch/filter_statistics_float/t.parquet';
+
+# The kept share of [1.0, 100.0] is the length of [1.0, 5.0]: 4 / 99
+query TT
+EXPLAIN SELECT f FROM t WHERE f <= 5;
+----
+physical_plan
+01)FilterExec: f@0 <= 5, statistics=[Rows=Inexact(405), Bytes=Inexact(3233), [(Col[0]: Min=Inexact(Float64(1)) Max=Inexact(Float64(5)) Null=Exact(0) ScanBytes=Inexact(3233))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/filter_statistics_float/t.parquet]]}, projection=[f], file_type=parquet, predicate=f@0 <= 5, pruning_predicate=f_null_count@1 != row_count@2 AND f_min@0 <= 5, required_guarantees=[], statistics=[Rows=Inexact(10000), Bytes=Inexact(80000), [(Col[0]: Min=Inexact(Float64(1)) Max=Inexact(Float64(100)) Null=Inexact(0) ScanBytes=Inexact(80000))]]
+
+query I
+SELECT count(*) FROM t WHERE f <= 5;
+----
+500
+
+statement ok
+DROP TABLE t;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+statement ok
+RESET datafusion.explain.show_statistics;
