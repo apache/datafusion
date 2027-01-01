@@ -67,6 +67,7 @@ use arrow::array::{
     downcast_array, downcast_run_array, make_comparator, new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::compute::SortOptions;
 use arrow::compute::kernels::cast::{CastOptions, cast_with_options};
 use arrow::compute::kernels::numeric::{
     add, add_wrapping, div, mul, mul_wrapping, rem, sub, sub_wrapping,
@@ -969,10 +970,15 @@ fn partial_cmp_map(m1: &Arc<MapArray>, m2: &Arc<MapArray>) -> Option<Ordering> {
         return None;
     }
 
-    // Keep ScalarValue ordering consistent with Arrow sorting and nested comparison.
-    // Maps compare lexicographically by entry (key, value), including offsets and nulls.
-    let comparator =
-        make_comparator(m1.as_ref(), m2.as_ref(), Default::default()).ok()?;
+    // As for the other scalars, a null map is less than any other map.
+    if m1.is_null(0) || m2.is_null(0) {
+        return Some(m1.is_valid(0).cmp(&m2.is_valid(0)));
+    }
+
+    // Maps compare lexicographically by entry (key, value). Nulls inside an entry are
+    // greater than other values, as in `partial_cmp_list` and the default `ORDER BY`.
+    let options = SortOptions::default().with_nulls_first(false);
+    let comparator = make_comparator(m1.as_ref(), m2.as_ref(), options).ok()?;
     Some(comparator(0, 0))
 }
 
@@ -7767,7 +7773,19 @@ mod tests {
         let null = map(None);
         let empty = map(Some(vec![]));
         assert_eq!(null.partial_cmp(&empty), Some(Ordering::Less));
+        assert_eq!(empty.partial_cmp(&null), Some(Ordering::Greater));
+        assert_eq!(null.partial_cmp(&null), Some(Ordering::Equal));
         assert_eq!(empty.partial_cmp(&empty), Some(Ordering::Equal));
+
+        // A null value inside an entry is greater than any other value. Both maps hold
+        // a null, because `from_vec_of_maps` derives the field nullability from the data.
+        let null_first = map(Some(vec![("a", None), ("b", Some(1))]));
+        let null_second = map(Some(vec![("a", Some(1)), ("b", None)]));
+        assert_eq!(
+            null_first.partial_cmp(&null_second),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(null_second.partial_cmp(&null_first), Some(Ordering::Less));
     }
 
     #[test]
