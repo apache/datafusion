@@ -141,6 +141,43 @@ are concatenated, are not reserved yet.
 
 [#27868]: https://github.com/apache/datafusion/pull/27868
 
+### `BoundedWindowAggExec` reserves memory
+
+`BoundedWindowAggExec` now reserves the memory of the input rows and results it
+holds between batches ([#28737]). It cannot spill, so with a memory limit, a
+window query can now fail with `ResourcesExhausted`: when it has to hold more
+than the limit, or when another operator, such as a sort that spills, has
+already reserved the rest of the pool. The state of the window functions and
+the overhead of each `PARTITION BY` partition are not reserved yet.
+
+[#28737]: https://github.com/apache/datafusion/pull/28737
+
+### `FormatOptions::datetime_format` is now a validated `DateTimeFormat`
+
+`FormatOptions::datetime_format` changed from `Option<String>` to
+`Option<DateTimeFormat>`. Invalid formats are now rejected when set through SQL
+`SET` or `ConfigOptions::set`, rather than later when formatting output. For
+example, `%F` is valid, while `%z` is incompatible with timezone-naive values.
+
+**Who is affected:**
+
+- Code that reads or assigns `FormatOptions::datetime_format` directly.
+- SQL `SET` and `ConfigOptions::set` callers that provide invalid formats.
+
+**Migration guide:**
+
+```rust,ignore
+// Before
+options.format.datetime_format = Some("%F".to_string());
+let format: Option<&str> = options.format.datetime_format.as_deref();
+
+// After
+options.format.datetime_format = Some("%F".parse()?);
+let format: Option<&str> = options.format.datetime_format.as_deref();
+```
+
+See [#27845](https://github.com/apache/datafusion/pull/27845).
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old

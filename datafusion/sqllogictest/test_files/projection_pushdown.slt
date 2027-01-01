@@ -3022,8 +3022,8 @@ logical_plan
 06)----------TableScan: leaf_constant projection=[c, a, s], partial_filters=[get_field(leaf_constant.s, Utf8("w")) = Int64(6), leaf_constant.c = get_field(leaf_constant.s, Utf8("w")), leaf_constant.c + Int64(1) = get_field(leaf_constant.s, Utf8("w")) + Int64(1)]
 physical_plan
 01)SortPreservingMergeExec: [k@0 ASC NULLS LAST, a@1 ASC NULLS LAST]
-02)--SortExec: expr=[a@1 ASC NULLS LAST], preserve_partitioning=[true]
-03)----ProjectionExec: expr=[k@0 as k, a@1 as a, count(Int64(1))@2 as n]
+02)--ProjectionExec: expr=[k@0 as k, a@1 as a, count(Int64(1))@2 as n]
+03)----SortExec: expr=[a@1 ASC NULLS LAST], preserve_partitioning=[true]
 04)------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k, a@1 as a], aggr=[count(Int64(1))], group_clustering_mode=Partial([0])
 05)--------RepartitionExec: partitioning=Hash([k@0, a@1], 4), input_partitions=4
 06)----------AggregateExec: mode=Partial, gby=[k@0 as k, a@1 as a], aggr=[count(Int64(1))]
