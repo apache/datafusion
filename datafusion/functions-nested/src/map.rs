@@ -10,13 +10,12 @@ use arrow::array::{
     Array, ArrayData, ArrayRef, ArrowPrimitiveType, MapArray, OffsetSizeTrait,
     StructArray, cast::AsArray,
 };
-use arrow::buffer::Buffer;
+use arrow::buffer::{Buffer, NullBuffer};
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, Field, FieldRef, Int8Type, Int16Type, Int32Type,
     Int64Type, ToByteSlice, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 
-use datafusion_common::utils::{fixed_size_list_to_arrays, list_to_arrays};
 use datafusion_common::{
     HashSet, Result, ScalarValue, exec_err, utils::take_function_args,
 };
@@ -74,11 +73,27 @@ fn make_map_batch_with_entries(
     let [keys_arg, values_arg] = take_function_args("make_map", args)?;
     let expand_scalar = !can_evaluate_to_const;
 
+    // If both the keys and the values are scalars and either is null,
+    // we return NULL but make sure to preserve the full type metadata.
+    if let (ColumnarValue::Scalar(key_scalar), ColumnarValue::Scalar(value_scalar)) =
+        (&keys_arg, &values_arg)
+        && (key_scalar.is_null() || value_scalar.is_null())
+    {
+        return Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
+            &DataType::Map(Arc::clone(entries), false),
+        )?));
+    }
+
     let (keys, keys_data_type) =
         into_array_and_type(keys_arg, number_rows, expand_scalar)?;
     let (values, _) = into_array_and_type(values_arg, number_rows, expand_scalar)?;
 
-    validate_map_keys_for_data_type(&keys, &keys_data_type, can_evaluate_to_const)?;
+    if can_evaluate_to_const {
+        validate_map_keys(keys.as_ref())?;
+    } else {
+        let nulls = NullBuffer::union(keys.nulls(), values.nulls());
+        validate_map_key_lists(&keys, nulls.as_ref())?;
+    }
 
     make_map_batch_internal(
         &keys,
@@ -210,36 +225,27 @@ fn validate_map_keys(array: &dyn Array) -> Result<()> {
     }
 }
 
-fn validate_map_keys_for_data_type(
-    keys: &ArrayRef,
-    keys_data_type: &DataType,
-    can_evaluate_to_const: bool,
-) -> Result<()> {
-    if can_evaluate_to_const {
-        return validate_map_keys(keys.as_ref());
-    }
-
-    match keys_data_type {
-        DataType::List(_) => keys
-            .as_list::<i32>()
-            .iter()
-            .flatten()
-            .try_for_each(|row| validate_map_keys(row.as_ref())),
-        DataType::LargeList(_) => keys
-            .as_list::<i64>()
-            .iter()
-            .flatten()
-            .try_for_each(|row| validate_map_keys(row.as_ref())),
-        DataType::FixedSizeList(_, _) => keys
-            .as_fixed_size_list()
-            .iter()
-            .flatten()
-            .try_for_each(|row| validate_map_keys(row.as_ref())),
-        data_type => exec_err!(
-            "Expected list, large_list or fixed_size_list, got {:?}",
-            data_type
-        ),
-    }
+/// Validates each key list, except in `null_rows`: those rows produce a NULL map,
+/// so their keys are never used.
+fn validate_map_key_lists(keys: &ArrayRef, null_rows: Option<&NullBuffer>) -> Result<()> {
+    let key_lists = match keys.data_type() {
+        DataType::List(_) => list_to_arrays_skipping_null_rows::<i32>(keys, null_rows),
+        DataType::LargeList(_) => {
+            list_to_arrays_skipping_null_rows::<i64>(keys, null_rows)
+        }
+        DataType::FixedSizeList(_, _) => {
+            fixed_size_list_to_arrays_skipping_null_rows(keys, null_rows)
+        }
+        data_type => {
+            return exec_err!(
+                "Expected list, large_list or fixed_size_list, got {:?}",
+                data_type
+            );
+        }
+    };
+    key_lists
+        .iter()
+        .try_for_each(|row| validate_map_keys(row.as_ref()))
 }
 
 fn get_first_array_ref(columnar_value: &ColumnarValue) -> Result<ArrayRef> {
@@ -507,11 +513,10 @@ fn make_map_array_internal<O: OffsetSizeTrait>(
     let values_data_type = values.data_type().clone();
     let original_len = keys.len(); // This is the number of rows in the input
 
-    // Save the nulls bitmap from the original keys array (before list_to_arrays)
-    // This tells us which MAP values are NULL (not which keys within maps are null)
-    let nulls_bitmap = keys.nulls().cloned();
+    // Unify the null maps to get which pairs are null.
+    let nulls_bitmap = NullBuffer::union(keys.nulls(), values.nulls());
 
-    let keys = list_to_arrays::<O>(keys);
+    let keys = list_to_arrays_skipping_null_rows::<O>(keys, nulls_bitmap.as_ref());
     let values = list_to_arrays_skipping_null_rows::<O>(values, nulls_bitmap.as_ref());
 
     build_map_array(
@@ -537,10 +542,10 @@ fn make_map_array_from_fixed_size_list(
     let values_data_type = values.data_type().clone();
     let original_len = keys.len();
 
-    // Save the nulls bitmap from the original keys array
-    let nulls_bitmap = keys.nulls().cloned();
+    // Unify the null maps to get which pairs are null
+    let nulls_bitmap = NullBuffer::union(keys.nulls(), values.nulls());
 
-    let keys = fixed_size_list_to_arrays(keys);
+    let keys = fixed_size_list_to_arrays_skipping_null_rows(keys, nulls_bitmap.as_ref());
     let values =
         fixed_size_list_to_arrays_skipping_null_rows(values, nulls_bitmap.as_ref());
 
@@ -556,7 +561,7 @@ fn make_map_array_from_fixed_size_list(
 }
 fn list_to_arrays_skipping_null_rows<O: OffsetSizeTrait>(
     array: &ArrayRef,
-    null_rows: Option<&arrow::buffer::NullBuffer>,
+    null_rows: Option<&NullBuffer>,
 ) -> Vec<ArrayRef> {
     array
         .as_list::<O>()
@@ -574,7 +579,7 @@ fn list_to_arrays_skipping_null_rows<O: OffsetSizeTrait>(
 
 fn fixed_size_list_to_arrays_skipping_null_rows(
     array: &ArrayRef,
-    null_rows: Option<&arrow::buffer::NullBuffer>,
+    null_rows: Option<&NullBuffer>,
 ) -> Vec<ArrayRef> {
     array
         .as_fixed_size_list()
@@ -597,7 +602,7 @@ fn build_map_array(
     keys_data_type: &DataType,
     values_data_type: &DataType,
     original_len: usize,
-    nulls_bitmap: Option<arrow::buffer::NullBuffer>,
+    nulls_bitmap: Option<NullBuffer>,
     entries: &FieldRef,
 ) -> Result<ColumnarValue> {
     if keys.len() != values.len() {

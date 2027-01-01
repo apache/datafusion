@@ -914,11 +914,19 @@ pub fn arrays_into_list_array(
 }
 
 /// Helper function to convert a ListArray into a vector of ArrayRefs.
+#[deprecated(
+    since = "57.0.0",
+    note = "This helper is not used internally anymore is trivially reproduced"
+)]
 pub fn list_to_arrays<O: OffsetSizeTrait>(a: &ArrayRef) -> Vec<ArrayRef> {
     a.as_list::<O>().iter().flatten().collect::<Vec<_>>()
 }
 
 /// Helper function to convert a FixedSizeListArray into a vector of ArrayRefs.
+#[deprecated(
+    since = "57.0.0",
+    note = "This helper is not used internally anymore is trivially reproduced"
+)]
 pub fn fixed_size_list_to_arrays(a: &ArrayRef) -> Vec<ArrayRef> {
     a.as_fixed_size_list().iter().flatten().collect::<Vec<_>>()
 }

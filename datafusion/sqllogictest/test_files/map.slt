@@ -1407,3 +1407,83 @@ DROP TABLE map_metadata_input;
 
 statement ok
 DROP TABLE map_metadata_output;
+
+# A NULL key list or NULL value list produces a NULL map
+statement ok
+CREATE TABLE map_null_lists AS VALUES
+  (1, ['a', 'b'], [1, 2]),
+  (2, ['c', 'd'], CAST(NULL AS BIGINT[])),
+  (3, CAST(NULL AS VARCHAR[]), [5, 6]),
+  (4, CAST(NULL AS VARCHAR[]), CAST(NULL AS BIGINT[])),
+  (5, ['e', 'f'], [7, 8]);
+
+query I?
+SELECT column1, map(column2, column3) FROM map_null_lists ORDER BY column1;
+----
+1 {a: 1, b: 2}
+2 NULL
+3 NULL
+4 NULL
+5 {e: 7, f: 8}
+
+query I?
+SELECT column1, map(
+  arrow_cast(column2, 'FixedSizeList(2, Utf8)'),
+  arrow_cast(column3, 'FixedSizeList(2, Int64)')
+) FROM map_null_lists ORDER BY column1;
+----
+1 {a: 1, b: 2}
+2 NULL
+3 NULL
+4 NULL
+5 {e: 7, f: 8}
+
+statement ok
+DROP TABLE map_null_lists;
+
+# Constant arguments take a separate code path from columns
+query ?
+SELECT map(CAST(NULL AS VARCHAR[]), [1, 2]);
+----
+NULL
+
+query ?
+SELECT map([1, 2], CAST(NULL AS VARCHAR[]));
+----
+NULL
+
+query ?
+SELECT map(CAST(NULL AS VARCHAR[]), CAST(NULL AS VARCHAR[]));
+----
+NULL
+
+query ?
+SELECT map(['a', 'b'], CAST(NULL AS BIGINT[]));
+----
+NULL
+
+query ?
+SELECT map(arrow_cast(NULL, 'FixedSizeList(2, Utf8)'), [1, 2]);
+----
+NULL
+
+# Keys are not validated when the value list is NULL
+query ?
+SELECT map(['a', 'a'], CAST(NULL AS BIGINT[]));
+----
+NULL
+
+query ? rowsort
+SELECT map(k, v) FROM (VALUES
+  (['a', 'a'], CAST(NULL AS BIGINT[])),
+  (['a', NULL], CAST(NULL AS BIGINT[])),
+  (['b'], [1])) AS t(k, v);
+----
+NULL
+NULL
+{b: 1}
+
+query ?
+SELECT map(CAST([] AS INT[]), CAST([] AS INT[]));
+----
+{}
