@@ -923,10 +923,8 @@ pub fn partial_cmp_struct(s1: &StructArray, s2: &StructArray) -> Option<Ordering
         return None;
     }
 
-    let options = SortOptions {
-        descending: false,
-        nulls_first: false,
-    };
+    let options = SortOptions::default().nulls_last();
+
     let comparator = make_comparator(s1, s2, options).ok()?;
     for index in 0..s1.len() {
         let ordering = comparator(index, index);
