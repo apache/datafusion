@@ -2976,3 +2976,39 @@ SELECT a, b, c FROM t_equal_key WHERE b + c = a ORDER BY a, c;
 
 statement ok
 drop table t_equal_key;
+
+# Regression test for GH-29004
+# WITH ORDER expressions should undergo type coercion.
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+COPY (VALUES (1, 1), (1, 2), (2, 3))
+TO 'test_files/scratch/order_type_29004.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE EXTERNAL TABLE order_type_29004 (c INT, x INT)
+STORED AS CSV WITH ORDER (c, x + 1)
+LOCATION 'test_files/scratch/order_type_29004.csv'
+OPTIONS ('format.has_header' 'false');
+
+query III rowsort
+SELECT c, x, count(*) FROM order_type_29004 GROUP BY c, x;
+----
+1 1 1
+1 2 1
+2 3 1
+
+# Declared ordering should eliminate the redundant sort.
+query TT
+EXPLAIN SELECT * FROM order_type_29004 ORDER BY c, x + 1;
+----
+logical_plan
+01)Sort: order_type_29004.c ASC NULLS LAST, CAST(order_type_29004.x AS Int64) + Int64(1) ASC NULLS LAST
+02)--TableScan: order_type_29004 projection=[c, x]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/order_type_29004.csv]]}, projection=[c, x], output_ordering=[c@0 ASC NULLS LAST, CAST(x@1 AS Int64) + 1 ASC NULLS LAST], file_type=csv, has_header=false
+
+statement ok
+DROP TABLE order_type_29004;

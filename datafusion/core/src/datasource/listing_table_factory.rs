@@ -20,6 +20,7 @@ use datafusion_common::{
     ToDFSchema, arrow_datafusion_err, internal_datafusion_err, plan_err,
 };
 use datafusion_expr::CreateExternalTable;
+use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
 use async_trait::async_trait;
 use datafusion_catalog::Session;
@@ -291,8 +292,30 @@ impl ListingTableFactory {
             }
             Some(s) => (table_paths, s),
         };
+
+        // Coerce WITH ORDER expressions to match the corresponding
+        // expressions in query plans.
+        let mut order_exprs = Vec::with_capacity(cmd.order_exprs.len());
+        if !cmd.order_exprs.is_empty() {
+            let schema = if cmd.schema.fields().is_empty() {
+                Arc::clone(&resolved_schema).to_dfschema_ref()?
+            } else {
+                Arc::clone(&cmd.schema)
+            };
+            let rewriter = TypeCoercionRewriter::new(&schema);
+
+            for ordering in &cmd.order_exprs {
+                let mut coerced = Vec::with_capacity(ordering.len());
+                for sort_expr in ordering {
+                    let expr = rewriter.coerce_expr(sort_expr.expr.clone())?;
+                    coerced.push(sort_expr.with_expr(expr));
+                }
+                order_exprs.push(coerced);
+            }
+        }
+
         let config = ListingTableConfig::new_with_multi_paths(resolved_table_paths)
-            .with_listing_options(options.with_file_sort_order(cmd.order_exprs.clone()))
+            .with_listing_options(options.with_file_sort_order(order_exprs))
             .with_schema(resolved_schema);
         let provider = ListingTable::try_new(config)?
             .with_cache(state.runtime_env().cache_manager.get_file_statistic_cache());
