@@ -1731,6 +1731,56 @@ async fn join_on_filter_datatype() -> Result<()> {
 }
 
 #[tokio::test]
+async fn single_join() -> Result<()> {
+    let left = test_table_with_name("a")
+        .await?
+        .select_columns(&["c1", "c2"])?;
+    let right = test_table_with_name("b")
+        .await?
+        .select_columns(&["c1", "c2"])?;
+    let join = |join_type| {
+        left.clone()
+            .join_on(
+                right.clone(),
+                join_type,
+                [
+                    col("a.c1").eq(col("b.c1")),
+                    col("a.c2").gt(lit(3)),
+                    col("b.c2").gt(lit(4)),
+                ],
+            )?
+            .filter(col("a.c2").gt(lit(1)).and(col("b.c2").gt(lit(2))))
+    };
+
+    let left_single = join(JoinType::LeftSingle)?;
+    assert_snapshot!(left_single.clone().into_optimized_plan()?, @r"
+    Filter: a.c2 > UInt32(1) AND b.c2 > UInt32(2)
+      LeftSingle Join: a.c1 = b.c1 Filter: a.c2 > UInt32(3)
+        TableScan: a projection=[c1, c2]
+        Filter: b.c2 > UInt32(4)
+          TableScan: b projection=[c1, c2], partial_filters=[b.c2 > UInt32(4)]
+    ");
+    assert_snapshot!(
+        left_single.collect().await.unwrap_err().strip_backtrace(),
+        @"This feature is not implemented: Physical plans do not support LeftSingle joins"
+    );
+
+    let right_single = join(JoinType::RightSingle)?;
+    assert_snapshot!(right_single.clone().into_optimized_plan()?, @r"
+    Filter: a.c2 > UInt32(1) AND b.c2 > UInt32(2)
+      RightSingle Join: a.c1 = b.c1 Filter: b.c2 > UInt32(4)
+        Filter: a.c2 > UInt32(3)
+          TableScan: a projection=[c1, c2], partial_filters=[a.c2 > UInt32(3)]
+        TableScan: b projection=[c1, c2]
+    ");
+    assert_snapshot!(
+        right_single.collect().await.unwrap_err().strip_backtrace(),
+        @"This feature is not implemented: Physical plans do not support RightSingle joins"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_ambiguous_filter() -> Result<()> {
     let left = test_table_with_name("a")
         .await?
@@ -2812,6 +2862,7 @@ async fn verify_join_output_partitioning() -> Result<()> {
                         out_partitioning,
                     &Partitioning::UnknownPartitioning(partition_count) if partition_count == default_partition_count));
             }
+            JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
         }
     }
 

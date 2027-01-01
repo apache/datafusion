@@ -3051,6 +3051,7 @@ fn multi_hash_joins() -> Result<()> {
                 assert_plan!(plan_distrib, plan_sort);
             }
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {}
+            JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
         }
 
 
@@ -3120,6 +3121,7 @@ fn multi_hash_joins() -> Result<()> {
                         assert_plan!(plan_distrib, plan_sort);
             }
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {}
+            JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
         }
 
                 });

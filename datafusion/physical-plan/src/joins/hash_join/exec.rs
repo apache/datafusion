@@ -6951,6 +6951,7 @@ mod tests {
                         ");
                     }
                 }
+                JoinType::LeftSingle | JoinType::RightSingle => unreachable!(),
             }
         }
 

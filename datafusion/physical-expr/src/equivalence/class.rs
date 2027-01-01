@@ -15,7 +15,7 @@ use crate::scalar_subquery::ScalarSubqueryExpr;
 use crate::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, PhysicalSortRequirement};
 
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{HashMap, JoinType, Result, ScalarValue};
+use datafusion_common::{HashMap, JoinType, Result, ScalarValue, not_impl_err};
 use datafusion_expr::sort_properties::SortProperties;
 use datafusion_physical_expr_common::physical_expr::{
     format_physical_expr_list, is_volatile,
@@ -1041,6 +1041,11 @@ impl EquivalenceGroup {
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => self.clone(),
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
                 right_equivalences.clone()
+            }
+            // Every physical join with a join type calls this when it is created.
+            // None of them checks for a second match yet, so fail here.
+            JoinType::LeftSingle | JoinType::RightSingle => {
+                return not_impl_err!("Physical plans do not support {join_type} joins");
             }
         };
         Ok(group)

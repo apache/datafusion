@@ -208,9 +208,9 @@ pub struct ColumnIndex {
 fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> Field {
     let force_nullable = match join_type {
         JoinType::Inner => false,
-        JoinType::Left => !is_left, // right input is padded with nulls
-        JoinType::Right => is_left, // left input is padded with nulls
-        JoinType::Full => true,     // both inputs can be padded with nulls
+        JoinType::Left | JoinType::LeftSingle => !is_left, // right input is padded with nulls
+        JoinType::Right | JoinType::RightSingle => is_left, // left input is padded with nulls
+        JoinType::Full => true, // both inputs can be padded with nulls
         JoinType::LeftSemi => false, // doesn't introduce nulls
         JoinType::RightSemi => false, // doesn't introduce nulls
         JoinType::LeftAnti => false, // doesn't introduce nulls (or can it??)
@@ -269,7 +269,12 @@ pub fn build_join_schema(
     };
 
     let (fields, column_indices): (SchemaBuilder, Vec<ColumnIndex>) = match join_type {
-        JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Full
+        | JoinType::Right
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => {
             // left then right
             left_fields().chain(right_fields()).unzip()
         }
@@ -303,7 +308,8 @@ pub fn build_join_schema(
         JoinType::Right
         | JoinType::RightSemi
         | JoinType::RightAnti
-        | JoinType::RightMark => (left, right),
+        | JoinType::RightMark
+        | JoinType::RightSingle => (left, right),
         _ => (right, left),
     };
 
@@ -907,6 +913,7 @@ fn estimate_join_cardinality(
                 column_statistics,
             })
         }
+        JoinType::LeftSingle | JoinType::RightSingle => None,
     }
 }
 
@@ -1900,6 +1907,9 @@ pub(crate) fn adjust_indices_by_join_type(
                 UInt32Array::from_iter_values(vec![]),
             ))
         }
+        JoinType::LeftSingle | JoinType::RightSingle => {
+            not_impl_err!("Physical plans do not support {join_type} joins")
+        }
     }
 }
 
@@ -2356,6 +2366,9 @@ pub(crate) fn symmetric_join_output_partitioning(
             // We could also use left partition count as they are necessarily equal.
             Partitioning::UnknownPartitioning(right_partitioning.partition_count())
         }
+        JoinType::LeftSingle | JoinType::RightSingle => {
+            return not_impl_err!("Physical plans do not support {join_type} joins");
+        }
     };
     Ok(result)
 }
@@ -2394,6 +2407,9 @@ pub(crate) fn asymmetric_join_output_partitioning(
         | JoinType::LeftMark => Partitioning::UnknownPartitioning(
             right.output_partitioning().partition_count(),
         ),
+        JoinType::LeftSingle | JoinType::RightSingle => {
+            return not_impl_err!("Physical plans do not support {join_type} joins");
+        }
     };
     Ok(result)
 }

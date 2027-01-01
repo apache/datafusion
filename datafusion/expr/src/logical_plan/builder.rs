@@ -1934,7 +1934,7 @@ pub fn build_join_schema(
                 .collect::<Vec<_>>();
             left_fields.into_iter().chain(right_fields).collect()
         }
-        JoinType::Left => {
+        JoinType::Left | JoinType::LeftSingle => {
             // left then right, right set to nullable in case of not matched scenario
             let left_fields = left_fields
                 .map(|(q, f)| (q.cloned(), Arc::clone(f)))
@@ -1944,7 +1944,7 @@ pub fn build_join_schema(
                 .chain(nullify_fields(right_fields))
                 .collect()
         }
-        JoinType::Right => {
+        JoinType::Right | JoinType::RightSingle => {
             // left then right, left set to nullable in case of not matched scenario
             let right_fields = right_fields
                 .map(|(q, f)| (q.cloned(), Arc::clone(f)))
@@ -1992,7 +1992,8 @@ pub fn build_join_schema(
         JoinType::Right
         | JoinType::RightSemi
         | JoinType::RightAnti
-        | JoinType::RightMark => (left, right),
+        | JoinType::RightMark
+        | JoinType::RightSingle => (left, right),
         _ => (right, left),
     };
 
@@ -3468,6 +3469,28 @@ mod tests {
             &HashMap::from([("key".to_string(), "right".to_string())])
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn single_join_schema_matches_outer_join() -> Result<()> {
+        let input = |name: &str| {
+            DFSchema::new_with_metadata(
+                vec![(None, Arc::new(Field::new(name, DataType::Int32, false)))],
+                HashMap::from([("key".to_string(), name.to_string())]),
+            )
+        };
+        let (left, right) = (input("a")?, input("b")?);
+
+        for (single, outer) in [
+            (JoinType::LeftSingle, JoinType::Left),
+            (JoinType::RightSingle, JoinType::Right),
+        ] {
+            assert_eq!(
+                build_join_schema(&left, &right, &single)?,
+                build_join_schema(&left, &right, &outer)?,
+            );
+        }
         Ok(())
     }
 
