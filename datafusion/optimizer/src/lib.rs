@@ -73,6 +73,7 @@ pub use optimizer::{
 
 pub(crate) mod join_key_set;
 mod plan_signature;
+mod weaker_filter;
 
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
