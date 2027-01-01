@@ -243,7 +243,8 @@ pub fn referred_dependencies(
             keys: &IndexMap<Arc<dyn PhysicalExpr>, Dependencies>,
             kept: &mut IndexSet<Arc<dyn PhysicalExpr>>,
         ) {
-            if keys.contains_key(expr) {
+            // Equality fails fast; a lookup would hash the whole subtree at each level.
+            if keys.keys().any(|key| key.eq(expr)) {
                 kept.insert(Arc::clone(expr));
             } else {
                 for child in expr.children() {
