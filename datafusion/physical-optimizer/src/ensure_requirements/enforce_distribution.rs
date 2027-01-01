@@ -2059,11 +2059,8 @@ pub fn ensure_distribution_with_stats(
                  maintains_input_order,
                  requirement,
              }| {
-                let streaming_benefit = if context.data {
-                    preserving_order_enables_streaming(&plan, &context.plan)?
-                } else {
-                    false
-                };
+                let streaming_benefit = context.data
+                    && preserving_order_enables_streaming(&plan, &context.plan)?;
 
                 // There is an ordering requirement of the operator:
                 if let Some(required_input_ordering) = required_input_ordering {

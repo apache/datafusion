@@ -8,45 +8,56 @@ use datafusion_common::{DataFusionError, Result};
 
 use crate::tests::ForeignLibraryModule;
 
-/// Find the cdylib file for datafusion_ffi in the given directory.
-fn find_cdylib(deps_dir: &Path) -> Result<PathBuf> {
-    let lib_prefix = if cfg!(target_os = "windows") {
-        ""
-    } else {
-        "lib"
-    };
-    let lib_ext = if cfg!(target_os = "macos") {
-        "dylib"
-    } else if cfg!(target_os = "windows") {
-        "dll"
-    } else {
-        "so"
-    };
-
-    let pattern = format!("{lib_prefix}datafusion_ffi_integration_tests.{lib_ext}");
-    let lib_path = deps_dir.join(&pattern);
-
-    if lib_path.exists() {
-        return Ok(lib_path);
+fn find_cdylib(test_dir: &Path) -> Result<PathBuf> {
+    let name = libloading::library_filename("datafusion_ffi_integration_tests");
+    let adjacent = test_dir.join(&name);
+    if adjacent.is_file() {
+        return Ok(adjacent);
     }
 
-    Err(DataFusionError::External(
-        format!("Could not find library at {}", lib_path.display()).into(),
-    ))
+    // Cargo 1.100+ puts the test and cdylib in separate <package>/<hash>/out
+    // directories. See https://github.com/rust-lang/cargo/issues/17287.
+    let mut library = None;
+    if test_dir.ends_with("out")
+        && let Some(package) = test_dir.ancestors().nth(2)
+        && package.ends_with("datafusion-ffi-integration-tests")
+    {
+        for entry in package.read_dir()? {
+            let candidate = entry?.path().join("out").join(&name);
+            if !candidate.is_file() {
+                continue;
+            }
+            if library.is_some() {
+                return Err(DataFusionError::External(
+                    format!(
+                        "Multiple copies of {} in {}. Clean the integration test artifacts and retry.",
+                        name.display(),
+                        package.display()
+                    ).into(),
+                ));
+            }
+            library = Some(candidate);
+        }
+    }
+    library.ok_or_else(|| {
+        DataFusionError::External(
+            format!(
+                "Could not find {} for tests in {}",
+                name.display(),
+                test_dir.display()
+            )
+            .into(),
+        )
+    })
 }
 
-/// Locate the built `datafusion_ffi` cdylib.
-///
-/// The cdylib sits next to the running test binary, so this follows Cargo's
-/// actual output directory and is robust to the active profile and a custom
-/// `--target-dir` (e.g. `cargo llvm-cov`).
 fn find_library() -> Result<PathBuf> {
     let exe =
         std::env::current_exe().map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let deps_dir = exe.parent().ok_or_else(|| {
+    let test_dir = exe.parent().ok_or_else(|| {
         DataFusionError::External("Failed to find test binary directory".into())
     })?;
-    find_cdylib(deps_dir)
+    find_cdylib(test_dir)
 }
 
 fn load_module(lib_path: &Path) -> Result<ForeignLibraryModule> {

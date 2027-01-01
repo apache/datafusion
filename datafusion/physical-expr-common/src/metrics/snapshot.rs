@@ -45,8 +45,14 @@ impl Registry {
     /// global metrics. It fixes the membership of the requesting snapshot.
     fn select(&mut self, partition: usize, end: usize) -> Vec<Arc<Metric>> {
         let index = &mut self.index;
-        for position in index.indexed..end {
-            if let Some(partition) = self.metrics[position].partition() {
+        for (position, metric) in self
+            .metrics
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(index.indexed)
+        {
+            if let Some(partition) = metric.partition() {
                 index.positions.entry(partition).or_default().push(position);
             }
         }
