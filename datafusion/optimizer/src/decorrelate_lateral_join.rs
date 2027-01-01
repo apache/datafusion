@@ -65,6 +65,7 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
     let original_join_type = join.join_type;
+    let original_schema = Arc::clone(&join.schema);
 
     // The right side is wrapped in a Subquery node when it contains outer
     // references. Quickly skip joins that don't have this structure.
@@ -312,6 +313,19 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     let new_plan = if let Some(on_filter) = post_join_filter {
         LogicalPlanBuilder::from(new_plan)
             .filter(on_filter)?
+            .build()?
+    } else {
+        new_plan
+    };
+
+    // The subquery now also outputs the columns its correlation predicates
+    // read, so project back to the columns of the original join.
+    let new_plan = if !new_plan
+        .schema()
+        .logically_equivalent_names_and_types(&original_schema)
+    {
+        LogicalPlanBuilder::from(new_plan)
+            .project(original_schema.columns().into_iter().map(Expr::from))?
             .build()?
     } else {
         new_plan

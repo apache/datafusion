@@ -645,6 +645,21 @@ FROM t1, LATERAL (
 ) AS sub
 ORDER BY t1.id, sub.t2_id, sub.t3_id;
 
+# Lateral join on the right side of a join, whose subquery reads t1.id from
+# the left side of that outer join rather than from the lateral join's own
+# left side.
+query III
+SELECT t1.id, t2.id, s.id
+FROM t1 JOIN (
+    t2 CROSS JOIN LATERAL (
+        SELECT t3.id FROM t3 WHERE t3.t2_id = t2.id AND t3.id >= t1.id * 150
+    ) AS s
+) ON t2.t1_id = t1.id
+ORDER BY t1.id, t2.id;
+----
+1 20 200
+2 30 300
+
 ###########################################################
 # Section 5: Semantically invalid queries (permanent errors)
 ###########################################################
