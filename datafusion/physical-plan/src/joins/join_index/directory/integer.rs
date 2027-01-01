@@ -60,13 +60,17 @@ struct IntegerKeyEntry<T> {
 pub(super) struct IntegerDirectory<T> {
     table: HashTable<IntegerKeyEntry<T>>,
     null: Option<MatchHandle<T>>,
-    // Reconstruct the native signedness and width before hashing. This matches
-    // create_hashes and keeps hash-only dynamic filters selective.
+    /// See [`integer_hasher`].
     hash_key: fn(u64, &RandomState) -> u64,
     /// Every matchable build key has at most one row, including NULL.
     build_unique: bool,
 }
 
+/// Hashes an integer key that was cast to `u64`.
+///
+/// The function casts the key back to its native signedness and width, so that
+/// the hash is the one that `create_hashes` gives for the key column. The
+/// dynamic filter hashes the probe keys with `create_hashes`.
 pub(super) fn integer_hasher(
     data_type: &DataType,
 ) -> Option<fn(u64, &RandomState) -> u64> {
@@ -269,5 +273,16 @@ impl<T: RowId> IntegerDirectory<T> {
                     (self.hash_key)(entry.key, random_state) == hash
                 })
                 .is_some()
+    }
+
+    /// See [`JoinIndexMap::for_each_distinct_hash`](super::super::JoinIndexMap::for_each_distinct_hash).
+    pub(super) fn for_each_distinct_hash(
+        &self,
+        random_state: &RandomState,
+        f: &mut dyn FnMut(u64),
+    ) {
+        for entry in &self.table {
+            f((self.hash_key)(entry.key, random_state));
+        }
     }
 }
