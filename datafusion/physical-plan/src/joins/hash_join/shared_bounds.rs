@@ -28,6 +28,7 @@ use crate::spill::gc_array;
 use arrow::array::{Array, ArrayRef, AsArray, StructArray};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema};
+use arrow::error::ArrowError;
 use datafusion_common::config::{ConfigOptions, OptimizerOptions};
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::{
@@ -45,6 +46,17 @@ use datafusion_physical_expr::{
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+
+/// The IN lists of all partitions in one array, or `None` when their dictionaries
+/// together have more values than the key type of the result can index.
+fn concat_in_lists(in_lists: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+    let arrays: Vec<&dyn Array> = in_lists.iter().map(|a| a.as_ref()).collect();
+    match concat(&arrays) {
+        Ok(values) => Ok(Some(values)),
+        Err(ArrowError::DictionaryKeyOverflowError) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Represents the minimum and maximum values for a specific column.
 /// Used in dynamic filter pushdown to establish value boundaries.
@@ -835,7 +847,7 @@ impl SharedBuildAccumulator {
         let lists = members
             .iter()
             .filter_map(|(_, pushdown, _)| match pushdown {
-                PushdownStrategy::InList(values) => Some(values),
+                PushdownStrategy::InList(values) => Some(Arc::clone(values)),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -844,7 +856,7 @@ impl SharedBuildAccumulator {
         // single build uses to pick an IN list: one combined list keeps the
         // statistics and bloom filter pruning an IN list allows. Past those
         // limits, a hash lookup is cheaper per row and carries a pruning bitmap.
-        let combined_in_list = lists.len() == members.len() && {
+        let fits_one_list = lists.len() == members.len() && {
             let values = lists.iter().map(|list| list.len()).sum::<usize>();
             let bytes = lists
                 .iter()
@@ -852,8 +864,12 @@ impl SharedBuildAccumulator {
                 .sum::<usize>();
             values <= self.in_list_max_values && bytes <= self.in_list_max_size
         };
-        let membership = if combined_in_list {
-            let values = concat(&lists.iter().map(|l| l.as_ref()).collect::<Vec<_>>())?;
+        let combined_in_list = if fits_one_list {
+            concat_in_lists(&lists)?
+        } else {
+            None
+        };
+        let membership = if let Some(values) = combined_in_list {
             create_membership_predicate(
                 &self.on_right,
                 PushdownStrategy::InList(values),
