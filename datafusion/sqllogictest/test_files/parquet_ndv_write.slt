@@ -105,6 +105,59 @@ DROP TABLE dict_ndv;
 statement ok
 RESET datafusion.execution.batch_size;
 
+######
+# Without a written distinct count, an inner join key with more rows than
+# values in its range only bounds its distinct count, so a semi/anti join
+# guesses that min(50%, range / outer distinct count) of the outer keys match.
+######
+
+statement ok
+set datafusion.execution.parquet.write_row_group_number_distinct_values = false;
+
+query I
+COPY (SELECT value AS c_custkey FROM generate_series(1, 100))
+TO 'test_files/scratch/parquet_ndv_write/customer.parquet'
+STORED AS PARQUET;
+----
+100
+
+statement ok
+CREATE EXTERNAL TABLE customer
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_ndv_write/customer.parquet';
+
+# 200 rows over the 25 keys 4, 8, ..., 100: more rows than the 97 values in
+# the range, and 75 of the 100 customers have no orders.
+query I
+COPY (SELECT g.value * 4 AS o_custkey
+      FROM generate_series(1, 25) AS g
+      CROSS JOIN (VALUES (1), (2), (3), (4), (5), (6), (7), (8)) AS r)
+TO 'test_files/scratch/parquet_ndv_write/orders.parquet'
+STORED AS PARQUET;
+----
+200
+
+statement ok
+CREATE EXTERNAL TABLE orders
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_ndv_write/orders.parquet';
+
+# 100 - 100 * min(0.5, 97 / 100) = 50
+query TT
+EXPLAIN SELECT c_custkey FROM customer
+WHERE NOT EXISTS (SELECT 1 FROM orders WHERE o_custkey = c_custkey);
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(c_custkey@0, o_custkey@0)], statistics=[Rows=Inexact(50), Bytes=Inexact(400), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(100)) Null=Inexact(0) ScanBytes=Inexact(400))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_ndv_write/customer.parquet]]}, projection=[c_custkey], file_type=parquet, statistics=[Rows=Exact(100), Bytes=Exact(800), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(100)) Null=Exact(0) ScanBytes=Exact(800))]]
+03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_ndv_write/orders.parquet]]}, projection=[o_custkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible, statistics=[Rows=Inexact(200), Bytes=Inexact(1600), [(Col[0]: Min=Inexact(Int64(4)) Max=Inexact(Int64(100)) Null=Inexact(0) ScanBytes=Inexact(1600))]]
+
+statement ok
+DROP TABLE customer;
+
+statement ok
+DROP TABLE orders;
+
 # Reset settings
 statement ok
 RESET datafusion.execution.parquet.write_row_group_number_distinct_values;
