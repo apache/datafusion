@@ -1162,32 +1162,23 @@ impl JoinProjection {
 }
 
 async fn build_buffered_data(
-    buffered: SendableRecordBatchStream,
+    mut buffered: SendableRecordBatchStream,
     on_buffered: PhysicalExprRef,
     projection: Option<Arc<JoinProjection>>,
     metrics: BuildProbeJoinMetrics,
-    reservation: MemoryReservation,
+    mut reservation: MemoryReservation,
     remaining_partitions: usize,
 ) -> Result<BufferedSideData> {
     let schema = buffered.schema();
 
     // Collect the batches, reserving each buffer they share only once
-    let initial = (
-        Vec::new(),
-        metrics,
-        reservation,
-        RecordBatchMemoryCounter::new(),
-    );
-    let (mut batches, metrics, mut reservation, _) = buffered
-        .try_fold(
-            initial,
-            |(mut batches, metrics, reservation, mut counter), batch| async move {
-                charge_build_batch(&mut counter, &reservation, &metrics, &batch)?;
-                batches.push(batch);
-                Ok((batches, metrics, reservation, counter))
-            },
-        )
-        .await?;
+    let mut batches = Vec::new();
+    let mut counter = RecordBatchMemoryCounter::new();
+    while let Some(batch) = buffered.try_next().await? {
+        charge_build_batch(&mut counter, &reservation, &metrics, &batch)?;
+        batches.push(batch);
+    }
+    drop(buffered);
 
     // The reservation holds only the inputs so far, and the copy is reserved before
     // it is made.
