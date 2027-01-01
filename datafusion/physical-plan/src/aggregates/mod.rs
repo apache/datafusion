@@ -2609,6 +2609,12 @@ impl ExecutionPlan for AggregateExec {
             }
             None => None,
         };
+        let num_groups = group_by.groups().len();
+        if group_by.expr().is_empty() && num_groups > MAX_EMPTY_GROUPING_SETS {
+            return Err(datafusion_common::internal_datafusion_err!(
+                "AggregateExec has {num_groups} empty grouping sets, more than the {MAX_EMPTY_GROUPING_SETS} that can be serialized"
+            ));
+        }
 
         Ok(Some(protobuf::PhysicalPlanNode {
             physical_plan_type: Some(
@@ -2628,13 +2634,11 @@ impl ExecutionPlan for AggregateExec {
                         has_grouping_set: group_by.has_grouping_set(),
                         dynamic_filter,
                         schema: Some(self.schema.as_ref().try_into()?),
-                        num_groups: u32::try_from(group_by.groups().len()).map_err(
-                            |_| {
-                                datafusion_common::internal_datafusion_err!(
-                                    "too many grouping sets"
-                                )
-                            },
-                        )?,
+                        num_groups: u32::try_from(num_groups).map_err(|_| {
+                            datafusion_common::internal_datafusion_err!(
+                                "too many grouping sets"
+                            )
+                        })?,
                     },
                 )),
             ),
@@ -2645,6 +2649,13 @@ impl ExecutionPlan for AggregateExec {
 /// Keep this marker byte-identical to the copy used by the deprecated
 /// aggregate serializer in `datafusion-proto` until that path is removed.
 #[cfg(feature = "proto")]
+/// Most grouping sets an `AggregateExecNode` without group expressions may
+/// carry. With no expressions the decoder allocates one empty set per count, so
+/// the count is bounded here rather than trusted from the wire. The SQL planner
+/// has its own limit, but a plan built another way can exceed it, so the
+/// encoder checks this limit too.
+const MAX_EMPTY_GROUPING_SETS: usize = 4096;
+
 const HUMAN_DISPLAY_ALIAS_PREFIX: &str = "\u{1f}datafusion_human_display_alias_v1:";
 
 #[cfg(feature = "proto")]
@@ -2806,16 +2817,24 @@ impl AggregateExec {
             // With no group expressions `groups` is empty on the wire, so the
             // number of sets comes from `num_groups`. Plans from older versions
             // send 0 and still lose the set of `GROUPING SETS (())`.
-            // The SQL planner allows at most 4096 grouping sets.
-            if num_groups > 4096 {
+            if !groups.is_empty() {
                 return Err(datafusion_common::internal_datafusion_err!(
-                    "AggregateNode has {num_groups} grouping sets, more than 4096"
+                    "AggregateNode has {} group flags but no group expressions",
+                    groups.len()
+                ));
+            }
+            if num_groups > MAX_EMPTY_GROUPING_SETS {
+                return Err(datafusion_common::internal_datafusion_err!(
+                    "AggregateNode has {num_groups} empty grouping sets, more than {MAX_EMPTY_GROUPING_SETS}"
                 ));
             }
             vec![vec![]; num_groups]
         } else {
+            // Compare the quotient rather than multiplying, which could
+            // overflow `usize` on 32-bit targets. A count of 0 comes from an
+            // older version and is inferred from the flags.
             if groups.len() % num_expr != 0
-                || (num_groups != 0 && groups.len() != num_expr * num_groups)
+                || (num_groups != 0 && groups.len() / num_expr != num_groups)
             {
                 return Err(datafusion_common::internal_datafusion_err!(
                     "AggregateNode has {} group flags for {num_expr} group expressions and {num_groups} grouping sets",

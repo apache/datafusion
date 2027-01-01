@@ -2335,9 +2335,11 @@ pub struct AggregateExecNode {
     /// Output schema preserved by physical optimizer rewrites.
     #[prost(message, optional, tag = "14")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
-    /// Number of entries in `groups` (one per grouping set). Needed because
-    /// `groups` is empty when there are no group expressions, as in
-    /// `GROUPING SETS (())`.
+    /// Number of grouping sets, not of entries in `groups`: `groups` holds
+    /// `num_groups * group_expr.len()` flags. Needed because `groups` is empty
+    /// when there are no group expressions, as in `GROUPING SETS (())`. Writers
+    /// from before this field send 0; with group expressions the count is then
+    /// inferred from the length of `groups`.
     #[prost(uint32, tag = "15")]
     pub num_groups: u32,
 }
