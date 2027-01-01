@@ -37,10 +37,16 @@ fn ordering_without_constants(
     let eq_properties = plan.equivalence_properties();
     let sort_exprs = sort_requirements
         .into_iter()
-        .filter(|req| match eq_properties.is_expr_constant(&req.expr) {
-            None => true,
-            Some(AcrossPartitions::Heterogeneous) => keep_heterogeneous,
-            Some(AcrossPartitions::Uniform(_)) => false,
+        .filter(|req| {
+            // A key can be constant only through an equal expression: `k` with `k = 6 + 1`.
+            let normal = eq_properties
+                .eq_group()
+                .normalize_expr(Arc::clone(&req.expr));
+            match eq_properties.is_expr_constant(&normal) {
+                None => true,
+                Some(AcrossPartitions::Heterogeneous) => keep_heterogeneous,
+                Some(AcrossPartitions::Uniform(_)) => false,
+            }
         })
         .map(Into::into)
         .collect::<Vec<_>>();

@@ -91,6 +91,7 @@ push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-
 external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
 wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
                           (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
+wide_struct:            Read two fields from Parquet structs: narrow evolving, wide evolving, and wide matching schemas
 predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
                           adaptive predicate-ordering system behaves across them (see https://github.com/apache/datafusion/issues/11262)
                           (subgroups via BENCH_SUBGROUP: costsel, cost, selectivity, cardinality, width, scale, neutral, correlation, drift, nulls)
@@ -110,6 +111,10 @@ projection_subquery:    IN / NOT IN / EXISTS subqueries in the SELECT list (see 
                           boolean subquery result and aggregates it, so the cost is the decorrelation plan and not the output size
                           (q07 correlates on '<' instead of '=', so it keeps the nested-loop plan and acts as the control)
                           (data generated inline by the suite's load SQL; knob: PSQ_ROWS)
+filter_or_past_projection: Filters with 3, 10 and 50 OR branches on columns computed in a subquery projection, against the same filter on
+                          plain columns (see https://github.com/apache/datafusion/issues/27631)
+                          (compare planning and execution separately with compare.py --metric)
+                          (data generated inline by the suite's load SQL)
 
 # ClickBench Benchmarks
 clickbench_1:           ClickBench queries against a single parquet file
@@ -243,6 +248,7 @@ main() {
                     data_clickbench_partitioned
                     data_imdb
                     data_asof_join
+                    data_wide_struct
                     # nlj uses range() function, no data generation needed
                     ;;
                 tpch*([0-9]))
@@ -263,6 +269,9 @@ main() {
                 wide_schema)
                     data_wide_schema
                     ;;
+                wide_struct)
+                    data_wide_struct
+                    ;;
                 predicate_eval)
                     # Data is generated inline by the suite's load SQL.
                     echo "predicate_eval: no external data to generate"
@@ -282,6 +291,10 @@ main() {
                 projection_subquery)
                     # Data is generated inline by the suite's load SQL.
                     echo "projection_subquery: no external data to generate"
+                    ;;
+                filter_or_past_projection)
+                    # Data is generated inline by the suite's load SQL.
+                    echo "filter_or_past_projection: no external data to generate"
                     ;;
                 grouped_count_distinct)
                     echo "grouped_count_distinct: no external data to generate"
@@ -507,6 +520,7 @@ main() {
                     run_smj
                     run_dict 
                     run_null_aware_join
+                    run_wide_struct
                     ;;
                 tpch*([0-9]))
                     scale=${BENCHMARK#tpch}
@@ -526,6 +540,9 @@ main() {
                 wide_schema)
                     run_wide_schema
                     ;;
+                wide_struct)
+                    run_wide_struct
+                    ;;
                 predicate_eval)
                     run_predicate_eval
                     ;;
@@ -540,6 +557,9 @@ main() {
                     ;;
                 projection_subquery)
                     run_projection_subquery
+                    ;;
+                filter_or_past_projection)
+                    run_filter_or_past_projection
                     ;;
                 asof_join)
                     run_asof_join
@@ -942,6 +962,23 @@ data_wide_schema() {
     fi
 }
 
+data_wide_struct() {
+    local destination="${DATA_DIR}/wide_struct"
+    if [ "$(find "${destination}" -name '*.parquet' 2>/dev/null | wc -l)" -eq 48 ]; then
+        echo "wide_struct data already exists at ${destination}"
+        return
+    fi
+    # generate.py refuses an existing directory, so clear an incomplete one.
+    rm -rf "${destination}"
+    debug_run python3 "${SCRIPT_DIR}/sql_benchmarks/wide_struct/generate.py" "${destination}"
+    debug_run $CARGO_COMMAND --manifest-path "${DATAFUSION_DIR}/Cargo.toml" \
+      -p datafusion-cli --bin datafusion-cli -- -f "${destination}/setup.sql"
+}
+
+run_wide_struct() {
+    run_benchmark_runner wide_struct wide_struct --path "${DATA_DIR}"
+}
+
 # Runs the wide_schema benchmark. Each query has a `subgroup`
 # directive that picks up the subgroup, so we run the suite twice: once
 # with subgroup=wide (the actual workload) and once with subgroup=narrow
@@ -1040,6 +1077,14 @@ run_null_aware_join() {
 run_projection_subquery() {
     echo "Running projection_subquery benchmark (rows=${PSQ_ROWS:-30000})..."
     run_benchmark_runner projection_subquery projection_subquery --rows "${PSQ_ROWS:-30000}"
+}
+
+# Runs the filter_or_past_projection suite: filters with many OR branches on
+# columns computed in a subquery projection. The load SQL builds both tables
+# inline, so there is no data step.
+run_filter_or_past_projection() {
+    echo "Running filter_or_past_projection benchmark..."
+    run_benchmark_runner filter_or_past_projection filter_or_past_projection
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView

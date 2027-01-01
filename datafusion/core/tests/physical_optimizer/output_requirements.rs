@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::fmt;
 use std::sync::Arc;
 
 use crate::physical_optimizer::test_utils::{
@@ -15,8 +16,11 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
-use datafusion_physical_expr::Distribution;
+use datafusion_physical_expr::expressions::col;
+use datafusion_physical_expr::{Distribution, PhysicalExpr};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::limit_pushdown::LimitPushdown;
@@ -24,12 +28,20 @@ use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_physical_optimizer::output_requirements::{
     OutputRequirementExec, OutputRequirements,
 };
+use datafusion_physical_optimizer::topk_aggregation::TopKAggregation;
+use datafusion_physical_plan::aggregates::{
+    AggregateExec, AggregateMode, PhysicalGroupBy,
+};
+use datafusion_physical_plan::execution_plan::CardinalityEffect;
 use datafusion_physical_plan::materialized_cte::{
     MaterializedCteBuffer, MaterializedCteExec,
 };
 use datafusion_physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion_physical_plan::{ExecutionPlan, collect, displayable, get_plan_string};
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, collect, displayable,
+    get_plan_string,
+};
 
 /// `OutputRequirements::new_add_mode()` must be idempotent: re-applying it to
 /// its own output must not stack additional `OutputRequirementExec` wrappers.
@@ -312,6 +324,133 @@ async fn materialized_cte_keeps_order_by_when_rules_run_twice() -> Result<()> {
       SortPreservingMergeExec: [a@0 ASC NULLS LAST]
         SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
           MaterializedCteScanExec: name=c
+    ");
+    Ok(())
+}
+
+/// A custom node, unknown to the optimizer rules, that outputs the rows of
+/// `main` (child 1) unchanged. `side` (child 0) only does side work.
+#[derive(Debug)]
+struct SideInputExec {
+    side: Arc<dyn ExecutionPlan>,
+    main: Arc<dyn ExecutionPlan>,
+}
+
+impl DisplayAs for SideInputExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "SideInputExec")
+    }
+}
+
+impl ExecutionPlan for SideInputExec {
+    fn name(&self) -> &str {
+        "SideInputExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.main.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.side, &self.main]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![false, true]
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let main = children.swap_remove(1);
+        let side = children.swap_remove(0);
+        Ok(Arc::new(Self { side, main }))
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        unimplemented!("only planned in these tests")
+    }
+}
+
+/// The rule finds the ORDER BY below a custom node from the properties that
+/// the node declares.
+#[test]
+fn require_top_ordering_descends_through_custom_node() -> Result<()> {
+    let s = schema();
+    let plan = Arc::new(SideInputExec {
+        side: sort_exec([sort_expr("b", &s)].into(), parquet_exec(Arc::clone(&s))),
+        main: sort_exec([sort_expr("a", &s)].into(), parquet_exec(Arc::clone(&s))),
+    });
+
+    let optimized =
+        OutputRequirements::new_add_mode().optimize(plan, &ConfigOptions::new())?;
+
+    insta::assert_snapshot!(
+        displayable(optimized.as_ref()).indent(true).to_string(),
+        @r"
+    SideInputExec
+      SortExec: expr=[b@1 ASC], preserve_partitioning=[false]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+      OutputRequirementExec: order_by=[(a@0, asc)], dist_by=SinglePartition
+        SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// The limit of a sort above the node must not reach an aggregate in `side`,
+/// which has to produce all of its groups.
+#[test]
+fn topk_aggregation_keeps_side_child_of_custom_node() -> Result<()> {
+    let s = schema();
+    let distinct_a = || -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("a", &s)?, "a".to_string())]),
+            vec![],
+            vec![],
+            parquet_exec(Arc::clone(&s)),
+            Arc::clone(&s),
+        )?))
+    };
+    let main = distinct_a()?;
+    let ordering: LexOrdering = [sort_expr("a", &main.schema())].into();
+    let plan = sort_exec_with_fetch(
+        ordering,
+        Some(3),
+        Arc::new(SideInputExec {
+            side: distinct_a()?,
+            main,
+        }),
+    );
+
+    let optimized = TopKAggregation::new().optimize(plan, &ConfigOptions::new())?;
+
+    insta::assert_snapshot!(
+        displayable(optimized.as_ref()).indent(true).to_string(),
+        @r"
+    SortExec: TopK(fetch=3), expr=[a@0 ASC], preserve_partitioning=[false]
+      SideInputExec
+        AggregateExec: mode=Single, gby=[a@0 as a], aggr=[]
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+        AggregateExec: mode=Single, gby=[a@0 as a], aggr=[]
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
     ");
     Ok(())
 }

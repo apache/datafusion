@@ -1,0 +1,13 @@
+load sql_benchmarks/filter_or_past_projection/init/load.sql
+
+name ${NAME}
+group filter_or_past_projection
+
+assert I
+SELECT count(*) = 32768 FROM tags_t;
+----
+true
+
+run sql_benchmarks/filter_or_past_projection/queries/q${QPAD}.sql
+
+cleanup sql_benchmarks/filter_or_past_projection/init/cleanup.sql

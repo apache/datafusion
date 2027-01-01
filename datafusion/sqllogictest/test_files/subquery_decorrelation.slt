@@ -197,8 +197,51 @@ INSERT INTO d VALUES (1,10),(1,11);
 query error A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
 SELECT k, (SELECT max(v) FROM d d2 WHERE d2.k = d.k GROUP BY d2.k, d2.v) FROM d ORDER BY 1,2;
 
+# correlated_scalar_subquery_group_by_key_of_inner_aggregate
+# No constraint is declared: the inner GROUP BY makes k determine v
+query II
+SELECT k, (SELECT max(v) FROM (SELECT k, sum(v) AS v FROM d GROUP BY k) AS i WHERE i.k = d.k GROUP BY i.k) FROM d;
+----
+1 21
+1 21
+
 statement ok
 DROP TABLE d;
+
+statement ok
+CREATE TABLE pk (k INT, v INT, PRIMARY KEY (k)) AS VALUES (1, 10);
+
+# correlated_scalar_subquery_group_by_primary_key
+# The planner adds i.v to the GROUP BY because i.k determines it
+query I
+SELECT (SELECT max(v) FROM pk AS i WHERE i.k = pk.k GROUP BY i.k) FROM pk;
+----
+10
+
+# correlated_scalar_subquery_group_by_primary_key_and_grouping_sets
+# i.k determines i.v, but the sets (i.k, i.v) and (i.k) are two groups per outer row
+query error A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
+SELECT (SELECT max(v) FROM pk AS i WHERE i.k = pk.k GROUP BY i.k, ROLLUP(i.v)) FROM pk;
+
+statement ok
+DROP TABLE pk;
+
+statement ok
+CREATE TABLE pk2 (a INT, b INT, v INT, PRIMARY KEY (a, b)) AS VALUES (1, 1, 10);
+
+# correlated_scalar_subquery_group_by_composite_primary_key
+query I
+SELECT (SELECT max(v) FROM pk2 AS i WHERE i.a = pk2.a AND i.b = pk2.b GROUP BY i.a, i.b) FROM pk2;
+----
+10
+
+# correlated_scalar_subquery_group_by_part_of_composite_primary_key
+# i.b is not correlated, so one outer row can produce several groups
+query error A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
+SELECT (SELECT max(v) FROM pk2 AS i WHERE i.a = pk2.a GROUP BY i.a, i.b) FROM pk2;
+
+statement ok
+DROP TABLE pk2;
 
 # https://github.com/apache/datafusion/issues/16134
 statement ok
@@ -1170,6 +1213,97 @@ SELECT t1.a, t1.b, s.x FROM t1 CROSS JOIN LATERAL (SELECT t2.b AS x FROM t2 WHER
 # NULL 2 0
 query error Physical plan does not support logical expression OuterReferenceColumn
 SELECT t1.a, t1.b, s.x FROM t1 LEFT JOIN LATERAL (SELECT count(*) AS x FROM t2 WHERE t2.a < t1.a) s ON TRUE;
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+DROP TABLE t2;
+
+# https://github.com/apache/datafusion/issues/25808
+# Both inner rows match and have the same b. DISTINCT and GROUP BY must
+# therefore yield one row
+statement ok
+CREATE TABLE t1(c INT) AS VALUES (4);
+
+statement ok
+CREATE TABLE t2(b INT, c INT) AS VALUES (2, 1), (2, 2);
+
+# Expected (DuckDB and PostgreSQL)
+# 4 2
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT t1.c, s.x
+FROM t1 CROSS JOIN LATERAL (
+    SELECT DISTINCT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+) s;
+
+# Expected (DuckDB and PostgreSQL)
+# 2 4
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT s.x, t1.c
+FROM t1 CROSS JOIN LATERAL (
+    SELECT DISTINCT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+) s;
+
+# Expected (DuckDB and PostgreSQL)
+# 4 2
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT t1.c, s.x
+FROM t1 LEFT JOIN LATERAL (
+    SELECT DISTINCT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+) s ON TRUE;
+
+# Expected (DuckDB and PostgreSQL)
+# 2 4
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT s.x, t1.c
+FROM t1 LEFT JOIN LATERAL (
+    SELECT DISTINCT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+) s ON TRUE;
+
+# Expected (DuckDB and PostgreSQL)
+# 4 2
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT t1.c, s.x
+FROM t1 CROSS JOIN LATERAL (
+    SELECT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+    GROUP BY t2.b
+) s;
+
+# Expected (DuckDB and PostgreSQL)
+# 2 4
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT s.x, t1.c
+FROM t1 CROSS JOIN LATERAL (
+    SELECT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+    GROUP BY t2.b
+) s;
+
+# Expected (DuckDB and PostgreSQL)
+# 4 2
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT t1.c, s.x
+FROM t1 LEFT JOIN LATERAL (
+    SELECT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+    GROUP BY t2.b
+) s ON TRUE;
+
+# Expected (DuckDB and PostgreSQL)
+# 2 4
+query error Schema contains qualified field name t2\.c and unqualified field name c
+SELECT s.x, t1.c
+FROM t1 LEFT JOIN LATERAL (
+    SELECT t2.b AS x
+    FROM (SELECT b, b + 1 AS c FROM t2 WHERE t2.c <> t1.c) t2
+    GROUP BY t2.b
+) s ON TRUE;
 
 statement ok
 DROP TABLE t1;

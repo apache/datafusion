@@ -243,16 +243,19 @@ Check that:
    and new tests should be placed in the same module as the code they test.
    SLT tests should be placed in an existing .slt file with related functionality,
    unless the new tests are large enough to justify their own file.
-3. New APIs are consistent with existing public APIs and patterns; where a
+3. For each new helper or algorithm, including private helpers, search DataFusion
+   and its dependencies for existing code that could be reused or extended.
+   If you find a good fit, link to it and explain how it could be used.
+4. New APIs are consistent with existing public APIs and patterns; where a
    similar mechanism already exists, the PR should extend it rather than
    introduce a parallel one.
-4. Any changes to the public API follow the [API health policy], and new or
+5. Any changes to the public API follow the [API health policy], and new or
    revised upgrade guide entries follow its
    [guidance on writing them](api-health.md#upgrade-guides).
-5. The change is appropriately scoped: unrelated refactoring, formatting
+6. The change is appropriately scoped: unrelated refactoring, formatting
    churn, or drive-by changes make review longer and are better as separate
    PRs.
-6. New errors are actionable, mention the offending item, and use
+7. New errors are actionable, mention the offending item, and use
    the right error variant (e.g. `plan_err!` for user-triggerable errors vs
    `internal_err!` for invariant violations).
 
@@ -269,7 +272,7 @@ When reviewing:
 
 1. Find any relevant existing benchmarks and run them against `main`:
    the [system-level SQL benchmarks] are run with `bench.sh` (see the
-   [benchmarks README]), and microbenchmarks (e.g. in
+   [benchmarks README] and [profiling cookbook]), and microbenchmarks (e.g. in
    `datafusion/functions/benches`) are run with `cargo bench`.
 2. Be aware that benchmarking on a machine where other
    work is being done will make results hard to reproduce. Prefer a quiet,
@@ -289,6 +292,7 @@ When reviewing:
 
 [system-level sql benchmarks]: https://github.com/apache/datafusion/tree/main/benchmarks
 [benchmarks readme]: https://github.com/apache/datafusion/blob/main/benchmarks/README.md
+[profiling cookbook]: ../library-user-guide/profiling.md
 
 ## Best Practices for Reviewers
 

@@ -14,6 +14,34 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `PartitionedFile` no longer has `ordering` or `table_reference`
+
+`PartitionedFile` now holds only what a scan reads ([#28859]). `ListingTable`
+used these two fields only while it listed files. Plans do not change.
+
+| If your code                                                                    | Change it to                                                                                                               |
+| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Sets `PartitionedFile::ordering` to compute the ordering of a scan              | Keep the orderings next to your files, and call `LexOrdering::common_prefix` to get the ordering that they share           |
+| Reads the orderings of the files that `ListingTable::list_files_for_scan` lists | Use `ListFilesResult::common_ordering`                                                                                     |
+| Calls `ListingTable::try_create_output_ordering(props, &file_groups)`           | Drop the second argument. The result is now only the declared `file_sort_order`, so use `common_ordering` if that is empty |
+| Sets or reads `PartitionedFile::table_reference`                                | Use `ListingTableUrl::get_table_ref` on the table path that you listed                                                     |
+
+`ListFilesResult` has the new public field `common_ordering`. Code that builds
+it with a struct literal, or destructures it without `..`, must add the field.
+
+For example, to build a scan from files with known orderings:
+
+```rust,ignore
+// Before
+let files = files.map(|(file, ordering)| file.with_ordering(ordering));
+let ordering = my_common_ordering(&files);
+
+// After
+let ordering = LexOrdering::common_prefix(files.iter().map(|(_, ordering)| ordering.as_ref()));
+```
+
+[#28859]: https://github.com/apache/datafusion/pull/28859
+
 ### Stateful function serialization moved to decoder registries
 
 A scalar, aggregate, window, or higher-order function with per-instance state
@@ -112,6 +140,43 @@ memory limit, a window query that needs more than the limit now fails with
 are concatenated, are not reserved yet.
 
 [#27868]: https://github.com/apache/datafusion/pull/27868
+
+### `BoundedWindowAggExec` reserves memory
+
+`BoundedWindowAggExec` now reserves the memory of the input rows and results it
+holds between batches ([#28737]). It cannot spill, so with a memory limit, a
+window query can now fail with `ResourcesExhausted`: when it has to hold more
+than the limit, or when another operator, such as a sort that spills, has
+already reserved the rest of the pool. The state of the window functions and
+the overhead of each `PARTITION BY` partition are not reserved yet.
+
+[#28737]: https://github.com/apache/datafusion/pull/28737
+
+### `FormatOptions::datetime_format` is now a validated `DateTimeFormat`
+
+`FormatOptions::datetime_format` changed from `Option<String>` to
+`Option<DateTimeFormat>`. Invalid formats are now rejected when set through SQL
+`SET` or `ConfigOptions::set`, rather than later when formatting output. For
+example, `%F` is valid, while `%z` is incompatible with timezone-naive values.
+
+**Who is affected:**
+
+- Code that reads or assigns `FormatOptions::datetime_format` directly.
+- SQL `SET` and `ConfigOptions::set` callers that provide invalid formats.
+
+**Migration guide:**
+
+```rust,ignore
+// Before
+options.format.datetime_format = Some("%F".to_string());
+let format: Option<&str> = options.format.datetime_format.as_deref();
+
+// After
+options.format.datetime_format = Some("%F".parse()?);
+let format: Option<&str> = options.format.datetime_format.as_deref();
+```
+
+See [#27845](https://github.com/apache/datafusion/pull/27845).
 
 ### Removed temporary aggregation migration flag
 
@@ -754,25 +819,32 @@ See [#28408] for details.
 
 [#28408]: https://github.com/apache/datafusion/pull/28408
 
-### `SessionStateBuilder::new_from_existing` keeps the existing function registries
+### `SessionStateBuilder` function getters return a `HashMap`
 
-`SessionStateBuilder::new_from_existing` now keeps every function registered under the
-same names as in the existing `SessionState`. Previously it registered the functions again
-in a random order, so a built-in function could replace one that had overridden it.
+`SessionStateBuilder::scalar_functions()`, `higher_order_functions()`,
+`aggregate_functions()` and `window_functions()` now return
+`&mut Option<HashMap<String, Arc<_>>>` instead of `&mut Option<Vec<Arc<_>>>` ([#28533]).
+The map has an entry for the name and for each alias of a function, so code that
+iterates over the values can see a function more than once. The `with_*_functions`
+setters still take a `Vec`.
 
-The builder's `scalar_functions()`, `higher_order_functions()`, `aggregate_functions()` and
-`window_functions()` no longer return the existing functions, only those added to the
-builder. Read the existing functions from the `SessionState` instead:
+To add a function, register it on the built `SessionState`, which also registers its
+aliases:
 
 ```rust,ignore
 // Before
 let mut builder = SessionStateBuilder::new_from_existing(state);
-let functions = builder.scalar_functions().clone().unwrap_or_default();
+builder.scalar_functions().get_or_insert_default().push(udf);
+let state = builder.build();
 
 // After
-let functions = state.scalar_functions().clone();
-let builder = SessionStateBuilder::new_from_existing(state);
+use datafusion::execution::FunctionRegistry;
+
+let mut state = SessionStateBuilder::new_from_existing(state).build();
+state.register_udf(udf)?;
 ```
+
+[#28533]: https://github.com/apache/datafusion/pull/28533
 
 ### `PartitionedFile` extensions implement `FileExtension`
 

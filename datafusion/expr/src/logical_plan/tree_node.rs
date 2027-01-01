@@ -840,6 +840,8 @@ impl LogicalPlan {
 
     /// Visits a plan similarly to [`Self::visit`], including subqueries that
     /// may appear in expressions such as `IN (SELECT ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     pub fn visit_with_subqueries<V: for<'n> TreeNodeVisitor<'n, Node = Self>>(
         &self,
@@ -856,9 +858,11 @@ impl LogicalPlan {
             .visit_parent(|| visitor.f_up(self))
     }
 
-    /// Similarly to [`Self::rewrite`], rewrites this node and its inputs using `f`,
+    /// Similarly to [`Self::rewrite`], rewrites this node and its inputs using `rewriter`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     pub fn rewrite_with_subqueries<R: TreeNodeRewriter<Node = Self>>(
         self,
@@ -874,6 +878,8 @@ impl LogicalPlan {
     /// Similarly to [`Self::apply`], calls `f` on this node and all its inputs,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn apply_with_subqueries<F: FnMut(&Self) -> Result<TreeNodeRecursion>>(
         &self,
         mut f: F,
@@ -899,6 +905,8 @@ impl LogicalPlan {
     /// Similarly to [`Self::transform`], rewrites this node and its inputs using `f`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn transform_with_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
         self,
         f: F,
@@ -909,6 +917,8 @@ impl LogicalPlan {
     /// Similarly to [`Self::transform_down`], rewrites this node and its inputs using `f`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn transform_down_with_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
         self,
         mut f: F,
@@ -934,6 +944,8 @@ impl LogicalPlan {
     /// Similarly to [`Self::transform_up`], rewrites this node and its inputs using `f`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn transform_up_with_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
         self,
         mut f: F,
@@ -955,9 +967,11 @@ impl LogicalPlan {
         transform_up_with_subqueries_impl(self, &mut f)
     }
 
-    /// Similarly to [`Self::transform_down`], rewrites this node and its inputs using `f`,
+    /// Similarly to [`Self::transform_down_up`], rewrites this node and its inputs using `f`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn transform_down_up_with_subqueries<
         FD: FnMut(Self) -> Result<Transformed<Self>>,
         FU: FnMut(Self) -> Result<Transformed<Self>>,
@@ -985,9 +999,12 @@ impl LogicalPlan {
         transform_down_up_with_subqueries_impl(self, &mut f_down, &mut f_up)
     }
 
-    /// Similarly to [`Self::apply`], calls `f` on this node and its inputs,
-    /// including subqueries that may appear in expressions such as `IN (SELECT
-    /// ...)`.
+    /// Calls `f` on each subquery in this node's expressions, such as
+    /// `IN (SELECT ...)`, wrapping it in [`LogicalPlan::Subquery`].
+    ///
+    /// To visit the plan recursively, see [`Self::apply_with_subqueries`].
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn apply_subqueries<F: FnMut(&Self) -> Result<TreeNodeRecursion>>(
         &self,
         mut f: F,
@@ -1036,6 +1053,8 @@ impl LogicalPlan {
     /// appear in expressions such as `IN (SELECT ...)` using `f`.
     ///
     /// Returns the current node.
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn map_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
         self,
         mut f: F,
@@ -1100,6 +1119,8 @@ impl LogicalPlan {
 
     /// Similar to [`Self::map_subqueries`], but only applies `f` to
     /// uncorrelated subqueries (those with no outer column references).
+    ///
+    /// See [`Subquery`] for how DataFusion represents subqueries in logical plans.
     pub fn map_uncorrelated_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
         self,
         mut f: F,
