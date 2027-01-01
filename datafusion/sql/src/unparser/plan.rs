@@ -1388,9 +1388,9 @@ impl Unparser<'_> {
                     // The query returns aggregate and group expressions. If that weren't the case,
                     // the aggregate would have been placed inside a projection, making the check above^ false
                     let exprs: Vec<_> = agg
-                        .aggr_expr
+                        .group_expr
                         .iter()
-                        .chain(agg.group_expr.iter())
+                        .chain(agg.aggr_expr.iter())
                         .cloned()
                         .map(|expr| {
                             self.select_item_to_sql(&unparser_agg_scope.normalize(expr)?)
