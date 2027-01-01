@@ -9,8 +9,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::PhysicalExpr;
-use crate::expressions::Literal;
+use crate::expressions::{DynamicFilterPhysicalExpr, Literal};
 use crate::physical_expr::physical_exprs_bag_equal;
+use crate::simplifier::const_evaluator::{
+    create_dummy_batch, should_evaluate_const_expr,
+};
 
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -79,13 +82,18 @@ fn evaluate_list(
     let scalars = list
         .iter()
         .map(|expr| {
-            expr.evaluate(batch).and_then(|r| match r {
-                ColumnarValue::Array(_) => {
-                    exec_err!("InList expression must evaluate to a scalar")
+            let scalar = match expr.evaluate(batch)? {
+                ColumnarValue::Scalar(s) => s,
+                ColumnarValue::Array(array) if array.len() == 1 => {
+                    ScalarValue::try_from_array(&array, 0)?
                 }
-                // Flatten dictionary values
-                ColumnarValue::Scalar(ScalarValue::Dictionary(_, v)) => Ok(*v),
-                ColumnarValue::Scalar(s) => Ok(s),
+                ColumnarValue::Array(_) => {
+                    return exec_err!("InList expression must evaluate to a scalar");
+                }
+            };
+            Ok(match scalar {
+                ScalarValue::Dictionary(_, value) => *value,
+                other => other,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -104,23 +112,26 @@ fn evaluate_list(
 /// or other constant expressions.
 fn try_evaluate_constant_list(
     list: &[Arc<dyn PhysicalExpr>],
-    schema: &Schema,
 ) -> Result<Option<ArrayRef>> {
-    // An item can read a column yet return a scalar on an empty batch (a CASE whose
-    // WHEN matches all zero rows returns its THEN), so require literal leaves.
+    // A CASE that reads a column can still return a scalar for a particular
+    // batch, so require literal leaves before treating the list as constant.
     for expr in list {
         if expr.exists(|e| {
-            Ok(e.is_volatile_node() || (e.children().is_empty() && !e.is::<Literal>()))
+            Ok(e.is_volatile_node()
+                || e.is::<DynamicFilterPhysicalExpr>()
+                || (e.children().is_empty() && !e.is::<Literal>())
+                || !should_evaluate_const_expr(e))
         })? {
             return Ok(None);
         }
     }
-    let batch = RecordBatch::new_empty(Arc::new(schema.clone()));
-    match evaluate_list(list, &batch) {
+
+    // Use one row because an empty CASE predicate has no false or NULL entries.
+    // CASE can mistake that for all rows matching and return THEN incorrectly.
+    match evaluate_list(list, create_dummy_batch()?) {
         Ok(array) => Ok(Some(array)),
         Err(_) => {
-            // Non-constant expressions can't be evaluated on an empty batch
-            // This is not an error, just means we can't use a static filter
+            // Fall back to evaluating the list at runtime.
             Ok(None)
         }
     }
@@ -242,7 +253,7 @@ impl InListExpr {
         }
 
         // Try to create a static filter if all list expressions are constants
-        let static_filter = match try_evaluate_constant_list(&list, schema)? {
+        let static_filter = match try_evaluate_constant_list(&list)? {
             Some(in_array) => Some(instantiate_static_filter(in_array, &expr_data_type)?),
             None => None, // Non-constant expressions, fall back to dynamic evaluation
         };
@@ -3183,6 +3194,75 @@ mod tests {
             ],
         )?;
 
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn test_in_list_constant_case_null(
+        #[values(false, true)] negated: bool,
+    ) -> Result<()> {
+        // Build the physical CASE directly so the optimizer cannot fold it away.
+        // NULL AND NULL produces a predicate array with one entry per input row.
+        let batch = create_dummy_batch()?;
+        let schema = batch.schema_ref();
+        let null = lit(ScalarValue::Boolean(None));
+        let when = binary(Arc::clone(&null), Operator::And, null, schema)?;
+        let item = case(None, vec![(when, lit(5i32))], None)?;
+        let expr =
+            InListExpr::try_new(lit(5i32), vec![lit(6i32), item], negated, schema)?;
+
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![None]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_constant_case_array() -> Result<()> {
+        // CASE with two literal branches returns an array even for scalar inputs.
+        let batch = create_dummy_batch()?;
+        let item = case(None, vec![(lit(false), lit(5i32))], Some(lit(6i32)))?;
+        let expr = InListExpr::try_new(lit(6i32), vec![item], false, batch.schema_ref())?;
+
+        assert!(expr.static_filter.is_some());
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![true]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_dynamic_filter_item() -> Result<()> {
+        let batch = create_dummy_batch()?;
+        let item = Arc::new(DynamicFilterPhysicalExpr::new(vec![lit(0i32)], lit(5i32)));
+        let expr = InListExpr::try_new(
+            lit(5i32),
+            vec![Arc::clone(&item) as _],
+            false,
+            batch.schema_ref(),
+        )?;
+        item.update(lit(6i32))?;
+
+        assert!(expr.static_filter.is_none());
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![false]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_skips_expensive_constant_item() -> Result<()> {
+        // Valid at runtime but too large to compile during planning.
+        let batch = create_dummy_batch()?;
+        let item = binary(
+            lit("aaaaa"),
+            Operator::RegexMatch,
+            lit("a{5}{5}{5}{5}{5}{5}"),
+            batch.schema_ref(),
+        )?;
+        let expr =
+            InListExpr::try_new(lit(false), vec![item], false, batch.schema_ref())?;
+
+        assert!(expr.static_filter.is_none());
+        let result = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![true]));
         Ok(())
     }
 

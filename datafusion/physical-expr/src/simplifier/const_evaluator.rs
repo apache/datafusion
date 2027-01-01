@@ -183,7 +183,7 @@ fn can_evaluate_as_constant(expr: &Arc<dyn PhysicalExpr>) -> bool {
     can_evaluate
 }
 
-fn should_evaluate_const_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+pub(crate) fn should_evaluate_const_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
     if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
         let Some(args) = function
             .args()
