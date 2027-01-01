@@ -114,6 +114,7 @@ Here are some active projects using DataFusion:
 - [Kamu](https://github.com/kamu-data/kamu-cli) Planet-scale streaming data pipeline
 - [Kubeflow Trainer](https://github.com/kubeflow/trainer) Kubernetes-native project designed for
   scalable LLMs fine-tuning and distributed AI model training.
+- [LakeOps](https://lakeops.dev) Control plane for Apache Iceberg tables whose compaction engine runs on DataFusion ([DataFusion use](https://lakeops.dev/solutions/compaction))
 - [LakeSoul](https://github.com/lakesoul-io/LakeSoul) Open source LakeHouse framework with native IO in Rust.
 - [Lance](https://github.com/lance-format/lance) Modern columnar data format for ML
 - [OpenObserve](https://github.com/openobserve/openobserve) Distributed cloud native observability platform
