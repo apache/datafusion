@@ -7,6 +7,7 @@
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, BooleanBufferBuilder,
     Datum, MAX_INLINE_VIEW_LEN, Scalar, StringArrayType, StringViewArray,
+    downcast_integer_array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use arrow::datatypes::DataType;
@@ -658,12 +659,36 @@ fn general_array_has_for_all_and_any<'a>(
     comparison_type: ComparisonType,
 ) -> Result<ArrayRef> {
     let num_rows = haystack.len();
-    let converter = RowConverter::new(vec![SortField::new(haystack.value_type())])?;
-
     let h_offsets: Vec<usize> = haystack.offsets().collect();
     let n_offsets: Vec<usize> = needle.offsets().collect();
 
     let combined_nulls = NullBuffer::union(haystack.nulls(), needle.nulls());
+
+    // Integer equality needs no row encoding. Keep nulls
+    // as keys so a null element matches a null element in the other list.
+    if comparison_type == ComparisonType::All {
+        let h = haystack.values().as_ref();
+        let n = needle.values().as_ref();
+        downcast_integer_array! {
+            h, n => {
+                let result = BooleanBuffer::collect_bool(num_rows, |i| {
+                    if combined_nulls.as_ref().is_some_and(|nulls| nulls.is_null(i)) {
+                        return false;
+                    }
+                    let h_range = h_offsets[i]..h_offsets[i + 1];
+                    let n_range = n_offsets[i]..n_offsets[i + 1];
+                    contains_all(
+                        h_range.map(|j| h.is_valid(j).then(|| h.value(j))),
+                        n_range.map(|j| n.is_valid(j).then(|| n.value(j))),
+                    )
+                });
+                return Ok(Arc::new(BooleanArray::new(result, combined_nulls)));
+            }
+            _ => {}
+        }
+    }
+
+    let converter = RowConverter::new(vec![SortField::new(haystack.value_type())])?;
     let mut result = BooleanBufferBuilder::new(num_rows);
 
     for chunk_start in (0..num_rows).step_by(ROW_CONVERSION_CHUNK_SIZE) {
@@ -1164,16 +1189,57 @@ enum ComparisonType {
     Any,
 }
 
+// Count actual comparisons, not just list lengths: a missing first element
+// or repeated matches near the front make even large lists cheap to scan.
+fn contains_all<T: Eq + std::hash::Hash>(
+    mut haystack: impl ExactSizeIterator<Item = T> + Clone,
+    mut needles: impl ExactSizeIterator<Item = T>,
+) -> bool {
+    // Allow a few comparisons per element before paying for hashing, and
+    // amortize the allocation over at least 256 comparisons on small lists.
+    const SCAN_PASSES: usize = 4;
+    let mut budget = haystack
+        .len()
+        .max(needles.len())
+        .saturating_mul(SCAN_PASSES)
+        .max(256);
+    if haystack.len().saturating_mul(needles.len()) <= budget {
+        return needles
+            .dedup()
+            .all(|needle| haystack.clone().any(|item| item == needle));
+    }
+
+    let mut previous = None;
+    while let Some(needle) = needles.next() {
+        if previous.as_ref() == Some(&needle) {
+            continue;
+        }
+        let Some(index) = haystack.clone().position(|item| item == needle) else {
+            return false;
+        };
+        previous = Some(needle);
+        budget = budget.saturating_sub(index + 1);
+        if budget == 0 && needles.len() > SCAN_PASSES {
+            // Index the shorter side. Removing a value satisfies all its
+            // occurrences: array_has_all tests membership, not multiplicity.
+            if needles.len() < haystack.len() {
+                let mut missing: HashSet<_> = needles.collect();
+                return haystack.any(|item| missing.remove(&item) && missing.is_empty());
+            }
+            let present: HashSet<_> = haystack.collect();
+            return needles.all(|item| present.contains(&item));
+        }
+    }
+    true
+}
+
 fn array_has_string_kernel(
     haystack: &[Option<&str>],
     needle: &[Option<&str>],
     comparison_type: ComparisonType,
 ) -> bool {
     match comparison_type {
-        ComparisonType::All => needle
-            .iter()
-            .dedup()
-            .all(|x| haystack.iter().dedup().any(|y| y == x)),
+        ComparisonType::All => contains_all(haystack.iter(), needle.iter()),
         ComparisonType::Any => needle
             .iter()
             .dedup()
@@ -1192,10 +1258,10 @@ fn general_array_has_all_and_any_kernel(
     let h_end = h_range.end;
 
     match comparison_type {
-        ComparisonType::All => n_range.all(|ni| {
-            let needle_row = needle_rows.row(ni);
-            (h_start..h_end).any(|hi| haystack_rows.row(hi) == needle_row)
-        }),
+        ComparisonType::All => contains_all(
+            h_range.map(|i| haystack_rows.row(i)),
+            n_range.map(|i| needle_rows.row(i)),
+        ),
         ComparisonType::Any => n_range.any(|ni| {
             let needle_row = needle_rows.row(ni);
             (h_start..h_end).any(|hi| haystack_rows.row(hi) == needle_row)
@@ -1538,6 +1604,75 @@ mod tests {
             .unwrap();
         let output = result.into_array(num_rows).unwrap();
         assert_eq!(output.as_boolean().iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn test_array_has_all_against_linear_scan() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut haystacks = vec![];
+        let mut needles = vec![];
+        let mut expected = vec![];
+        // Cross a row-conversion chunk boundary with sliced input. Sample
+        // from each haystack so long needles reach the last comparison.
+        for i in 1..=600 {
+            let len = rng.random_range(1..=127);
+            let mut h: Vec<_> = (0..len).map(Some).collect();
+            h.extend([Some(0), None]);
+            let mut n: Vec<_> = (0..rng.random_range(0..=256))
+                .map(|_| h[rng.random_range(0..h.len())])
+                .collect();
+            match i % 6 {
+                0 => n.push(Some(127)),
+                1 => n.extend([None, None]),
+                2 => {
+                    h.pop();
+                    n.push(None);
+                }
+                3 => n.extend([Some(0); 256]),
+                4 if i % 5 == 0 => n.clear(),
+                5 if i % 5 == 0 => h.clear(),
+                _ => {}
+            }
+            let h = (i % 31 != 0).then_some(h);
+            let n = (i % 37 != 0).then_some(n);
+            expected.push(
+                h.as_ref()
+                    .zip(n.as_ref())
+                    .map(|(h, n)| n.iter().all(|item| h.contains(item))),
+            );
+            haystacks.push(h);
+            needles.push(n);
+        }
+        let lists = |rows| -> ArrayRef {
+            let array = ListArray::from_iter_primitive::<Int32Type, _, _>(rows);
+            Arc::new(array.slice(1, array.len() - 1))
+        };
+        let h = lists(haystacks);
+        let n = lists(needles);
+        for dtype in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float64,
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+        ] {
+            let list_type = DataType::new_list(dtype, true);
+            invoke_and_assert(
+                &ArrayHasAll::new(),
+                &arrow::compute::cast(&h, &list_type).unwrap(),
+                arrow::compute::cast(&n, &list_type).unwrap(),
+                &expected[1..],
+            );
+        }
     }
 
     #[test]

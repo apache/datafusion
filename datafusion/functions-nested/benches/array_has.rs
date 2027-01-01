@@ -37,6 +37,8 @@ fn criterion_benchmark(c: &mut Criterion) {
         bench_array_has_any(c, size);
     }
 
+    bench_array_has_all_overlap(c);
+
     // Specific benchmarks for string arrays (common use case)
     bench_array_has_strings(c);
     bench_array_has_array_strings(c);
@@ -61,6 +63,17 @@ fn run_array_needle_case(
     needle: ArrayRef,
     rows: usize,
 ) {
+    run_list_case(group, id, haystack, needle, rows, &ArrayHas::new());
+}
+
+fn run_list_case(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    id: String,
+    haystack: ArrayRef,
+    needle: ArrayRef,
+    rows: usize,
+    udf: &impl ScalarUDFImpl,
+) {
     let config_options = Arc::new(ConfigOptions::default());
     let return_field: Arc<Field> = Field::new("result", DataType::Boolean, true).into();
     let arg_fields: Vec<Arc<Field>> = vec![
@@ -69,7 +82,6 @@ fn run_array_needle_case(
     ];
     let args = vec![ColumnarValue::Array(haystack), ColumnarValue::Array(needle)];
     group.bench_function(id, |b| {
-        let udf = ArrayHas::new();
         b.iter(|| {
             black_box(
                 udf.invoke_with_args(ScalarFunctionArgs {
@@ -452,6 +464,60 @@ fn bench_array_has_array_strings(c: &mut Criterion) {
         });
     }
 
+    group.finish();
+}
+
+// The existing small random needles often miss immediately. Exercise full scans
+// and different short-circuit positions with the same input sizes.
+fn bench_array_has_all_overlap(c: &mut Criterion) {
+    use rand::seq::SliceRandom;
+
+    let mut group = c.benchmark_group("array_has_all_overlap");
+    let rows = 256;
+    for size in [16, 64, 512] {
+        let mut rng = StdRng::seed_from_u64(SEED);
+        let values = (0..size as i64).collect::<Vec<_>>();
+        let sorted = values.repeat(rows);
+        let mut shuffled = sorted.clone();
+        for row in shuffled.chunks_exact_mut(size) {
+            row.shuffle(&mut rng);
+        }
+        let with_miss = |index: usize| {
+            let mut data = shuffled.clone();
+            for row in data.chunks_exact_mut(size) {
+                row[index] = -1;
+            }
+            data
+        };
+        for dtype in [DataType::Int64, DataType::Utf8] {
+            let list = |data: Vec<i64>| -> ArrayRef {
+                let child =
+                    arrow::compute::cast(&Int64Array::from(data), &dtype).unwrap();
+                Arc::new(ListArray::new(
+                    Arc::new(Field::new("item", dtype.clone(), true)),
+                    OffsetBuffer::from_lengths(std::iter::repeat_n(size, rows)),
+                    child,
+                    None,
+                ))
+            };
+            let haystack = list(sorted.clone());
+            for (name, needle) in [
+                ("shuffled", shuffled.clone()),
+                ("miss_first", with_miss(0)),
+                ("miss_last", with_miss(size - 1)),
+                ("front", vec![0; sorted.len()]),
+            ] {
+                run_list_case(
+                    &mut group,
+                    format!("{dtype}/{name}/{size}"),
+                    Arc::clone(&haystack),
+                    list(needle),
+                    rows,
+                    &ArrayHasAll::new(),
+                );
+            }
+        }
+    }
     group.finish();
 }
 
