@@ -14,7 +14,7 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{
     Column, DFSchemaRef, Diagnostic, HashMap, HashSet, Result, ScalarValue,
-    exec_datafusion_err, exec_err, internal_err, plan_err,
+    TableReference, exec_datafusion_err, exec_err, internal_err, plan_err,
 };
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::{
@@ -665,34 +665,34 @@ impl TreeNodeRewriter for RecursiveUnnestRewriter<'_> {
 }
 
 /// An inner projection under construction that drops any expression whose
-/// [`Expr::schema_name`] is already present, so the finished projection has
-/// unique field names.
+/// [`Expr::qualified_name`] is already present, so the finished projection has
+/// unique fields.
 ///
-/// The unnest rewrite references inner projection fields *by schema name* (see
+/// The unnest rewrite references inner projection fields *by qualified name* (see
 /// [`rewrite_recursive_unnest_bottom_up`]), so the deduplication has to be by
-/// schema name too. Each pushed expression is rendered once and its name
+/// qualified name too. Each pushed expression is rendered once and its name
 /// cached, making an `n` expression projection cost `n` renders rather than
 /// the `O(n^2)` renders a pairwise comparison would need.
 #[derive(Debug, Default)]
 pub(crate) struct DedupedProjection {
     exprs: Vec<Expr>,
-    names: HashSet<String>,
+    names: HashSet<(Option<TableReference>, String)>,
 }
 
 impl DedupedProjection {
-    /// Pushes `expr` unless an expression with the same schema name is already
+    /// Pushes `expr` unless an expression with the same qualified name is already
     /// present.
     fn push(&mut self, expr: Expr) {
-        if self.names.insert(expr.schema_name().to_string()) {
+        if self.names.insert(expr.qualified_name()) {
             self.exprs.push(expr);
         }
     }
 
-    /// Like [`Self::push`], but returns the schema name of `expr`, which the
+    /// Like [`Self::push`], but returns the field name of `expr`, which the
     /// caller needs in order to reference the field from the outer projection.
     fn push_returning_name(&mut self, expr: Expr) -> String {
-        let name = expr.schema_name().to_string();
-        if self.names.insert(name.clone()) {
+        let (relation, name) = expr.qualified_name();
+        if self.names.insert((relation, name.clone())) {
             self.exprs.push(expr);
         }
         name
@@ -786,7 +786,7 @@ mod tests {
     };
     use indexmap::IndexMap;
 
-    /// [`DedupedProjection`] deduplicates on [`Expr::schema_name`], which
+    /// [`DedupedProjection`] deduplicates on [`Expr::qualified_name`], which
     /// hides `CAST`/`TRY_CAST` at *every* depth and hides the expression behind
     /// an alias entirely.
     #[test]
@@ -801,6 +801,8 @@ mod tests {
         // a cast renders as its input, which is already present
         projection.push(cast(col("a"), ArrowDataType::Int64));
         projection.push(try_cast(col("a"), ArrowDataType::Int64));
+        // the field of this cast is named `t.a`, and that of the column `a`
+        projection.push(cast(col("t.a"), ArrowDataType::Int64));
         projection.push(col("a").add(lit(1)));
         projection.push(col("a").add(lit(1)));
         // casts are hidden at every depth, so these render as `a + Int32(1)`
@@ -815,11 +817,14 @@ mod tests {
             .iter()
             .map(|e| e.schema_name().to_string())
             .collect();
-        assert_eq!(names, vec!["a", "t.a", "n", "a + Int32(1)", "a + Int32(2)"]);
+        assert_eq!(
+            names,
+            vec!["a", "t.a", "n", "t.a", "a + Int32(1)", "a + Int32(2)"]
+        );
     }
 
     /// The name a caller gets back from `push_returning_name` must be the
-    /// schema name of the pushed expression, whether or not it was retained,
+    /// field name of the pushed expression, whether or not it was retained,
     /// since the outer projection references the inner field by that name.
     #[test]
     fn test_deduped_projection_push_returning_name() {

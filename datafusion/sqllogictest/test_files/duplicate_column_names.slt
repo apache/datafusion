@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Outputs of a query that have the same name, or whose names look the same
+
+statement ok
+CREATE TABLE t(g INT, x INT, y INT, l INT[], d DOUBLE) AS VALUES
+  (1, 9, 2, [1, 2], 1.9), (1, 10, 1, [3], 1.2), (2, 5, 3, [4], -1.5);
+
+##########
+# A cast has the schema name of its input. The field of `CAST(t.x AS ..)` is
+# named `t.x`, and that of the column is named `x`.
+##########
+
+# https://github.com/apache/datafusion/issues/4478
+query IT
+SELECT x, CAST(x AS VARCHAR) FROM t ORDER BY y;
+----
+10 10
+9 9
+5 5
+
+query TI
+SELECT CAST(x AS VARCHAR), x FROM (SELECT x FROM t) ORDER BY 1;
+----
+10 10
+5 5
+9 9
+
+query ITI
+SELECT g, CAST(g AS VARCHAR), sum(x) FROM t GROUP BY g ORDER BY g;
+----
+1 1 19
+2 2 5
+
+query ITI
+SELECT * FROM (SELECT x, CAST(x AS VARCHAR), g FROM t LIMIT 10) WHERE x > 5 AND "t.x" < '91' AND g = 1 ORDER BY x;
+----
+9 9 1
+10 10 1
+
+query ITI
+SELECT x, CAST(x AS VARCHAR), unnest(l) FROM t ORDER BY 2, 3;
+----
+10 10 3
+5 5 4
+9 9 1
+9 9 2
+
+# https://github.com/apache/datafusion/issues/13558
+query T
+SELECT CAST(x AS VARCHAR) FROM t ORDER BY x;
+----
+5
+9
+10
+
+query T
+SELECT DISTINCT CAST(g AS VARCHAR) FROM t ORDER BY CAST(g AS VARCHAR);
+----
+1
+2
+
+# Sorts by the column, not by the cast of it
+query II
+SELECT "t.d", x FROM (SELECT d, CAST(d AS INT), x FROM t) ORDER BY CAST(d AS REAL);
+----
+-1 5
+1 10
+1 9
+
+query II
+SELECT "t.d", x FROM (SELECT d, CAST(d AS INT), x FROM t) ORDER BY abs(d);
+----
+1 10
+-1 5
+1 9
+
+# Without a qualifier, both fields are named `x`
+query error Projections require unique expression names but the expression "x" at position 0 and "CAST\(x AS Utf8View\)" at position 1 have the same name
+SELECT x, CAST(x AS VARCHAR) FROM (SELECT x + 0 AS x FROM t);
+
+##########
+# An alias can also be spelled like a qualified column
+##########
+
+# The filter keeps the rows without a match
+query IRR
+SELECT * FROM (
+  SELECT a.x, coalesce(t.d, 0) AS "t.d", t.d FROM t AS a LEFT JOIN t ON a.y = t.y AND t.d > 0
+) WHERE "t.d" >= 0 ORDER BY x;
+----
+5 0 NULL
+9 1.9 1.9
+10 1.2 1.2
+
+statement ok
+CREATE TABLE s AS SELECT x, named_struct('a', x) AS c, named_struct('a', d) AS e FROM t;
+
+query IR
+SELECT q.x, q."s.c"['a'] FROM (SELECT x, c, e AS "s.c" FROM s) q JOIN t ON q.c['a'] = t.x ORDER BY q.x;
+----
+5 -1.5
+9 1.9
+10 1.2
+
+statement ok
+DROP TABLE s;
+
+statement ok
+DROP TABLE t;

@@ -65,7 +65,7 @@ use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::{Expr, ExpressionPlacement, Projection};
 
 use crate::optimizer::ApplyOrder;
-use crate::push_down_filter::replace_cols_by_name;
+use crate::push_down_filter::{replace_cols_by_column, replace_cols_by_name};
 use crate::utils::{ColumnReference, has_all_column_refs, schema_columns};
 use crate::{OptimizerConfig, OptimizerRule};
 
@@ -97,16 +97,17 @@ fn has_extractable_expr(exprs: &[Expr]) -> bool {
 /// Only a [`LogicalPlan::Projection`] can define such a column: anywhere else
 /// the value has already been materialized by the projection that produced it,
 /// so referencing the column again does not re-evaluate anything.
-fn volatile_output_columns(plan: &LogicalPlan) -> BTreeSet<String> {
+fn volatile_output_columns(plan: &LogicalPlan) -> BTreeSet<Column> {
     let LogicalPlan::Projection(projection) = plan else {
         return BTreeSet::new();
     };
     projection
         .schema
-        .iter()
+        .columns()
+        .into_iter()
         .zip(projection.expr.iter())
         .filter(|(_, expr)| expr.is_volatile())
-        .map(|((qualifier, field), _)| Column::from((qualifier, field)).flat_name())
+        .map(|(column, _)| column)
         .collect()
 }
 
@@ -136,11 +137,9 @@ fn would_duplicate_volatile<'a>(
     if volatile.is_empty() {
         return false;
     }
-    exprs.into_iter().any(|expr| {
-        expr.column_refs()
-            .iter()
-            .any(|col| volatile.contains(&col.flat_name()))
-    })
+    exprs
+        .into_iter()
+        .any(|expr| expr.column_refs().iter().any(|col| volatile.contains(*col)))
 }
 
 /// Extracts `MoveTowardsLeafNodes` sub-expressions from non-projection nodes
@@ -500,19 +499,17 @@ struct ExtractionTarget {
     columns: IndexSet<Column>,
 }
 
-/// Build a replacement map from a projection: output_column_name -> underlying_expr.
+/// Build a replacement map from a projection: output_column -> underlying_expr.
 ///
 /// This is used to resolve column references through a renaming projection.
 /// For example, if a projection has `user AS x`, this maps `x` -> `col("user")`.
-fn build_projection_replace_map(projection: &Projection) -> HashMap<String, Expr> {
+fn build_projection_replace_map(projection: &Projection) -> HashMap<Column, Expr> {
     projection
         .schema
-        .iter()
+        .columns()
+        .into_iter()
         .zip(projection.expr.iter())
-        .map(|((qualifier, field), expr)| {
-            let key = Column::from((qualifier, field)).flat_name();
-            (key, expr.clone().unalias())
-        })
+        .map(|(column, expr)| (column, expr.clone().unalias()))
         .collect()
 }
 
@@ -725,7 +722,8 @@ fn build_extraction_projection_impl(
 
         // Add new extracted expressions, resolving column refs through the projection
         for (expr, alias) in extracted_exprs {
-            let resolved = replace_cols_by_name(expr.clone().alias(alias), &replace_map)?;
+            let resolved =
+                replace_cols_by_column(expr.clone().alias(alias), &replace_map)?;
             let resolved_inner = if let Expr::Alias(a) = &resolved {
                 a.expr.as_ref()
             } else {
@@ -784,7 +782,7 @@ fn build_extraction_projection_impl(
                 continue;
             }
             let col_expr = Expr::Column(col.clone());
-            let resolved = replace_cols_by_name(col_expr, &replace_map)?;
+            let resolved = replace_cols_by_column(col_expr, &replace_map)?;
             if let Expr::Column(resolved_col) = &resolved
                 && let Some(input_col) = resolve_against(input_schema, resolved_col)
                 && !existing_cols.contains(&input_col)
@@ -926,17 +924,13 @@ fn merge_would_duplicate_kept_expr(
     // Columns whose `KeepInPlace` definition must stay put; inlining one would
     // duplicate a compute-once expression. Plain columns, pushable exprs, and
     // literals are all cheap to duplicate, so only `KeepInPlace` counts.
-    let kept_columns: std::collections::HashSet<String> = child
+    let kept_columns: std::collections::HashSet<Column> = child
         .schema
-        .iter()
+        .columns()
+        .into_iter()
         .zip(child.expr.iter())
-        .filter_map(|((qualifier, field), expr)| {
-            if matches!(expr.placement(), ExpressionPlacement::KeepInPlace) {
-                Some(Column::from((qualifier, field)).flat_name())
-            } else {
-                None
-            }
-        })
+        .filter(|(_, expr)| matches!(expr.placement(), ExpressionPlacement::KeepInPlace))
+        .map(|(column, _)| column)
         .collect();
     if kept_columns.is_empty() {
         return false;
@@ -945,14 +939,13 @@ fn merge_would_duplicate_kept_expr(
     // Count every site that references a kept column. A pair that references the
     // same kept column twice still inlines one copy, so count each pair at most
     // once per column.
-    let mut usage: HashMap<String, usize> = HashMap::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut usage: HashMap<&Column, usize> = HashMap::new();
+    let mut seen: std::collections::HashSet<&Column> = std::collections::HashSet::new();
     for (expr, _alias) in pairs {
         seen.clear();
         for col in expr.column_refs() {
-            let name = col.flat_name();
-            if kept_columns.contains(&name) && seen.insert(name.clone()) {
-                *usage.entry(name).or_insert(0) += 1;
+            if kept_columns.contains(col) && seen.insert(col) {
+                *usage.entry(col).or_insert(0) += 1;
             }
         }
     }
@@ -960,9 +953,8 @@ fn merge_would_duplicate_kept_expr(
     // a bare `f(c)` alongside `f(c)['a']` also pins the compute-once column, so
     // counting only `pairs` under-counted and re-duplicated it (#23655).
     for col in columns_needed {
-        let name = col.flat_name();
-        if kept_columns.contains(&name) {
-            *usage.entry(name).or_insert(0) += 1;
+        if kept_columns.contains(col) {
+            *usage.entry(col).or_insert(0) += 1;
         }
     }
     usage.values().any(|&count| count > 1)

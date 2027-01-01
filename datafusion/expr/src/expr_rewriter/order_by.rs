@@ -160,6 +160,18 @@ fn rewrite_in_terms_of_projection(
             return Ok(Transformed::no(expr));
         };
 
+        // An output named "t.c1" is not the column `t.c1`, but a cast of it for
+        // example. Read the column itself if the input has it.
+        let mut uncast = &normalized_expr;
+        while let Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) =
+            uncast
+        {
+            uncast = expr;
+        }
+        if matches!(uncast, Expr::Column(c) if input.schema().has_column(c)) {
+            return Ok(Transformed::no(expr));
+        }
+
         // expr is an actual expr like min(t.c2), but we are looking
         // for a column with the same "MIN(C2)", so translate there
         let name = normalized_expr.schema_name().to_string();

@@ -6067,5 +6067,24 @@ physical_plan
 06)----------FilterExec: a@0 > 1
 07)------------DataSourceExec: partitions=1, partition_sizes=[1]
 
+# A common subexpression adds a projection below the aggregate or above it, which
+# has to keep both columns.
+# https://github.com/apache/datafusion/issues/26621
+query III
+SELECT a, a + 1, (a + 1) * 2 FROM group_by_duplicate_name
+GROUP BY CAST(a AS VARCHAR), a
+ORDER BY a;
+----
+1 2 4
+2 3 6
+
+query IIT
+SELECT a, a + 1, COALESCE(min('x'), CAST(a AS VARCHAR)) FROM group_by_duplicate_name
+GROUP BY CAST(a AS VARCHAR), a
+ORDER BY a;
+----
+1 2 x
+2 3 x
+
 statement ok
 DROP TABLE group_by_duplicate_name;
