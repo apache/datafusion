@@ -98,7 +98,7 @@ SELECT
   first_value(id ORDER BY l DESC NULLS LAST)
 FROM first_last_nested_key;
 ----
-2 1 2 1
+2 1 1 2
 
 query IIII
 SELECT
@@ -108,7 +108,7 @@ SELECT
   last_value(id ORDER BY l DESC NULLS LAST)
 FROM first_last_nested_key;
 ----
-1 2 1 2
+1 2 2 1
 
 query I
 SELECT id FROM first_last_nested_key ORDER BY ll;
@@ -116,21 +116,25 @@ SELECT id FROM first_last_nested_key ORDER BY ll;
 2
 1
 
-query error Uncomparable values
+query IIII
 SELECT
   first_value(id ORDER BY ll),
   first_value(id ORDER BY ll DESC),
   first_value(id ORDER BY ll NULLS FIRST),
   first_value(id ORDER BY ll DESC NULLS LAST)
 FROM first_last_nested_key;
+----
+2 1 1 2
 
-query error Uncomparable values
+query IIII
 SELECT
   last_value(id ORDER BY ll),
   last_value(id ORDER BY ll DESC),
   last_value(id ORDER BY ll NULLS FIRST),
   last_value(id ORDER BY ll DESC NULLS LAST)
 FROM first_last_nested_key;
+----
+1 2 2 1
 
 query I
 SELECT id FROM first_last_nested_key ORDER BY s;
@@ -146,7 +150,7 @@ SELECT
   first_value(id ORDER BY s DESC NULLS LAST)
 FROM first_last_nested_key;
 ----
-1 1 1 1
+2 1 1 2
 
 query IIII
 SELECT
@@ -156,7 +160,7 @@ SELECT
   last_value(id ORDER BY s DESC NULLS LAST)
 FROM first_last_nested_key;
 ----
-1 1 1 1
+1 2 2 1
 
 query I
 SELECT id FROM first_last_nested_key ORDER BY m;
@@ -172,7 +176,7 @@ SELECT
   first_value(id ORDER BY m DESC NULLS LAST)
 FROM first_last_nested_key;
 ----
-1 2 1 2
+2 1 1 2
 
 query IIII
 SELECT
@@ -182,7 +186,7 @@ SELECT
   last_value(id ORDER BY m DESC NULLS LAST)
 FROM first_last_nested_key;
 ----
-2 1 2 1
+1 2 2 1
 
 statement ok
 RESET datafusion.execution.batch_size;

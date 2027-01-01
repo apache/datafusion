@@ -25,6 +25,7 @@ use arrow::array::{
 use arrow::array::{
     ArrowPrimitiveType, BooleanArray, Datum, DictionaryArray, GenericListArray,
     Int32Array, Int64Array, MutableArrayData, PrimitiveArray, layout, make_array,
+    make_comparator,
 };
 use arrow::array::{LargeListViewArray, ListViewArray, MapArray, StructArray};
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
@@ -110,7 +111,70 @@ pub fn get_row_at_idx(columns: &[ArrayRef], idx: usize) -> Result<Vec<ScalarValu
         .collect()
 }
 
+/// Same as `value.data_type().is_nested()`, without building the [`DataType`].
+///
+/// The match has no catch-all arm, so that a new variant must choose its comparison.
+fn is_nested_scalar(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::List(_)
+        | ScalarValue::LargeList(_)
+        | ScalarValue::FixedSizeList(_)
+        | ScalarValue::ListView(_)
+        | ScalarValue::LargeListView(_)
+        | ScalarValue::Struct(_)
+        | ScalarValue::Map(_)
+        | ScalarValue::Union(..) => true,
+        ScalarValue::Dictionary(_, value) | ScalarValue::RunEndEncoded(_, _, value) => {
+            is_nested_scalar(value)
+        }
+        ScalarValue::Null
+        | ScalarValue::Boolean(..)
+        | ScalarValue::Float16(..)
+        | ScalarValue::Float32(..)
+        | ScalarValue::Float64(..)
+        | ScalarValue::Decimal32(..)
+        | ScalarValue::Decimal64(..)
+        | ScalarValue::Decimal128(..)
+        | ScalarValue::Decimal256(..)
+        | ScalarValue::Int8(..)
+        | ScalarValue::Int16(..)
+        | ScalarValue::Int32(..)
+        | ScalarValue::Int64(..)
+        | ScalarValue::UInt8(..)
+        | ScalarValue::UInt16(..)
+        | ScalarValue::UInt32(..)
+        | ScalarValue::UInt64(..)
+        | ScalarValue::Utf8(..)
+        | ScalarValue::Utf8View(..)
+        | ScalarValue::LargeUtf8(..)
+        | ScalarValue::Binary(..)
+        | ScalarValue::BinaryView(..)
+        | ScalarValue::FixedSizeBinary(..)
+        | ScalarValue::LargeBinary(..)
+        | ScalarValue::Date32(..)
+        | ScalarValue::Date64(..)
+        | ScalarValue::Time32Second(..)
+        | ScalarValue::Time32Millisecond(..)
+        | ScalarValue::Time64Microsecond(..)
+        | ScalarValue::Time64Nanosecond(..)
+        | ScalarValue::TimestampSecond(..)
+        | ScalarValue::TimestampMillisecond(..)
+        | ScalarValue::TimestampMicrosecond(..)
+        | ScalarValue::TimestampNanosecond(..)
+        | ScalarValue::IntervalYearMonth(..)
+        | ScalarValue::IntervalDayTime(..)
+        | ScalarValue::IntervalMonthDayNano(..)
+        | ScalarValue::DurationSecond(..)
+        | ScalarValue::DurationMillisecond(..)
+        | ScalarValue::DurationMicrosecond(..)
+        | ScalarValue::DurationNanosecond(..) => false,
+    }
+}
+
 /// This function compares two tuples depending on the given sort options.
+///
+/// The result agrees with an Arrow sort that uses the same options, also for nulls
+/// inside nested values.
 pub fn compare_rows(
     x: &[ScalarValue],
     y: &[ScalarValue],
@@ -124,7 +188,16 @@ pub fn compare_rows(
             (true, false, false) | (false, true, true) => Ordering::Greater,
             (true, false, true) | (false, true, false) => Ordering::Less,
             (false, false, _) => {
-                if sort_options.descending {
+                if is_nested_scalar(lhs) {
+                    // `try_cmp` has no sort options, so it cannot order the nulls inside
+                    // a nested value as an Arrow sort does
+                    let comparator = make_comparator(
+                        &lhs.to_array()?,
+                        &rhs.to_array()?,
+                        *sort_options,
+                    )?;
+                    comparator(0, 0)
+                } else if sort_options.descending {
                     rhs.try_cmp(lhs)?
                 } else {
                     lhs.try_cmp(rhs)?
@@ -1702,9 +1775,10 @@ mod tests {
     use super::*;
     use crate::ScalarValue::Null;
     use arrow::{
-        array::{Float64Array, Int32Array, NullArray, StringArray},
-        datatypes::{Int8Type, Int32Type, UInt8Type},
+        array::{Float64Array, Int32Array, NullArray, StringArray, UnionArray},
+        datatypes::{Fields, Int8Type, Int32Type, UInt8Type, UnionFields},
     };
+    use itertools::Itertools;
     #[cfg(feature = "sql")]
     use sqlparser::ast::Ident;
 
@@ -1719,6 +1793,101 @@ mod tests {
         let casted = ScalarValue::List(Arc::new(input)).cast_to(&target)?;
         assert_eq!(casted.data_type(), target);
         assert_eq!(casted.to_array_of_size(2)?.data_type(), &target);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compare_rows_agrees_with_arrow_for_nested_types() -> Result<()> {
+        let values = Arc::new(Int32Array::from(vec![None, Some(1), Some(2), None]));
+        let item = Arc::new(Field::new_list_field(DataType::Int32, true));
+        // [NULL], [1], [2, NULL], []
+        let offsets = OffsetBuffer::new(vec![0, 1, 2, 4, 4].into());
+        let list = Arc::new(ListArray::new(
+            Arc::clone(&item),
+            offsets.clone(),
+            Arc::clone(&values) as _,
+            None,
+        )) as ArrayRef;
+        let list_type = |inner| Arc::new(Field::new_list_field(inner, true));
+
+        let struct_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let b =
+            Arc::new(Int32Array::from(vec![Some(1), None, Some(1), None])) as ArrayRef;
+        let struct_array =
+            StructArray::new(struct_fields, vec![Arc::clone(&values) as _, b], None);
+
+        let entry_fields = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, true),
+        ]);
+        let entries = StructArray::new(
+            entry_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "a", "b"])),
+                Arc::clone(&values) as _,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", DataType::Struct(entry_fields), false)),
+            offsets,
+            entries,
+            None,
+            false,
+        );
+
+        let union_fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::List(Arc::clone(&item)), true),
+            ],
+        )?;
+        // NULL, 1, [2, NULL], []
+        let union = UnionArray::try_new(
+            union_fields,
+            vec![0, 0, 1, 1].into(),
+            None,
+            vec![Arc::clone(&values) as _, Arc::clone(&list)],
+        )?;
+
+        let arrays: Vec<ArrayRef> = vec![
+            arrow::compute::cast(&list, &DataType::LargeList(Arc::clone(&item)))?,
+            arrow::compute::cast(&list, &DataType::ListView(Arc::clone(&item)))?,
+            arrow::compute::cast(&list, &DataType::LargeListView(Arc::clone(&item)))?,
+            Arc::new(FixedSizeListArray::new(item, 1, values, None)),
+            Arc::new(ListArray::new(
+                list_type(list.data_type().clone()),
+                OffsetBuffer::new(vec![0, 1, 2, 3, 4].into()),
+                Arc::clone(&list),
+                None,
+            )),
+            list,
+            Arc::new(struct_array),
+            Arc::new(map),
+            Arc::new(union),
+        ];
+        for array in arrays {
+            for (descending, nulls_first) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let options = SortOptions::new(descending, nulls_first);
+                let arrow = make_comparator(&array, &array, options)?;
+                for (i, j) in (0..array.len()).cartesian_product(0..array.len()) {
+                    let left = ScalarValue::try_from_array(&array, i)?;
+                    let right = ScalarValue::try_from_array(&array, j)?;
+                    assert_eq!(
+                        compare_rows(&[left], &[right], &[options])?,
+                        arrow(i, j),
+                        "{} {options:?} rows {i} and {j}",
+                        array.data_type(),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
