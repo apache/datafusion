@@ -1286,7 +1286,7 @@ pub trait PhysicalPlanNodeExt: Sized {
     fn node(&self) -> &protobuf::PhysicalPlanNode;
 
     /// Compatibility helper for callers migrating to generator-owned encoding.
-    #[deprecated(note = "Match GenerateSeriesName directly instead")]
+    #[deprecated(since = "56.0.0", note = "Match GenerateSeriesName directly instead")]
     fn generate_series_name_to_str(name: protobuf::GenerateSeriesName) -> &'static str {
         match name {
             protobuf::GenerateSeriesName::GsGenerateSeries => "generate_series",
@@ -1295,7 +1295,10 @@ pub trait PhysicalPlanNodeExt: Sized {
     }
 
     /// Decode the legacy payload through the generator-owned implementation.
-    #[deprecated(note = "Use generate_series::proto::try_from_proto instead")]
+    #[deprecated(
+        since = "56.0.0",
+        note = "Use generate_series::proto::try_from_proto instead"
+    )]
     fn try_into_generate_series_physical_plan(
         &self,
         generate_series: &protobuf::GenerateSeriesNode,
@@ -1304,7 +1307,10 @@ pub trait PhysicalPlanNodeExt: Sized {
     }
 
     /// Compatibility helper for callers migrating to generator-owned encoding.
-    #[deprecated(note = "Use GenerateSeriesName variants directly instead")]
+    #[deprecated(
+        since = "56.0.0",
+        note = "Use GenerateSeriesName variants directly instead"
+    )]
     fn str_to_generate_series_name(name: &str) -> Result<protobuf::GenerateSeriesName> {
         match name {
             "generate_series" => Ok(protobuf::GenerateSeriesName::GsGenerateSeries),
@@ -1315,6 +1321,7 @@ pub trait PhysicalPlanNodeExt: Sized {
 
     /// Encode through the plan hook, preserving unsupported-generator fallback.
     #[deprecated(
+        since = "56.0.0",
         note = "Use ExecutionPlan::try_to_proto or AsExecutionPlan::try_from_physical_plan instead"
     )]
     fn try_from_lazy_memory_exec(
