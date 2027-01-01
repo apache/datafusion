@@ -4129,9 +4129,18 @@ mod tests {
     ) -> Result<()> {
         use arrow::compute::cast;
 
-        // Row `i` has key `i % 200`, so each key has two rows
+        // A filter can take the keys of each partition in batches of 8192 hashes,
+        // whatever the session `batch_size` is. Each partition has more keys than
+        // that, so the test covers full batches. With forced collisions all keys
+        // share one hash chain, which makes many keys too slow.
+        let num_keys = if cfg!(feature = "force_hash_collisions") {
+            200
+        } else {
+            10_000 * partitions as i64
+        };
+        // Row `i` has key `i % num_keys`, so each key has two rows
         let column = |f: fn(i64) -> Option<i64>| -> Int64Array {
-            (0..400).map(|i| f(i % 200)).collect()
+            (0..2 * num_keys).map(|i| f(i % num_keys)).collect()
         };
         let with_nulls: fn(i64) -> Option<i64> = |k| (k % 50 != 7).then_some(k * 2);
         let columns: Vec<ArrayRef> = match keys {
