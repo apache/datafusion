@@ -20,6 +20,7 @@ use super::exec::RegularBuildData;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, PartitionData, SharedBuildAccumulator,
+    build_keys,
 };
 use crate::joins::utils::{BuildProbeJoinMetrics, OnceFut};
 
@@ -152,6 +153,8 @@ impl HashJoinBuild {
                     .values
                     .iter()
                     .any(|array| array.logical_null_count() > 0),
+                num_distinct: data.map.num_of_distinct_key(),
+                keys: build_keys(data),
             };
             let report = match self.mode {
                 PartitionMode::Partitioned => PartitionBuildData::Partitioned {

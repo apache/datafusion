@@ -33,7 +33,6 @@ pub use partitioned_hash_eval::HashTableLookupExpr;
 pub use partitioned_hash_eval::{HashExpr, SeededRandomState};
 
 mod batched_join_processor;
-#[cfg_attr(not(test), expect(dead_code))]
 mod bloom_filter;
 mod build;
 mod exec;

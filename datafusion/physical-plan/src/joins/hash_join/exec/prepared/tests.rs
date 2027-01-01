@@ -847,8 +847,8 @@ async fn prepared_inlist_shares_accounted_build_buffers() -> Result<()> {
                     Arc::new(config),
                 )
                 .await?;
-            let PushdownStrategy::Map(_, bitmap) = map.build.membership() else {
-                panic!("expected hash-map membership");
+            let PushdownStrategy::Large(bitmap) = map.build.membership() else {
+                panic!("expected large membership");
             };
             let bitmap_bytes = bitmap.as_ref().map_or(0, |bitmap| bitmap.size());
             assert_eq!(map.reserved_bytes(), bytes + bitmap_bytes);
@@ -943,10 +943,9 @@ async fn prepared_byte_keys_use_hash_membership() -> Result<()> {
         assert!(prepared.build.bounds().is_none());
         assert!(matches!(
             prepared.build.membership(),
-            PushdownStrategy::Map(_, _)
+            PushdownStrategy::Large(_)
         ));
-        let map_bytes = prepared.build.map_reserved_bytes();
-        assert!(map_bytes > 0);
+        assert!(prepared.build.map_reserved_bytes() > 0);
         let task = with_probe_filter(base)?
             .builder()
             .with_prepared_build(prepared)
@@ -955,12 +954,12 @@ async fn prepared_byte_keys_use_hash_membership() -> Result<()> {
         assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let filter = Arc::clone(&task.dynamic_filter.as_ref().unwrap().filter);
         assert!(futures::poll!(Box::pin(filter.wait_complete())).is_ready());
+        let current = filter.current()?.to_string();
+        assert_eq!(current, "bloom_filter");
         drop(task);
-        // The published membership filter retains only the map's reservation,
-        // independently of the prepared payload and its typed build variant.
-        assert_eq!(pool.reserved(), map_bytes);
-        drop(filter);
+        // The published filter does not retain the prepared build
         assert_eq!(pool.reserved(), 0);
+        drop(filter);
     }
     Ok(())
 }

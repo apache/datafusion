@@ -32,6 +32,7 @@ use crate::joins::hash_join::exec::JoinLeftData;
 use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, PartitionData, SharedBuildAccumulator,
+    build_keys,
 };
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::AtRow;
@@ -678,6 +679,8 @@ impl HashJoinStream {
                 .values()
                 .iter()
                 .any(|array| array.logical_null_count() > 0),
+            num_distinct: left_data.map().num_of_distinct_key(),
+            keys: build_keys(left_data.build()),
         };
 
         let build_data = match self.mode {
@@ -1280,6 +1283,8 @@ mod tests {
                 pushdown: PushdownStrategy::Empty,
                 bounds: PartitionBounds::new(vec![]),
                 keys_have_null: false,
+                num_distinct: 0,
+                keys: Arc::new(|_| Ok(())),
             },
         }
     }
