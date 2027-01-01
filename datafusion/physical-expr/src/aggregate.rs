@@ -39,6 +39,7 @@ use datafusion_expr::expr::{
     AggregateFunction, AggregateFunctionParams, NullTreatment, physical_name,
 };
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{AggregateUDF, Expr, ReversedUDAF, SetMonotonicity};
 use datafusion_expr_common::accumulator::{Accumulator, AggregateMetrics};
 use datafusion_expr_common::groups_accumulator::GroupsAccumulator;
@@ -1049,16 +1050,84 @@ impl AggregateFunctionExpr {
         }
     }
 
-    /// Rewrites [`AggregateFunctionExpr`], with new expressions given. The argument should be consistent
-    /// with the return value of the [`AggregateFunctionExpr::all_expressions`] method.
-    /// Returns `Some(Arc<dyn AggregateExpr>)` if re-write is supported, otherwise returns `None`.
+    /// Rewrites the arguments and ordering expressions against the existing input schema.
+    ///
+    /// Returns `None` if the replacement expressions cannot be resolved or would change
+    /// the aggregate's output or state fields. The expression counts must match
+    /// [`Self::all_expressions`]. Use [`Self::try_with_new_expressions`] when the input
+    /// schema changes or the error is needed.
+    /// In particular, remapped column indices are resolved against the stored schema;
+    /// this method cannot validate replacements against a reordered input schema.
     pub fn with_new_expressions(
         &self,
         args: Vec<Arc<dyn PhysicalExpr>>,
         order_by_exprs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Option<AggregateFunctionExpr> {
+        self.try_with_new_expressions(args, order_by_exprs, Arc::new(self.schema.clone()))
+            .ok()
+    }
+
+    /// Rebuilds this aggregate against `schema` with new arguments and ordering expressions.
+    ///
+    /// All argument, ordering and accumulator fields are derived from the replacement
+    /// expressions and schema. The aggregate's name, display, output metadata, sort
+    /// options, DISTINCT, IGNORE NULLS and reversal are preserved.
+    ///
+    /// Returns an error if the expression counts differ from [`Self::all_expressions`],
+    /// the expressions cannot be resolved against `schema`, require coercion to match
+    /// the function's signature, or change the output or state fields. Replacement
+    /// arguments must already be coerced; this method does not insert casts. Validation
+    /// uses the declared signature and, where applicable, the UDAF's coercion hook;
+    /// it cannot validate arbitrary assumptions inside a custom accumulator.
+    /// Existing output metadata is preserved even if the arguments' metadata changes.
+    /// Construct a new [`AggregateExprBuilder`] for a transformation that intentionally
+    /// changes those fields.
+    ///
+    /// ```
+    /// # use arrow::datatypes::SchemaRef;
+    /// # use datafusion_common::Result;
+    /// # use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
+    /// # fn rebuild(aggregate: &AggregateFunctionExpr, schema: SchemaRef) -> Result<()> {
+    /// let expressions = aggregate.all_expressions();
+    /// let rebuilt = aggregate.try_with_new_expressions(
+    ///     expressions.args,
+    ///     expressions.order_by_exprs,
+    ///     schema,
+    /// )?;
+    /// assert_eq!(aggregate.field(), rebuilt.field());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_with_new_expressions(
+        &self,
+        args: Vec<Arc<dyn PhysicalExpr>>,
+        order_by_exprs: Vec<Arc<dyn PhysicalExpr>>,
+        schema: SchemaRef,
+    ) -> Result<Self> {
         if args.len() != self.args.len() || order_by_exprs.len() != self.order_bys.len() {
-            return None;
+            return internal_err!(
+                "Aggregate expression replacement requires {} arguments and {} ordering expressions, got {} and {}",
+                self.args.len(),
+                self.order_bys.len(),
+                args.len(),
+                order_by_exprs.len()
+            );
+        }
+
+        let arg_fields = args
+            .iter()
+            .map(|arg| arg.return_field(&schema))
+            .collect::<Result<Vec<_>>>()?;
+        let coerced_fields = fields_with_udf(&arg_fields, &self.fun)?;
+        if arg_fields.len() != coerced_fields.len()
+            || arg_fields
+                .iter()
+                .zip(&coerced_fields)
+                .any(|(actual, coerced)| actual.data_type() != coerced.data_type())
+        {
+            return internal_err!(
+                "Aggregate expression replacement requires arguments already coerced to the aggregate signature"
+            );
         }
 
         let new_order_bys = self
@@ -1070,25 +1139,29 @@ impl AggregateFunctionExpr {
                 options: req.options,
             })
             .collect();
-
-        Some(AggregateFunctionExpr {
-            fun: self.fun.clone(),
-            args,
-            // TODO: need to align arg_fields here with new args
-            //       https://github.com/apache/datafusion/issues/18149
-            arg_fields: self.arg_fields.clone(),
-            return_field: Arc::clone(&self.return_field),
-            name: self.name.clone(),
-            // TODO: Human name should be updated after re-write to not mislead
-            human_display: self.human_display.clone(),
-            schema: self.schema.clone(),
-            order_bys: new_order_bys,
-            ignore_nulls: self.ignore_nulls,
-            ordering_fields: self.ordering_fields.clone(),
-            is_distinct: self.is_distinct,
-            is_reversed: false,
-            input_fields: self.input_fields.clone(),
-        })
+        let mut builder = AggregateExprBuilder::new(Arc::new(self.fun.clone()), args)
+            .schema(schema)
+            .alias(self.name.clone())
+            .output_metadata(self.return_field_metadata())
+            .order_by(new_order_bys)
+            .with_ignore_nulls(self.ignore_nulls)
+            .with_distinct(self.is_distinct)
+            .with_reversed(self.is_reversed);
+        if let Some(human_display) = &self.human_display {
+            builder = builder.human_display(human_display.expression.clone());
+            if let Some(alias) = &human_display.alias {
+                builder = builder.human_display_alias(alias.clone());
+            }
+        }
+        let rewritten = builder.build()?;
+        if rewritten.field() != self.field()
+            || rewritten.state_fields()? != self.state_fields()?
+        {
+            return internal_err!(
+                "Aggregate expression replacement must preserve output and state fields"
+            );
+        }
+        Ok(rewritten)
     }
 
     /// If this function is max, return (output_field, true)
@@ -1359,6 +1432,327 @@ mod tests {
         let err = expr.create_accumulator().unwrap_err();
         assert!(err.message().contains("accumulator with 1 order_bys"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_rejects_invalid_expressions() -> Result<()> {
+        let expr = build_with_order_by(false)?;
+        let order = || vec![Arc::new(Column::new("k", 1)) as Arc<dyn PhysicalExpr>];
+        assert!(expr.with_new_expressions(vec![], order()).is_none());
+        assert!(
+            expr.with_new_expressions(expr.expressions(), vec![])
+                .is_none()
+        );
+        assert!(
+            expr.with_new_expressions(vec![Arc::new(Column::new("missing", 2))], order())
+                .is_none()
+        );
+        assert!(
+            expr.with_new_expressions(
+                expr.expressions(),
+                vec![Arc::new(Column::new("missing", 2))]
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_identity_preserves_contracts() -> Result<()> {
+        let expr = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::from(DefaultStateUdaf::new(false))),
+            vec![Arc::new(Column::new("v", 0))],
+        )
+        .schema(Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("k", DataType::Int64, false),
+        ])))
+        .alias("visible")
+        .human_display("default_state_udaf(v)")
+        .human_display_alias("visible")
+        .output_metadata(Some(test_metadata()))
+        .with_distinct(true)
+        .with_ignore_nulls(true)
+        .with_reversed(true)
+        .order_by(vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("k", 1)),
+            options: SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        }])
+        .build()?;
+        let all = expr.all_expressions();
+        let rewritten = expr
+            .with_new_expressions(all.args, all.order_by_exprs)
+            .unwrap();
+        assert!(rewritten.is_reversed());
+        assert!(rewritten.is_distinct());
+        assert!(rewritten.ignore_nulls());
+        assert_eq!(rewritten.field(), expr.field());
+        assert_eq!(rewritten.state_fields()?, expr.state_fields()?);
+        assert_eq!(rewritten.arg_fields, expr.arg_fields);
+        assert_eq!(rewritten.input_fields, expr.input_fields);
+        assert_eq!(rewritten.ordering_fields, expr.ordering_fields);
+        assert_eq!(rewritten.schema, expr.schema);
+        assert_eq!(rewritten.order_bys, expr.order_bys);
+        assert_eq!(rewritten.human_display(), expr.human_display());
+        assert_eq!(rewritten.human_display_alias(), expr.human_display_alias());
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_sliding_window_identity_preserves_contracts() -> Result<()> {
+        use crate::window::{SlidingAggregateWindowExpr, WindowExpr};
+        use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(
+                Arc::new(AggregateUDF::from(DefaultStateUdaf::new(true))),
+                vec![Arc::new(Column::new("v", 0))],
+            )
+            .schema(Arc::new(Schema::new(vec![Field::new(
+                "v",
+                DataType::Int64,
+                true,
+            )])))
+            .alias("window_alias")
+            .output_metadata(Some(test_metadata()))
+            .with_ignore_nulls(true)
+            .with_reversed(true)
+            .build()?,
+        );
+        let partition_by = aggregate.expressions();
+        let order_by = vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("v", 0)),
+            options: SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        }];
+        let frame = Arc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Rows,
+            WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
+            WindowFrameBound::CurrentRow,
+        ));
+        let window: Arc<dyn WindowExpr> = Arc::new(SlidingAggregateWindowExpr::new(
+            Arc::clone(&aggregate),
+            &partition_by,
+            &order_by,
+            Arc::clone(&frame),
+            None,
+        ));
+        let rewritten = window
+            .with_new_expressions(
+                window.expressions(),
+                window.partition_by().to_vec(),
+                window
+                    .order_by()
+                    .iter()
+                    .map(|sort| Arc::clone(&sort.expr))
+                    .collect(),
+            )
+            .expect("valid sliding-window identity replacement");
+        let sliding = rewritten
+            .as_any()
+            .downcast_ref::<SlidingAggregateWindowExpr>()
+            .unwrap();
+        let rebuilt = sliding.get_aggregate_expr();
+        assert!(rebuilt.is_reversed());
+        assert!(rebuilt.ignore_nulls());
+        assert_eq!(rebuilt.field(), aggregate.field());
+        assert_eq!(rebuilt.state_fields()?, aggregate.state_fields()?);
+        assert_eq!(rebuilt.arg_fields, aggregate.arg_fields);
+        assert_eq!(rebuilt.input_fields, aggregate.input_fields);
+        assert_eq!(rewritten.name(), window.name());
+        assert_eq!(rewritten.partition_by(), window.partition_by());
+        assert_eq!(rewritten.order_by(), window.order_by());
+        assert_eq!(rewritten.get_window_frame(), window.get_window_frame());
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_rejects_changed_output_and_state_contracts() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let expr = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::from(DefaultStateUdaf::new(false))),
+            vec![Arc::new(Column::new("v", 0))],
+        )
+        .schema(schema)
+        .alias("result")
+        .build()?;
+        assert!(
+            expr.with_new_expressions(vec![Arc::new(Column::new("s", 1))], vec![])
+                .is_none()
+        );
+        assert_eq!(expr.field().data_type(), &DataType::Int64);
+        Ok(())
+    }
+    #[test]
+    fn rewrite_refreshes_same_schema_fields() -> Result<()> {
+        let expr = build_with_order_by(false)?;
+        let rewritten = expr
+            .with_new_expressions(
+                vec![Arc::new(Column::new("k", 1))],
+                vec![Arc::new(Column::new("v", 0))],
+            )
+            .expect("same-typed columns preserve the result and state");
+        assert_eq!(
+            rewritten.arg_fields,
+            vec![Arc::clone(&expr.schema.fields()[1])]
+        );
+        assert_eq!(rewritten.input_fields, rewritten.arg_fields);
+        assert_ne!(rewritten.ordering_fields, expr.ordering_fields);
+        assert_eq!(rewritten.field(), expr.field());
+        assert_eq!(rewritten.state_fields()?, expr.state_fields()?);
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_rejects_changed_ordering_state() -> Result<()> {
+        let expr = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::from(DefaultStateUdaf::new(false))),
+            vec![Arc::new(Column::new("v", 0))],
+        )
+        .schema(Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("k", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ])))
+        .alias("result")
+        .order_by(vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("k", 1)),
+            options: SortOptions::default(),
+        }])
+        .build()?;
+        assert!(
+            expr.with_new_expressions(
+                expr.expressions(),
+                vec![Arc::new(Column::new("s", 2))]
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_recomputes_fields_with_extended_schema() -> Result<()> {
+        let expr = build_with_order_by(false)?;
+        let async_arg = Arc::new(
+            Field::new("__async_v", DataType::Int64, false).with_metadata(HashMap::from(
+                [("input".to_owned(), "metadata".to_owned())],
+            )),
+        );
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Arc::clone(&expr.schema.fields()[0]),
+                Arc::clone(&expr.schema.fields()[1]),
+                Arc::clone(&async_arg),
+                Arc::new(Field::new("__async_k", DataType::Int64, false)),
+            ],
+            HashMap::from([("raw".to_owned(), "extended".to_owned())]),
+        ));
+        let rewritten = expr.try_with_new_expressions(
+            vec![Arc::new(Column::new("__async_v", 2))],
+            vec![Arc::new(Column::new("__async_k", 3))],
+            Arc::clone(&schema),
+        )?;
+        assert_eq!(rewritten.arg_fields, vec![async_arg]);
+        assert!(expr.arg_fields[0].is_nullable());
+        assert!(!rewritten.arg_fields[0].is_nullable());
+        assert_eq!(rewritten.input_fields, rewritten.arg_fields);
+        assert_eq!(&rewritten.schema, schema.as_ref());
+        assert_ne!(rewritten.ordering_fields, expr.ordering_fields);
+        assert_eq!(rewritten.order_bys[0].options, expr.order_bys[0].options);
+        assert_eq!(rewritten.field(), expr.field());
+        assert_eq!(rewritten.state_fields()?, expr.state_fields()?);
+        assert_eq!(expr.schema.fields().len(), 2);
+        let all = rewritten.all_expressions();
+        assert!(
+            expr.try_with_new_expressions(
+                all.args,
+                all.order_by_exprs,
+                Arc::new(expr.schema.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            expr.try_with_new_expressions(vec![], vec![], schema)
+                .is_err()
+        );
+        Ok(())
+    }
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct InputFieldUdaf(Signature);
+
+    impl AggregateUDFImpl for InputFieldUdaf {
+        fn name(&self) -> &str {
+            "input_field_udaf"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+
+        fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+            Ok(Arc::clone(&arg_fields[0]))
+        }
+
+        fn accumulator(
+            &self,
+            _acc_args: AccumulatorArgs,
+        ) -> Result<Box<dyn Accumulator>> {
+            not_impl_err!("only field inference is used")
+        }
+    }
+
+    #[test]
+    fn rewrite_preserves_output_metadata_on_argument_change() -> Result<()> {
+        let field = |name: &str, origin: &str| {
+            Field::new(name, DataType::Int64, true)
+                .with_metadata(HashMap::from([("origin".to_owned(), origin.to_owned())]))
+        };
+        let schema = Arc::new(Schema::new(vec![field("v", "old"), field("k", "new")]));
+        let expr = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::from(InputFieldUdaf(Signature::any(
+                1,
+                Volatility::Immutable,
+            )))),
+            vec![Arc::new(Column::new("v", 0))],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("result")
+        .output_metadata(Some(FieldMetadata::from(HashMap::from([(
+            "origin".to_owned(),
+            "override".to_owned(),
+        )]))))
+        .build()?;
+        let identity = expr
+            .with_new_expressions(expr.expressions(), vec![])
+            .unwrap();
+        assert_eq!(identity.field(), expr.field());
+        assert_eq!(identity.field().metadata()["origin"], "override");
+        let rewritten = expr
+            .with_new_expressions(vec![Arc::new(Column::new("k", 1))], vec![])
+            .expect("output metadata overrides argument metadata");
+        assert_eq!(rewritten.arg_fields[0].metadata()["origin"], "new");
+        assert_eq!(rewritten.field(), expr.field());
+        assert_eq!(rewritten.state_fields()?, expr.state_fields()?);
+        let rewritten = expr.try_with_new_expressions(
+            vec![Arc::new(Column::new("k", 1))],
+            vec![],
+            schema,
+        )?;
+        assert_eq!(rewritten.field(), expr.field());
+        assert_eq!(rewritten.state_fields()?, expr.state_fields()?);
         Ok(())
     }
 }

@@ -95,3 +95,15 @@ select array_transform([1], v -> async_abs(v));
 
 statement ok
 set datafusion.sql_parser.dialect = generic;
+
+# Different aggregate arguments share one async column namespace.
+query III
+select sum(async_abs(x)), max(async_abs(x + 100)), sum(x) from data;
+----
+12 102 -8
+
+# Repeated calls and ordered aggregates preserve their own contracts.
+query ??I
+select array_agg(async_abs(x) order by x), array_agg(async_abs(x) order by x desc), count(*) from data;
+----
+[10, 2] [2, 10] 2
