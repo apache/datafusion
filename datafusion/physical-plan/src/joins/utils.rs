@@ -1166,7 +1166,8 @@ struct JoinSideRows {
 ///   null-safe keys whose opposite key has exactly zero NULLs.
 /// - `distinct_count` is capped at the input rows and at the non-null output rows
 ///   that carry the column. A key of a side that is not preserved keeps only values
-///   the opposite key also has, so the opposite distinct count caps it too.
+///   the opposite key also has, so the opposite distinct count caps it too, even
+///   when its own count is unknown.
 /// - `byte_size` scales with the rows that carry the column. The caller adds the
 ///   padded rows, whose size depends on the data type.
 /// - `sum_value` is dropped, because repeated rows make the input sum meaningless.
@@ -1221,7 +1222,9 @@ fn estimate_join_side_column_statistics(
         let mut max_distinct = side
             .input
             .map_or(non_null_rows, |rows| non_null_rows.min(rows));
-        if !side.preserved {
+        if is_key && !side.preserved {
+            let input_rows = side.input.map_or(Precision::Absent, Precision::Inexact);
+            column_stats.distinct_count = max_distinct_count(&input_rows, column_stats);
             for opposite in opposite_keys() {
                 if let Some(&distinct) =
                     max_distinct_count(&side.opposite_input, opposite).get_value()
@@ -4342,13 +4345,11 @@ mod tests {
                 expected_cardinality.clone()
             );
             // NULL keys never match, so the key columns hold no NULLs. Both keys
-            // hold the same values, at most one per input and output row.
+            // hold the same values, at most one per output row.
             let max_distinct = [
-                &Inexact(left_num_rows),
-                &Inexact(right_num_rows),
-                &left_col_stats[0].distinct_count,
-                &right_col_stats[0].distinct_count,
-                &expected_cardinality.unwrap_or(Absent),
+                max_distinct_count(&Inexact(left_num_rows), &left_col_stats[0]),
+                max_distinct_count(&Inexact(right_num_rows), &right_col_stats[0]),
+                expected_cardinality.unwrap_or(Absent),
             ]
             .into_iter()
             .filter_map(|count| count.get_value().copied())
@@ -4359,8 +4360,7 @@ mod tests {
                 .into_iter()
                 .map(|mut column_stats| {
                     column_stats.null_count = Exact(0);
-                    column_stats.distinct_count =
-                        column_stats.distinct_count.min(&Inexact(max_distinct));
+                    column_stats.distinct_count = Inexact(max_distinct);
                     column_stats
                 })
                 .collect();
@@ -4701,6 +4701,37 @@ mod tests {
                 assert_eq!(column.null_count, Inexact(2500), "{join_type}");
                 assert_eq!(column.distinct_count, Inexact(50), "{join_type}");
             }
+        }
+    }
+
+    #[test]
+    fn test_join_infers_unknown_key_distinct_count() {
+        // The right key's distinct count is unknown. Its range or the left key
+        // bounds the values that can match.
+        let on = vec![(
+            Arc::new(Column::new("k", 0)) as _,
+            Arc::new(Column::new("k", 0)) as _,
+        )];
+        let key = |max, distinct_count| {
+            let key = create_column_stats(Exact(1), Exact(max), distinct_count, Exact(0));
+            create_stats(Some(100), vec![key], true)
+        };
+        for (join_type, left_distinct, right_max, expected) in [
+            (JoinType::Inner, 1, 100, Inexact(1)),
+            (JoinType::Inner, 50, 5, Inexact(5)),
+            (JoinType::Left, 1, 100, Inexact(1)),
+            (JoinType::Right, 1, 100, Absent),
+        ] {
+            let stats = estimate_join_cardinality(
+                &join_type,
+                key(100, Exact(left_distinct)),
+                key(right_max, Absent),
+                &on,
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            let distinct_count = stats.column_statistics[1].distinct_count;
+            assert_eq!(distinct_count, expected, "{join_type} {right_max}");
         }
     }
 
@@ -5279,22 +5310,56 @@ mod tests {
         ];
 
         let cases = vec![
-            // Join type, expected cardinality, distinct counts of a, b, c and d
+            // Join type, expected cardinality, distinct counts of a, b, x, c, d and y.
+            // The counts of x and y stay unknown where their side is preserved.
             //
             // When an inner join is disjoint, that means it won't
             // produce any rows.
-            (JoinType::Inner, 0, [0, 0, 0, 0]),
+            (JoinType::Inner, 0, [Inexact(0); 6]),
             // But left/right outer joins will produce at least
             // the amount of rows from the left/right side.
-            (JoinType::Left, 1000, [100, 500, 0, 0]),
-            (JoinType::Right, 2000, [0, 0, 50, 2000]),
+            (
+                JoinType::Left,
+                1000,
+                [
+                    Inexact(100),
+                    Inexact(500),
+                    Absent,
+                    Inexact(0),
+                    Inexact(0),
+                    Inexact(0),
+                ],
+            ),
+            (
+                JoinType::Right,
+                2000,
+                [
+                    Inexact(0),
+                    Inexact(0),
+                    Inexact(0),
+                    Inexact(50),
+                    Inexact(2000),
+                    Absent,
+                ],
+            ),
             // And a full outer join will produce at least the combination
             // of the rows above (minus the cardinality of the inner join, which
             // is 0).
-            (JoinType::Full, 3000, [100, 500, 50, 2000]),
+            (
+                JoinType::Full,
+                3000,
+                [
+                    Inexact(100),
+                    Inexact(500),
+                    Absent,
+                    Inexact(50),
+                    Inexact(2000),
+                    Absent,
+                ],
+            ),
         ];
 
-        for (join_type, expected_num_rows, [a, b, c, d]) in cases {
+        for (join_type, expected_num_rows, distinct_counts) in cases {
             let partial_join_stats = estimate_join_cardinality(
                 &join_type,
                 create_stats(Some(1000), left_col_stats.clone(), true),
@@ -5305,8 +5370,8 @@ mod tests {
             .unwrap();
             assert_eq!(partial_join_stats.num_rows, expected_num_rows);
             let mut expected = [left_col_stats.clone(), right_col_stats.clone()].concat();
-            for (idx, distinct_count) in [(0, a), (1, b), (3, c), (4, d)] {
-                expected[idx].distinct_count = Inexact(distinct_count);
+            for (column, distinct_count) in expected.iter_mut().zip(distinct_counts) {
+                column.distinct_count = distinct_count;
             }
             assert_eq!(
                 without_null_counts(partial_join_stats.column_statistics),

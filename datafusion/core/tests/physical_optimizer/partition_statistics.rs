@@ -1602,7 +1602,7 @@ mod test {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Absent,
+                    distinct_count: Precision::Inexact(2),
                     byte_size: Precision::Inexact(8),
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
@@ -1625,7 +1625,7 @@ mod test {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Absent,
+                    distinct_count: Precision::Inexact(2),
                     byte_size: Precision::Inexact(8),
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
@@ -1683,7 +1683,7 @@ mod test {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Absent,
+                    distinct_count: Precision::Inexact(2),
                     byte_size: Precision::Inexact(8),
                 },
                 // Left date column: partition 0 only (2025-03-01..2025-03-02)
@@ -1705,7 +1705,7 @@ mod test {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Absent,
+                    distinct_count: Precision::Inexact(2),
                     byte_size: Precision::Inexact(8),
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
@@ -1762,7 +1762,7 @@ mod test {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Absent,
+                    distinct_count: Precision::Inexact(4),
                     byte_size: Precision::Inexact(16),
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
@@ -1784,7 +1784,7 @@ mod test {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
-                    distinct_count: Precision::Absent,
+                    distinct_count: Precision::Inexact(4),
                     byte_size: Precision::Inexact(16),
                 },
                 // Right date column: all partitions (2025-03-01..2025-03-04)
