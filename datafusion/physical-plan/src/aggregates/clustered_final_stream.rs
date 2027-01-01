@@ -57,8 +57,9 @@ enum ExecutionStage {
     MergingSpills(SendableRecordBatchStream),
 }
 
-/// Maximum consecutive zero-progress replay passes allowed when other consumers
-/// hold memory in the pool, preventing infinite re-spill loops if a peer stalls.
+/// Replay passes in a row that may end without merging a row or shrinking a
+/// batch. Memory can still free up between passes, when the merge drops its
+/// buffers or another consumer finishes.
 const MAX_STALLED_REPLAY_PASSES: usize = 8;
 
 /// Monotonic progress tracker for spill-replay passes.
@@ -228,7 +229,6 @@ impl ClusteredFinalAggregateStream {
     pub(in crate::aggregates) fn new_for_replay(
         agg: &AggregateExec,
         context: &Arc<TaskContext>,
-        _partition: usize,
         input: SendableRecordBatchStream,
         baseline_metrics: BaselineMetrics,
         metrics: ClusteredAggregateTableMetrics,
@@ -283,7 +283,12 @@ impl ClusteredFinalAggregateStream {
         )?;
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(table.memory_size())?;
+        match reservation.try_grow(table.memory_size()) {
+            // Replay reserves the table again with its first batch, where a
+            // refusal spills and retries.
+            Err(DataFusionError::ResourcesExhausted(_)) if replay_progress.is_some() => {}
+            result => result?,
+        }
 
         Ok(Self {
             reservation,
@@ -431,6 +436,22 @@ impl Aggregating {
         }
     }
 
+    fn resize_after_spill(
+        reservation: &MemoryReservation,
+        table_size: usize,
+        is_replay: bool,
+    ) -> Result<()> {
+        match reservation.try_resize(table_size) {
+            // Replay can skip its initial table reservation in `build()` and
+            // later spill with `reservation.size() < table_size`, making this
+            // resize a growth. Ignore refusal and retry on the next batch.
+            Err(DataFusionError::ResourcesExhausted(_)) if is_replay => Ok(()),
+            result => result.map_err(|e| {
+                e.context("Decreasing allocation after spilling should succeed")
+            }),
+        }
+    }
+
     /// Merges partial states until final results are ready or spill replay begins.
     async fn handle_stage(
         mut self,
@@ -466,7 +487,11 @@ impl Aggregating {
                             is_replay,
                             self.table.take_state_batch()?,
                         )?;
-                        reservation.try_resize(self.table.memory_size())?;
+                        Self::resize_after_spill(
+                            reservation,
+                            self.table.memory_size(),
+                            is_replay,
+                        )?;
                     }
                     if let Err(retry_err) = reservation.try_grow(batch_memory) {
                         // The batch itself cannot fit into the pool even with an empty table.
@@ -516,12 +541,10 @@ impl Aggregating {
                                 is_replay,
                                 self.table.take_state_batch()?,
                             )?;
-                            reservation.try_resize(self.table.memory_size()).map_err(
-                                |e| {
-                                    e.context(
-                                        "Decreasing allocation after spilling should succeed",
-                                    )
-                                },
+                            Self::resize_after_spill(
+                                reservation,
+                                self.table.memory_size(),
+                                is_replay,
                             )?;
                             continue;
                         }
@@ -530,9 +553,21 @@ impl Aggregating {
                 Err(e) => return Err(e),
             };
 
-            if self.spill_context.as_ref().is_some_and(|s| s.has_spills()) {
+            if let Some(spill_context) =
+                self.spill_context.as_mut().filter(|s| s.has_spills())
+            {
                 // Spilled groups may recur, so all remaining states must go
                 // through replay before any more final results can be emitted.
+                if self.replay_progress.is_some() && self.table.num_groups() > 1 {
+                    // Hold one group, as when emitting: `memory_size` runs per batch
+                    // and its cost grows with the states in the table.
+                    spill_context.append_sorted_spill(self.table.take_state_batch()?)?;
+                    Self::resize_after_spill(
+                        reservation,
+                        self.table.memory_size(),
+                        true,
+                    )?;
+                }
                 continue;
             }
             let Some(batch) = self.table.take_completed_result_batch()? else {
@@ -547,12 +582,10 @@ impl Aggregating {
                             }
                             spill_context
                                 .append_sorted_spill(self.table.take_state_batch()?)?;
-                            reservation.try_resize(self.table.memory_size()).map_err(
-                                |e| {
-                                    e.context(
-                                        "Decreasing allocation after spilling should succeed",
-                                    )
-                                },
+                            Self::resize_after_spill(
+                                reservation,
+                                self.table.memory_size(),
+                                true,
                             )?;
                             continue;
                         }
@@ -577,12 +610,10 @@ impl Aggregating {
                         }
                         spill_context
                             .append_sorted_spill(self.table.take_state_batch()?)?;
-                        reservation.try_resize(self.table.memory_size()).map_err(
-                            |e| {
-                                e.context(
-                                    "Decreasing allocation after spilling should succeed",
-                                )
-                            },
+                        Self::resize_after_spill(
+                            reservation,
+                            self.table.memory_size(),
+                            true,
                         )?;
                     } else {
                         return Err(table_oom);
@@ -728,7 +759,9 @@ mod tests {
     use crate::common::collect;
     use crate::test::TestMemoryExec;
     use arrow::array::{ArrayRef, Int64Array, StringArray, StringViewArray};
+    use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::resources_err;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
@@ -740,6 +773,9 @@ mod tests {
     use futures::channel::mpsc;
     use futures::{FutureExt, TryStreamExt};
     use std::collections::BTreeMap;
+    use std::fmt::{Display, Formatter};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Clone, Copy)]
     enum Finish {
@@ -1627,6 +1663,202 @@ mod tests {
             "expected replay to coalesce into a sorted spill before succeeding"
         );
         assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Refuses the requests numbered `refused`, and all that exceed `limit`.
+    #[derive(Debug)]
+    struct RefusingPool {
+        reserved: AtomicUsize,
+        requests: AtomicUsize,
+        refused: Range<usize>,
+        limit: AtomicUsize,
+        /// Most bytes reserved since the last refusal.
+        peak: AtomicUsize,
+        respilled_rows: AtomicUsize,
+    }
+
+    impl Display for RefusingPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.name())
+        }
+    }
+
+    impl MemoryPool for RefusingPool {
+        fn name(&self) -> &str {
+            "refusing"
+        }
+
+        fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+            let reserved =
+                self.reserved.fetch_add(additional, Ordering::Relaxed) + additional;
+            self.peak.fetch_max(reserved, Ordering::Relaxed);
+        }
+
+        fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+            self.reserved.fetch_sub(shrink, Ordering::Relaxed);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            let request = self.requests.fetch_add(1, Ordering::Relaxed);
+            if self.refused.contains(&request)
+                || self.reserved() + additional > self.limit.load(Ordering::Relaxed)
+            {
+                self.peak.store(self.reserved(), Ordering::Relaxed);
+                return resources_err!("refused request {request} of {additional} bytes");
+            }
+            self.grow(reservation, additional);
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.reserved.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Replays `runs` in a pool that refuses the requests numbered `refused`, and
+    /// whose limit drops to `limit` bytes after the first output batch. Returns
+    /// the sums and the pool.
+    async fn replay_with_refusals(
+        runs: &[RecordBatch],
+        batch_size: usize,
+        refused: Range<usize>,
+        limit: usize,
+    ) -> Result<(BTreeMap<String, i64>, Arc<RefusingPool>)> {
+        let (plan, state) = string_sum_final_plan()?;
+        let pool = Arc::new(RefusingPool {
+            reserved: AtomicUsize::new(0),
+            requests: AtomicUsize::new(0),
+            refused,
+            limit: AtomicUsize::new(usize::MAX),
+            peak: AtomicUsize::new(0),
+            respilled_rows: AtomicUsize::new(0),
+        });
+        let memory_pool = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(batch_size))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&memory_pool))
+                        .build_arc()?,
+                ),
+        );
+        let mut spill = AggregateSpill::try_new(
+            "TestReplayRefusals",
+            &plan,
+            &context,
+            0,
+            batch_size,
+            &GroupClusteringMode::None,
+            &state,
+            SpillMetrics::new(&plan.metrics, 0),
+        )?;
+        for run in runs {
+            spill.sort_and_spill(Some(run.clone()))?;
+        }
+        let mut stream = spill.into_replay_stream(
+            &BaselineMetrics::new(&plan.metrics, 0),
+            ClusteredAggregateTableMetrics::new(&plan, 0),
+            MemoryConsumer::new("replay").register(&memory_pool),
+        )?;
+        let mut output = vec![];
+        while let Some(batch) = stream.next().await.transpose()? {
+            output.push(batch);
+            pool.limit.store(limit, Ordering::Relaxed);
+        }
+        let input_rows = runs.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let spilled_rows = plan.metrics.clone_inner().spilled_rows().unwrap_or(0);
+        pool.respilled_rows
+            .store(spilled_rows - input_rows, Ordering::Relaxed);
+        assert_eq!(pool.reserved(), 0);
+        Ok((collect_string_sums(&output), pool))
+    }
+
+    /// Two refusals in a row, at any point of the replay, only cost another pass.
+    #[tokio::test]
+    async fn spill_replay_survives_refusal_of_any_request() -> Result<()> {
+        let (_, state) = string_sum_final_plan()?;
+        let many_rows_per_batch = vec![
+            padded_state_batch(&state, "a", 0, 32, 0, 1),
+            padded_state_batch(&state, "z", 0, 16, 32 * 1024, 1),
+            padded_state_batch(&state, "z", 0, 16, 32 * 1024, 2),
+        ];
+        let one_row_per_batch = vec![
+            padded_state_batch(&state, "a", 0, 3, 128 * 1024, 1),
+            padded_state_batch(&state, "a", 1, 3, 128 * 1024, 2),
+        ];
+        let narrow_one_row = vec![padded_state_batch(&state, "a", 0, 1, 0, 1)];
+        for (runs, batch_size) in [(many_rows_per_batch, 32), (one_row_per_batch, 1)] {
+            let (expected, pool) =
+                replay_with_refusals(&runs, batch_size, 0..0, usize::MAX).await?;
+            for first in 0..pool.requests.load(Ordering::Relaxed) {
+                let (sums, _) =
+                    replay_with_refusals(&runs, batch_size, first..first + 2, usize::MAX)
+                        .await?;
+                assert_eq!(sums, expected, "refused request {first}");
+            }
+        }
+        // Refusing the initial table reservation plus subsequent requests can make
+        // the post-spill table resize a growth on a narrow batch.
+        let (expected, _) =
+            replay_with_refusals(&narrow_one_row, 1, 0..0, usize::MAX).await?;
+        let (sums, _) =
+            replay_with_refusals(&narrow_one_row, 1, 0..3, usize::MAX).await?;
+        assert_eq!(sums, expected, "refused narrow initial requests 0..3");
+        Ok(())
+    }
+
+    /// 1 MiB batches of 32 KiB rows can only be replayed in 100 KiB once they are
+    /// split, because the memory the merge releases does not come back.
+    #[tokio::test]
+    async fn spill_replay_splits_batches_while_pool_stays_tight() -> Result<()> {
+        let (_, state) = string_sum_final_plan()?;
+        let runs = [
+            padded_state_batch(&state, "a", 0, 32, 0, 1),
+            padded_state_batch(&state, "z", 0, 32, 32 * 1024, 1),
+            padded_state_batch(&state, "z", 0, 32, 32 * 1024, 2),
+        ];
+        let (sums, _) = replay_with_refusals(&runs, 32, 0..0, 100 * 1024).await?;
+        assert_eq!(sums.len(), 64);
+        for (key, sum) in &sums {
+            let expected = if key.starts_with("a_") { 1 } else { 3 };
+            assert_eq!(*sum, expected, "unexpected sum for key {key}");
+        }
+        Ok(())
+    }
+
+    /// After a refusal the table holds one group, not every group that follows:
+    /// `memory_size` runs per batch and its cost grows with the states it holds.
+    #[tokio::test]
+    async fn spill_replay_holds_one_group_after_refusal() -> Result<()> {
+        let (_, state) = string_sum_final_plan()?;
+        let runs = [padded_state_batch(&state, "a", 0, 32, 128 * 1024, 1)];
+        let (sums, pool) = replay_with_refusals(&runs, 1, 1..3, usize::MAX).await?;
+        assert_eq!(sums.len(), 32);
+        let peak = pool.peak.load(Ordering::Relaxed);
+        assert!(
+            peak < 1024 * 1024,
+            "{peak} bytes reserved after the refusal"
+        );
+        Ok(())
+    }
+
+    /// States of one group that arrive after a refusal are still merged, so the
+    /// next pass reads one row instead of eleven.
+    #[tokio::test]
+    async fn spill_replay_merges_one_group_after_refusal() -> Result<()> {
+        let (_, state) = string_sum_final_plan()?;
+        let row = padded_state_batch(&state, "a", 0, 1, 128 * 1024, 1);
+        let runs = [concat_batches(&state, &vec![row; 12])?];
+        let (sums, pool) = replay_with_refusals(&runs, 1, 1..3, usize::MAX).await?;
+        assert_eq!(sums.values().copied().collect::<Vec<_>>(), [12]);
+        // The refused row and the merged rest.
+        assert_eq!(pool.respilled_rows.load(Ordering::Relaxed), 2);
         Ok(())
     }
 }

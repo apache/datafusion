@@ -148,7 +148,8 @@ impl AggregateSpill {
     /// contiguous. Spill files are sorted by those columns first, followed by
     /// the remaining ones. Existing output sort options are retained so replay
     /// preserves any advertised ordering as well as group clustering.
-    /// Full group clustering aggregates in bounded memory and never spills.
+    /// Full group clustering does not spill during normal execution, while
+    /// replay streams built via [`Self::into_replay_stream`] can spill.
     ///
     /// `spill_schema` is the schema of the intermediate state batches.
     #[expect(clippy::too_many_arguments)]
@@ -361,26 +362,8 @@ impl AggregateSpill {
         let mut cursor = 0;
         while cursor < rows {
             let max_rows = self.batch_size.max(1).min(rows - cursor);
-            let chunk_rows = if let Some(row_bytes) = row_sizes.fixed() {
-                (self.spill_batch_target_bytes / row_bytes.max(1))
-                    .max(1)
-                    .min(max_rows)
-            } else if row_sizes.max_row().saturating_mul(max_rows)
-                <= self.spill_batch_target_bytes
-            {
-                max_rows
-            } else {
-                let mut bytes = 0usize;
-                let mut count = 0;
-                for offset in 0..max_rows {
-                    bytes = bytes.saturating_add(row_sizes.row(cursor + offset));
-                    if offset > 0 && bytes > self.spill_batch_target_bytes {
-                        break;
-                    }
-                    count += 1;
-                }
-                count
-            };
+            let chunk_rows = row_sizes
+                .rows_within(cursor..cursor + max_rows, self.spill_batch_target_bytes);
 
             let slice = state_batch.slice(cursor, chunk_rows);
             let chunk = if !row_sizes.compacted_columns().is_empty() {
@@ -464,7 +447,7 @@ impl AggregateSpill {
         let Self {
             replay_agg,
             context,
-            partition,
+            partition: _,
             batch_size,
             spill_expr,
             spill_manager,
@@ -509,7 +492,6 @@ impl AggregateSpill {
         let replay = ClusteredFinalAggregateStream::new_for_replay(
             &replay_agg,
             &context,
-            partition,
             merged,
             baseline_metrics.clone(),
             metrics,
