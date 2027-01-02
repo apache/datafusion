@@ -99,8 +99,9 @@ logical_plan
 04)------TableScan: sum_simplify_t projection=[column1]
 physical_plan
 01)ProjectionExec: expr=[sum(sum_simplify_t.column1)@0 + count(sum_simplify_t.column1)@1 as sum(sum_simplify_t.column1 + Int64(1)), sum(sum_simplify_t.column1)@0 + 2 * count(sum_simplify_t.column1)@1 as sum(sum_simplify_t.column1 + Int64(2))]
-02)--AggregateExec: mode=Single, gby=[], aggr=[sum(sum_simplify_t.column1), count(sum_simplify_t.column1)]
-03)----DataSourceExec: partitions=1, partition_sizes=[1]
+02)--ProjectionExec: expr=[sum(sum_simplify_t.column1)@0 as sum(sum_simplify_t.column1), 3 as count(sum_simplify_t.column1)]
+03)----AggregateExec: mode=Single, gby=[], aggr=[sum(sum_simplify_t.column1)]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
 CREATE TABLE sum_simplify_decimal_interval_t AS
@@ -158,8 +159,9 @@ logical_plan
 04)------TableScan: sum_simplify_t projection=[column1]
 physical_plan
 01)ProjectionExec: expr=[sum(sum_simplify_t.column1)@0 + count(sum_simplify_t.column1)@1 as sum(Int64(1) + sum_simplify_t.column1), sum(sum_simplify_t.column1)@0 + 2 * count(sum_simplify_t.column1)@1 as sum(sum_simplify_t.column1 + Int64(2))]
-02)--AggregateExec: mode=Single, gby=[], aggr=[sum(sum_simplify_t.column1), count(sum_simplify_t.column1)]
-03)----DataSourceExec: partitions=1, partition_sizes=[1]
+02)--ProjectionExec: expr=[sum(sum_simplify_t.column1)@0 as sum(sum_simplify_t.column1), 3 as count(sum_simplify_t.column1)]
+03)----AggregateExec: mode=Single, gby=[], aggr=[sum(sum_simplify_t.column1)]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # DISTINCT aggregates with different arguments
 query II
@@ -324,8 +326,8 @@ logical_plan
 04)------TableScan: sum_simplify_t projection=[column1]
 physical_plan
 01)ProjectionExec: expr=[__common_expr_1@0 as sum(Int64(1) + sum_simplify_t.column1), __common_expr_1@0 as sum(sum_simplify_t.column1 + Int64(1))]
-02)--ProjectionExec: expr=[sum(sum_simplify_t.column1)@0 + count(sum_simplify_t.column1)@1 as __common_expr_1]
-03)----AggregateExec: mode=Single, gby=[], aggr=[sum(sum_simplify_t.column1), count(sum_simplify_t.column1)]
+02)--ProjectionExec: expr=[sum(sum_simplify_t.column1)@0 + 3 as __common_expr_1]
+03)----AggregateExec: mode=Single, gby=[], aggr=[sum(sum_simplify_t.column1)]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Checks unsigned overflow edge case from PR discussion using transformed SUM arguments.
@@ -357,9 +359,10 @@ logical_plan
 physical_plan
 01)ProjectionExec: expr=[arrow_typeof(sum(tbl.val + Int64(1))@0) as arrow_typeof(sum(tbl.val + Int64(1))), sum(tbl.val + Int64(1))@0 as sum(tbl.val + Int64(1)), sum(tbl.val + Int64(2))@1 as sum(tbl.val + Int64(2))]
 02)--ProjectionExec: expr=[sum(tbl.val)@0 + count(tbl.val)@1 as sum(tbl.val + Int64(1)), sum(tbl.val)@0 + 2 * count(tbl.val)@1 as sum(tbl.val + Int64(2))]
-03)----AggregateExec: mode=Single, gby=[], aggr=[sum(tbl.val), count(tbl.val)]
-04)------ProjectionExec: expr=[CAST(val@0 AS Int64) as __common_expr_2]
-05)--------DataSourceExec: partitions=1, partition_sizes=[2]
+03)----ProjectionExec: expr=[sum(tbl.val)@0 as sum(tbl.val), 2 as count(tbl.val)]
+04)------AggregateExec: mode=Single, gby=[], aggr=[sum(tbl.val)]
+05)--------ProjectionExec: expr=[CAST(val@0 AS Int64) as __common_expr_2]
+06)----------DataSourceExec: partitions=1, partition_sizes=[2]
 
 # Checks equivalent rewritten form (SUM + COUNT terms) matches transformed SUM semantics.
 query RR
@@ -377,8 +380,8 @@ logical_plan
 04)------TableScan: tbl projection=[val]
 physical_plan
 01)ProjectionExec: expr=[__common_expr_1@0 + CAST(count(tbl.val)@1 AS Decimal128(20, 0)) as sum(tbl.val) + Int64(1) * count(tbl.val), __common_expr_1@0 + CAST(2 * count(tbl.val)@1 AS Decimal128(20, 0)) as sum(tbl.val) + Int64(2) * count(tbl.val)]
-02)--ProjectionExec: expr=[CAST(sum(tbl.val)@0 AS Decimal128(20, 0)) as __common_expr_1, count(tbl.val)@1 as count(tbl.val)]
-03)----AggregateExec: mode=Single, gby=[], aggr=[sum(tbl.val), count(tbl.val)]
+02)--ProjectionExec: expr=[CAST(sum(tbl.val)@0 AS Decimal128(20, 0)) as __common_expr_1, 2 as count(tbl.val)]
+03)----AggregateExec: mode=Single, gby=[], aggr=[sum(tbl.val)]
 04)------DataSourceExec: partitions=1, partition_sizes=[2]
 
 statement ok
