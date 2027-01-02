@@ -157,7 +157,10 @@ impl PhysicalOptimizerRule for JoinSelection {
             Box::new(hash_join_swap_subrule),
         ];
         let new_plan = plan
-            .transform_up(|p| apply_subrules(p, &subrules, context.config_options()))
+            .transform_down_up(
+                |p| crate::join_key_bounds::restrict(p, context),
+                |p| apply_subrules(p, &subrules, context.config_options()),
+            )
             .data()?;
         new_plan
             .transform_up(|plan| statistical_join_selection_subrule(plan, context))

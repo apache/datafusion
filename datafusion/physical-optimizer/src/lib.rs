@@ -22,6 +22,7 @@ pub mod ensure_requirements;
 // modules keep their public paths.
 pub use ensure_requirements::{enforce_distribution, enforce_sorting};
 pub mod filter_pushdown;
+mod join_key_bounds;
 pub mod join_selection;
 pub mod limit_pushdown;
 pub mod limit_pushdown_past_window;
