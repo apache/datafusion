@@ -33,6 +33,9 @@ pub(crate) fn uses_argument_fields(expr: &Expr) -> bool {
     matches!(expr, Expr::ScalarFunction(function) if function.func.uses_argument_fields())
 }
 
+/// Check this before substituting columns or moving an expression to a new
+/// input. Equal values can have different field names, nullability, or metadata.
+/// If a call observes those fields, preserve them or skip the rewrite.
 pub(crate) fn has_field_sensitive_call(expr: &Expr) -> bool {
     expr.exists(|node| Ok(uses_argument_fields(node)))
         .expect("expression traversal is infallible")

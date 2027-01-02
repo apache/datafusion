@@ -914,6 +914,16 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// are otherwise unspecified and may change during simplification or
     /// physical planning.
     ///
+    /// Returning `true` limits logical optimizations, even for functions that
+    /// only read metadata. The optimizer:
+    ///
+    /// * Keeps predicates containing the call above their input instead of
+    ///   pushing them into a table scan or inferring them on another join key.
+    /// * Does not merge a projection containing the call with the one below it.
+    /// * Does not push TopK through a join if a sort key contains the call.
+    /// * Skips the call's arguments during common subexpression elimination
+    ///   and leaf extraction. Repeated calls can still be shared as a whole.
+    ///
     /// The default is `false`, allowing value-preserving optimizations.
     /// Using input types or nullability to infer the return field does not,
     /// by itself, require opting in.
