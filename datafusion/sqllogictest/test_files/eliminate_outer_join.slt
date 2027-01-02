@@ -977,7 +977,7 @@ logical_plan
 03)----TableScan: t1 projection=[a]
 04)----Projection: t3.x
 05)------Filter: __datafusion_extracted_1 > Int64(5)
-06)--------Projection: get_field(t3.s, Utf8("v")) AS __datafusion_extracted_1, t3.x
+06)--------Projection: t3.x, get_field(t3.s, Utf8("v")) AS __datafusion_extracted_1
 07)----------TableScan: t3 projection=[x, s]
 
 # The struct is never NULL, but its field can be. The CASE is nullable, so the

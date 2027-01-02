@@ -129,7 +129,7 @@ fn optimize_projections(
     // their parents' required indices.
     match plan {
         LogicalPlan::Projection(proj) => {
-            return merge_consecutive_projections(proj)?
+            return merge_consecutive_projections(proj, &indices)?
                 .transform_data(|proj| {
                     rewrite_projection_given_requirements(proj, config, &indices)
                 })?
@@ -574,6 +574,8 @@ fn optimize_subqueries(
 /// # Parameters
 ///
 /// * `proj` - A reference to the `Projection` to be merged.
+/// * `indices` - The expressions of `proj` that its parent requires. The caller must
+///   remove the other expressions afterwards.
 ///
 /// # Returns
 ///
@@ -583,7 +585,10 @@ fn optimize_subqueries(
 ///   merged projection.
 /// - `Ok(None)`: Signals that merge is not beneficial (and has not taken place).
 /// - `Err(error)`: An error occurred during the function call.
-fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Projection>> {
+fn merge_consecutive_projections(
+    proj: Projection,
+    indices: &RequiredIndices,
+) -> Result<Transformed<Projection>> {
     // Collapse the whole chain in one pass; otherwise an N-deep chain needs
     // N outer optimizer passes to fully fold.
     let mut current = proj;
@@ -591,7 +596,7 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
     loop {
         let Transformed {
             data, transformed, ..
-        } = merge_consecutive_projections_one_level(current)?;
+        } = merge_consecutive_projections_one_level(current, indices)?;
         current = data;
         if !transformed {
             break;
@@ -607,6 +612,7 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
 
 fn merge_consecutive_projections_one_level(
     proj: Projection,
+    indices: &RequiredIndices,
 ) -> Result<Transformed<Projection>> {
     let Projection {
         expr,
@@ -620,18 +626,22 @@ fn merge_consecutive_projections_one_level(
 
     // Count usages (referrals) of each projection expression in its input fields:
     let mut column_referral_map = HashMap::<&Column, usize>::new();
-    for expr in &expr {
-        expr.add_column_ref_counts(&mut column_referral_map);
+    for &idx in indices.indices() {
+        expr[idx].add_column_ref_counts(&mut column_referral_map);
     }
 
     // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge
     // them as consecutive projections will benefit from a compute-once approach.
     // For details, see: https://github.com/apache/datafusion/issues/8296
+    // A merge also must not evaluate a volatile expression more than once. The
+    // nullary leaf functions (`input_file_name()`) are volatile only so that they
+    // are not folded.
     if column_referral_map.into_iter().any(|(col, usage)| {
+        let prev =
+            &prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()];
         usage > 1
-            && !prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()]
-                .placement()
-                .should_push_to_leaves()
+            && (!prev.placement().should_push_to_leaves()
+                || (prev.is_volatile() && !prev.column_refs().is_empty()))
     }) {
         // no change
         return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
@@ -1051,6 +1061,7 @@ mod tests {
 
     use crate::optimize_projections::OptimizeProjections;
     use crate::optimizer::{ApplyOrder, Optimizer};
+    use crate::test::udfs::PlacementTestUDF;
     use crate::test::{
         assert_fields_eq, scan_empty, test_table_scan, test_table_scan_fields,
         test_table_scan_with_name,
@@ -1065,8 +1076,8 @@ mod tests {
     use datafusion_expr::logical_plan::InvariantLevel;
     use datafusion_expr::{
         BinaryExpr, Expr, Extension, Like, LogicalPlan, MaterializedCteBuilder, Operator,
-        Projection, UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
-        build_join_schema,
+        Projection, ScalarUDF, UserDefinedLogicalNodeCore, Volatility,
+        WindowFunctionDefinition, binary_expr, build_join_schema,
         builder::table_scan_with_filters,
         col,
         expr::{self, Alias, Cast},
@@ -1506,6 +1517,41 @@ mod tests {
         assert_eq!(12, plan_string.matches("Int32(1)").count());
         assert_eq!(1, plan_string.matches("Projection:").count());
         Ok(())
+    }
+
+    /// `z` also reads `x`, but nothing requires `z`. So `x` has one use, and the
+    /// projections merge in the same pass that removes `z`.
+    #[test]
+    fn merge_counts_only_required_uses() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![(col("a") + col("b")).alias("x")])?
+            .project(vec![col("x").alias("y"), col("x").alias("z")])?
+            .sort(vec![col("y").sort(true, false)])?
+            .project(vec![col("y")])?
+            .build()?;
+        assert_optimized_plan_equal!(plan, @r"
+        Sort: y ASC NULLS LAST
+          Projection: test.a + test.b AS y
+            TableScan: test projection=[a, b]
+        ")
+    }
+
+    /// `y` and `z` read one evaluation of a volatile leaf expression. A merge would
+    /// evaluate it two times and could make them differ.
+    #[test]
+    fn do_not_merge_volatile_leaf_used_twice() -> Result<()> {
+        let volatile_leaf = ScalarUDF::new_from_impl(
+            PlacementTestUDF::new().with_volatility(Volatility::Volatile),
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![volatile_leaf.call(vec![col("a")]).alias("x")])?
+            .project(vec![col("x").alias("y"), col("x").alias("z")])?
+            .build()?;
+        assert_optimized_plan_equal!(plan, @r"
+        Projection: x AS y, x AS z
+          Projection: leaf_udf(test.a) AS x
+            TableScan: test projection=[a]
+        ")
     }
 
     #[test]

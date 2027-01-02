@@ -41,7 +41,6 @@ use crate::eliminate_limit::EliminateLimit;
 use crate::eliminate_outer_join::EliminateOuterJoin;
 use crate::existence_join_to_aggregate::ExistenceJoinToAggregate;
 use crate::extract_equijoin_predicate::ExtractEquijoinPredicate;
-use crate::extract_leaf_expressions::{ExtractLeafExpressions, PushDownLeafProjections};
 use crate::filter_null_join_keys::FilterNullJoinKeys;
 use crate::optimize_projections::OptimizeProjections;
 use crate::optimize_unions::OptimizeUnions;
@@ -53,7 +52,8 @@ use crate::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
 use crate::replace_filter_top1::ReplaceFilterTop1;
 use crate::rewrite_set_comparison::RewriteSetComparison;
 use crate::scalar_subquery_to_join::ScalarSubqueryToJoin;
-use crate::simplify_expressions::{FinalizeSimplifyExpressions, SimplifyExpressions};
+use crate::scan_expression_pushdown::ScanExpressionPushdown;
+use crate::simplify_expressions::SimplifyExpressions;
 use crate::single_distinct_to_groupby::SingleDistinctToGroupBy;
 use crate::unions_to_filter::UnionsToFilter;
 use crate::utils::log_plan;
@@ -283,9 +283,7 @@ impl OptimizerConfig for OptimizerContext {
 /// | `eliminate_aggregate_distinct`            | [`EliminateAggregateDistinct`]   | Drops `DISTINCT` from aggregates it cannot affect, such as `min` and `max`.                                                      |
 /// | `single_distinct_aggregation_to_group_by` | [`SingleDistinctToGroupBy`]      | Rewrites single-column `DISTINCT` aggregates into two-stage `GROUP BY` plans.                                                    |
 /// | `eliminate_group_by_constant`             | [`EliminateGroupByConstant`]     | Removes constant expressions from `GROUP BY`.                                                                                    |
-/// | `extract_leaf_expressions`                | [`ExtractLeafExpressions`]       | Moves cheap leaf expressions closer to the sources.                                                                              |
-/// | `push_down_leaf_projections`              | [`PushDownLeafProjections`]      | Pushes the projections created by leaf extraction toward the sources.                                                            |
-/// | `simplify_expressions`                    | [`SimplifyExpressions`]          | Runs again to simplify the expressions that leaf pushdown creates.                                                               |
+/// | `scan_expression_pushdown`                | [`ScanExpressionPushdown`]       | Pushes cheap leaf expressions directly to their originating table scans.                                                         |
 /// | `common_sub_expression_eliminate`         | [`CommonSubexprEliminate`]       | Computes repeated subexpressions once.                                                                                           |
 /// | `optimize_projections`                    | [`OptimizeProjections`]          | Prunes unused columns and redundant projections.                                                                                 |
 /// | `replace_filter_top1`                     | [`ReplaceFilterTop1`]            | Rewrites `Filter(row_number() = 1)` over a partitioned window into a `first_value` aggregate.                                    |
@@ -374,9 +372,7 @@ impl Optimizer {
             // The previous optimizations added expressions and projections,
             // that might benefit from the following rules
             Arc::new(EliminateGroupByConstant::new()),
-            Arc::new(ExtractLeafExpressions::new()),
-            Arc::new(PushDownLeafProjections::new()),
-            Arc::new(FinalizeSimplifyExpressions),
+            Arc::new(ScanExpressionPushdown::new()),
             Arc::new(CommonSubexprEliminate::new()),
             Arc::new(OptimizeProjections::new()),
             Arc::new(ReplaceFilterTop1::new()),
