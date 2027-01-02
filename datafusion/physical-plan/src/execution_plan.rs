@@ -1348,6 +1348,23 @@ pub trait ExecutionPlanProperties {
     /// For example, `SortExec` (obviously) produces sorted output as does
     /// `SortPreservingMergeStream`. Less obviously, `Projection` produces sorted
     /// output if its input is sorted as it does not reorder the input rows.
+    ///
+    /// # Normalized proof artifact, not executable sort keys
+    ///
+    /// This method returns the normalized ordering from
+    /// [`EquivalenceProperties::output_ordering`]: constant keys are dropped,
+    /// all orderings in the ordering equivalence class are concatenated, and
+    /// each expression is rewritten to the canonical representative of its
+    /// equivalence class. It can also return `None` for a `SortExec` whose keys
+    /// are all constant.
+    ///
+    /// Treat the returned ordering as a read-only proof for satisfaction checks
+    /// (such as [`EquivalenceProperties::ordering_satisfy`]). When constructing
+    /// or rewriting a `SortExec`, `SortPreservingMergeExec`, or
+    /// `LexRequirement`, use concrete keys (`sort.expr()`, `merge.expr()`, or
+    /// the parent's `LexRequirement`) instead of copying `output_ordering()`,
+    /// so the operator does not evaluate a more expensive equivalent expression
+    /// or break if a later rule drops the equality.
     fn output_ordering(&self) -> Option<&LexOrdering>;
 
     /// Boundedness information of the stream corresponding to this `ExecutionPlan`.

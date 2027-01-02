@@ -930,5 +930,36 @@ LIMIT 2;
 -1
 -2
 
+# The struct field `s.x` is equal to the sort key `m`. The aggregate must still
+# get the TopK limit, because the query sorts by the plain column.
+query ?I
+SELECT named_struct('x', m) AS s, m
+FROM (SELECT g, max(x) AS m FROM topk_computed_alias GROUP BY g)
+ORDER BY m DESC NULLS LAST
+LIMIT 2;
+----
+{x: 100} 100
+{x: 90} 90
+
+query TT
+EXPLAIN SELECT named_struct('x', m) AS s, m
+FROM (SELECT g, max(x) AS m FROM topk_computed_alias GROUP BY g)
+ORDER BY m DESC NULLS LAST
+LIMIT 2;
+----
+logical_plan
+01)Sort: m DESC NULLS LAST, fetch=2
+02)--Projection: named_struct(Utf8("x"), max(topk_computed_alias.x)) AS s, max(topk_computed_alias.x) AS m
+03)----Aggregate: groupBy=[[topk_computed_alias.g]], aggr=[[max(topk_computed_alias.x)]]
+04)------TableScan: topk_computed_alias projection=[g, x]
+physical_plan
+01)SortPreservingMergeExec: [m@1 DESC NULLS LAST], fetch=2
+02)--SortExec: TopK(fetch=2), expr=[m@1 DESC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[named_struct(x, max(topk_computed_alias.x)@1) as s, max(topk_computed_alias.x)@1 as m]
+04)------AggregateExec: mode=FinalPartitioned, gby=[g@0 as g], aggr=[max(topk_computed_alias.x)], lim=[2]
+05)--------RepartitionExec: partitioning=Hash([g@0], 4), input_partitions=1
+06)----------AggregateExec: mode=Partial, gby=[g@0 as g], aggr=[max(topk_computed_alias.x)], lim=[2]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
 statement ok
 DROP TABLE topk_computed_alias;
