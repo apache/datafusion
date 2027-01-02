@@ -659,7 +659,15 @@ impl ListingTable {
             return Ok(ScanResult::new(Arc::new(EmptyExec::new(projected_schema))));
         }
 
-        let output_ordering = if self.options.file_sort_order.is_empty() {
+        // A read adapter can change values, invalidating both declared and
+        // inferred file orderings before we group files by statistics.
+        let output_ordering = if self
+            .expr_adapter_factory
+            .as_ref()
+            .is_some_and(|factory| !factory.is_equivalent_to_default())
+        {
+            vec![]
+        } else if self.options.file_sort_order.is_empty() {
             common_ordering.into_iter().collect()
         } else {
             self.try_create_output_ordering(state.execution_props())?

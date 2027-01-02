@@ -936,11 +936,7 @@ impl DataSource for FileScanConfig {
         )
         .with_constraints(self.constraints.clone());
         // Filters only remove rows. A custom adapter can change their values.
-        if self
-            .expr_adapter_factory
-            .as_ref()
-            .is_none_or(|factory| factory.is_equivalent_to_default())
-        {
+        if self.uses_default_expr_adapter() {
             let col_stats = &self.statistics.column_statistics;
             let projected_stats = self
                 .file_source
@@ -1179,6 +1175,11 @@ impl DataSource for FileScanConfig {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
+        // Neither the source nor the file statistics see values rewritten by
+        // a custom adapter, even when it leaves the column type unchanged.
+        if !self.uses_default_expr_adapter() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
         let pushdown_result = self
             .file_source
             .try_pushdown_sort(order, &self.eq_properties())?;
@@ -1287,6 +1288,12 @@ fn append_known_empty_files(
 }
 
 impl FileScanConfig {
+    fn uses_default_expr_adapter(&self) -> bool {
+        self.expr_adapter_factory
+            .as_ref()
+            .is_none_or(|factory| factory.is_equivalent_to_default())
+    }
+
     /// Returns true if files must be read in the order of the file groups.
     ///
     /// Parents such as `SortPreservingMergeExec` rely on the output ordering
@@ -1327,6 +1334,9 @@ impl FileScanConfig {
     /// Merging of the multiple partition streams into a single ordered stream is handled
     /// upstream e.g. by `SortPreservingMergeExec`.
     fn validated_output_ordering(&self) -> Vec<LexOrdering> {
+        if !self.uses_default_expr_adapter() {
+            return vec![];
+        }
         let schema = self.file_source.table_schema().table_schema();
         sort_pushdown::validate_orderings(
             &self.output_ordering,
@@ -2499,11 +2509,12 @@ mod tests {
             Operator::Plus,
             lit(1_i64),
         )))];
-        let statistics = Statistics {
+        let statistics = |min: i64, max: i64| Statistics {
             column_statistics: vec![
                 ColumnStatistics::new_unknown()
-                    .with_min_value(Precision::Exact(ScalarValue::from(1_i64)))
-                    .with_max_value(Precision::Exact(ScalarValue::from(3_i64))),
+                    .with_null_count(Precision::Exact(0))
+                    .with_min_value(Precision::Exact(ScalarValue::from(min)))
+                    .with_max_value(Precision::Exact(ScalarValue::from(max))),
             ],
             ..Statistics::new_unknown(&schema)
         };
@@ -2518,16 +2529,32 @@ mod tests {
         ] {
             let config = FileScanConfigBuilder::new(
                 ObjectStoreUrl::local_filesystem(),
-                Arc::new(MockSource::new(Arc::clone(&schema))),
+                Arc::new(InexactSortPushdownSource::new(TableSchema::from(&schema))),
             )
-            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
-                "test.parquet".to_owned(),
-                1024,
-            )])])
+            .with_file_groups(vec![FileGroup::new(vec![
+                PartitionedFile::new("first.parquet".to_owned(), 1024)
+                    .with_statistics(Arc::new(statistics(1, 2))),
+                PartitionedFile::new("second.parquet".to_owned(), 1024)
+                    .with_statistics(Arc::new(statistics(3, 4))),
+            ])])
             .with_output_ordering(vec![ordering.clone().into()])
-            .with_statistics(statistics.clone())
+            .with_statistics(statistics(1, 4))
             .with_expr_adapter(factory)
             .build();
+            assert_eq!(
+                config.eq_properties().ordering_satisfy(ordering.clone())?,
+                expected
+            );
+            assert_eq!(
+                sort_pushdown::get_projected_output_ordering(&config, &schema).len(),
+                usize::from(expected)
+            );
+            let pushdown = config.try_pushdown_sort(&ordering)?;
+            if expected {
+                assert!(matches!(pushdown, SortOrderPushdownResult::Exact { .. }));
+            } else {
+                assert!(matches!(pushdown, SortOrderPushdownResult::Unsupported));
+            }
             assert_eq!(
                 config.eq_properties().ordering_satisfy(required.clone())?,
                 expected,
