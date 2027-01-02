@@ -7112,6 +7112,61 @@ DROP TABLE shj_month_eq_rhs;
 statement ok
 RESET datafusion.execution.batch_size;
 
+# -0.0 sorts before +0.0 but compares equal, so the first row must still
+# match the last batch after the pruning bound reaches +0.0.
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, 10, '-0.0'), (1, 11, '0.0'), (1, 12, '0.0'))
+    AS t(k, id, x) ORDER BY id
+)
+TO 'test_files/scratch/joins/shj_signed_zero.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'false');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_signed_zero (k INT, id INT, x DOUBLE)
+STORED AS CSV WITH ORDER (x ASC)
+LOCATION 'test_files/scratch/joins/shj_signed_zero.csv'
+OPTIONS ('format.has_header' 'false');
+
+query II rowsort
+SELECT l.id, r.id
+FROM shj_signed_zero l JOIN shj_signed_zero r
+  ON l.k = r.k AND l.x >= r.x;
+----
+10 10
+10 11
+10 12
+11 10
+11 11
+11 12
+12 10
+12 11
+12 12
+
+query II rowsort
+SELECT l.id, r.id
+FROM shj_signed_zero l JOIN shj_signed_zero r
+  ON l.k = r.k AND l.x <= r.x;
+----
+10 10
+10 11
+10 12
+11 10
+11 11
+11 12
+12 10
+12 11
+12 12
+
+statement ok
+DROP TABLE shj_signed_zero;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
 # Subtracting a day and a fractional second from a second-resolution
 # timestamp can put the upper bound one second below a matching row.
 statement ok

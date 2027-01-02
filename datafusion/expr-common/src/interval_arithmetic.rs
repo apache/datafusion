@@ -4,7 +4,7 @@
 
 //! Interval arithmetic library
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::fmt::{self, Display, Formatter};
 use std::ops::{AddAssign, SubAssign};
 
@@ -13,8 +13,8 @@ use crate::type_coercion::binary::{BinaryTypeCoercer, comparison_coercion};
 
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, IntervalDayTime, IntervalMonthDayNano, IntervalUnit,
-    MAX_DECIMAL32_FOR_EACH_PRECISION, MAX_DECIMAL64_FOR_EACH_PRECISION,
+    ArrowPrimitiveType, DataType, Float16Type, IntervalDayTime, IntervalMonthDayNano,
+    IntervalUnit, MAX_DECIMAL32_FOR_EACH_PRECISION, MAX_DECIMAL64_FOR_EACH_PRECISION,
     MAX_DECIMAL128_FOR_EACH_PRECISION, MAX_DECIMAL256_FOR_EACH_PRECISION,
     MIN_DECIMAL32_FOR_EACH_PRECISION, MIN_DECIMAL64_FOR_EACH_PRECISION,
     MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit, i256,
@@ -503,6 +503,19 @@ impl Interval {
     #[deprecated(since = "52.0.0", note = "Use `TRUE` instead")]
     pub const CERTAINLY_TRUE: Self = Self::TRUE;
 
+    // SQL comparisons treat signed zeros as equal. Arithmetic and physical
+    // ordering still need the original signs of the endpoints.
+    fn comparison_bounds(&self) -> Cow<'_, Self> {
+        if self.data_type().is_floating() {
+            Cow::Owned(Self {
+                lower: self.lower.clone().normalize(),
+                upper: self.upper.clone().normalize(),
+            })
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
+
     /// Decide if this interval is certainly greater than, possibly greater than,
     /// or can't be greater than `other` by returning `[true, true]`,
     /// `[false, true]` or `[false, false]` respectively.
@@ -521,12 +534,13 @@ impl Interval {
             self.data_type(),
             rhs.data_type()
         );
-        if !(self.upper.is_null() || rhs.lower.is_null()) && self.upper <= rhs.lower {
+        let lhs = self.comparison_bounds();
+        let rhs = rhs.comparison_bounds();
+        if !(lhs.upper.is_null() || rhs.lower.is_null()) && lhs.upper <= rhs.lower {
             // Values in this interval are certainly less than or equal to
             // those in the given interval.
             Ok(Self::FALSE)
-        } else if !(self.lower.is_null() || rhs.upper.is_null())
-            && (self.lower > rhs.upper)
+        } else if !(lhs.lower.is_null() || rhs.upper.is_null()) && (lhs.lower > rhs.upper)
         {
             // Values in this interval are certainly greater than those in the
             // given interval.
@@ -545,30 +559,7 @@ impl Interval {
     ///       Attempting to compare intervals of different data types will lead
     ///       to an error.
     pub fn gt_eq<T: Borrow<Self>>(&self, other: T) -> Result<Self> {
-        let rhs = other.borrow();
-        let lhs_type = self.data_type();
-        let rhs_type = rhs.data_type();
-        assert_eq_or_internal_err!(
-            lhs_type,
-            rhs_type,
-            "Only intervals with the same data type are comparable, lhs:{}, rhs:{}",
-            self.data_type(),
-            rhs.data_type()
-        );
-        if !(self.lower.is_null() || rhs.upper.is_null()) && self.lower >= rhs.upper {
-            // Values in this interval are certainly greater than or equal to
-            // those in the given interval.
-            Ok(Self::TRUE)
-        } else if !(self.upper.is_null() || rhs.lower.is_null())
-            && (self.upper < rhs.lower)
-        {
-            // Values in this interval are certainly less than those in the
-            // given interval.
-            Ok(Self::FALSE)
-        } else {
-            // All outcomes are possible.
-            Ok(Self::TRUE_OR_FALSE)
-        }
+        other.borrow().gt(self)?.not()
     }
 
     /// Decide if this interval is certainly less than, possibly less than, or
@@ -612,13 +603,15 @@ impl Interval {
             self.data_type(),
             rhs.data_type()
         );
-        if !self.lower.is_null()
-            && (self.lower == self.upper)
+        let lhs = self.comparison_bounds();
+        let rhs = rhs.comparison_bounds();
+        if !lhs.lower.is_null()
+            && (lhs.lower == lhs.upper)
             && (rhs.lower == rhs.upper)
-            && (self.lower == rhs.lower)
+            && (lhs.lower == rhs.lower)
         {
             Ok(Self::TRUE)
-        } else if self.intersect(rhs)?.is_none() {
+        } else if lhs.intersect(rhs.as_ref())?.is_none() {
             Ok(Self::FALSE)
         } else {
             Ok(Self::TRUE_OR_FALSE)
@@ -909,11 +902,10 @@ impl Interval {
 
         let zero = ScalarValue::new_zero(&dt)?;
         // We want 0 to be approachable from both negative and positive sides.
-        let zero_point = match &dt {
-            DataType::Float32 | DataType::Float64 => {
-                Self::new(zero.clone(), zero.clone())
-            }
-            _ => Self::new(prev_value(zero.clone()), next_value(zero.clone())),
+        let zero_point = if dt.is_floating() {
+            Self::new(zero.clone(), zero.clone())
+        } else {
+            Self::new(prev_value(zero.clone()), next_value(zero.clone()))
         };
 
         // The helpers treat intervals with a finite upper bound <= 0 as non-positive.
@@ -1471,7 +1463,17 @@ fn adjacent_month_day_nano<const INC: bool>(
 /// If `true`, it returns the next value; otherwise it returns the previous value.
 fn next_value_helper<const INC: bool>(value: ScalarValue) -> ScalarValue {
     use ScalarValue::*;
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
     match value {
+        Float16(Some(val)) if val == F16::ZERO => {
+            let next = match (INC, val.is_sign_negative()) {
+                (true, true) => F16::ZERO,
+                (true, false) => F16::MIN_POSITIVE_SUBNORMAL,
+                (false, true) => -F16::MIN_POSITIVE_SUBNORMAL,
+                (false, false) => F16::NEG_ZERO,
+            };
+            Float16(Some(next))
+        }
         // f32/f64::NEG_INF/INF and f32/f64::NaN values should not emerge at this point.
         Float32(Some(val)) => {
             debug_assert!(val.is_finite(), "Non-standardized floating point usage");
@@ -1581,7 +1583,7 @@ fn max_upper_bound(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
 
 /// This function updates the given intervals by enforcing (i.e. propagating)
 /// the inequality `left > right` (or the `left >= right` inequality, if `strict`
-/// is `true`).
+/// is `false`).
 ///
 /// Returns a `Result` wrapping an `Option` containing the tuple of resulting
 /// intervals. If the comparison is infeasible, returns `None`.
@@ -1622,45 +1624,44 @@ pub fn satisfy_greater(
         rhs_type
     );
 
-    if !left.upper.is_null() && left.upper <= right.lower {
-        if !strict && left.upper == right.lower {
-            // Singleton intervals:
-            return Ok(Some((
-                Interval::new(left.upper.clone(), left.upper.clone()),
-                Interval::new(left.upper.clone(), left.upper.clone()),
-            )));
-        } else {
-            // Left-hand side:  <--======----0------------>
-            // Right-hand side: <------------0--======---->
-            // No intersection, infeasible to propagate:
-            return Ok(None);
+    // In total order -0.0 immediately precedes +0.0. Inclusive constraints
+    // must admit both signs, while strict constraints must step past both.
+    let mut lower = right.lower.clone();
+    let mut upper = left.upper.clone();
+    if lhs_type.is_floating() {
+        let zero = ScalarValue::new_zero(&lhs_type)?;
+        let neg_zero = zero.arithmetic_negate()?;
+        if lower == zero || lower == neg_zero {
+            lower = if strict {
+                zero.clone()
+            } else {
+                neg_zero.clone()
+            };
         }
+        if upper == zero || upper == neg_zero {
+            upper = if strict { neg_zero } else { zero };
+        }
+    }
+
+    if !left.upper.is_null() && (left.upper < lower || (strict && left.upper == lower)) {
+        return Ok(None);
     }
 
     // Only the lower bound of left-hand side and the upper bound of the right-hand
     // side can change after propagating the greater-than operation.
-    let new_left_lower = if left.lower.is_null() || left.lower <= right.lower {
-        if strict {
-            next_value(right.lower.clone())
-        } else {
-            right.lower.clone()
-        }
+    let new_left_lower = if left.lower.is_null() || left.lower <= lower {
+        if strict { next_value(lower) } else { lower }
     } else {
         left.lower.clone()
     };
     // Below code is asymmetric relative to the above if statement, because
     // `None` compares less than `Some` in Rust.
-    let new_right_upper = if right.upper.is_null()
-        || (!left.upper.is_null() && left.upper <= right.upper)
-    {
-        if strict {
-            prev_value(left.upper.clone())
+    let new_right_upper =
+        if right.upper.is_null() || (!upper.is_null() && upper <= right.upper) {
+            if strict { prev_value(upper) } else { upper }
         } else {
-            left.upper.clone()
-        }
-    } else {
-        right.upper.clone()
-    };
+            right.upper.clone()
+        };
     // No possibility to create an invalid interval:
     Ok(Some((
         Interval::new(new_left_lower, left.upper.clone()),
@@ -3396,6 +3397,10 @@ mod tests {
     fn gteq_lteq_test() -> Result<()> {
         let exactly_gteq_cases = vec![
             (
+                Interval::make(Some(-0.0_f64), None)?,
+                Interval::make(None, Some(0.0_f64))?,
+            ),
+            (
                 Interval::make(Some(1000_i64), None)?,
                 Interval::make(None, Some(1000_i64))?,
             ),
@@ -3437,6 +3442,10 @@ mod tests {
 
         let possibly_gteq_cases = vec![
             (
+                Interval::make(None, Some(-0.0_f64))?,
+                Interval::make(Some(0.0_f64), None)?,
+            ),
+            (
                 Interval::make(Some(999_i64), Some(2000_i64))?,
                 Interval::make(Some(1000_i64), Some(1000_i64))?,
             ),
@@ -3454,7 +3463,7 @@ mod tests {
             ),
             (
                 Interval::try_new(
-                    prev_value(ScalarValue::Float32(Some(0.0))),
+                    prev_value(ScalarValue::Float32(Some(-0.0))),
                     ScalarValue::Float32(Some(0.0)),
                 )?,
                 Interval::make(Some(0.0_f32), Some(0.0_f32))?,
@@ -3474,6 +3483,10 @@ mod tests {
 
         let not_gteq_cases = vec![
             (
+                Interval::make(None, Some(-1.0_f64))?,
+                Interval::make(Some(-0.0_f64), None)?,
+            ),
+            (
                 Interval::make(Some(1000_i64), Some(1000_i64))?,
                 Interval::make(Some(2000_i64), Some(2000_i64))?,
             ),
@@ -3487,8 +3500,8 @@ mod tests {
             ),
             (
                 Interval::try_new(
-                    prev_value(ScalarValue::Float32(Some(0.0_f32))),
-                    prev_value(ScalarValue::Float32(Some(0.0_f32))),
+                    prev_value(ScalarValue::Float32(Some(-0.0_f32))),
+                    prev_value(ScalarValue::Float32(Some(-0.0_f32))),
                 )?,
                 Interval::make(Some(0.0_f32), Some(0.0_f32))?,
             ),
@@ -3505,6 +3518,43 @@ mod tests {
             assert_eq!(second.lt_eq(first)?, Interval::FALSE);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_signed_zero_comparisons() -> Result<()> {
+        for dt in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let zero = ScalarValue::new_zero(&dt)?;
+            let neg_zero = zero.arithmetic_negate()?;
+            // Physical neighbors remain distinct even though SQL compares them as equal.
+            assert_eq!(next_value(neg_zero.clone()), zero);
+            assert_eq!(prev_value(zero.clone()), neg_zero);
+
+            let positive = Interval::from(&zero);
+            let negative = Interval::from(&neg_zero);
+            let both = Interval::try_new(neg_zero.clone(), zero)?;
+            for lhs in [&negative, &positive, &both] {
+                for rhs in [&negative, &positive, &both] {
+                    assert_eq!(lhs.equal(rhs)?, Interval::TRUE);
+                    assert_eq!(lhs.gt(rhs)?, Interval::FALSE);
+                    assert_eq!(lhs.lt(rhs)?, Interval::FALSE);
+                    assert_eq!(lhs.gt_eq(rhs)?, Interval::TRUE);
+                    assert_eq!(lhs.lt_eq(rhs)?, Interval::TRUE);
+                }
+            }
+
+            // A descending stream ending at -0.0 may still match x = +0.0.
+            let range = Interval::try_new(ScalarValue::try_from(&dt)?, neg_zero)?;
+            assert_eq!(range.equal(&positive)?, Interval::TRUE_OR_FALSE);
+            assert_eq!(range.lt(&positive)?, Interval::TRUE_OR_FALSE);
+            assert_eq!(range.gt_eq(&positive)?, Interval::TRUE_OR_FALSE);
+
+            let all = Interval::make_unbounded(&dt)?;
+            let (above, _) = satisfy_greater(&all, &negative, true)?.unwrap();
+            let (_, below) = satisfy_greater(&positive, &all, true)?.unwrap();
+            assert_eq!(above.gt(&positive)?, Interval::TRUE);
+            assert_eq!(below.lt(&negative)?, Interval::TRUE);
+        }
         Ok(())
     }
 
@@ -3552,7 +3602,7 @@ mod tests {
             ),
             (
                 Interval::try_new(
-                    prev_value(ScalarValue::Float32(Some(0.0))),
+                    prev_value(ScalarValue::Float32(Some(-0.0))),
                     ScalarValue::Float32(Some(0.0)),
                 )?,
                 Interval::make(Some(0.0_f32), Some(0.0_f32))?,
@@ -3585,8 +3635,8 @@ mod tests {
             ),
             (
                 Interval::try_new(
-                    prev_value(ScalarValue::Float32(Some(0.0))),
-                    prev_value(ScalarValue::Float32(Some(0.0))),
+                    prev_value(ScalarValue::Float32(Some(-0.0))),
+                    prev_value(ScalarValue::Float32(Some(-0.0))),
                 )?,
                 Interval::make(Some(0.0_f32), Some(0.0_f32))?,
             ),
@@ -4543,6 +4593,27 @@ mod tests {
     }
 
     #[test]
+    fn test_div_signed_zero() -> Result<()> {
+        for dt in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let zero = ScalarValue::new_zero(&dt)?;
+            let one = ScalarValue::new_one(&dt)?;
+            let lhs = Interval::from(&one);
+            for rhs in [
+                Interval::try_new(ScalarValue::new_negative_one(&dt)?, zero.clone())?,
+                Interval::try_new(zero.arithmetic_negate()?, zero.clone())?,
+                Interval::try_new(zero, one)?,
+            ] {
+                assert_eq!(
+                    lhs.div(&rhs)?,
+                    Interval::make_unbounded(&dt)?,
+                    "{dt}: {rhs}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_div() -> Result<()> {
         let cases = vec![
             (
@@ -5364,24 +5435,10 @@ mod tests {
                 Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
             ),
             (
-                Interval::make(Some(0.0_f64), Some(0.0_f64))?,
-                Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
-                false,
-                Interval::make(Some(0.0_f64), Some(0.0_f64))?,
-                Interval::make(Some(-0.0_f64), Some(-0.0_f64))?,
-            ),
-            (
                 Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
                 Interval::make(Some(-0.0_f64), Some(-0.0_f64))?,
                 true,
                 Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
-                Interval::make(Some(-0.0_f64), Some(-0.0_f64))?,
-            ),
-            (
-                Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
-                Interval::make(Some(-0.0_f64), Some(-0.0_f64))?,
-                false,
-                Interval::make(Some(0.0_f64), Some(0.0_f64))?,
                 Interval::make(Some(-0.0_f64), Some(-0.0_f64))?,
             ),
             (
@@ -5409,7 +5466,7 @@ mod tests {
                 Interval::make(Some(0.0_f64), None)?,
                 Interval::make(Some(-0.0_f64), None)?,
                 false,
-                Interval::make(Some(0.0_f64), None)?,
+                Interval::make(Some(next_up(0.0_f64)), None)?,
                 Interval::make(Some(-0.0_f64), None)?,
             ),
         ];
@@ -5421,6 +5478,16 @@ mod tests {
         }
 
         let infeasible_cases = vec![
+            (
+                Interval::make(Some(0.0_f64), Some(0.0_f64))?,
+                Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
+                false,
+            ),
+            (
+                Interval::make(Some(-0.0_f64), Some(0.0_f64))?,
+                Interval::make(Some(-0.0_f64), Some(-0.0_f64))?,
+                false,
+            ),
             (
                 Interval::make(None, Some(1000_i64))?,
                 Interval::make(Some(1000_i64), None)?,

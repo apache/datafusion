@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use crate::PhysicalExpr;
 use crate::expressions::Column;
-use crate::intervals::cp_solver::{ExprIntervalGraph, PropagationResult};
+use crate::intervals::cp_solver::{
+    ExprIntervalGraph, PropagationResult, singleton_values_equal,
+};
 use crate::utils::collect_columns;
 
 use arrow::datatypes::Schema;
@@ -276,7 +278,7 @@ fn singleton_selectivity(
     // The target must have collapsed to a single non-null value.
     if distinct_count == 0
         || target_interval.lower().is_null()
-        || target_interval.lower() != target_interval.upper()
+        || !singleton_values_equal(target_interval.lower(), target_interval.upper())
     {
         return None;
     }
@@ -286,8 +288,8 @@ fn singleton_selectivity(
     // already encoded this restriction and applying 1/NDV again would
     // under-estimate the row count.
     let initial_is_same_singleton = !initial_interval.lower().is_null()
-        && initial_interval.lower() == initial_interval.upper()
-        && initial_interval.lower() == target_interval.lower();
+        && singleton_values_equal(initial_interval.lower(), initial_interval.upper())
+        && singleton_values_equal(initial_interval.lower(), target_interval.lower());
 
     if initial_is_same_singleton {
         return None;
@@ -783,15 +785,50 @@ mod tests {
         Ok(out.boundaries[0].interval.clone())
     }
 
+    #[test]
+    fn test_analyze_equality_at_signed_zero() -> datafusion_common::Result<()> {
+        let schema = Arc::new(Schema::new(vec![make_field("a", DataType::Float64)]));
+        let df_schema = DFSchema::try_from(Arc::clone(&schema))?;
+        let ctx = AnalysisContext::new(vec![ExprBoundaries {
+            column: Column::new("a", 0),
+            interval: Some(Interval::make(None, Some(-0.0_f64))?),
+            distinct_count: Precision::Absent,
+        }]);
+        let expr = create_physical_expr(
+            &col("a").eq(lit(0.0_f64)),
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        let out = analyze(&expr, ctx, df_schema.as_ref())?;
+        assert_eq!(
+            out.boundaries[0].interval,
+            Some(Interval::make(Some(-0.0_f64), Some(-0.0_f64))?)
+        );
+
+        let ctx = AnalysisContext::new(vec![ExprBoundaries {
+            column: Column::new("a", 0),
+            interval: Some(Interval::make_symmetric_unit_interval(&DataType::Float64)?),
+            distinct_count: Precision::Exact(100),
+        }]);
+        let out = analyze(&expr, ctx, df_schema.as_ref())?;
+        let both = Interval::make(Some(-0.0_f64), Some(0.0_f64))?;
+        assert_eq!(out.boundaries[0].interval, Some(both.clone()));
+        assert_eq!(out.selectivity, Some(0.01));
+        assert_eq!(singleton_selectivity(&both, &both, 100), None);
+        assert_eq!(
+            analyze(&expr, out, df_schema.as_ref())?.selectivity,
+            Some(1.0)
+        );
+        Ok(())
+    }
+
     // Regression test for the signed-zero singleton case.
     //
     // `Interval::try_new` orders endpoints with `total_cmp`, so
     // `[-0.0, +0.0]` is a valid input domain. Its endpoints differ bit-wise
     // but denote a single value under `Eq` comparison semantics, so
     // `a = 0.0` is certainly true over it and `NOT (a = 0.0)` is infeasible.
-    // A bit-wise singleton check in `propagate_comparison` would instead
-    // report the input domain, i.e. a false-feasibility result on the public
-    // `analyze` path.
     #[test]
     fn test_analyze_not_eq_signed_zero_span_infeasible() -> datafusion_common::Result<()>
     {
@@ -880,13 +917,6 @@ mod tests {
     //
     // `NOT(a = +0.0) AND b` with `a ∈ [-0.0,-0.0]`, `b ∈ [false,true]`:
     // `a = +0.0` is TRUE (IEEE 754), so the whole predicate is infeasible.
-    //
-    // This defeats the case-(1) short-circuit in `update_ranges`: bottom-up
-    // evaluates `a = +0.0` over `[-0.0,-0.0]` as FALSE (structural equality),
-    // so `NOT` becomes TRUE, the root becomes `TRUE_OR_FALSE`, and top-down
-    // propagation forces `a = +0.0` to FALSE, reaching
-    // `propagate_comparison(Eq, FALSE, [-0.0,-0.0], [+0.0,+0.0])`. The guard
-    // must normalize signed zero to report infeasible here.
     #[test]
     fn test_analyze_not_eq_nested_signed_zero_infeasible() -> datafusion_common::Result<()>
     {
