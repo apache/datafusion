@@ -58,9 +58,7 @@ pub fn lag(
     shift_offset: Option<i64>,
     default_value: Option<ScalarValue>,
 ) -> datafusion_expr::Expr {
-    let shift_offset_lit = shift_offset
-        .map(|v| v.lit())
-        .unwrap_or(ScalarValue::Null.lit());
+    let shift_offset_lit = shift_offset.unwrap_or(1).lit();
     let default_lit = default_value.unwrap_or(ScalarValue::Null).lit();
 
     lag_udwf().call(vec![arg, shift_offset_lit, default_lit])
@@ -77,9 +75,7 @@ pub fn lead(
     shift_offset: Option<i64>,
     default_value: Option<ScalarValue>,
 ) -> datafusion_expr::Expr {
-    let shift_offset_lit = shift_offset
-        .map(|v| v.lit())
-        .unwrap_or(ScalarValue::Null.lit());
+    let shift_offset_lit = shift_offset.unwrap_or(1).lit();
     let default_lit = default_value.unwrap_or(ScalarValue::Null).lit();
 
     lead_udwf().call(vec![arg, shift_offset_lit, default_lit])
@@ -248,18 +244,27 @@ impl WindowUDFImpl for WindowShift {
         &self,
         partition_evaluator_args: PartitionEvaluatorArgs,
     ) -> Result<Box<dyn PartitionEvaluator>> {
-        let shift_offset =
-            get_scalar_value_from_args(partition_evaluator_args.input_exprs(), 1)?
-                .map(|v| get_signed_integer(&v))
-                .map_or(Ok(None), |v| v.map(Some))
-                .map(|n| self.kind.shift_offset(n))
-                .map(|offset| {
-                    if partition_evaluator_args.is_reversed() {
-                        offset.wrapping_neg()
-                    } else {
-                        offset
-                    }
-                })?;
+        let shift_offset = match get_scalar_value_from_args(
+            partition_evaluator_args.input_exprs(),
+            1,
+        )? {
+            // An explicit NULL offset yields NULL for every row, distinct
+            // from an omitted offset (1) and from offset 0.
+            Some(v) if v.is_null() => None,
+            other => Some(
+                other
+                    .map(|v| get_signed_integer(&v))
+                    .map_or(Ok(None), |v| v.map(Some))
+                    .map(|n| self.kind.shift_offset(n))
+                    .map(|offset| {
+                        if partition_evaluator_args.is_reversed() {
+                            offset.wrapping_neg()
+                        } else {
+                            offset
+                        }
+                    })?,
+            ),
+        };
         let default_value = parse_default_value(
             partition_evaluator_args.input_exprs(),
             partition_evaluator_args.input_fields(),
@@ -395,7 +400,8 @@ fn parse_default_value(
 
 #[derive(Debug)]
 struct WindowShiftEvaluator {
-    shift_offset: i64,
+    // `None` is an explicit NULL offset, which returns NULL for every row.
+    shift_offset: Option<i64>,
     default_value: ScalarValue,
     ignore_nulls: bool,
     // VecDeque contains offset values that between non-null entries
@@ -460,7 +466,7 @@ impl ShiftIndexBuilder {
 impl WindowShiftEvaluator {
     fn is_lag(&self) -> bool {
         // Mode is LAG, when shift_offset is positive
-        self.shift_offset > 0
+        self.shift_offset.is_some_and(|offset| offset > 0)
     }
 }
 
@@ -558,7 +564,13 @@ fn shift_with_default_value(
 
 impl PartitionEvaluator for WindowShiftEvaluator {
     fn get_range(&self, idx: usize, n_rows: usize) -> Result<Range<usize>> {
-        let offset = offset_magnitude(self.shift_offset);
+        let Some(shift_offset) = self.shift_offset else {
+            return Ok(Range {
+                start: idx,
+                end: idx + 1,
+            });
+        };
+        let offset = offset_magnitude(shift_offset);
 
         if self.is_lag() {
             let start = if self.non_null_offsets.len() == offset {
@@ -597,7 +609,10 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         range: &Range<usize>,
     ) -> Result<ScalarValue> {
         let array = &values[0];
-        if self.shift_offset == 0 {
+        let Some(shift_offset) = self.shift_offset else {
+            return ScalarValue::try_from(self.default_value.data_type());
+        };
+        if shift_offset == 0 {
             return ScalarValue::try_from_array(array, range.start);
         }
         let len = array.len();
@@ -607,12 +622,12 @@ impl PartitionEvaluator for WindowShiftEvaluator {
             range
                 .end
                 .checked_sub(1)
-                .and_then(|end| (end as i64).checked_sub(self.shift_offset))
+                .and_then(|end| (end as i64).checked_sub(shift_offset))
                 .and_then(|value| usize::try_from(value).ok())
         } else {
             // LEAD mode
             (range.start as i64)
-                .checked_sub(self.shift_offset)
+                .checked_sub(shift_offset)
                 .and_then(|value| usize::try_from(value).ok())
         };
         let mut idx: Option<usize> = i.filter(|i| *i < len);
@@ -622,7 +637,7 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         if self.ignore_nulls && self.is_lag() {
             // LAG when NULLS are ignored.
             // Find the nonNULL row index that shifted by offset comparing to current row index
-            let shift_offset = offset_magnitude(self.shift_offset);
+            let shift_offset = offset_magnitude(shift_offset);
             idx = if self.non_null_offsets.len() == shift_offset {
                 let total_offset: usize = self.non_null_offsets.iter().sum();
                 Some(range.end - 1 - total_offset)
@@ -646,7 +661,7 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         } else if self.ignore_nulls && !self.is_lag() {
             // LEAD when NULLS are ignored.
             // Stores the necessary non-null entry number further than the current row.
-            let non_null_row_count = offset_magnitude(self.shift_offset);
+            let non_null_row_count = offset_magnitude(shift_offset);
 
             // Resume after the last cached non-null row, even when the cache is
             // non-empty but does not yet contain enough rows for this offset.
@@ -699,12 +714,16 @@ impl PartitionEvaluator for WindowShiftEvaluator {
     ) -> Result<ArrayRef> {
         // LEAD, LAG window functions take single column, values will have size 1
         let value = &values[0];
+        let Some(shift_offset) = self.shift_offset else {
+            return ScalarValue::try_from(self.default_value.data_type())?
+                .to_array_of_size(value.len());
+        };
         if !self.ignore_nulls {
-            shift_with_default_value(value, self.shift_offset, &self.default_value)
+            shift_with_default_value(value, shift_offset, &self.default_value)
         } else {
             evaluate_all_with_ignore_null(
                 value,
-                self.shift_offset,
+                shift_offset,
                 &self.default_value,
                 self.is_lag(),
             )
@@ -744,7 +763,7 @@ mod tests {
     fn lead_lag_get_range() -> Result<()> {
         // LAG(2)
         let lag_fn = WindowShiftEvaluator {
-            shift_offset: 2,
+            shift_offset: Some(2),
             default_value: ScalarValue::Null,
             ignore_nulls: false,
             non_null_offsets: Default::default(),
@@ -754,7 +773,7 @@ mod tests {
 
         // LAG(2 ignore nulls)
         let lag_fn = WindowShiftEvaluator {
-            shift_offset: 2,
+            shift_offset: Some(2),
             default_value: ScalarValue::Null,
             ignore_nulls: true,
             // models data received [<Some>, <Some>, <Some>, NULL, <Some>, NULL, <current row>, ...]
@@ -764,7 +783,7 @@ mod tests {
 
         // LEAD(2)
         let lead_fn = WindowShiftEvaluator {
-            shift_offset: -2,
+            shift_offset: Some(-2),
             default_value: ScalarValue::Null,
             ignore_nulls: false,
             non_null_offsets: Default::default(),
@@ -774,7 +793,7 @@ mod tests {
 
         // LEAD(2 ignore nulls)
         let lead_fn = WindowShiftEvaluator {
-            shift_offset: -2,
+            shift_offset: Some(-2),
             default_value: ScalarValue::Null,
             ignore_nulls: true,
             // models data received [..., <current row>, NULL, <Some>, NULL, <Some>, ..]
@@ -870,6 +889,55 @@ mod tests {
             .iter()
             .collect::<Int32Array>(),
         )
+    }
+
+    #[test]
+    fn test_null_offset_returns_null() -> Result<()> {
+        let expr = Arc::new(Column::new("c3", 0)) as Arc<dyn PhysicalExpr>;
+        let shift_offset =
+            Arc::new(Literal::new(ScalarValue::Int64(None))) as Arc<dyn PhysicalExpr>;
+        let default_value = Arc::new(Literal::new(ScalarValue::Int32(Some(100))))
+            as Arc<dyn PhysicalExpr>;
+        let input_fields = [DataType::Int32, DataType::Int64, DataType::Int32]
+            .into_iter()
+            .map(|d| Field::new("f", d, true))
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        for window_fn in [WindowShift::lag(), WindowShift::lead()] {
+            test_i32_result(
+                window_fn,
+                PartitionEvaluatorArgs::new(
+                    &[
+                        Arc::clone(&expr),
+                        Arc::clone(&shift_offset),
+                        Arc::clone(&default_value),
+                    ],
+                    &input_fields,
+                    false,
+                    false,
+                ),
+                Int32Array::from(vec![None; 8]),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_omitted_offset_defaults_to_one() {
+        // `None` means omitted, so it must encode 1, not a NULL literal:
+        // an explicit NULL offset returns NULL for every row.
+        for expr in [
+            lag(datafusion_expr::col("a"), None, None),
+            lead(datafusion_expr::col("a"), None, None),
+        ] {
+            let datafusion_expr::Expr::WindowFunction(window_fn) = expr else {
+                panic!("expected window function");
+            };
+            assert!(matches!(
+                &window_fn.params.args[1],
+                datafusion_expr::Expr::Literal(ScalarValue::Int64(Some(1)), _)
+            ));
+        }
     }
 
     #[test]
