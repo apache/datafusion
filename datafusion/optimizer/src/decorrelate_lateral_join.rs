@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, check_alias_keeps_column_name,
+    join_filter_resolves, nested_subquery_reads_outer_columns,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -64,6 +65,7 @@ fn rewrite_internal(mut join: Join) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
     let original_join_type = join.join_type;
+    let original_schema = Arc::clone(&join.schema);
 
     // The right side is wrapped in a Subquery node when it contains outer
     // references. Quickly skip joins that don't have this structure.
@@ -88,6 +90,9 @@ fn rewrite_internal(mut join: Join) -> Result<Transformed<LogicalPlan>> {
     }
 
     let subquery_plan = subquery.subquery.as_ref();
+    if nested_subquery_reads_outer_columns(subquery_plan, join.left.schema())? {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
     let original_join_filter = join.filter.clone();
 
     // Walk the subquery plan bottom-up, extracting correlated filter
@@ -157,27 +162,10 @@ fn rewrite_internal(mut join: Join) -> Result<Transformed<LogicalPlan>> {
 
     let correlation_filter = correlation_filter.map(strip_outer_reference);
 
-    // For LEFT lateral joins, verify that all column references in the
-    // correlation filter are resolvable within the join's left and right
-    // schemas. If the lateral subquery references columns from an outer scope,
-    // the extracted filter will contain unresolvable columns and we must skip
-    // decorrelation.
-    //
-    // INNER lateral joins do not need this check: later optimizer passes
-    // (filter pushdown, join reordering) can restructure the plan to resolve
-    // cross-scope references. LEFT joins cannot be freely reordered.
-    if original_join_type == JoinType::Left
-        && let Some(ref filter) = correlation_filter
+    if let Some(ref filter) = correlation_filter
+        && !join_filter_resolves(filter, join.left.schema(), right_plan.schema())
     {
-        let left_schema = join.left.schema();
-        let right_schema = right_plan.schema();
-        let has_outer_scope_refs = filter
-            .column_refs()
-            .iter()
-            .any(|col| !left_schema.has_column(col) && !right_schema.has_column(col));
-        if has_outer_scope_refs {
-            return Ok(Transformed::no(LogicalPlan::Join(join)));
-        }
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
     // Reconstruct the full predicate after `requalify_filter`: `join.on` keys
@@ -332,6 +320,19 @@ fn rewrite_internal(mut join: Join) -> Result<Transformed<LogicalPlan>> {
     let new_plan = if let Some(on_filter) = post_join_filter {
         LogicalPlanBuilder::from(new_plan)
             .filter(on_filter)?
+            .build()?
+    } else {
+        new_plan
+    };
+
+    // The subquery now also outputs the columns its correlation predicates
+    // read, so project back to the columns of the original join.
+    let new_plan = if !new_plan
+        .schema()
+        .logically_equivalent_names_and_types(&original_schema)
+    {
+        LogicalPlanBuilder::from(new_plan)
+            .project(original_schema.columns().into_iter().map(Expr::from))?
             .build()?
     } else {
         new_plan

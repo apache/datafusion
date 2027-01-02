@@ -1323,6 +1323,25 @@ pub(crate) fn check_alias_keeps_column_name(
     Ok(())
 }
 
+/// Returns true if a subquery nested in `subquery` reads a column of
+/// `outer_schema` as an outer reference.
+///
+/// Decorrelating `subquery` makes it the right input of a join with the plan
+/// whose schema is `outer_schema`. A subquery nested in it cannot read that
+/// plan's columns there, so the rules leave such a subquery correlated. For
+/// example, in `SELECT g FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE EXISTS
+/// (SELECT 1 FROM t2 WHERE t2.c = t0.g))`, the middle subquery reads no column
+/// of `t0`, but the subquery nested in it does.
+pub(crate) fn nested_subquery_reads_outer_columns(
+    subquery: &LogicalPlan,
+    outer_schema: &DFSchema,
+) -> Result<bool> {
+    Ok(subquery
+        .free_outer_references_in_subqueries()?
+        .iter()
+        .any(|col| outer_schema.has_column(col)))
+}
+
 /// Combines join filters and qualifies their inner columns with the subquery alias.
 ///
 /// Aliasing must precede stripping outer references so inner and outer columns
@@ -1348,6 +1367,24 @@ pub(crate) fn build_join_filter<'a>(
                 .map(strip_outer_reference)
         })
         .transpose()
+}
+
+/// Returns true if every column `filter` reads is a column of `left` or `right`.
+///
+/// The rules use this to leave a subquery correlated rather than build a join
+/// whose filter reads a column neither input has. For example, a subquery nested
+/// in another subquery can read a column of a query further out than the one
+/// directly enclosing it: once [`build_join_filter`] strips the outer-reference
+/// markers, that column is not in scope at the join.
+pub(crate) fn join_filter_resolves(
+    filter: &Expr,
+    left: &DFSchema,
+    right: &DFSchema,
+) -> bool {
+    filter
+        .column_refs()
+        .iter()
+        .all(|col| left.has_column(col) || right.has_column(col))
 }
 
 fn remove_duplicated_filter(
