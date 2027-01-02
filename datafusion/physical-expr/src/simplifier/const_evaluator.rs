@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arrow::array::new_null_array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err};
 use datafusion_expr::{Operator, simplify::REGEX_PLANNING_SIZE_LIMIT_BYTES};
@@ -44,27 +45,8 @@ pub fn simplify_const_expr(
         return Ok(Transformed::no(expr));
     }
 
-    // Evaluate the expression
-    match expr.evaluate(batch) {
-        Ok(ColumnarValue::Scalar(scalar)) => {
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
-        }
-        Ok(ColumnarValue::Array(arr)) if arr.len() == 1 => {
-            // Some operations return an array even for scalar inputs
-            let scalar = ScalarValue::try_from_array(&arr, 0)?;
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
-        }
-        Ok(_) => {
-            // Unexpected result - keep original expression
-            Ok(Transformed::no(expr))
-        }
-        Err(_) => {
-            // On error, keep original expression
-            // The expression might succeed at runtime due to short-circuit evaluation
-            // or other runtime conditions
-            Ok(Transformed::no(expr))
-        }
-    }
+    // Evaluate the expression while preserving output field metadata.
+    fold_to_literal(expr, batch, batch.schema_ref())
 }
 
 /// Simplify expressions whose immediate children are all literals.
@@ -80,6 +62,7 @@ pub fn simplify_const_expr(
 pub(crate) fn simplify_const_expr_immediate(
     expr: Arc<dyn PhysicalExpr>,
     batch: &RecordBatch,
+    schema: &Schema,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     // Already a literal - nothing to do
     if expr.is::<Literal>() {
@@ -118,15 +101,36 @@ pub(crate) fn simplify_const_expr_immediate(
         return Ok(Transformed::no(expr));
     }
 
-    // Evaluate the expression
+    // Evaluate the expression while preserving output field metadata.
+    fold_to_literal(expr, batch, schema)
+}
+
+fn fold_to_literal(
+    expr: Arc<dyn PhysicalExpr>,
+    batch: &RecordBatch,
+    schema: &Schema,
+) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+    let field_metadata = |expr: &Arc<dyn PhysicalExpr>| {
+        expr.return_field(schema).ok().and_then(|f| {
+            let m = f.metadata();
+            (!m.is_empty()).then(|| FieldMetadata::from(m))
+        })
+    };
+
     match expr.evaluate(batch) {
         Ok(ColumnarValue::Scalar(scalar)) => {
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
+            let metadata = field_metadata(&expr);
+            Ok(Transformed::yes(Arc::new(Literal::new_with_metadata(
+                scalar, metadata,
+            ))))
         }
         Ok(ColumnarValue::Array(arr)) if arr.len() == 1 => {
             // Some operations return an array even for scalar inputs
             let scalar = ScalarValue::try_from_array(&arr, 0)?;
-            Ok(Transformed::yes(Arc::new(Literal::new(scalar))))
+            let metadata = field_metadata(&expr);
+            Ok(Transformed::yes(Arc::new(Literal::new_with_metadata(
+                scalar, metadata,
+            ))))
         }
         Ok(_) => {
             // Unexpected result - keep original expression
