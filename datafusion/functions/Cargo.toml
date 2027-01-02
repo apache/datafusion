@@ -42,7 +42,7 @@ encoding_expressions = ["base64"]
 # enable math functions
 math_expressions = []
 # enable regular expressions
-regex_expressions = ["regex"]
+regex_expressions = ["regex", "dep:regex-automata"]
 # enable string functions
 string_expressions = ["uuid"]
 # enable unicode functions
@@ -74,6 +74,7 @@ memchr = { workspace = true }
 num-traits = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true, optional = true }
+regex-automata = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
 sha2 = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
 

@@ -5,11 +5,11 @@
 //! Regex expressions
 use memchr::memchr;
 
+use crate::strings::{ZeroCopyStringViewBuilder, sub_view};
 use crate::utils::transform_leaf_type_preserving_encoding;
 use arrow::array::ArrayDataBuilder;
 use arrow::array::BufferBuilder;
 use arrow::array::GenericStringArray;
-use arrow::array::StringViewBuilder;
 use arrow::array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow::array::{ArrayAccessor, StringViewArray};
 use arrow::array::{ArrayIter, AsArray, new_null_array};
@@ -26,16 +26,20 @@ use datafusion_common::{Result, cast::as_generic_string_array, internal_err};
 use datafusion_expr::ColumnarValue;
 use datafusion_expr::function::Hint;
 use datafusion_expr::{
-    Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
+    Documentation, ReturnFieldArgs, ScalarArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_macros::user_doc;
 use regex::{CaptureLocations, Regex};
+use regex_automata::util::interpolate;
+use regex_automata::util::iter::Searcher;
+use regex_automata::{Input, Match};
 
 use super::compile_regex;
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 #[user_doc(
     doc_section(label = "Regular Expression Functions"),
@@ -72,10 +76,36 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
         description = r#"Optional regular expression flags that control the behavior of the regular expression. Refer to the flags reference above for supported flags."#
     )
 )]
-#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RegexpReplaceFunc {
     signature: Signature,
+    /// Per-expression compiled regex cache, created by
+    /// [`ScalarUDFImpl::with_scalar_args`] when pattern, replacement, and
+    /// flags are constant. `None` on the shared registry singleton.
+    compiled: Option<OnceLock<CompiledStaticRegexp>>,
 }
+
+impl fmt::Debug for RegexpReplaceFunc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegexpReplaceFunc")
+            .field("signature", &self.signature)
+            .finish()
+    }
+}
+
+impl PartialEq for RegexpReplaceFunc {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+    }
+}
+
+impl Eq for RegexpReplaceFunc {}
+
+impl Hash for RegexpReplaceFunc {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+    }
+}
+
 impl Default for RegexpReplaceFunc {
     fn default() -> Self {
         Self::new()
@@ -86,6 +116,14 @@ impl RegexpReplaceFunc {
     pub fn new() -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
+            compiled: None,
+        }
+    }
+
+    fn with_compiled_cache(&self) -> Self {
+        Self {
+            signature: self.signature.clone(),
+            compiled: Some(OnceLock::new()),
         }
     }
 }
@@ -113,6 +151,21 @@ impl ScalarUDFImpl for RegexpReplaceFunc {
             other => self.return_type(std::slice::from_ref(other))?,
         };
         Ok(Arc::new(Field::new(self.name(), output_type, true)))
+    }
+
+    fn with_scalar_args(&self, args: ScalarArgs) -> Option<ScalarUDF> {
+        let others_non_null_scalar = (3..=4).contains(&args.scalar_arguments.len())
+            && args.scalar_arguments[1..]
+                .iter()
+                .all(|arg| arg.is_some_and(|v| !v.is_null()));
+        if others_non_null_scalar {
+            Some(ScalarUDF::new_from_impl(self.with_compiled_cache()))
+        } else if self.compiled.is_some() {
+            // Release cached state if literal arguments are rewritten to non-literals.
+            Some(ScalarUDF::new_from_impl(Self::new()))
+        } else {
+            None
+        }
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -187,7 +240,7 @@ impl ScalarUDFImpl for RegexpReplaceFunc {
                     let mut inner: Vec<ColumnarValue> = Vec::with_capacity(args.len());
                     inner.push(ColumnarValue::Array(Arc::clone(values)));
                     inner.extend_from_slice(&args[1..]);
-                    regexp_replace_func(&inner)
+                    regexp_replace_func(&inner, self.compiled.as_ref())
                 })?;
                 return Ok(ColumnarValue::Array(result));
             }
@@ -202,7 +255,7 @@ impl ScalarUDFImpl for RegexpReplaceFunc {
             });
 
         let is_scalar = len.is_none();
-        let result = regexp_replace_func(&args)?;
+        let result = regexp_replace_func(&args, self.compiled.as_ref())?;
         let out = if is_scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&result, 0)?)
         } else {
@@ -238,11 +291,14 @@ fn regexp_replace_leaf_type(dt: &DataType) -> Result<DataType> {
     })
 }
 
-fn regexp_replace_func(args: &[ColumnarValue]) -> Result<ArrayRef> {
+fn regexp_replace_func(
+    args: &[ColumnarValue],
+    compiled: Option<&OnceLock<CompiledStaticRegexp>>,
+) -> Result<ArrayRef> {
     match args[0].data_type() {
-        DataType::Utf8 => specialize_regexp_replace::<i32>(args),
-        DataType::LargeUtf8 => specialize_regexp_replace::<i64>(args),
-        DataType::Utf8View => specialize_regexp_replace::<i32>(args),
+        DataType::Utf8 => specialize_regexp_replace::<i32>(args, compiled),
+        DataType::LargeUtf8 => specialize_regexp_replace::<i64>(args, compiled),
+        DataType::Utf8View => specialize_regexp_replace::<i32>(args, compiled),
         other => {
             internal_err!("Unsupported data type {other:?} for function regexp_replace")
         }
@@ -265,6 +321,66 @@ fn regex_replace_posix_groups(replacement: &str) -> String {
         .into_owned()
 }
 
+/// A `regexp_replace` call whose pattern, replacement and flags are constant.
+struct StaticRegexp {
+    opt_re: OptimizedRegex,
+    /// 0 replaces every match, 1 replaces only the first.
+    limit: usize,
+    /// The replacement, in the syntax of the `regex` crate.
+    replacement: String,
+}
+
+impl StaticRegexp {
+    fn compile(pattern: &str, replacement: &str, flags: Option<&str>) -> Result<Self> {
+        // Embed the flag (if it exists) into the pattern. Limit will determine
+        // whether this is a global match (as in replace all) or just a single
+        // replace operation.
+        let (pattern, limit) = match flags {
+            Some(flags) => {
+                let limit = !flags.contains('g') as usize;
+                let flags = flags.replace('g', "");
+                let pattern = if flags.is_empty() {
+                    pattern.to_string()
+                } else {
+                    format!("(?{flags}){pattern}")
+                };
+                (pattern, limit)
+            }
+            None => (pattern.to_string(), 1),
+        };
+
+        let re = compile_regex("regexp_replace", &pattern, None)?;
+
+        // Replaces the posix groups in the replacement string
+        // with rust ones.
+        let replacement = regex_replace_posix_groups(replacement);
+
+        Ok(Self {
+            opt_re: OptimizedRegex::new(re, limit, &pattern, &replacement),
+            limit,
+            replacement,
+        })
+    }
+}
+
+/// Compiled [`StaticRegexp`] tagged with the raw arguments it was built from,
+/// stored in a per-expression [`OnceLock`] cache and freed with the plan.
+struct CompiledStaticRegexp {
+    pattern: String,
+    replacement: String,
+    flags: Option<String>,
+    compiled: StaticRegexp,
+}
+
+#[derive(Clone, Copy)]
+enum Replaced<'a> {
+    /// Result is a slice of the input (or `""`), eligible for zero-copy view slicing.
+    Borrowed(&'a str),
+    /// Result was written into the caller's reusable scratch buffer.
+    Scratch,
+}
+
+#[derive(Clone)]
 struct ShortRegex {
     /// Shortened anchored regex used to extract capture group 1 directly.
     /// See [`try_build_short_extract_regex`] for details.
@@ -275,9 +391,12 @@ struct ShortRegex {
 
 /// Holds the normal compiled regex together with the optional fast path used
 /// for `regexp_replace(str, '^...(capture)...*$', '\1')`.
+#[derive(Clone)]
 struct OptimizedRegex {
     /// Full regex used for the normal replacement path and as a correctness fallback.
     re: Regex,
+    /// Reused by every replacement that contains `$`. `None` otherwise.
+    locs: Option<CaptureLocations>,
     /// Precomputed state for the direct-extraction fast path, when applicable.
     short_re: Option<ShortRegex>,
 }
@@ -299,7 +418,78 @@ impl OptimizedRegex {
             ShortRegex { short_re, locs }
         });
 
-        Self { re, short_re }
+        let locs = replacement.contains('$').then(|| re.capture_locations());
+
+        Self { re, locs, short_re }
+    }
+
+    /// Same as [`Regex::replacen`], but reuses capture locations and `scratch`
+    /// across values to avoid per-row allocations and shared `Arc<GroupInfo>`
+    /// reference-count contention across cloned [`Regex`] instances.
+    fn replacen_full<'a>(
+        &mut self,
+        val: &'a str,
+        limit: usize,
+        replacement: &str,
+        scratch: &mut String,
+    ) -> Replaced<'a> {
+        let re = &self.re;
+        let mut last_match = 0;
+        let mut num_matches = 0;
+        match self.locs.as_mut() {
+            None => {
+                debug_assert!(!replacement.contains('$'));
+                for m in re.find_iter(val) {
+                    if num_matches == 0 {
+                        scratch.clear();
+                        scratch.reserve(val.len());
+                    }
+                    scratch.push_str(&val[last_match..m.start()]);
+                    scratch.push_str(replacement);
+                    last_match = m.end();
+                    num_matches += 1;
+                    if num_matches == limit {
+                        break;
+                    }
+                }
+            }
+            Some(locs) => {
+                let mut searcher = Searcher::new(Input::new(val));
+                while let Some(m) = searcher.advance(|input| {
+                    if input.start() > val.len() {
+                        return Ok(None);
+                    }
+                    let m = re.captures_read_at(locs, val, input.start());
+                    Ok(m.map(|m| Match::must(0, m.range())))
+                }) {
+                    if num_matches == 0 {
+                        scratch.clear();
+                        scratch.reserve(val.len());
+                    }
+                    scratch.push_str(&val[last_match..m.start()]);
+                    interpolate::string(
+                        replacement,
+                        |group, result| {
+                            if let Some((start, end)) = locs.get(group) {
+                                result.push_str(&val[start..end]);
+                            }
+                        },
+                        |name| re.capture_names().position(|n| n == Some(name)),
+                        scratch,
+                    );
+                    last_match = m.end();
+                    num_matches += 1;
+                    if num_matches == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        if num_matches == 0 {
+            return Replaced::Borrowed(val);
+        }
+        scratch.push_str(&val[last_match..]);
+        Replaced::Scratch
     }
 
     /// Applies the direct-extraction fast path when it preserves the result of
@@ -309,16 +499,17 @@ impl OptimizedRegex {
         val: &'a str,
         limit: usize,
         replacement: &str,
-    ) -> Cow<'a, str> {
+        scratch: &mut String,
+    ) -> Replaced<'a> {
         // If this pattern is not eligible for direct extraction, use the full regex.
         let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() else {
-            return self.re.replacen(val, limit, replacement);
+            return self.replacen_full(val, limit, replacement, scratch);
         };
 
         // If the shortened regex does not match, the original anchored regex would
         // also leave the input unchanged.
         if short_re.captures_read(locs, val).is_none() {
-            return Cow::Borrowed(val);
+            return Replaced::Borrowed(val);
         }
 
         // `captures_read` succeeded, so the overall shortened match is present.
@@ -327,14 +518,14 @@ impl OptimizedRegex {
             // If there is a newline after the match, we can't use the short
             // regex since it won't match across lines. Fall back to the full
             // regex replacement.
-            return self.re.replacen(val, limit, replacement);
+            return self.replacen_full(val, limit, replacement, scratch);
         }
         // The fast path only applies to `${1}` replacements, so the result is
         // either capture group 1 or the empty string if that group did not match.
         if let Some((start, end)) = locs.get(1) {
-            Cow::Borrowed(&val[start..end])
+            Replaced::Borrowed(&val[start..end])
         } else {
-            Cow::Borrowed("")
+            Replaced::Borrowed("")
         }
     }
 }
@@ -355,6 +546,39 @@ fn try_build_short_extract_regex(pattern: &str, replacement: &str) -> Option<Reg
         return None;
     }
     Some(re)
+}
+
+/// Appends the result of a replacement in `val`, sharing the data buffer of
+/// `val` when the result is a slice of it.
+///
+/// # Safety
+///
+/// `view` must be the view of `val`, and refer to the source buffers of `builder`.
+#[inline(always)]
+unsafe fn append_replaced(
+    builder: &mut ZeroCopyStringViewBuilder<'_>,
+    view: u128,
+    val: &str,
+    result: Replaced<'_>,
+    scratch: &str,
+) -> Result<()> {
+    let result = match result {
+        Replaced::Borrowed(s) => s,
+        Replaced::Scratch => return builder.try_append_value(scratch),
+    };
+    let start = (result.as_ptr() as usize).wrapping_sub(val.as_ptr() as usize);
+    if start > val.len() || result.len() > val.len() - start {
+        return builder.try_append_value(result);
+    }
+    let view = if result.len() == val.len() {
+        view
+    } else {
+        sub_view(view, val.as_bytes(), start..start + result.len())
+    };
+    // SAFETY: `result` is a `&str` within `val`, and the caller guarantees that
+    // `view` is the view of `val`.
+    unsafe { builder.append_view(view) };
+    Ok(())
 }
 
 /// Replaces substring(s) matching a PCRE-like regular expression.
@@ -572,14 +796,14 @@ macro_rules! fetch_string_arg {
         }
     }};
 }
-/// Special cased regex_replace implementation for the scenario where
-/// the pattern, replacement and flags are static (arrays that are derived
-/// from scalars). This means we can skip regex caching system and basically
-/// hold a single Regex object for the replace operation. This also speeds
-/// up the pre-processing time of the replacement string, since it only
-/// needs to processed once.
-fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
+
+/// Specialized `regexp_replace` for constant pattern, replacement, and flags.
+///
+/// `compiled` keeps the compiled regex for later batches. Threads that find it
+/// empty at the same time each compile the regex, and one result is kept.
+fn regexp_replace_static_pattern_replace_with_cache<T: OffsetSizeTrait>(
     args: &[ArrayRef],
+    compiled: Option<&OnceLock<CompiledStaticRegexp>>,
 ) -> Result<ArrayRef> {
     let array_size = args[0].len();
     let pattern = fetch_string_arg!(&args[1], "pattern", array_size);
@@ -594,31 +818,45 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         }
     };
 
-    // Embed the flag (if it exists) into the pattern. Limit will determine
-    // whether this is a global match (as in replace all) or just a single
-    // replace operation.
-    let (pattern, limit) = match flags {
-        Some(flags) => {
-            let limit = !flags.contains('g') as usize;
-            let flags = flags.replace('g', "");
-            let pattern = if flags.is_empty() {
-                pattern.to_string()
-            } else {
-                format!("(?{flags}){pattern}")
+    let owned;
+    let (mut opt_re, limit, replacement) = match compiled {
+        Some(cell) => {
+            let cached = match cell.get() {
+                Some(cached) => cached,
+                None => {
+                    let compiled = CompiledStaticRegexp {
+                        pattern: pattern.to_string(),
+                        replacement: replacement.to_string(),
+                        flags: flags.map(str::to_string),
+                        compiled: StaticRegexp::compile(pattern, replacement, flags)?,
+                    };
+                    cell.get_or_init(|| compiled)
+                }
             };
-            (pattern, limit)
+            if cached.pattern == pattern
+                && cached.replacement == replacement
+                && cached.flags.as_deref() == flags
+            {
+                // Threads that share a `Regex` contend for its scratch space on
+                // every row. A clone has its own, and still shares the compiled
+                // program.
+                (
+                    cached.compiled.opt_re.clone(),
+                    cached.compiled.limit,
+                    cached.compiled.replacement.as_str(),
+                )
+            } else {
+                owned = StaticRegexp::compile(pattern, replacement, flags)?;
+                (owned.opt_re, owned.limit, owned.replacement.as_str())
+            }
         }
-        None => (pattern.to_string(), 1),
+        None => {
+            owned = StaticRegexp::compile(pattern, replacement, flags)?;
+            (owned.opt_re, owned.limit, owned.replacement.as_str())
+        }
     };
 
-    let re = compile_regex("regexp_replace", &pattern, None)?;
-
-    // Replaces the posix groups in the replacement string
-    // with rust ones.
-    let replacement = regex_replace_posix_groups(replacement);
-
-    let mut opt_re = OptimizedRegex::new(re, limit, &pattern, &replacement);
-
+    let mut scratch = String::new();
     let string_array_type = args[0].data_type();
     match string_array_type {
         DataType::Utf8 | DataType::LargeUtf8 => {
@@ -633,7 +871,11 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
 
             string_array.iter().for_each(|val| {
                 if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
+                    let result =
+                        match opt_re.replacen(val, limit, replacement, &mut scratch) {
+                            Replaced::Borrowed(s) => s,
+                            Replaced::Scratch => scratch.as_str(),
+                        };
                     vals.append_slice(result.as_bytes());
                 }
                 new_offsets.append(T::from_usize(vals.len()).unwrap());
@@ -649,19 +891,48 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         }
         DataType::Utf8View => {
             let string_view_array = as_string_view_array(&args[0])?;
+            let views = string_view_array.views();
+            let mut builder = ZeroCopyStringViewBuilder::with_capacity(
+                views.len(),
+                string_view_array.data_buffers(),
+            );
 
-            let mut builder = StringViewBuilder::with_capacity(string_view_array.len());
-
-            for val in string_view_array.iter() {
-                if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
-                    builder.append_value(result.as_ref());
-                } else {
-                    builder.append_null();
+            let nulls = if string_view_array.null_count() == 0 {
+                for (i, &raw_view) in views.iter().enumerate() {
+                    // SAFETY: `i < views.len() == string_view_array.len()`.
+                    let val = unsafe { string_view_array.value_unchecked(i) };
+                    let result = opt_re.replacen(val, limit, replacement, &mut scratch);
+                    // SAFETY: `raw_view` is the view of `val`.
+                    unsafe {
+                        append_replaced(&mut builder, raw_view, val, result, &scratch)?
+                    };
                 }
-            }
+                None
+            } else {
+                for (i, &raw_view) in views.iter().enumerate() {
+                    if string_view_array.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        // SAFETY: `i < views.len()` and non-null checked above.
+                        let val = unsafe { string_view_array.value_unchecked(i) };
+                        let result =
+                            opt_re.replacen(val, limit, replacement, &mut scratch);
+                        // SAFETY: `raw_view` is the view of `val`.
+                        unsafe {
+                            append_replaced(
+                                &mut builder,
+                                raw_view,
+                                val,
+                                result,
+                                &scratch,
+                            )?
+                        };
+                    }
+                }
+                string_view_array.nulls().cloned()
+            };
 
-            let result = builder.finish();
+            let result = builder.finish(nulls)?;
             Ok(Arc::new(result) as ArrayRef)
         }
         _ => unreachable!(
@@ -675,6 +946,7 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
 /// on the given set of arguments.
 fn specialize_regexp_replace<T: OffsetSizeTrait>(
     args: &[ColumnarValue],
+    compiled: Option<&OnceLock<CompiledStaticRegexp>>,
 ) -> Result<ArrayRef> {
     // This will serve as a dispatch table where we can
     // leverage it in order to determine whether the scalarity
@@ -734,7 +1006,7 @@ fn specialize_regexp_replace<T: OffsetSizeTrait>(
                     arg.to_array(expansion_len)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            regexp_replace_static_pattern_replace::<T>(&args)
+            regexp_replace_static_pattern_replace_with_cache::<T>(&args, compiled)
         }
 
         // If there are no specialized implementations, we'll fall back to the
@@ -816,6 +1088,12 @@ mod tests {
     use arrow::array::*;
 
     use super::*;
+
+    fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
+        args: &[ArrayRef],
+    ) -> Result<ArrayRef> {
+        regexp_replace_static_pattern_replace_with_cache::<T>(args, None)
+    }
 
     #[test]
     fn test_regex_replace_posix_groups() {
@@ -1110,5 +1388,305 @@ mod tests {
         .unwrap();
         assert_eq!(re.as_ref(), &expected);
         assert_eq!(re.null_count(), 3);
+    }
+
+    #[test]
+    fn test_replacen_full_matches_regex() {
+        let inputs = [
+            "",
+            "a",
+            "éa",
+            "😀a",
+            "aéb aab",
+            "a\nb",
+            "2024-12-17 and 1999-01-02",
+            "日本",
+        ];
+        let patterns = [
+            "",
+            "a*",
+            "(a)|(é)",
+            "(a)?(b)",
+            "b*|(a)",
+            r"\b",
+            "$",
+            "(?m)^",
+            "(?m)$",
+            r"(?<year>\d{4})-(?<month>\d\d)",
+        ];
+        let replacements = [
+            "",
+            "x",
+            "$",
+            "$$",
+            "[$0]",
+            "${2}-${1}",
+            "$1x",
+            "${month}/$year",
+            "$9",
+        ];
+        let mut scratch = String::new();
+        for pat in patterns {
+            let re = Regex::new(pat).unwrap();
+            for replacement in replacements {
+                for limit in [0, 1, 2] {
+                    let mut opt_re =
+                        OptimizedRegex::new(re.clone(), limit, pat, replacement);
+                    for input in inputs {
+                        let actual = match opt_re.replacen(
+                            input,
+                            limit,
+                            replacement,
+                            &mut scratch,
+                        ) {
+                            Replaced::Borrowed(s) => s,
+                            Replaced::Scratch => scratch.as_str(),
+                        };
+                        assert_eq!(
+                            actual,
+                            re.replacen(input, limit, replacement),
+                            "{pat:?}, {replacement:?}, limit {limit}, input {input:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_zero_copy_string_view_buffers() {
+        let pat = r"^https?://(?:www\.)?([^/]+)/.*$";
+
+        // 1. Borrowed >12-byte substrings share the input data_buffers zero-copy.
+        let long_urls = StringViewArray::from(vec![
+            "https://www.subdomain.example.com/path/one",
+            "http://another.long.domain.org/path/two",
+        ]);
+        let res = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(long_urls.clone()),
+            Arc::new(StringViewArray::from(vec![pat])),
+            Arc::new(StringViewArray::from(vec![r"\1"])),
+        ])
+        .unwrap();
+        res.to_data().validate_full().unwrap();
+        let res_view = res.as_string_view();
+        assert_eq!(res_view.value(0), "subdomain.example.com");
+        assert_eq!(res_view.value(1), "another.long.domain.org");
+        assert!(Arc::ptr_eq(
+            res_view.data_buffers(),
+            long_urls.data_buffers()
+        ));
+
+        // 2. All-inline (<=12B) extractions drop input data_buffers completely.
+        let short_domain_urls = StringViewArray::from(vec![
+            "https://www.example.com/very/long/path/that/lives/in/a/buffer",
+            "http://a.org/another/very/long/path/that/lives/in/a/buffer",
+        ]);
+        assert!(!short_domain_urls.data_buffers().is_empty());
+        let res = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(short_domain_urls),
+            Arc::new(StringViewArray::from(vec![pat])),
+            Arc::new(StringViewArray::from(vec![r"\1"])),
+        ])
+        .unwrap();
+        res.to_data().validate_full().unwrap();
+        let res_view = res.as_string_view();
+        assert_eq!(res_view.value(0), "example.com");
+        assert_eq!(res_view.value(1), "a.org");
+        assert!(res_view.data_buffers().is_empty());
+
+        // 3. All-owned >12B replacements do not retain input buffers.
+        let input = StringViewArray::from(vec![
+            "long_input_string_one_with_match",
+            "long_input_string_two_with_match",
+        ]);
+        let res = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(input.clone()),
+            Arc::new(StringViewArray::from(vec!["match"])),
+            Arc::new(StringViewArray::from(vec!["replaced_long_value"])),
+        ])
+        .unwrap();
+        res.to_data().validate_full().unwrap();
+        let res_view = res.as_string_view();
+        assert_eq!(
+            res_view.value(0),
+            "long_input_string_one_with_replaced_long_value"
+        );
+        assert_eq!(
+            res_view.value(1),
+            "long_input_string_two_with_replaced_long_value"
+        );
+        assert_eq!(res_view.data_buffers().len(), 1);
+        assert!(!Arc::ptr_eq(res_view.data_buffers(), input.data_buffers()));
+
+        // 4. Mixed batch (borrowed >12B, owned >12B, inline, empty, nulls) + sliced array.
+        let mixed = StringViewArray::from(vec![
+            Some("skip_first_row"),
+            Some("long_unmatched_string_kept_zero_copy"),
+            Some("long_string_with_target_replaced_to_owned"),
+            Some("short_target"),
+            Some(""),
+            None,
+        ]);
+        let sliced = mixed.slice(1, 5);
+        let res = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(sliced),
+            Arc::new(StringViewArray::from(vec!["target"])),
+            Arc::new(StringViewArray::from(vec!["NEW_VALUE"])),
+        ])
+        .unwrap();
+        res.to_data().validate_full().unwrap();
+        let res_view = res.as_string_view();
+        assert_eq!(res_view.len(), 5);
+        assert_eq!(res_view.value(0), "long_unmatched_string_kept_zero_copy");
+        assert_eq!(
+            res_view.value(1),
+            "long_string_with_NEW_VALUE_replaced_to_owned"
+        );
+        assert_eq!(res_view.value(2), "short_NEW_VALUE");
+        assert_eq!(res_view.value(3), "");
+        assert!(res_view.is_null(4));
+
+        // 5. Unmatched optional capture group 1 in the direct-extraction fast
+        // path returns `""` (not a slice of the input) and drops input buffers.
+        let optional_group = StringViewArray::from(vec![
+            "prefix/very_long_tail_that_lives_in_a_buffer",
+            "prefix-opt/another_very_long_tail_in_a_buffer",
+        ]);
+        assert!(!optional_group.data_buffers().is_empty());
+        let res = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(optional_group),
+            Arc::new(StringViewArray::from(vec![r"^prefix(?:-([^/]+))?/.*$"])),
+            Arc::new(StringViewArray::from(vec![r"\1"])),
+        ])
+        .unwrap();
+        res.to_data().validate_full().unwrap();
+        let res_view = res.as_string_view();
+        assert_eq!(res_view.value(0), "");
+        assert_eq!(res_view.value(1), "opt");
+        assert!(res_view.data_buffers().is_empty());
+    }
+
+    #[test]
+    fn test_per_expression_compiled_cache() {
+        use datafusion_common::config::ConfigOptions;
+        use std::hash::DefaultHasher;
+
+        let base = RegexpReplaceFunc::new();
+        assert!(base.compiled.is_none());
+
+        // Non-scalar, null, or invalid-arity args do not allocate a cache.
+        let pat_sv = ScalarValue::Utf8View(Some("a".to_string()));
+        let rep_sv = ScalarValue::Utf8View(Some("x".to_string()));
+        let null_sv = ScalarValue::Utf8View(None);
+        assert!(
+            base.with_scalar_args(ScalarArgs::new(&[None, None, Some(&rep_sv)]))
+                .is_none()
+        );
+        assert!(
+            base.with_scalar_args(ScalarArgs::new(&[
+                None,
+                Some(&pat_sv),
+                Some(&null_sv)
+            ]))
+            .is_none()
+        );
+        assert!(
+            base.with_scalar_args(ScalarArgs::new(&[
+                None,
+                Some(&pat_sv),
+                Some(&rep_sv),
+                Some(&rep_sv),
+                Some(&rep_sv),
+            ]))
+            .is_none()
+        );
+
+        // Constant non-null args produce an equal, same-hash UDF with an empty cache.
+        let specialized = base
+            .with_scalar_args(ScalarArgs::new(&[None, Some(&pat_sv), Some(&rep_sv)]))
+            .unwrap();
+        let base_udf = ScalarUDF::new_from_impl(RegexpReplaceFunc::new());
+        assert_eq!(specialized, base_udf);
+        let hash_of = |udf: &ScalarUDF| {
+            let mut h = DefaultHasher::new();
+            udf.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(&specialized), hash_of(&base_udf));
+
+        let inner = specialized
+            .inner()
+            .downcast_ref::<RegexpReplaceFunc>()
+            .unwrap();
+        let cell = inner.compiled.as_ref().unwrap();
+        assert!(cell.get().is_none());
+
+        let invoke = |values: Vec<&str>, pat: &str, rep: &str, flags: Option<&str>| {
+            let mut args = vec![
+                ColumnarValue::Array(Arc::new(StringViewArray::from(values))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pat.to_string()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(rep.to_string()))),
+            ];
+            if let Some(f) = flags {
+                args.push(ColumnarValue::Scalar(ScalarValue::Utf8View(Some(
+                    f.to_string(),
+                ))));
+            }
+            let arg_fields = args
+                .iter()
+                .map(|_| Arc::new(Field::new("arg", DataType::Utf8View, true)))
+                .collect();
+            specialized.invoke_with_args(ScalarFunctionArgs {
+                args,
+                arg_fields,
+                number_rows: 2,
+                return_field: Arc::new(Field::new("res", DataType::Utf8View, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+        };
+
+        // An invalid regex returns an error without poisoning/initializing the cache.
+        assert!(invoke(vec!["a", "b"], "a(", "x", None).is_err());
+        assert!(cell.get().is_none());
+
+        // First valid batch initializes the cache; subsequent batches reuse it.
+        let res1 = invoke(vec!["aba", "bbb"], "a", "x", None)
+            .unwrap()
+            .to_array(2)
+            .unwrap();
+        assert_eq!(res1.as_string_view().value(0), "xba");
+        assert_eq!(res1.as_string_view().value(1), "bbb");
+        let first_ptr = std::ptr::from_ref(cell.get().unwrap());
+
+        let res2 = invoke(vec!["aaa", "cab"], "a", "x", None)
+            .unwrap()
+            .to_array(2)
+            .unwrap();
+        assert_eq!(res2.as_string_view().value(0), "xaa");
+        assert_eq!(res2.as_string_view().value(1), "cxb");
+        assert_eq!(std::ptr::from_ref(cell.get().unwrap()), first_ptr);
+
+        // Mismatched arguments still produce the right result via fallback compilation.
+        let res3 = invoke(vec!["aba", "aaa"], "a", "y", Some("g"))
+            .unwrap()
+            .to_array(2)
+            .unwrap();
+        assert_eq!(res3.as_string_view().value(0), "yby");
+        assert_eq!(res3.as_string_view().value(1), "yyy");
+
+        // Rewriting a specialized UDF to non-literal args drops its compiled cache.
+        let unspecialized = specialized
+            .with_scalar_args(ScalarArgs::new(&[None, None, Some(&rep_sv)]))
+            .unwrap();
+        assert_eq!(unspecialized, base_udf);
+        assert!(
+            unspecialized
+                .inner()
+                .downcast_ref::<RegexpReplaceFunc>()
+                .unwrap()
+                .compiled
+                .is_none()
+        );
     }
 }

@@ -95,6 +95,10 @@ name = "string_concat"
 harness = false
 name = "dictionary_encoding"
 
+[[bench]]
+harness = false
+name = "regexp_replace"
+
 [package.metadata.cargo-machete]
 ignored = ["half"]
 
