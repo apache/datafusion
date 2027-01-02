@@ -244,14 +244,16 @@ impl ExprSimplifier {
     /// See the [type coercion module](datafusion_expr::type_coercion)
     /// documentation for more details on type coercion
     pub fn coerce(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
-        let expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
-            self.info
-                .config_options()
-                .execution
-                .time_zone
-                .as_ref()
-                .map(|tz| tz.as_str()),
-        );
+        let expr_rewrite = TypeCoercionRewriter::new(schema)
+            .with_config_options(Arc::clone(self.info.config_options()))
+            .with_session_time_zone(
+                self.info
+                    .config_options()
+                    .execution
+                    .time_zone
+                    .as_ref()
+                    .map(|tz| tz.as_str()),
+            );
         expr_rewrite.coerce_expr(expr)
     }
 
@@ -767,6 +769,44 @@ impl ConstEvaluator {
             ColumnarValue::Scalar(s) => ConstSimplifyResult::Simplified(s, metadata),
         }
     }
+}
+
+/// Evaluate a fully constant expression to a literal at planning time.
+///
+/// Returns the original expression when it cannot be evaluated, including when
+/// evaluation fails, so that errors still surface at execution time.
+pub(crate) fn evaluate_const_expr(
+    expr: Expr,
+    config_options: Option<Arc<ConfigOptions>>,
+) -> Result<Expr> {
+    let can_evaluate = !expr.exists(|e| {
+        Ok(!ConstEvaluator::can_evaluate(e)
+            || matches!(
+                e,
+                Expr::Unnest(_) | Expr::Lambda(_) | Expr::LambdaVariable(_)
+            )
+            || matches!(
+                e,
+                Expr::ScalarFunction(f)
+                    if f.func.signature().volatility != Volatility::Immutable
+            )
+            || matches!(
+                e,
+                Expr::HigherOrderFunction(f)
+                    if f.func.signature().volatility != Volatility::Immutable
+            ))
+    })?;
+    if !can_evaluate {
+        return Ok(expr);
+    }
+
+    let mut evaluator = ConstEvaluator::try_new(config_options)?;
+    Ok(match evaluator.evaluate_to_scalar(expr.clone()) {
+        ConstSimplifyResult::Simplified(value, metadata) => {
+            Expr::Literal(value, metadata)
+        }
+        _ => expr,
+    })
 }
 
 fn should_evaluate_const_expr(expr: &Expr) -> bool {
