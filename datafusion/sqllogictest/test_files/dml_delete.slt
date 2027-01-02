@@ -348,3 +348,19 @@ DROP TABLE test_delete_unopt;
 
 statement ok
 RESET datafusion.optimizer.max_passes;
+
+# Reject unsupported DELETE target modifiers before building the write plan
+# Regression test for https://github.com/apache/datafusion/issues/28629
+statement ok
+CREATE TABLE delete_sample_target AS VALUES (42);
+
+statement error DataFusion error: This feature is not implemented: TABLESAMPLE is not supported on a DELETE target
+DELETE FROM delete_sample_target TABLESAMPLE SYSTEM (0 PERCENT);
+
+query I
+SELECT column1 FROM delete_sample_target;
+----
+42
+
+statement ok
+DROP TABLE delete_sample_target;
