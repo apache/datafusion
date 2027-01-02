@@ -6,8 +6,9 @@
 
 use arrow::{
     array::{
-        Array, ArrayRef, Date32Array, Date64Array, NullArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        Array, ArrayRef, Date32Array, Date64Array, NullArray, StringBuilder,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
     },
     compute::{CastOptions, kernels, max, min},
     datatypes::{DataType, TimeUnit},
@@ -17,6 +18,8 @@ use datafusion_common::float_semantics;
 use datafusion_common::internal_datafusion_err;
 use datafusion_common::{
     Result, ScalarValue,
+    cast::as_string_view_array,
+    exec_datafusion_err,
     format::DEFAULT_CAST_OPTIONS,
     internal_err,
     scalar::{
@@ -320,6 +323,18 @@ fn cast_array_by_name(
         return Ok(Arc::clone(array));
     }
 
+    if array.data_type() == &DataType::Utf8View && cast_type == &DataType::Utf8 {
+        let array = as_string_view_array(array.as_ref())?;
+        // Views can share buffers, so their materialized length may exceed the
+        // 32-bit offset limit even when the source buffers themselves are small.
+        let bytes = checked_utf8_len(array.iter().flatten().map(str::len))?;
+        let mut builder = StringBuilder::with_capacity(array.len(), bytes);
+        for value in array {
+            builder.append_option(value);
+        }
+        return Ok(Arc::new(builder.finish()));
+    }
+
     if datafusion_common::nested_struct::requires_nested_struct_cast(
         array.data_type(),
         cast_type,
@@ -335,6 +350,19 @@ fn cast_array_by_name(
             cast_options,
         )?)
     }
+}
+
+fn checked_utf8_len(lengths: impl IntoIterator<Item = usize>) -> Result<usize> {
+    lengths.into_iter().try_fold(0usize, |total, len| {
+        total
+            .checked_add(len)
+            .filter(|&sum| i32::try_from(sum).is_ok())
+            .ok_or_else(|| {
+                exec_datafusion_err!(
+                    "Utf8View to Utf8 cast exceeds the 32-bit offset limit"
+                )
+            })
+    })
 }
 
 fn ensure_temporal_array_timestamp_bounds(
@@ -766,6 +794,50 @@ mod tests {
             .expect("expected missing field to be added");
 
         assert!(field_b.is_null(0));
+    }
+
+    #[test]
+    fn checked_utf8_len_boundaries() {
+        let max = i32::MAX as usize;
+        assert_eq!(checked_utf8_len([max - 1, 1, 0]).unwrap(), max);
+        assert!(checked_utf8_len([max, 1]).is_err());
+        assert!(checked_utf8_len([max + 1]).is_err());
+        assert!(checked_utf8_len([1, usize::MAX]).is_err());
+    }
+
+    #[test]
+    fn cast_utf8_view_to_utf8_preserves_values() {
+        use arrow::array::{StringArray, StringViewArray};
+
+        let values = vec![
+            Some(""),
+            None,
+            Some("αβ"),
+            Some("this string is not inline"),
+            Some("this string is not inline"),
+        ];
+        let array: ArrayRef = Arc::new(StringViewArray::from(values.clone()));
+        let result = ColumnarValue::Array(array)
+            .cast_to(&DataType::Utf8, None)
+            .unwrap()
+            .into_array(values.len())
+            .unwrap();
+        assert_eq!(result.as_ref(), &StringArray::from(values));
+    }
+
+    #[test]
+    fn cast_utf8_view_to_utf8_null_with_nonzero_view_length() {
+        use arrow::array::{StringArray, StringViewArray};
+        use arrow::buffer::NullBuffer;
+        let nonnull = StringViewArray::from(vec!["a long value with a buffer"]);
+        let (views, buffers, _) = nonnull.into_parts();
+        let array = StringViewArray::new(views, buffers, Some(NullBuffer::new_null(1)));
+        let result = ColumnarValue::Array(Arc::new(array))
+            .cast_to(&DataType::Utf8, None)
+            .unwrap()
+            .into_array(1)
+            .unwrap();
+        assert_eq!(result.as_ref(), &StringArray::from(vec![None::<&str>]));
     }
 
     #[test]

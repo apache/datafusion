@@ -92,6 +92,7 @@ fn recursive_type_can_be_coerced(from: &DataType, into: &DataType) -> bool {
         (DataType::Date32, DataType::Date64)
             | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
             | (DataType::LargeUtf8, DataType::Utf8View)
+            | (DataType::Utf8View, DataType::Utf8)
             | (
                 DataType::Binary,
                 DataType::LargeBinary | DataType::BinaryView

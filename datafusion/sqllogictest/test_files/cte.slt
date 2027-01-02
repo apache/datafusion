@@ -1008,6 +1008,36 @@ WITH RECURSIVE my_cte AS(
 1 Int32
 3 Int32
 
+# Regression: issue #28784. An untyped string seed is Utf8 even when TEXT maps to Utf8View.
+query TIT
+WITH RECURSIVE digits(z, lp) AS (
+    VALUES ('1', 1)
+    UNION ALL
+    SELECT CAST(lp + 1 AS TEXT) AS z, lp + 1 AS lp FROM digits WHERE lp < 3
+) SELECT z, lp, arrow_typeof(z) FROM digits ORDER BY lp;
+----
+1 1 Utf8
+2 2 Utf8
+3 3 Utf8
+
+# Both recursive CTEs must preserve their seed type.
+query TT
+WITH RECURSIVE digits(z, lp) AS (
+    VALUES ('1', 1)
+    UNION ALL
+    SELECT CAST(lp + 1 AS TEXT) AS z, lp + 1 AS lp FROM digits WHERE lp < 2
+), x(s, ind) AS (
+    VALUES ('..', 1)
+    UNION ALL
+    SELECT substr(s, 1, ind - 1) || z || substr(s, ind + 1), ind + 1
+    FROM x, digits WHERE ind < 3
+) SELECT s, arrow_typeof(s) FROM x WHERE ind = 3 ORDER BY s;
+----
+11 Utf8
+12 Utf8
+21 Utf8
+22 Utf8
+
 # Test issue: https://github.com/apache/datafusion/issues/25893
 # A fractional recursive value must not be truncated to the seed's integer type.
 # EXPLAIN checks planning without running a potentially non-terminating query.
