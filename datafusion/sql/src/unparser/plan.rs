@@ -1504,19 +1504,38 @@ impl Unparser<'_> {
                     left_plan
                 };
 
-                self.select_to_sql_recursively(
-                    left_plan.as_ref(),
-                    query,
-                    select,
-                    relation,
-                )?;
-
-                let left_projection: Option<Vec<ast::SelectItem>> = if !already_projected
-                {
-                    Some(select.pop_projections())
-                } else {
-                    None
-                };
+                // A Limit inside a join input cannot be inlined into this
+                // SELECT: it would overwrite (or be overwritten by) a Limit
+                // above the join, and it limits the join result rather than
+                // the input. Derive the input as its own table instead.
+                let left_projection: Option<Vec<ast::SelectItem>> =
+                    if Self::join_input_limit_can_derive(left_plan.as_ref()) {
+                        let alias = self.derive_limited_join_input(
+                            left_plan.as_ref(),
+                            relation,
+                            "derived_limit",
+                        )?;
+                        if already_projected {
+                            None
+                        } else {
+                            Some(self.derived_input_projection(
+                                left_plan.as_ref(),
+                                alias.as_ref(),
+                            )?)
+                        }
+                    } else {
+                        self.select_to_sql_recursively(
+                            left_plan.as_ref(),
+                            query,
+                            select,
+                            relation,
+                        )?;
+                        if !already_projected {
+                            Some(select.pop_projections())
+                        } else {
+                            None
+                        }
+                    };
 
                 let right_plan = Self::extract_join_input_table_scan_filters(
                     right_plan,
@@ -1524,11 +1543,26 @@ impl Unparser<'_> {
                 )?;
 
                 let mut right_relation = RelationBuilder::default();
-                if already_projected
+                let right_projection: Option<Vec<ast::SelectItem>> = if already_projected
                     && let Some(nested_relation) =
                         self.join_input_to_nested_relation(right_plan.as_ref(), query)?
                 {
                     right_relation = nested_relation;
+                    None
+                } else if Self::join_input_limit_can_derive(right_plan.as_ref()) {
+                    let alias = self.derive_limited_join_input(
+                        right_plan.as_ref(),
+                        &mut right_relation,
+                        "derived_limit_right",
+                    )?;
+                    if already_projected {
+                        None
+                    } else {
+                        Some(self.derived_input_projection(
+                            right_plan.as_ref(),
+                            alias.as_ref(),
+                        )?)
+                    }
                 } else {
                     self.select_to_sql_recursively(
                         right_plan.as_ref(),
@@ -1536,7 +1570,12 @@ impl Unparser<'_> {
                         select,
                         &mut right_relation,
                     )?;
-                }
+                    if !already_projected {
+                        Some(select.pop_projections())
+                    } else {
+                        None
+                    }
+                };
 
                 let (join_filters, where_filters) = Self::split_join_on_and_where_filters(
                     join.join_type,
@@ -1553,13 +1592,6 @@ impl Unparser<'_> {
                     &join.on,
                     join_filters.as_ref(),
                 )?;
-
-                let right_projection: Option<Vec<ast::SelectItem>> = if !already_projected
-                {
-                    Some(select.pop_projections())
-                } else {
-                    None
-                };
 
                 match join.join_type {
                     JoinType::LeftSemi
@@ -2433,6 +2465,75 @@ impl Unparser<'_> {
             .map(|qualifier| self.new_table_alias(qualifier.table().to_string(), vec![]));
         self.derive(plan, relation, alias, false)?;
         Ok(qualifier)
+    }
+
+    /// Whether a join input carries a `Limit` that inlining into the join's
+    /// SELECT would misplace, and that can be derived as its own table
+    /// without renaming the columns other expressions reference. That holds
+    /// when every column shares one bare table qualifier, which becomes the
+    /// derived alias, or when columns are unqualified with unique names.
+    /// Inputs spanning several tables, or with a qualified table name, keep
+    /// the previous inlining: deriving them under a new alias would leave
+    /// references above the join pointing at a table no longer in scope.
+    fn join_input_limit_can_derive(plan: &LogicalPlan) -> bool {
+        let has_limit = match plan {
+            LogicalPlan::Limit(_) => true,
+            LogicalPlan::Repartition(repartition) => {
+                Self::join_input_limit_can_derive(repartition.input.as_ref())
+            }
+            _ => false,
+        };
+        if !has_limit {
+            return false;
+        }
+        let mut qualifiers: Vec<&TableReference> = vec![];
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut unique_names = true;
+        for (qualifier, field) in plan.schema().iter() {
+            if let Some(qualifier) = qualifier
+                && !qualifiers.contains(&qualifier)
+            {
+                qualifiers.push(qualifier);
+            }
+            unique_names &= names.insert(field.name().as_str());
+        }
+        match qualifiers.as_slice() {
+            [qualifier] => **qualifier == TableReference::bare(qualifier.table()),
+            [] => unique_names,
+            _ => false,
+        }
+    }
+
+    /// Derive a limited join input as its own table, returning the alias its
+    /// columns are visible under. A single input qualifier is kept as the
+    /// alias so references from the join and any outer projection still
+    /// resolve. Unqualified inputs get a `derived_limit` alias only when the
+    /// dialect requires one, which unqualified references still resolve
+    /// against.
+    fn derive_limited_join_input(
+        &self,
+        plan: &LogicalPlan,
+        relation: &mut RelationBuilder,
+        fallback_alias: &str,
+    ) -> Result<Option<TableReference>> {
+        let mut qualifiers: Vec<TableReference> = vec![];
+        for (qualifier, _) in plan.schema().iter() {
+            if let Some(qualifier) = qualifier
+                && !qualifiers.contains(qualifier)
+            {
+                qualifiers.push(qualifier.clone());
+            }
+        }
+        let alias = match qualifiers.as_slice() {
+            [qualifier] => Some(TableReference::bare(qualifier.table())),
+            [] if !self.dialect.requires_derived_table_alias() => None,
+            _ => Some(TableReference::bare(fallback_alias)),
+        };
+        let table_alias = alias
+            .as_ref()
+            .map(|alias| self.new_table_alias(alias.table().to_string(), vec![]));
+        self.derive(plan, relation, table_alias, false)?;
+        Ok(alias)
     }
 
     fn derived_input_projection(
