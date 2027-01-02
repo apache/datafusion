@@ -21,10 +21,10 @@ use std::vec;
 use crate::common::SharedMemoryReservation;
 use crate::execution_plan::{boundedness_from_children, emission_type_from_children};
 use crate::joins::stream_join_utils::{
-    PruningJoinHashMap, SortedFilterExpr, StreamJoinMetrics,
-    calculate_filter_expr_intervals, combine_two_batches,
+    PruningJoinHashMap, SortedFilterExpr, StreamJoinMetrics, combine_two_batches,
     convert_sort_expr_with_filter_schema, get_pruning_anti_indices,
     get_pruning_semi_indices, prepare_sorted_exprs, record_visited_indices,
+    update_probe_side_interval,
 };
 use crate::joins::utils::{
     BatchSplitter, BatchTransformer, ColumnIndex, JoinFilter, JoinHashMapType, JoinOn,
@@ -57,8 +57,8 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::bisect;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
-    HashSet, JoinSide, JoinType, NullEquality, Result, assert_eq_or_internal_err,
-    plan_err,
+    HashSet, JoinSide, JoinType, NullEquality, Result, ScalarValue,
+    assert_eq_or_internal_err, plan_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryConsumer;
@@ -66,7 +66,9 @@ use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_physical_expr::equivalence::join_equivalence_properties;
 use datafusion_physical_expr::intervals::cp_solver::ExprIntervalGraph;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExprRef, fmt_sql};
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
+use datafusion_physical_expr_common::sort_expr::{
+    LexOrdering, OrderingRequirements, PhysicalSortExpr,
+};
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -111,7 +113,7 @@ const HASHMAP_SHRINK_SCALE_FACTOR: usize = 4;
 ///                        +-------------------------+
 ///
 /// Prune build side when the new RecordBatch comes to the probe side. We utilize interval arithmetic
-/// on JoinFilter's sorted PhysicalExprs to calculate the joinable range.
+/// on JoinFilter's sorted PhysicalExprs to find the buffered rows that can no longer be joined.
 ///
 ///
 ///               PROBE SIDE          BUILD SIDE
@@ -1010,47 +1012,6 @@ impl<T: BatchTransformer + Unpin + Send> Stream for SymmetricHashJoinStream<T> {
     }
 }
 
-/// Determine the pruning length for `buffer`.
-///
-/// This function evaluates the build side filter expression, converts the
-/// result into an array and determines the pruning length by performing a
-/// binary search on the array.
-///
-/// # Arguments
-///
-/// * `buffer`: The record batch to be pruned.
-/// * `build_side_filter_expr`: The filter expression on the build side used
-///   to determine the pruning length.
-///
-/// # Returns
-///
-/// A [Result] object that contains the pruning length. The function will return
-/// an error if
-/// - there is an issue evaluating the build side filter expression;
-/// - there is an issue converting the build side filter expression into an array
-fn determine_prune_length(
-    buffer: &RecordBatch,
-    build_side_filter_expr: &SortedFilterExpr,
-) -> Result<usize> {
-    let origin_sorted_expr = build_side_filter_expr.origin_sorted_expr();
-    let interval = build_side_filter_expr.interval();
-    // Evaluate the build side filter expression and convert it into an array
-    let batch_arr = origin_sorted_expr
-        .expr
-        .evaluate(buffer)?
-        .into_array(buffer.num_rows())?;
-
-    // Get the lower or upper interval based on the sort direction
-    let target = if origin_sorted_expr.options.descending {
-        interval.upper().clone()
-    } else {
-        interval.lower().clone()
-    };
-
-    // Perform binary search on the array to determine the length of the record batch to be pruned
-    bisect::<true>(&[batch_arr], &[target], &[origin_sorted_expr.options])
-}
-
 /// This method determines if the result of the join should be produced in the final step or not.
 ///
 /// # Arguments
@@ -1466,6 +1427,8 @@ pub struct OneSideHashJoiner {
     pub(crate) offset: usize,
     /// Deleted offset
     pub(crate) deleted_offset: usize,
+    /// Number of rows dropped by the last pruning, a hint for the next one
+    last_prune_length: usize,
 }
 
 impl OneSideHashJoiner {
@@ -1502,6 +1465,7 @@ impl OneSideHashJoiner {
             visited_rows: HashSet::new(),
             offset: 0,
             deleted_offset: 0,
+            last_prune_length: 0,
         }
     }
 
@@ -1542,48 +1506,98 @@ impl OneSideHashJoiner {
         Ok(())
     }
 
-    /// Calculate prune length.
+    /// Returns how many rows at the start of the input buffer can be dropped because
+    /// they cannot match any future probe row.
     ///
-    /// # Arguments
+    /// The buffer is sorted, so a prefix of it covers the range between its first and
+    /// last value. The prefix can be dropped if the filter is certainly false for that
+    /// range combined with every value the probe side can still produce.
     ///
-    /// * `build_side_sorted_filter_expr` - Build side mutable sorted filter expression..
-    /// * `probe_side_sorted_filter_expr` - Probe side mutable sorted filter expression.
-    /// * `graph` - A mutable reference to the physical expression graph.
-    ///
-    /// # Returns
-    ///
-    /// A Result object that contains the pruning length.
+    /// This only evaluates the filter forward. Solving it for the build side instead
+    /// would require inverting every operator, and an inverse that ignores rounding or
+    /// truncation drops rows that still match.
     pub(crate) fn calculate_prune_length_with_probe_batch(
         &mut self,
-        build_side_sorted_filter_expr: &mut SortedFilterExpr,
-        probe_side_sorted_filter_expr: &mut SortedFilterExpr,
+        build_side_sorted_filter_expr: &SortedFilterExpr,
+        probe_side_sorted_filter_expr: &SortedFilterExpr,
         graph: &mut ExprIntervalGraph,
     ) -> Result<usize> {
-        // Return early if the input buffer is empty:
-        if self.input_buffer.num_rows() == 0 {
+        let num_rows = self.input_buffer.num_rows();
+        if num_rows == 0 {
             return Ok(0);
         }
-        // Process the build and probe side sorted filter expressions if both are present:
-        // Collect the sorted filter expressions into a vector of (node_index, interval) tuples:
-        let mut filter_intervals = vec![];
-        for expr in [
-            &build_side_sorted_filter_expr,
-            &probe_side_sorted_filter_expr,
-        ] {
-            filter_intervals.push((expr.node_index(), expr.interval().clone()))
-        }
-        // Update the physical expression graph using the join filter intervals:
-        graph.update_ranges(&mut filter_intervals, Interval::TRUE)?;
-        // Extract the new join filter interval for the build side:
-        let calculated_build_side_interval = filter_intervals.remove(0).1;
-        // If the intervals have not changed, return early without pruning:
-        if calculated_build_side_interval.eq(build_side_sorted_filter_expr.interval()) {
-            return Ok(0);
-        }
-        // Update the build side interval and determine the pruning length:
-        build_side_sorted_filter_expr.set_interval(calculated_build_side_interval);
+        let PhysicalSortExpr { expr, options } =
+            build_side_sorted_filter_expr.origin_sorted_expr();
+        let evaluate =
+            |rows: &RecordBatch| expr.evaluate(rows)?.into_array(rows.num_rows());
+        let first =
+            ScalarValue::try_from_array(&evaluate(&self.input_buffer.slice(0, 1))?, 0)?;
 
-        determine_prune_length(&self.input_buffer, build_side_sorted_filter_expr)
+        let mut never_matches = |last: ScalarValue| -> Result<bool> {
+            let (mut lower, mut upper) = if options.descending {
+                (last, first.clone())
+            } else {
+                (first.clone(), last)
+            };
+            // -0.0 and 0.0 are equal in SQL, so a sorted input can have them in any order.
+            if !lower.is_null() && !upper.is_null() && lower > upper {
+                std::mem::swap(&mut lower, &mut upper);
+            }
+            graph.assign_intervals(&[
+                (
+                    build_side_sorted_filter_expr.node_index(),
+                    Interval::try_new(lower, upper)?,
+                ),
+                (
+                    probe_side_sorted_filter_expr.node_index(),
+                    probe_side_sorted_filter_expr.interval().clone(),
+                ),
+            ]);
+            graph.is_certainly_false()
+        };
+
+        // NULL and NaN do not bound an interval, so a prefix that ends with one proves
+        // nothing even if a longer one does.
+        let is_bound = |value: &ScalarValue| -> Result<bool> {
+            let interval = Interval::try_new(value.clone(), value.clone())?;
+            // An infinity leaves only one endpoint unbounded.
+            Ok(!interval.lower().is_null() || !interval.upper().is_null())
+        };
+        // Skip evaluating the whole buffer if nothing is likely to be dropped.
+        if self.last_prune_length == 0
+            && is_bound(&first)?
+            && !never_matches(first.clone())?
+        {
+            return Ok(0);
+        }
+        let values = evaluate(&self.input_buffer)?;
+        let mut start = 0;
+        while start < num_rows {
+            let value = ScalarValue::try_from_array(&values, start)?;
+            if is_bound(&value)? {
+                break;
+            }
+            let end = bisect::<false>(&[Arc::clone(&values)], &[value], &[*options])?;
+            start = end.max(start + 1);
+        }
+
+        // The first `droppable` rows can be dropped, the first `limit` rows cannot.
+        // A steady stream drops a similar number of rows each time, so search from there.
+        let (mut droppable, mut limit) = (start, num_rows + 1);
+        let (mut guess, mut step) = (self.last_prune_length, 1);
+        while droppable + 1 < limit {
+            let length = guess.clamp(droppable + 1, limit - 1);
+            if never_matches(ScalarValue::try_from_array(&values, length - 1)?)? {
+                droppable = length;
+            } else {
+                limit = length;
+            }
+            guess = droppable + step.min((limit - droppable) / 2);
+            step = step.saturating_mul(2);
+        }
+        // The leading NULL and NaN rows are only proven together with a row after them.
+        self.last_prune_length = if droppable > start { droppable } else { 0 };
+        Ok(self.last_prune_length)
     }
 
     pub(crate) fn prune_internal_state(&mut self, prune_length: usize) -> Result<()> {
@@ -2057,17 +2071,11 @@ impl<T: BatchTransformer> SymmetricHashJoinStream<T> {
             Some(probe_side_sorted_filter_expr),
             Some(graph),
         ) = (
-            build_side_sorted_filter_expr.as_mut(),
+            build_side_sorted_filter_expr.as_ref(),
             probe_side_sorted_filter_expr.as_mut(),
             self.graph.as_mut(),
         ) {
-            // Calculate filter intervals:
-            calculate_filter_expr_intervals(
-                &build_hash_joiner.input_buffer,
-                build_side_sorted_filter_expr,
-                probe_batch,
-                probe_side_sorted_filter_expr,
-            )?;
+            update_probe_side_interval(probe_batch, probe_side_sorted_filter_expr)?;
             let prune_length = build_hash_joiner
                 .calculate_prune_length_with_probe_batch(
                     build_side_sorted_filter_expr,
@@ -2136,10 +2144,10 @@ mod tests {
         partitioned_sym_join_with_filter, split_record_batches,
     };
     use crate::test::TestMemoryExec;
-    use arrow::array::{ArrayRef, Int32Array, StructArray};
+    use arrow::array::{ArrayRef, Float64Array, Int32Array, StructArray};
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
-    use datafusion_common::{DataFusionError, ScalarValue};
+    use datafusion_common::DataFusionError;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{
         MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
@@ -2147,7 +2155,6 @@ mod tests {
     use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{Column, binary, col, lit};
-    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
     use rstest::*;
 
@@ -2260,6 +2267,116 @@ mod tests {
             joiner.size() - size_with_visited_rows,
             owned_container_allocation_delta
         );
+    }
+
+    /// Returns how many rows of `build` the filter `left op right + 5` proves
+    /// unjoinable once the probe side has reached `probe_last`.
+    fn prune_length(
+        build: &[Option<f64>],
+        op: Operator,
+        options: SortOptions,
+        probe_last: f64,
+        last_prune_length: usize,
+    ) -> Result<usize> {
+        let filter_schema = Schema::new(vec![
+            Field::new("l", DataType::Float64, true),
+            Field::new("r", DataType::Float64, true),
+        ]);
+        let (left, right) = (col("l", &filter_schema)?, col("r", &filter_schema)?);
+        let offset =
+            binary(Arc::clone(&right), Operator::Plus, lit(5.0), &filter_schema)?;
+        let filter = binary(Arc::clone(&left), op, offset, &filter_schema)?;
+        let mut graph = ExprIntervalGraph::try_new(filter, &filter_schema)?;
+        let nodes = graph.gather_node_indices(&[Arc::clone(&left), Arc::clone(&right)]);
+
+        let batch = |values: &[Option<f64>]| {
+            let values: ArrayRef = Arc::new(Float64Array::from(values.to_vec()));
+            RecordBatch::try_from_iter_with_nullable(vec![("x", values, true)])
+        };
+        let build = batch(build)?;
+        let sorted_expr = |filter_expr, node_index| -> Result<SortedFilterExpr> {
+            let sort_expr = PhysicalSortExpr::new(col("x", &build.schema())?, options);
+            let mut expr =
+                SortedFilterExpr::try_new(sort_expr, filter_expr, &filter_schema)?;
+            expr.set_node_index(node_index);
+            Ok(expr)
+        };
+        let build_expr = sorted_expr(left, nodes[0].1)?;
+        let mut probe_expr = sorted_expr(right, nodes[1].1)?;
+        // Only the last value of a probe batch bounds the values that follow it.
+        let probe_first = if options.descending { 100.0 } else { -100.0 };
+        let probe = batch(&[Some(probe_first), Some(probe_last)])?;
+        update_probe_side_interval(&probe, &mut probe_expr)?;
+        update_probe_side_interval(&probe.slice(0, 0), &mut probe_expr)?;
+
+        let mut joiner = OneSideHashJoiner::new(JoinSide::Left, vec![], build.schema());
+        joiner.input_buffer = build;
+        joiner.last_prune_length = last_prune_length;
+        joiner.calculate_prune_length_with_probe_batch(
+            &build_expr,
+            &probe_expr,
+            &mut graph,
+        )
+    }
+
+    #[test]
+    fn prune_length_covers_rows_that_cannot_match() -> Result<()> {
+        let options = |descending, nulls_first| SortOptions {
+            descending,
+            nulls_first,
+        };
+        let some = |values: &[f64]| values.iter().copied().map(Some).collect::<Vec<_>>();
+        let nulls = |n| vec![None; n];
+        let long = (0..100).map(f64::from).collect::<Vec<_>>();
+        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        // `l >= r + 5` with an ascending `r >= 2.5` needs `l >= 7.5`.
+        let (ge, asc_first, asc_last) =
+            (Operator::GtEq, options(false, true), options(false, false));
+        // `l <= r + 5` with a descending `r <= 2.5` needs `l <= 7.5`.
+        let (le, desc_first, desc_last) =
+            (Operator::LtEq, options(true, true), options(true, false));
+
+        let cases = [
+            (vec![], ge, asc_last, 0),
+            (some(&[8.0, 9.0]), ge, asc_last, 0),
+            (some(&[7.0]), ge, asc_last, 1),
+            (some(&[5.0, 6.0, 7.0, 8.0, 9.0]), ge, asc_last, 3),
+            (some(&[5.0, 5.0, 5.0, 8.0, 8.0]), ge, asc_last, 3),
+            (some(&long), ge, asc_last, 8),
+            (some(&long[..7]), ge, asc_last, 7),
+            (some(&[-inf, -inf, 7.0, inf, nan]), ge, asc_last, 3),
+            (some(&[-inf, -inf]), ge, asc_last, 2),
+            (some(&[inf]), le, desc_last, 1),
+            (some(&[9.0, 8.0, 7.0]), le, desc_last, 2),
+            (some(&[nan, nan, inf, 8.0, 7.0]), le, desc_last, 4),
+            // Both zeros are equal, so they can be stored in any order.
+            (some(&[0.0, -0.0, 8.0]), ge, asc_last, 2),
+            // Leading NULL and NaN rows do not hide the rows behind them.
+            ([nulls(3), some(&[7.0, 8.0])].concat(), ge, asc_first, 4),
+            ([nulls(3), some(&[8.0, 9.0])].concat(), ge, asc_first, 0),
+            (
+                [nulls(2), some(&[nan, nan, 8.0, 7.0])].concat(),
+                le,
+                desc_first,
+                5,
+            ),
+            ([some(&[6.0, 7.0]), nulls(3)].concat(), ge, asc_last, 2),
+            (nulls(3), ge, asc_first, 0),
+            (some(&[nan, nan]), le, desc_last, 0),
+            // The side that is not bounded by the filter is never pruned.
+            (some(&[1.0, 9.0]), le, asc_last, 0),
+        ];
+        for (build, op, options, expected) in cases {
+            // The previous length only changes where the search starts.
+            for last_prune_length in [0, 1, 2, 3, 4, 7, 8, 9, 50, 1000] {
+                assert_eq!(
+                    prune_length(&build, op, options, 2.5, last_prune_length)?,
+                    expected,
+                    "{build:?} {op} {options:?} after {last_prune_length}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -203,6 +203,44 @@ impl ExprIntervalGraphNode {
         &self.interval
     }
 
+    /// Computes the bounds of this node from the bounds of its children.
+    ///
+    /// Interval endpoints order -0.0 before 0.0 while SQL comparisons treat them as
+    /// equal. So comparisons see both as 0.0, and a factor or divisor that can be one of
+    /// them can also be the other.
+    ///
+    /// Dividing two infinities gives NaN, which has no bounds.
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        let is_floating = children.iter().any(|c| c.data_type().is_floating());
+        match self.expr.downcast_ref::<BinaryExpr>().map(|expr| expr.op()) {
+            Some(op) if is_floating && op.supports_propagation() => {
+                let children = children
+                    .iter()
+                    .map(|child| {
+                        Interval::try_new(
+                            child.lower().clone().normalize(),
+                            child.upper().clone().normalize(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.expr
+                    .evaluate_bounds(&children.iter().collect::<Vec<_>>())
+            }
+            Some(Operator::Divide)
+                if is_floating && children.iter().all(|c| c.is_unbounded()) =>
+            {
+                Interval::make_unbounded(&self.interval.data_type())
+            }
+            Some(Operator::Multiply | Operator::Divide) if is_floating => {
+                self.expr.evaluate_bounds(&[
+                    &include_both_zeros(children[0])?,
+                    &include_both_zeros(children[1])?,
+                ])
+            }
+            _ => self.expr.evaluate_bounds(children),
+        }
+    }
+
     /// This function creates a DAEG node from DataFusion's [`ExprTreeNode`]
     /// object. Literals are created with definite, singleton intervals while
     /// any other expression starts with an indefinite interval (`[-∞, ∞]`).
@@ -217,6 +255,71 @@ impl ExprIntervalGraphNode {
                 .and_then(|dt| Self::new_unbounded(expr, &dt))
         }
     }
+}
+
+/// Extends a floating-point interval that ends at one zero to include the other one.
+fn include_both_zeros(interval: &Interval) -> Result<Interval> {
+    let zero = ScalarValue::new_zero(&interval.data_type())?;
+    let neg_zero = zero.arithmetic_negate()?;
+    let (lower, upper) = (interval.lower().clone(), interval.upper().clone());
+    Interval::try_new(
+        if lower == zero {
+            neg_zero.clone()
+        } else {
+            lower
+        },
+        if upper == neg_zero { zero } else { upper },
+    )
+}
+
+/// One outcome of a floating-point division.
+struct QuotientCase {
+    divisor: Interval,
+    quotient: Interval,
+    is_nan: bool,
+}
+
+/// Returns cases that together cover every outcome of a floating-point division.
+fn quotient_cases(dividend: &Interval, divisor: &Interval) -> Result<Vec<QuotientCase>> {
+    let dt = divisor.data_type();
+    let zero = ScalarValue::new_zero(&dt)?;
+    let unbounded = ScalarValue::try_from(&dt)?;
+    let dividend = include_both_zeros(dividend)?;
+    let divisor = include_both_zeros(divisor)?;
+    let mut cases = vec![];
+
+    // For a divisor that ends at -0.0, `Interval::div` returns only the quotients that
+    // approach one infinity. So negate a positive divisor and then the quotient.
+    let negative = Interval::try_new(unbounded.clone(), zero.arithmetic_negate()?)?;
+    if let Some(divisor) = divisor.intersect(&negative)? {
+        cases.push(QuotientCase {
+            quotient: dividend.div(&divisor)?,
+            divisor,
+            is_nan: false,
+        });
+    }
+    if let Some(divisor) = divisor.intersect(negative.arithmetic_negate()?)? {
+        cases.push(QuotientCase {
+            quotient: dividend
+                .div(divisor.arithmetic_negate()?)?
+                .arithmetic_negate()?,
+            divisor,
+            is_nan: false,
+        });
+    }
+    // Depending on its sign, NaN compares as greater than inf or less than -inf. Which
+    // sign a division gives depends on the CPU, and further arithmetic keeps it.
+    if dividend.is_unbounded() && divisor.is_unbounded() {
+        let nan = Interval::try_new(ScalarValue::new_infinity(&dt)?, unbounded)?;
+        for quotient in [nan.arithmetic_negate()?, nan] {
+            cases.push(QuotientCase {
+                divisor: divisor.clone(),
+                quotient,
+                is_nan: true,
+            });
+        }
+    }
+    Ok(cases)
 }
 
 /// This function refines intervals `left_child` and `right_child` by applying
@@ -661,8 +764,108 @@ impl ExprIntervalGraph {
                 // Reverse to align with `PhysicalExpr`'s children:
                 children_intervals.reverse();
                 self.graph[node].interval =
-                    self.graph[node].expr.evaluate_bounds(&children_intervals)?;
+                    self.graph[node].evaluate_bounds(&children_intervals)?;
             }
+        }
+        Ok(self.graph[self.root].interval())
+    }
+
+    /// Returns true if the expression cannot be true for any values in the intervals
+    /// given to [`Self::assign_intervals`].
+    ///
+    /// This proves more than comparing [`Self::evaluate_bounds`] with
+    /// [`Interval::FALSE`]. Dividing by a range that spans zero gives a negative and a
+    /// positive range with a gap between them, or even NaN, which a single interval cannot
+    /// express. Here each of these cases is checked separately.
+    ///
+    /// For example, `100 / b` is negative or at least 1.11 for all `b <= 90`, so it
+    /// cannot be 1.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_certainly_false(&mut self) -> Result<bool> {
+        if self.evaluate_bounds()? == &Interval::FALSE {
+            return Ok(true);
+        }
+        // Checking a case changes the intervals, so collect all cases first.
+        let mut quotients = vec![];
+        for node in self.graph.node_indices() {
+            let ExprIntervalGraphNode { expr, interval } = &self.graph[node];
+            if expr
+                .downcast_ref::<BinaryExpr>()
+                .is_some_and(|expr| expr.op() == &Operator::Divide)
+                && interval.data_type().is_floating()
+                && interval.lower().is_null()
+                && interval.upper().is_null()
+            {
+                let [dividend, divisor] = self.children(node)[..] else {
+                    return internal_err!("A division must have two operands");
+                };
+                let original = self.graph[divisor].interval.clone();
+                let cases = quotient_cases(self.graph[dividend].interval(), &original)?;
+                quotients.push((node, divisor, original, cases));
+            }
+        }
+        for (quotient, divisor, original, cases) in quotients {
+            let mut is_false = true;
+            for case in cases {
+                is_false = is_false
+                    && self.evaluate_case(quotient, divisor, case)? == &Interval::FALSE;
+            }
+            self.graph[divisor].interval = original;
+            if is_false {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns the children of `node` in the order of [`PhysicalExpr::children`].
+    fn children(&self, node: NodeIndex) -> Vec<NodeIndex> {
+        let neighbors = self.graph.neighbors_directed(node, Outgoing);
+        let mut children = neighbors.collect::<Vec<_>>();
+        // They are stored in reverse order.
+        children.reverse();
+        children
+    }
+
+    /// Evaluates the graph like [`Self::evaluate_bounds`] for one outcome of a division.
+    fn evaluate_case(
+        &mut self,
+        quotient: NodeIndex,
+        divisor: NodeIndex,
+        case: QuotientCase,
+    ) -> Result<&Interval> {
+        self.graph[divisor].interval = case.divisor;
+        self.graph[quotient].interval = case.quotient.clone();
+        let mut nan_nodes = HashSet::new();
+        if case.is_nan {
+            nan_nodes.insert(quotient);
+        }
+        let mut dfs = DfsPostOrder::new(&self.graph, self.root);
+        while let Some(node) = dfs.next(&self.graph) {
+            let children = self.children(node);
+            if children.is_empty() || node == quotient || node == divisor {
+                continue;
+            }
+            let has_nan = children.iter().any(|child| nan_nodes.contains(child));
+            let op = self.graph[node].expr.downcast_ref::<BinaryExpr>();
+            let op = op.map(|expr| expr.op());
+            self.graph[node].interval = if has_nan
+                && op.is_some_and(Operator::is_numerical_operators)
+            {
+                nan_nodes.insert(node);
+                case.quotient.clone()
+            } else if has_nan && !op.is_some_and(Operator::supports_propagation) {
+                Interval::make_unbounded(&self.graph[node].interval.data_type())?
+            } else {
+                let children = children.iter().map(|child| self.graph[*child].interval());
+                self.graph[node].evaluate_bounds(&children.collect::<Vec<_>>())?
+            };
         }
         Ok(self.graph[self.root].interval())
     }
@@ -825,7 +1028,7 @@ fn reverse_tuple<T, U>((first, second): (T, U)) -> (U, T) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expressions::Column;
+    use crate::expressions::{Column, binary, col, lit};
     use crate::intervals::test_utils::gen_conjunctive_numerical_expr;
 
     use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
@@ -2136,6 +2339,257 @@ mod tests {
             assert_eq!(
                 dates.sub(&dates)?,
                 Interval::make_unbounded(&DataType::Int64)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_bounds_compares_signed_zeros_as_equal() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let (a, b): (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>) =
+            (Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 1)));
+        for (op, expected) in [
+            (Operator::GtEq, Interval::TRUE),
+            (Operator::LtEq, Interval::TRUE),
+            (Operator::Eq, Interval::TRUE),
+            (Operator::Gt, Interval::FALSE),
+            (Operator::Lt, Interval::FALSE),
+            (Operator::NotEq, Interval::FALSE),
+        ] {
+            for (left, right) in [(-0.0, 0.0), (0.0, -0.0)] {
+                let expr = Arc::new(BinaryExpr::new(Arc::clone(&a), op, Arc::clone(&b)));
+                let mut graph = ExprIntervalGraph::try_new(expr, &schema)?;
+                let nodes = graph.gather_node_indices(&[Arc::clone(&a), Arc::clone(&b)]);
+                graph.assign_intervals(&[
+                    (nodes[0].1, Interval::make(Some(left), Some(left))?),
+                    (nodes[1].1, Interval::make(Some(right), Some(right))?),
+                ]);
+                assert_eq!(
+                    graph.evaluate_bounds()?,
+                    &expected,
+                    "{left:?} {op} {right:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_certainly_false_checks_both_signs_of_divisor() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+        let binary = |l: &Arc<dyn PhysicalExpr>, op, r: &Arc<dyn PhysicalExpr>| {
+            binary(Arc::clone(l), op, Arc::clone(r), &schema)
+        };
+        let ratio = binary(&a, Operator::Divide, &b)?;
+        let inverse = binary(&b, Operator::Divide, &a)?;
+        let window = |ratio| -> Result<_> {
+            let lower = binary(ratio, Operator::GtEq, &lit(0.9))?;
+            let upper = binary(ratio, Operator::LtEq, &lit(1.1))?;
+            binary(&lower, Operator::And, &upper)
+        };
+        let near_one = window(&ratio)?;
+        let shifted_b = binary(&b, Operator::Plus, &lit(1.0))?;
+        let shifted = binary(&a, Operator::Divide, &shifted_b)?;
+        let near_one_shifted = window(&shifted)?;
+        let shifted_same_sign = binary(
+            &binary(&shifted, Operator::Gt, &lit(0.0))?,
+            Operator::And,
+            &binary(&shifted_b, Operator::Gt, &lit(0.0))?,
+        )?;
+        let huge = binary(&ratio, Operator::Gt, &lit(1e300))?;
+        let very_negative = binary(&ratio, Operator::Lt, &lit(-1000.0))?;
+        let near_one_or_zero = binary(
+            &near_one,
+            Operator::Or,
+            &binary(&b, Operator::Eq, &lit(0.0))?,
+        )?;
+        let two_divisors = binary(&near_one, Operator::And, &window(&inverse)?)?;
+
+        // Two divisors where one depends on the other, in both orders.
+        let offset_b = binary(&b, Operator::Plus, &lit(50.0))?;
+        let offset_ratio = binary(&a, Operator::Divide, &offset_b)?;
+        let and_bounded = |window, ratio| -> Result<_> {
+            let bounded = binary(ratio, Operator::LtEq, &lit(1e300))?;
+            Ok([
+                binary(window, Operator::And, &bounded)?,
+                binary(&bounded, Operator::And, window)?,
+            ])
+        };
+        let near_one_offset = window(&offset_ratio)?;
+        let [window_first, window_last] = and_bounded(&near_one, &offset_ratio)?;
+        let [offset_first, offset_last] = and_bounded(&near_one_offset, &ratio)?;
+
+        let point = |x| (Some(x), Some(x));
+        let cases = [
+            (&near_one, point(100.0), (None, Some(90.0)), true),
+            (&near_one, point(100.0), (None, Some(100.0)), false),
+            (&near_one, point(100.0), (Some(-90.0), None), false),
+            (&near_one, point(-100.0), (Some(-90.0), None), true),
+            (&near_one, point(-100.0), (Some(-100.0), None), false),
+            (&near_one, (Some(100.0), None), (None, Some(90.0)), true),
+            (&near_one_shifted, point(100.0), (None, Some(80.0)), true),
+            (&near_one_shifted, point(100.0), (None, Some(90.0)), false),
+            // The rest of the filter sees the sign of a computed divisor.
+            (&shifted_same_sign, point(-100.0), (None, Some(90.0)), true),
+            (&shifted_same_sign, point(100.0), (None, Some(90.0)), false),
+            // The dividend can be close to zero as well.
+            (
+                &near_one,
+                (Some(0.0), Some(100.0)),
+                (None, Some(90.0)),
+                false,
+            ),
+            (
+                &near_one,
+                (Some(-1.0), Some(100.0)),
+                (None, Some(90.0)),
+                false,
+            ),
+            // Only zero itself is left on one side.
+            (&near_one, point(100.0), (Some(-5.0), Some(0.0)), true),
+            (&near_one, point(100.0), point(0.0), true),
+            (&near_one, point(100.0), point(-0.0), true),
+            // Dividing by zero gives an infinity, whose sign depends on both operands.
+            (&huge, point(1e-300), (Some(0.0), Some(1.0)), false),
+            (&huge, point(1e-300), (Some(-1.0), Some(-0.0)), false),
+            (&very_negative, point(1.0), (Some(0.0), Some(1.0)), false),
+            (&very_negative, point(1.0), (Some(0.5), Some(1.0)), true),
+            // The divisor keeps its zero for the rest of the filter.
+            (&near_one_or_zero, point(100.0), (None, Some(90.0)), false),
+            (&near_one_or_zero, point(100.0), (None, Some(-1.0)), true),
+            // Every divisor is tried, but only one is split at a time.
+            (&window_first, point(100.0), (None, Some(90.0)), true),
+            (&window_last, point(100.0), (None, Some(90.0)), true),
+            (
+                &two_divisors,
+                (Some(-100.0), Some(100.0)),
+                (None, Some(90.0)),
+                false,
+            ),
+            // True for b = 50, although b <= 0 alone would rule it out.
+            (&offset_first, point(100.0), (None, Some(90.0)), false),
+            (&offset_last, point(100.0), (None, Some(90.0)), false),
+        ];
+        for (expr, (a_lower, a_upper), (b_lower, b_upper), expected) in cases {
+            let mut graph = ExprIntervalGraph::try_new(Arc::clone(expr), &schema)?;
+            let nodes = graph.gather_node_indices(&[Arc::clone(&a), Arc::clone(&b)]);
+            let b_interval = Interval::make(b_lower, b_upper)?;
+            graph.assign_intervals(&[
+                (nodes[0].1, Interval::make(a_lower, a_upper)?),
+                (nodes[1].1, b_interval.clone()),
+            ]);
+            let case = format!(
+                "{expr} with a in {a_lower:?}..{a_upper:?}, b in {b_lower:?}..{b_upper:?}"
+            );
+            assert_eq!(graph.is_certainly_false()?, expected, "{case}");
+            let b_node = NodeIndex::from(nodes[1].1 as DefaultIx);
+            assert_eq!(graph.graph[b_node].interval(), &b_interval, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_certainly_false_covers_nan_from_infinities() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+        let binary = |l: &Arc<dyn PhysicalExpr>, op, r: &Arc<dyn PhysicalExpr>| {
+            binary(Arc::clone(l), op, Arc::clone(r), &schema)
+        };
+        let ratio = binary(&a, Operator::Divide, &b)?;
+        let scaled = binary(&ratio, Operator::Multiply, &lit(2.0))?;
+        let product = binary(&a, Operator::Multiply, &b)?;
+        let window = |ratio| -> Result<_> {
+            let lower = binary(ratio, Operator::GtEq, &lit(0.9))?;
+            let upper = binary(ratio, Operator::LtEq, &lit(1.1))?;
+            binary(&lower, Operator::And, &upper)
+        };
+        let near_one = window(&ratio)?;
+        let scaled_near_one = window(&scaled)?;
+        let positive = binary(&ratio, Operator::Gt, &lit(0.0))?;
+        let negative = binary(&ratio, Operator::Lt, &lit(0.0))?;
+        let scaled_positive = binary(&scaled, Operator::Gt, &lit(0.0))?;
+        let negated = binary(&scaled, Operator::Multiply, &lit(-1.0))?;
+        let positive_if_negated = binary(
+            &positive,
+            Operator::And,
+            &binary(&negated, Operator::Gt, &lit(0.0))?,
+        )?;
+        let inverse = binary(&b, Operator::Divide, &a)?;
+        let both_positive = binary(
+            &positive,
+            Operator::And,
+            &binary(&inverse, Operator::Gt, &lit(0.0))?,
+        )?;
+        let positive_for_positive_b = binary(
+            &positive,
+            Operator::And,
+            &binary(&b, Operator::Gt, &lit(0.0))?,
+        )?;
+        let product_positive = binary(&product, Operator::Gt, &lit(0.0))?;
+
+        let to_neg_inf = (None, Some(-5.0));
+        let to_inf = (Some(2.0), None);
+        let cases = [
+            // NaN can compare as greater or less than all other values.
+            (&positive, to_neg_inf, to_inf, false),
+            (&negative, (Some(5.0), None), to_inf, false),
+            (&scaled_positive, to_neg_inf, to_inf, false),
+            // It is never between two values.
+            (&near_one, to_neg_inf, to_inf, true),
+            (&scaled_near_one, to_neg_inf, to_inf, true),
+            // Multiplying NaN by a negative number keeps its sign.
+            (&positive_if_negated, to_neg_inf, to_inf, false),
+            (
+                &positive_if_negated,
+                to_neg_inf,
+                (Some(2.0), Some(3.0)),
+                true,
+            ),
+            // Only one side can be infinite.
+            (&positive, (Some(-9.0), Some(-5.0)), to_inf, true),
+            (&positive, to_neg_inf, (Some(2.0), Some(3.0)), true),
+            // Both quotients are NaN for the same row.
+            (&both_positive, to_neg_inf, to_inf, false),
+            // These need the sign of the divisor as well.
+            (
+                &positive_for_positive_b,
+                to_neg_inf,
+                (Some(-3.0), None),
+                false,
+            ),
+            (
+                &positive_for_positive_b,
+                (Some(-9.0), Some(-5.0)),
+                (Some(-3.0), None),
+                true,
+            ),
+            (&near_one, to_neg_inf, (Some(-3.0), None), true),
+            // Multiplying either zero by an infinity gives NaN.
+            (&product_positive, (Some(-5.0), Some(-0.0)), to_inf, false),
+            (&product_positive, (Some(-5.0), Some(-1.0)), to_inf, true),
+        ];
+        for (expr, (a_lower, a_upper), (b_lower, b_upper), expected) in cases {
+            let mut graph = ExprIntervalGraph::try_new(Arc::clone(expr), &schema)?;
+            let nodes = graph.gather_node_indices(&[Arc::clone(&a), Arc::clone(&b)]);
+            graph.assign_intervals(&[
+                (nodes[0].1, Interval::make(a_lower, a_upper)?),
+                (nodes[1].1, Interval::make(b_lower, b_upper)?),
+            ]);
+            assert_eq!(
+                graph.is_certainly_false()?,
+                expected,
+                "{expr} with a in {a_lower:?}..{a_upper:?}, b in {b_lower:?}..{b_upper:?}"
             );
         }
         Ok(())
