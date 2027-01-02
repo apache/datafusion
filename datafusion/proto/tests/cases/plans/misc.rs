@@ -465,6 +465,29 @@ fn roundtrip_repartition_preserve_order() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_repartition_preserve_order_by() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let sort_a = PhysicalSortExpr::new_default(col("a", &schema)?);
+    let sort_b = PhysicalSortExpr::new_default(col("b", &schema)?);
+    let sorted_input = || {
+        Arc::new(SortExec::new(
+            [sort_a.clone(), sort_b.clone()].into(),
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        )) as Arc<dyn ExecutionPlan>
+    };
+    let union = UnionExec::try_new(vec![sorted_input(), sorted_input()])?;
+
+    // Merge by `a` alone, not by the input's ordering `a, b`.
+    let repartition = RepartitionExec::try_new(union, Partitioning::RoundRobinBatch(10))?
+        .with_preserve_order_by([sort_a].into())?;
+
+    roundtrip_test(Arc::new(repartition))
+}
+
+#[test]
 fn roundtrip_range_partitioning() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
