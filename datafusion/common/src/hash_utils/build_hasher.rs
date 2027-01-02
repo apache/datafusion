@@ -5,7 +5,7 @@
 use super::{AsDynArray, HASH_BUFFER, MAX_BUFFER_SIZE};
 #[cfg(not(feature = "force_hash_collisions"))]
 use super::{
-    ChildHashing, combine_hashes, hash_dictionary_with_child_hashing,
+    ChildHashing, combine_hashes, fold_null_rows, hash_dictionary_with_child_hashing,
     hash_fixed_list_array, hash_list_array, hash_list_view_array, hash_map_array,
     hash_run_array, hash_struct_array, hash_union_array,
 };
@@ -463,6 +463,11 @@ fn hash_single_array_with_hasher<S: BuildHasher>(
                 array.data_type()
             );
         }
+    }
+    // A null in a column after the first changes the row hash. The code above
+    // left the hash of each row that is null in `nulls` as it was.
+    if rehash && let Some(nulls) = array.nulls() {
+        fold_null_rows(nulls, hashes_buffer);
     }
     Ok(())
 }

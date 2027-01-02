@@ -2277,6 +2277,20 @@ FROM (
 ----
 true
 
+# Structs that hold the same value in different fields, with NULL in the other
+# fields, are different values. This fails if a NULL field does not change the
+# hash of a struct. The bounds are 5% around the exact count.
+query B
+SELECT approx_distinct(named_struct('a', a, 'b', b, 'c', c)) BETWEEN 2850 AND 3150
+FROM (
+  SELECT CASE WHEN value % 3 = 0 THEN value / 3 END AS a,
+         CASE WHEN value % 3 = 1 THEN value / 3 END AS b,
+         CASE WHEN value % 3 = 2 THEN value / 3 END AS c
+  FROM generate_series(0, 2999)
+);
+----
+true
+
 # Union
 # `approx_distinct_union_test` (g INT, u UNION<i: Int32, s: Utf8>) is registered
 # in test_context.rs because a union value cannot be constructed from SQL.

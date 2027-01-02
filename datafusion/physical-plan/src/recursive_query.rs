@@ -609,24 +609,30 @@ mod tests {
         );
     }
 
-    /// The test "deduplicating recursive CTE keeps rows whose hashes collide within a batch" in
-    /// `cte.slt` relies on `('x', 'a', NULL)` and `('x', NULL, 'a')` having the same hash in the
-    /// deduplication. If this test fails, the hashing changed and the SLT test needs new rows
-    /// whose hashes collide.
+    /// Rows whose hashes collide within a batch are not duplicates of each other.
     #[test]
-    fn cte_slt_rows_have_colliding_hashes() -> Result<()> {
+    fn deduplicate_keeps_rows_with_colliding_hashes() -> Result<()> {
         use crate::aggregates::AGGREGATION_HASH_SEED;
-        use arrow::array::{ArrayRef, StringArray};
         use datafusion_common::hash_utils::create_hashes;
 
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from(vec!["x", "x"])),
-            Arc::new(StringArray::from(vec![Some("a"), None])),
-            Arc::new(StringArray::from(vec![None, Some("a")])),
-        ];
-        let mut hashes = vec![0; 2];
-        create_hashes(&columns, &AGGREGATION_HASH_SEED, &mut hashes)?;
-        assert_eq!(hashes[0], hashes[1]);
+        // The hash of two `Int64` columns depends on the second value only through its XOR with
+        // the hash of the first value, so the first two rows have the same hash.
+        let first: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let mut first_hashes = vec![0; 3];
+        create_hashes([&first], &AGGREGATION_HASH_SEED, &mut first_hashes)?;
+        let colliding_value = (first_hashes[0] ^ first_hashes[1]) as i64;
+        let second: ArrayRef = Arc::new(Int64Array::from(vec![0, colliding_value, 0]));
+        let mut hashes = vec![0; 3];
+        create_hashes([&first, &second], &AGGREGATION_HASH_SEED, &mut hashes)?;
+        assert_eq!(
+            hashes[0], hashes[1],
+            "this test needs two rows that collide"
+        );
+
+        let batch = RecordBatch::try_from_iter([("a", first), ("b", second)])?;
+        let mut deduplicator =
+            DistinctDeduplicator::new(batch.schema(), &TaskContext::default())?;
+        assert_eq!(deduplicator.deduplicate(&batch)?.num_rows(), 3);
         Ok(())
     }
 
