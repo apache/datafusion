@@ -34,19 +34,20 @@ use super::record_batch_generator::{RecordBatchGenerator, get_supported_types_co
 /// Now memory limiting is disabled by default. See TODOs in `SortQueryFuzzer`.
 #[tokio::test(flavor = "multi_thread")]
 async fn sort_query_fuzzer_runner() {
-    let random_seed = std::time::SystemTime::now()
+    let generator_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    println!("[SortQueryFuzzer] generator_seed = {generator_seed}");
     let test_generator = SortFuzzerTestGenerator::new(
         2000,
         3,
         "sort_fuzz_table".to_string(),
-        get_supported_types_columns(random_seed),
+        get_supported_types_columns(generator_seed),
         false,
-        random_seed,
+        generator_seed,
     );
-    let mut fuzzer = SortQueryFuzzer::new(random_seed)
+    let mut fuzzer = SortQueryFuzzer::new(generator_seed)
         // Configs for how many random query to test
         .with_max_rounds(Some(5))
         .with_queries_per_round(4)
@@ -186,7 +187,7 @@ impl SortQueryFuzzer {
             let init_seed = self.runner_rng.random();
             for query_i in 0..self.queries_per_round {
                 let query_seed = self.runner_rng.random();
-                let mut expected_results: Option<RecordBatch> = None; // use first config's result as the expected result
+                let mut reference = None;
                 for config_i in 0..self.config_variations_per_query {
                     if self.should_stop_due_to_time_limit(start_time, round, query_i) {
                         return Ok(());
@@ -201,6 +202,9 @@ impl SortQueryFuzzer {
                     println!("    init_seed   = {init_seed}");
                     println!("    query_seed  = {query_seed}");
                     println!("    config_seed = {config_seed}");
+                    if let Some((reference_config_seed, _)) = &reference {
+                        println!("    reference_config_seed = {reference_config_seed}");
+                    }
 
                     let results = self
                         .test_gen
@@ -208,12 +212,10 @@ impl SortQueryFuzzer {
                         .await?;
                     println!("\n"); // Separator between tested runs
 
-                    if expected_results.is_none() {
-                        expected_results = Some(results);
-                    } else if let Some(ref expected) = expected_results {
+                    if let Some((_, expected)) = &reference {
                         assert_batches_equal_in_order(expected, &results, "");
                     } else {
-                        unreachable!();
+                        reference = Some((config_seed, results));
                     }
                 }
             }
@@ -627,7 +629,11 @@ mod test {
     use super::*;
 
     /// The sort query fuzzer uses the current time as its seed for each run.
-    /// This test replays seeds from previously failing cases.
+    /// Replay a logged configuration using (generator_seed, init_seed, query_seed,
+    /// config_seed). The dataset seed is logged as `init_seed`. For an exact
+    /// replay, enable `compare_sort_paths` only for Config 0.
+    /// If two configurations disagree, also replay the reference configuration
+    /// with `reference_config_seed` and compare their ordered results.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_regression_sort_query_fuzz() {
         let seeds = [
