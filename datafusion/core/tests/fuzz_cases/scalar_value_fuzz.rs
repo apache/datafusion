@@ -2,12 +2,21 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use arrow::array::ArrayRef;
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, FixedSizeListArray, Int32Array, ListArray, MapArray, StructArray,
+    UnionArray, make_comparator,
+};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::compute::{SortOptions, cast};
+use arrow::datatypes::{DataType, Field, Fields, UnionFields};
 use arrow_schema::{
     DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
     DECIMAL256_MAX_PRECISION,
 };
 use datafusion_common::ScalarValue;
+use datafusion_common::utils::compare_rows;
 use rand::random;
 
 use super::record_batch_generator::{RecordBatchGenerator, get_supported_types_columns};
@@ -112,6 +121,157 @@ fn scalar_value_to_array_roundtrip() {
             );
         }
     });
+}
+
+/// Rows compared with each other, per array, in `scalar_value_ordering_consistency`
+const NUM_ORDERING_ROWS: usize = 16;
+
+#[test]
+fn scalar_value_ordering_consistency() {
+    for_each_array(|context, array| {
+        assert_ordering_matches_arrow(context, array);
+
+        // The comparison of a nested value depends little on the type of its leaves
+        if matches!(
+            array.data_type(),
+            DataType::Int64 | DataType::Float64 | DataType::Dictionary(_, _)
+        ) {
+            for nested in nested_arrays(array) {
+                let context = format!("{context}, nested in {}", nested.data_type());
+                assert_ordering_matches_arrow(&context, &nested);
+            }
+        }
+    });
+}
+
+fn assert_ordering_matches_arrow(context: &str, array: &ArrayRef) {
+    let array = array.slice(0, array.len().min(NUM_ORDERING_ROWS));
+    let scalars = extract_scalars(&array, context);
+    for (descending, nulls_first) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let options = SortOptions::new(descending, nulls_first);
+        let arrow = make_comparator(&array, &array, options)
+            .unwrap_or_else(|e| panic!("make_comparator failed for {context}: {e}"));
+        for (i, left) in scalars.iter().enumerate() {
+            for (j, right) in scalars.iter().enumerate() {
+                let actual = compare_rows(
+                    std::slice::from_ref(left),
+                    std::slice::from_ref(right),
+                    &[options],
+                )
+                .unwrap_or_else(|e| panic!("compare_rows failed for {context}: {e}"));
+                assert_eq!(
+                    actual,
+                    arrow(i, j),
+                    "compare_rows disagreed with Arrow on {left} and {right} with {options:?} for {context}"
+                );
+            }
+        }
+    }
+}
+
+/// Returns arrays of each nested type that hold the values of `values`. They include
+/// empty and null nested values.
+fn nested_arrays(values: &ArrayRef) -> Vec<ArrayRef> {
+    let data_type = values.data_type();
+    let list_field =
+        |data_type: &DataType| Arc::new(Field::new_list_field(data_type.clone(), true));
+    let nulls = |len| Some(NullBuffer::from_iter((0..len).map(|i| i % 6 != 5)));
+
+    let mut lengths = vec![];
+    let mut remaining = values.len();
+    for length in [1, 0, 2, 3, 1, 2].into_iter().cycle() {
+        if remaining == 0 {
+            break;
+        }
+        let length = length.min(remaining);
+        lengths.push(length);
+        remaining -= length;
+    }
+    let offsets = OffsetBuffer::from_lengths(lengths.iter().copied());
+
+    let list: ArrayRef = Arc::new(ListArray::new(
+        list_field(data_type),
+        offsets.clone(),
+        Arc::clone(values),
+        nulls(lengths.len()),
+    ));
+
+    let half = values.len() / 2;
+    let fixed_size_list: ArrayRef = Arc::new(FixedSizeListArray::new(
+        list_field(data_type),
+        2,
+        values.slice(0, half * 2),
+        nulls(half),
+    ));
+    let struct_array: ArrayRef = Arc::new(StructArray::new(
+        Fields::from(vec![
+            Field::new("a", data_type.clone(), true),
+            Field::new("b", data_type.clone(), true),
+        ]),
+        vec![values.slice(0, half), values.slice(half, half)],
+        nulls(half),
+    ));
+
+    let union: ArrayRef = Arc::new(
+        UnionArray::try_new(
+            UnionFields::try_new(
+                vec![0, 1],
+                vec![
+                    Field::new("a", data_type.clone(), true),
+                    Field::new("b", data_type.clone(), true),
+                ],
+            )
+            .unwrap(),
+            (0..half).map(|i| (i % 2) as i8).collect(),
+            None,
+            vec![values.slice(0, half), values.slice(half, half)],
+        )
+        .unwrap(),
+    );
+
+    let entry_fields = Fields::from(vec![
+        Field::new("key", DataType::Int32, false),
+        Field::new("value", data_type.clone(), true),
+    ]);
+    let keys = Int32Array::from_iter_values((0..values.len() as i32).map(|i| i % 2));
+    let map: ArrayRef = Arc::new(MapArray::new(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(entry_fields.clone()),
+            false,
+        )),
+        offsets,
+        StructArray::new(entry_fields, vec![Arc::new(keys), Arc::clone(values)], None),
+        nulls(lengths.len()),
+        false,
+    ));
+
+    let in_list = |array: &ArrayRef| -> ArrayRef {
+        Arc::new(ListArray::new(
+            list_field(array.data_type()),
+            OffsetBuffer::from_repeated_length(1, array.len()),
+            Arc::clone(array),
+            None,
+        ))
+    };
+    let cast_list = |data_type: DataType| cast(&list, &data_type).unwrap();
+
+    vec![
+        cast_list(DataType::LargeList(list_field(data_type))),
+        cast_list(DataType::ListView(list_field(data_type))),
+        cast_list(DataType::LargeListView(list_field(data_type))),
+        in_list(&list),
+        in_list(&struct_array),
+        in_list(&map),
+        in_list(&union),
+        list,
+        fixed_size_list,
+        struct_array,
+        map,
+        union,
+    ]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,13 +382,11 @@ fn different_scale(scale: i8) -> i8 {
     }
 }
 
-fn toggled_timezone(
-    timezone: Option<&std::sync::Arc<str>>,
-) -> Option<std::sync::Arc<str>> {
+fn toggled_timezone(timezone: Option<&Arc<str>>) -> Option<Arc<str>> {
     if timezone.is_some() {
         None
     } else {
-        Some(std::sync::Arc::from("UTC"))
+        Some(Arc::from("UTC"))
     }
 }
 
