@@ -130,6 +130,10 @@ impl SortConcurrency {
     }
 }
 
+/// A run's reservation size, and whether the run shares buffers with another
+/// run, see [`ExternalSorter::sort_run_sizes`]
+type RunSize = (usize, bool);
+
 /// Sorts an arbitrary sized, unsorted, stream of [`RecordBatch`]es to
 /// a total order. Depending on the input size and memory manager
 /// configuration, writes intermediate results to disk ("spills")
@@ -772,10 +776,11 @@ impl ExternalSorter {
         let sorts = runs
             .into_iter()
             .zip(sizes)
-            .map(|(run, size)| {
+            .map(|(run, (size, shares))| {
                 let reservation = self.reservation.split(size);
                 let batch_size = self.merge_run_batch_size(&run)?;
-                self.sort_run(run, reservation, shared_input.clone(), batch_size, true)
+                let shared_input = shared_input.as_ref().filter(|_| shares).cloned();
+                self.sort_run(run, reservation, shared_input, batch_size, true)
             })
             .collect::<Result<Vec<_>>>()?;
         let concurrency = SortConcurrency::for_current_runtime(&self.sort_concurrency);
@@ -789,8 +794,9 @@ impl ExternalSorter {
         } else {
             // Outside a multithreaded runtime, sort each run when the merge polls
             // it, so a run whose output exceeds its estimate can borrow what
-            // earlier runs handed over. Runs that share their input sort before
-            // the merge starts, since its cursors take over the input's memory.
+            // earlier runs handed over. If any runs share their input, all runs
+            // sort before the merge starts, since its cursors take over the
+            // shared input's memory.
             let mut streams = Vec::with_capacity(sorts.len());
             for sort in sorts {
                 streams.push(if shared_input.is_some() {
@@ -805,9 +811,9 @@ impl ExternalSorter {
             streams
         };
         timer.restart();
-        // Every run is sorted, so hand the memory of their input to the merge
-        // for its cursors before another consumer takes it. The run streams
-        // hold releases, so the bytes outlive this hold.
+        // Every run is sorted, so hand the memory of their shared input to the
+        // merge for its cursors before another consumer takes it. The run
+        // streams hold releases, so the bytes outlive this hold.
         if let Some(shared) = &shared_input {
             self.merge_pool
                 .hold_releases()
@@ -955,24 +961,21 @@ impl ExternalSorter {
             .map(|_| RecordBatchMemoryCounter::new())
     }
 
-    /// Calculates each run's reservation size and any shared input size.
+    /// Calculates each run's reservation size, whether the run shares buffers
+    /// with another run, and any shared input size.
     ///
-    /// - With no shared input size (`None`), each run's size covers its input
-    ///   buffers and an estimated sorted copy.
-    /// - With a shared input size (`Some`), that size counts all input buffers
-    ///   once, including buffers private to one run. Each run's size covers only
-    ///   its estimated sorted copy.
+    /// - A run with its own buffers reserves its input and an estimated sorted
+    ///   copy, and holds its input charge until its own sort finishes.
+    /// - Runs that share buffers, for example zero-copy slices of one larger
+    ///   batch, reserve only their estimated sorted copy. The shared input size
+    ///   counts their buffers once, and callers hold it until they are sorted.
     ///
     /// Deduplication is local to these runs. Other operators can retain and reserve
     /// the same buffers independently, so their reservations can overlap.
-    ///
-    /// Runs can share buffers, for example zero-copy slices of one larger batch.
-    /// Callers hold the shared input reservation until all runs are sorted.
-    /// Otherwise each run holds its input charge until its own sort finishes.
     fn sort_run_sizes(
         &self,
         runs: &[RecordBatch],
-    ) -> Result<(Vec<usize>, Option<usize>)> {
+    ) -> Result<(Vec<RunSize>, Option<usize>)> {
         let mut counter = self.new_buffered_batches_counter();
         let mut shares_buffers = false;
         let mut sizes = Vec::with_capacity(runs.len());
@@ -981,18 +984,35 @@ impl ExternalSorter {
             let retained = counter
                 .as_mut()
                 .map_or(memory_size, |counter| counter.count_batch(run));
-            shares_buffers |= retained < memory_size;
-            sizes.push((retained, run.get_sliced_size()?));
+            let shares = retained < memory_size;
+            shares_buffers |= shares;
+            sizes.push((retained, shares, run.get_sliced_size()?));
         }
 
-        let shared_input_size =
-            shares_buffers.then(|| sizes.iter().map(|(retained, _)| retained).sum());
+        let shared_input_size = shares_buffers.then(|| {
+            // The first run to hold a shared buffer counted it as its own above,
+            // so also check each run against the runs after it. A run that shares
+            // nothing with earlier runs retained all of its memory above.
+            let mut later = RecordBatchMemoryCounter::new();
+            let mut shared = 0;
+            for (run, (retained, shares, _)) in runs.iter().zip(&mut sizes).rev() {
+                *shares |= later.count_batch(run) < *retained;
+                if *shares {
+                    shared += *retained;
+                }
+            }
+            shared
+        });
 
         let sizes = sizes
             .into_iter()
-            .map(|(retained, sliced)| match shared_input_size {
-                Some(_) => sliced,
-                None => get_reserved_bytes_for_record_batch_size(retained, sliced),
+            .map(|(retained, shares, sliced)| {
+                let size = if shares {
+                    sliced
+                } else {
+                    get_reserved_bytes_for_record_batch_size(retained, sliced)
+                };
+                (size, shares)
             })
             .collect();
         Ok((sizes, shared_input_size))
@@ -1024,8 +1044,9 @@ impl ExternalSorter {
 
     /// Sorts a batch and reserves its complete output before returning a stream.
     /// The stream releases reservations as its consumer takes each output batch.
-    /// If present, `shared_input` covers the runs' shared buffers and is held
-    /// until sorting finishes; `reservation` covers this run's sorting and output.
+    /// If present, `shared_input` covers the input of the runs that share buffers
+    /// and is held until sorting finishes. `reservation` covers this run's sorting
+    /// and output.
     ///
     /// With `hand_off`, the consumer's reservations are children of
     /// [`Self::merge_pool`], as in a merge of this sorter's runs or a spill. The
@@ -1043,7 +1064,7 @@ impl ExternalSorter {
         let reserved_bytes = get_reserved_bytes_for_record_batch(&batch)?;
         match &shared_input {
             None => assert_eq_or_internal_err!(reserved_bytes, reservation.size()),
-            // `shared_input` covers every buffer of every run's input
+            // `shared_input` covers every buffer of this run's input
             Some(shared) => assert_or_internal_err!(
                 reservation.size() + shared.size() >= reserved_bytes
             ),
