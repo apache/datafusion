@@ -23,7 +23,9 @@ use datafusion_pruning::{
 };
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
+use parquet::basic::{
+    ColumnOrder, ConvertedType, IntType, LogicalType, SortOrder, Type as PhysicalType,
+};
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder};
 use parquet::file::metadata::{
@@ -853,4 +855,194 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
         &metrics(),
     );
     assert!(pages.should_scan(0));
+}
+
+#[test]
+fn unsigned_integer_deprecated_signed_bounds_are_not_trusted() {
+    fn check(
+        metadata: &ParquetMetaData,
+        schema: &SchemaRef,
+        expr: Expr,
+    ) -> (Statistics, bool) {
+        let statistics =
+            DFParquetMetadata::statistics_from_parquet_metadata(metadata, schema)
+                .unwrap();
+        let physical = logical2physical(&expr, schema);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(schema))
+            .try_build(physical)
+            .unwrap();
+        let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
+        row_groups.prune_by_statistics_with_metadata(
+            metadata,
+            &bind_to_file(&predicate, schema, metadata.file_metadata().schema_descr()),
+            &metrics(),
+        );
+        (statistics, row_groups.build().should_scan(0))
+    }
+
+    // Values 0, 1, 2147483653, 4294967295, NULL. Deprecated bounds were
+    // chosen by signed comparison: min is 2147483653 (negative as i32),
+    // max is 1.
+    let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::UInt32, true)]));
+    let parquet_type = || {
+        ParquetType::primitive_type_builder("c", PhysicalType::INT32)
+            .with_logical_type(Some(LogicalType::Integer(IntType {
+                bit_width: 32,
+                is_signed: false,
+            })))
+            .build()
+            .unwrap()
+    };
+    let deprecated = single_column_metadata(
+        parquet_type(),
+        ParquetStatistics::int32(Some(-2147483643), Some(1), None, Some(1), true),
+        Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+    );
+    let (statistics, should_scan) = check(&deprecated, &schema, col("c").gt(lit(5_u32)));
+    assert_eq!(statistics.column_statistics[0].min_value, Precision::Absent);
+    assert_eq!(statistics.column_statistics[0].max_value, Precision::Absent);
+    assert_eq!(
+        statistics.column_statistics[0].null_count,
+        Precision::Exact(1)
+    );
+    assert!(should_scan);
+
+    // Modern bounds for the same values remain usable.
+    let modern = single_column_metadata(
+        parquet_type(),
+        ParquetStatistics::int32(Some(0), Some(-1), None, Some(1), false),
+        Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+    );
+    let (statistics, should_scan) = check(&modern, &schema, col("c").gt(lit(5_u32)));
+    assert_eq!(
+        statistics.column_statistics[0].min_value,
+        Precision::Exact(ScalarValue::UInt32(Some(0)))
+    );
+    assert_eq!(
+        statistics.column_statistics[0].max_value,
+        Precision::Exact(ScalarValue::UInt32(Some(u32::MAX)))
+    );
+    assert!(should_scan);
+    let (_, should_scan) = check(
+        &modern,
+        &schema,
+        col("c").gt(lit(ScalarValue::UInt32(Some(u32::MAX)))),
+    );
+    assert!(!should_scan);
+
+    // Same for UINT_64 crossing the sign bit.
+    let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::UInt64, true)]));
+    let parquet_type = || {
+        ParquetType::primitive_type_builder("c", PhysicalType::INT64)
+            .with_logical_type(Some(LogicalType::Integer(IntType {
+                bit_width: 64,
+                is_signed: false,
+            })))
+            .build()
+            .unwrap()
+    };
+    let deprecated = single_column_metadata(
+        parquet_type(),
+        ParquetStatistics::int64(Some(i64::MIN + 5), Some(1), None, Some(1), true),
+        Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+    );
+    let (statistics, should_scan) = check(&deprecated, &schema, col("c").gt(lit(5_u64)));
+    assert_eq!(statistics.column_statistics[0].min_value, Precision::Absent);
+    assert_eq!(statistics.column_statistics[0].max_value, Precision::Absent);
+    assert!(should_scan);
+
+    // Signed columns keep using deprecated bounds.
+    let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Int32, true)]));
+    let parquet_type = ParquetType::primitive_type_builder("c", PhysicalType::INT32)
+        .with_logical_type(Some(LogicalType::Integer(IntType {
+            bit_width: 32,
+            is_signed: true,
+        })))
+        .build()
+        .unwrap();
+    let signed = single_column_metadata(
+        parquet_type,
+        ParquetStatistics::int32(Some(-5), Some(5), None, Some(0), true),
+        Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)),
+    );
+    let (statistics, should_scan) = check(&signed, &schema, col("c").eq(lit(99_i32)));
+    assert_eq!(
+        statistics.column_statistics[0].min_value,
+        Precision::Exact(ScalarValue::Int32(Some(-5)))
+    );
+    assert!(!should_scan);
+
+    // Legacy writers marked unsigned columns with the converted type and
+    // no logical type; those files are the ones with deprecated bounds.
+    let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::UInt32, true)]));
+    let parquet_type = ParquetType::primitive_type_builder("c", PhysicalType::INT32)
+        .with_converted_type(ConvertedType::UINT_32)
+        .build()
+        .unwrap();
+    let deprecated = single_column_metadata(
+        parquet_type,
+        ParquetStatistics::int32(Some(-2147483643), Some(1), None, Some(1), true),
+        None,
+    );
+    let (statistics, should_scan) = check(&deprecated, &schema, col("c").gt(lit(5_u32)));
+    assert_eq!(statistics.column_statistics[0].min_value, Precision::Absent);
+    assert!(should_scan);
+
+    // Mixed file: deprecated row group is masked, modern row group with
+    // max 3 still prunes for c > 5. File bounds are dropped entirely.
+    let modern_type = ParquetType::primitive_type_builder("c", PhysicalType::INT32)
+        .with_logical_type(Some(LogicalType::Integer(IntType {
+            bit_width: 32,
+            is_signed: false,
+        })))
+        .build()
+        .unwrap();
+    let modern = single_column_metadata(
+        modern_type,
+        ParquetStatistics::int32(Some(0), Some(3), None, Some(0), false),
+        Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+    );
+    let mixed = deprecated
+        .clone()
+        .into_builder()
+        .set_row_groups(vec![
+            deprecated.row_group(0).clone(),
+            modern.row_group(0).clone(),
+        ])
+        .build();
+    let statistics =
+        DFParquetMetadata::statistics_from_parquet_metadata(&mixed, &schema).unwrap();
+    assert_eq!(statistics.column_statistics[0].min_value, Precision::Absent);
+    let physical = logical2physical(&col("c").gt(lit(5_u32)), &schema);
+    let predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(&schema))
+        .try_build(physical)
+        .unwrap();
+    let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
+    row_groups.prune_by_statistics_with_metadata(
+        &mixed,
+        &bind_to_file(&predicate, &schema, mixed.file_metadata().schema_descr()),
+        &metrics(),
+    );
+    assert_eq!(row_groups.build().row_group_indexes(), vec![0]);
+
+    // UINT_8 deprecated bounds are dropped conservatively, even though
+    // signed and unsigned order agree below the sign bit.
+    let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::UInt8, true)]));
+    let parquet_type = ParquetType::primitive_type_builder("c", PhysicalType::INT32)
+        .with_logical_type(Some(LogicalType::Integer(IntType {
+            bit_width: 8,
+            is_signed: false,
+        })))
+        .build()
+        .unwrap();
+    let deprecated = single_column_metadata(
+        parquet_type,
+        ParquetStatistics::int32(Some(0), Some(200), None, Some(0), true),
+        Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+    );
+    let (statistics, should_scan) = check(&deprecated, &schema, col("c").gt(lit(5_u8)));
+    assert_eq!(statistics.column_statistics[0].min_value, Precision::Absent);
+    assert!(should_scan);
 }
