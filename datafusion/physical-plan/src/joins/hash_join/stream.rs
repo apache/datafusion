@@ -138,7 +138,7 @@ impl BuildSide {
 pub(super) enum HashJoinStreamState {
     /// Initial state for HashJoinStream indicating that build-side data not collected yet
     WaitBuildSide,
-    /// Waiting for bounds to be reported by all partitions
+    /// Waiting for the dynamic filter to be built from the complete build side
     WaitPartitionBoundsReport,
     /// Indicates that build-side has been collected, and stream is ready for fetching probe-side
     FetchProbeBatch,
@@ -749,12 +749,14 @@ impl HashJoinStream {
         }
     }
 
-    /// Optional step to wait until build-side information (hash maps or bounds) has been reported by all partitions.
+    /// Optional step to wait until the dynamic filter is built from the complete build side.
     /// This state is only entered if a build accumulator is present.
     ///
     /// ## Why wait?
     ///
-    /// The dynamic filter is only built once all partitions have reported their information (hash maps or bounds).
+    /// In `CollectLeft` mode all partitions share one build side, so the first report
+    /// builds the filter. In `Partitioned` mode the filter is built once every partition
+    /// has reported or been canceled.
     /// If we do not wait here, the probe-side scan may start before the filter is ready.
     /// This can lead to the probe-side scan missing the opportunity to apply the filter
     /// and skip reading unnecessary data.

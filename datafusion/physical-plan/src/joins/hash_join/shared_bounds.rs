@@ -316,8 +316,8 @@ fn combine_membership_and_bounds(
 /// ## Synchronization Strategy
 ///
 /// 1. Each partition computes information from its build-side data (hash maps and/or bounds)
-/// 2. Information is stored in the shared state, which tracks how many partitions have reported
-/// 3. When the last partition reports, one waiter is elected as the finalizer; it merges the
+/// 2. Information is stored in the shared state
+/// 3. When the build side is complete, one waiter is elected as the finalizer; it merges the
 ///    collected information, updates the dynamic filter exactly once, and publishes the
 ///    terminal result by transitioning [`CompletionState`] to `Ready`
 /// 4. A [`tokio::sync::Notify`] wakes any other partitions parked in `wait_for_completion`,
@@ -331,9 +331,11 @@ fn combine_membership_and_bounds(
 ///
 /// ## Partition Counting
 ///
-/// The `total_partitions` count represents how many times `collect_build_side` will be called:
-/// - **CollectLeft**: Number of output partitions (each accesses shared build data)
-/// - **Partitioned**: Number of input partitions (each builds independently)
+/// - **CollectLeft**: All output partitions share one build side, so the first report is
+///   complete. The filter does not wait for the other output partitions: a parent operator
+///   may drop their streams before they report.
+/// - **Partitioned**: Each input partition builds independently, so the filter waits until
+///   every input partition has reported or been canceled.
 ///
 /// ## Thread Safety
 ///
@@ -351,6 +353,9 @@ pub(crate) struct SharedBuildAccumulator {
     completion_notify: Notify,
     /// Dynamic filter for pushdown to probe side
     dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
+    /// The filter run this accumulator publishes to. A recursive query resets the
+    /// filter for its next step while a stream of the previous step can still report.
+    run: u64,
     /// Right side join expressions needed for creating filter expressions
     on_right: Vec<PhysicalExprRef>,
     /// Random state for partitioning (RepartitionExec's hash function with 0,0,0,0 seeds)
@@ -419,8 +424,6 @@ enum AccumulatedBuildData {
     },
     CollectLeft {
         data: PartitionStatus,
-        reported_count: usize,
-        expected_reports: usize,
     },
 }
 
@@ -462,23 +465,17 @@ enum FinalizeInput {
 impl SharedBuildAccumulator {
     /// Creates a new SharedBuildAccumulator configured for the given partition mode
     ///
-    /// This method calculates how many times `collect_build_side` will be called based on the
-    /// partition mode's execution pattern. This count is critical for determining when we have
-    /// complete information from all partitions to build the dynamic filter.
+    /// The partition mode's execution pattern decides when we have complete information to
+    /// build the dynamic filter.
     ///
     /// ## Partition Mode Execution Patterns
     ///
     /// - **CollectLeft**: Build side is collected ONCE from partition 0 and shared via `OnceFut`
-    ///   across all output partitions. Each output partition calls `collect_build_side` to access the shared build data.
-    ///   Although this results in multiple invocations, the  `report_partition_bounds` function contains deduplication logic to handle them safely.
-    ///   Expected calls = number of output partitions.
-    ///
+    ///   across all output partitions, so the first report has the complete build side.
+    ///   Later reports carry the same data and are ignored.
     ///
     /// - **Partitioned**: Each partition independently builds its own hash table by calling
     ///   `collect_build_side` once. Expected calls = number of build partitions.
-    ///
-    /// - **Auto**: Placeholder mode resolved during optimization. Uses 1 as safe default since
-    ///   the actual mode will be determined and a new accumulator created before execution.
     ///
     /// ## Why This Matters
     ///
@@ -491,29 +488,13 @@ impl SharedBuildAccumulator {
         left_child: &dyn ExecutionPlan,
         right_child: &dyn ExecutionPlan,
         dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
+        run: u64,
         on_right: Vec<PhysicalExprRef>,
         repartition_random_state: SeededRandomState,
         null_equality: NullEquality,
         not_in: Option<NotIn>,
         optimizer: &OptimizerOptions,
     ) -> Self {
-        // Troubleshooting: If partition counts are incorrect, verify this logic matches
-        // the actual execution pattern in collect_build_side()
-        let expected_calls = match partition_mode {
-            // Each output partition accesses shared build data
-            PartitionMode::CollectLeft => {
-                right_child.output_partitioning().partition_count()
-            }
-            // Each partition builds its own data
-            PartitionMode::Partitioned => {
-                left_child.output_partitioning().partition_count()
-            }
-            // Default value, will be resolved during optimization (does not exist once `execute()` is called; will be replaced by one of the other two)
-            PartitionMode::Auto => unreachable!(
-                "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
-            ),
-        };
-
         let mode_data = match partition_mode {
             PartitionMode::Partitioned => AccumulatedBuildData::Partitioned {
                 partitions: vec![
@@ -524,8 +505,6 @@ impl SharedBuildAccumulator {
             },
             PartitionMode::CollectLeft => AccumulatedBuildData::CollectLeft {
                 data: PartitionStatus::Pending,
-                reported_count: 0,
-                expected_reports: expected_calls,
             },
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
@@ -546,6 +525,7 @@ impl SharedBuildAccumulator {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            run,
             dynamic_filter,
             on_right,
             repartition_random_state,
@@ -560,8 +540,8 @@ impl SharedBuildAccumulator {
 
     /// Report build-side data from a partition
     ///
-    /// This unified method handles both CollectLeft and Partitioned modes. When all partitions
-    /// have reported (barrier wait), the leader builds the appropriate filter expression:
+    /// This unified method handles both CollectLeft and Partitioned modes. When the build side
+    /// is complete, the leader builds the appropriate filter expression:
     /// - CollectLeft: Simple conjunction of bounds and membership check
     /// - Partitioned: one lookup that routes each probe row to its partition's keys
     ///
@@ -634,11 +614,7 @@ impl SharedBuildAccumulator {
                     bounds,
                     keys_have_null,
                 },
-                AccumulatedBuildData::CollectLeft {
-                    data,
-                    reported_count,
-                    ..
-                },
+                AccumulatedBuildData::CollectLeft { data },
             ) => {
                 if matches!(data, PartitionStatus::Pending) {
                     *data = PartitionStatus::Reported(PartitionData {
@@ -647,7 +623,6 @@ impl SharedBuildAccumulator {
                         keys_have_null,
                     });
                 }
-                *reported_count += 1;
             }
             _ => {
                 return datafusion_common::internal_err!(
@@ -690,12 +665,8 @@ impl SharedBuildAccumulator {
                 Some(FinalizeInput::Partitioned(partitions.clone()))
             }
             AccumulatedBuildData::CollectLeft {
-                data,
-                reported_count,
-                expected_reports,
-            } if *reported_count == *expected_reports => {
-                Some(FinalizeInput::CollectLeft(data.clone()))
-            }
+                data: data @ PartitionStatus::Reported(_),
+            } => Some(FinalizeInput::CollectLeft(data.clone())),
             _ => None,
         }?;
 
@@ -705,7 +676,7 @@ impl SharedBuildAccumulator {
 
     fn finish(&self, finalize_input: FinalizeInput) {
         let result = self.build_filter(finalize_input).map_err(Arc::new);
-        self.dynamic_filter.mark_complete();
+        self.dynamic_filter.mark_complete_for_run(self.run);
 
         let mut guard = self.inner.lock();
         guard.completion = CompletionState::Ready(result);
@@ -761,7 +732,8 @@ impl SharedBuildAccumulator {
                 if let Some(filter_expr) =
                     combine_membership_and_bounds(membership_expr, bounds_expr)
                 {
-                    self.dynamic_filter.update(
+                    self.dynamic_filter.update_for_run(
+                        self.run,
                         self.preserve_probe_nulls(filter_expr, keys_have_null)?,
                     )?;
                 }
@@ -832,8 +804,10 @@ impl SharedBuildAccumulator {
                 self.merged_membership_filter(&members, merged_bounds, num_partitions)?
             }
         };
-        self.dynamic_filter
-            .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)
+        self.dynamic_filter.update_for_run(
+            self.run,
+            self.preserve_probe_nulls(filter_expr, keys_have_null)?,
+        )
     }
 
     /// `members` holds each non-empty partition's id, strategy (an IN list, a
@@ -1065,6 +1039,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
             completion: CompletionState::Pending,
         }),
         completion_notify: Notify::new(),
+        run: 0,
         dynamic_filter,
         on_right: vec![],
         repartition_random_state: SeededRandomState::with_seed(1),
@@ -1133,6 +1108,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            run: 0,
             dynamic_filter,
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
@@ -1149,8 +1125,6 @@ mod tests {
         make_accumulator_for_test(
             AccumulatedBuildData::CollectLeft {
                 data: PartitionStatus::Pending,
-                reported_count: 0,
-                expected_reports: 1,
             },
             test_on_right(),
         )
@@ -1750,6 +1724,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            run: 0,
             dynamic_filter: Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true))),
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
@@ -1955,12 +1930,11 @@ mod tests {
                 inner: Mutex::new(AccumulatorState {
                     data: AccumulatedBuildData::CollectLeft {
                         data: PartitionStatus::Pending,
-                        reported_count: 0,
-                        expected_reports: 1,
                     },
                     completion: CompletionState::Pending,
                 }),
                 completion_notify: Notify::new(),
+                run: 0,
                 dynamic_filter,
                 on_right,
                 repartition_random_state: SeededRandomState::with_seed(1),
@@ -2025,6 +1999,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            run: 0,
             dynamic_filter: test_dynamic_filter(&on_right),
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),

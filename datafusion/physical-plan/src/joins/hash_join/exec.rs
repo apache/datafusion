@@ -614,7 +614,8 @@ impl HashJoinExecBuilder {
 
         if let Some(dynamic_filter) = &mut self.exec.dynamic_filter {
             dynamic_filter.filter.reset();
-            dynamic_filter.build_accumulator = OnceLock::new();
+            *dynamic_filter =
+                HashJoinExecDynamicFilter::new(Arc::clone(&dynamic_filter.filter));
         }
 
         self.exec.metrics = ExecutionPlanMetricsSet::new();
@@ -1048,9 +1049,23 @@ pub struct HashJoinExec {
 struct HashJoinExecDynamicFilter {
     /// Dynamic filter that we'll update with the results of the build side once that is done.
     filter: Arc<DynamicFilterPhysicalExpr>,
+    /// The filter run this node publishes to. Read here, not when the node first
+    /// executes: a recursive query resets the filter for its next step, and the
+    /// node of the previous step can still execute after that.
+    run: u64,
     /// Build accumulator to collect build-side information (hash maps and/or bounds) from each partition.
     /// It is lazily initialized during execution to make sure we use the actual execution time partition counts.
     build_accumulator: OnceLock<Arc<SharedBuildAccumulator>>,
+}
+
+impl HashJoinExecDynamicFilter {
+    fn new(filter: Arc<DynamicFilterPhysicalExpr>) -> Self {
+        Self {
+            run: filter.run(),
+            filter,
+            build_accumulator: OnceLock::new(),
+        }
+    }
 }
 
 impl fmt::Debug for HashJoinExec {
@@ -1357,12 +1372,7 @@ impl HashJoinExec {
         for child in filter.children() {
             child.data_type(&probe_schema)?;
         }
-        self.dynamic_filter = Some(HashJoinExecDynamicFilter {
-            filter,
-            // Initialize with an empty accumulator which will be lazily populated
-            // during execution.
-            build_accumulator: OnceLock::new(),
-        });
+        self.dynamic_filter = Some(HashJoinExecDynamicFilter::new(filter));
         Ok(self)
     }
 
@@ -1877,6 +1887,7 @@ impl ExecutionPlan for HashJoinExec {
                             self.left.as_ref(),
                             self.right.as_ref(),
                             filter,
+                            df.run,
                             on_right,
                             repartition_random_state,
                             self.null_equality,
@@ -2286,10 +2297,9 @@ impl ExecutionPlan for HashJoinExec {
                     // the (not cheap) bounds accumulation entirely.
                     let new_node = self
                         .builder()
-                        .with_dynamic_filter(Some(HashJoinExecDynamicFilter {
-                            filter: dynamic_filter,
-                            build_accumulator: OnceLock::new(),
-                        }))
+                        .with_dynamic_filter(Some(HashJoinExecDynamicFilter::new(
+                            dynamic_filter,
+                        )))
                         .build_exec()?;
                     result = result.with_updated_node(new_node);
                 }
@@ -3460,8 +3470,8 @@ fn concat_sharing_view_buffers(
 /// When `should_compute_dynamic_filters` is true, this function computes the min/max bounds
 /// for each join key column but does NOT update the dynamic filter. Instead, the
 /// bounds are stored in the returned build data and later coordinated by
-/// `SharedBuildAccumulator` to ensure all partitions contribute their bounds
-/// before updating the filter exactly once.
+/// `SharedBuildAccumulator`, which updates the filter exactly once, when the
+/// build side is complete.
 ///
 /// # Returns
 /// `CollectedBuild` containing the physical index, consolidated batch, join key values,
@@ -4753,10 +4763,8 @@ mod tests {
             NullEquality::NullEqualsNothing,
             false,
         )?;
-        join.dynamic_filter = Some(HashJoinExecDynamicFilter {
-            filter: Arc::clone(&dynamic_filter),
-            build_accumulator: OnceLock::new(),
-        });
+        join.dynamic_filter =
+            Some(HashJoinExecDynamicFilter::new(Arc::clone(&dynamic_filter)));
 
         Ok((join, dynamic_filter))
     }
@@ -10424,6 +10432,135 @@ mod tests {
         Ok(())
     }
 
+    /// A parent operator can drop a `CollectLeft` probe partition's stream
+    /// before it reports, as in
+    /// `test_partitioned_dynamic_filter_reports_empty_canceled_partitions`.
+    /// The first report builds the filter, and a later one does not update it.
+    #[tokio::test]
+    async fn test_collect_left_dynamic_filter_ignores_dropped_partition() -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![1, 2]),
+            ("b1", &vec![10, 20]),
+            ("c1", &vec![100, 200]),
+        );
+        let right_p0 = build_table_i32(
+            ("a2", &vec![3, 4]),
+            ("b2", &vec![10, 30]),
+            ("c2", &vec![300, 400]),
+        );
+        let right_p1 =
+            build_table_i32(("a2", &vec![5]), ("b2", &vec![20]), ("c2", &vec![500]));
+        let right_schema = right_p0.schema();
+        let right: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![right_p0], vec![right_p1]],
+            right_schema,
+            None,
+        )?;
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+
+        // Inner joins report through `HashJoinBuild` with the migration flag on,
+        // and through `HashJoinStream` with it off.
+        for enable_migration_hash_join in [true, false] {
+            let mut session_config = SessionConfig::default();
+            session_config
+                .options_mut()
+                .execution
+                .enable_migration_hash_join = enable_migration_hash_join;
+            let task_ctx =
+                Arc::new(TaskContext::default().with_session_config(session_config));
+            let (join, dynamic_filter) = hash_join_with_dynamic_filter(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+            )?;
+            let generation = dynamic_filter.snapshot_generation();
+
+            drop(join.execute(1, Arc::clone(&task_ctx))?);
+            let batches = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                common::collect(join.execute(0, Arc::clone(&task_ctx))?),
+            )
+            .await
+            .expect("collect-left partition should not wait for a dropped sibling")?;
+
+            assert_batches_sorted_eq!(
+                [
+                    "+----+----+-----+----+----+-----+",
+                    "| a1 | b1 | c1  | a2 | b2 | c2  |",
+                    "+----+----+-----+----+----+-----+",
+                    "| 1  | 10 | 100 | 3  | 10 | 300 |",
+                    "+----+----+-----+----+----+-----+",
+                ],
+                &batches
+            );
+            // The rows above match the initial `true` filter too.
+            assert!(dynamic_filter.is_complete());
+            assert_eq!(dynamic_filter.snapshot_generation(), generation + 1);
+
+            common::collect(join.execute(1, task_ctx)?).await?;
+            assert_eq!(dynamic_filter.snapshot_generation(), generation + 1);
+        }
+
+        Ok(())
+    }
+
+    /// A recursive query resets the dynamic filter in place for its next step,
+    /// while the join of the previous step can still execute and report its
+    /// build side.
+    #[tokio::test]
+    async fn test_dynamic_filter_ignores_build_report_from_previous_step() -> Result<()> {
+        let left = build_table(("a1", &vec![1]), ("b1", &vec![10]), ("c1", &vec![100]));
+        let right = build_table(("a2", &vec![2]), ("b2", &vec![10]), ("c2", &vec![200]));
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            for execute_before_reset in [true, false] {
+                let case =
+                    format!("{mode:?}, execute_before_reset={execute_before_reset}");
+                let task_ctx = Arc::new(TaskContext::default());
+                let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    on.clone(),
+                    JoinType::Inner,
+                    mode,
+                )?;
+                let join = Arc::new(join);
+
+                let early_stream = execute_before_reset
+                    .then(|| join.execute(0, Arc::clone(&task_ctx)))
+                    .transpose()?;
+                let next_step = Arc::clone(&join).reset_state()?;
+                let generation = dynamic_filter.snapshot_generation();
+                let previous_step = match early_stream {
+                    Some(stream) => stream,
+                    None => join.execute(0, Arc::clone(&task_ctx))?,
+                };
+
+                common::collect(previous_step).await?;
+                assert!(!dynamic_filter.is_complete(), "{case}");
+                assert_eq!(dynamic_filter.snapshot_generation(), generation, "{case}");
+
+                common::collect(next_step.execute(0, task_ctx)?).await?;
+                assert!(dynamic_filter.is_complete(), "{case}");
+                assert_eq!(
+                    dynamic_filter.snapshot_generation(),
+                    generation + 1,
+                    "{case}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_hash_join_skips_probe_on_empty_build_after_partition_bounds_report()
     -> Result<()> {
@@ -11512,10 +11649,8 @@ mod tests {
             NullEquality::NullEqualsNull,
             false,
         )?;
-        join.dynamic_filter = Some(HashJoinExecDynamicFilter {
-            filter: Arc::clone(&dynamic_filter),
-            build_accumulator: OnceLock::new(),
-        });
+        join.dynamic_filter =
+            Some(HashJoinExecDynamicFilter::new(Arc::clone(&dynamic_filter)));
 
         // (1) Building the hash table must not fail on the dictionary key.
         let stream = join.execute(0, task_ctx)?;
@@ -11622,10 +11757,8 @@ mod tests {
             NullEquality::NullEqualsNull,
             false,
         )?;
-        join.dynamic_filter = Some(HashJoinExecDynamicFilter {
-            filter: Arc::clone(&dynamic_filter),
-            build_accumulator: OnceLock::new(),
-        });
+        join.dynamic_filter =
+            Some(HashJoinExecDynamicFilter::new(Arc::clone(&dynamic_filter)));
 
         let batches = crate::execution_plan::collect(Arc::new(join), task_ctx).await?;
 
