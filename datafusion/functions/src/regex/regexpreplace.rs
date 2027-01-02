@@ -5,14 +5,16 @@
 //! Regex expressions
 use memchr::memchr;
 
+use crate::strings::{
+    BulkNullStringArrayBuilder, GenericStringArrayBuilder, MAX_INLINE_LEN,
+    StringViewArrayBuilder, StringWriter, sub_view,
+};
 use crate::utils::transform_leaf_type_preserving_encoding;
-use arrow::array::ArrayDataBuilder;
-use arrow::array::BufferBuilder;
 use arrow::array::GenericStringArray;
-use arrow::array::StringViewBuilder;
-use arrow::array::{Array, ArrayRef, OffsetSizeTrait};
+use arrow::array::{Array, ArrayRef, OffsetSizeTrait, StringArrayType};
 use arrow::array::{ArrayAccessor, StringViewArray};
-use arrow::array::{ArrayIter, AsArray, new_null_array};
+use arrow::array::{AsArray, new_null_array};
+use arrow::buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::ScalarValue;
@@ -35,7 +37,7 @@ use regex::{CaptureLocations, Regex};
 use super::compile_regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 #[user_doc(
     doc_section(label = "Regular Expression Functions"),
@@ -249,94 +251,246 @@ fn regexp_replace_func(args: &[ColumnarValue]) -> Result<ArrayRef> {
     }
 }
 
-/// replace POSIX capture groups (like \1 or \\1) with Rust Regex group (like ${1})
-/// used by regexp_replace
-/// Handles both single backslash (\1) and double backslash (\\1) which can occur
-/// when SQL strings with escaped backslashes are passed through
-///
-/// Note: \0 is converted to ${0}, which in Rust's regex replacement syntax
-/// substitutes the entire match. This is consistent with POSIX behavior where
-/// \0 (or &) refers to the entire matched string.
-fn regex_replace_posix_groups(replacement: &str) -> String {
-    static CAPTURE_GROUPS_RE_LOCK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\\{1,2}(\d+)").unwrap());
-    CAPTURE_GROUPS_RE_LOCK
-        .replace_all(replacement, "$${$1}")
-        .into_owned()
-}
-
-struct ShortRegex {
-    /// Shortened anchored regex used to extract capture group 1 directly.
-    /// See [`try_build_short_extract_regex`] for details.
-    short_re: Regex,
-    /// Reusable capture locations for `short_re` to avoid per-row allocation.
-    locs: CaptureLocations,
-}
-
-/// Holds the normal compiled regex together with the optional fast path used
-/// for `regexp_replace(str, '^...(capture)...*$', '\1')`.
-struct OptimizedRegex {
-    /// Full regex used for the normal replacement path and as a correctness fallback.
-    re: Regex,
-    /// Precomputed state for the direct-extraction fast path, when applicable.
-    short_re: Option<ShortRegex>,
-}
-
-impl OptimizedRegex {
-    /// Builds any reusable state needed by the extraction fast path.
-    ///
-    /// The fast path is only enabled for single replacements where the pattern
-    /// and replacement satisfy [`try_build_short_extract_regex`].
-    fn new(re: Regex, limit: usize, pattern: &str, replacement: &str) -> Self {
-        let short_re = if limit == 1 {
-            try_build_short_extract_regex(pattern, replacement)
-        } else {
-            None
-        };
-
-        let short_re = short_re.map(|short_re| {
-            let locs = short_re.capture_locations();
-            ShortRegex { short_re, locs }
-        });
-
-        Self { re, short_re }
+/// Replaces POSIX capture groups (`\1`, `\\1`, `\0`, etc.) with Rust regex
+/// syntax (`${1}`, `${0}`), writing into `buf` only when a rewrite is needed.
+fn regex_replace_posix_groups_into<'a>(
+    replacement: &'a str,
+    buf: &'a mut String,
+) -> &'a str {
+    let bytes = replacement.as_bytes();
+    let (mut pos, mut last_end) = (0, 0);
+    while let Some(rel) = memchr(b'\\', &bytes[pos..]) {
+        let bs_start = pos + rel;
+        let mut bs_end = bs_start + 1;
+        while bytes.get(bs_end) == Some(&b'\\') {
+            bs_end += 1;
+        }
+        let mut dig_end = bs_end;
+        while bytes.get(dig_end).is_some_and(u8::is_ascii_digit) {
+            dig_end += 1;
+        }
+        if dig_end > bs_end {
+            if last_end == 0 {
+                buf.clear();
+            }
+            let keep_end = bs_end - (bs_end - bs_start).min(2);
+            buf.push_str(&replacement[last_end..keep_end]);
+            buf.push_str("${");
+            buf.push_str(&replacement[bs_end..dig_end]);
+            buf.push('}');
+            last_end = dig_end;
+        }
+        pos = dig_end;
     }
+    if last_end == 0 {
+        replacement
+    } else {
+        buf.push_str(&replacement[last_end..]);
+        buf.as_str()
+    }
+}
 
-    /// Applies the direct-extraction fast path when it preserves the result of
-    /// `Regex::replacen`; otherwise falls back to the full regex replacement.
-    fn replacen<'a>(
-        &mut self,
-        val: &'a str,
-        limit: usize,
-        replacement: &str,
-    ) -> Cow<'a, str> {
-        // If this pattern is not eligible for direct extraction, use the full regex.
-        let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() else {
-            return self.re.replacen(val, limit, replacement);
+#[derive(Clone, Copy)]
+enum ReplacementSegment<'a> {
+    Literal(&'a str),
+    Group(usize),
+}
+
+enum ParsedReplacement<'a> {
+    Literal(Cow<'a, str>),
+    Template(Vec<ReplacementSegment<'a>>),
+}
+
+/// Yields literal and capture-group segments from a Rust regex replacement
+/// string, matching `Regex::replacen` syntax.
+#[inline]
+fn for_each_replacement_segment<'a>(
+    re: &Regex,
+    mut rep: &'a str,
+    mut on_seg: impl FnMut(ReplacementSegment<'a>),
+) {
+    let captures_len = re.captures_len();
+    while !rep.is_empty() {
+        let Some(dollar) = memchr(b'$', rep.as_bytes()) else {
+            on_seg(ReplacementSegment::Literal(rep));
+            return;
         };
-
-        // If the shortened regex does not match, the original anchored regex would
-        // also leave the input unchanged.
-        if short_re.captures_read(locs, val).is_none() {
-            return Cow::Borrowed(val);
+        if dollar > 0 {
+            on_seg(ReplacementSegment::Literal(&rep[..dollar]));
+            rep = &rep[dollar..];
         }
-
-        // `captures_read` succeeded, so the overall shortened match is present.
-        let match_end = locs.get(0).unwrap().1;
-        if memchr(b'\n', &val.as_bytes()[match_end..]).is_some() {
-            // If there is a newline after the match, we can't use the short
-            // regex since it won't match across lines. Fall back to the full
-            // regex replacement.
-            return self.re.replacen(val, limit, replacement);
-        }
-        // The fast path only applies to `${1}` replacements, so the result is
-        // either capture group 1 or the empty string if that group did not match.
-        if let Some((start, end)) = locs.get(1) {
-            Cow::Borrowed(&val[start..end])
-        } else {
-            Cow::Borrowed("")
+        let bytes = rep.as_bytes();
+        let cap_ref = match bytes.get(1) {
+            Some(b'$') => {
+                on_seg(ReplacementSegment::Literal("$"));
+                rep = &rep[2..];
+                continue;
+            }
+            Some(b'{') => memchr(b'}', &bytes[2..]).map(|c| (&rep[2..2 + c], 3 + c)),
+            Some(_) => {
+                let end = 1 + bytes[1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                    .count();
+                (end > 1).then_some((&rep[1..end], end))
+            }
+            None => None,
+        };
+        let Some((cap, end)) = cap_ref else {
+            on_seg(ReplacementSegment::Literal("$"));
+            rep = &rep[1..];
+            continue;
+        };
+        rep = &rep[end..];
+        let idx = match cap.parse::<usize>() {
+            Ok(i) => (i < captures_len).then_some(i),
+            Err(_) => re
+                .capture_names()
+                .enumerate()
+                .find_map(|(i, n)| (n == Some(cap)).then_some(i)),
+        };
+        if let Some(idx) = idx {
+            on_seg(ReplacementSegment::Group(idx));
         }
     }
+}
+
+fn parse_replacement<'a>(re: &Regex, replacement: &'a str) -> ParsedReplacement<'a> {
+    if memchr(b'$', replacement.as_bytes()).is_none() {
+        return ParsedReplacement::Literal(Cow::Borrowed(replacement));
+    }
+    let mut segments = Vec::new();
+    for_each_replacement_segment(re, replacement, |seg| segments.push(seg));
+    if segments
+        .iter()
+        .any(|s| matches!(s, ReplacementSegment::Group(_)))
+    {
+        ParsedReplacement::Template(segments)
+    } else {
+        let lit = segments
+            .into_iter()
+            .filter_map(|s| match s {
+                ReplacementSegment::Literal(lit) => Some(lit),
+                ReplacementSegment::Group(_) => None,
+            })
+            .collect();
+        ParsedReplacement::Literal(Cow::Owned(lit))
+    }
+}
+
+#[inline]
+fn write_segment<W: StringWriter>(
+    seg: ReplacementSegment<'_>,
+    locs: &CaptureLocations,
+    val: &str,
+    w: &mut W,
+) {
+    match seg {
+        ReplacementSegment::Literal(s) => w.write_str(s),
+        ReplacementSegment::Group(idx) => {
+            if let Some((start, end)) = locs.get(idx) {
+                w.write_str(&val[start..end]);
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_literal_replace<B: BulkNullStringArrayBuilder>(
+    re: &Regex,
+    val: &str,
+    rep: &str,
+    replace_all: bool,
+    builder: &mut B,
+) {
+    if !replace_all {
+        match re.find(val) {
+            None => builder.append_value(val),
+            Some(m) => builder.append_with(|w| {
+                w.write_str(&val[..m.start()]);
+                w.write_str(rep);
+                w.write_str(&val[m.end()..]);
+            }),
+        }
+        return;
+    }
+    let mut it = re.find_iter(val);
+    let Some(first) = it.next() else {
+        builder.append_value(val);
+        return;
+    };
+    builder.append_with(|w| {
+        w.write_str(&val[..first.start()]);
+        w.write_str(rep);
+        let mut last_end = first.end();
+        for m in it {
+            w.write_str(&val[last_end..m.start()]);
+            w.write_str(rep);
+            last_end = m.end();
+        }
+        w.write_str(&val[last_end..]);
+    });
+}
+
+#[inline]
+fn write_capture_replace<B: BulkNullStringArrayBuilder>(
+    re: &Regex,
+    locs: &mut CaptureLocations,
+    val: &str,
+    replace_all: bool,
+    builder: &mut B,
+    mut expand: impl FnMut(&CaptureLocations, &mut B::Writer<'_>),
+) {
+    let Some(first) = re.captures_read(locs, val) else {
+        builder.append_value(val);
+        return;
+    };
+    builder.append_with(|w| {
+        w.write_str(&val[..first.start()]);
+        expand(locs, w);
+        let mut last_end = first.end();
+        if replace_all {
+            while let Some(mut m) = re.captures_read_at(locs, val, last_end) {
+                if m.is_empty() && m.end() == last_end {
+                    // Advance past one char so repeated empty matches terminate,
+                    // matching `regex`'s `Searcher` semantics.
+                    let Some(ch) = val[last_end..].chars().next() else {
+                        break;
+                    };
+                    let Some(next) =
+                        re.captures_read_at(locs, val, last_end + ch.len_utf8())
+                    else {
+                        break;
+                    };
+                    m = next;
+                }
+                w.write_str(&val[last_end..m.start()]);
+                expand(locs, w);
+                last_end = m.end();
+            }
+        }
+        w.write_str(&val[last_end..]);
+    });
+}
+
+#[inline]
+fn format_pattern_with_flags<'a>(
+    pattern: &'a str,
+    flags: &str,
+    buf: &'a mut String,
+) -> (&'a str, bool) {
+    let replace_all = memchr(b'g', flags.as_bytes()).is_some();
+    if flags.bytes().all(|b| b == b'g') {
+        return (pattern, replace_all);
+    }
+    buf.clear();
+    buf.push_str("(?");
+    for part in flags.split('g') {
+        buf.push_str(part);
+    }
+    buf.push(')');
+    buf.push_str(pattern);
+    (buf.as_str(), replace_all)
 }
 
 /// For anchored patterns like `^...(capture)....*$` where the replacement
@@ -355,6 +509,75 @@ fn try_build_short_extract_regex(pattern: &str, replacement: &str) -> Option<Reg
         return None;
     }
     Some(re)
+}
+
+#[inline]
+fn apply_dynamic_replace<B: BulkNullStringArrayBuilder>(
+    re: &Regex,
+    locs: &mut Option<CaptureLocations>,
+    val: &str,
+    rep: &str,
+    replace_all: bool,
+    builder: &mut B,
+) {
+    if memchr(b'$', rep.as_bytes()).is_none() {
+        write_literal_replace(re, val, rep, replace_all, builder);
+    } else {
+        let locs = locs.get_or_insert_with(|| re.capture_locations());
+        write_capture_replace(re, locs, val, replace_all, builder, |locs, w| {
+            for_each_replacement_segment(re, rep, |seg| write_segment(seg, locs, val, w));
+        });
+    }
+}
+
+fn regexp_replace_dynamic<'a, U, B>(
+    string_array: &U,
+    pattern_array: &U,
+    replacement_array: &U,
+    flags_array: Option<&U>,
+    len: usize,
+    nulls: Option<NullBuffer>,
+    mut builder: B,
+) -> Result<ArrayRef>
+where
+    U: ArrayAccessor<Item = &'a str>,
+    B: BulkNullStringArrayBuilder,
+{
+    let mut patterns: HashMap<String, (Regex, Option<CaptureLocations>)> = HashMap::new();
+    let mut pattern_buf = String::new();
+    let mut replacement_buf = String::new();
+
+    for i in 0..len {
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            builder.append_placeholder();
+            continue;
+        }
+        // SAFETY: `i < len <= arr.len()` and row `i` is non-null.
+        let string = unsafe { string_array.value_unchecked(i) };
+        let pattern = unsafe { pattern_array.value_unchecked(i) };
+        let replacement = unsafe { replacement_array.value_unchecked(i) };
+        let (full_pattern, replace_all) = match flags_array {
+            Some(flags_arr) => {
+                // SAFETY: `i < len <= flags_arr.len()` and row `i` is non-null.
+                let flags = unsafe { flags_arr.value_unchecked(i) };
+                format_pattern_with_flags(pattern, flags, &mut pattern_buf)
+            }
+            None => (pattern, false),
+        };
+        let rep = regex_replace_posix_groups_into(replacement, &mut replacement_buf);
+
+        if let Some((re, locs)) = patterns.get_mut(full_pattern) {
+            apply_dynamic_replace(re, locs, string, rep, replace_all, &mut builder);
+        } else {
+            let re = compile_regex("regexp_replace", full_pattern, None)?;
+            let (re, locs) = patterns
+                .entry(full_pattern.to_string())
+                .or_insert((re, None));
+            apply_dynamic_replace(re, locs, string, rep, replace_all, &mut builder);
+        }
+    }
+
+    builder.finish(nulls)
 }
 
 /// Replaces substring(s) matching a PCRE-like regular expression.
@@ -397,6 +620,10 @@ fn try_build_short_extract_regex(pattern: &str, replacement: &str) -> Option<Reg
 /// # Ok(())
 /// # }
 /// ```
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public API takes ArrayAccessor by value"
+)]
 pub fn regexp_replace<'a, T: OffsetSizeTrait, U>(
     string_array: U,
     pattern_array: U,
@@ -406,134 +633,52 @@ pub fn regexp_replace<'a, T: OffsetSizeTrait, U>(
 where
     U: ArrayAccessor<Item = &'a str>,
 {
-    // Default implementation for regexp_replace, assumes all args are arrays
-    // and args is a sequence of 3 or 4 elements.
-
-    // creating Regex is expensive so create hashmap for memoization
-    let mut patterns: HashMap<String, Regex> = HashMap::new();
-
     let datatype = string_array.data_type().to_owned();
+    let len = string_array
+        .len()
+        .min(pattern_array.len())
+        .min(replacement_array.len())
+        .min(flags_array.as_ref().map_or(usize::MAX, Array::len));
+    let raw_nulls = [
+        string_array.nulls(),
+        pattern_array.nulls(),
+        replacement_array.nulls(),
+        flags_array.as_ref().and_then(Array::nulls),
+    ];
+    let nulls = if raw_nulls.iter().all(|nb| nb.is_none_or(|n| n.len() == len)) {
+        NullBuffer::union_many(raw_nulls)
+    } else {
+        let sliced = raw_nulls.map(|nb| nb.map(|n| n.slice(0, len)));
+        NullBuffer::union_many(sliced.iter().map(Option::as_ref))
+    };
 
-    let string_array_iter = ArrayIter::new(string_array);
-    let pattern_array_iter = ArrayIter::new(pattern_array);
-    let replacement_array_iter = ArrayIter::new(replacement_array);
-
-    match flags_array {
-        None => {
-            let result_iter = string_array_iter
-                .zip(pattern_array_iter)
-                .zip(replacement_array_iter)
-                .map(|((string, pattern), replacement)| {
-                    match (string, pattern, replacement) {
-                        (Some(string), Some(pattern), Some(replacement)) => {
-                            let replacement = regex_replace_posix_groups(replacement);
-                            // if patterns hashmap already has regexp then use else create and return
-                            let re = match patterns.get(pattern) {
-                                Some(re) => Ok(re),
-                                None => {
-                                    match compile_regex("regexp_replace", pattern, None) {
-                                        Ok(re) => {
-                                            patterns.insert(pattern.to_string(), re);
-                                            Ok(patterns.get(pattern).unwrap())
-                                        }
-                                        Err(err) => Err(err),
-                                    }
-                                }
-                            };
-
-                            Some(re.map(|re| re.replace(string, replacement.as_str())))
-                                .transpose()
-                        }
-                        _ => Ok(None),
-                    }
-                });
-
-            match datatype {
-                DataType::Utf8 | DataType::LargeUtf8 => {
-                    let result =
-                        result_iter.collect::<Result<GenericStringArray<T>>>()?;
-                    Ok(Arc::new(result) as ArrayRef)
-                }
-                DataType::Utf8View => {
-                    let result = result_iter.collect::<Result<StringViewArray>>()?;
-                    Ok(Arc::new(result) as ArrayRef)
-                }
-                other => {
-                    exec_err!(
-                        "Unsupported data type {other:?} for function regex_replace"
-                    )
-                }
-            }
+    match datatype {
+        DataType::Utf8 | DataType::LargeUtf8 => {
+            let data_cap = string_array
+                .as_any()
+                .downcast_ref::<GenericStringArray<T>>()
+                .map_or(0, |arr| offset_span_len(arr.offsets()));
+            regexp_replace_dynamic(
+                &string_array,
+                &pattern_array,
+                &replacement_array,
+                flags_array.as_ref(),
+                len,
+                nulls,
+                GenericStringArrayBuilder::<T>::with_capacity(len, data_cap),
+            )
         }
-        Some(flags_array) => {
-            let flags_array_iter = ArrayIter::new(flags_array);
-            // Reused across rows to build the pattern cache key
-            let mut pattern_buf = String::new();
-
-            let result_iter = string_array_iter
-                .zip(pattern_array_iter)
-                .zip(replacement_array_iter)
-                .zip(flags_array_iter)
-                .map(|(((string, pattern), replacement), flags)| {
-                    match (string, pattern, replacement, flags) {
-                        (Some(string), Some(pattern), Some(replacement), Some(flags)) => {
-                            let replacement = regex_replace_posix_groups(replacement);
-
-                            // format flags into rust pattern
-                            let replace_all = flags.contains('g');
-                            let flags = flags.replace('g', "");
-                            pattern_buf.clear();
-                            if !flags.is_empty() {
-                                pattern_buf.push_str("(?");
-                                pattern_buf.push_str(&flags);
-                                pattern_buf.push(')');
-                            }
-                            pattern_buf.push_str(pattern);
-                            let pattern = pattern_buf.as_str();
-
-                            // if patterns hashmap already has regexp then use else create and return
-                            let re = match patterns.get(pattern) {
-                                Some(re) => Ok(re),
-                                None => {
-                                    match compile_regex("regexp_replace", pattern, None) {
-                                        Ok(re) => {
-                                            patterns.insert(pattern.to_string(), re);
-                                            Ok(patterns.get(pattern).unwrap())
-                                        }
-                                        Err(err) => Err(err),
-                                    }
-                                }
-                            };
-
-                            Some(re.map(|re| {
-                                if replace_all {
-                                    re.replace_all(string, replacement.as_str())
-                                } else {
-                                    re.replace(string, replacement.as_str())
-                                }
-                            }))
-                            .transpose()
-                        }
-                        _ => Ok(None),
-                    }
-                });
-
-            match datatype {
-                DataType::Utf8 | DataType::LargeUtf8 => {
-                    let result =
-                        result_iter.collect::<Result<GenericStringArray<T>>>()?;
-                    Ok(Arc::new(result) as ArrayRef)
-                }
-                DataType::Utf8View => {
-                    let result = result_iter.collect::<Result<StringViewArray>>()?;
-                    Ok(Arc::new(result) as ArrayRef)
-                }
-                other => {
-                    exec_err!(
-                        "Unsupported data type {other:?} for function regex_replace"
-                    )
-                }
-            }
+        DataType::Utf8View => regexp_replace_dynamic(
+            &string_array,
+            &pattern_array,
+            &replacement_array,
+            flags_array.as_ref(),
+            len,
+            nulls,
+            StringViewArrayBuilder::with_capacity(len),
+        ),
+        other => {
+            exec_err!("Unsupported data type {other:?} for function regex_replace")
         }
     }
 }
@@ -572,6 +717,182 @@ macro_rules! fetch_string_arg {
         }
     }};
 }
+
+#[inline]
+fn append_rows<'a, S: StringArrayType<'a> + Copy, B: BulkNullStringArrayBuilder>(
+    input: S,
+    nulls: Option<&NullBuffer>,
+    range: std::ops::Range<usize>,
+    builder: &mut B,
+    mut on_value: impl FnMut(&'a str, &mut B),
+) {
+    if let Some(nulls) = nulls {
+        for i in range {
+            if nulls.is_null(i) {
+                builder.append_placeholder();
+            } else {
+                // SAFETY: `i < input.len()` and row `i` is valid.
+                on_value(unsafe { input.value_unchecked(i) }, builder);
+            }
+        }
+    } else {
+        for i in range {
+            // SAFETY: `i < input.len()` and array has no nulls.
+            on_value(unsafe { input.value_unchecked(i) }, builder);
+        }
+    }
+}
+
+fn static_replace_array<'a, S, B>(
+    input_ref: &ArrayRef,
+    input: S,
+    re: &Regex,
+    replacement: &str,
+    replace_all: bool,
+    make_builder: impl FnOnce() -> B,
+) -> Result<ArrayRef>
+where
+    S: StringArrayType<'a> + Copy,
+    B: BulkNullStringArrayBuilder,
+{
+    let len = input.len();
+    let nulls = input.nulls();
+    // SAFETY: `i < len` and row `i` is valid when `is_valid(i)` or `nulls` is `None`.
+    let first_idx = match nulls {
+        Some(n) => (0..len)
+            .find(|&i| n.is_valid(i) && re.is_match(unsafe { input.value_unchecked(i) })),
+        None => (0..len).find(|&i| re.is_match(unsafe { input.value_unchecked(i) })),
+    };
+    let Some(first_idx) = first_idx else {
+        return Ok(Arc::clone(input_ref));
+    };
+
+    let mut builder = make_builder();
+    append_rows(input, nulls, 0..first_idx, &mut builder, |val, b| {
+        b.append_value(val);
+    });
+    match parse_replacement(re, replacement) {
+        ParsedReplacement::Literal(rep) => {
+            append_rows(input, nulls, first_idx..len, &mut builder, |val, b| {
+                write_literal_replace(re, val, &rep, replace_all, b);
+            });
+        }
+        ParsedReplacement::Template(segments) => {
+            let mut locs = re.capture_locations();
+            append_rows(input, nulls, first_idx..len, &mut builder, |val, b| {
+                write_capture_replace(re, &mut locs, val, replace_all, b, |locs, w| {
+                    for &seg in &segments {
+                        write_segment(seg, locs, val, w);
+                    }
+                });
+            });
+        }
+    }
+    builder.finish(nulls.cloned())
+}
+
+#[inline(never)]
+fn static_short_extract<'a, S, B>(
+    input: S,
+    re: &Regex,
+    short_re: &Regex,
+    mut builder: B,
+) -> Result<ArrayRef>
+where
+    S: StringArrayType<'a> + Copy,
+    B: BulkNullStringArrayBuilder,
+{
+    let nulls = input.nulls();
+    let mut short_locs = short_re.capture_locations();
+    let mut full_locs = None;
+    append_rows(input, nulls, 0..input.len(), &mut builder, |val, b| {
+        let Some(m) = short_re.captures_read(&mut short_locs, val) else {
+            b.append_value(val);
+            return;
+        };
+        if memchr(b'\n', &val.as_bytes()[m.end()..]).is_some() {
+            let flocs = full_locs.get_or_insert_with(|| re.capture_locations());
+            write_capture_replace(re, flocs, val, false, b, |locs, w| {
+                write_segment(ReplacementSegment::Group(1), locs, val, w);
+            });
+        } else {
+            b.append_value(short_locs.get(1).map_or("", |(s, e)| &val[s..e]));
+        }
+    });
+    builder.finish(nulls.cloned())
+}
+
+fn static_short_extract_view(
+    input: &StringViewArray,
+    re: &Regex,
+    short_re: &Regex,
+) -> Result<ArrayRef> {
+    let len = input.len();
+    let views = input.views();
+    let nulls = input.nulls();
+    let mut short_locs = short_re.capture_locations();
+    let mut full_locs = None;
+    let mut new_views = Vec::with_capacity(len);
+    let mut has_out_of_line = false;
+
+    for i in 0..len {
+        if nulls.is_some_and(|n| n.is_null(i)) {
+            new_views.push(0);
+            continue;
+        }
+        // SAFETY: `i < len` and row `i` is valid.
+        let val = unsafe { input.value_unchecked(i) };
+        let raw_view = views[i];
+
+        let group1 = match short_re.captures_read(&mut short_locs, val) {
+            None => None,
+            Some(m) if memchr(b'\n', &val.as_bytes()[m.end()..]).is_some() => {
+                let flocs = full_locs.get_or_insert_with(|| re.capture_locations());
+                match re.captures_read(flocs, val) {
+                    None => None,
+                    Some(m) if m.start() == 0 && m.end() == val.len() => {
+                        Some(flocs.get(1))
+                    }
+                    // Multiline partial match yields non-contiguous bytes; fall back.
+                    Some(_) => {
+                        return static_short_extract(
+                            input,
+                            re,
+                            short_re,
+                            StringViewArrayBuilder::with_capacity(len),
+                        );
+                    }
+                }
+            }
+            Some(_) => Some(short_locs.get(1)),
+        };
+
+        let view = match group1 {
+            None => raw_view,
+            Some(Some((start, end))) => sub_view(raw_view, val.as_bytes(), start..end),
+            Some(None) => 0,
+        };
+        has_out_of_line |= (view as u32) as usize > MAX_INLINE_LEN;
+        new_views.push(view);
+    }
+
+    let data_buffers: Arc<[Buffer]> = if has_out_of_line {
+        Arc::clone(input.data_buffers())
+    } else {
+        Arc::from([])
+    };
+    // SAFETY: each view is 0 (null/empty), copied from `views`, or a UTF-8
+    // `sub_view` backed by `data_buffers`.
+    let result = unsafe {
+        StringViewArray::new_unchecked(
+            ScalarBuffer::from(new_views),
+            data_buffers,
+            nulls.cloned(),
+        )
+    };
+    Ok(Arc::new(result) as ArrayRef)
+}
+
 /// Special cased regex_replace implementation for the scenario where
 /// the pattern, replacement and flags are static (arrays that are derived
 /// from scalars). This means we can skip regex caching system and basically
@@ -594,80 +915,50 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         }
     };
 
-    // Embed the flag (if it exists) into the pattern. Limit will determine
-    // whether this is a global match (as in replace all) or just a single
-    // replace operation.
-    let (pattern, limit) = match flags {
-        Some(flags) => {
-            let limit = !flags.contains('g') as usize;
-            let flags = flags.replace('g', "");
-            let pattern = if flags.is_empty() {
-                pattern.to_string()
-            } else {
-                format!("(?{flags}){pattern}")
-            };
-            (pattern, limit)
-        }
-        None => (pattern.to_string(), 1),
-    };
+    let mut pattern_buf = String::new();
+    let (pattern, replace_all) = flags.map_or((pattern, false), |f| {
+        format_pattern_with_flags(pattern, f, &mut pattern_buf)
+    });
+    let re = compile_regex("regexp_replace", pattern, None)?;
+    let mut rep_buf = String::new();
+    let replacement = regex_replace_posix_groups_into(replacement, &mut rep_buf);
+    let short_re = (!replace_all)
+        .then(|| try_build_short_extract_regex(pattern, replacement))
+        .flatten();
 
-    let re = compile_regex("regexp_replace", &pattern, None)?;
-
-    // Replaces the posix groups in the replacement string
-    // with rust ones.
-    let replacement = regex_replace_posix_groups(replacement);
-
-    let mut opt_re = OptimizedRegex::new(re, limit, &pattern, &replacement);
-
-    let string_array_type = args[0].data_type();
-    match string_array_type {
+    match args[0].data_type() {
         DataType::Utf8 | DataType::LargeUtf8 => {
-            let string_array = as_generic_string_array::<T>(&args[0])?;
-
-            // We are going to create the underlying string buffer from its parts
-            // to be able to re-use the existing null buffer for sparse arrays.
-            let mut vals =
-                BufferBuilder::<u8>::new(offset_span_len(string_array.offsets()));
-            let mut new_offsets = BufferBuilder::<T>::new(string_array.len() + 1);
-            new_offsets.append(T::zero());
-
-            string_array.iter().for_each(|val| {
-                if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
-                    vals.append_slice(result.as_bytes());
-                }
-                new_offsets.append(T::from_usize(vals.len()).unwrap());
-            });
-
-            let data = ArrayDataBuilder::new(GenericStringArray::<T>::DATA_TYPE)
-                .len(string_array.len())
-                .nulls(string_array.nulls().cloned())
-                .buffers(vec![new_offsets.finish(), vals.finish()])
-                .build()?;
-            let result_array = GenericStringArray::<T>::from(data);
-            Ok(Arc::new(result_array) as ArrayRef)
+            let arr = as_generic_string_array::<T>(&args[0])?;
+            let make_builder = || {
+                GenericStringArrayBuilder::<T>::with_capacity(
+                    arr.len(),
+                    offset_span_len(arr.offsets()),
+                )
+            };
+            if let Some(short_re) = short_re {
+                static_short_extract(arr, &re, &short_re, make_builder())
+            } else {
+                static_replace_array(
+                    &args[0],
+                    arr,
+                    &re,
+                    replacement,
+                    replace_all,
+                    make_builder,
+                )
+            }
         }
         DataType::Utf8View => {
-            let string_view_array = as_string_view_array(&args[0])?;
-
-            let mut builder = StringViewBuilder::with_capacity(string_view_array.len());
-
-            for val in string_view_array.iter() {
-                if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
-                    builder.append_value(result.as_ref());
-                } else {
-                    builder.append_null();
-                }
+            let arr = as_string_view_array(&args[0])?;
+            if let Some(short_re) = short_re {
+                static_short_extract_view(arr, &re, &short_re)
+            } else {
+                static_replace_array(&args[0], arr, &re, replacement, replace_all, || {
+                    StringViewArrayBuilder::with_capacity(arr.len())
+                })
             }
-
-            let result = builder.finish();
-            Ok(Arc::new(result) as ArrayRef)
         }
-        _ => unreachable!(
-            "Invalid data type for regexp_replace: {}",
-            string_array_type
-        ),
+        other => unreachable!("Invalid data type for regexp_replace: {other}"),
     }
 }
 
@@ -816,6 +1107,10 @@ mod tests {
     use arrow::array::*;
 
     use super::*;
+
+    fn regex_replace_posix_groups(replacement: &str) -> String {
+        regex_replace_posix_groups_into(replacement, &mut String::new()).to_string()
+    }
 
     #[test]
     fn test_regex_replace_posix_groups() {
@@ -1110,5 +1405,211 @@ mod tests {
         .unwrap();
         assert_eq!(re.as_ref(), &expected);
         assert_eq!(re.null_count(), 3);
+    }
+
+    #[test]
+    fn test_capture_expansion_matches_regex_replacen() {
+        let cases: &[(&str, &str, &str, Option<&str>)] = &[
+            ("foo_123 bar_456", r"([a-z]+)_(\d+)", r"\2-\1", None),
+            ("foo_123 bar_456", r"([a-z]+)_(\d+)", r"\2-\1", Some("g")),
+            (
+                "foo_123 bar_456",
+                r"(?P<w>[a-z]+)_(?P<n>\d+)",
+                "$n:$w",
+                Some("g"),
+            ),
+            ("foo_123", r"(?P<w>[a-z]+)_(?P<n>\d+)", "${n}_${w}", None),
+            ("foo_123", r"([a-z]+)_(\d+)", "$1a-${1}a", None),
+            (
+                "foo_123",
+                r"([a-z]+)_(\d+)",
+                "$$100 $$ ${0} ${+1} ${01}",
+                None,
+            ),
+            (
+                "foo_123",
+                r"([a-z]+)_(\d+)",
+                "$ $ ${unclosed ${} $99 ${nope}",
+                None,
+            ),
+            ("b", r"^(a)?(b)", r"\1-\2", None),
+            ("", "", "($0)", Some("g")),
+            ("a😀b", "", "($0)", Some("g")),
+            ("ba", "a*", "[$0]", Some("g")),
+            ("a", "a|(?:)", "[$0]", Some("g")),
+            ("ab", "a?", "[$0]", Some("g")),
+            ("a\nb\nc", "(?m)^", ">$0", Some("g")),
+        ];
+
+        let mut pat_buf = String::new();
+        let to_view = |a: &StringArray| {
+            arrow::compute::cast(a, &DataType::Utf8View)
+                .unwrap()
+                .as_string_view()
+                .clone()
+        };
+        for &(input, pattern, replacement, flags) in cases {
+            let processed = regex_replace_posix_groups(replacement);
+            let (full_pat, replace_all) = flags.map_or((pattern, false), |f| {
+                format_pattern_with_flags(pattern, f, &mut pat_buf)
+            });
+            let ref_re = Regex::new(full_pat).unwrap();
+            let expected = if replace_all {
+                ref_re.replace_all(input, processed.as_str())
+            } else {
+                ref_re.replace(input, processed.as_str())
+            };
+
+            let s = StringArray::from(vec![Some(input), None]);
+            let pat = StringArray::from(vec![Some(pattern), Some("[invalid")]);
+            let rep = StringArray::from(vec![Some(replacement), Some("x")]);
+            let flg = flags.map(|f| StringArray::from(vec![Some(f), Some("g")]));
+
+            let mut outputs = vec![
+                regexp_replace::<i32, _>(&s, &pat, &rep, flg.as_ref()).unwrap(),
+                regexp_replace::<i32, _>(
+                    &to_view(&s),
+                    &to_view(&pat),
+                    &to_view(&rep),
+                    flg.as_ref().map(to_view).as_ref(),
+                )
+                .unwrap(),
+            ];
+            for dt in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+                let mut args: Vec<ArrayRef> = vec![
+                    arrow::compute::cast(&s, &dt).unwrap(),
+                    Arc::new(StringArray::from(vec![pattern])),
+                    Arc::new(StringArray::from(vec![replacement])),
+                ];
+                if let Some(f) = flags {
+                    args.push(Arc::new(StringArray::from(vec![f])));
+                }
+                outputs.push(if dt == DataType::LargeUtf8 {
+                    regexp_replace_static_pattern_replace::<i64>(&args).unwrap()
+                } else {
+                    regexp_replace_static_pattern_replace::<i32>(&args).unwrap()
+                });
+            }
+
+            for out in outputs {
+                let got = match out.data_type() {
+                    DataType::Utf8 => out.as_string::<i32>().value(0),
+                    DataType::LargeUtf8 => out.as_string::<i64>().value(0),
+                    DataType::Utf8View => out.as_string_view().value(0),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    got,
+                    expected.as_ref(),
+                    "case=({input:?}, {pattern:?}, {replacement:?}, {flags:?})"
+                );
+                assert!(out.is_null(1));
+            }
+        }
+    }
+
+    #[test]
+    fn test_static_no_match_reuses_input_array() {
+        let rows = vec![
+            Some("hello world long string"),
+            None,
+            Some("another long string"),
+        ];
+        for input in [
+            Arc::new(StringArray::from(rows.clone())) as ArrayRef,
+            Arc::new(StringViewArray::from(rows)) as ArrayRef,
+        ] {
+            for rep in ["X", r"\1"] {
+                let out = regexp_replace_static_pattern_replace::<i32>(&[
+                    Arc::clone(&input),
+                    Arc::new(StringArray::from(vec!["(NEVER_MATCHES)"])),
+                    Arc::new(StringArray::from(vec![rep])),
+                ])
+                .unwrap();
+                assert!(Arc::ptr_eq(&input, &out));
+            }
+        }
+    }
+
+    #[test]
+    fn test_short_extract_view_zero_copy_and_fallbacks() {
+        let check = |pat: &str, vals: Vec<Option<&str>>, expected: Vec<Option<&str>>| {
+            let input = Arc::new(StringViewArray::from(vals)) as ArrayRef;
+            let out = regexp_replace_static_pattern_replace::<i32>(&[
+                Arc::clone(&input),
+                Arc::new(StringArray::from(vec![pat])),
+                Arc::new(StringArray::from(vec![r"\1"])),
+            ])
+            .unwrap();
+            assert_eq!(out.as_ref(), &StringViewArray::from(expected));
+            (input, out)
+        };
+
+        let url_pat = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let (_, out) = check(
+            url_pat,
+            vec![
+                Some("https://www.example.com/some/long/path"),
+                None,
+                Some("http://test.org/another/long/path"),
+            ],
+            vec![Some("example.com"), None, Some("test.org")],
+        );
+        assert!(out.as_string_view().data_buffers().is_empty());
+
+        let (mixed_in, out) = check(
+            url_pat,
+            vec![
+                Some("https://www.example.com/path"),
+                None,
+                Some("https://subdomain.example.org/path/to/page"),
+                Some("not-a-url-with-more-than-twelve-bytes"),
+                Some("http://x/\nrest-longer-than-twelve"),
+            ],
+            vec![
+                Some("example.com"),
+                None,
+                Some("subdomain.example.org"),
+                Some("not-a-url-with-more-than-twelve-bytes"),
+                Some("http://x/\nrest-longer-than-twelve"),
+            ],
+        );
+        assert!(Arc::ptr_eq(
+            mixed_in.as_string_view().data_buffers(),
+            out.as_string_view().data_buffers()
+        ));
+
+        check(
+            r"^(?m)https?://([^/]+)/.*$",
+            vec![
+                Some("https://subdomain.example.org/path"),
+                None,
+                Some("http://domain.example.com/path\nrest-of-line"),
+                Some("https://short.io/after"),
+                None,
+            ],
+            vec![
+                Some("subdomain.example.org"),
+                None,
+                Some("domain.example.com\nrest-of-line"),
+                Some("short.io"),
+                None,
+            ],
+        );
+    }
+
+    #[test]
+    fn test_dynamic_regexp_replace_flags_and_mismatched_lengths() {
+        let out = regexp_replace::<i32, _>(
+            &StringArray::from(vec![Some("abAb"), Some("abAb"), None, Some("a")]),
+            &StringArray::from(vec![Some("a"); 3]),
+            &StringArray::from(vec![Some("X"); 3]),
+            Some(&StringArray::from(vec![Some("gi"), Some("ig"), Some("g")])),
+        )
+        .unwrap();
+        assert_eq!(
+            out.as_ref(),
+            &StringArray::from(vec![Some("XbXb"), Some("XbXb"), None])
+        );
     }
 }
