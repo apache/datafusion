@@ -12,11 +12,13 @@ use crate::coop::make_cooperative;
 use crate::display::{ProjectSchemaDisplay, display_orderings};
 use crate::execution_plan::{Boundedness, EmissionType, SchedulingType};
 use crate::limit::LimitStream;
-use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use crate::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, SplitMetrics,
+};
 use crate::projection::{
     ProjectionExec, all_alias_free_columns, new_projections_for_columns, update_ordering,
 };
-use crate::stream::RecordBatchStreamAdapter;
+use crate::stream::{BatchSplitStream, RecordBatchStreamAdapter};
 use crate::{
     ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
     SendableRecordBatchStream,
@@ -304,7 +306,12 @@ impl ExecutionPlan for StreamingTableExec {
             )),
             None => stream,
         };
-        let stream = make_cooperative(projected_stream);
+        let split_stream = Box::pin(BatchSplitStream::new(
+            projected_stream,
+            ctx.session_config().batch_size(),
+            SplitMetrics::new(&self.metrics, partition),
+        ));
+        let stream = make_cooperative(split_stream);
 
         Ok(match self.limit {
             None => stream,
@@ -386,10 +393,13 @@ impl ExecutionPlan for StreamingTableExec {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::collect_partitioned;
     use crate::streaming::PartitionStream;
     use crate::test::{TestPartitionStream, make_partition};
+    use crate::{collect, collect_partitioned};
+    use arrow::compute::concat_batches;
     use arrow::record_batch::RecordBatch;
+    use datafusion_execution::config::SessionConfig;
+    use std::task::Poll;
 
     #[tokio::test]
     async fn test_no_limit() {
@@ -415,6 +425,77 @@ mod test {
         assert_eq!(counts, vec![75]);
     }
 
+    #[tokio::test]
+    async fn test_split_metrics() -> Result<()> {
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(
+            TestBuilder::new()
+                .with_batches(vec![
+                    make_partition(100),
+                    make_partition(20),
+                    make_partition(30),
+                ])
+                .build(),
+        );
+
+        let batches = collect(Arc::clone(&exec), task_ctx(30)).await?;
+        assert_eq!(num_rows_per_batch(&batches), vec![30, 30, 30, 10, 20, 30]);
+        // Only slices cut from the 100 row batch are counted
+        let batches_split = exec
+            .metrics()
+            .and_then(|m| m.sum_by_name("batches_split"))
+            .map(|v| v.as_usize());
+        assert_eq!(batches_split, Some(4));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_split_respects_batch_size() -> Result<()> {
+        let exec = TestBuilder::new()
+            .with_batches(vec![make_partition(100)])
+            .build();
+
+        let batches = collect(Arc::new(exec), task_ctx(30)).await?;
+        assert_eq!(num_rows_per_batch(&batches), vec![30, 30, 30, 10]);
+        let merged = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(merged, make_partition(100));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_split_respects_batch_size_with_limit() -> Result<()> {
+        let exec = TestBuilder::new()
+            .with_batches(vec![make_partition(100)])
+            .with_limit(Some(75))
+            .build();
+
+        let batches = collect(Arc::new(exec), task_ctx(30)).await?;
+        assert_eq!(num_rows_per_batch(&batches), vec![30, 30, 15]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_split_slices_consume_coop_budget() -> Result<()> {
+        let exec = TestBuilder::new()
+            .with_batches(vec![make_partition(1000)])
+            .build();
+        let mut stream = exec.execute(0, task_ctx(1))?;
+
+        // Every slice must pass through the cooperative wrapper, so polling in
+        // a single task returns Pending before all 1000 slices are emitted
+        let yielded = std::future::poll_fn(|cx| {
+            loop {
+                match stream.poll_next_unpin(cx) {
+                    Poll::Ready(Some(_)) => {}
+                    Poll::Ready(None) => return Poll::Ready(false),
+                    Poll::Pending => return Poll::Ready(true),
+                }
+            }
+        })
+        .await;
+        assert!(yielded);
+        Ok(())
+    }
+
     /// Runs the provided execution plan and returns a vector of the number of
     /// rows in each partition
     async fn collect_num_rows(exec: Arc<dyn ExecutionPlan>) -> Vec<usize> {
@@ -424,6 +505,15 @@ mod test {
             .into_iter()
             .map(|batches| batches.iter().map(|b| b.num_rows()).sum::<usize>())
             .collect()
+    }
+
+    fn task_ctx(batch_size: usize) -> Arc<TaskContext> {
+        let config = SessionConfig::new().with_batch_size(batch_size);
+        Arc::new(TaskContext::default().with_session_config(config))
+    }
+
+    fn num_rows_per_batch(batches: &[RecordBatch]) -> Vec<usize> {
+        batches.iter().map(|b| b.num_rows()).collect()
     }
 
     #[derive(Default)]
