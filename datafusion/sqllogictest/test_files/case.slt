@@ -1014,6 +1014,31 @@ query error Cannot cast string 'abc' to value of Int32 type
 SELECT CASE WHEN CAST(s AS INT) > 0 THEN false ELSE false END
 FROM (VALUES ('abc')) t(s);
 
+# A failing CAST of a literal in a branch that no row takes must not
+# fail planning; constant folding defers the error to execution.
+# Regression for https://github.com/apache/datafusion/issues/28421.
+query I
+SELECT CASE WHEN c THEN 1 ELSE CAST('N/A' AS INT) END
+FROM (VALUES (true), (true)) AS t(c);
+----
+1
+1
+
+query I
+SELECT CASE WHEN true THEN 1 ELSE CAST('a' AS INT) END;
+----
+1
+
+query I
+SELECT CASE WHEN true THEN 1 ELSE abs(CAST('a' AS INT)) END;
+----
+1
+
+# The same cast still errors when a row takes the branch.
+query error Cannot cast string 'a' to value of Int32 type
+SELECT CASE WHEN c THEN 1 ELSE CAST('a' AS INT) END
+FROM (VALUES (false)) AS t(c);
+
 statement ok
 DROP VIEW guarded_cast;
 
