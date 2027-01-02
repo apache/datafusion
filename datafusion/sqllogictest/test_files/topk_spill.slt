@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# The modulo key is not ordered by the source. A deep offset makes the
+# bounded sort retain enough rows to require spilling despite LIMIT 100.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.execution.batch_size = 256;
+
+statement ok
+SET datafusion.execution.sort_spill_reservation_bytes = 16384;
+
+# Build the input outside the memory cap. Round-trip runners execute DDL
+# directly; the bounded SELECT then round-trips an ordinary table scan.
+statement ok
+CREATE TABLE topk_spill_input AS
+SELECT value FROM generate_series(1, 100000);
+
+statement ok
+SET datafusion.runtime.memory_limit = '512K';
+
+query IIII
+SELECT count(*), min(k), max(k), sum(k)
+FROM (
+    SELECT (value * 8191) % 100003 AS k
+    FROM topk_spill_input
+    ORDER BY k
+    LIMIT 100 OFFSET 40000
+);
+----
+100 40001 40100 4005050
+
+statement ok
+RESET datafusion.runtime.memory_limit;
+
+statement ok
+DROP TABLE topk_spill_input;
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema;
+
+statement ok
+RESET datafusion.execution.sort_spill_reservation_bytes;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;

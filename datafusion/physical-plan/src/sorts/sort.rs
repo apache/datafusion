@@ -323,6 +323,34 @@ struct ExternalSorter {
     sort_concurrency: Arc<OnceLock<SortConcurrency>>,
 }
 
+/// Keep a bounded partition counted while it is using its heap. On spill the
+/// new sorter takes responsibility for subtracting it, including on drop.
+struct TopKInputGuard(Option<Arc<AtomicUsize>>);
+
+impl TopKInputGuard {
+    fn transfer(&mut self) -> Result<Arc<AtomicUsize>> {
+        let readers = self.0.take();
+        Ok(unwrap_or_internal_err!(readers))
+    }
+}
+
+impl Drop for TopKInputGuard {
+    fn drop(&mut self) {
+        if let Some(readers) = &self.0 {
+            partition_finished_reading(readers);
+        }
+    }
+}
+
+fn partition_finished_reading(readers: &AtomicUsize) -> bool {
+    readers
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |reading| {
+            Some(reading.saturating_sub(1))
+        })
+        .unwrap_or_else(|reading| reading)
+        > 1
+}
+
 impl ExternalSorter {
     // TODO: make a builder or some other nicer API to avoid the
     // clippy warning
@@ -403,13 +431,7 @@ impl ExternalSorter {
         if !std::mem::replace(&mut self.reading_input, false) {
             return false;
         }
-        let before = self
-            .partitions_reading_input
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |reading| {
-                Some(reading.saturating_sub(1))
-            })
-            .unwrap_or_else(|reading| reading);
-        before > 1
+        partition_finished_reading(&self.partitions_reading_input)
     }
 
     /// Appends an unsorted [`RecordBatch`] to `in_mem_batches`
@@ -442,6 +464,13 @@ impl ExternalSorter {
     /// 2. A combined streaming merge incorporating both in-memory
     ///    batches and data from spill files on disk.
     async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
+        self.sort_with_fetch(None).await
+    }
+
+    async fn sort_with_fetch(
+        &mut self,
+        fetch: Option<usize>,
+    ) -> Result<SendableRecordBatchStream> {
         let other_partitions_reading = self.finish_reading_input();
         if self.spilled_before() {
             // Sort `in_mem_batches` and spill it first. If there are many
@@ -465,7 +494,7 @@ impl ExternalSorter {
                 .with_expressions(&self.expr.clone())
                 .with_metrics(self.metrics.baseline.clone())
                 .with_batch_size(self.batch_size)
-                .with_fetch(None)
+                .with_fetch(fetch)
                 .with_reservation(self.merge_reservation.take())
                 .with_merge_pool(Arc::clone(&self.merge_pool))
                 // Other partitions of this sort, still buffering input, share
@@ -485,6 +514,8 @@ impl ExternalSorter {
                 )
                 .build()
         } else {
+            // A bounded caller has already written the heap's sorted prefix.
+            debug_assert!(fetch.is_none());
             // Final output needs no reserve for future spills. Return unused
             // workspace so another sorter can start while this stream is alive.
             self.merge_pool.release_unused();
@@ -1495,6 +1526,14 @@ impl SortExec {
         self
     }
 
+    fn input_partition_readers(&self) -> Arc<AtomicUsize> {
+        Arc::clone(self.partitions_reading_input.get_or_init(|| {
+            Arc::new(AtomicUsize::new(
+                self.input.output_partitioning().partition_count(),
+            ))
+        }))
+    }
+
     fn topk_emitter_count(&self) -> usize {
         self.cache.output_partitioning().partition_count()
     }
@@ -1930,25 +1969,74 @@ impl ExecutionPlan for SortExec {
             // still reach execution, for example when the logical optimizer
             // is disabled or the plan is built directly.
             (false, Some(0)) => Ok(Box::pin(EmptyRecordBatchStream::new(self.schema()))),
-            (false, Some(fetch)) => {
+            (false, Some(&fetch)) => {
                 let filter = self.filter.clone();
+                let filter = unwrap_or_internal_err!(filter);
+                let runtime = context.runtime_env();
+                let batch_size = context.session_config().batch_size();
                 let mut topk = TopK::try_new(
                     partition,
                     input.schema(),
                     self.common_sort_prefix.clone(),
                     self.expr.clone(),
-                    *fetch,
-                    context.session_config().batch_size(),
-                    context.runtime_env(),
+                    fetch,
+                    batch_size,
+                    Arc::clone(&runtime),
                     &self.metrics_set,
-                    Arc::clone(&unwrap_or_internal_err!(filter)),
+                    Arc::clone(&filter),
                 )?;
+                let schema = input.schema();
+                let expr = self.expr.clone();
+                let metrics = self.metrics_set.clone();
+                let reservation_bytes = execution_options.sort_spill_reservation_bytes;
+                let in_place_threshold = execution_options.sort_in_place_threshold_bytes;
+                let compression = context.session_config().spill_compression();
+                let sort_concurrency = Arc::clone(&self.sort_concurrency);
+                let mut input_guard =
+                    TopKInputGuard(Some(self.input_partition_readers()));
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::once(async move {
                         while let Some(batch) = input.next().await {
-                            let batch = batch?;
-                            topk.insert_batch(batch)?;
+                            if let Some(error) = topk.insert_batch_may_spill(batch?)? {
+                                if !runtime.disk_manager.tmp_files_enabled() {
+                                    return Err(error);
+                                }
+                                let mut sorter = ExternalSorter::new(
+                                    partition,
+                                    schema,
+                                    expr,
+                                    batch_size,
+                                    reservation_bytes,
+                                    in_place_threshold,
+                                    compression,
+                                    &metrics,
+                                    runtime,
+                                )?
+                                .with_partitions_reading_input(input_guard.transfer()?);
+                                sorter.sort_concurrency = sort_concurrency;
+                                // The batch that ran out of memory has already
+                                // updated the heap. Spill only its winners and
+                                // consume each subsequent input batch once.
+                                let result = async {
+                                    for batch in topk.into_spill_batches() {
+                                        sorter.spill_append(&batch?).await?;
+                                    }
+                                    sorter.spill_finish().await?;
+                                    while let Some(batch) = input.next().await {
+                                        sorter.insert_batch(batch?).await?;
+                                    }
+                                    Ok(())
+                                }
+                                .await;
+                                if let Err(error) = result {
+                                    sorter.abort_in_progress_spill().await;
+                                    return Err(error);
+                                }
+                                drop(input);
+                                filter.read().mark_topk_emitted();
+                                return sorter.sort_with_fetch(Some(fetch)).await;
+                            }
                             if topk.finished {
                                 break;
                             }
@@ -1971,13 +2059,7 @@ impl ExecutionPlan for SortExec {
                     &self.metrics_set,
                     context.runtime_env(),
                 )?
-                .with_partitions_reading_input(Arc::clone(
-                    self.partitions_reading_input.get_or_init(|| {
-                        Arc::new(AtomicUsize::new(
-                            self.input.output_partitioning().partition_count(),
-                        ))
-                    }),
-                ));
+                .with_partitions_reading_input(self.input_partition_readers());
                 sorter.sort_concurrency = Arc::clone(&self.sort_concurrency);
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
@@ -3213,6 +3295,210 @@ mod tests {
             "The sort should have returned all memory used back to the memory manager"
         );
 
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::spill(true, 3_999)]
+    #[case::disabled(false, 3_999)]
+    #[case::in_memory(true, 10)]
+    #[tokio::test]
+    async fn topk_spill_preserves_the_bounded_result(
+        #[case] disk: bool,
+        #[case] fetch: usize,
+    ) -> Result<()> {
+        use datafusion_execution::disk_manager::DiskManagerMode;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let values: Vec<_> = (0..20_000).map(|i| (i * 8191) % 20_011).collect();
+        let batches = values
+            .chunks(256)
+            .map(|chunk| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from(chunk.to_vec()))],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let sort = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into(),
+                input,
+            )
+            .with_fetch(Some(fetch)),
+        );
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(128 * 1024, 1.0)
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(if disk {
+                DiskManagerMode::OsTmpDirectory
+            } else {
+                DiskManagerMode::Disabled
+            }))
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(
+                    SessionConfig::new()
+                        .with_batch_size(256)
+                        .with_sort_spill_reservation_bytes(16 * 1024),
+                )
+                .with_runtime(Arc::clone(&runtime)),
+        );
+
+        let result = collect(Arc::clone(&sort) as Arc<dyn ExecutionPlan>, ctx).await;
+        if disk {
+            let batch = concat_batches(&schema, &result?)?;
+            let actual = as_primitive_array::<Int32Type>(batch.column(0))?;
+            let mut expected = values;
+            expected.sort_unstable();
+            assert_eq!(actual.values().as_ref(), &expected[..fetch]);
+            let spills = sort.metrics().unwrap().spill_count().unwrap_or_default();
+            assert_eq!(spills > 0, fetch > 10);
+        } else {
+            assert!(matches!(
+                result.unwrap_err().find_root(),
+                DataFusionError::ResourcesExhausted(_)
+            ));
+        }
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+        assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::complete(false)]
+    #[case::cancel(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topk_spill_with_concurrent_heap_in_fair_pool(
+        #[case] cancel: bool,
+    ) -> Result<()> {
+        use crate::test::exec::BarrierExec;
+        use datafusion_execution::memory_pool::FairSpillPool;
+        use std::time::Duration;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        const BATCHES: usize = 64;
+        let mut partitions = Vec::new();
+        for width in [160, 2] {
+            let value = "x".repeat(width);
+            let mut batches = Vec::new();
+            for n in 0..BATCHES as i32 {
+                let keys = Int32Array::from_iter_values(
+                    (n * 128..(n + 1) * 128).map(|i| i * 8191 % 20_011),
+                );
+                let values = StringArray::from(vec![value.as_str(); 128]);
+                batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(keys), Arc::new(values)],
+                )?);
+            }
+            partitions.push(batches);
+        }
+
+        let order: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "key", 0,
+        )))]
+        .into();
+        let fetch = 2_600;
+        let full_sort = Arc::new(
+            SortExec::new(
+                order.clone(),
+                TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?,
+            )
+            .with_preserve_partitioning(true),
+        );
+        let expected =
+            collect_partitioned(full_sort, Arc::new(TaskContext::default())).await?;
+
+        let input = Arc::new(
+            BarrierExec::new(partitions, Arc::clone(&schema))
+                .without_start_barrier()
+                .with_batch_barrier()
+                .with_log(false),
+        );
+        let sort = Arc::new(
+            SortExec::new(order, Arc::clone(&input) as Arc<dyn ExecutionPlan>)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(fetch)),
+        );
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(512 * 1024)))
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_runtime(Arc::clone(&runtime))
+                .with_session_config(
+                    SessionConfig::new()
+                        .with_batch_size(128)
+                        .with_sort_spill_reservation_bytes(16 * 1024),
+                ),
+        );
+        let feed = async {
+            let mut observed_peer = false;
+            for _ in 0..BATCHES {
+                input.wait_batch().await;
+                let metrics = sort.metrics().unwrap();
+                observed_peer |= metrics.for_partition(0).spill_count().unwrap_or(0) > 0
+                    && metrics.for_partition(1).spill_count().unwrap_or(0) == 0;
+                if cancel && observed_peer {
+                    break;
+                }
+            }
+            Ok::<_, DataFusionError>(observed_peer)
+        };
+        let left = sort.execute(0, Arc::clone(&ctx))?;
+        let right = sort.execute(1, ctx)?;
+        let mut collecting = Box::pin(async {
+            tokio::try_join!(
+                left.try_collect::<Vec<RecordBatch>>(),
+                right.try_collect::<Vec<RecordBatch>>(),
+            )
+        });
+        let observed_peer = if cancel {
+            let observed_peer = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::select! {
+                    observed_peer = feed => observed_peer,
+                    result = &mut collecting => {
+                        result?;
+                        panic!("input unexpectedly finished before cancellation")
+                    }
+                }
+            })
+            .await
+            .expect("partition 0 should spill before cancellation")?;
+            drop(collecting);
+            observed_peer
+        } else {
+            let ((left, right), observed_peer) =
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    tokio::try_join!(collecting, feed)
+                })
+                .await
+                .expect("both sort partitions should make progress")?;
+            for (actual, expected) in [left, right].into_iter().zip(expected) {
+                let actual = concat_batches(&schema, &actual)?;
+                let expected = concat_batches(&schema, &expected)?.slice(0, fetch);
+                assert_eq!(actual, expected);
+            }
+            observed_peer
+        };
+        assert!(
+            observed_peer,
+            "partition 0 should spill while partition 1 still uses its heap"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.memory_pool.reserved() != 0
+                || runtime.disk_manager.used_disk_space() != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both partitions should release their memory and spill files");
         Ok(())
     }
 
