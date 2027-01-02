@@ -10,7 +10,10 @@ use crate::{WindowFrame, WindowFrameBound, WindowFrameUnits};
 
 use arrow::compute::kernels::sort::{LexicographicalComparator, SortColumn};
 use arrow::{
-    array::ArrayRef,
+    array::{
+        Array, ArrayRef, AsArray, downcast_dictionary_array, downcast_run_array,
+        make_comparator,
+    },
     compute::{SortOptions, concat, concat_batches},
     datatypes::{DataType, SchemaRef},
     record_batch::RecordBatch,
@@ -726,20 +729,13 @@ impl WindowFrameStateGroups {
         let mut group_start = 0;
         let last_group = self.group_end_indices.back_mut();
         if let Some((group_row, group_end)) = last_group {
-            if *group_end < length {
-                let new_group_row = get_row_at_idx(range_columns, *group_end)?;
-                // If last/current group keys are the same, we extend the last group:
-                if new_group_row.eq(group_row) {
-                    // Update the end boundary of the group (search right boundary):
-                    *group_end = search_in_slice(
-                        range_columns,
-                        group_row,
-                        check_equality,
-                        *group_end,
-                        length,
-                    )?;
-                }
-            }
+            *group_end = search_in_slice(
+                range_columns,
+                group_row,
+                window_rows_are_peers,
+                *group_end,
+                length,
+            )?;
             // Start searching from the last group boundary:
             group_start = *group_end;
         }
@@ -751,7 +747,7 @@ impl WindowFrameStateGroups {
             let group_end = search_in_slice(
                 range_columns,
                 &group_row,
-                check_equality,
+                window_rows_are_peers,
                 group_start,
                 length,
             )?;
@@ -780,7 +776,7 @@ impl WindowFrameStateGroups {
             let group_end = search_in_slice(
                 range_columns,
                 &group_row,
-                check_equality,
+                window_rows_are_peers,
                 group_start,
                 length,
             )?;
@@ -823,8 +819,184 @@ impl WindowFrameStateGroups {
     }
 }
 
-fn check_equality(current: &[ScalarValue], target: &[ScalarValue]) -> Result<bool> {
-    Ok(current == target)
+/// Checks whether same-schema ORDER BY tuples belong to the same window peer group.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn window_rows_are_peers(
+    current: &[ScalarValue],
+    target: &[ScalarValue],
+) -> Result<bool> {
+    if current.len() != target.len() {
+        return Ok(false);
+    }
+    for (current, target) in current.iter().zip(target) {
+        let mut value = current;
+        while let ScalarValue::Dictionary(_, child) = value {
+            value = child;
+        }
+        let nested = match value {
+            ScalarValue::RunEndEncoded(_, field, _) => field.data_type().is_nested(),
+            _ => value.data_type().is_nested(),
+        };
+        if !nested {
+            if current != target {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !window_array_values_are_peers(
+            current.to_array()?.as_ref(),
+            target.to_array()?.as_ref(),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn window_array_values_are_peers(left: &dyn Array, right: &dyn Array) -> Result<bool> {
+    if std::ptr::eq(left, right) {
+        return Ok(true);
+    }
+    let select_encoded_value = match left.data_type() {
+        DataType::Dictionary(_, values) => {
+            values.is_nested()
+                || matches!(
+                    values.as_ref(),
+                    DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+                )
+        }
+        DataType::RunEndEncoded(_, _) => true,
+        _ => false,
+    };
+    if left.data_type() != right.data_type()
+        || (!left.data_type().is_nested() && !select_encoded_value)
+    {
+        let cmp = make_comparator(left, right, SortOptions::default())?;
+        return Ok(
+            left.len() == right.len() && (0..left.len()).all(|i| cmp(i, i).is_eq())
+        );
+    }
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    if matches!(left.data_type(), DataType::Struct(_))
+        && left.null_count() == 0
+        && right.null_count() == 0
+    {
+        for (a, b) in left
+            .as_struct()
+            .columns()
+            .iter()
+            .zip(right.as_struct().columns())
+        {
+            if !window_array_values_are_peers(a.as_ref(), b.as_ref())? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for i in 0..left.len() {
+        if select_encoded_value {
+            let equal = match left.data_type() {
+                DataType::Dictionary(_, _) => downcast_dictionary_array!(
+                    left => {
+                    downcast_dictionary_array!(right => {
+                        match (left.key(i), right.key(i)) {
+                            (Some(a), Some(b)) => window_array_values_are_peers(
+                                left.values().slice(a, 1).as_ref(),
+                                right.values().slice(b, 1).as_ref(),
+                            )?,
+                            (None, None) => true,
+                            _ => ScalarValue::try_from_array(left, i)?.is_null()
+                                && ScalarValue::try_from_array(right, i)?.is_null(),
+                        }
+                    }, _ => unreachable!())
+                    },
+                    _ => unreachable!()
+                ),
+                DataType::RunEndEncoded(_, _) => downcast_run_array!(
+                    left => {
+                    downcast_run_array!(right => {
+                        window_array_values_are_peers(
+                            left.values().slice(left.get_physical_index(i), 1).as_ref(),
+                            right.values().slice(right.get_physical_index(i), 1).as_ref(),
+                        )?
+                    }, _ => unreachable!())
+                    },
+                    _ => unreachable!()
+                ),
+                _ => unreachable!(),
+            };
+            if !equal {
+                return Ok(false);
+            }
+            continue;
+        }
+        if left.is_null(i) || right.is_null(i) {
+            if left.is_null(i) != right.is_null(i) {
+                return Ok(false);
+            }
+            continue;
+        }
+        macro_rules! list {
+            ($as_array:ident $(,$offset:ty)?) => {
+                window_array_values_are_peers(left.$as_array$(::<$offset>)?().value(i).as_ref(), right.$as_array$(::<$offset>)?().value(i).as_ref())?
+            };
+        }
+        let equal = match left.data_type() {
+            DataType::List(_) => list!(as_list, i32),
+            DataType::LargeList(_) => list!(as_list, i64),
+            DataType::ListView(_) => list!(as_list_view, i32),
+            DataType::LargeListView(_) => list!(as_list_view, i64),
+            DataType::FixedSizeList(_, _) => list!(as_fixed_size_list),
+            DataType::Map(_, _) => window_array_values_are_peers(
+                &left.as_map().value(i),
+                &right.as_map().value(i),
+            )?,
+            DataType::Struct(_) => {
+                let mut equal = true;
+                for (a, b) in left
+                    .as_struct()
+                    .columns()
+                    .iter()
+                    .zip(right.as_struct().columns())
+                {
+                    if !window_array_values_are_peers(
+                        a.slice(i, 1).as_ref(),
+                        b.slice(i, 1).as_ref(),
+                    )? {
+                        equal = false;
+                        break;
+                    }
+                }
+                equal
+            }
+            DataType::Union(_, _) => {
+                let a = left.as_union();
+                let b = right.as_union();
+                if a.type_id(i) == b.type_id(i) {
+                    window_array_values_are_peers(
+                        a.child(a.type_id(i)).slice(a.value_offset(i), 1).as_ref(),
+                        b.child(b.type_id(i)).slice(b.value_offset(i), 1).as_ref(),
+                    )?
+                } else {
+                    ScalarValue::try_from_array(left, i)?.is_null()
+                        && ScalarValue::try_from_array(right, i)?.is_null()
+                }
+            }
+            _ => make_comparator(left, right, SortOptions::default())?(i, i).is_eq(),
+        };
+        if !equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -833,6 +1005,406 @@ mod tests {
 
     use arrow::array::{Float64Array, UInt64Array};
     use arrow::datatypes::{Field, Schema};
+
+    fn dictionary_list(
+        keys: Vec<Option<i8>>,
+        values: Vec<Option<i32>>,
+    ) -> Result<ArrayRef> {
+        use arrow::array::{DictionaryArray, Int8Array, Int32Array, ListArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Int8Type;
+
+        let len = keys.len();
+        let values: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(keys),
+            Arc::new(Int32Array::from(values)),
+        )?);
+        Ok(Arc::new(ListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, len)),
+            values,
+            None,
+        )))
+    }
+
+    #[test]
+    fn window_peers_nested_wrappers_and_secondary_key() -> Result<()> {
+        use arrow::array::{
+            Array, FixedSizeListArray, Int32Array, LargeListArray, LargeListViewArray,
+            ListArray, ListViewArray, MapArray, StructArray,
+        };
+        use arrow::buffer::OffsetBuffer;
+
+        let values = dictionary_list(vec![None, Some(0)], vec![None])?;
+        let list = values.as_any().downcast_ref::<ListArray>().unwrap();
+        let child = list.values();
+        let field = Arc::new(Field::new("item", child.data_type().clone(), true));
+        let large = LargeListArray::new(
+            Arc::clone(&field),
+            OffsetBuffer::from_lengths([1, 1]),
+            Arc::clone(child),
+            None,
+        );
+        let entries = StructArray::new(
+            vec![
+                Arc::new(Field::new("key", DataType::Int32, false)),
+                Arc::new(Field::new("value", child.data_type().clone(), true)),
+            ]
+            .into(),
+            vec![Arc::new(Int32Array::from(vec![1, 1])), Arc::clone(child)],
+            None,
+        );
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([1, 1]),
+            entries,
+            None,
+            false,
+        );
+        let arrays: [ArrayRef; 7] = [
+            Arc::clone(&values),
+            Arc::new(large.clone()),
+            Arc::new(FixedSizeListArray::new(
+                Arc::clone(&field),
+                1,
+                Arc::clone(child),
+                None,
+            )),
+            Arc::new(ListViewArray::from(list.clone())),
+            Arc::new(LargeListViewArray::from(large)),
+            Arc::new(StructArray::new(
+                vec![field].into(),
+                vec![Arc::clone(child)],
+                None,
+            )),
+            Arc::new(map),
+        ];
+        for array in arrays {
+            let first = ScalarValue::try_from_array(&array, 0)?;
+            let second = ScalarValue::try_from_array(&array, 1)?;
+            assert!(
+                window_rows_are_peers(
+                    std::slice::from_ref(&first),
+                    std::slice::from_ref(&second)
+                )?,
+                "{}",
+                array.data_type()
+            );
+            assert!(!window_rows_are_peers(
+                &[first, ScalarValue::Int32(Some(10))],
+                &[second, ScalarValue::Int32(Some(20))]
+            )?);
+        }
+        assert!(window_rows_are_peers(&[], &[])?);
+        assert!(!window_rows_are_peers(&[ScalarValue::Int32(None)], &[])?);
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_window_peers_match_arrow_with_slices() -> Result<()> {
+        use arrow::array::{
+            Array, FixedSizeListArray, LargeListViewArray, ListArray, ListViewArray,
+            StructArray,
+        };
+        use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+
+        let base = dictionary_list(
+            (0..64)
+                .map(|i| if i % 2 == 0 { None } else { Some(0) })
+                .collect(),
+            vec![None],
+        )?;
+        let field = Arc::new(Field::new("key", base.data_type().clone(), true));
+        let wrapped: ArrayRef = Arc::new(StructArray::new(
+            vec![field].into(),
+            vec![Arc::clone(&base)],
+            None,
+        ));
+        let field = Arc::new(Field::new("item", wrapped.data_type().clone(), true));
+        let list = ListArray::new(
+            Arc::clone(&field),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(2, 32)),
+            Arc::clone(&wrapped),
+            None,
+        );
+        let offsets = (0..32).map(|i| (i % 4) * 2).collect::<Vec<_>>();
+        let sizes = (0..32)
+            .map(|i| if i % 5 == 0 { 0 } else { 2 })
+            .collect::<Vec<i32>>();
+        let nulls = Some(NullBuffer::from(
+            (0..32).map(|i| i % 7 != 0).collect::<Vec<_>>(),
+        ));
+        let views: ArrayRef = Arc::new(ListViewArray::new(
+            Arc::clone(&field),
+            ScalarBuffer::from(offsets.clone()),
+            ScalarBuffer::from(sizes.clone()),
+            Arc::clone(&wrapped),
+            nulls.clone(),
+        ));
+        let large_views: ArrayRef = Arc::new(LargeListViewArray::new(
+            Arc::clone(&field),
+            ScalarBuffer::from(offsets.into_iter().map(i64::from).collect::<Vec<_>>()),
+            ScalarBuffer::from(sizes.into_iter().map(i64::from).collect::<Vec<_>>()),
+            Arc::clone(&wrapped),
+            nulls,
+        ));
+        let arrays: [ArrayRef; 6] = [
+            views,
+            large_views,
+            Arc::clone(&wrapped),
+            Arc::new(list.clone()),
+            Arc::new(ListViewArray::from(list)),
+            Arc::new(FixedSizeListArray::new(field, 2, wrapped, None)),
+        ];
+        for array in arrays {
+            let array = array.slice(3, 16);
+            let oracle =
+                make_comparator(array.as_ref(), array.as_ref(), SortOptions::default())?;
+            for (i, j) in [(0, 1), (1, 7), (7, 15)] {
+                let a = ScalarValue::try_from_array(&array, i)?;
+                let b = ScalarValue::try_from_array(&array, j)?;
+                assert_eq!(
+                    window_rows_are_peers(&[a], &[b])?,
+                    oracle(i, j).is_eq(),
+                    "{}",
+                    array.data_type()
+                );
+            }
+        }
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![
+            0.0,
+            -0.0,
+            f64::from_bits(0x7ff8000000000001),
+            f64::from_bits(0x7ff8000000000002),
+        ]));
+        let array = ListArray::new(
+            Arc::new(Field::new("item", DataType::Float64, true)),
+            OffsetBuffer::from_lengths([1, 1, 1, 1]),
+            values,
+            None,
+        );
+        let oracle = make_comparator(&array, &array, SortOptions::default())?;
+        for (i, j) in [(0, 1), (2, 2), (2, 3)] {
+            assert_eq!(
+                window_rows_are_peers(
+                    &[ScalarValue::try_from_array(&array, i)?],
+                    &[ScalarValue::try_from_array(&array, j)?]
+                )?,
+                oracle(i, j).is_eq()
+            );
+        }
+        // A NULL Struct must hide its physically different list children.
+        let values = dictionary_list(vec![None, Some(0)], vec![Some(7)])?;
+        let array = StructArray::new(
+            vec![Arc::new(Field::new(
+                "key",
+                values.data_type().clone(),
+                true,
+            ))]
+            .into(),
+            vec![values],
+            Some(NullBuffer::from(vec![false, false])),
+        );
+        assert!(window_array_values_are_peers(
+            &array.slice(0, 1),
+            &array.slice(1, 1)
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn encoded_window_children_match_arrow() -> Result<()> {
+        use arrow::array::{
+            Array, DictionaryArray, Int8Array, Int16Array, Int32Array, ListArray,
+            RunArray, StructArray, UnionArray,
+        };
+        use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{Int8Type, Int16Type, UnionFields};
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![None, Some(0)]),
+            Arc::new(Int32Array::from(vec![None])),
+        )?);
+        let dictionary_dictionary: ArrayRef =
+            Arc::new(DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(0), Some(1)]),
+                Arc::clone(&dict),
+            )?);
+        let nested = dictionary_list(vec![None, Some(0)], vec![None])?;
+        let dictionary_nested: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), Some(1)]),
+            nested,
+        )?);
+        let run: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![1, 2]),
+            dict.as_ref(),
+        )?);
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("i", DataType::Int32, true),
+                Field::new("f", DataType::Float64, true),
+            ],
+        )?;
+        let union: ArrayRef = Arc::new(UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![0, 1]),
+            Some(ScalarBuffer::from(vec![0, 0])),
+            vec![
+                Arc::new(Int32Array::from(vec![None])),
+                Arc::new(Float64Array::from(vec![None])),
+            ],
+        )?);
+        let sliced_run: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![2, 5, 7]),
+            &Int32Array::from(vec![Some(7), None, Some(9)]),
+        )?);
+        let sliced_run = sliced_run.slice(1, 5);
+        let sliced_union: ArrayRef = Arc::new(UnionArray::try_new(
+            UnionFields::try_new(
+                vec![0, 1],
+                vec![
+                    Field::new("i", DataType::Int32, true),
+                    Field::new("f", DataType::Float64, true),
+                ],
+            )?,
+            ScalarBuffer::from(vec![0, 1, 0, 1]),
+            Some(ScalarBuffer::from(vec![0, 0, 1, 1])),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(7), None])),
+                Arc::new(Float64Array::from(vec![Some(9.0), None])),
+            ],
+        )?);
+        let sliced_union = sliced_union.slice(1, 3);
+        for values in [
+            dictionary_dictionary,
+            dictionary_nested,
+            run,
+            union,
+            sliced_run,
+            sliced_union,
+        ] {
+            let list: ArrayRef = Arc::new(ListArray::new(
+                Arc::new(Field::new("item", values.data_type().clone(), true)),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(1, values.len())),
+                values,
+                None,
+            ));
+            let array = StructArray::new(
+                vec![Arc::new(Field::new("key", list.data_type().clone(), true))].into(),
+                vec![list],
+                None,
+            );
+            let oracle = make_comparator(&array, &array, SortOptions::default())?;
+            for i in 0..array.len() {
+                for j in 0..array.len() {
+                    assert_eq!(
+                        window_rows_are_peers(
+                            &[ScalarValue::try_from_array(&array, i)?],
+                            &[ScalarValue::try_from_array(&array, j)?]
+                        )?,
+                        oracle(i, j).is_eq(),
+                        "{}",
+                        array.data_type()
+                    );
+                }
+            }
+        }
+        let a = dictionary_list(vec![Some(0)], vec![Some(7)])?;
+        let b = ListArray::new(
+            Arc::new(Field::new("item", DataType::Float64, true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(Float64Array::from(vec![7.0])),
+            None,
+        );
+        assert!(
+            window_rows_are_peers(
+                &[ScalarValue::try_from_array(&a, 0)?],
+                &[ScalarValue::try_from_array(&b, 0)?]
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_groups_peers_across_cloning_and_pruning() -> Result<()> {
+        fn assert_traits<T: Clone + Send + Sync + Unpin>() {}
+        assert_traits::<WindowFrameStateGroups>();
+        assert_traits::<WindowFrameContext>();
+        assert_traits::<WindowAggState>();
+
+        let frame = Arc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Groups,
+            WindowFrameBound::CurrentRow,
+            WindowFrameBound::CurrentRow,
+        ));
+        let columns = [dictionary_list(
+            vec![Some(0), Some(0), None],
+            vec![Some(1)],
+        )?];
+        let mut context = WindowFrameContext::new(frame, vec![SortOptions::default()]);
+        assert_eq!(context.calculate_range(&columns, &(0..0), 3, 0)?, 0..2);
+        let range = context.calculate_range(&columns, &(0..2), 3, 2)?;
+        assert_eq!(range, 2..3);
+        let mut state = WindowAggState::new(&DataType::Int64)?;
+        state.window_frame_ctx = Some(context);
+        state.window_frame_range = range;
+        state.last_calculated_index = 2;
+        let mut cloned = state.clone();
+        drop(columns);
+
+        // The surviving group key comes from the old dictionary, before pruning.
+        let appended = [dictionary_list(
+            vec![None, Some(0), Some(1)],
+            vec![None, Some(2)],
+        )?];
+        for state in [&mut state, &mut cloned] {
+            state.prune_state(2);
+            let context = state.window_frame_ctx.as_mut().unwrap();
+            assert_eq!(
+                context.calculate_range(&appended, &state.window_frame_range, 3, 0)?,
+                0..2
+            );
+            assert_eq!(context.calculate_range(&appended, &(0..2), 3, 2)?, 2..3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_groups_offsets() -> Result<()> {
+        let columns = [dictionary_list(
+            vec![Some(0), Some(0), Some(1), None, Some(2), None],
+            vec![Some(1), Some(2), None],
+        )?];
+        let preceding = WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1)));
+        let following = WindowFrameBound::Following(ScalarValue::UInt64(Some(1)));
+        let current = WindowFrameBound::CurrentRow;
+        for (start, end, expected) in [
+            (current.clone(), current.clone(), [2, 2, 1, 3, 3, 3]),
+            (preceding.clone(), following.clone(), [3, 3, 6, 4, 4, 4]),
+            (preceding.clone(), preceding, [0, 0, 2, 1, 1, 1]),
+            (following.clone(), following, [1, 1, 3, 0, 0, 0]),
+            (
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                current,
+                [2, 2, 3, 6, 6, 6],
+            ),
+        ] {
+            let frame = Arc::new(WindowFrame::new_bounds(
+                WindowFrameUnits::Groups,
+                start,
+                end,
+            ));
+            let mut context =
+                WindowFrameContext::new(frame, vec![SortOptions::default()]);
+            let mut range = 0..0;
+            for (row, expected) in expected.into_iter().enumerate() {
+                range = context.calculate_range(&columns, &range, 6, row)?;
+                assert_eq!(range.len(), expected, "row {row}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn nested_range_peers_across_cloning_and_pruning() -> Result<()> {

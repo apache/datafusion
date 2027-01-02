@@ -16,6 +16,7 @@ use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_doc::window_doc_sections::DOC_SECTION_RANKING;
 use datafusion_expr::{
     Documentation, LimitEffect, PartitionEvaluator, Signature, Volatility, WindowUDFImpl,
+    window_state::window_rows_are_peers,
 };
 use datafusion_functions_window_common::field;
 use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
@@ -272,7 +273,7 @@ impl PartitionEvaluator for RankEvaluator {
         let new_rank_encountered =
             if let Some(state_last_rank_data) = &self.state.last_rank_data {
                 // if rank data changes, new rank is encountered
-                state_last_rank_data != &last_rank_data
+                !window_rows_are_peers(state_last_rank_data, &last_rank_data)?
             } else {
                 // First rank seen
                 true
@@ -360,6 +361,72 @@ impl PartitionEvaluator for RankEvaluator {
 mod tests {
     use super::*;
     use datafusion_common::cast::{as_float64_array, as_uint64_array};
+
+    #[test]
+    fn bounded_rank_independent_dictionaries_and_composite_keys() -> Result<()> {
+        use arrow::array::{Array, DictionaryArray, Int8Array, Int32Array, ListArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::Int8Type;
+        use std::sync::Arc;
+
+        fn columns(
+            key: Option<i8>,
+            values: Vec<Option<i32>>,
+            secondary: i32,
+        ) -> Result<Vec<ArrayRef>> {
+            let child = Arc::new(DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![key]),
+                Arc::new(Int32Array::from(values)),
+            )?);
+            Ok(vec![
+                Arc::new(ListArray::new(
+                    Arc::new(Field::new("item", child.data_type().clone(), true)),
+                    OffsetBuffer::from_lengths([1]),
+                    child,
+                    None,
+                )),
+                Arc::new(Int32Array::from(vec![secondary])),
+            ])
+        }
+        fn assert_traits<T: Clone + Send + Sync + Unpin>() {}
+        assert_traits::<RankState>();
+        for (rank_type, expected) in [
+            (RankType::Basic, [1, 1, 3, 4]),
+            (RankType::Dense, [1, 1, 2, 3]),
+        ] {
+            let mut evaluator = RankEvaluator {
+                state: RankState::default(),
+                rank_type,
+            };
+            for (row, input) in [
+                columns(None, vec![Some(7)], 10)?,
+                columns(Some(1), vec![Some(7), None], 10)?,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    evaluator.evaluate(&input, &(0..1))?,
+                    ScalarValue::UInt64(Some(expected[row]))
+                );
+            }
+            let mut cloned = RankEvaluator {
+                state: evaluator.state.clone(),
+                rank_type,
+            };
+            for evaluator in [&mut evaluator, &mut cloned] {
+                assert_eq!(
+                    evaluator.evaluate(&columns(None, vec![Some(9)], 20)?, &(0..1))?,
+                    ScalarValue::UInt64(Some(expected[2]))
+                );
+                assert_eq!(
+                    evaluator.evaluate(&columns(Some(0), vec![Some(7)], 20)?, &(0..1))?,
+                    ScalarValue::UInt64(Some(expected[3]))
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn test_with_rank(expr: &Rank, expected: Vec<u64>) -> Result<()> {
         test_i32_result(expr, vec![0..2, 2..3, 3..6, 6..7, 7..8], expected)
