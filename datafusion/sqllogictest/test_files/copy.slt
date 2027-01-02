@@ -326,6 +326,56 @@ physical_plan
 query error DataFusion error: Invalid or Unsupported Configuration: Format not explicitly set and unable to get file extension! Use STORED AS to define file format.
 EXPLAIN COPY source_table to 'test_files/scratch/copy/table/'
 
+# An unknown STORED AS format must error instead of silently writing
+# the format inferred from the target extension
+query error DataFusion error: Error during planning: There is no registered file format with ext PARQUETT
+EXPLAIN COPY source_table TO 'test_files/scratch/copy/table.csv' STORED AS PARQUETT
+
+# NDJSON is an alias for the JSON format, even when the target name
+# suggests a different format
+query TT
+EXPLAIN COPY source_table TO 'test_files/scratch/copy/table.csv' STORED AS NDJSON
+----
+logical_plan
+01)CopyTo: format=json output_url=test_files/scratch/copy/table.csv options: ()
+02)--TableScan: source_table projection=[col1, col2]
+physical_plan
+01)DataSinkExec: sink=JsonSink(file_groups=[])
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# The .ndjson extension also resolves to the JSON format
+query TT
+EXPLAIN COPY source_table TO 'test_files/scratch/copy/table.ndjson'
+----
+logical_plan
+01)CopyTo: format=json output_url=test_files/scratch/copy/table.ndjson options: ()
+02)--TableScan: source_table projection=[col1, col2]
+physical_plan
+01)DataSinkExec: sink=JsonSink(file_groups=[])
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# STORED AS NDJSON writes JSON that can be read back, and
+# CREATE EXTERNAL TABLE accepts NDJSON too
+query I
+COPY source_table TO 'test_files/scratch/copy/ndjson_table.csv' STORED AS NDJSON
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE validate_ndjson STORED AS NDJSON
+LOCATION 'test_files/scratch/copy/ndjson_table.csv';
+
+query IT
+select * from validate_ndjson order by col1, col2;
+----
+1 Foo
+2 Bar
+
+# An unknown STORED AS format errors naming the format, even when the
+# target has no extension to infer from
+query error DataFusion error: Error during planning: There is no registered file format with ext PARQUETT
+EXPLAIN COPY source_table TO 'test_files/scratch/copy/table' STORED AS PARQUETT
+
 query TT
 EXPLAIN COPY source_table to 'test_files/scratch/copy/table/' STORED AS PARQUET
 ----

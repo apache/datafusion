@@ -1711,10 +1711,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         let options_map = self.parse_options_map(statement.options, true)?;
 
-        let maybe_file_type = if let Some(stored_as) = &statement.stored_as {
-            self.context_provider.get_file_type(stored_as).ok()
-        } else {
-            None
+        // An explicit STORED AS format must be honored: if it is not a
+        // registered format, error instead of silently writing the format
+        // inferred from the target extension.
+        let maybe_file_type = match &statement.stored_as {
+            Some(stored_as) => Some(self.context_provider.get_file_type(stored_as)?),
+            None => None,
         };
 
         let file_type = match maybe_file_type {
