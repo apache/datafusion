@@ -2395,8 +2395,17 @@ impl ExecutionPlan for AggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_typed(partition, &context)
-            .map(|stream| stream.into())
+        let build = || self.execute_typed(partition, &context).map(Into::into);
+        if !self.group_by().is_true_no_grouping()
+            && self
+                .aggr_expr()
+                .iter()
+                .any(|expr| !expr.groups_accumulator_supported())
+        {
+            crate::stream::track_stream(&self.metrics, partition, build)
+        } else {
+            build()
+        }
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -3507,7 +3516,7 @@ mod tests {
     use crate::execution_plan::Boundedness;
     use crate::expressions::col;
     use crate::filter::FilterExecBuilder;
-    use crate::metrics::MetricValue;
+    use crate::metrics::{MetricValue, allocation_stats};
     use crate::statistics::{StatisticsArgs, StatisticsContext};
     use crate::test::TestMemoryExec;
     use crate::test::assert_is_pending;
@@ -3540,6 +3549,7 @@ mod tests {
     use datafusion_functions_aggregate::array_agg::array_agg_udaf;
     use datafusion_functions_aggregate::average::avg_udaf;
     use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_functions_aggregate::covariance::covar_samp_udaf;
     use datafusion_functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
     use datafusion_functions_aggregate::median::median_udaf;
     use datafusion_functions_aggregate::min_max::min_udaf;
@@ -3750,6 +3760,36 @@ mod tests {
             .expect("internal distinct time metric");
         assert!(distinct_time.value().as_usize() > 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grouped_aggregate_reports_tracked_memory_for_adapter() -> Result<()> {
+        let (schema, batches) = some_data();
+        let input_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let expr = AggregateExprBuilder::new(
+            covar_samp_udaf(),
+            vec![col("b", &schema)?, col("b", &schema)?],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("covar")
+        .build()?;
+        let agg = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".into())]),
+            vec![Arc::new(expr)],
+            vec![None],
+            input,
+            schema,
+        )?;
+        collect(agg.execute(0, Arc::new(TaskContext::default()))?).await?;
+        let tracked = allocation_stats(&agg.metrics().unwrap());
+        let [stats] = tracked.as_slice() else {
+            panic!("expected one tracked_memory metric: {tracked:?}");
+        };
+        assert!(stats.allocated >= input_rows * size_of::<u32>());
+        assert_eq!(stats.freed, stats.allocated);
         Ok(())
     }
 

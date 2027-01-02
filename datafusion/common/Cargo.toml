@@ -59,6 +59,7 @@ harness = false
 name = "nested_struct"
 
 [dependencies]
+allocator-api2 = { workspace = true }
 arrow = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true, features = ["canonical_extension_types"] }

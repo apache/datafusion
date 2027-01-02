@@ -75,6 +75,7 @@ version = "57.0.0-dev"
 # for the inherited dependency but cannot do the reverse (override from true to false).
 #
 # See for more details: https://github.com/rust-lang/cargo/issues/11329
+allocator-api2 = "0.2.21"
 arrow = { version = "60.2.0", features = [
     "prettyprint",
     "chrono-tz",

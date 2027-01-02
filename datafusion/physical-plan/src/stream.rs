@@ -8,7 +8,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-#[cfg(test)]
 use super::metrics::ExecutionPlanMetricsSet;
 use super::metrics::{BaselineMetrics, SplitMetrics};
 use super::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
@@ -25,6 +24,53 @@ use log::debug;
 use pin_project_lite::pin_project;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, Sender};
+
+/// Measure construction, each individual poll, and cancellation on whichever
+/// worker runs them. An upstream tracked stream temporarily replaces the TLS
+/// counters, so a parent's measurements exclude its inputs.
+pub(crate) fn track_stream(
+    metrics: &ExecutionPlanMetricsSet,
+    partition: usize,
+    build: impl FnOnce() -> Result<SendableRecordBatchStream>,
+) -> Result<SendableRecordBatchStream> {
+    let account = super::metrics::track_memory(metrics, partition);
+    let input = account.measure(build)?;
+    Ok(Box::pin(TrackedStream {
+        account,
+        input: Some(input),
+    }))
+}
+
+struct TrackedStream {
+    account: datafusion_common::memory_tracking::MemoryAccount,
+    input: Option<SendableRecordBatchStream>,
+}
+
+impl Stream for TrackedStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        this.account
+            .measure(|| this.input.as_mut().unwrap().as_mut().poll_next(cx))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.input.as_ref().unwrap().size_hint()
+    }
+}
+
+impl RecordBatchStream for TrackedStream {
+    fn schema(&self) -> SchemaRef {
+        self.input.as_ref().unwrap().schema()
+    }
+}
+
+impl Drop for TrackedStream {
+    fn drop(&mut self) {
+        self.account.measure(|| drop(self.input.take()));
+    }
+}
 
 /// Creates a stream from a collection of producing tasks, routing panics to the stream.
 ///
@@ -746,6 +792,37 @@ mod test {
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Float32, true)]))
+    }
+
+    #[tokio::test]
+    async fn nested_streams_charge_plain_collections_only_to_the_active_operator()
+    -> Result<()> {
+        use crate::metrics::allocation_stats;
+        use datafusion_common::memory_tracking::{AllocationStats, prelude::*};
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut stream = track_stream(&metrics, 0, || {
+            let mut child = track_stream(&metrics, 0, || {
+                let mut v = Vec::<u8>::with_capacity(16);
+                let source = futures::stream::poll_fn(move |_| {
+                    v.reserve_exact(32);
+                    Poll::Pending
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema(), source)))
+            })?;
+            let source = futures::stream::poll_fn(move |cx| {
+                let _scratch = Vec::<u8>::with_capacity(8);
+                child.as_mut().poll_next(cx)
+            });
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema(), source)))
+        })?;
+        let tracked = || allocation_stats(&metrics.clone_inner());
+        let stats = |allocated, freed| AllocationStats { allocated, freed };
+        assert_eq!(tracked(), [stats(0, 0), stats(16, 0)]);
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert_eq!(tracked(), [stats(8, 8), stats(32, 0)]);
+        drop(stream);
+        assert_eq!(tracked(), [stats(8, 8), stats(32, 32)]);
+        Ok(())
     }
 
     #[tokio::test]

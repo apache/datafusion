@@ -1455,8 +1455,9 @@ async fn run_adapter_query(
     memory_limit: usize,
     batches_per_group: i64,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(memory_limit));
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory_limit)))
+        .with_memory_pool(Arc::clone(&pool))
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
         )
@@ -1481,6 +1482,7 @@ async fn run_adapter_query(
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, ADAPTER_GROUPS as usize);
 
+    assert_eq!(pool.reserved(), 0);
     Ok(plan)
 }
 

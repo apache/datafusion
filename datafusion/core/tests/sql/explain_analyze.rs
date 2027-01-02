@@ -14,6 +14,28 @@ use datafusion_common::format::{ExplainAnalyzeCategories, MetricCategory, Metric
 use object_store::path::Path;
 
 #[tokio::test]
+async fn tracked_memory_reports_traffic_after_state_release() {
+    let mut config = SessionConfig::new().with_target_partitions(2);
+    config.options_mut().explain.analyze_categories =
+        ExplainAnalyzeCategories::Only(vec![MetricCategory::Bytes]);
+    let ctx = SessionContext::new_with_config(config);
+    execute_to_batches(&ctx, "CREATE TABLE t AS SELECT v % 5 AS pk, CAST(v AS DOUBLE) AS val FROM (SELECT unnest(range(0, 60)) AS v)").await;
+    let plan = collect_plan_with_context(
+        "EXPLAIN ANALYZE SELECT pk, covar_samp(val, val) FROM t GROUP BY pk",
+        &ctx,
+        MetricType::Dev,
+    )
+    .await;
+    let (_, stats) = plan
+        .split_once("tracked_memory=[allocated_bytes=")
+        .unwrap_or_else(|| panic!("missing tracked memory: {plan}"));
+    let (allocated, stats) = stats.split_once(", freed_bytes=").unwrap();
+    let (freed, _) = stats.split_once(", net_bytes=0]").unwrap();
+    assert_ne!(allocated, "0");
+    assert_eq!(allocated, freed);
+}
+
+#[tokio::test]
 async fn explain_analyze_baseline_metrics() {
     // This test uses the execute function to run an actual plan under EXPLAIN ANALYZE
     // and then validate the presence of baseline metrics for supported operators
