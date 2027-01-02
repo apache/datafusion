@@ -71,7 +71,12 @@ pub fn updated_right_ordering_equivalence_class(
 ) -> Result<()> {
     if matches!(
         join_type,
-        JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right
+        JoinType::Inner
+            | JoinType::Left
+            | JoinType::Full
+            | JoinType::Right
+            | JoinType::LeftSingle
+            | JoinType::RightSingle
     ) {
         right_oeq_class.add_offset(left_size as _)?;
     }

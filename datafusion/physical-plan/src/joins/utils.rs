@@ -208,9 +208,9 @@ pub struct ColumnIndex {
 fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> Field {
     let force_nullable = match join_type {
         JoinType::Inner => false,
-        JoinType::Left => !is_left, // right input is padded with nulls
-        JoinType::Right => is_left, // left input is padded with nulls
-        JoinType::Full => true,     // both inputs can be padded with nulls
+        JoinType::Left | JoinType::LeftSingle => !is_left, // right input is padded with nulls
+        JoinType::Right | JoinType::RightSingle => is_left, // left input is padded with nulls
+        JoinType::Full => true, // both inputs can be padded with nulls
         JoinType::LeftSemi => false, // doesn't introduce nulls
         JoinType::RightSemi => false, // doesn't introduce nulls
         JoinType::LeftAnti => false, // doesn't introduce nulls (or can it??)
@@ -269,7 +269,12 @@ pub fn build_join_schema(
     };
 
     let (fields, column_indices): (SchemaBuilder, Vec<ColumnIndex>) = match join_type {
-        JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Right => {
+        JoinType::Inner
+        | JoinType::Left
+        | JoinType::Full
+        | JoinType::Right
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => {
             // left then right
             left_fields().chain(right_fields()).unzip()
         }
@@ -303,7 +308,8 @@ pub fn build_join_schema(
         JoinType::Right
         | JoinType::RightSemi
         | JoinType::RightAnti
-        | JoinType::RightMark => (left, right),
+        | JoinType::RightMark
+        | JoinType::RightSingle => (left, right),
         _ => (right, left),
     };
 
@@ -907,6 +913,7 @@ fn estimate_join_cardinality(
                 column_statistics,
             })
         }
+        JoinType::LeftSingle | JoinType::RightSingle => None,
     }
 }
 
@@ -1561,6 +1568,7 @@ pub(crate) fn need_produce_result_in_final(join_type: JoinType) -> bool {
             | JoinType::LeftSemi
             | JoinType::LeftMark
             | JoinType::Full
+            | JoinType::LeftSingle
     )
 }
 
@@ -1570,7 +1578,11 @@ pub(crate) fn need_produce_result_in_final(join_type: JoinType) -> bool {
 pub(crate) fn emits_unmatched_left_rows(join_type: JoinType) -> bool {
     matches!(
         join_type,
-        JoinType::Left | JoinType::LeftAnti | JoinType::LeftMark | JoinType::Full
+        JoinType::Left
+            | JoinType::LeftAnti
+            | JoinType::LeftMark
+            | JoinType::Full
+            | JoinType::LeftSingle
     )
 }
 
@@ -1899,6 +1911,11 @@ pub(crate) fn adjust_indices_by_join_type(
                 UInt64Array::from_iter_values(vec![]),
                 UInt32Array::from_iter_values(vec![]),
             ))
+        }
+        JoinType::LeftSingle | JoinType::RightSingle => {
+            internal_err!(
+                "adjust_indices_by_join_type does not support {join_type} joins"
+            )
         }
     }
 }
@@ -2343,13 +2360,15 @@ pub(crate) fn symmetric_join_output_partitioning(
     let left_partitioning = left.output_partitioning();
     let right_partitioning = right.output_partitioning();
     let result = match join_type {
-        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
-            left_partitioning.clone()
-        }
+        JoinType::Left
+        | JoinType::LeftSemi
+        | JoinType::LeftAnti
+        | JoinType::LeftMark
+        | JoinType::LeftSingle => left_partitioning.clone(),
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             right_partitioning.clone()
         }
-        JoinType::Inner | JoinType::Right => {
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
             adjust_right_output_partitioning(right_partitioning, left_columns_len)?
         }
         JoinType::Full => {
@@ -2380,10 +2399,12 @@ pub(crate) fn asymmetric_join_output_partitioning(
     join_type: &JoinType,
 ) -> Result<Partitioning> {
     let result = match join_type {
-        JoinType::Inner | JoinType::Right => adjust_right_output_partitioning(
-            right.output_partitioning(),
-            left.schema().fields().len(),
-        )?,
+        JoinType::Inner | JoinType::Right | JoinType::RightSingle => {
+            adjust_right_output_partitioning(
+                right.output_partitioning(),
+                left.schema().fields().len(),
+            )?
+        }
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
             right.output_partitioning().clone()
         }
@@ -2391,7 +2412,8 @@ pub(crate) fn asymmetric_join_output_partitioning(
         | JoinType::LeftSemi
         | JoinType::LeftAnti
         | JoinType::Full
-        | JoinType::LeftMark => Partitioning::UnknownPartitioning(
+        | JoinType::LeftMark
+        | JoinType::LeftSingle => Partitioning::UnknownPartitioning(
             right.output_partitioning().partition_count(),
         ),
     };

@@ -1627,7 +1627,9 @@ impl Unparser<'_> {
                     JoinType::Inner
                     | JoinType::Left
                     | JoinType::Right
-                    | JoinType::Full => {
+                    | JoinType::Full
+                    | JoinType::LeftSingle
+                    | JoinType::RightSingle => {
                         let Ok(Some(relation)) = right_relation.build() else {
                             return internal_err!("Failed to build right relation");
                         };
@@ -2802,6 +2804,9 @@ impl Unparser<'_> {
             JoinType::RightSemi => ast::JoinOperator::RightSemi(constraint),
             JoinType::LeftMark | JoinType::RightMark => {
                 unimplemented!("Unparsing of Mark join type")
+            }
+            JoinType::LeftSingle | JoinType::RightSingle => {
+                return not_impl_err!("Unparsing of {join_type} joins");
             }
         })
     }

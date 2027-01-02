@@ -4,7 +4,7 @@
 
 //! [`HashJoinExec`]: implementation for hash join.
 //!
-//! # Regular (inner/left/right/full) Hash Join implementation
+//! # Regular (inner/left/right/full/right single) Hash Join implementation
 //!
 //! There are three major layers during execution:
 //!

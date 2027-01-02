@@ -702,7 +702,11 @@ fn infer_join_predicates_from_on_filters(
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     match join_type {
-        JoinType::Full | JoinType::LeftAnti | JoinType::RightAnti => Ok(()),
+        JoinType::Full
+        | JoinType::LeftAnti
+        | JoinType::RightAnti
+        | JoinType::LeftSingle
+        | JoinType::RightSingle => Ok(()),
         JoinType::Inner => infer_join_predicates_impl::<true, true>(
             join_col_keys,
             on_filters,

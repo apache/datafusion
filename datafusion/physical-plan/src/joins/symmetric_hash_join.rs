@@ -58,7 +58,7 @@ use datafusion_common::utils::bisect;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     HashSet, JoinSide, JoinType, NullEquality, Result, assert_eq_or_internal_err,
-    plan_err,
+    not_impl_err, plan_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryConsumer;
@@ -210,6 +210,12 @@ impl SymmetricHashJoinExec {
         right_sort_exprs: Option<LexOrdering>,
         mode: StreamJoinPartitionMode,
     ) -> Result<Self> {
+        if matches!(join_type, JoinType::LeftSingle | JoinType::RightSingle) {
+            return not_impl_err!(
+                "SymmetricHashJoinExec does not support {join_type} joins"
+            );
+        }
+
         let left_schema = left.schema();
         let right_schema = right.schema();
 
@@ -709,6 +715,8 @@ impl ExecutionPlan for SymmetricHashJoinExec {
             JoinType::RightAnti => protobuf::JoinType::Rightanti,
             JoinType::LeftMark => protobuf::JoinType::Leftmark,
             JoinType::RightMark => protobuf::JoinType::Rightmark,
+            JoinType::LeftSingle => protobuf::JoinType::Leftsingle,
+            JoinType::RightSingle => protobuf::JoinType::Rightsingle,
         };
         let null_equality = match null_equality {
             NullEquality::NullEqualsNothing => protobuf::NullEquality::NullEqualsNothing,
@@ -856,6 +864,8 @@ impl SymmetricHashJoinExec {
             protobuf::JoinType::Rightanti => JoinType::RightAnti,
             protobuf::JoinType::Leftmark => JoinType::LeftMark,
             protobuf::JoinType::Rightmark => JoinType::RightMark,
+            protobuf::JoinType::Leftsingle => JoinType::LeftSingle,
+            protobuf::JoinType::Rightsingle => JoinType::RightSingle,
         };
         let null_equality = match protobuf::NullEquality::try_from(*null_equality)
             .map_err(|_| {
