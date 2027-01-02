@@ -626,26 +626,26 @@ fn remove_bottleneck_in_subplan_impl(
     is_root: bool,
 ) -> Result<PlanWithCorrespondingCoalescePartitions> {
     let plan = &requirements.plan;
-    // Below the root, a `CoalescePartitionsExec` feeding a child that requires
-    // `Distribution::SinglePartition` is not an avoidable bottleneck: it is what satisfies
-    // that requirement. Removing it leaves the parent with a multi-partition input it cannot
-    // accept, and nothing re-runs distribution enforcement afterwards, so the plan reaches
-    // `SanityCheckPlan` invalid. The traversal reaches such a node because
-    // `update_coalesce_ctx_children` marks a node as connected when *any* child qualifies:
-    // a `CollectLeft` `HashJoinExec` whose probe side is connected is descended into even
+    // Below the root, a `CoalescePartitionsExec` below a node that requires a
+    // specified distribution is not an avoidable bottleneck: it may be what
+    // satisfies that requirement. Removing it leaves the parent with a
+    // multi-partition input it cannot accept, and nothing re-runs distribution
+    // enforcement afterwards, so the plan reaches `SanityCheckPlan` invalid.
+    // The traversal reaches such a node because `update_coalesce_ctx_children`
+    // marks a node as connected when *any* child qualifies: a `CollectLeft`
+    // `HashJoinExec` whose probe side is connected is descended into even
     // though its build side must stay single-partition.
     //
-    // Only `SinglePartition` is protected. A `HashPartitioned` child is in principle in the
-    // same position — a single-partition input trivially satisfies a hash requirement, so a
-    // coalesce below one is also load-bearing — but nothing puts a coalesce there:
-    // `ensure_distribution` satisfies a hash requirement with a `RepartitionExec`, never a
-    // `CoalescePartitionsExec`. Widening the check would be dead code today.
+    // A single-partition input trivially satisfies both single-partition and
+    // key/hash-partitioned requirements, so `ensure_distribution` accepts the
+    // coalesce without inserting a `RepartitionExec`. Only an unspecified
+    // requirement can safely lose a coalesce below it.
     let dist_reqs = plan.input_distribution_requirements();
     let removable = |idx: usize| {
         is_root
-            || !matches!(
+            || matches!(
                 dist_reqs.child_distribution(idx),
-                Some(Distribution::SinglePartition)
+                None | Some(Distribution::UnspecifiedDistribution)
             )
     };
     let remove_from_first_child = requirements.children.first().is_some_and(|child| {
