@@ -9,18 +9,19 @@ use std::sync::Arc;
 use arrow::compute::SortOptions;
 use arrow::datatypes::DataType;
 use arrow_schema::FieldRef;
-use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
+use datafusion_common::{Result, internal_err};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::physical_exprs_equal;
+use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use itertools::Itertools;
 
 use super::topk::hash_table::is_supported_hash_key_type;
 use super::topk::heap::is_supported_heap_type;
 use super::{
-    AggregateExec, AggregateKind, AggregateMode, GroupClusteringMode,
-    aggregate_expressions,
+    AggrDynFilter, AggregateExec, AggregateKind, AggregateMode, AggregateOutputMode,
+    GroupClusteringMode, aggregate_expressions,
 };
 use crate::execution_plan::EmissionType;
 use crate::metrics::ExecutionPlanMetricsSet;
@@ -328,10 +329,123 @@ impl AggregateExec {
     // ========================================================================
     // OptimizeAggregateOrder
     // ========================================================================
+    /// Clone with replacement aggregate expressions, recomputing derived plan
+    /// properties and validating compatibility with the preserved output schema.
+    ///
+    /// Preserves specialization and dynamic filter handles when the replacement
+    /// expressions are identical by allocation (`Arc::ptr_eq`) or describe the
+    /// same dynamic filter aggregates, and clears them otherwise.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_with_new_aggr_exprs(
+        &self,
+        aggr_expr: impl Into<Arc<[Arc<AggregateFunctionExpr>]>>,
+    ) -> Result<Self> {
+        let aggr_expr = aggr_expr.into();
+        let current = self.aggr_expr();
+        // Compare by allocation rather than `PartialEq`, which ignores
+        // `DISTINCT`, `IGNORE NULLS`, and `ORDER BY`.
+        if aggr_expr.len() == current.len()
+            && aggr_expr
+                .iter()
+                .zip(current.iter())
+                .all(|(new, old)| Arc::ptr_eq(new, old))
+        {
+            return Ok(Self {
+                metrics: ExecutionPlanMetricsSet::new(),
+                ..self.clone()
+            });
+        }
+
+        let num_group_fields = self.group_by().num_output_exprs();
+        let existing_aggr_fields = self
+            .schema
+            .fields()
+            .get(num_group_fields..)
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!(
+                    "AggregateExec schema has {} fields, expected at least {num_group_fields} group fields",
+                    self.schema.fields().len()
+                )
+            })?;
+
+        let new_aggr_fields: Vec<FieldRef> = match self.mode.output_mode() {
+            AggregateOutputMode::Final => {
+                aggr_expr.iter().map(|expr| expr.field()).collect()
+            }
+            AggregateOutputMode::Partial => aggr_expr
+                .iter()
+                .map(|expr| expr.state_fields())
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect(),
+        };
+
+        if existing_aggr_fields.len() != new_aggr_fields.len() {
+            return internal_err!(
+                "Replacement aggregate expressions produce {} fields, expected {} to match AggregateExec schema",
+                new_aggr_fields.len(),
+                existing_aggr_fields.len()
+            );
+        }
+
+        for (existing, new) in existing_aggr_fields.iter().zip(&new_aggr_fields) {
+            if existing.data_type() != new.data_type()
+                || existing.is_nullable() != new.is_nullable()
+            {
+                return internal_err!(
+                    "Replacement aggregate field '{}' ({:?}, nullable={}) does not match existing schema field '{}' ({:?}, nullable={})",
+                    new.name(),
+                    new.data_type(),
+                    new.is_nullable(),
+                    existing.name(),
+                    existing.data_type(),
+                    existing.is_nullable()
+                );
+            }
+        }
+
+        let filter_expr = match &self.kind {
+            AggregateKind::General { filter_expr, .. } => Arc::clone(filter_expr),
+            AggregateKind::DistinctLimit { .. }
+            | AggregateKind::TopKMinMax { .. }
+            | AggregateKind::TopKDistinct { .. } => {
+                // Replacement expressions cannot inherit a specialization validated
+                // for the previous aggregates.
+                vec![None; aggr_expr.len()].into()
+            }
+        };
+
+        let mut rebuilt = Self::try_new_with_schema(
+            self.mode,
+            Arc::clone(self.group_by()),
+            aggr_expr.to_vec(),
+            filter_expr,
+            Arc::clone(&self.input),
+            Arc::clone(&self.input_schema),
+            Arc::clone(&self.schema),
+        )?;
+
+        if let (Some(old_df), Some(new_df)) =
+            (&self.dynamic_filter, &rebuilt.dynamic_filter)
+            && dynamic_filters_match(old_df, new_df)
+        {
+            rebuilt.dynamic_filter = Some(Arc::clone(old_df));
+        }
+
+        Ok(rebuilt)
+    }
+
     /// Clone with replacement aggregate expressions.
     ///
-    /// The caller must preserve the schema, filters, and ordering requirements.
-    /// Changing expressions in a TopK aggregate drops its specialization.
+    /// Prefer [`Self::try_with_new_aggr_exprs`], which returns schema or state
+    /// errors instead of panicking.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -343,32 +457,8 @@ impl AggregateExec {
         &self,
         aggr_expr: impl Into<Arc<[Arc<AggregateFunctionExpr>]>>,
     ) -> Self {
-        let aggr_expr = aggr_expr.into();
-        let mut new = self.clone();
-        match &mut new.kind {
-            AggregateKind::General { aggr_expr: old, .. } => *old = aggr_expr,
-            AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. }
-                if aggr_expr.is_empty() => {}
-            // Ordering optimization can revisit an existing TopK with the
-            // same expressions. Preserve its specialization in that case.
-            AggregateKind::TopKMinMax {
-                aggr_expr: existing,
-                ..
-            } if matches!(aggr_expr.as_ref(), [new] if Arc::ptr_eq(existing, new)) => {}
-            AggregateKind::DistinctLimit { group_by, .. }
-            | AggregateKind::TopKMinMax { group_by, .. }
-            | AggregateKind::TopKDistinct { group_by, .. } => {
-                // A replacement expression cannot inherit a specialization
-                // validated for the previous aggregate.
-                new.kind = AggregateKind::General {
-                    group_by: Arc::clone(group_by),
-                    filter_expr: vec![None; aggr_expr.len()].into(),
-                    aggr_expr,
-                };
-            }
-        }
-        new.metrics = ExecutionPlanMetricsSet::new();
-        new
+        self.try_with_new_aggr_exprs(aggr_expr)
+            .expect("valid replacement aggregate expressions")
     }
 
     // ========================================================================
@@ -599,4 +689,20 @@ impl AggregateExec {
 #[doc(hidden)]
 pub fn topk_types_supported(key_type: &DataType, value_type: &DataType) -> bool {
     is_supported_hash_key_type(key_type) && is_supported_heap_type(value_type)
+}
+
+fn dynamic_filters_match(old: &AggrDynFilter, new: &AggrDynFilter) -> bool {
+    old.accumulator_dyn_filter_info.len() == new.accumulator_dyn_filter_info.len()
+        && old
+            .accumulator_dyn_filter_info
+            .iter()
+            .zip(&new.accumulator_dyn_filter_info)
+            .all(|(o, n)| o.aggr_type == n.aggr_type && o.aggr_index == n.aggr_index)
+        && old.filter.children().len() == new.filter.children().len()
+        && old
+            .filter
+            .children()
+            .into_iter()
+            .zip(new.filter.children())
+            .all(|(oc, nc)| oc == nc)
 }
