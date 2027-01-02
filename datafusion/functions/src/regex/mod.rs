@@ -7,6 +7,7 @@
 use arrow::array::ArrayRef;
 use arrow::compute::kernels::{cmp::eq, nullif::nullif};
 use datafusion_common::{Result, ScalarValue};
+use regex::{Captures, Match, Regex};
 use std::sync::Arc;
 
 pub(crate) use datafusion_physical_expr_common::regex::explain_regexp_kernel_error;
@@ -146,9 +147,89 @@ pub(crate) fn start_to_byte_offset(value: &str, start: i64) -> Option<usize> {
         .nth(start_index)
 }
 
+/// Returns the byte offset at which the search for the next match should
+/// resume after a match spanning `start..end` in `value`, or `None` when no
+/// further match is possible. An empty match advances past the following
+/// character so that it is not found again, mirroring
+/// [`Regex::find_iter`].
+fn next_search_start(value: &str, start: usize, end: usize) -> Option<usize> {
+    if end > start {
+        Some(end)
+    } else if end < value.len() {
+        let next_char_len = value[end..].chars().next()?.len_utf8();
+        Some(end + next_char_len)
+    } else {
+        None
+    }
+}
+
+/// Whether a match spanning `start..end` should be yielded, given the end
+/// of the previously yielded match. [`Regex::find_iter`] does not yield an
+/// empty match that starts where the previous match ended, so `a*` on
+/// `"aa"` yields only the match spanning the whole string.
+fn is_yielded_match(start: usize, end: usize, last_match_end: Option<usize>) -> bool {
+    start != end || last_match_end != Some(start)
+}
+
+/// Iterates over the non-overlapping matches of `pattern` in `value` whose
+/// search begins at byte offset `start`, like [`Regex::find_iter`] but
+/// starting partway through the string.
+///
+/// The search runs against the whole string rather than the substring
+/// `&value[start..]`, so anchors and word boundaries (`^`, `\A`, `\b`)
+/// are evaluated with the preceding characters as context. Slicing first
+/// would make `start` look like the beginning of the string.
+pub(crate) fn matches_at<'r, 'h>(
+    pattern: &'r Regex,
+    value: &'h str,
+    start: usize,
+) -> impl Iterator<Item = Match<'h>> + 'r
+where
+    'h: 'r,
+{
+    let mut search_start = Some(start);
+    let mut last_match_end = None;
+    std::iter::from_fn(move || {
+        loop {
+            let matched = pattern.find_at(value, search_start?)?;
+            search_start = next_search_start(value, matched.start(), matched.end());
+            if is_yielded_match(matched.start(), matched.end(), last_match_end) {
+                last_match_end = Some(matched.end());
+                return Some(matched);
+            }
+        }
+    })
+}
+
+/// Like [`matches_at`], but yields the capture groups of each match, like
+/// [`Regex::captures_iter`] starting partway through the string.
+pub(crate) fn captures_at<'r, 'h>(
+    pattern: &'r Regex,
+    value: &'h str,
+    start: usize,
+) -> impl Iterator<Item = Captures<'h>> + 'r
+where
+    'h: 'r,
+{
+    let mut search_start = Some(start);
+    let mut last_match_end = None;
+    std::iter::from_fn(move || {
+        loop {
+            let captures = pattern.captures_at(value, search_start?)?;
+            let matched = captures.get(0)?;
+            search_start = next_search_start(value, matched.start(), matched.end());
+            if is_yielded_match(matched.start(), matched.end(), last_match_end) {
+                last_match_end = Some(matched.end());
+                return Some(captures);
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::start_to_byte_offset;
+    use super::{captures_at, matches_at, start_to_byte_offset};
+    use regex::Regex;
 
     #[test]
     fn empty_flags_match_omitted_flags() {
@@ -274,5 +355,59 @@ mod tests {
         assert_eq!(start_to_byte_offset("😀a", 2), Some(4));
         assert_eq!(start_to_byte_offset("😀a", 3), Some(5));
         assert_eq!(start_to_byte_offset("😀a", 4), None);
+    }
+
+    #[test]
+    fn matches_at_from_start_matches_find_iter() {
+        // Starting at offset 0 must reproduce `find_iter` exactly, including
+        // empty matches, so the start-position search cannot drift from the
+        // plain search.
+        for pattern in ["", "a*", "x*", "a?", ".*", ".?", r"\b", "^", "$", "aa"] {
+            let regex = Regex::new(pattern).unwrap();
+            for value in ["", "a", "aa", "ab", "ba", "aab", "a b"] {
+                let expected: Vec<_> = regex
+                    .find_iter(value)
+                    .map(|m| (m.start(), m.end()))
+                    .collect();
+                let actual: Vec<_> = matches_at(&regex, value, 0)
+                    .map(|m| (m.start(), m.end()))
+                    .collect();
+                assert_eq!(actual, expected, "pattern {pattern:?} on {value:?}");
+                let actual: Vec<_> = captures_at(&regex, value, 0)
+                    .map(|c| c.get(0).map(|m| (m.start(), m.end())))
+                    .collect();
+                let expected: Vec<_> = expected.into_iter().map(Some).collect();
+                assert_eq!(actual, expected, "captures {pattern:?} on {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn matches_at_keeps_anchor_context() {
+        let regex = Regex::new("^b").unwrap();
+        assert_eq!(matches_at(&regex, "abc", 1).count(), 0);
+        let regex = Regex::new(r"\bchew\b").unwrap();
+        assert_eq!(matches_at(&regex, "eschew", 2).count(), 0);
+        assert_eq!(matches_at(&regex, "a chew", 2).count(), 1);
+        // A match may still start exactly at the start offset.
+        let regex = Regex::new("aa").unwrap();
+        let actual: Vec<_> = matches_at(&regex, "aaa", 1)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        assert_eq!(actual, vec![(1, 3)]);
+        // Empty matches from a nonzero offset in multibyte text.
+        let regex = Regex::new("").unwrap();
+        let actual: Vec<_> = matches_at(&regex, "😀a", 4)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        assert_eq!(actual, vec![(4, 4), (5, 5)]);
+        let regex = Regex::new("x*").unwrap();
+        let actual: Vec<_> = matches_at(&regex, "a😀", 1)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        assert_eq!(actual, vec![(1, 1), (5, 5)]);
+        // A non-word-boundary before the start offset is still visible.
+        let regex = Regex::new(r"\Bchew").unwrap();
+        assert_eq!(matches_at(&regex, "eschew", 2).count(), 1);
     }
 }
