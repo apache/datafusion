@@ -4510,6 +4510,50 @@ SELECT o.k, (SELECT max(c) FROM (SELECT i.id, count(*) AS c FROM nested_agg_inne
 1 1
 2 NULL
 
+# An aggregate over an uncorrelated scalar aggregate in an `IN` subquery is
+# still decorrelated: the scalar aggregate gives its one row for every outer row.
+query I
+SELECT o.k FROM nested_agg_outer AS o WHERE o.k IN (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner)) ORDER BY o.k;
+----
+1
+
+query I
+SELECT o.k FROM nested_agg_outer AS o WHERE o.k NOT IN (SELECT DISTINCT m FROM (SELECT max(i.v) AS m FROM nested_agg_inner AS i)) ORDER BY o.k;
+----
+1
+2
+
+query I
+SELECT o.k FROM nested_agg_outer AS o WHERE o.k IN (SELECT min(i.id) FROM nested_agg_inner AS i UNION SELECT 2) ORDER BY o.k;
+----
+1
+2
+
+query IB
+SELECT o.k, o.k IN (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner)) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 true
+2 false
+
+# The same with a correlated filter between the aggregates.
+query I
+SELECT o.k FROM nested_agg_outer AS o WHERE o.k IN (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner) AS c WHERE c.n = o.k) ORDER BY o.k;
+----
+1
+
+# An uncorrelated scalar aggregate joined to a correlated derived table keeps
+# its one row, so the aggregate above it is still decorrelated.
+query I
+SELECT o.k FROM nested_agg_outer AS o WHERE EXISTS (SELECT max(cc.c) FROM (SELECT i.id FROM nested_agg_inner AS i WHERE i.id = o.k) AS s CROSS JOIN (SELECT count(*) AS c FROM nested_agg_inner) AS cc GROUP BY s.id) ORDER BY o.k;
+----
+1
+
+query II
+SELECT o.k, (SELECT count(*) FROM (SELECT i.id FROM nested_agg_inner AS i WHERE i.id = o.k) AS s CROSS JOIN (SELECT count(*) AS c FROM nested_agg_inner) AS cc) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 0
+
 statement ok
 DROP TABLE nested_agg_outer;
 
