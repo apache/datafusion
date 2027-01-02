@@ -35,7 +35,9 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, Statistics, validate_child_count,
 };
 
-use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::array::{
+    PrimitiveArray, RecordBatch, RecordBatchOptions, UInt32Array, UInt64Array,
+};
 use arrow::compute::{take_arrays, take_record_batch};
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_buffer::DivisorU64;
@@ -172,6 +174,34 @@ struct OutputChannel {
     shared_coalescer: Option<SharedCoalescer>,
 }
 
+/// A batch routed to one output partition, either already materialized or as
+/// a selection over the original input batch.
+///
+/// Keeping the selection as indices lets the shared output coalescer decide
+/// whether to copy the selected rows directly or run a `take` first.
+enum PartitionedBatch {
+    /// A batch whose rows already belong to the output partition.
+    Batch(RecordBatch),
+    /// Rows selected from `batch` by an owned, reusable index buffer.
+    Indexed {
+        batch: RecordBatch,
+        indices: Vec<u32>,
+    },
+}
+
+impl PartitionedBatch {
+    /// Recovers the uniquely owned `Vec<u32>` backing an index array.
+    ///
+    /// This fails if the array no longer owns a complete, unshared allocation.
+    fn recycle_indices(indices: UInt32Array) -> Result<Vec<u32>> {
+        let (_, values, nulls) = indices.into_parts();
+        debug_assert!(nulls.is_none());
+        values.into_inner().into_vec::<u32>().map_err(|_| {
+            internal_datafusion_err!("Failed to recover repartition index buffer")
+        })
+    }
+}
+
 /// The set of spill-pool writers for a single output partition, before they are handed to the
 /// per-input tasks. The variant encodes the repartition mode so the wrong writer topology cannot
 /// be constructed for a given mode.
@@ -204,12 +234,29 @@ impl PartitionSpillWriters {
 
 impl OutputChannel {
     /// Appends the batches that are ready to send to `out`.
-    fn coalesce(&mut self, batch: RecordBatch, out: &mut Vec<RecordBatch>) -> Result<()> {
-        match &self.shared_coalescer {
-            Some(shared) => shared.push_and_drain(batch, out),
-            None => {
+    fn coalesce(
+        &mut self,
+        batch: PartitionedBatch,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<Option<Vec<u32>>> {
+        match (&self.shared_coalescer, batch) {
+            (Some(shared), PartitionedBatch::Batch(batch)) => {
+                shared.push_and_drain(batch, out)?;
+                Ok(None)
+            }
+            (Some(shared), PartitionedBatch::Indexed { batch, indices }) => {
+                let indices = UInt32Array::from(indices);
+                let result = shared.push_indices_and_drain(batch, &indices, out);
+                let indices = PartitionedBatch::recycle_indices(indices)?;
+                result?;
+                Ok(Some(indices))
+            }
+            (None, PartitionedBatch::Batch(batch)) => {
                 out.push(batch);
-                Ok(())
+                Ok(None)
+            }
+            (None, PartitionedBatch::Indexed { .. }) => {
+                internal_err!("Output channel has no shared coalescer")
             }
         }
     }
@@ -290,6 +337,22 @@ impl SharedCoalescer {
     ) -> Result<()> {
         let mut c = self.inner.lock();
         c.push_batch(batch)?;
+        while let Some(b) = c.next_completed_batch() {
+            out.push(b);
+        }
+        Ok(())
+    }
+
+    /// Push indexed rows into the coalescer and drain any completed batches
+    /// into `out`.
+    fn push_indices_and_drain(
+        &self,
+        batch: RecordBatch,
+        indices: &UInt32Array,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let mut c = self.inner.lock();
+        c.push_batch_with_indices(batch, indices)?;
         while let Some(b) = c.next_completed_batch() {
             out.push(b);
         }
@@ -1254,36 +1317,20 @@ impl BatchPartitioner {
                     hash_buffer,
                     indices,
                 } => {
-                    // Tracking time required for distributing indexes across output partitions
-                    let timer = self.timer.timer();
-
-                    let arrays =
-                        evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
-
-                    hash_buffer.clear();
-                    hash_buffer.resize(batch.num_rows(), 0);
-
-                    create_hashes(
-                        &arrays,
-                        REPARTITION_RANDOM_STATE.random_state(),
+                    Self::partition_hash_indices(
+                        &batch,
+                        exprs,
+                        partition_divisor,
                         hash_buffer,
+                        indices,
+                        &self.timer,
+                        &self.closed_outputs,
                     )?;
-
-                    for v in indices.iter_mut() {
-                        v.clear();
-                    }
-
-                    push_partition_indices(*partition_divisor, hash_buffer, indices);
-
-                    // Finished building index-arrays for output partitions
-                    timer.done();
-
                     let partitioned_batches = Self::partition_take(
                         &batch,
                         indices,
                         &self.timer,
                         self.unshared_output.as_deref(),
-                        &self.closed_outputs,
                     )?;
 
                     Box::new(partitioned_batches.into_iter())
@@ -1309,6 +1356,9 @@ impl BatchPartitioner {
                         }
 
                         router.route_indices(&arrays, indices)?;
+                        for &partition in &self.closed_outputs {
+                            indices[partition].clear();
+                        }
 
                         // Finished building index-arrays for output partitions
                         timer.done();
@@ -1318,7 +1368,6 @@ impl BatchPartitioner {
                             indices,
                             &self.timer,
                             self.unshared_output.as_deref(),
-                            &self.closed_outputs,
                         )?;
 
                         Box::new(partitioned_batches.into_iter())
@@ -1327,6 +1376,113 @@ impl BatchPartitioner {
             };
 
         Ok(it)
+    }
+
+    /// Returns hash-partitioned batches as index selections for the output
+    /// coalescer.
+    fn partition_for_output(
+        &mut self,
+        batch: RecordBatch,
+    ) -> Result<Vec<(usize, PartitionedBatch)>> {
+        match &mut self.state {
+            BatchPartitionerState::Hash {
+                exprs,
+                partition_divisor,
+                hash_buffer,
+                indices,
+            } => {
+                Self::partition_hash_indices(
+                    &batch,
+                    exprs,
+                    partition_divisor,
+                    hash_buffer,
+                    indices,
+                    &self.timer,
+                    &self.closed_outputs,
+                )?;
+
+                Ok(indices
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(partition, indices)| {
+                        if indices.is_empty() {
+                            None
+                        } else if indices.len() == batch.num_rows() {
+                            indices.clear();
+                            Some((partition, PartitionedBatch::Batch(batch.clone())))
+                        } else {
+                            Some((
+                                partition,
+                                PartitionedBatch::Indexed {
+                                    batch: batch.clone(),
+                                    indices: std::mem::take(indices),
+                                },
+                            ))
+                        }
+                    })
+                    .collect())
+            }
+            _ => self
+                .partition_iter(batch)?
+                .map(|res| {
+                    res.map(|(partition, batch)| {
+                        (partition, PartitionedBatch::Batch(batch))
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn partition_hash_indices(
+        batch: &RecordBatch,
+        exprs: &[Arc<dyn PhysicalExpr>],
+        partition_divisor: &DivisorU64,
+        hash_buffer: &mut Vec<u64>,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        closed_outputs: &[usize],
+    ) -> Result<()> {
+        // Tracking time required for distributing indexes across output partitions
+        let timer = timer.timer();
+
+        let arrays = evaluate_expressions_to_arrays(exprs, batch)?;
+
+        hash_buffer.clear();
+        hash_buffer.resize(batch.num_rows(), 0);
+
+        create_hashes(
+            &arrays,
+            REPARTITION_RANDOM_STATE.random_state(),
+            hash_buffer,
+        )?;
+
+        for v in indices.iter_mut() {
+            v.clear();
+        }
+
+        push_partition_indices(*partition_divisor, hash_buffer, indices);
+        for &partition in closed_outputs {
+            indices[partition].clear();
+        }
+
+        // Finished building index-arrays for output partitions
+        timer.done();
+        Ok(())
+    }
+
+    /// Restores an index allocation after the output coalescer has consumed it.
+    fn recycle_indices(
+        &mut self,
+        partition: usize,
+        mut recycled: Vec<u32>,
+    ) -> Result<()> {
+        let BatchPartitionerState::Hash { indices, .. } = &mut self.state else {
+            return internal_err!("only hash partitioning recycles index buffers");
+        };
+        debug_assert!(indices[partition].is_empty());
+        recycled.clear();
+        indices[partition] = recycled;
+        Ok(())
     }
 
     // return the number of output partitions
@@ -1343,11 +1499,7 @@ impl BatchPartitioner {
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
         unshared_output: Option<&[usize]>,
-        closed_outputs: &[usize],
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
-        for &partition in closed_outputs {
-            indices[partition].clear();
-        }
         match unshared_output {
             Some(columns) => {
                 Self::partition_unshared_take(batch, indices, timer, columns)
@@ -1435,11 +1587,11 @@ impl BatchPartitioner {
 
         let batches = {
             let _timer = timer.timer();
-            let indices_array: PrimitiveArray<UInt32Type> = reordered_indices.into();
+            let indices_array = UInt32Array::from(reordered_indices);
             let columns = take_arrays(batch.columns(), &indices_array, None)?;
 
-            let mut options = RecordBatchOptions::new();
-            options = options.with_row_count(Some(indices_array.len()));
+            let options =
+                RecordBatchOptions::new().with_row_count(Some(indices_array.len()));
             let reordered_batch =
                 RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
 
@@ -2406,6 +2558,9 @@ impl RepartitionExec {
         }
 
         // While there are still outputs to send to, keep pulling inputs
+        let shared_output = output_channels
+            .values()
+            .all(|output| output.shared_coalescer.is_some());
         let mut batches_until_yield = partitioner.num_partitions();
         let mut coalesced = Vec::new();
         while !output_channels.is_empty() {
@@ -2425,14 +2580,31 @@ impl RepartitionExec {
                 continue;
             }
 
-            let mut closed = vec![];
-            for res in partitioner.partition_iter(batch)? {
-                let (partition, batch) = res?;
+            let partitioned = if shared_output {
+                partitioner.partition_for_output(batch)?
+            } else {
+                partitioner
+                    .partition_iter(batch)?
+                    .map(|result| {
+                        result.map(|(partition, batch)| {
+                            (partition, PartitionedBatch::Batch(batch))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
 
+            let mut closed = vec![];
+            for (partition, batch) in partitioned {
                 let timer = metrics.send_time(partition).timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
-                    output_channel.coalesce(batch, &mut coalesced)?;
+                    if let Some(indices) =
+                        output_channel.coalesce(batch, &mut coalesced)?
+                    {
+                        // The coalescer borrows the indices synchronously, so restore the
+                        // values allocation before any channel send can yield.
+                        partitioner.recycle_indices(partition, indices)?;
+                    }
                     for batch in coalesced.drain(..) {
                         if output_channel.send(batch).await.is_err() {
                             // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
@@ -3049,6 +3221,21 @@ mod tests {
             .collect()
     }
 
+    fn partition_into_hashes(
+        batch: &RecordBatch,
+        unshared: bool,
+    ) -> Result<Vec<(usize, RecordBatch)>> {
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(
+            vec![col("k", &batch.schema())?],
+            8,
+            metrics::Time::default(),
+        )?;
+        if unshared {
+            partitioner = partitioner.with_unshared_output(&batch.schema());
+        }
+        partitioner.partition_iter(batch.clone())?.collect()
+    }
+
     #[test]
     fn unshared_output_charges_each_partition_for_its_own_rows() -> Result<()> {
         let batch = batch_with_shared_buffers(8192)?;
@@ -3074,6 +3261,28 @@ mod tests {
     }
 
     #[test]
+    fn unshared_hash_output_charges_view_rows_once() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        let unshared = partition_into_hashes(&batch, true)?;
+        assert_eq!(unshared.len(), 8);
+        assert_eq!(unshared, partition_into_hashes(&batch, false)?);
+
+        let size = |batch: &RecordBatch| -> Result<usize> {
+            Ok(get_record_batch_memory_size(&batch.project(&[1])?))
+        };
+        let input_size = size(&batch)?;
+        let output_size = unshared
+            .iter()
+            .map(|(_, batch)| size(batch))
+            .sum::<Result<usize>>()?;
+        assert!(
+            output_size < input_size + input_size / 4,
+            "{output_size} vs input {input_size}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn closed_outputs_are_skipped() -> Result<()> {
         let batch = batch_with_shared_buffers(8192)?;
         for unshared in [false, true] {
@@ -3091,6 +3300,32 @@ mod tests {
     }
 
     #[test]
+    fn closed_hash_outputs_are_skipped() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        let mut expected = partition_into_hashes(&batch, false)?;
+        expected.retain(|(partition, _)| *partition != 3);
+
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(
+            vec![col("k", &batch.schema())?],
+            8,
+            metrics::Time::default(),
+        )?;
+        partitioner.close_output(3);
+        let outputs = partitioner
+            .partition_iter(batch.clone())?
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(outputs, expected);
+
+        let partitions = partitioner
+            .partition_for_output(batch)?
+            .into_iter()
+            .map(|(partition, _)| partition)
+            .collect::<Vec<_>>();
+        assert_eq!(partitions, [0, 1, 2, 4, 5, 6, 7]);
+        Ok(())
+    }
+
+    #[test]
     fn unshared_output_passes_on_a_batch_whose_rows_go_to_one_partition() -> Result<()> {
         let batch = batch_with_shared_buffers(1000)?;
         let unshared = partition_into_ranges(&batch, true)?;
@@ -3100,6 +3335,69 @@ mod tests {
         for (output, input) in output.columns().iter().zip(batch.columns()) {
             assert!(Arc::ptr_eq(output, input));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn partition_output_passes_on_a_batch_whose_rows_go_to_one_partition() -> Result<()> {
+        let schema = test_schema(false);
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(
+            vec![col("c0", &schema)?],
+            4,
+            metrics::Time::default(),
+        )?;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![7; 8]))],
+        )?;
+
+        let mut outputs = partitioner.partition_for_output(batch.clone())?;
+        assert_eq!(outputs.len(), 1);
+        let (_, PartitionedBatch::Batch(output)) = outputs.remove(0) else {
+            panic!("expected complete batch")
+        };
+        for (output, input) in output.columns().iter().zip(batch.columns()) {
+            assert!(Arc::ptr_eq(output, input));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partition_index_buffer_is_reused() -> Result<()> {
+        let schema = test_schema(false);
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(
+            vec![col("c0", &schema)?],
+            2,
+            metrics::Time::default(),
+        )?;
+        let batch = create_batch();
+
+        let mut outputs = partitioner.partition_for_output(batch.clone())?;
+        assert_eq!(outputs.len(), 2);
+        let (partition, PartitionedBatch::Indexed { indices, .. }) = outputs.remove(0)
+        else {
+            panic!("expected indexed batch")
+        };
+        let expected = indices.clone();
+        let pointer = indices.as_ptr();
+        let capacity = indices.capacity();
+
+        let indices = PartitionedBatch::recycle_indices(UInt32Array::from(indices))?;
+        assert_eq!(indices.as_ptr(), pointer);
+        assert_eq!(indices.capacity(), capacity);
+        partitioner.recycle_indices(partition, indices)?;
+
+        let (_, PartitionedBatch::Indexed { indices, .. }) = partitioner
+            .partition_for_output(batch)?
+            .into_iter()
+            .find(|(output, _)| *output == partition)
+            .expect("partition should have output")
+        else {
+            panic!("expected indexed batch")
+        };
+        assert_eq!(indices, expected);
+        assert_eq!(indices.as_ptr(), pointer);
+        assert_eq!(indices.capacity(), capacity);
         Ok(())
     }
 
