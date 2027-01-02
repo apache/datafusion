@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
+use datafusion_physical_expr::utils::range_distinct_count;
 use itertools::Itertools;
 
 use super::{
@@ -1671,18 +1672,11 @@ fn estimated_distinct_count(
     let distinct = match column.distinct_count {
         Precision::Exact(ndv) | Precision::Inexact(ndv) if ndv > 0 => ndv,
         _ => {
-            let min = column.min_value.get_value()?;
-            let max = column.max_value.get_value()?;
-            let data_type = min.data_type();
-            if !(data_type.is_integer() || data_type == DataType::Date32)
-                || min.is_null()
-                || max.is_null()
-                || min > max
-            {
+            let data_type = column.min_value.get_value()?.data_type();
+            if !(data_type.is_integer() || data_type == DataType::Date32) {
                 return None;
             }
-            let span = max.distance_u64(min)?.saturating_add(1);
-            usize::try_from(span).unwrap_or(usize::MAX)
+            range_distinct_count(column)?
         }
     };
     let non_null_rows = num_rows.get_value().map(|&rows| {

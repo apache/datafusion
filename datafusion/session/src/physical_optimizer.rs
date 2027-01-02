@@ -10,7 +10,9 @@ use std::sync::Arc;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, Statistics};
 use datafusion_physical_plan::ExecutionPlan;
-use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
+use datafusion_physical_plan::operator_statistics::{
+    StatisticsRegistry, SynopsisRegistry,
+};
 use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 
 /// Context available to physical optimizer rules.
@@ -78,6 +80,14 @@ pub trait PhysicalOptimizerContext: Send + Sync {
     ) -> Result<Arc<Statistics>> {
         with_statistics_context(self, |stats_ctx| stats_ctx.compute_arc(plan, args))
     }
+
+    /// Returns the synopsis registry for expression-level statistics lookup.
+    ///
+    /// Returns `None` if no registry is configured, in which case expressions
+    /// use only their built-in `synopsis_from_inputs` rules.
+    fn synopsis_registry(&self) -> Option<&SynopsisRegistry> {
+        None
+    }
 }
 
 /// Calls `f` with [`PhysicalOptimizerContext::statistics_context`], or, if it
@@ -100,6 +110,10 @@ where
     let local = match context.statistics_registry() {
         Some(registry) => StatisticsContext::new_with_registry(registry.clone()),
         None => StatisticsContext::new(),
+    };
+    let local = match context.synopsis_registry() {
+        Some(registry) => local.with_synopsis_registry(registry.clone()),
+        None => local,
     };
     f(&local)
 }

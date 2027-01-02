@@ -7,6 +7,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::physical_expr::PhysicalExpr;
+use crate::projection::cast_column_statistics;
 
 use arrow::array::timezone::Tz;
 use arrow::compute::{CastOptions, can_cast_types};
@@ -25,6 +26,7 @@ use datafusion_expr_common::casts::is_lossless_decimal_cast;
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_expr_common::sort_properties::ExprProperties;
+use datafusion_physical_expr_common::synopsis::{ExprSynopsis, SynopsisArgs};
 
 const DEFAULT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
     safe: false,
@@ -686,6 +688,21 @@ impl PhysicalExpr for CastExpr {
             return Interval::make_unbounded(target);
         }
         input.cast_to(target, &self.cast_options())
+    }
+
+    // The child's statistics go through the cast as in a projection, see
+    // `cast_column_statistics`
+    fn synopsis_from_inputs(
+        &self,
+        args: &SynopsisArgs,
+        child_synopses: &[ExprSynopsis],
+    ) -> Option<ExprSynopsis> {
+        let [child] = child_synopses else {
+            return None;
+        };
+        let column =
+            cast_column_statistics(self, child.column.clone(), Some(args.input_schema()));
+        Some(ExprSynopsis::from_column(column, self.cast_type().clone()))
     }
 
     fn propagate_constraints(

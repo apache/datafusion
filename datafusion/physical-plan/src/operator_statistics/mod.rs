@@ -107,6 +107,13 @@ use crate::projection::ProjectionExec;
 use crate::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
 use crate::union::UnionExec;
 
+// Lets a crate use the synopsis types without depending directly on
+// `datafusion-physical-expr`.
+pub use datafusion_physical_expr::synopsis_registry::{
+    SynopsisContext, SynopsisProvider, SynopsisRegistry, SynopsisResult,
+};
+pub use datafusion_physical_expr_common::synopsis::ExprSynopsis;
+
 // ============================================================================
 // ExtendedStatistics: Statistics with type-safe extensions
 // ============================================================================
@@ -2413,6 +2420,270 @@ mod tests {
         assert!(
             stats.base.num_rows.get_value().is_some()
                 || matches!(stats.base.num_rows, Precision::Absent)
+        );
+        Ok(())
+    }
+
+    /// Supplies an exact distinct count of 42 for any `+` expression.
+    #[derive(Debug)]
+    struct SumNdvSynopsis;
+
+    impl SynopsisProvider for SumNdvSynopsis {
+        fn compute_synopsis(
+            &self,
+            expr: &Arc<dyn PhysicalExpr>,
+            _ctx: &SynopsisContext,
+        ) -> SynopsisResult {
+            let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
+                return SynopsisResult::Delegate;
+            };
+            if *binary.op() == Operator::Plus {
+                let column = ColumnStatistics {
+                    distinct_count: Precision::Exact(42),
+                    ..ColumnStatistics::new_unknown()
+                };
+                SynopsisResult::Computed(ExprSynopsis::from_column(
+                    column,
+                    DataType::Int32,
+                ))
+            } else {
+                SynopsisResult::Delegate
+            }
+        }
+    }
+
+    /// With no `StatisticsProvider` registered, `AggregateExec` itself takes
+    /// the distinct count of a GROUP BY expression that is not a bare column
+    /// from a registered `SynopsisProvider`.
+    #[test]
+    fn test_aggregate_operator_direct_synopsis_consumption() -> Result<()> {
+        let source = make_source_with_ndv(200, vec![None, None]);
+        let group_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c0", 0)),
+            Operator::Plus,
+            Arc::new(Column::new("c1", 1)),
+        ));
+        let group_by = PhysicalGroupBy::new_single(vec![(group_expr, "sum".to_string())]);
+        let agg = make_aggregate(source, group_by)?;
+
+        // The empty statistics registry leaves the estimate to the operator.
+        let registry = StatisticsRegistry::new();
+        let synopsis_registry =
+            SynopsisRegistry::with_providers(vec![Arc::new(SumNdvSynopsis)]);
+
+        let stats = (*StatisticsContext::new_with_registry(registry)
+            .with_synopsis_registry(synopsis_registry)
+            .compute_extended(agg.as_ref(), &StatisticsArgs::new())?)
+        .clone();
+
+        assert_eq!(
+            stats.base.num_rows,
+            Precision::Inexact(42),
+            "row estimate comes from the synopsis-supplied NDV, not the input row count"
+        );
+        Ok(())
+    }
+
+    /// With no provider of either kind registered, `AggregateExec` estimates a
+    /// GROUP BY expression with the built-in rules.
+    #[test]
+    fn test_aggregate_group_expression_uses_built_in_rules() -> Result<()> {
+        let source = make_source_with_ndv(200, vec![Some(10)]);
+        let group_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c0", 0)),
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(group_expr, "c0_plus_1".to_string())]);
+        let agg = make_aggregate(source, group_by)?;
+
+        let stats =
+            StatisticsContext::new().compute(agg.as_ref(), &StatisticsArgs::new())?;
+
+        assert_eq!(stats.num_rows, Precision::Inexact(10));
+        Ok(())
+    }
+
+    /// An `AggregateExec` below the root still reads the synopsis registry,
+    /// because the walk passes the registry down to every operator.
+    #[test]
+    fn test_synopsis_registry_reaches_an_operator_below_the_root() -> Result<()> {
+        let source = make_source_with_ndv(200, vec![None, None]);
+        let group_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c0", 0)),
+            Operator::Plus,
+            Arc::new(Column::new("c1", 1)),
+        ));
+        let group_by = PhysicalGroupBy::new_single(vec![(group_expr, "sum".to_string())]);
+        let agg = make_aggregate(source, group_by)?;
+        let agg_schema = agg.schema();
+        let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![(col("sum", &agg_schema)?, "sum".to_string())],
+            agg,
+        )?);
+
+        let synopsis_registry =
+            SynopsisRegistry::with_providers(vec![Arc::new(SumNdvSynopsis)]);
+        let stats = StatisticsContext::new_with_registry(StatisticsRegistry::new())
+            .with_synopsis_registry(synopsis_registry)
+            .compute(projection.as_ref(), &StatisticsArgs::new())?;
+
+        assert_eq!(
+            stats.num_rows,
+            Precision::Inexact(42),
+            "the aggregate below the root takes its group count from the provider"
+        );
+        Ok(())
+    }
+
+    /// A bare group column keeps the input's `Exact` distinct count, also in a
+    /// `Partial` aggregate.
+    #[test]
+    fn test_aggregate_group_column_keeps_exact_distinct_count() -> Result<()> {
+        let source = make_source_with_ndv(200, vec![Some(10)]);
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("c0", 0)) as Arc<dyn PhysicalExpr>,
+            "c0".to_string(),
+        )]);
+        let agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by,
+            vec![],
+            vec![],
+            Arc::clone(&source),
+            source.schema(),
+        )?);
+
+        let stats =
+            StatisticsContext::new().compute(agg.as_ref(), &StatisticsArgs::new())?;
+
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Exact(10)
+        );
+        Ok(())
+    }
+
+    /// A `Partial` aggregate publishes the distinct count of a non-column
+    /// group expression as its output column's `distinct_count`, while its
+    /// row count stays capped at the input row count. The distinct count is
+    /// chosen above the input row count, so the two values differ.
+    #[test]
+    fn test_aggregate_partial_publishes_group_ndv_independently_of_num_rows() -> Result<()>
+    {
+        #[derive(Debug)]
+        struct LargeNdvSynopsis(usize);
+
+        impl SynopsisProvider for LargeNdvSynopsis {
+            fn compute_synopsis(
+                &self,
+                expr: &Arc<dyn PhysicalExpr>,
+                _ctx: &SynopsisContext,
+            ) -> SynopsisResult {
+                let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
+                    return SynopsisResult::Delegate;
+                };
+                if *binary.op() == Operator::Plus {
+                    let column = ColumnStatistics {
+                        distinct_count: Precision::Exact(self.0),
+                        ..ColumnStatistics::new_unknown()
+                    };
+                    SynopsisResult::Computed(ExprSynopsis::from_column(
+                        column,
+                        DataType::Int32,
+                    ))
+                } else {
+                    SynopsisResult::Delegate
+                }
+            }
+        }
+
+        let input_rows = 50;
+        let large_ndv = 1000;
+        let source = make_source_with_ndv(input_rows, vec![None, None]);
+        let group_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c0", 0)),
+            Operator::Plus,
+            Arc::new(Column::new("c1", 1)),
+        ));
+        let group_by = PhysicalGroupBy::new_single(vec![(group_expr, "sum".to_string())]);
+        let agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by,
+            vec![],
+            vec![],
+            Arc::clone(&source),
+            source.schema(),
+        )?);
+
+        let registry = StatisticsRegistry::new();
+        let synopsis_registry =
+            SynopsisRegistry::with_providers(vec![Arc::new(LargeNdvSynopsis(large_ndv))]);
+
+        let stats = (*StatisticsContext::new_with_registry(registry)
+            .with_synopsis_registry(synopsis_registry)
+            .compute_extended(agg.as_ref(), &StatisticsArgs::new())?)
+        .clone();
+
+        assert_eq!(
+            stats.base.num_rows,
+            Precision::Inexact(input_rows),
+            "the row count stays at the input row count, min(input_rows, ndv)"
+        );
+        assert_eq!(
+            stats.base.column_statistics[0].distinct_count,
+            Precision::Exact(large_ndv),
+            "the group column carries the full distinct count from the provider"
+        );
+        Ok(())
+    }
+
+    /// With both a `StatisticsProvider` and a `SynopsisProvider` registered,
+    /// the `StatisticsProvider`'s row count is the result.
+    #[test]
+    fn test_aggregate_provider_takes_precedence_over_synopsis() -> Result<()> {
+        #[derive(Debug)]
+        struct FixedAggregateRowCount(usize);
+
+        impl StatisticsProvider for FixedAggregateRowCount {
+            fn matches(&self, plan: &dyn ExecutionPlan) -> bool {
+                plan.downcast_ref::<AggregateExec>().is_some()
+            }
+
+            fn compute_statistics(
+                &self,
+                plan: &dyn ExecutionPlan,
+                child_stats: &[ExtendedStatistics],
+            ) -> Result<StatisticsResult> {
+                computed_with_row_count(plan, Precision::Exact(self.0), child_stats)
+            }
+        }
+
+        let source = make_source_with_ndv(200, vec![None, None]);
+        let group_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c0", 0)),
+            Operator::Plus,
+            Arc::new(Column::new("c1", 1)),
+        ));
+        let group_by = PhysicalGroupBy::new_single(vec![(group_expr, "sum".to_string())]);
+        let agg = make_aggregate(source, group_by)?;
+
+        let registry = StatisticsRegistry::with_providers(vec![Arc::new(
+            FixedAggregateRowCount(777),
+        )]);
+        let synopsis_registry =
+            SynopsisRegistry::with_providers(vec![Arc::new(SumNdvSynopsis)]);
+
+        let stats = (*StatisticsContext::new_with_registry(registry)
+            .with_synopsis_registry(synopsis_registry)
+            .compute_extended(agg.as_ref(), &StatisticsArgs::new())?)
+        .clone();
+
+        assert_eq!(
+            stats.base.num_rows,
+            Precision::Exact(777),
+            "the StatisticsProvider's row count is the result"
         );
         Ok(())
     }

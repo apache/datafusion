@@ -173,12 +173,11 @@ use datafusion_common::{
     assert_eq_or_internal_err, internal_err, not_impl_err,
 };
 use datafusion_execution::TaskContext;
-use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::{Accumulator, Aggregate, AggregateMetrics};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
-use datafusion_physical_expr::projection::expr_column_statistics;
+use datafusion_physical_expr::synopsis_registry::SynopsisContext;
 use datafusion_physical_expr::{
     ConstExpr, EquivalenceProperties, physical_exprs_contains,
 };
@@ -1561,6 +1560,7 @@ impl AggregateExec {
     ///
     /// ```text
     /// ndv        = sum over each grouping set of product(max(NDV_i + nulls_i, 1))
+    /// ndv        = ndv * input_partitions             // partial aggregate, all partitions
     /// output_rows = input_rows                       // baseline
     /// output_rows = min(output_rows, ndv)             // if NDV available
     /// output_rows = min(output_rows, limit)           // if TopK active
@@ -1593,61 +1593,38 @@ impl AggregateExec {
     /// - Per-set products are summed across all grouping sets
     /// - Requires NDV stats for ALL active group-by columns; if any lacks stats,
     ///   falls back to `input_rows` (or `Absent` if that is also unknown)
-    /// - A plain `GROUP BY` with final output also accepts integer bounds for
-    ///   a key without NDV (see [`Self::final_group_key_count`])
     fn statistics_inner(
         &self,
         child_statistics: &Statistics,
         partition: Option<usize>,
+        synopsis_ctx: &SynopsisContext,
     ) -> Result<Statistics> {
         // TODO stats: aggr expression:
         // - aggregations sometimes also preserve invariants such as min, max...
 
-        // A partial aggregate can emit a group more than once.
         let plain_group_by = self.group_by().is_single();
-        let use_range_bounds =
-            plain_group_by && self.mode.output_mode() == AggregateOutputMode::Final;
-        let has_one_final_key = use_range_bounds && self.group_by().expr.len() == 1;
-        let mut final_group_count = use_range_bounds.then_some(FinalGroupCount {
-            groups: 1,
-            upper_bound_only: false,
-        });
-        let input_schema = self.input.schema();
+        let has_one_key = plain_group_by && self.group_by().expr.len() == 1;
+        // A partial aggregate emits each group at most once per partition
+        let max_copies_per_group = self.max_copies_per_group(partition);
+        let key_stats = self.group_key_statistics(synopsis_ctx);
         let column_statistics = {
             // self.schema: [<group by exprs>, <aggregate exprs>]
             let mut column_statistics = Statistics::unknown_column(&self.schema());
 
-            for (idx, (expr, _)) in self.group_by().expr.iter().enumerate() {
-                let key_stats = Self::group_key_statistics(
-                    expr.as_ref(),
-                    child_statistics,
-                    &input_schema,
-                );
-                final_group_count = final_group_count.and_then(|product| {
-                    let key = Self::final_group_key_count(
-                        expr.as_ref(),
-                        &key_stats,
-                        &input_schema,
-                    )?;
-                    Some(FinalGroupCount {
-                        groups: product.groups.saturating_mul(key.groups),
-                        upper_bound_only: product.upper_bound_only
-                            || key.upper_bound_only,
-                    })
-                });
+            for (idx, key_stats) in key_stats.iter().enumerate() {
                 if plain_group_by {
-                    // Partial aggregates can repeat groups, and other keys can
-                    // distinguish several groups with a NULL in this key.
-                    column_statistics[idx].null_count = match key_stats.null_count {
+                    // Other keys can distinguish several groups with a NULL in
+                    // this key.
+                    column_statistics[idx].null_count = match &key_stats.null_count {
                         Precision::Exact(0) => Precision::Exact(0),
-                        count if has_one_final_key => {
-                            count.map(|n| n.min(1)).to_inexact()
+                        count if has_one_key => {
+                            count.map(|n| n.min(max_copies_per_group)).to_inexact()
                         }
                         _ => Precision::Absent,
                     };
                 }
-                column_statistics[idx].max_value = key_stats.max_value;
-                column_statistics[idx].min_value = key_stats.min_value;
+                column_statistics[idx].max_value = key_stats.max_value.clone();
+                column_statistics[idx].min_value = key_stats.min_value.clone();
                 column_statistics[idx].distinct_count = key_stats.distinct_count;
             }
 
@@ -1665,16 +1642,9 @@ impl AggregateExec {
                 })
             }
             None => {
-                let group_count = if use_range_bounds {
-                    // A range only bounds the groups from above, so it caps
-                    // a known input row count but does not replace it.
-                    let has_input_rows = child_statistics.num_rows.get_value().is_some();
-                    final_group_count
-                        .filter(|count| has_input_rows || !count.upper_bound_only)
-                        .map(|count| count.groups)
-                } else {
-                    self.compute_group_ndv(child_statistics)
-                };
+                let group_count = self
+                    .compute_group_ndv(&key_stats)
+                    .map(|groups| groups.saturating_mul(max_copies_per_group));
                 let num_rows =
                     self.estimate_num_rows(child_statistics, partition, group_count);
                 let column_statistics = self.nullify_group_columns_for_empty_input(
@@ -1795,6 +1765,17 @@ impl AggregateExec {
         column_statistics
     }
 
+    /// How many times this aggregate can emit the same group: once per input
+    /// partition for a partial aggregate over the whole plan, otherwise once.
+    fn max_copies_per_group(&self, partition: Option<usize>) -> usize {
+        match (self.mode.output_mode(), partition) {
+            (AggregateOutputMode::Partial, None) => {
+                self.input().output_partitioning().partition_count().max(1)
+            }
+            _ => 1,
+        }
+    }
+
     /// Exact number of logical aggregate rows for aggregates without group-by
     /// expressions.
     ///
@@ -1859,8 +1840,9 @@ impl AggregateExec {
 
     /// Computes the estimated number of distinct groups across all grouping sets.
     /// For each grouping set, computes `product(NDV_i + null_adj_i)` for active columns,
-    /// then sums across all sets. Returns `None` if any active column is not a direct
-    /// column reference or lacks `distinct_count` stats.
+    /// then sums across all sets, from `key_stats`, the statistics of each group
+    /// expression. Returns `None` if any active group expression lacks
+    /// `distinct_count` stats.
     /// When `null_count` is absent or unknown, null_adjustment defaults to 0.
     ///
     /// **Single key:** `GROUP BY a` where NDV(a) = 100, null_count(a) = 5
@@ -1872,16 +1854,14 @@ impl AggregateExec {
     /// **Grouping sets:** `GROUPING SETS ((a), (b), (a, b))` with NDV(a) = 100, NDV(b) = 50
     /// → set(a) = 100, set(b) = 50, set(a, b) = 100 × 50 = 5,000
     /// → total = 100 + 50 + 5,000 = 5,150
-    fn compute_group_ndv(&self, child_statistics: &Statistics) -> Option<usize> {
+    fn compute_group_ndv(&self, key_stats: &[ColumnStatistics]) -> Option<usize> {
         let mut total: usize = 0;
         for group_mask in &self.group_by().groups {
             let mut set_product: usize = 1;
-            for (j, (expr, _)) in self.group_by().expr.iter().enumerate() {
+            for (j, col_stats) in key_stats.iter().enumerate() {
                 if group_mask[j] {
                     continue;
                 }
-                let col = expr.downcast_ref::<Column>()?;
-                let col_stats = &child_statistics.column_statistics[col.index()];
                 let ndv = *col_stats.distinct_count.get_value()?;
                 let null_adjustment = match col_stats.null_count.get_value() {
                     Some(&n) if n > 0 => 1usize,
@@ -1895,54 +1875,23 @@ impl AggregateExec {
         Some(total)
     }
 
-    /// Estimates the contribution of one key to a plain `GROUP BY` with final
-    /// output. The number of values between integer bounds limits the NDV of
-    /// a key. A key without NDV uses that number, plus one NULL group unless
-    /// the key has no NULLs.
-    ///
-    /// **Example:** `GROUP BY date_part('year', d)` where `d` is in
-    /// `[1992-01-02, 1998-12-01]` and the key is nullable with an unknown
-    /// NULL count → 1998 - 1992 + 1 = 7 years, + 1 NULL group = 8
-    fn final_group_key_count(
-        expr: &dyn PhysicalExpr,
-        stats: &ColumnStatistics,
-        input_schema: &Schema,
-    ) -> Option<FinalGroupCount> {
-        let range_size = integer_range_size(stats);
-        if let Some(&ndv) = stats.distinct_count.get_value() {
-            let ndv = range_size.map_or(ndv, |size| ndv.min(size));
-            let has_nulls = stats.null_count.get_value().is_some_and(|&n| n > 0);
-            return Some(FinalGroupCount {
-                groups: ndv.saturating_add(usize::from(has_nulls)).max(1),
-                upper_bound_only: false,
-            });
-        }
-        let no_nulls = stats.null_count == Precision::Exact(0)
-            || !expr.nullable(input_schema).unwrap_or(true);
-        Some(FinalGroupCount {
-            groups: range_size?.saturating_add(usize::from(!no_nulls)),
-            upper_bound_only: true,
-        })
-    }
-
-    /// Statistics of the values of the group expression `expr` in the input.
+    /// Statistics of the values of each group expression in the input, from
+    /// its synopsis.
     fn group_key_statistics(
-        expr: &dyn PhysicalExpr,
-        child_statistics: &Statistics,
-        input_schema: &Schema,
-    ) -> ColumnStatistics {
-        if let Some(col) = expr.downcast_ref::<Column>() {
-            return child_statistics.column_statistics[col.index()].clone();
-        }
-        match expr.data_type(input_schema) {
-            Ok(data_type) => expr_column_statistics(
-                expr,
-                &child_statistics.column_statistics,
-                Some(input_schema),
-                &data_type,
-            ),
-            Err(_) => ColumnStatistics::new_unknown(),
-        }
+        &self,
+        synopsis_ctx: &SynopsisContext,
+    ) -> Vec<ColumnStatistics> {
+        self.group_by()
+            .expr
+            .iter()
+            .map(|(expr, _)| {
+                synopsis_ctx
+                    .compute(expr)
+                    .map_or_else(ColumnStatistics::new_unknown, |synopsis| {
+                        synopsis.column
+                    })
+            })
+            .collect()
     }
 
     /// Check if dynamic filter is possible for the current plan node.
@@ -2413,9 +2362,17 @@ impl ExecutionPlan for AggregateExec {
         args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         let child_statistics = Arc::clone(&input_stats[0]);
-        Ok(Arc::new(
-            self.statistics_inner(&child_statistics, args.partition())?,
-        ))
+        let input_schema = self.input().schema();
+        let synopsis_ctx = SynopsisContext::new_with_registry(
+            &child_statistics,
+            input_schema.as_ref(),
+            args.synopsis_registry(),
+        );
+        Ok(Arc::new(self.statistics_inner(
+            &child_statistics,
+            args.partition(),
+            &synopsis_ctx,
+        )?))
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -2963,33 +2920,6 @@ impl AggregateExec {
 
         Ok(Arc::new(aggregate))
     }
-}
-
-/// Estimated groups of a plain `GROUP BY` with final output.
-#[derive(Debug, Clone, Copy)]
-struct FinalGroupCount {
-    groups: usize,
-    /// Whether a key without NDV uses its range, which only bounds the groups
-    /// from above.
-    upper_bound_only: bool,
-}
-
-/// Number of integers from `min_value` to `max_value` of `stats`, inclusive.
-/// Returns `None` if a bound is missing or NULL, if the bounds are not
-/// integers, or if the bounds are not in order.
-fn integer_range_size(stats: &ColumnStatistics) -> Option<usize> {
-    let (Some(min), Some(max)) =
-        (stats.min_value.get_value(), stats.max_value.get_value())
-    else {
-        return None;
-    };
-    if min.is_null() || max.is_null() || !min.data_type().is_integer() {
-        return None;
-    }
-    let size = Interval::try_new(min.clone(), max.clone())
-        .ok()?
-        .cardinality()?;
-    usize::try_from(size).ok()
 }
 
 /// Creates the output schema for an [`AggregateExec`] containing the group by columns followed
@@ -9105,7 +9035,7 @@ mod tests {
     }
 
     #[test]
-    fn test_aggregate_stats_grouping_sets_ignore_range() -> Result<()> {
+    fn test_aggregate_stats_grouping_sets_use_range() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
         let grouping_set = PhysicalGroupBy::new(
             vec![(col("a", &schema)?, "a".to_string())],
@@ -9120,7 +9050,8 @@ mod tests {
         };
         let agg = build_test_aggregate(&schema, input_stats, grouping_set, None)?;
         let stats = StatisticsContext::new().compute(&agg, &StatisticsArgs::new())?;
-        assert_eq!(stats.num_rows, Precision::Inexact(1_000));
+        // 10 values of `a` in the set `(a)`, plus the one row of the set `()`
+        assert_eq!(stats.num_rows, Precision::Inexact(11));
         Ok(())
     }
 

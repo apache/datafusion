@@ -68,6 +68,7 @@ use datafusion_expr::Operator;
 use datafusion_expr::interval_arithmetic::{Interval, comparison_selectivity};
 use datafusion_physical_expr::expressions::{BinaryExpr, Column};
 use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr::utils::range_distinct_count;
 use datafusion_physical_expr::{
     LexOrdering, PhysicalExpr, PhysicalExprRef, add_offset_to_expr,
     add_offset_to_physical_sort_exprs,
@@ -1440,13 +1441,7 @@ fn max_distinct_count(
                 }
             };
             // Cap the estimate using the number of possible values:
-            if let (Some(min), Some(max)) =
-                (stats.min_value.get_value(), stats.max_value.get_value())
-                && let Some(range_dc) = Interval::try_new(min.clone(), max.clone())
-                    .ok()
-                    .and_then(|e| e.cardinality())
-            {
-                let range_dc = range_dc as usize;
+            if let Some(range_dc) = range_distinct_count(stats) {
                 // Note that the `unwrap` calls in the below statement are safe.
                 return if result == Precision::Absent
                     || &range_dc < result.get_value().unwrap()

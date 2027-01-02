@@ -95,6 +95,7 @@ use datafusion_physical_expr::aggregate::{
     AggregateFunctionExpr, LoweredAggregate, LoweredAggregateBuilder,
 };
 use datafusion_physical_expr::expressions::Literal;
+use datafusion_physical_expr::synopsis_registry::SynopsisRegistry;
 use datafusion_physical_expr::{
     LexOrdering, PhysicalSortExpr, create_physical_sort_exprs,
 };
@@ -139,6 +140,10 @@ impl<'a> SessionOptimizerContext<'a> {
             Some(registry) => StatisticsContext::new_with_registry(registry.clone()),
             None => StatisticsContext::new(),
         };
+        let statistics_context = match session.synopsis_registry() {
+            Some(registry) => statistics_context.with_synopsis_registry(registry.clone()),
+            None => statistics_context,
+        };
         Self {
             session,
             statistics_context,
@@ -157,6 +162,10 @@ impl PhysicalOptimizerContext for SessionOptimizerContext<'_> {
 
     fn statistics_context(&self) -> Option<&StatisticsContext> {
         Some(&self.statistics_context)
+    }
+
+    fn synopsis_registry(&self) -> Option<&SynopsisRegistry> {
+        self.session.synopsis_registry()
     }
 }
 
@@ -3197,6 +3206,10 @@ impl DefaultPhysicalPlanner {
             .statistics_registry()
             .cloned()
             .unwrap_or_default();
+        let synopsis_registry = session_state
+            .synopsis_registry()
+            .cloned()
+            .unwrap_or_default();
 
         if !e.logical_optimization_succeeded {
             return Ok(Arc::new(ExplainExec::new(
@@ -3266,6 +3279,7 @@ impl DefaultPhysicalPlanner {
                     displayable(plan)
                         .set_show_statistics(show_statistics)
                         .set_statistics_registry(statistics_registry.clone())
+                        .set_synopsis_registry(synopsis_registry.clone())
                         .set_show_schema(show_schema)
                         .set_show_equivalences(config.show_equivalences)
                         .indent(e.verbose)
@@ -3406,12 +3420,17 @@ impl DefaultPhysicalPlanner {
             .statistics_registry()
             .cloned()
             .unwrap_or_default();
+        let synopsis_registry = session_state
+            .synopsis_registry()
+            .cloned()
+            .unwrap_or_default();
         Ok(Arc::new(
             AnalyzeExec::builder(a.verbose, show_statistics, input, schema)
                 .with_metric_types(metric_types)
                 .with_metric_categories(metric_categories)
                 .with_format(a.format.clone())
                 .with_statistics_registry(statistics_registry)
+                .with_synopsis_registry(synopsis_registry)
                 .build(),
         ))
     }

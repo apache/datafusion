@@ -21,7 +21,11 @@ use arrow::compute::{SlicesIterator, cast, filter, filter_record_batch};
 use arrow::datatypes::*;
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
+use datafusion_common::stats::Precision;
+use datafusion_common::{
+    ColumnStatistics, Result, ScalarValue, internal_err, not_impl_err,
+};
+use datafusion_physical_expr_common::synopsis::{ExprSynopsis, SynopsisArgs};
 
 use datafusion_expr::binary::BinaryTypeCoercer;
 use datafusion_expr::interval_arithmetic::{
@@ -567,6 +571,20 @@ where
     }
 }
 
+/// The value of an operand that holds the same value on every row, as a
+/// literal does: its exact minimum and maximum are equal, and a non-NULL value
+/// has no NULLs.
+fn constant_value(synopsis: &ExprSynopsis) -> Option<&ScalarValue> {
+    let (Precision::Exact(min), Precision::Exact(max)) =
+        (&synopsis.column.min_value, &synopsis.column.max_value)
+    else {
+        return None;
+    };
+    let constant = min == max
+        && (min.is_null() || synopsis.column.null_count == Precision::Exact(0));
+    constant.then_some(min)
+}
+
 impl PhysicalExpr for BinaryExpr {
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         BinaryTypeCoercer::new(
@@ -575,6 +593,57 @@ impl PhysicalExpr for BinaryExpr {
             &self.right.data_type(input_schema)?,
         )
         .get_result_type()
+    }
+
+    fn synopsis_from_inputs(
+        &self,
+        args: &SynopsisArgs,
+        child_synopses: &[ExprSynopsis],
+    ) -> Option<ExprSynopsis> {
+        let input_schema = args.input_schema();
+        let [left, right] = child_synopses else {
+            return None;
+        };
+        match self.op {
+            // Adding or subtracting a non-NULL constant maps distinct operands
+            // onto distinct results, and is NULL exactly where the other
+            // operand is. The count stays `Exact` only for integer arithmetic,
+            // which is a bijection even when it wraps. Otherwise it becomes
+            // `Inexact`: decimal and floating point arithmetic can round two
+            // operands onto one result, also for an integer operand as in
+            // `int64_column + 1.0`. A NULL constant makes every result NULL.
+            Operator::Plus | Operator::Minus => {
+                let output_type = self.data_type(input_schema).ok()?;
+                let (constant, other) =
+                    match (constant_value(left), constant_value(right)) {
+                        (Some(constant), _) => (constant, right),
+                        (_, Some(constant)) => (constant, left),
+                        _ => return None,
+                    };
+                if constant.is_null() {
+                    let null = ScalarValue::try_from(&output_type).ok()?;
+                    return Some(ExprSynopsis::literal(
+                        null,
+                        args.input_stats().num_rows,
+                    ));
+                }
+                let distinct_count = if output_type.is_integer() {
+                    other.column.distinct_count
+                } else {
+                    other.column.distinct_count.to_inexact()
+                };
+                let column = ColumnStatistics {
+                    distinct_count,
+                    null_count: other.column.null_count,
+                    ..ColumnStatistics::new_unknown()
+                };
+                Some(ExprSynopsis {
+                    column,
+                    ..ExprSynopsis::unknown(output_type)
+                })
+            }
+            _ => None,
+        }
     }
 
     fn nullable(&self, input_schema: &Schema) -> Result<bool> {

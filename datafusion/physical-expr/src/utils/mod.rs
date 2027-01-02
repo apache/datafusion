@@ -15,11 +15,37 @@ use arrow::datatypes::Schema;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{HashMap, HashSet, Result};
+use datafusion_common::{ColumnStatistics, HashMap, HashSet, Result};
 use datafusion_expr::Operator;
+use datafusion_expr::interval_arithmetic::Interval;
 
 use petgraph::graph::NodeIndex;
 use petgraph::stable_graph::StableGraph;
+
+/// Number of values from the min to the max of `stats`, inclusive, for the
+/// types that [`Interval::cardinality`] counts. Returns `None` if a bound is
+/// missing or NULL, or if the bounds are not in order.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn range_distinct_count(stats: &ColumnStatistics) -> Option<usize> {
+    let (Some(min), Some(max)) =
+        (stats.min_value.get_value(), stats.max_value.get_value())
+    else {
+        return None;
+    };
+    if min.is_null() || max.is_null() {
+        return None;
+    }
+    let size = Interval::try_new(min.clone(), max.clone())
+        .ok()?
+        .cardinality()?;
+    Some(usize::try_from(size).unwrap_or(usize::MAX))
+}
 
 /// Assume the predicate is in the form of CNF, split the predicate to a Vec of PhysicalExprs.
 ///
