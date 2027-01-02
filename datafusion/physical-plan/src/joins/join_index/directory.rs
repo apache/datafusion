@@ -19,7 +19,8 @@ use datafusion_execution::memory_pool::MemoryReservation;
 
 use super::keys::LookupScratch;
 use super::matches::{
-    GroupRows, LookupResult, MatchedGroups, MatchedGroupsBuilder, RowId,
+    GroupRows, GroupScratch, LookupResult, MatchedGroups, MatchedGroupsBuilder, RowId,
+    ScratchMemory,
 };
 use crate::joins::array_map::ArrayMap;
 use crate::joins::utils::matchable_join_keys;
@@ -148,6 +149,30 @@ impl IndexWidth {
             IndexWidth::U32(index) => GroupRows::U32(&index.groups.rows),
             IndexWidth::U64(index) => GroupRows::U64(&index.groups.rows),
         }
+    }
+
+    pub(super) fn num_groups(&self) -> usize {
+        match self {
+            IndexWidth::U32(index) => index.groups.offsets.len().saturating_sub(1),
+            IndexWidth::U64(index) => index.groups.offsets.len().saturating_sub(1),
+        }
+    }
+
+    pub(super) fn take_group_scratch(&mut self) -> Option<GroupScratch> {
+        let (memory, reservation) = match self {
+            IndexWidth::U32(index) => {
+                let (memory, reservation) = index.groups.scratch.take()?;
+                (ScratchMemory::U32(memory), reservation)
+            }
+            IndexWidth::U64(index) => {
+                let (memory, reservation) = index.groups.scratch.take()?;
+                (ScratchMemory::U64(memory), reservation)
+            }
+        };
+        Some(GroupScratch {
+            memory,
+            reservation,
+        })
     }
 
     pub(super) fn is_dense(&self) -> bool {

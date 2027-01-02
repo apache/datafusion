@@ -76,11 +76,17 @@ impl PreparedHashJoinBuild {
 
     /// Create independent [`RegularJoinLeftData`] for one consuming regular join.
     /// Prepared builds currently support INNER only, so no unmatched-row state is needed.
-    pub(super) fn regular_probe_data(&self) -> Result<RegularJoinLeftData> {
+    pub(super) fn regular_probe_data(
+        &self,
+        filter: Option<&JoinFilter>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<RegularJoinLeftData> {
         let JoinBuildData::Regular(build) = &self.build else {
             return internal_err!("Legacy prepared build requires the legacy executor");
         };
-        Ok(RegularJoinLeftData::new(Arc::clone(build), None, 0))
+        let clustered_filter = LazyClusteredFilter::new(filter, build, None, pool);
+        let build = Arc::clone(build);
+        Ok(RegularJoinLeftData::new(build, None, 0, clustered_filter))
     }
 
     /// Validate the build descriptor and current execution restrictions without
@@ -206,6 +212,7 @@ impl HashJoinExec {
             count,
             BuildMode::Prepared,
             regular,
+            GroupScratchUse::Release,
         )
         .await?;
         Ok(Arc::new(PreparedHashJoinBuild {

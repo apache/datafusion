@@ -25,7 +25,9 @@ use datafusion_execution::memory_pool::MemoryReservation;
 
 use directory::IndexWidth;
 pub(crate) use keys::LookupScratch;
-pub(crate) use matches::{GroupRows, LookupResult, MatchHandles, RowId};
+pub(crate) use matches::{
+    GroupRows, GroupScratch, LookupResult, MatchHandles, RowId, ScratchMemory,
+};
 
 /// Maps exact join keys (one or more columns) to matching build-row IDs.
 /// Lookup returns compact [`MatchHandles`] for the join processor to consume.
@@ -116,6 +118,13 @@ impl JoinIndexMap {
         })
     }
 
+    /// Take the memory left over from the build, with room for two row IDs per
+    /// grouped row except about one row per group. There is none for a dense index
+    /// or one without groups. The index holds on to it until this is called.
+    pub(crate) fn take_group_scratch(&mut self) -> Option<GroupScratch> {
+        self.index.take_group_scratch()
+    }
+
     /// Resolve a probe batch to verified row IDs/group ranges in [`MatchHandles`].
     pub(crate) fn lookup_batch(
         &self,
@@ -136,6 +145,11 @@ impl JoinIndexMap {
     #[inline]
     pub(crate) fn group_rows(&self) -> GroupRows<'_> {
         self.index.group_rows()
+    }
+
+    /// Number of keys with more than one build row.
+    pub(crate) fn num_groups(&self) -> usize {
+        self.index.num_groups()
     }
 
     pub(crate) fn is_dense(&self) -> bool {

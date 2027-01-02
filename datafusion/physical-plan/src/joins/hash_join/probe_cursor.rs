@@ -11,6 +11,8 @@
 //! Completion means all key matches were enumerated. It does not say whether
 //! any pair survived the residual ON predicate; that is the join's decision.
 
+use std::ops::Range;
+
 use arrow::array::{UInt32Array, UInt64Array};
 use arrow::buffer::ScalarBuffer;
 use datafusion_common::{Result, internal_err};
@@ -25,6 +27,34 @@ pub(super) struct MatchChunk {
     pub(super) probe_rows: UInt32Array,
     /// Probe rows whose first equality pair was enumerated in this chunk.
     /// Continuing a large group must not count that probe row again.
+    pub(super) newly_matched_probe_rows: usize,
+}
+
+/// Consecutive candidate pairs that share a probe row.
+#[derive(Clone, Debug)]
+pub(super) enum BuildRun {
+    /// `rows` is the part of `group` in this chunk. Both are positions in the
+    /// index's [`GroupRows`], not build-row IDs.
+    Group {
+        group: Range<usize>,
+        rows: Range<usize>,
+    },
+    /// The build-row ID of a key that has a single build row.
+    Row(usize),
+}
+
+impl BuildRun {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Group { rows, .. } => rows.len(),
+            Self::Row(_) => 1,
+        }
+    }
+}
+
+/// Like [`MatchChunk`], with build rows left unresolved in [`PairBuffer::runs`].
+pub(super) struct RunChunk {
+    pub(super) probe_rows: UInt32Array,
     pub(super) newly_matched_probe_rows: usize,
 }
 
@@ -75,6 +105,45 @@ impl GroupCursor {
 
     pub(super) fn is_finished(&self) -> bool {
         self.position.match_index == self.matches.len()
+    }
+
+    pub(super) fn has_groups(&self) -> bool {
+        match &self.matches {
+            LookupResult::U32(matches) => matches.has_groups(),
+            LookupResult::U64(matches) => matches.has_groups(),
+        }
+    }
+
+    /// Like [`Self::next_batch`], but describes the build rows as runs in
+    /// `buffers.runs` instead of reading their IDs. Requires [`Self::has_groups`].
+    pub(super) fn next_runs(
+        &mut self,
+        batch_size: usize,
+        buffers: &mut PairBuffer,
+    ) -> Result<RunChunk> {
+        if batch_size == 0 {
+            return internal_err!("Join pair batch size must be positive");
+        }
+        buffers.clear_for(0, batch_size);
+        buffers.runs.clear();
+        let PairBuffer {
+            probe_rows, runs, ..
+        } = buffers;
+        let newly_matched_probe_rows = match &self.matches {
+            LookupResult::U32(matches) => {
+                self.position
+                    .expand(matches, batch_size, probe_rows, |run| runs.push(run))
+            }
+            LookupResult::U64(matches) => {
+                self.position
+                    .expand(matches, batch_size, probe_rows, |run| runs.push(run))
+            }
+        }?;
+        let (_, probe_rows) = buffers.finish();
+        Ok(RunChunk {
+            probe_rows,
+            newly_matched_probe_rows,
+        })
     }
 
     /// Return the next chunk of at most `batch_size` build/probe row-index pairs,
@@ -131,12 +200,12 @@ impl GroupCursor {
         // Case 2: Probe rows have multiple matches
         buffers.clear_for(batch_size, batch_size);
         let newly_matched_probe_rows = match (&self.matches, index.group_rows()) {
-            (LookupResult::U32(matches), GroupRows::U32(rows)) => {
-                self.position.expand(rows, matches, batch_size, buffers)
-            }
-            (LookupResult::U64(matches), GroupRows::U64(rows)) => {
-                self.position.expand(rows, matches, batch_size, buffers)
-            }
+            (LookupResult::U32(matches), GroupRows::U32(rows)) => self
+                .position
+                .expand_rows(rows, matches, batch_size, buffers),
+            (LookupResult::U64(matches), GroupRows::U64(rows)) => self
+                .position
+                .expand_rows(rows, matches, batch_size, buffers),
             _ => {
                 return internal_err!(
                     "Join matches and group rows have different ID widths"
@@ -157,12 +226,36 @@ impl GroupPosition {
     /// `self` to the next pair.
     ///
     /// See [`GroupCursor`] for an example.
-    fn expand<T: RowId>(
+    fn expand_rows<T: RowId>(
         &mut self,
         group_rows: &[T],
         matches: &MatchHandles<T>,
         batch_size: usize,
         output: &mut PairBuffer,
+    ) -> Result<usize> {
+        let build_rows = &mut output.build_rows;
+        self.expand(
+            matches,
+            batch_size,
+            &mut output.probe_rows,
+            |run| match run {
+                BuildRun::Group { rows, .. } => {
+                    build_rows.extend(group_rows[rows].iter().map(|&row| row.as_u64()));
+                }
+                BuildRun::Row(row) => build_rows.push(row as u64),
+            },
+        )
+    }
+
+    /// Fill empty `probe_rows` with up to `batch_size` entries, passing the build
+    /// side of the same pairs to `emit`, and advance `self` to the next pair.
+    #[inline]
+    fn expand<T: RowId>(
+        &mut self,
+        matches: &MatchHandles<T>,
+        batch_size: usize,
+        probe_rows: &mut Vec<u32>,
+        mut emit: impl FnMut(BuildRun),
     ) -> Result<usize> {
         // The caller handles singleton-only batches; mixed batches use zero ends for singletons.
         let Some(ends) = matches.group_ends() else {
@@ -170,8 +263,6 @@ impl GroupPosition {
         };
         let row_or_start = matches.row_or_start();
         let probe_indices = matches.probe_indices();
-        let build_rows = &mut output.build_rows;
-        let probe_rows = &mut output.probe_rows;
         let mut newly_matched = 0;
         let mut match_index = self.match_index;
         let mut offset_in_group = self.offset_in_group;
@@ -183,7 +274,7 @@ impl GroupPosition {
             .zip(&ends[first..])
             .zip(&probe_indices[first..])
         {
-            if build_rows.len() == batch_size {
+            if probe_rows.len() == batch_size {
                 break;
             }
 
@@ -195,18 +286,22 @@ impl GroupPosition {
             let group_end = group_end.as_index();
             if group_end != 0 {
                 // Copy as much of this group as fits, resuming at the saved offset.
-                let start = row_or_start.as_index() + offset_in_group;
-                let available = batch_size - build_rows.len();
+                let group_start = row_or_start.as_index();
+                let start = group_start + offset_in_group;
+                let available = batch_size - probe_rows.len();
                 let count = (group_end - start).min(available);
                 let end = start + count;
-                build_rows.extend(group_rows[start..end].iter().map(|&row| row.as_u64()));
-                probe_rows.resize(build_rows.len(), probe_row);
+                emit(BuildRun::Group {
+                    group: group_start..group_end,
+                    rows: start..end,
+                });
+                probe_rows.resize(probe_rows.len() + count, probe_row);
                 if end != group_end {
                     offset_in_group += count;
                     break;
                 }
             } else {
-                build_rows.push(row_or_start.as_u64());
+                emit(BuildRun::Row(row_or_start.as_index()));
                 probe_rows.push(probe_row);
             }
 
@@ -225,6 +320,8 @@ impl GroupPosition {
 pub(super) struct PairBuffer {
     build_rows: Vec<u64>,
     probe_rows: Vec<u32>,
+    /// Filled by [`GroupCursor::next_runs`].
+    pub(super) runs: Vec<BuildRun>,
     retained: Option<(ScalarBuffer<u64>, ScalarBuffer<u32>)>,
 }
 
@@ -233,6 +330,7 @@ impl PairBuffer {
         Self {
             build_rows: vec![],
             probe_rows: vec![],
+            runs: vec![],
             retained: None,
         }
     }

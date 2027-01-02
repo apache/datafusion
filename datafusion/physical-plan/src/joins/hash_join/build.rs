@@ -16,6 +16,7 @@ use datafusion_common::{Result, internal_err};
 use futures::future::poll_fn;
 use parking_lot::Mutex;
 
+use super::clustered_filter::LazyClusteredFilter;
 use super::exec::RegularBuildData;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::shared_bounds::{
@@ -28,6 +29,8 @@ use crate::joins::utils::{BuildProbeJoinMetrics, OnceFut};
 /// Left/Full joins, so only the last probe partition emits them.
 pub(super) struct RegularJoinLeftData {
     unmatched: Option<Mutex<UnmatchedRows>>,
+    /// Per join, because joins sharing a prepared build can have different filters.
+    pub(super) clustered_filter: LazyClusteredFilter,
     // Keep the build lease last: its reservation also covers the bitmap.
     pub(super) data: Arc<RegularBuildData>,
 }
@@ -42,6 +45,7 @@ impl RegularJoinLeftData {
         data: Arc<RegularBuildData>,
         visited: Option<BooleanBufferBuilder>,
         probe_partitions: usize,
+        clustered_filter: LazyClusteredFilter,
     ) -> Self {
         Self {
             unmatched: visited.map(|visited| {
@@ -50,6 +54,7 @@ impl RegularJoinLeftData {
                     remaining_probes: probe_partitions,
                 })
             }),
+            clustered_filter,
             data,
         }
     }

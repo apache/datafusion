@@ -23,6 +23,9 @@ use crate::joins::hash_join::batched_join_processor::{
     BatchedJoinProcessorConfig, RegularJoinKind,
 };
 use crate::joins::hash_join::build::{HashJoinBuild, RegularJoinLeftData};
+use crate::joins::hash_join::clustered_filter::{
+    LazyClusteredFilter, can_reuse_scratch, has_headroom, scratch_fits, worth_clustering,
+};
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::partitioned_hash_eval::JoinMembership;
@@ -34,7 +37,7 @@ use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
 };
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
-use crate::joins::join_index::{JoinIndexMap, ReservedJoinIndex};
+use crate::joins::join_index::{GroupScratch, JoinIndexMap, ReservedJoinIndex};
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 use crate::joins::probe_completion::{Completion, ProbeCompletion};
 use crate::joins::utils::{
@@ -87,7 +90,7 @@ use datafusion_common::{
     plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::Accumulator;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::equivalence::{
@@ -330,20 +333,28 @@ struct CollectedBuild {
     not_in: Option<NotInBuild>,
     visited: Option<BooleanBufferBuilder>,
     probe_partitions: usize,
+    group_scratch: Option<GroupScratch>,
     // Its reservation also covers the mutable state above.
     build: JoinBuildData,
 }
 
 impl CollectedBuild {
     /// Create [`RegularJoinLeftData`]; see [`CollectedBuild`] for the shared setup.
-    fn into_regular_left_data(self) -> Result<RegularJoinLeftData> {
+    fn into_regular_left_data(
+        self,
+        filter: Option<&JoinFilter>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<RegularJoinLeftData> {
         let JoinBuildData::Regular(build) = self.build else {
             return internal_err!("Regular hash join requires a JoinIndexMap build");
         };
+        let clustered_filter =
+            LazyClusteredFilter::new(filter, &build, self.group_scratch, pool);
         Ok(RegularJoinLeftData::new(
             build,
             self.visited,
             self.probe_partitions,
+            clustered_filter,
         ))
     }
 
@@ -1898,6 +1909,16 @@ impl ExecutionPlan for HashJoinExec {
             .then(|| RegularJoinKind::from_join_type(self.join_type))
             .flatten();
 
+        let group_scratch_use = match &self.filter {
+            Some(filter)
+                if regular_join.is_some()
+                    && can_reuse_scratch(filter, &self.left.schema()) =>
+            {
+                GroupScratchUse::Keep
+            }
+            _ => GroupScratchUse::Release,
+        };
+
         // Both paths share collection, then create their own left-side data inside
         // the once-only future before sibling probes can access it.
         let collect = |build_partition, probe_partitions| {
@@ -1922,6 +1943,7 @@ impl ExecutionPlan for HashJoinExec {
                 array_map_created_count.clone(),
                 BuildMode::Ordinary,
                 regular_join.is_some(),
+                group_scratch_use,
             ))
         };
 
@@ -1949,21 +1971,28 @@ impl ExecutionPlan for HashJoinExec {
         // For the `RegularHashJoinStream` path, prepare build-side data and construct
         // the final stream.
         if let Some(kind) = regular_join {
+            let filter = self.filter.clone();
+            let pool = Arc::clone(context.memory_pool());
             let left_fut = match (&self.prepared_build, self.mode) {
                 (Some(prepared), _) => {
                     let prepared = Arc::clone(prepared);
-                    self.regular_left_fut
-                        .try_once(|| Ok(async move { prepared.regular_probe_data() }))?
+                    self.regular_left_fut.try_once(|| {
+                        Ok(async move { prepared.regular_probe_data(filter.as_ref(), &pool) })
+                    })?
                 }
                 (None, PartitionMode::CollectLeft) => {
                     self.regular_left_fut.try_once(|| {
                         let future = collect(0, right_partitions)?;
-                        Ok(async move { future.await?.into_regular_left_data() })
+                        Ok(async move {
+                            future.await?.into_regular_left_data(filter.as_ref(), &pool)
+                        })
                     })?
                 }
                 (None, PartitionMode::Partitioned) => {
                     let future = collect(partition, 1)?;
-                    OnceFut::new(async move { future.await?.into_regular_left_data() })
+                    OnceFut::new(async move {
+                        future.await?.into_regular_left_data(filter.as_ref(), &pool)
+                    })
                 }
                 (None, PartitionMode::Auto) => {
                     return plan_err!(
@@ -3153,6 +3182,14 @@ impl CollectLeftAccumulator {
     }
 }
 
+/// Whether to keep a [`GroupScratch`] for the join filter's clustered columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupScratchUse {
+    Release,
+    /// Keep it for probing, if the index and the memory pool allow.
+    Keep,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BuildMode {
     Ordinary,
@@ -3475,6 +3512,7 @@ async fn collect_left_input(
     array_map_created_count: Count,
     mode: BuildMode,
     regular: bool,
+    group_scratch_use: GroupScratchUse,
 ) -> Result<CollectedBuild> {
     let schema = left_stream.schema();
     let prepared = mode == BuildMode::Prepared;
@@ -3569,6 +3607,7 @@ async fn collect_left_input(
         &array_map_created_count,
         mode,
         regular,
+        group_scratch_use,
     )
 }
 
@@ -3603,6 +3642,7 @@ fn build_in_memory(
     array_map_created_count: &Count,
     mode: BuildMode,
     regular: bool,
+    group_scratch_use: GroupScratchUse,
 ) -> Result<CollectedBuild> {
     let prepared = mode == BuildMode::Prepared;
     let is_phj_candidate = is_perfect_hash_join_candidate(on_left, schema)?;
@@ -3724,10 +3764,11 @@ fn build_in_memory(
     reservation.try_grow(normalized_keys_size)?;
     metrics.build_mem_used.add(normalized_keys_size);
 
+    let mut group_scratch = None;
     let (index, num_distinct) = if let Some(map) = &legacy_map {
         (None, map.num_of_distinct_key())
     } else {
-        let index = JoinIndexMap::try_new(
+        let mut index = JoinIndexMap::try_new(
             &normalized_values,
             random_state,
             null_equality,
@@ -3739,6 +3780,15 @@ fn build_in_memory(
             array_map_created_count.add(1);
         }
         metrics.build_mem_used.add(map_reservation.size());
+        group_scratch = index.take_group_scratch().filter(|scratch| {
+            group_scratch_use == GroupScratchUse::Keep
+                && worth_clustering(&index)
+                && scratch_fits(scratch, &index)
+                && has_headroom(scratch)
+        });
+        if let Some(scratch) = &group_scratch {
+            metrics.build_mem_used.add(scratch.reservation.size());
+        }
         let num_distinct = index.num_of_distinct_key();
         (Some(index), num_distinct)
     };
@@ -3879,6 +3929,7 @@ fn build_in_memory(
         not_in,
         visited,
         probe_partitions: probe_threads_count,
+        group_scratch,
     })
 }
 
@@ -4971,6 +5022,7 @@ mod tests {
             Count::new(),
             BuildMode::Ordinary,
             false,
+            GroupScratchUse::Release,
         )
         .await?
         .into_legacy_left_data()?;

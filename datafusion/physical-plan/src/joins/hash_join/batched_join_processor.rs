@@ -345,33 +345,68 @@ impl BatchedJoinProcessor {
         }
 
         let input = &probe.input;
-        let chunk = probe.cursor.next_batch(
-            &build.data.map,
-            context.batch_size,
-            &mut self.pair_buffers,
-        )?;
+        let record_fanout = |matched_probe_rows, pairs| {
+            self.metrics.probe_hit_rate.add_part(matched_probe_rows);
+            self.metrics.avg_fanout.add_part(pairs);
+            self.metrics.avg_fanout.add_total(matched_probe_rows);
+        };
+        // Singleton-only batches gain nothing from group order.
+        let group_filter = context
+            .filter
+            .as_ref()
+            .filter(|_| probe.cursor.has_groups());
+        let clustered = group_filter.zip(build.clustered_filter.get());
+
+        let (build_indices, probe_indices) = if let Some((filter, clustered)) = clustered
+        {
+            let chunk = probe
+                .cursor
+                .next_runs(context.batch_size, &mut self.pair_buffers)?;
+            record_fanout(chunk.newly_matched_probe_rows, chunk.probe_rows.len());
+            // SAFETY: `runs` was just filled from handles into `build.data.map`, and
+            // `clustered` was created for `build.data`.
+            unsafe {
+                clustered.apply(
+                    filter,
+                    &build.data,
+                    input,
+                    &self.pair_buffers.runs,
+                    &chunk.probe_rows,
+                )?
+            }
+        } else {
+            let chunk = probe.cursor.next_batch(
+                &build.data.map,
+                context.batch_size,
+                &mut self.pair_buffers,
+            )?;
+            record_fanout(chunk.newly_matched_probe_rows, chunk.probe_rows.len());
+            if let Some(filter) = group_filter {
+                let reserved = build.clustered_filter.record_pairs(
+                    chunk.probe_rows.len(),
+                    filter,
+                    &build.data,
+                );
+                self.metrics.build_mem_used.add(reserved);
+            }
+            let (build_indices, probe_indices) = (chunk.build_rows, chunk.probe_rows);
+            if let Some(filter) = &context.filter {
+                apply_join_filter_to_indices(
+                    &build.data.batch,
+                    input,
+                    build_indices,
+                    probe_indices,
+                    filter,
+                    JoinSide::Left,
+                    None,
+                    context.kind.join_type(),
+                )?
+            } else {
+                (build_indices, probe_indices)
+            }
+        };
         let exhausted = probe.cursor.is_finished();
         let last_on_match = &mut probe.last_probe_row_with_on_match;
-        let matched_probe_rows = chunk.newly_matched_probe_rows;
-        let (build_indices, probe_indices) = (chunk.build_rows, chunk.probe_rows);
-        self.metrics.probe_hit_rate.add_part(matched_probe_rows);
-        self.metrics.avg_fanout.add_part(build_indices.len());
-        self.metrics.avg_fanout.add_total(matched_probe_rows);
-
-        let (build_indices, probe_indices) = if let Some(filter) = &context.filter {
-            apply_join_filter_to_indices(
-                &build.data.batch,
-                input,
-                build_indices,
-                probe_indices,
-                filter,
-                JoinSide::Left,
-                None,
-                context.kind.join_type(),
-            )?
-        } else {
-            (build_indices, probe_indices)
-        };
 
         // Only rows that satisfy the full ON condition suppress unmatched build
         // output. Rows rejected by the residual filter remain eligible for final output.
