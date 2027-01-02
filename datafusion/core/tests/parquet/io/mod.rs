@@ -37,6 +37,7 @@ use url::Url;
 // Tests are in submodules
 mod bloom_filter_io;
 mod filter_pushdown_io;
+mod morselizer_factory_io;
 mod page_pruning_io;
 mod row_group_pruning_io;
 mod topk_io;

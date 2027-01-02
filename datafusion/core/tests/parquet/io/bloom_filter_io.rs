@@ -125,7 +125,7 @@ async fn test_parquet_bloom_filter_io_interleaved_multi_row_group() {
 ///
 /// Both columns have Bloom filters. Statistics are disabled so that row group
 /// pruning relies entirely on the Bloom filters.
-async fn bloom_filter_test() -> ParquetIoTest {
+pub(super) async fn bloom_filter_test() -> ParquetIoTest {
     let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
     let b: ArrayRef = Arc::new(Int32Array::from(vec![100, 200, 300]));
     let batch = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
