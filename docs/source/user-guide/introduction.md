@@ -154,6 +154,7 @@ projects and projects that do not meet the active-list criteria:
 - [nuthatch](https://github.com/nuthatch-org/nuthatch) Self-hosted Ethereum Virtual Machine (EVM) blockchain indexer in one Rust binary, serving SQL over sealed Parquet
 - [ROAPI](https://github.com/roapi/roapi) Create full-fledged APIs for slowly moving datasets without writing a single line of code
 - [Tensorbase](https://github.com/tensorbase/tensorbase)
+- [TimeFusion](https://github.com/monoscope-tech/timefusion) Time-series database that uses DataFusion for query execution; stores observability data as Delta Lake tables on S3-compatible storage, serves it over the PostgreSQL wire protocol, and is the storage engine behind [Monoscope](https://github.com/monoscope-tech/monoscope)
 - [VegaFusion](https://vegafusion.io/) Server-side acceleration for the [Vega](https://vega.github.io/) visualization grammar
 
 If you know of another project, please submit a PR to add a link!
