@@ -3057,6 +3057,12 @@ fn get_aggregate_expr_req(
         return None;
     }
 
+    // For ordered-set aggregates, `WITHIN GROUP (ORDER BY ...)` is a parameter
+    // of the function, which orders its own input. It requires nothing here.
+    if aggr_expr.fun().supports_within_group_clause() {
+        return None;
+    }
+
     match aggr_expr.order_sensitivity() {
         AggregateOrderSensitivity::Insensitive => return None,
         AggregateOrderSensitivity::HardRequirement => {}
