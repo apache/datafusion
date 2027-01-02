@@ -2827,6 +2827,36 @@ impl AggregateExec {
             )
         })?;
         let input_schema: SchemaRef = SchemaRef::new(input_schema.try_into()?);
+        if matches!(
+            mode,
+            AggregateMode::Partial
+                | AggregateMode::Single
+                | AggregateMode::SinglePartitioned
+        ) {
+            if input_schema.fields().len() != child_schema.fields().len() {
+                return internal_err!(
+                    "AggregateExec input_schema has {} fields, but child schema has {} fields",
+                    input_schema.fields().len(),
+                    child_schema.fields().len()
+                );
+            }
+            for (idx, (expected, actual)) in input_schema
+                .fields()
+                .iter()
+                .zip(child_schema.fields().iter())
+                .enumerate()
+            {
+                if expected.data_type() != actual.data_type() {
+                    return internal_err!(
+                        "AggregateExec input_schema field {idx} ({}) has type {:?}, but child schema field ({}) has type {:?}",
+                        expected.name(),
+                        expected.data_type(),
+                        actual.name(),
+                        actual.data_type()
+                    );
+                }
+            }
+        }
         let filter_expr = filter_expr
             .iter()
             .map(|filter| {

@@ -350,3 +350,50 @@ fn roundtrip_aggregate_udaf() -> Result<()> {
         &ctx,
     )
 }
+
+#[test]
+fn partial_aggregate_rejects_mismatched_input_schema() -> Result<()> {
+    let child_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::UInt64, true),
+    ]));
+    let avg_expr = AggregateExprBuilder::new(avg_udaf(), vec![col("b", &child_schema)?])
+        .schema(Arc::clone(&child_schema))
+        .alias("AVG(b)")
+        .build()?;
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        PhysicalGroupBy::new_single(vec![(col("a", &child_schema)?, "a".to_string())]),
+        vec![Arc::new(avg_expr)],
+        vec![None],
+        Arc::new(EmptyExec::new(child_schema)),
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::UInt64, true),
+        ])),
+    )?);
+
+    let ctx = SessionContext::new();
+    let codec = DefaultPhysicalExtensionCodec {};
+    let mut proto = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+    if let Some(protobuf::physical_plan_node::PhysicalPlanType::Aggregate(agg)) =
+        proto.physical_plan_type.as_mut()
+    {
+        let wrong_schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        agg.input_schema = Some((&wrong_schema).try_into()?);
+    } else {
+        panic!("expected AggregateExec protobuf node");
+    }
+
+    let err = proto
+        .try_into_physical_plan(&ctx.task_ctx(), &codec)
+        .expect_err("mismatched input_schema should return an error");
+    assert!(
+        err.to_string().contains("input_schema"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
